@@ -2,8 +2,8 @@ app [run!] { pf: platform "./platform/main.roc" }
 
 import pf.Host
 
-# An element read out of a uniquely owned list stays live across a `set` on
-# that list. Only the element is read after the `set`, so the outer list is
+# An item read out of a uniquely owned list stays live across a `set` on
+# that list. Only the item is read after the `set`, so the outer list is
 # still uniquely owned there and is updated in place: setting an item this
 # way allocates nothing.
 step_list_of_lists : List(List(U64)), List(U64) -> (List(List(U64)), U64)

@@ -1009,7 +1009,7 @@ const Solver = struct {
     /// Bit set => the local is the borrowed result of an operation that
     /// points into its lender's payload without sharing the lender's outer
     /// allocation (`result_borrows_args` without `result_shares_args`): an
-    /// element of a list, the payload of a box. Owning it retains that
+    /// item of a list, the payload of a box. Owning it retains that
     /// component, never the lender's own allocation.
     component_borrow: std.bit_set.DynamicBitSetUnmanaged,
     visibility_facts: std.ArrayList(VisibilityFact),
@@ -3130,7 +3130,7 @@ fn solveCheckedParams(solver: *Solver) SolveError!void {
     }
 }
 
-/// A borrow of a component of an owned lender (an element of a list, the
+/// A borrow of a component of an owned lender (an item of a list, the
 /// payload of a box) keeps the lender live, and so shared, across every
 /// statement up to the borrow's last read. When the lender's unit is
 /// consumed at an operand that may check its count at runtime and only such

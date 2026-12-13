@@ -16121,9 +16121,9 @@ const MutationCrossingFixture = struct {
     }
 };
 
-test "RC element borrow read after a uniqueness-checked consume of its list retains the element" {
+test "RC item borrow read after a uniqueness-checked consume of its list retains the item" {
     // The borrow would keep the list live, and so shared, across the
-    // check, which would then copy. Owning the element retains only the
+    // check, which would then copy. Owning the item retains only the
     // element, and the list reaches the check with its single unit.
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
@@ -16133,9 +16133,9 @@ test "RC element borrow read after a uniqueness-checked consume of its list reta
     try f.expectRc(fixture.elem, 1, 1, 0);
 }
 
-test "RC element borrow stays borrowed when its list is read after the checked consume" {
+test "RC item borrow stays borrowed when its list is read after the checked consume" {
     // The list itself is live after the check, so the check sees it shared
-    // whatever the element does; retaining the element would only add a
+    // whatever the item does; retaining the item would only add a
     // pair of count updates.
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
@@ -16145,10 +16145,10 @@ test "RC element borrow stays borrowed when its list is read after the checked c
     try f.expectRc(fixture.elem, 0, 0, 0);
 }
 
-test "RC element borrow stays borrowed across a consume that checks no count" {
+test "RC item borrow stays borrowed across a consume that checks no count" {
     // The callee's signature names no parameter that reaches a uniqueness
     // check, so keeping the list live costs the same one pair of count
-    // updates as retaining the element, and the borrow stays.
+    // updates as retaining the item, and the borrow stays.
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const callee = try f.addBodylessProc(f.list_str);
@@ -16158,10 +16158,10 @@ test "RC element borrow stays borrowed across a consume that checks no count" {
     try f.expectRc(fixture.elem, 0, 0, 0);
 }
 
-test "RC element borrow read after a call whose callee checks its list retains the element" {
+test "RC item borrow read after a call whose callee checks its list retains the item" {
     // The callee consumes its parameter, through a pure alias, at a runtime
     // uniqueness check, so its signature marks the parameter checked and
-    // the caller detaches the element borrow as it would around the check
+    // the caller detaches the item borrow as it would around the check
     // itself.
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();

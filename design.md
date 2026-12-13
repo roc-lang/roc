@@ -28289,7 +28289,7 @@ generates constraints per statement:
   its lender is demanded too. A component borrow is the borrowed result of an
   operation that points into its lender's payload without sharing the
   lender's outer allocation (`result_borrows_args` without
-  `result_shares_args`: a list element from `list_get_unsafe`, a box payload
+  `result_shares_args`: a list item from `list_get_unsafe`, a box payload
   from `box_unbox_borrowed`); owning it retains the component and never the
   lender's own allocation. A checked consume is an operand in an operation's
   `may_runtime_uniqueness_check_args`, or an owned argument at a position of
@@ -29614,9 +29614,9 @@ mutation points.
 A borrow whose lifetime extends past a uniqueness-checked mutation of its
 lender's allocation would hold the lender shared at the check and force its
 copy path. The borrow equations weigh these mutation points: a component
-borrow (a list element, a box payload) read after a checked consume of its
+borrow (a list item, a box payload) read after a checked consume of its
 owned lender is demanded owned when nothing else keeps the lender live past
-the consume, so the element is retained instead of the list and the list is
+the consume, so the item is retained instead of the list and the list is
 mutated in place ("ARC Borrow Inference" above, with each procedure's
 `checked_params` carrying the checks its body reaches to its callers). A
 borrow that shares the lender's own allocation, such as a seamless slice,
