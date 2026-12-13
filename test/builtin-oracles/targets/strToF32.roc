@@ -1,32 +1,22 @@
 app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
 
-import pf.Fuzz
-import pf.Star
+import ParseFloat
+import numFromStrPrefix/FloatOracle as FloatOracle
 
-import pf.Arbitrary
-
-## Allocation invariant: parsing a `Str` into an `F32` must not allocate --
-## the result is a plain number, not a heap value.
-main! : List(U8) => U8
-main! = |data| {
-	{ value: string, state } = Arbitrary.new(data).arbitrary_str()
-	{ value: retain, .. } = state.ratio(1, 2)
-	tmp = if (retain) string else ""
-	parsed = Star.expect_allocs_at_most!(0, || F32.from_str(string))
-	bonus = match parsed {
-		Ok(_) => 0
-		Err(_) => 1
-	}
-	(tmp.count_utf8_bytes() + bonus).to_u8_wrap()
-}
-
-target = Fuzz.target_with!({
-	examples: [],
-	name: "strToF32",
-	generator: Fuzz.raw_bytes,
-	test!: |input| {
-		_ = main!(input)
-		Fuzz.keep
-	},
-	show: Str.inspect,
-})
+target = ParseFloat.suite(
+	"strToF32",
+	FloatOracle.f32,
+	F32.from_str,
+	|value| value.to_bits().to_u64(),
+	[
+		("seed exponent", "1.25e-10", Ok(0x2f09705f)),
+		("minimum subnormal", "1.401298464324817e-45", Ok(0x1)),
+		("half the minimum subnormal", "0x1p-150", Ok(0x0)),
+		("minimum normal", "0x1p-126", Ok(0x800000)),
+		("maximum finite", "3.4028234663852886e38", Ok(0x7f7fffff)),
+		("overflow", "1e+39", Err(BadNumStr)),
+		("tie rounds down", "16777217", Ok(0x4b800000)),
+		("tie rounds up", "16777219", Ok(0x4b800002)),
+		("tie plus a distant bit", "1.00000005960464477539062500000000000001", Ok(0x3f800001)),
+	],
+)
