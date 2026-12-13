@@ -6357,6 +6357,7 @@ const EarlySpecJob = struct {
     arrived: bool = false,
 };
 
+/// Fixed ring of caller-owned task contexts, retained through ordered acceptance.
 const SpecJobTaskBuffers = struct {
     contexts: []SpecJobTaskContext = &.{},
 
@@ -11111,7 +11112,7 @@ const Builder = struct {
             }
             while (running > 0) : (running -= 1) {
                 const completion = session.receive();
-                self.receiveDrainCompletion(contexts, &early, completion, accepted, submitted, .abandoning) catch unreachable;
+                self.receiveDrainCompletion(contexts, &early, completion, accepted, submitted, .abandoning) catch unreachable; // an abandoning receive takes no epoch, so it never allocates
             }
             while (accepted < submitted) : (accepted += 1) {
                 const context = &contexts[accepted % capacity];
@@ -11234,7 +11235,6 @@ const Builder = struct {
         self.requirePendingSpecJobsDrained();
     }
 
-
     /// The early bodies of one streaming drain (`EarlySpecJob`). Each holds
     /// one of a fixed set of slots; its executor task id is the ring's
     /// capacity plus its slot.
@@ -11258,7 +11258,7 @@ const Builder = struct {
         }
 
         /// Free a body's slot and everything it owns. Its lane has handed it
-        /// back, and its epoch was absorbed when it arrived.
+        /// back.
         fn release(self: *EarlySpecJobs, job: *EarlySpecJob, allocator: Allocator) void {
             for (self.slots, 0..) |entry, index| {
                 if (entry == job) {
@@ -11490,7 +11490,7 @@ const Builder = struct {
         const request = &job.request;
 
         // Copy the request's types out of the requesting lane's domain, which
-        // the coordinator reads through the epoch absorbed on arrival.
+        // the coordinator reads through the requester's absorbed epoch.
         const domain = shard.commit_domain;
         var roots = std.ArrayList(Type.TypeId).empty;
         defer roots.deinit(self.allocator);
@@ -25159,8 +25159,6 @@ const BodyContext = struct {
         return try self.importProgramType(active_ty);
     }
 
-    /// Import one coordinator-owned type closure into this body's graph domain.
-    /// Shared-store graphs retain the identity mapping without allocating.
     /// Import a type of the request the active specialization lowers for:
     /// a program type, or a type of the early request's own store while a
     /// worker lowers a body before its reservation (`EarlySpecRequest`).
@@ -25184,6 +25182,8 @@ const BodyContext = struct {
         return imported.roots[0];
     }
 
+    /// Import one coordinator-owned type closure into this body's graph domain.
+    /// Shared-store graphs retain the identity mapping without allocating.
     fn importProgramType(self: *BodyContext, program_ty: Type.TypeId) Allocator.Error!Type.TypeId {
         const program_types = &self.builder.program.types;
         const graph_types = self.typeStore();
@@ -58072,8 +58072,6 @@ const BodyContext = struct {
         }
     }
 
-    /// Live slots for a sealed substitution imported into this context's
-    /// graph.
     /// The request's substitution as live cells of this context
     /// (`importRequestType`).
     fn requestSubstitutionFromSealed(self: *BodyContext, sealed: SealedSubstitution) Allocator.Error!SpecSubstitution {
@@ -58089,6 +58087,8 @@ const BodyContext = struct {
         return slots;
     }
 
+    /// Live slots for a sealed substitution imported into this context's
+    /// graph.
     fn substitutionFromSealed(self: *BodyContext, sealed: SealedSubstitution) Allocator.Error!SpecSubstitution {
         if (sealed.len == 0) return &.{};
         const arena = self.builder.evidence_arena.allocator();
