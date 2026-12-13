@@ -33,7 +33,10 @@
 //!
 //! This file depends on `std` alone.
 const std = @import("std");
-const base = @import("base");
+/// Whether reading an image checks that this compiler wrote it: Debug builds
+/// only, as `base.checks_cache_contents` says (design.md "Cache storage").
+/// This file depends on `std` alone, so it states the same rule itself.
+const checks_contents = @import("builtin").mode == .debug;
 const Allocator = std.mem.Allocator;
 
 const magic = "RBWU".*;
@@ -349,9 +352,8 @@ pub const View = struct {
     /// View `bytes`, which only this compiler writes. Debug builds check
     /// every table and every index it holds (design.md "Cache storage").
     pub fn init(bytes: []align(alignment.toByteUnits()) const u8) ReadError!View {
-        const view: View = .{ .bytes = bytes, .header = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]) };
-        if (base.checks_cache_contents) try check(bytes);
-        return view;
+        if (checks_contents) try check(bytes);
+        return .{ .bytes = bytes, .header = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]) };
     }
 
     fn check(bytes: []align(alignment.toByteUnits()) const u8) ReadError!void {
@@ -1147,7 +1149,7 @@ test "a wasm unit image reads back what it was built from" {
 }
 
 test "Debug builds reject bytes that are not a wasm unit image" {
-    if (!base.checks_cache_contents) return error.SkipZigTest;
+    if (!checks_contents) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const bodies = testBodies();
     var tables: TestTables = undefined;

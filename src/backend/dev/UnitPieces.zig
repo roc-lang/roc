@@ -273,7 +273,7 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
             2 => .{ .entrypoint = try sa.dupe(u8, try reader.str()) },
             3 => .message_pool_run,
             4 => .branch_island,
-            else => if (checks) return error.MalformedPieces else unreachable,
+            else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
         };
         const entry = try reader.word();
         const frame: ?CodeExcerpt.Frame = switch (try reader.byte()) {
@@ -286,7 +286,7 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
                 .epilogue_offset = try reader.word(),
                 .uses_frame_pointer = try reader.flag(),
             },
-            else => if (checks) return error.MalformedPieces else unreachable,
+            else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
         };
         const code = try sa.dupe(u8, try reader.str());
         var refs_list = std.ArrayList(CodeExcerpt.Reference).empty;
@@ -314,12 +314,12 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
                     if (checks and index >= excerpt_count) return error.MalformedPieces;
                     break :binding .{ .local = index };
                 },
-                else => if (checks) return error.MalformedPieces else unreachable,
+                else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
             };
             const target: @FieldType(CodeExcerpt.SymbolicReference, "target") = switch (try reader.byte()) {
                 0 => .{ .proc = .{ .bytes = (try reader.raw(32))[0..32].* } },
                 1 => .{ .rc_helper = try sa.dupe(u8, try reader.str()) },
-                else => if (checks) return error.MalformedPieces else unreachable,
+                else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
             };
             try symbolic_refs_list.append(sa, .{ .site = site, .form = form, .veneer = veneer, .binding = binding, .target = target });
         }
@@ -356,7 +356,7 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
                 .kind = switch (kind_tag) {
                     0 => .{ .function = try storedEnum(RelocationMod.FunctionRelocationKind, encoding_raw) },
                     1 => .{ .data = try storedEnum(RelocationMod.DataRelocationKind, encoding_raw) },
-                    else => if (checks) return error.MalformedPieces else unreachable,
+                    else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
                 },
             });
         }
@@ -418,7 +418,7 @@ fn readForm(reader: *Reader) ReadError!CodeExcerpt.Form {
         0 => .call,
         1 => .addr,
         2 => .inline_call,
-        else => if (checks) error.MalformedPieces else unreachable,
+        else => if (checks) error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
     };
 }
 
@@ -488,7 +488,7 @@ fn readFailureMeaning(reader: *Reader) ReadError!lir.LIR.FailureMeaning {
             .checked_site = switch (try reader.byte()) {
                 0 => null,
                 1 => @fromBackingInt(try reader.word()),
-                else => if (checks) return error.MalformedPieces else unreachable,
+                else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
             },
         } },
         3 => .{ .failed_value = .{
@@ -496,10 +496,10 @@ fn readFailureMeaning(reader: *Reader) ReadError!lir.LIR.FailureMeaning {
             .producer = switch (try reader.byte()) {
                 0 => .{ .checked = @fromBackingInt(try reader.word()) },
                 1 => .{ .literal = @fromBackingInt(try reader.word()) },
-                else => if (checks) return error.MalformedPieces else unreachable,
+                else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
             },
         } },
-        else => if (checks) error.MalformedPieces else unreachable,
+        else => if (checks) error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
     };
 }
 
@@ -619,7 +619,7 @@ const Reader = struct {
         return switch (try self.byte()) {
             0 => false,
             1 => true,
-            else => if (checks) error.MalformedPieces else unreachable,
+            else => if (checks) error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
         };
     }
     fn word(self: *Reader) ReadError!u32 {

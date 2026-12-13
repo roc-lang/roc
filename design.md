@@ -925,9 +925,10 @@ The two prelinked-host families are not framed. A prelinked host record is
 copied into outputs by file range from block-aligned offsets, and each of its
 formats (ELF, Mach-O and COFF records, wasm unit images) already records its
 total size, which the reader compares with the file's length
-(`View.lengthMatches`) as its one check, in place of the framing: the ELF
-record and the wasm image at their start, the Mach-O and COFF records in
-their trailer. A run host is an executable copied whole and launched, with no
+(`View.lengthMatches`) as its one check, in place of the framing: the Mach-O
+and COFF records in their trailer, which catches what the framing catches,
+and the ELF record and the wasm image at their start, which catches
+truncation and appended bytes but not a tail a power loss left zero-filled. A run host is an executable copied whole and launched, with no
 header of ours to carry a length.
 
 A loaded entry that fails its length check is a miss: it is counted as an
@@ -956,7 +957,8 @@ miss. The reasoning:
 - Accidental damage, which is what a cache must survive, comes from writes
   that did not finish: a killed process or a power loss. Atomic renames rule
   out a partly written file at the final path, and the lengths at both ends
-  catch the file left short or zero-filled at its end by a power loss. That
+  catch the file left short or zero-filled at its end by a power loss (for
+  the unframed prelinked hosts, as far as their recorded size does, above). That
   is the whole of the damage the cache defends against.
 - Defending against deliberately crafted entries is futile. Whoever can
   write to the cache can write a well-formed entry whose code does whatever

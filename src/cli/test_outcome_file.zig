@@ -163,18 +163,18 @@ fn parseAll(allocator: Allocator, bytes: []const u8) ParseError!Outcomes {
         const passed = switch (reader.u8_() orelse return error.Malformed) {
             0 => false,
             1 => true,
-            else => if (checks) return error.Malformed else unreachable,
+            else => if (checks) return error.Malformed else unreachable, // only this compiler writes these bytes, which only Debug builds check
         };
         const region: ?Region = switch (reader.u8_() orelse return error.Malformed) {
             0 => null,
             1 => .{ .start = reader.u32_() orelse return error.Malformed, .end = reader.u32_() orelse return error.Malformed },
-            else => if (checks) return error.Malformed else unreachable,
+            else => if (checks) return error.Malformed else unreachable, // only this compiler writes these bytes, which only Debug builds check
         };
         const detail: Detail = switch (reader.u8_() orelse return error.Malformed) {
             0 => .none,
             1 => .source,
             2 => .{ .message = reader.string() orelse return error.Malformed },
-            else => if (checks) return error.Malformed else unreachable,
+            else => if (checks) return error.Malformed else unreachable, // only this compiler writes these bytes, which only Debug builds check
         };
         if (checks and passed and detail != .none) return error.Malformed;
         const event_count = reader.u32_() orelse return error.Malformed;

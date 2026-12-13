@@ -221,7 +221,6 @@ fn readStageTimer(io: std.Io, timer: *?StageTimer) u64 {
 }
 
 const checked_cache_entry = @import("checked_cache_entry.zig");
-const checked_module_cache_magic = checked_cache_entry.checked_module_cache_magic;
 const checked_module_cache_header_len = checked_cache_entry.checked_module_cache_header_len;
 const checked_module_cache_zero_padding = checked_cache_entry.checked_module_cache_zero_padding;
 const checkedModuleCacheEnvPadding = checked_cache_entry.checkedModuleCacheEnvPadding;

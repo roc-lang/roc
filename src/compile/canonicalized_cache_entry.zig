@@ -215,8 +215,7 @@ pub const View = struct {
     pub fn init(bytes: []const u8) View {
         const header: *const Serialized = @ptrCast(@alignCast(bytes.ptr));
         if (base.checks_cache_contents) {
-            if (bytes.len < @sizeOf(Serialized) or
-                @intFromPtr(bytes.ptr) % CompactWriter.SERIALIZATION_ALIGNMENT.toByteUnits() != 0) corrupt();
+            if (bytes.len < @sizeOf(Serialized)) corrupt();
             header.diagnostics.validateRelocations(bytes.len) catch corrupt();
             header.local_imports.validateRelocations(bytes.len) catch corrupt();
             header.external_imports.validateRelocations(bytes.len) catch corrupt();
@@ -385,7 +384,7 @@ test "parse-stage record round-trips an unpinned and an unrecognized pin" {
     }
 }
 
-fn viewRecordWithUnknownPinState() !void {
+fn viewRecordWithUnknownPinState() (Allocator.Error || error{BufferTooSmall})!void {
     const bytes = try writeToBuffer(std.testing.allocator, .{ .diagnostics = &.{}, .local_imports = &.{}, .external_imports = &.{} });
     defer std.testing.allocator.free(bytes);
     const header: *Serialized = @ptrCast(bytes.ptr);

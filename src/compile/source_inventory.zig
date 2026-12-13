@@ -105,7 +105,6 @@ pub fn decode(allocator: Allocator, bytes: []const u8) Allocator.Error!Inventory
     const header: *const Serialized = @ptrCast(@alignCast(bytes.ptr));
     if (base.checks_cache_contents) {
         if (bytes.len < @sizeOf(Serialized) or
-            @intFromPtr(bytes.ptr) % CompactWriter.SERIALIZATION_ALIGNMENT.toByteUnits() != 0 or
             header.is_application > 1) corrupt();
         header.local_imports.validateRelocations(bytes.len) catch corrupt();
         header.external_imports.validateRelocations(bytes.len) catch corrupt();

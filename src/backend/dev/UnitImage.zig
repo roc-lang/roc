@@ -35,7 +35,10 @@
 //! This file depends on `std` alone, so Roc's build graph can convert the
 //! support objects with it.
 const std = @import("std");
-const base = @import("base");
+/// Whether reading an image checks that this compiler wrote it: Debug builds
+/// only, as `base.checks_cache_contents` says (design.md "Cache storage").
+/// This file depends on `std` alone, so it states the same rule itself.
+const checks_contents = @import("builtin").mode == .debug;
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
@@ -389,7 +392,7 @@ pub const View = struct {
     /// View `bytes`, which only this compiler writes. Debug builds check
     /// that they are an image it wrote (design.md "Cache storage").
     pub fn init(bytes: []align(alignment.toByteUnits()) const u8) ReadError!View {
-        if (base.checks_cache_contents) try check(bytes);
+        if (checks_contents) try check(bytes);
         return .{ .bytes = bytes, .header = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]) };
     }
 
@@ -3775,7 +3778,7 @@ test "objects link to each other inside one image, strong over weak" {
 }
 
 test "Debug builds reject a corrupt image" {
-    if (!base.checks_cache_contents) return error.SkipZigTest;
+    if (!checks_contents) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var text: [4]u8 = @splat(0xc3);
     const object = try TestObject.encode(allocator, &.{

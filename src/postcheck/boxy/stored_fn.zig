@@ -938,7 +938,7 @@ const MetadataReader = struct {
                         try self.module();
                         _ = try self.word();
                     },
-                    else => if (checks) return error.InvalidMetadata else unreachable,
+                    else => if (checks) return error.InvalidMetadata else unreachable, // only this compiler writes these bytes, which only Debug builds check
                 }
                 _ = try self.word();
                 const flag = try self.word();
