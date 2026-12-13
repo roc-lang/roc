@@ -96,6 +96,27 @@ repair = |bytes, spans, per_byte| {
 	$out
 }
 
+## Lossy output with one U+FFFD for each run of adjacent ill-formed
+## sequences rather than for each sequence (the mutant).
+merge_runs : List(U8), List(Span) -> List(U8)
+merge_runs = |bytes, spans| {
+	var $out = List.with_capacity(bytes.len() + 8)
+	var $after_invalid = False
+	for span in spans {
+		if span.valid {
+			$out = $out.concat(bytes.sublist({ start: span.start, len: span.length }))
+		} else if !$after_invalid {
+			$out = $out.append(0xEF).append(0xBF).append(0xBD)
+		}
+		$after_invalid = !span.valid
+	}
+	$out
+}
+
+## Two ill-formed sequences with nothing between them.
+adjacent : List(Span) -> Bool
+adjacent = |spans| spans.map_with_index(|span, i| !span.valid and i > 0 and !((spans.get(i - 1) ?? span).valid)).any(|b| b)
+
 reference : List(U8) -> Decoded
 reference = |bytes| {
 	var $strict = Valid(bytes)
@@ -234,6 +255,13 @@ padding = |n| List.repeat(0, n).map_with_index(|_, i| 0x80 + (i % 0x40).to_u8_wr
 boundaries : List(U64)
 boundaries = [16, 32, 64]
 
+## A sequence the input cuts short, followed by a byte that cannot continue
+## it. The announced length is checked before the continuation bytes, so
+## this is `UnexpectedEndOfSequence`, not `ExpectedContinuation`.
+cut_before_non_continuation : List(U8), U64, Str.Utf8Problem -> Bool
+cut_before_non_continuation = |bytes, index, problem|
+	problem == UnexpectedEndOfSequence and index + 1 < bytes.len() and !continuation(byte(bytes, index + 1))
+
 marks! : Case, Decoded => {}
 marks! = |case, expected| {
 	n = case.body.len()
@@ -265,6 +293,9 @@ marks! = |case, expected| {
 		}
 		Invalid({ index, problem }) => {
 			Star.mark!(Str.inspect(problem))
+			if cut_before_non_continuation(case.body, index, problem) {
+				Star.mark!("truncated before non-continuation")
+			}
 			first = expected.spans.keep_if(|span| span.start == index).first() ?? crash "error without a span"
 			if index == 0 {
 				Star.mark!("malformation at start")
@@ -275,6 +306,9 @@ marks! = |case, expected| {
 			}
 			if expected.lossy.len() > 23 {
 				Star.mark!("heap repair")
+			}
+			if adjacent(expected.spans) {
+				Star.mark!("adjacent malformations")
 			}
 		}
 	}
@@ -322,6 +356,14 @@ mutants! = |case, snapshot, expected, output, parent| {
 				crash "accepted the wrong problem"
 			}
 			Star.mark!("mutant:wrong problem")
+			if cut_before_non_continuation(snapshot, index, problem) {
+				# A validator that inspects the available bytes before the
+				# announced length reports the non-continuation byte.
+				if check(expected, Invalid({ index, problem: ExpectedContinuation }), output) != WrongProblem {
+					crash "accepted continuation bytes checked before the sequence length"
+				}
+				Star.mark!("mutant:continuation before length")
+			}
 			accepted = check(expected, Valid(snapshot), output) == WrongStatus
 			match problem {
 				EncodesSurrogateHalf => {
@@ -360,6 +402,12 @@ mutants! = |case, snapshot, expected, output, parent| {
 					crash "accepted one replacement per byte"
 				}
 				Star.mark!("mutant:replacement per byte")
+			}
+			if adjacent(expected.spans) {
+				if check(expected, expected.strict, merge_runs(snapshot, expected.spans)) != WrongLossy {
+					crash "accepted one replacement for adjacent malformations"
+				}
+				Star.mark!("mutant:merged replacements")
 			}
 		}
 	}
@@ -529,6 +577,23 @@ edges = List.join([13.U64, 14, 15, 29, 30, 31, 61, 62, 63].map(|k| [
 	Fuzz.example({ name: "surrogate across ${k.to_str()}", revision: "1", make: || sample(0, [ascii(k, k + 1), [0xED, 0xA0, 0x80], ascii(k, 40)]) }),
 ]))
 
+## Sequences cut short by the end of the input, then a byte that cannot
+## continue them: ASCII, or a lead byte that starts a valid scalar.
+cut : List(Fuzz.Example(Case))
+cut = [
+	("three before ASCII", [0xE2, 0x41]),
+	("four before ASCII", [0xF0, 0x9F, 0x41]),
+	("four before lead", [0xF0, 0xC3, 0xA9]),
+].map(|(name, bytes)| Fuzz.example({ name: "truncated ${name}", revision: "1", make: || sample(0, [ascii(5, 20), bytes]) }))
+
+## Ill-formed sequences back to back, then more after valid text: only the
+## first is reported, and each is replaced on its own.
+runs : List(Fuzz.Example(Case))
+runs = [
+	Fuzz.example({ name: "adjacent malformations", revision: "1", make: || sample(0, [ascii(8, 10), [0xE2, 0x82], [0xFF], ascii(9, 10), [0xC0, 0x80], [0xED, 0xA0, 0x80], ascii(10, 3)]) }),
+	Fuzz.example({ name: "adjacent broken sequences", revision: "1", make: || sample(0, [[0xF0, 0x9F], [0xE2], [0xC3], ascii(11, 4), [0xF4, 0x90, 0x80, 0x80], [0x80]]) }),
+]
+
 ## Views at offsets misaligned for 16-byte loads, with a truncated end that
 ## the parent's next bytes would complete.
 views : List(Fuzz.Example(Case))
@@ -553,6 +618,8 @@ property = Fuzz.target_with!({
 		.concat(placed)
 		.concat(tails)
 		.concat(edges)
+		.concat(cut)
+		.concat(runs)
 		.concat(views),
 	name: "strFromUtf8",
 	generator,
@@ -570,6 +637,8 @@ property = Fuzz.target_with!({
 		"mutant:index off by one", "mutant:wrong problem", "mutant:accept surrogate",
 		"mutant:accept overlong", "mutant:accept too large", "mutant:read past view",
 		"mutant:replacement per byte", "mutant:extra allocation",
+		"truncated before non-continuation", "mutant:continuation before length",
+		"adjacent malformations", "mutant:merged replacements",
 	]
 		.concat(List.from_iter((0.U64).until(16)).map(|k| "tail ${k.to_str()}")),
 )
