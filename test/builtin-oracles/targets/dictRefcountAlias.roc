@@ -28,7 +28,9 @@ import pf.Bench
 ## Keys are padded past `SMALL_STRING_SIZE` (24 bytes) so they are genuinely
 ## heap allocated; a short key would be stored inline and silently reduce this
 ## back to the primitive case. Values are non-empty `List(U8)`s for the same
-## reason.
+## reason. Besides byte lists, the values are heap strings, lists of heap
+## strings and nested dictionaries of lists, so a wrong decref can also free
+## a payload two levels down.
 Step : [
 	Put(U16, U8),
 	Overwrite(U16, U8),
@@ -50,17 +52,36 @@ key_gen = Fuzz.map(Fuzz.u64_in(0, key_space - 1), |n| U64.to_u16_wrap(n))
 make_key : U16 -> Str
 make_key = |n| "roc-star-dict-refcount-key-${U16.to_str(n)}"
 
-make_value : U16, U8 -> List(U8)
-make_value = |n, size| {
+## A non-empty byte list whose length varies with its raw value, every byte
+## holding that value so it decodes from the first byte.
+make_value : U8 -> List(U8)
+make_value = |size| {
 	count = U8.to_u64(size) % 7 + 1
 	var $out = []
 	var $i = 0
 	while $i < count {
-		$out = List.concat($out, [U64.to_u8_wrap($i + U16.to_u64(n))])
+		$out = List.concat($out, [size])
 		$i = $i + 1
 	}
 	$out
 }
+
+## Byte-list values as before, plus string, string-list and nested
+## dictionary values from `DictProbe`, all under the same heap keys.
+bytelists : DictProbe.Shape(Str, List(U8))
+bytelists = {
+	name: "byte lists",
+	key: make_key,
+	value: make_value,
+	key_raw: |s| U16.from_str(s.drop_prefix("roc-star-dict-refcount-key-")) ?? crash "a key lost its shape",
+	value_raw: |v| match v.first() {
+		Ok(size) if v.len() == size.to_u64() % 7 + 1 and v.all(|b| b == size) => size
+		_ => crash "a byte list lost its shape"
+	},
+}
+
+with_keys : DictProbe.Shape(Str, v) -> DictProbe.Shape(Str, v)
+with_keys = |shape| { ..shape, key: make_key, key_raw: bytelists.key_raw }
 
 step_gen : Fuzz.Generator(Step)
 step_gen = |state0| {
@@ -89,42 +110,45 @@ step_gen = |state0| {
 steps_gen : Fuzz.Generator(List(Step))
 steps_gen = Fuzz.list(step_gen, 300)
 
-Alias : { dict : Dict(Str, List(U8)), expected : List((Str, List(U8))) }
+Alias(v) : { dict : Dict(Str, v), expected : List((U16, U8)) }
 
 ## Force a real dereference of every aliased key and value. If a shared
 ## in-place write freed one of these, this is where it faults rather than
 ## silently comparing against released memory.
-touch : Str, List(U8) -> U64
-touch = |key, value|
-	Str.count_utf8_bytes(key) + List.fold(value, 0, |acc, byte| acc + U8.to_u64(byte))
+touch : DictProbe.Shape(Str, v), Str, v -> U64
+touch = |shape, key, value|
+	Str.count_utf8_bytes(key) + (shape.value_raw)(value).to_u64()
 
-check_aliases : List(Alias) -> {}
-check_aliases = |aliases| {
+check_aliases : DictProbe.Shape(Str, v), List(Alias(v)) -> {}
+	where [v.is_eq : v, v -> Bool]
+check_aliases = |shape, aliases| {
 	for alias in aliases {
 		if Dict.len(alias.dict) != List.len(alias.expected) {
-			crash "a retained Dict alias changed length after later inserts"
+			crash "a retained Dict alias (${shape.name}) changed length after later inserts"
 		}
-		for (k, v) in alias.expected {
+		for (n, size) in alias.expected {
+			k = (shape.key)(n)
+			v = (shape.value)(size)
 			match Dict.get(alias.dict, k) {
 				Ok(live) => {
 					if live != v {
-						crash "a retained Dict alias returned a different value for a key"
+						crash "a retained Dict alias (${shape.name}) returned a different value for a key"
 					}
 					# Dereference both payloads through the alias.
-					if touch(k, live) != touch(k, v) {
-						crash "a retained Dict alias's key/value bytes changed underneath it"
+					if touch(shape, k, live) != touch(shape, k, v) {
+						crash "a retained Dict alias's key/value bytes (${shape.name}) changed underneath it"
 					}
 				}
-				Err(_) => crash "a retained Dict alias lost a key after later inserts"
+				Err(_) => crash "a retained Dict alias (${shape.name}) lost a key after later inserts"
 			}
 		}
 	}
 	{}
 }
 
-State : { dict : Dict(Str, List(U8)), model : List((Str, List(U8))), aliases : List(Alias) }
+State(v) : { dict : Dict(Str, v), model : List((U16, U8)), aliases : List(Alias(v)) }
 
-model_put : List((Str, List(U8))), Str, List(U8) -> List((Str, List(U8)))
+model_put : List((U16, U8)), U16, U8 -> List((U16, U8))
 model_put = |model, key, value| {
 	without = List.drop_if(model, |(k, _)| k == key)
 	if List.len(without) == List.len(model) {
@@ -141,23 +165,20 @@ model_put = |model, key, value| {
 	}
 }
 
-apply : State, Step -> State
-apply = |state, step|
+apply : DictProbe.Shape(Str, v), State(v), Step -> State(v)
+apply = |shape, state, step|
 	match step {
 		Put(n, size) | Overwrite(n, size) => {
-			key = make_key(n)
-			value = make_value(n, size)
 			{
-				dict: Dict.insert(state.dict, key, value),
-				model: model_put(state.model, key, value),
+				dict: Dict.insert(state.dict, (shape.key)(n), (shape.value)(size)),
+				model: model_put(state.model, n, size),
 				aliases: state.aliases,
 			}
 		}
 		Drop(n) => {
-			key = make_key(n)
 			{
-				dict: Dict.remove(state.dict, key),
-				model: List.drop_if(state.model, |(k, _)| k == key),
+				dict: Dict.remove(state.dict, (shape.key)(n)),
+				model: List.drop_if(state.model, |(k, _)| k == n),
 				aliases: state.aliases,
 			}
 		}
@@ -184,102 +205,121 @@ apply = |state, step|
 		}
 	}
 
-assert_live : State -> {}
-assert_live = |state| {
+assert_live : DictProbe.Shape(Str, v), State(v) -> {}
+	where [v.is_eq : v, v -> Bool]
+assert_live = |shape, state| {
 	if Dict.len(state.dict) != List.len(state.model) {
-		crash "Dict.len disagreed with the reference model"
+		crash "Dict.len (${shape.name}) disagreed with the reference model"
 	}
 	if Dict.len(state.dict) != List.len(Dict.to_list(state.dict)) {
-		crash "Dict.to_list length disagreed with Dict.len"
+		crash "Dict.to_list length (${shape.name}) disagreed with Dict.len"
 	}
-	for (k, v) in state.model {
+	for (n, size) in state.model {
+		k = (shape.key)(n)
+		v = (shape.value)(size)
 		match Dict.get(state.dict, k) {
 			Ok(live) => {
 				if live != v {
-					crash "Dict.get returned a different value than the reference model"
+					crash "Dict.get (${shape.name}) returned a different value than the reference model"
 				}
-				if touch(k, live) != touch(k, v) {
-					crash "a live key/value's bytes did not survive"
+				if touch(shape, k, live) != touch(shape, k, v) {
+					crash "a live key/value's bytes (${shape.name}) did not survive"
 				}
 			}
-			Err(_) => crash "Dict.get lost a key that the reference model still holds"
+			Err(_) => crash "Dict.get (${shape.name}) lost a key that the reference model still holds"
 		}
 	}
 	{}
 }
 
-## A pre-sized unique overwrite must allocate nothing. A retained
-## snapshot must stay intact when the next insert changes the live value.
-check_alloc_invariants! : U64 => {}
-check_alloc_invariants! = |count| {
+shaped : DictProbe.Shape(Str, v), List((U16, U8)) -> List((Str, v))
+shaped = |shape, model| model.map(|(n, size)| ((shape.key)(n), (shape.value)(size)))
+
+## A pre-sized unique overwrite must allocate nothing and free exactly the
+## values it replaces. A retained snapshot must stay intact when the next
+## insert changes the live value. The live count returns to its baseline
+## once the statement's values drop.
+check_alloc_invariants! : DictProbe.Shape(Str, v), U64 => {}
+	where [v.is_eq : v, v -> Bool]
+check_alloc_invariants! = |shape, count| {
 	if count > 0 {
-		var $triples = []
-		var $ci = 0
-		while $ci < count {
-			n = U64.to_u16_wrap($ci)
-			$triples = List.concat($triples, [(make_key(n), make_value(n, 1), make_value(n, 2))])
-			$ci = $ci + 1
-		}
-
-		var $ad = Dict.with_capacity(count)
-		for (k, v1, _v2) in $triples {
-			$ad = Dict.insert($ad, k, v1)
-		}
-
-		measurement = Star.start_measure!("unique overwrites")
-		for (k, _v1, v2) in $triples {
-			$ad = Dict.insert($ad, k, v2)
-		}
-		if !DictProbe.no_traffic(measurement.finish!()) {
-			crash "a pre-sized overwrite allocated"
-		}
-		# Alias the dict, then confirm the next overwrite copies instead of
-		# mutating the shared backing store.
-		match List.first($triples) {
-			Ok((k, _v1, v2)) => {
-				alias = $ad
-				updated = v2.append(0)
-				$ad = Dict.insert($ad, k, updated)
-				if alias.get(k) != Ok(v2) or $ad.get(k) != Ok(updated) {
-					crash "the overwrite corrupted a retained value"
-				}
-			}
-			Err(_) => {}
-		}
+		raw = count.to_u8_wrap()
+		owned = DictProbe.owned!(|| (shape.value)(raw))
+		before = Star.live_alloc_count!()
+		unique_overwrites!(shape, count, owned)
+		DictProbe.settled!("unique overwrites", shape.name, before)
 	}
 	{}
 }
 
-test! : List(Step) => Fuzz.Outcome
-test! = |steps| {
-	if steps.len() > 300 {
-		return Fuzz.reject
+unique_overwrites! : DictProbe.Shape(Str, v), U64, U64 => {}
+	where [v.is_eq : v, v -> Bool]
+unique_overwrites! = |shape, count, owned| {
+	var $triples = []
+	var $ci = 0
+	while $ci < count {
+		n = U64.to_u16_wrap($ci)
+		$triples = List.concat($triples, [(make_key(n), 1.U8, (shape.value)(2))])
+		$ci = $ci + 1
 	}
+
+	var $ad = Dict.with_capacity(count)
+	for (k, v1, _v2) in $triples {
+		$ad = Dict.insert($ad, k, (shape.value)(v1))
+	}
+
+	measurement = Star.start_measure!("unique overwrites")
+	for (k, _v1, v2) in $triples {
+		$ad = Dict.insert($ad, k, v2)
+	}
+	stats = measurement.finish!()
+	match DictProbe.released(stats, count * owned) {
+		Exact => {}
+		reason => crash "a pre-sized overwrite (${shape.name}) ${Str.inspect(reason)}: ${Str.inspect(stats)}"
+	}
+	# Alias the dict, then confirm the next overwrite copies instead of
+	# mutating the shared backing store.
+	match List.first($triples) {
+		Ok((k, _v1, v2)) => {
+			alias = $ad
+			updated = (shape.value)(3)
+			$ad = Dict.insert($ad, k, updated)
+			if alias.get(k) != Ok(v2) or $ad.get(k) != Ok(updated) {
+				crash "the overwrite (${shape.name}) corrupted a retained value"
+			}
+		}
+		Err(_) => {}
+	}
+}
+
+run! : DictProbe.Shape(Str, v), List(Step) => {}
+	where [v.is_eq : v, v -> Bool]
+run! = |shape, steps| {
 	final = List.fold(
 		steps,
 		{ dict: Dict.empty(), model: [], aliases: [] },
 		|state, step| {
-			next = apply(state, step)
-			check_aliases(next.aliases)
+			next = apply(shape, state, step)
+			check_aliases(shape, next.aliases)
 			next
 		},
 	)
 
-	assert_live(final)
-	check_aliases(final.aliases)
+	assert_live(shape, final)
+	check_aliases(shape, final.aliases)
 
 	# Overwrite every live key while the retained aliases are still holding the
 	# previous values, then re-verify them. This is the sharpest form of the
 	# shared-backing decref: every write replaces a refcounted payload an alias
 	# still points at.
-	churned = List.fold(final.model, final.dict, |d, (k, v)| Dict.insert(d, k, List.concat(v, [0])))
-	extended = final.model.map(|(k, v)| (k, v.append(0)))
-	if DictProbe.inspect(churned, extended) != Valid {
-		crash "overwriting existing keys lost a key or kept a stale value"
+	churned = List.fold(final.model, final.dict, |d, (n, size)| Dict.insert(d, (shape.key)(n), (shape.value)(size.plus_wrap(1))))
+	extended = final.model.map(|(n, size)| (n, size.plus_wrap(1)))
+	if DictProbe.inspect(churned, shaped(shape, extended)) != Valid {
+		crash "overwriting existing keys (${shape.name}) lost a key or kept a stale value"
 	}
-	check_aliases(final.aliases)
+	check_aliases(shape, final.aliases)
 	if !final.model.is_empty() {
-		if DictProbe.inspect(final.dict, extended) != Value {
+		if DictProbe.inspect(final.dict, shaped(shape, extended)) != Value {
 			crash "ignored overwrites survived"
 		}
 		Star.mark!("mutant:ignored overwrite")
@@ -292,20 +332,32 @@ test! = |steps| {
 		{ dict: Dict.empty(), model: [], aliases: [] },
 		|state, step|
 			match step {
-				Drop(_) => { ..apply(state, step), dict: state.dict }
-				_ => apply(state, step)
+				Drop(_) => { ..apply(shape, state, step), dict: state.dict }
+				_ => apply(shape, state, step)
 			},
 	)
-	if DictProbe.inspect(kept.dict, final.model) != Valid {
+	if DictProbe.inspect(kept.dict, shaped(shape, final.model)) != Valid {
 		Star.mark!("mutant:ignored remove")
 	}
 
-	check_alloc_invariants!(U64.min(24, steps.len()))
-	DictProbe.check_growth!(steps.len())
-	DictProbe.check!(final.dict, final.model, |v| v.append(0))
+	check_alloc_invariants!(shape, U64.min(24, steps.len()))
+	DictProbe.check!(final.dict, shaped(shape, final.model), |v| (shape.value)((shape.value_raw)(v).plus_wrap(1)))
 	if !final.aliases.is_empty() {
 		Star.mark!("retained")
 	}
+	Star.mark!(shape.name)
+}
+
+test! : List(Step) => Fuzz.Outcome
+test! = |steps| {
+	if steps.len() > 300 {
+		return Fuzz.reject
+	}
+	run!(bytelists, steps)
+	run!(with_keys(DictProbe.strings), steps)
+	run!(with_keys(DictProbe.lists), steps)
+	run!(with_keys(DictProbe.nested), steps)
+	DictProbe.check_growth!(steps.len())
 	for step in steps {
 		match step {
 			Overwrite(_, _) => Star.mark!("replace")
@@ -331,7 +383,7 @@ property = Fuzz.target_with!({
 	generator: steps_gen,
 	test!,
 	show: Str.inspect,
-}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "replace", "remove", "release", "mutant:ignored overwrite", "mutant:ignored remove"]))
+}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "replace", "remove", "release", "byte lists", "strings", "lists", "nested", "mutant:ignored overwrite", "mutant:ignored remove"]))
 
 target = Star.suite([
 	property,

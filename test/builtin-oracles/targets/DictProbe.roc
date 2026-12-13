@@ -47,6 +47,89 @@ DictProbe :: {}.{
 		}
 	}
 
+	## Logically equal tables with different storage: plain numbers, heap
+	## strings, heap lists of heap strings, and dictionaries of heap lists.
+	## Every string is longer than the 23-byte small-string limit and encodes
+	## its raw number in its length, so decoding never parses and every
+	## payload is refcounted.
+	Shape(k, v) : { name : Str, key : U16 -> k, value : U8 -> v, key_raw : k -> U16, value_raw : v -> U8 }
+
+	text : Str, U64 -> Str
+	text = |letter, raw| letter.repeat(24 + raw)
+
+	untext : Str -> U64
+	untext = |s| s.count_utf8_bytes() - 24
+
+	numbers : Shape(U16, U8)
+	numbers = { name: "numbers", key: |r| r, value: |r| r, key_raw: |r| r, value_raw: |r| r }
+
+	strings : Shape(Str, Str)
+	strings = {
+		name: "strings",
+		key: |r| text("k", r.to_u64()),
+		value: |r| text("v", r.to_u64()),
+		key_raw: |s| untext(s).to_u16_wrap(),
+		value_raw: |s| untext(s).to_u8_wrap(),
+	}
+
+	lists : Shape(Str, List(Str))
+	lists = {
+		name: "lists",
+		key: |r| text("k", r.to_u64()),
+		value: |r| [text("v", r.to_u64()), text("w", r.to_u64())],
+		key_raw: |s| untext(s).to_u16_wrap(),
+		value_raw: |v| match v {
+			[a, b] if untext(a) == untext(b) => untext(a).to_u8_wrap()
+			_ => crash "a list value lost its shape"
+		},
+	}
+
+	nested : Shape(Str, Dict(Str, List(Str)))
+	nested = {
+		name: "nested",
+		key: |r| text("k", r.to_u64()),
+		value: |r| Dict.single(text("n", r.to_u64()), [text("i", r.to_u64())]),
+		key_raw: |s| untext(s).to_u16_wrap(),
+		value_raw: |d| match d.to_list() {
+			[(k, [i])] if untext(k) == untext(i) => untext(k).to_u8_wrap()
+			_ => crash "a nested value lost its shape"
+		},
+	}
+
+	## The live allocations one freshly built value owns. Build it from a
+	## runtime number, so that nothing is folded into static storage.
+	owned! : (() => a) => U64
+	owned! = |make| {
+		built = Star.measure!("owned", make)
+		built.stats.exit_live_allocs - built.stats.entry_live_allocs
+	}
+
+	## A statement whose values have all been dropped must leave the live
+	## count where it found it: a leak stays above, a double release below.
+	## The label and shape name are literals, and the message is built only
+	## on failure, so the check itself holds no allocation while it counts.
+	settled! : Str, Str, U64 => {}
+	settled! = |label, name, before| {
+		after = Star.live_alloc_count!()
+		if after != before {
+			crash "${label} (${name}) left ${after.to_str()} live allocations instead of ${before.to_str()}"
+		}
+	}
+
+	## In-place writes over a uniquely owned table: no allocator traffic, and
+	## the live count falls by exactly what the replaced entries owned.
+	released : Star.Stats, U64 -> [Exact, Allocated, Leaked, OverReleased]
+	released = |stats, freed|
+		if !no_traffic(stats) {
+			Allocated
+		} else if stats.exit_live_allocs + freed > stats.entry_live_allocs {
+			Leaked
+		} else if stats.exit_live_allocs + freed < stats.entry_live_allocs {
+			OverReleased
+		} else {
+			Exact
+		}
+
 	no_traffic : Star.Stats -> Bool
 	no_traffic = |stats| stats.allocs == 0 and stats.reallocs == 0 and stats.requested_bytes == 0
 
@@ -54,6 +137,15 @@ DictProbe :: {}.{
 	## insertion. One bulk allocation per table would be linear in n.
 	check_growth! : U64 => {}
 	check_growth! = |n| {
+		if n == 64 {
+			before = Star.live_alloc_count!()
+			retained_versions!(n)
+			settled!("retained versions", "numbers", before)
+		}
+	}
+
+	retained_versions! : U64 => {}
+	retained_versions! = |n| {
 		if n == 64 {
 			waste = Star.measure!(
 				"retained versions",

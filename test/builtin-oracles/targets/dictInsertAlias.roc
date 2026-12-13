@@ -18,7 +18,10 @@ import pf.Bench
 ##
 ## Keys are U16-wide and insert counts run into the hundreds so the table
 ## crosses several grow thresholds and builds long probe chains, which is
-## where in-place bucket shifting is most fragile.
+## where in-place bucket shifting is most fragile. The same steps run over
+## the four `DictProbe` storage shapes, from plain numbers to heap keys with
+## nested dictionary values, so every write also moves or releases
+## refcounted payloads.
 Step : [
 	Put(U16, U8),
 	Snapshot,
@@ -55,7 +58,7 @@ steps_gen : Fuzz.Generator(List(Step))
 steps_gen = Fuzz.list(step_gen, 400)
 
 ## An alias is a retained dict plus the sorted pair list it must still equal.
-Alias : { dict : Dict(U16, U8), expected : List((U16, U8)) }
+Alias(k, v) : { dict : Dict(k, v), expected : List((U16, U8)) }
 
 sort_pairs : List((U16, U8)) -> List((U16, U8))
 sort_pairs = |pairs|
@@ -71,25 +74,32 @@ sort_pairs = |pairs|
 			},
 	)
 
-check_aliases : List(Alias) -> {}
-check_aliases = |aliases| {
+raw_pairs : DictProbe.Shape(k, v), Dict(k, v) -> List((U16, U8))
+raw_pairs = |shape, dict| Dict.to_list(dict).map(|(k, v)| ((shape.key_raw)(k), (shape.value_raw)(v)))
+
+shaped : DictProbe.Shape(k, v), List((U16, U8)) -> List((k, v))
+shaped = |shape, pairs| pairs.map(|(k, v)| ((shape.key)(k), (shape.value)(v)))
+
+check_aliases : DictProbe.Shape(k, v), List(Alias(k, v)) -> {}
+	where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, v.is_eq : v, v -> Bool]
+check_aliases = |shape, aliases| {
 	for alias in aliases {
 		if Dict.len(alias.dict) != List.len(alias.expected) {
-			crash "a retained Dict alias changed length after later inserts"
+			crash "a retained Dict alias (${shape.name}) changed length after later inserts"
 		}
-		if sort_pairs(Dict.to_list(alias.dict)) != alias.expected {
-			crash "a retained Dict alias changed contents after later inserts"
+		if sort_pairs(raw_pairs(shape, alias.dict)) != alias.expected {
+			crash "a retained Dict alias (${shape.name}) changed contents after later inserts"
 		}
 		for (k, v) in alias.expected {
-			if Dict.get(alias.dict, k) != Ok(v) {
-				crash "a retained Dict alias lost a key after later inserts"
+			if Dict.get(alias.dict, (shape.key)(k)) != Ok((shape.value)(v)) {
+				crash "a retained Dict alias (${shape.name}) lost a key after later inserts"
 			}
 		}
 	}
 	{}
 }
 
-State : { dict : Dict(U16, U8), model : List((U16, U8)), aliases : List(Alias) }
+State(k, v) : { dict : Dict(k, v), model : List((U16, U8)), aliases : List(Alias(k, v)) }
 
 model_put : List((U16, U8)), U16, U8 -> List((U16, U8))
 model_put = |model, key, value| {
@@ -108,11 +118,12 @@ model_put = |model, key, value| {
 	}
 }
 
-apply : State, Step -> State
-apply = |state, step|
+apply : DictProbe.Shape(k, v), State(k, v), Step -> State(k, v)
+	where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher]
+apply = |shape, state, step|
 	match step {
 		Put(k, v) => {
-			dict: Dict.insert(state.dict, k, v),
+			dict: Dict.insert(state.dict, (shape.key)(k), (shape.value)(v)),
 			model: model_put(state.model, k, v),
 			aliases: state.aliases,
 		}
@@ -147,90 +158,115 @@ apply = |state, step|
 		}
 	}
 
-assert_live : State -> {}
-assert_live = |state| {
+assert_live : DictProbe.Shape(k, v), State(k, v) -> {}
+	where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, v.is_eq : v, v -> Bool]
+assert_live = |shape, state| {
 	if Dict.len(state.dict) != List.len(state.model) {
-		crash "Dict.len disagreed with the reference model"
+		crash "Dict.len (${shape.name}) disagreed with the reference model"
 	}
-	if sort_pairs(Dict.to_list(state.dict)) != sort_pairs(state.model) {
-		crash "Dict.to_list disagreed with the reference model"
+	if sort_pairs(raw_pairs(shape, state.dict)) != sort_pairs(state.model) {
+		crash "Dict.to_list (${shape.name}) disagreed with the reference model"
 	}
 	for (k, v) in state.model {
-		if Dict.get(state.dict, k) != Ok(v) {
-			crash "Dict.get lost a key that the reference model still holds"
+		if Dict.get(state.dict, (shape.key)(k)) != Ok((shape.value)(v)) {
+			crash "Dict.get (${shape.name}) lost a key that the reference model still holds"
 		}
 	}
 	if Dict.capacity(state.dict) < Dict.len(state.dict) {
-		crash "Dict.capacity reported less room than the dictionary's own length"
+		crash "Dict.capacity (${shape.name}) reported less room than the dictionary's own length"
 	}
 	{}
 }
 
-## A pre-sized unique overwrite must allocate nothing. A retained
-## snapshot must stay intact when the next insert changes the live value.
-check_alloc_invariants! : U64 => {}
-check_alloc_invariants! = |count| {
+## A pre-sized unique overwrite must allocate nothing and free exactly the
+## keys and values it replaces (insert stores the passed key, so a key built
+## separately replaces the stored one). A retained snapshot must stay intact when the next
+## insert changes the live value. Keys and values are built beforehand, and
+## the live count returns to its baseline once the statement's values drop.
+check_alloc_invariants! : DictProbe.Shape(k, v), U64 => {}
+	where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, v.is_eq : v, v -> Bool]
+check_alloc_invariants! = |shape, count| {
 	if count > 0 {
-		var $ad = Dict.with_capacity(count)
-		var $ai = 0
-		while $ai < count {
-			$ad = Dict.insert($ad, U64.to_u16_wrap($ai), U64.to_u8_wrap($ai))
-			$ai = $ai + 1
-		}
-
-		measurement = Star.start_measure!("unique overwrites")
-		var $bi = 0
-		while $bi < count {
-			$ad = Dict.insert($ad, U64.to_u16_wrap($bi), U64.to_u8_wrap($bi + 1))
-			$bi = $bi + 1
-		}
-		if !DictProbe.no_traffic(measurement.finish!()) {
-			crash "a pre-sized overwrite allocated"
-		}
-		# Alias the dict, then confirm the next insert copies instead of
-		# mutating the shared backing store.
-		alias = $ad
-		$ad = Dict.insert($ad, 0.U16, 255)
-		if alias.get(0.U16) != Ok(1) or $ad.get(0.U16) != Ok(255) {
-			crash "the overwrite corrupted a retained value"
-		}
+		raw = count.to_u8_wrap()
+		owned = DictProbe.owned!(|| (shape.value)(raw)) + DictProbe.owned!(|| (shape.key)(count.to_u16_wrap()))
+		before = Star.live_alloc_count!()
+		unique_overwrites!(shape, count, owned)
+		DictProbe.settled!("unique overwrites", shape.name, before)
 	}
 	{}
+}
+
+unique_overwrites! : DictProbe.Shape(k, v), U64, U64 => {}
+	where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, v.is_eq : v, v -> Bool]
+unique_overwrites! = |shape, count, owned| {
+	raws = List.from_iter((0.U64).until(count).iter())
+	keys = raws.map(|i| (shape.key)(i.to_u16_wrap()))
+	news = raws.map(|i| (shape.value)((i + 1).to_u8_wrap()))
+	var $ad = Dict.with_capacity(count)
+	for i in raws {
+		$ad = Dict.insert($ad, (shape.key)(i.to_u16_wrap()), (shape.value)(i.to_u8_wrap()))
+	}
+
+	measurement = Star.start_measure!("unique overwrites")
+	var $bi = 0
+	while $bi < count {
+		k = keys.get($bi) ?? crash "missing key"
+		v = news.get($bi) ?? crash "missing value"
+		$ad = Dict.insert($ad, k, v)
+		$bi = $bi + 1
+	}
+	stats = measurement.finish!()
+	match DictProbe.released(stats, count * owned) {
+		Exact => {}
+		reason => crash "a pre-sized overwrite (${shape.name}) ${Str.inspect(reason)}: ${Str.inspect(stats)}"
+	}
+	# Reading the prepared lists here keeps them alive past the region, so
+	# the region frees only the replaced keys and values the table owned.
+	for i in (0.U64).until(count) {
+		if $ad.get(keys.get(i) ?? crash "missing key") != Ok(news.get(i) ?? crash "missing value") {
+			crash "a pre-sized overwrite (${shape.name}) stored the wrong value"
+		}
+	}
+	# Alias the dict, then confirm the next insert copies instead of
+	# mutating the shared backing store.
+	alias = $ad
+	$ad = Dict.insert($ad, (shape.key)(0), (shape.value)(255))
+	if alias.get((shape.key)(0)) != Ok((shape.value)(1)) or $ad.get((shape.key)(0)) != Ok((shape.value)(255)) {
+		crash "the overwrite (${shape.name}) corrupted a retained value"
+	}
+	if keys.len() != news.len() {
+		crash "the prepared lists changed length"
+	}
 }
 
 Input : { initial : U16, ops : List(Step) }
 
-test! : Input => Fuzz.Outcome
-test! = |{ initial, ops }| {
-	if initial > 256 or ops.len() > 400 {
-		return Fuzz.reject
-	}
-	# A typed count keeps the growth example compact. Build a table at
-	# runtime, then interleave generated snapshots, writes and reserves.
-	steps = List.repeat(0.U8, initial.to_u64()).map_with_index(|_, i| Put(i.to_u16_wrap(), i.to_u8_wrap())).concat(ops)
+run! : DictProbe.Shape(k, v), List(Step) => {}
+	where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, v.is_eq : v, v -> Bool]
+run! = |shape, steps| {
 	final = List.fold(
 		steps,
 		{ dict: Dict.empty(), model: [], aliases: [] },
 		|state, step| {
-			next = apply(state, step)
-			check_aliases(next.aliases)
+			next = apply(shape, state, step)
+			check_aliases(shape, next.aliases)
 			next
 		},
 	)
 
-	assert_live(final)
-	check_aliases(final.aliases)
+	assert_live(shape, final)
+	check_aliases(shape, final.aliases)
 
 	# One last stress: insert every model key again into a dict that is still
 	# aliased by the retained snapshots, then re-verify every alias.
-	reinserted = List.fold(final.model, final.dict, |d, (k, v)| Dict.insert(d, k, v.plus_wrap(1)))
+	reinserted = List.fold(final.model, final.dict, |d, (k, v)| Dict.insert(d, (shape.key)(k), (shape.value)(v.plus_wrap(1))))
 	bumped = final.model.map(|(k, v)| (k, v.plus_wrap(1)))
-	if DictProbe.inspect(reinserted, bumped) != Valid {
-		crash "re-inserting existing keys lost a key or kept a stale value"
+	if DictProbe.inspect(reinserted, shaped(shape, bumped)) != Valid {
+		crash "re-inserting existing keys (${shape.name}) lost a key or kept a stale value"
 	}
-	check_aliases(final.aliases)
+	check_aliases(shape, final.aliases)
 	if !final.model.is_empty() {
-		if DictProbe.inspect(final.dict, bumped) != Value {
+		if DictProbe.inspect(final.dict, shaped(shape, bumped)) != Value {
 			crash "ignored re-inserts survived"
 		}
 		Star.mark!("mutant:ignored reinsert")
@@ -242,26 +278,41 @@ test! = |{ initial, ops }| {
 		steps,
 		{ dict: Dict.empty(), model: [], aliases: [] },
 		|state, step| {
-			next = apply(state, step)
+			next = apply(shape, state, step)
 			match (step, state.model.first()) {
-				(Reserve(_), Ok((k, _))) => { ..next, dict: Dict.remove(next.dict, k) }
+				(Reserve(_), Ok((k, _))) => { ..next, dict: Dict.remove(next.dict, (shape.key)(k)) }
 				_ => next
 			}
 		},
 	)
-	if DictProbe.inspect(lossy.dict, final.model) != Valid {
+	if DictProbe.inspect(lossy.dict, shaped(shape, final.model)) != Valid {
 		Star.mark!("mutant:reserve lost entry")
 	}
 
-	check_alloc_invariants!(U64.min(64, steps.len()))
-	DictProbe.check_growth!(steps.len())
-	DictProbe.check!(final.dict, final.model, |v| v.plus_wrap(1))
+	check_alloc_invariants!(shape, U64.min(64, steps.len()))
+	DictProbe.check!(final.dict, shaped(shape, final.model), |v| (shape.value)((shape.value_raw)(v).plus_wrap(1)))
 	if !final.aliases.is_empty() {
 		Star.mark!("retained")
 	}
 	if final.model.len() > 128 {
 		Star.mark!("growth")
 	}
+	Star.mark!(shape.name)
+}
+
+test! : Input => Fuzz.Outcome
+test! = |{ initial, ops }| {
+	if initial > 256 or ops.len() > 400 {
+		return Fuzz.reject
+	}
+	# A typed count keeps the growth example compact. Build a table at
+	# runtime, then interleave generated snapshots, writes and reserves.
+	steps = List.repeat(0.U8, initial.to_u64()).map_with_index(|_, i| Put(i.to_u16_wrap(), i.to_u8_wrap())).concat(ops)
+	run!(DictProbe.numbers, steps)
+	run!(DictProbe.strings, steps)
+	run!(DictProbe.lists, steps)
+	run!(DictProbe.nested, steps)
+	DictProbe.check_growth!(steps.len())
 	for step in steps {
 		match step {
 			Reserve(_) => Star.mark!("reserve")
@@ -288,7 +339,7 @@ property = Fuzz.target_with!({
 	generator: { initial: Fuzz.u16_in(0, 256), ops: steps_gen }.Fuzz,
 	test!,
 	show: Str.inspect,
-}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "growth", "reserve", "release", "mutant:ignored reinsert", "mutant:reserve lost entry"]))
+}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "growth", "reserve", "release", "numbers", "strings", "lists", "nested", "mutant:ignored reinsert", "mutant:reserve lost entry"]))
 
 target = Star.suite([
 	property,

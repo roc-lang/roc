@@ -170,3 +170,6 @@ heJsonScalars targets/hashenc/heJsonScalars.roc 2d302e3565330a5c7530303166
 heHttpHeader targets/hashenc/heHttpHeader.roc 486f73743a206578616d706c650d0a
 heCodecDispatch targets/hashenc/heCodecDispatch.roc 75383a3235350a737472
 heFieldNames targets/hashenc/heFieldNames.roc 616c7068613d34320a63
+elemsDictApi targets/elems/dictApi.roc 0001020304050607080910111213141516171819202122232425262728293031
+elemsDictHash targets/elems/dictHash.roc 1f00ff0710ab0213
+elemsDictCapacity targets/elems/dictCapacity.roc 0500060d0102

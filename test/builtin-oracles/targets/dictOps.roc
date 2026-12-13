@@ -10,7 +10,10 @@ import pf.Bench
 ## operations is decoded from the fuzzer bytes and applied to both a real
 ## `Dict` and a reference model -- an insertion-order, last-write-wins
 ## `List((U8, U8))` maintained entirely in this file. After every operation
-## the two are checked for agreement.
+## the two are checked for agreement. The same sequence runs over four
+## storage shapes from `DictProbe`: plain bytes, heap string keys with heap
+## string values, heap list values, and nested dictionary values, so every
+## write, overwrite and removal also moves or releases refcounted payloads.
 ##
 ## The `Snapshot` op additionally retains an older copy of the dict, so the
 ## operations that follow it run against a *shared* backing store. `Dict.insert`
@@ -162,58 +165,75 @@ sort_pairs = |pairs|
 			},
 	)
 
-assert_agree : Dict(U8, U8), List((U8, U8)) -> {}
-assert_agree = |dict, model| {
+## The same operation sequence runs over plain bytes, heap string keys with
+## heap string values, heap list values, and nested dictionary values.
+key_of : DictProbe.Shape(k, v), U8 -> k
+key_of = |shape, raw| (shape.key)(raw.to_u16())
+
+raw_pair : DictProbe.Shape(k, v), (k, v) -> (U8, U8)
+raw_pair = |shape, (k, v)| ((shape.key_raw)(k).to_u8_wrap(), (shape.value_raw)(v))
+
+shaped : DictProbe.Shape(k, v), List((U8, U8)) -> List((k, v))
+shaped = |shape, pairs| pairs.map(|(k, v)| (key_of(shape, k), (shape.value)(v)))
+
+assert_agree : DictProbe.Shape(k, v), Dict(k, v), List((U8, U8)) -> {}
+	where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, v.is_eq : v, v -> Bool]
+assert_agree = |shape, dict, model| {
 	if Dict.len(dict) != List.len(model) {
-		crash "Dict.len disagreed with the reference model"
+		crash "Dict.len (${shape.name}) disagreed with the reference model"
 	}
 	if Dict.is_empty(dict) != List.is_empty(model) {
-		crash "Dict.is_empty disagreed with the reference model"
+		crash "Dict.is_empty (${shape.name}) disagreed with the reference model"
 	}
-	if sort_pairs(Dict.to_list(dict)) != sort_pairs(model) {
-		crash "Dict.to_list disagreed with the reference model"
+	if sort_pairs(Dict.to_list(dict).map(|pair| raw_pair(shape, pair))) != sort_pairs(model) {
+		crash "Dict.to_list (${shape.name}) disagreed with the reference model"
 	}
 
 	var $key = 0
 	while $key <= 63 {
-		k = U64.to_u8_wrap($key)
-		if Dict.contains(dict, k) != model_contains(model, k) {
-			crash "Dict.contains disagreed with the reference model"
+		raw = U64.to_u8_wrap($key)
+		k = key_of(shape, raw)
+		if Dict.contains(dict, k) != model_contains(model, raw) {
+			crash "Dict.contains (${shape.name}) disagreed with the reference model"
 		}
-		if Dict.get(dict, k) != model_get(model, k) {
-			crash "Dict.get disagreed with the reference model"
+		got = match Dict.get(dict, k) {
+			Ok(v) => Ok((shape.value_raw)(v))
+			Err(KeyNotFound) => Err(KeyNotFound)
+		}
+		if got != model_get(model, raw) {
+			crash "Dict.get (${shape.name}) disagreed with the reference model"
 		}
 		if Dict.subscript(dict, k) != Dict.get(dict, k) {
-			crash "Dict.subscript disagreed with Dict.get"
+			crash "Dict.subscript (${shape.name}) disagreed with Dict.get"
 		}
 		$key = $key + 1
 	}
 
-	fold_sum = Dict.fold(dict, 0.U8, |acc, _k, v| acc.plus_wrap(v))
-	fold_until_sum = Dict.fold_until(dict, 0.U8, |acc, _k, v| Continue(acc.plus_wrap(v)))
+	fold_sum = Dict.fold(dict, 0.U8, |acc, _k, v| acc.plus_wrap((shape.value_raw)(v)))
+	fold_until_sum = Dict.fold_until(dict, 0.U8, |acc, _k, v| Continue(acc.plus_wrap((shape.value_raw)(v))))
 	if fold_sum != fold_until_sum {
-		crash "Dict.fold and Dict.fold_until (never breaking) disagreed"
+		crash "Dict.fold and Dict.fold_until (never breaking) (${shape.name}) disagreed"
 	}
 	if Dict.fold_until(dict, 0.U64, break_halfway(Dict.len(dict))) != expected_break(Dict.len(dict)) {
-		crash "Dict.fold_until did not stop at its first Break"
+		crash "Dict.fold_until (${shape.name}) did not stop at its first Break"
 	}
 
 	rebuilt = Dict.from_list(Dict.to_list(dict))
 	if !Dict.is_eq(dict, rebuilt) {
-		crash "Dict.is_eq was not reflexive against a structurally rebuilt copy"
+		crash "Dict.is_eq (${shape.name}) was not reflexive against a structurally rebuilt copy"
 	}
 	match model.first() {
 		Ok((k, v)) => {
 			# Same length, one different value or one different key.
-			if Dict.is_eq(dict, rebuilt.insert(k, v.plus_wrap(1))) or Dict.is_eq(dict, rebuilt.remove(k).insert(64, v)) {
-				crash "Dict.is_eq accepted a dictionary with a different entry"
+			if Dict.is_eq(dict, rebuilt.insert(key_of(shape, k), (shape.value)(v.plus_wrap(1)))) or Dict.is_eq(dict, rebuilt.remove(key_of(shape, k)).insert(key_of(shape, 64), (shape.value)(v))) {
+				crash "Dict.is_eq (${shape.name}) accepted a dictionary with a different entry"
 			}
 		}
 		Err(_) => {}
 	}
 
 	if Dict.capacity(dict) < Dict.len(dict) {
-		crash "Dict.capacity reported less room than the dictionary's own length"
+		crash "Dict.capacity (${shape.name}) reported less room than the dictionary's own length"
 	}
 
 	{}
@@ -221,70 +241,72 @@ assert_agree = |dict, model| {
 
 ## Count visited entries and break, with a distinct result, once half have
 ## been seen. Ignoring the Break would keep counting past it.
-break_halfway : U64 -> (U64, U8, U8 -> [Continue(U64), Break(U64)])
-break_halfway = |len| |n, _k, _v| if n == len // 2 Break(n + 1000) else Continue(n + 1)
+break_halfway : U64 -> (U64, k, v -> [Continue(U64), Break(U64)])
+break_halfway = |len| |n, _k, _v| if (n == len // 2) Break(n + 1000) else Continue(n + 1)
 
 expected_break : U64 -> U64
-expected_break = |len| if len == 0 0 else len // 2 + 1000
+expected_break = |len| if (len == 0) 0 else len // 2 + 1000
 
-Snapshot_ : { dict : Dict(U8, U8), expected : List((U8, U8)) }
+Snapshot_(k, v) : { dict : Dict(k, v), expected : List((U8, U8)) }
 
 ## Re-check every retained copy of the dict. These were captured before later
 ## mutations ran, so any drift means an operation wrote through a shared
 ## backing store instead of copying it.
-assert_snapshots : List(Snapshot_) -> {}
-assert_snapshots = |snapshots| {
+assert_snapshots : DictProbe.Shape(k, v), List(Snapshot_(k, v)) -> {}
+	where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, v.is_eq : v, v -> Bool]
+assert_snapshots = |shape, snapshots| {
 	for snapshot in snapshots {
 		if Dict.len(snapshot.dict) != List.len(snapshot.expected) {
-			crash "a retained Dict snapshot changed length after later operations"
+			crash "a retained Dict snapshot (${shape.name}) changed length after later operations"
 		}
-		if sort_pairs(Dict.to_list(snapshot.dict)) != snapshot.expected {
-			crash "a retained Dict snapshot changed contents after later operations"
+		if sort_pairs(Dict.to_list(snapshot.dict).map(|pair| raw_pair(shape, pair))) != snapshot.expected {
+			crash "a retained Dict snapshot (${shape.name}) changed contents after later operations"
 		}
 		for (k, v) in snapshot.expected {
-			if Dict.get(snapshot.dict, k) != Ok(v) {
-				crash "a retained Dict snapshot lost a key after later operations"
+			if Dict.get(snapshot.dict, key_of(shape, k)) != Ok((shape.value)(v)) {
+				crash "a retained Dict snapshot (${shape.name}) lost a key after later operations"
 			}
 		}
 	}
 	{}
 }
 
-State : { dict : Dict(U8, U8), model : List((U8, U8)), snapshots : List(Snapshot_) }
+State(k, v) : { dict : Dict(k, v), model : List((U8, U8)), snapshots : List(Snapshot_(k, v)) }
 
-apply_op : State, Op -> State
-apply_op = |state, op|
+apply_op : DictProbe.Shape(k, v), State(k, v), Op -> State(k, v)
+	where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, v.is_eq : v, v -> Bool]
+apply_op = |shape, state, op|
 	match op {
-		Insert(k, v) => { dict: Dict.insert(state.dict, k, v), model: model_insert(state.model, k, v), snapshots: state.snapshots }
-		Remove(k) => { dict: Dict.remove(state.dict, k), model: model_remove(state.model, k), snapshots: state.snapshots }
+		Insert(k, v) => { dict: Dict.insert(state.dict, key_of(shape, k), (shape.value)(v)), model: model_insert(state.model, k, v), snapshots: state.snapshots }
+		Remove(k) => { dict: Dict.remove(state.dict, key_of(shape, k)), model: model_remove(state.model, k), snapshots: state.snapshots }
 		Clear => { dict: Dict.clear(state.dict), model: [], snapshots: state.snapshots }
 		KeepIfGe(t) => {
-			dict: Dict.keep_if(state.dict, |(_, v)| v >= t),
+			dict: Dict.keep_if(state.dict, |(_, v)| (shape.value_raw)(v) >= t),
 			model: List.keep_if(state.model, |(_, v)| v >= t),
 			snapshots: state.snapshots,
 		}
 		DropIfGe(t) => {
-			dict: Dict.drop_if(state.dict, |(_, v)| v >= t),
+			dict: Dict.drop_if(state.dict, |(_, v)| (shape.value_raw)(v) >= t),
 			model: List.drop_if(state.model, |(_, v)| v >= t),
 			snapshots: state.snapshots,
 		}
 		MapAddWrap(c) => {
-			dict: Dict.map(state.dict, |_k, v| v.plus_wrap(c)),
+			dict: Dict.map(state.dict, |_k, v| (shape.value)((shape.value_raw)(v).plus_wrap(c))),
 			model: List.map(state.model, |(k, v)| (k, v.plus_wrap(c))),
 			snapshots: state.snapshots,
 		}
 		InsertAll(pairs) => {
-			dict: Dict.insert_all(state.dict, Dict.from_list(pairs)),
+			dict: Dict.insert_all(state.dict, Dict.from_list(shaped(shape, pairs))),
 			model: model_insert_all(state.model, pairs),
 			snapshots: state.snapshots,
 		}
 		RemoveAllKeys(keys) => {
-			dict: Dict.remove_all(state.dict, Dict.from_list(List.map(keys, |k| (k, 0)))),
+			dict: Dict.remove_all(state.dict, Dict.from_list(List.map(keys, |k| (key_of(shape, k), 0)))),
 			model: model_remove_all_keys(state.model, keys),
 			snapshots: state.snapshots,
 		}
 		KeepSharedWith(pairs) => {
-			dict: Dict.keep_shared(state.dict, Dict.from_list(pairs)),
+			dict: Dict.keep_shared(state.dict, Dict.from_list(shaped(shape, pairs))),
 			model: model_keep_shared(state.model, pairs),
 			snapshots: state.snapshots,
 		}
@@ -310,36 +332,124 @@ apply_op = |state, op|
 		}
 	}
 
-## A pre-sized unique overwrite must allocate nothing. A retained
-## snapshot must stay intact when the next insert changes the live value.
-check_alloc_invariants! : U64 => {}
-check_alloc_invariants! = |count| {
+## A pre-sized unique overwrite must allocate nothing and free exactly the
+## keys and values it replaces (insert stores the passed key, so a key built
+## separately replaces the stored one). A retained snapshot must stay intact when the next
+## insert changes the live value. Keys and values are built beforehand, and
+## the live count returns to its baseline once the statement's values drop.
+check_alloc_invariants! : DictProbe.Shape(k, v), U64 => {}
+	where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, v.is_eq : v, v -> Bool]
+check_alloc_invariants! = |shape, count| {
 	if count > 0 {
-		var $ad = Dict.with_capacity(count)
-		var $ai = 0
-		while $ai < count {
-			$ad = Dict.insert($ad, U64.to_u8_wrap($ai), U64.to_u8_wrap($ai))
-			$ai = $ai + 1
-		}
-
-		measurement = Star.start_measure!("unique overwrites")
-		var $bi = 0
-		while $bi < count {
-			$ad = Dict.insert($ad, U64.to_u8_wrap($bi), U64.to_u8_wrap($bi + 1))
-			$bi = $bi + 1
-		}
-		if !DictProbe.no_traffic(measurement.finish!()) {
-			crash "a pre-sized overwrite allocated"
-		}
-		# Alias the dict, then confirm the next insert copies instead of
-		# mutating the shared backing store.
-		alias = $ad
-		$ad = Dict.insert($ad, 0.U8, 255)
-		if alias.get(0.U8) != Ok(1) or $ad.get(0.U8) != Ok(255) {
-			crash "the overwrite corrupted a retained value"
-		}
+		raw = count.to_u8_wrap()
+		owned = DictProbe.owned!(|| (shape.value)(raw)) + DictProbe.owned!(|| key_of(shape, raw))
+		before = Star.live_alloc_count!()
+		unique_overwrites!(shape, count, owned)
+		DictProbe.settled!("unique overwrites", shape.name, before)
 	}
 	{}
+}
+
+unique_overwrites! : DictProbe.Shape(k, v), U64, U64 => {}
+	where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, v.is_eq : v, v -> Bool]
+unique_overwrites! = |shape, count, owned| {
+	raws = List.from_iter((0.U64).until(count).iter()).map(U64.to_u8_wrap)
+	keys = raws.map(|r| key_of(shape, r))
+	news = raws.map(|r| (shape.value)(r.plus_wrap(1)))
+	var $ad = Dict.with_capacity(count)
+	for r in raws {
+		$ad = Dict.insert($ad, key_of(shape, r), (shape.value)(r))
+	}
+
+	measurement = Star.start_measure!("unique overwrites")
+	var $bi = 0
+	while $bi < count {
+		k = keys.get($bi) ?? crash "missing key"
+		v = news.get($bi) ?? crash "missing value"
+		$ad = Dict.insert($ad, k, v)
+		$bi = $bi + 1
+	}
+	stats = measurement.finish!()
+	match DictProbe.released(stats, count * owned) {
+		Exact => {}
+		reason => crash "a pre-sized overwrite (${shape.name}) ${Str.inspect(reason)}: ${Str.inspect(stats)}"
+	}
+	# Reading the prepared lists here keeps them alive past the region, so
+	# the region frees only the replaced keys and values the table owned.
+	for i in (0.U64).until(count) {
+		if $ad.get(keys.get(i) ?? crash "missing key") != Ok(news.get(i) ?? crash "missing value") {
+			crash "a pre-sized overwrite (${shape.name}) stored the wrong value"
+		}
+	}
+	# Alias the dict, then confirm the next insert copies instead of
+	# mutating the shared backing store.
+	alias = $ad
+	$ad = Dict.insert($ad, key_of(shape, 0), (shape.value)(255))
+	if alias.get(key_of(shape, 0)) != Ok((shape.value)(1)) or $ad.get(key_of(shape, 0)) != Ok((shape.value)(255)) {
+		crash "the overwrite (${shape.name}) corrupted a retained value"
+	}
+	if keys.len() != news.len() {
+		crash "the prepared lists changed length"
+	}
+}
+
+run! : DictProbe.Shape(k, v), List(Op) => {}
+	where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, v.is_eq : v, v -> Bool]
+run! = |shape, ops| {
+	final = List.fold(
+		ops,
+		{ dict: Dict.empty(), model: [], snapshots: [] },
+		|state, op| {
+			next = apply_op(shape, state, op)
+			assert_agree(shape, next.dict, next.model)
+			assert_snapshots(shape, next.snapshots)
+			match op {
+				Reserve(extra) => {
+					if Dict.capacity(next.dict) < Dict.len(next.dict) + extra.to_u64() {
+						crash "Dict.reserve (${shape.name}) left less room than it was asked for"
+					}
+				}
+				_ => {}
+			}
+			next
+		},
+	)
+
+	assert_agree(shape, final.dict, final.model)
+	assert_snapshots(shape, final.snapshots)
+
+	check_alloc_invariants!(shape, U64.min(64, ops.len()))
+	DictProbe.check!(final.dict, shaped(shape, final.model), |v| (shape.value)((shape.value_raw)(v).plus_wrap(1)))
+	len = Dict.len(final.dict)
+	# A fold that ignores Break keeps counting after the halfway entry.
+	if len >= 2 {
+		ignored = Dict.fold(
+			final.dict,
+			0.U64,
+			|n, k, v| match break_halfway(len)(n, k, v) {
+				Continue(next) | Break(next) => next
+			},
+		)
+		if ignored == expected_break(len) {
+			crash "an ignored Break survived"
+		}
+		Star.mark!("mutant:ignored break")
+	}
+	match final.model.first() {
+		Ok((k, v)) => {
+			# A comparison of lengths alone would call these equal.
+			changed = final.dict.insert(key_of(shape, k), (shape.value)(v.plus_wrap(1)))
+			if Dict.len(changed) != len or Dict.is_eq(final.dict, changed) {
+				crash "a length-only equality survived"
+			}
+			Star.mark!("mutant:length-only equality")
+		}
+		Err(_) => {}
+	}
+	if !final.snapshots.is_empty() {
+		Star.mark!("retained")
+	}
+	Star.mark!(shape.name)
 }
 
 test! : List(Op) => Fuzz.Outcome
@@ -354,53 +464,11 @@ test! = |ops| {
 			_ => {}
 		}
 	}
-	final = List.fold(
-		ops,
-		{ dict: Dict.empty(), model: [], snapshots: [] },
-		|state, op| {
-			next = apply_op(state, op)
-			assert_agree(next.dict, next.model)
-			assert_snapshots(next.snapshots)
-			match op {
-				Reserve(extra) => {
-					if Dict.capacity(next.dict) < Dict.len(next.dict) + extra.to_u64() {
-						crash "Dict.reserve left less room than it was asked for"
-					}
-				}
-				_ => {}
-			}
-			next
-		},
-	)
-
-	assert_agree(final.dict, final.model)
-	assert_snapshots(final.snapshots)
-
-	check_alloc_invariants!(U64.min(64, ops.len()))
+	run!(DictProbe.numbers, ops)
+	run!(DictProbe.strings, ops)
+	run!(DictProbe.lists, ops)
+	run!(DictProbe.nested, ops)
 	DictProbe.check_growth!(ops.len() * 2)
-	DictProbe.check!(final.dict, final.model, |v| v.plus_wrap(1))
-	len = Dict.len(final.dict)
-	# A fold that ignores Break keeps counting after the halfway entry.
-	if len >= 2 {
-		ignored = Dict.fold(final.dict, 0.U64, |n, k, v| match break_halfway(len)(n, k, v) {
-			Continue(next) | Break(next) => next
-		})
-		if ignored == expected_break(len) {
-			crash "an ignored Break survived"
-		}
-		Star.mark!("mutant:ignored break")
-	}
-	match final.model.first() {
-		Ok((k, v)) => {
-			# A comparison of lengths alone would call these equal.
-			changed = final.dict.insert(k, v.plus_wrap(1))
-			if Dict.len(changed) != len or Dict.is_eq(final.dict, changed) {
-				crash "a length-only equality survived"
-			}
-			Star.mark!("mutant:length-only equality")
-		}
-		Err(_) => {}
-	}
 	# Replay each operation against the state it started from.
 	var $before = { dict: Dict.empty(), model: [], snapshots: [] }
 	for op in ops {
@@ -422,10 +490,7 @@ test! = |ops| {
 		if $before.model.any(|(k, _)| k == 63) {
 			Star.mark!("highest key")
 		}
-		$before = { ..apply_op($before, op), snapshots: [] }
-	}
-	if !final.snapshots.is_empty() {
-		Star.mark!("retained")
+		$before = { ..apply_op(DictProbe.numbers, $before, op), snapshots: [] }
 	}
 	for op in ops {
 		match op {
