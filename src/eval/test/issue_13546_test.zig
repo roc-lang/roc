@@ -60,7 +60,7 @@ const expect_sites_per_module: usize = 256;
 
 /// Bytes `runUnitImageBoolRootModules` requests for `module_count` modules of
 /// one passing root each, run on `worker_count` workers.
-fn requestedBytes(module_count: usize, worker_count: usize) !usize {
+fn requestedBytes(module_count: usize, worker_count: usize) (Inspected.Error || error{ TestExpectedEqual, TestUnexpectedResult })!usize {
     var counting = CountingAllocator{ .child = std.testing.allocator };
     const gpa = counting.allocator();
 

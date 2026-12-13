@@ -8685,7 +8685,7 @@ test "module owners resolve a lowered program's module ids to their finalized mo
 
 /// Module identities `ModuleOwners.init` examines for `count` modules that a
 /// lowering carries and this finalization completes.
-fn ownerProbes(count: usize) !usize {
+fn ownerProbes(count: usize) (Allocator.Error || error{TestExpectedEqual})!usize {
     const allocator = std.testing.allocator;
     const keys = try allocator.alloc(checked.ModuleId, count);
     defer allocator.free(keys);
@@ -8717,7 +8717,7 @@ test "module owners examine each module identity a constant number of times" {
 }
 
 /// Roots `ModuleEvaluations.init` examines for `count` modules of one root each.
-fn evaluationRootVisits(count: usize) !usize {
+fn evaluationRootVisits(count: usize) (FinalizeError || error{TestExpectedEqual})!usize {
     const allocator = std.testing.allocator;
     const modules = try allocator.alloc(ProgramModule, count);
     defer allocator.free(modules); // init uses only their positions
