@@ -7750,6 +7750,35 @@ const core_tests = [_]TestCase{
         .expected = .{ .inspect_str = "(True, True, True, True, True, True, True, True, True, True, True, True, True)" },
     },
     .{
+        // Flooring a quotient that was first truncated toward zero to 18
+        // places loses a negative fraction lying beyond the 18th place.
+        .name = "inspect: Dec.div_floor_by floors the exact quotient",
+        .source =
+        \\{
+        \\    (
+        \\        Dec.div_floor_by(Dec.from_attos(-20_000_000_000_000_000_001), 10.0) == -3.0,
+        \\        Dec.div_floor_by(Dec.from_attos(20_000_000_000_000_000_001), -10.0) == -3.0,
+        \\        Dec.div_floor_by(Dec.from_attos(-1), 3.0) == -1.0,
+        \\        Dec.div_floor_by(Dec.from_attos(-1), Dec.from_attos(-3)) == 0.0,
+        \\        Dec.div_floor_by(Dec.from_attos(20_000_000_000_000_000_001), 10.0) == 2.0,
+        \\        Dec.div_floor_by(Dec.lowest, 2.0) == -85070591730234615866.0,
+        \\        Dec.div_floor_by(Dec.from_attos(-100_000_000_000_000_000_000), Dec.from_attos(-1)) == 100_000_000_000_000_000_000.0,
+        \\    )
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(True, True, True, True, True, True, True)" },
+    },
+    .{
+        .name = "inspect: Dec.div_floor_by by zero crashes",
+        .source = "Dec.div_floor_by(1.0, 0.0)",
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "inspect: Dec.div_floor_by crashes when the floor does not fit",
+        .source = "Dec.div_floor_by(Dec.lowest, Dec.from_attos(-1))",
+        .expected = .{ .crash = {} },
+    },
+    .{
         .name = "inspect: try APIs unify with open error rows",
         .source =
         \\{
