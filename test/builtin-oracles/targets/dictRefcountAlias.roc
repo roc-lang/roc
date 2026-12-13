@@ -2,11 +2,12 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 
 import pf.Fuzz
 import pf.Star
-import pf.Arbitrary
+import DictProbe
+import pf.Bench
 
 ## Persistence checker for `Dict.insert` with *refcounted* keys and values.
 ##
-## `tests/targets/builtins/dictInsertAlias.roc` covers the same aliasing invariant
+## `dictInsertAlias.roc` covers the same aliasing invariant
 ## with `U16`/`U8` payloads, where a wrongly shared in-place write can only
 ## show up as content drift. Refcounted payloads add failure modes that
 ## primitive ones cannot express at all:
@@ -207,13 +208,8 @@ assert_live = |state| {
 	{}
 }
 
-## Allocation invariant: a uniquely owned, pre-sized `Dict` must not allocate
-## while overwriting existing keys with already-constructed refcounted values
-## (only a decref of the replaced value and an incref of the new one), and a
-## `Dict` with a retained alias must allocate (copy-on-write) rather than
-## mutate the shared backing store in place. Keys/values are built *before*
-## the measured region so the measurement isolates `Dict.insert` itself from
-## the cost of constructing the heap-allocated payloads.
+## A pre-sized unique overwrite must allocate nothing. A retained
+## snapshot must stay intact when the next insert changes the live value.
 check_alloc_invariants! : U64 => {}
 check_alloc_invariants! = |count| {
 	if count > 0 {
@@ -230,24 +226,22 @@ check_alloc_invariants! = |count| {
 			$ad = Dict.insert($ad, k, v1)
 		}
 
-		# NOTE: this allocation regression was fixed by roc 92a663ecb8 but
-		# returned in nightly-2026-09-05-b195f5b. Keep the dedicated red test in
-		# trophy-case/repros/dictInsertOverwriteRefcounted.roc instead of failing
-		# this broad aliasing target. Preserve the loop for the alias check below.
+		measurement = Star.start_measure!("unique overwrites")
 		for (k, _v1, v2) in $triples {
 			$ad = Dict.insert($ad, k, v2)
+		}
+		if !DictProbe.no_traffic(measurement.finish!()) {
+			crash "a pre-sized overwrite allocated"
 		}
 		# Alias the dict, then confirm the next overwrite copies instead of
 		# mutating the shared backing store.
 		match List.first($triples) {
 			Ok((k, _v1, v2)) => {
 				alias = $ad
-				$ad = Star.expect_allocs_at_least!(
-					1,
-					|| Dict.insert($ad, k, List.concat(v2, [0])),
-				)
-				if Dict.get(alias, k) == Dict.get($ad, k) {
-					crash "the alias observed a write that should have been copy-on-write isolated"
+				updated = v2.append(0)
+				$ad = Dict.insert($ad, k, updated)
+				if alias.get(k) != Ok(v2) or $ad.get(k) != Ok(updated) {
+					crash "the overwrite corrupted a retained value"
 				}
 			}
 			Err(_) => {}
@@ -256,10 +250,11 @@ check_alloc_invariants! = |count| {
 	{}
 }
 
-main! : List(U8) => U8
-main! = |data| {
-	{ value: steps, .. } = steps_gen(Arbitrary.new(data))
-
+test! : List(Step) => Fuzz.Outcome
+test! = |steps| {
+	if steps.len() > 300 {
+		return Fuzz.reject
+	}
 	final = List.fold(
 		steps,
 		{ dict: Dict.empty(), model: [], aliases: [] },
@@ -283,23 +278,45 @@ main! = |data| {
 	}
 	check_aliases(final.aliases)
 
-	# NOTE: see the comment in dictOps.roc -- bind the count instead of
-	# nesting `U64.min(24, List.len(data))` directly as the call argument, or
-	# this leaks one allocation on this compiler even when the guarded branch
-	# below never runs.
-	data_len = List.len(data)
-	alloc_check_count = U64.min(24, data_len)
-	check_alloc_invariants!(alloc_check_count)
-	0
+	check_alloc_invariants!(U64.min(24, steps.len()))
+	DictProbe.check_growth!(steps.len())
+	DictProbe.check!(final.dict, final.model, |v| v.append(0))
+	if !final.aliases.is_empty() {
+		Star.mark!("retained")
+	}
+	for step in steps {
+		match step {
+			Overwrite(_, _) => Star.mark!("replace")
+			Drop(_) => Star.mark!("remove")
+			DropOldestAlias => Star.mark!("release")
+			_ => {}
+		}
+	}
+	Fuzz.keep
 }
 
-target = Fuzz.target_with!({
-	examples: [],
+cases : List((Str, List(Step)))
+cases = [
+	("empty", []),
+	("overwrite", [Put(1, 2), Snapshot, Overwrite(1, 5), Snapshot, Drop(1), Put(1, 3), DropOldestAlias]),
+	("churn", List.repeat(0.U8, 64).map_with_index(|_, i| Put((i % 24).to_u16_wrap(), i.to_u8_wrap()))),
+]
+
+property = Fuzz.target_with!({
+	examples: cases.map(|(name, values)| Fuzz.example({ name, revision: "1", make: || values })),
 	name: "dictRefcountAlias",
-	generator: Fuzz.raw_bytes,
-	test!: |input| {
-		_ = main!(input)
-		Fuzz.keep
-	},
+	generator: steps_gen,
+	test!,
 	show: Str.inspect,
-})
+}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "replace", "remove", "release"]))
+
+target = Star.suite([
+	property,
+	Bench.workload({
+		name: "insert into shared table",
+		cases: DictProbe.sizes,
+		setup: |n| List.repeat(0.U64, n).map_with_index(|_, i| (make_key(i.to_u16_wrap()), [i.to_u8_wrap()])).fold(Dict.empty(), |d, (k, v)| d.insert(k, v)),
+		run: |table| (table, table.insert(make_key(0), [100])),
+		max_growth: Linear,
+	}),
+])

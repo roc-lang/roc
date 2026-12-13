@@ -2,7 +2,8 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 
 import pf.Fuzz
 import pf.Star
-import pf.Arbitrary
+import DictProbe
+import pf.Bench
 
 ## Differential model checker for the Dict builtin surface, including the
 ## new `subscript`/`fold_until` (roc-lang/roc#10735). A bounded sequence of
@@ -289,10 +290,8 @@ apply_op = |state, op|
 		}
 	}
 
-## Allocation invariant: a uniquely owned, pre-sized `Dict` must not allocate
-## while performing inserts/overwrites that fit within its reserved capacity,
-## and a `Dict` with a retained alias must allocate (copy-on-write) rather
-## than mutate the shared backing store in place.
+## A pre-sized unique overwrite must allocate nothing. A retained
+## snapshot must stay intact when the next insert changes the live value.
 check_alloc_invariants! : U64 => {}
 check_alloc_invariants! = |count| {
 	if count > 0 {
@@ -303,33 +302,38 @@ check_alloc_invariants! = |count| {
 			$ai = $ai + 1
 		}
 
-		# NOTE: this allocation regression was fixed by roc 046b7daa26 but
-		# returned in nightly-2026-09-05-b195f5b. Keep the dedicated red test
-		# in trophy-case/repros/dictInsertOverwrite.roc instead of failing this
-		# broad differential target. Preserve the loop for the alias check below.
+		measurement = Star.start_measure!("unique overwrites")
 		var $bi = 0
 		while $bi < count {
 			$ad = Dict.insert($ad, U64.to_u8_wrap($bi), U64.to_u8_wrap($bi + 1))
 			$bi = $bi + 1
 		}
+		if !DictProbe.no_traffic(measurement.finish!()) {
+			crash "a pre-sized overwrite allocated"
+		}
 		# Alias the dict, then confirm the next insert copies instead of
 		# mutating the shared backing store.
 		alias = $ad
-		$ad = Star.expect_allocs_at_least!(
-			1,
-			|| Dict.insert($ad, U64.to_u8_wrap(0), 255),
-		)
-		if Dict.get(alias, U64.to_u8_wrap(0)) == Ok(255) {
-			crash "the alias observed a write that should have been copy-on-write isolated"
+		$ad = Dict.insert($ad, 0.U8, 255)
+		if alias.get(0.U8) != Ok(1) or $ad.get(0.U8) != Ok(255) {
+			crash "the overwrite corrupted a retained value"
 		}
 	}
 	{}
 }
 
-main! : List(U8) => U8
-main! = |data| {
-	{ value: ops, .. } = ops_gen(Arbitrary.new(data))
-
+test! : List(Op) => Fuzz.Outcome
+test! = |ops| {
+	if ops.len() > 40 {
+		return Fuzz.reject
+	}
+	for op in ops {
+		match op {
+			InsertAll(pairs) | KeepSharedWith(pairs) if pairs.len() > 5 => return Fuzz.reject
+			RemoveAllKeys(keys) if keys.len() > 5 => return Fuzz.reject
+			_ => {}
+		}
+	}
 	final = List.fold(
 		ops,
 		{ dict: Dict.empty(), model: [], snapshots: [] },
@@ -344,25 +348,50 @@ main! = |data| {
 	assert_agree(final.dict, final.model)
 	assert_snapshots(final.snapshots)
 
-	# NOTE: bind the count instead of nesting `U64.min(64, List.len(data))`
-	# directly as the call argument -- the nested form reliably leaked one
-	# allocation on this compiler (debug-0d0d6264) even when the guarded
-	# branch below never ran (count == 0). Suspected ARC-insertion bug for
-	# compound call arguments inside an effectful function; this is a
-	# workaround, not a fix.
-	data_len = List.len(data)
-	alloc_check_count = U64.min(64, data_len)
-	check_alloc_invariants!(alloc_check_count)
-	0
+	check_alloc_invariants!(U64.min(64, ops.len()))
+	DictProbe.check_growth!(ops.len() * 2)
+	DictProbe.check!(final.dict, final.model, |v| v.plus_wrap(1))
+	if !final.snapshots.is_empty() {
+		Star.mark!("retained")
+	}
+	for op in ops {
+		match op {
+			InsertAll(_) => Star.mark!("union")
+			KeepSharedWith(_) => Star.mark!("intersection")
+			RemoveAllKeys(_) => Star.mark!("difference")
+			MapAddWrap(_) => Star.mark!("map")
+			KeepIfGe(_) | DropIfGe(_) => Star.mark!("filter")
+			Clear => Star.mark!("clear")
+			_ => {}
+		}
+	}
+	Fuzz.keep
 }
 
-target = Fuzz.target_with!({
-	examples: [],
+cases : List((Str, List(Op)))
+cases = [
+	("empty", []),
+	("overwrite", [Insert(1, 2), Snapshot, Insert(1, 3), Reserve(8), Insert(2, 4), Remove(2)]),
+	("combine", [Insert(1, 0), InsertAll([(1, 7), (1, 8), (2, 9), (3, 10)]), Snapshot, KeepSharedWith([(1, 8), (2, 0), (3, 10)]), RemoveAllKeys([3])]),
+	("map-filter", [Insert(1, 255), Insert(2, 9), MapAddWrap(2), KeepIfGe(1), Snapshot, DropIfGe(10), Clear]),
+	("growth", List.repeat(0.U8, 32).map_with_index(|_, i| Insert(i.to_u8_wrap(), i.to_u8_wrap()))),
+]
+
+property = Fuzz.target_with!({
+	examples: cases.map(|(name, values)| Fuzz.example({ name, revision: "1", make: || values })),
 	name: "dictOps",
-	generator: Fuzz.raw_bytes,
-	test!: |input| {
-		_ = main!(input)
-		Fuzz.keep
-	},
+	generator: ops_gen,
+	test!,
 	show: Str.inspect,
-})
+}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "union", "intersection", "difference", "map", "filter", "clear"]))
+
+target = Star.suite([
+	property,
+	Bench.workload({
+		name: "map across values",
+		cases: DictProbe.sizes,
+		setup: |n| List.repeat(0.U64, n).map_with_index(|_, i| (i, i)).fold(Dict.empty(), |d, (k, v)| d.insert(k, v)),
+		run: |table| table.map(|_, v| v.plus_wrap(1)),
+		max_growth: Linear,
+	}),
+])

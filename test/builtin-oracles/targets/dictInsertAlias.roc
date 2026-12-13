@@ -2,7 +2,8 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 
 import pf.Fuzz
 import pf.Star
-import pf.Arbitrary
+import DictProbe
+import pf.Bench
 
 ## Persistence checker for `Dict.insert`'s Robin Hood write paths.
 ##
@@ -165,10 +166,8 @@ assert_live = |state| {
 	{}
 }
 
-## Allocation invariant: a uniquely owned, pre-sized `Dict` must not allocate
-## while performing inserts/overwrites that fit within its reserved capacity,
-## and a `Dict` with a retained alias must allocate (copy-on-write) rather
-## than mutate the shared backing store in place.
+## A pre-sized unique overwrite must allocate nothing. A retained
+## snapshot must stay intact when the next insert changes the live value.
 check_alloc_invariants! : U64 => {}
 check_alloc_invariants! = |count| {
 	if count > 0 {
@@ -179,33 +178,36 @@ check_alloc_invariants! = |count| {
 			$ai = $ai + 1
 		}
 
-		# NOTE: this allocation regression was fixed by roc 046b7daa26 but
-		# returned in nightly-2026-09-05-b195f5b. Keep the dedicated red test
-		# in trophy-case/repros/dictInsertOverwrite.roc instead of failing this
-		# broad aliasing target. Preserve the loop for the alias check below.
+		measurement = Star.start_measure!("unique overwrites")
 		var $bi = 0
 		while $bi < count {
 			$ad = Dict.insert($ad, U64.to_u16_wrap($bi), U64.to_u8_wrap($bi + 1))
 			$bi = $bi + 1
 		}
+		if !DictProbe.no_traffic(measurement.finish!()) {
+			crash "a pre-sized overwrite allocated"
+		}
 		# Alias the dict, then confirm the next insert copies instead of
 		# mutating the shared backing store.
 		alias = $ad
-		$ad = Star.expect_allocs_at_least!(
-			1,
-			|| Dict.insert($ad, U64.to_u16_wrap(0), 255),
-		)
-		if Dict.get(alias, U64.to_u16_wrap(0)) == Ok(255) {
-			crash "the alias observed a write that should have been copy-on-write isolated"
+		$ad = Dict.insert($ad, 0.U16, 255)
+		if alias.get(0.U16) != Ok(1) or $ad.get(0.U16) != Ok(255) {
+			crash "the overwrite corrupted a retained value"
 		}
 	}
 	{}
 }
 
-main! : List(U8) => U8
-main! = |data| {
-	{ value: steps, .. } = steps_gen(Arbitrary.new(data))
+Input : { initial : U16, ops : List(Step) }
 
+test! : Input => Fuzz.Outcome
+test! = |{ initial, ops }| {
+	if initial > 256 or ops.len() > 400 {
+		return Fuzz.reject
+	}
+	# A typed count keeps the growth example compact. Build a table at
+	# runtime, then interleave generated snapshots, writes and reserves.
+	steps = List.repeat(0.U8, initial.to_u64()).map_with_index(|_, i| Put(i.to_u16_wrap(), i.to_u8_wrap())).concat(ops)
 	final = List.fold(
 		steps,
 		{ dict: Dict.empty(), model: [], aliases: [] },
@@ -227,23 +229,49 @@ main! = |data| {
 	}
 	check_aliases(final.aliases)
 
-	# NOTE: see the comment in dictOps.roc -- bind the count instead of
-	# nesting `U64.min(64, List.len(data))` directly as the call argument, or
-	# this leaks one allocation on this compiler even when the guarded branch
-	# below never runs.
-	data_len = List.len(data)
-	alloc_check_count = U64.min(64, data_len)
-	check_alloc_invariants!(alloc_check_count)
-	0
+	check_alloc_invariants!(U64.min(64, steps.len()))
+	DictProbe.check_growth!(steps.len())
+	DictProbe.check!(final.dict, final.model, |v| v.plus_wrap(1))
+	if !final.aliases.is_empty() {
+		Star.mark!("retained")
+	}
+	if final.model.len() > 128 {
+		Star.mark!("growth")
+	}
+	for step in steps {
+		match step {
+			Reserve(_) => Star.mark!("reserve")
+			DropOldestAlias => Star.mark!("release")
+			_ => {}
+		}
+	}
+	Fuzz.keep
 }
 
-target = Fuzz.target_with!({
-	examples: [],
+cases : List((Str, U16, List(Step)))
+cases = [
+	("empty", 0, []),
+	("issue-13031", 0, [Put(256, 9), Snapshot, Put(1, 0)]),
+	("shared-overwrite", 0, [Put(0, 1), Snapshot, Reserve(24), Put(0, 9), Snapshot, Put(0, 3), DropOldestAlias]),
+	("presized", 64, []),
+	("growth", 256, [Snapshot, Put(256, 9)]),
+]
+
+property = Fuzz.target_with!({
+	examples: cases.map(|(name, initial, ops)| Fuzz.example({ name, revision: "1", make: || { initial, ops } })),
 	name: "dictInsertAlias",
-	generator: Fuzz.raw_bytes,
-	test!: |input| {
-		_ = main!(input)
-		Fuzz.keep
-	},
+	generator: { initial: Fuzz.u16_in(0, 256), ops: steps_gen }.Fuzz,
+	test!,
 	show: Str.inspect,
-})
+}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "growth", "reserve", "release"]))
+
+target = Star.suite([
+	property,
+	Bench.workload({
+		name: "insert into shared table",
+		cases: DictProbe.sizes,
+		setup: |n| List.repeat(0.U64, n).map_with_index(|_, i| (i.to_u16_wrap(), i.to_u8_wrap())).fold(Dict.empty(), |d, (k, v)| d.insert(k, v)),
+		run: |table| (table, table.insert(0, 100)),
+		max_growth: Linear,
+	}),
+])

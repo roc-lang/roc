@@ -3,68 +3,55 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 import pf.Fuzz
 import pf.Star
 
-## Regression target for a defect recorded in `trophy-case/README.md`. It
-## passes with nightly-2026-10-11-7d256b9.
-##
-## Overwriting an existing key in a uniquely owned, pre-sized `Dict` allocates
-## once per call. Inserting a *new* key into the same dictionary allocates
-## nothing, so the cost is specific to `Dict.insert`'s `Found` branch rather
-## than to growth, hashing or the dictionary being shared.
-##
-## Narrowed as far as the builtin surface allows:
-##
-##   * `Dict.get` over the same keys allocates nothing, so the lookup half of
-##     `insert` (`dict_find`) is not responsible.
-##   * `List.set` on a uniquely owned list -- including a list of tuples, which
-##     is what `Dict` stores -- allocates nothing, so the write itself is fine
-##     when the list is genuinely unique.
-##
-## That leaves the entry list being shared at the point the `Found` branch
-## writes to it. This is a cost regression, not a wrong answer: a copying
-## insert still returns the correct dictionary, which is why no content
-## property has ever caught it.
-main! : List(U8) => U8
-main! = |data| {
-	n = 50 + List.len(data) % 20
+import pf.Bench
+import DictProbe
 
-	var $d = Dict.with_capacity(n)
-	missing_before = Star.alloc_count!()
-	var $i = 0
-	while $i < n {
-		$d = Dict.insert($d, $i, $i)
-		$i = $i + 1
-	}
-	missing_allocs = Star.alloc_count!() - missing_before
+Input : { dict : Dict(U64, U64), n : U64 }
 
-	# Every key already exists and the capacity is untouched, so this loop
-	# should mutate in place exactly like the loop above.
-	found_before = Star.alloc_count!()
-	var $j = 0
-	while $j < n {
-		$d = Dict.insert($d, $j, $j + 1)
-		$j = $j + 1
+write : Input, U64 -> Dict(U64, U64)
+write = |{ dict, n }, increment| {
+	var $dict = dict
+	for i in (0.U64).until(n) {
+		$dict = $dict.insert(i, i + increment)
 	}
-	found_allocs = Star.alloc_count!() - found_before
-
-	if Dict.len($d) != n {
-		crash "overwriting existing keys changed the dictionary's length"
-	}
-	if missing_allocs != 0 {
-		crash "inserting new keys into a pre-sized Dict allocated ${missing_allocs.to_str()} times (expected 0)"
-	}
-	if found_allocs != 0 {
-		crash "overwriting ${n.to_str()} existing keys in a uniquely owned, pre-sized Dict allocated ${found_allocs.to_str()} times (expected 0)"
-	}
-	0
+	$dict
 }
 
-target = Fuzz.target_with!({
-	examples: [],
+test! : U64 => Fuzz.Outcome
+test! = |n| {
+	if n > 512 {
+		return Fuzz.reject
+	}
+	empty = Dict.with_capacity(n)
+	inserted = Star.measure!("insert", || write({ dict: empty, n }, 0))
+	if !DictProbe.no_traffic(inserted.stats) {
+		crash "inserting into reserved storage allocated"
+	}
+	result = Star.measure!("overwrite", || write({ dict: inserted.value, n }, 1))
+	if !DictProbe.no_traffic(result.stats) {
+		crash "overwriting an existing key allocated"
+	}
+	model = List.repeat(0.U64, n).map_with_index(|_, i| (i, i + 1))
+	DictProbe.check!(result.value, model, |v| v - 1)
+	DictProbe.check_growth!(n)
+	Fuzz.keep
+}
+
+property = Fuzz.target_with!({
 	name: "dictInsertOverwrite",
-	generator: Fuzz.raw_bytes,
-	test!: |input| {
-		_ = main!(input)
-		Fuzz.keep
-	},
+	examples: DictProbe.counts,
+	generator: Fuzz.u64_in(0, 512),
+	test!,
 	show: Str.inspect,
-})
+}).with_goals(DictProbe.goals.concat(["insert", "overwrite"]))
+
+target = Star.suite([
+	property,
+	Bench.workload({
+		name: "overwrite all entries",
+		cases: DictProbe.sizes,
+		setup: |n| { dict: write({ dict: Dict.with_capacity(n), n }, 0), n },
+		run: |input| write(input, 1),
+		max_growth: Linear,
+	}),
+])
