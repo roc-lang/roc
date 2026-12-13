@@ -30,8 +30,8 @@ time. The byte-list chain instead skips one byte between numbers.
 
 * The ten integer widths share a grammar scanner and checked magnitude
   accumulator in [NumText](numFromStrPrefix/NumText.roc). The whole-input
-  tests cover the minimum, maximum, both adjacent rejections, negative zero,
-  radices, separators, powers and trailing junk. A prefix can be valid even
+  tests cover the minimum, maximum, both adjacent rejections in decimal and
+  hexadecimal, negative zero, radices, separators, powers and trailing junk. A prefix can be valid even
   when a whole number is invalid. A valid token that exceeds the requested
   width has a distinct prefix error from a missing token.
 * Dec tests scale the coefficient to a signed count of attoseconds using
@@ -61,7 +61,11 @@ time. The byte-list chain instead skips one byte between numbers.
 | Target | Witness | Deliberate change |
 | --- | --- | --- |
 | strToI* and strToU* | one above maximum | accept a wrapped zero |
+| strToI* and strToU* | hex above maximum | wrap a radix accumulator |
+| strToI*, strToU* and strToDec | 1e39 | wrap while scaling by the exponent |
+| strToI* and strToU* | 010 | read a leading zero as octal |
 | strToDec | 1e-19 | truncate instead of rejecting |
+| strToDec | 0.0000000000000000001 | truncate a nineteenth fractional digit |
 | strToF32 and strToF64 | minimum subnormal | flip the low bit |
 | strToF32 and strToF64 | negative zero | discard the sign |
 | jsonToU64, jsonToDec, jsonToStr | trailing data | discard a non-whitespace suffix |
