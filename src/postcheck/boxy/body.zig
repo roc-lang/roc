@@ -8076,7 +8076,11 @@ pub const Builder = struct {
         if (!recorded and related.len != 0) try self.program.relateThroughTargetRequirements(callee, related);
         for (bound, 0..) |*slot, index| {
             const ty = if (index < related.len) related[index].get() else null;
-            if (index < first_node and recorded and self.view.types().payloadTag(subst[index]) != .err) {
+            // A kind variable takes its field's storage at the call
+            // (`resolveKindSlots`), which no checked type records.
+            const kind = index < target.kinds.payloads.len() and target.kinds.payloads.get(index) != null;
+            const checked_ty = index < first_node and recorded and self.view.types().payloadTag(subst[index]) != .err;
+            if (checked_ty and !kind) {
                 slot.* = try self.convert(subst[index]);
                 continue;
             }
@@ -8086,6 +8090,10 @@ pub const Builder = struct {
             }
             if (index >= first_node) {
                 slot.* = try self.program.store.emptyRecord();
+                continue;
+            }
+            if (checked_ty) {
+                slot.* = try self.convert(subst[index]);
                 continue;
             }
             slot.* = ty orelse try self.program.converter().sealedScheme(target.module, target.scheme_vars[index]);
