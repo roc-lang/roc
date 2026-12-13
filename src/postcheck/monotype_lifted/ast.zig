@@ -1751,6 +1751,13 @@ pub const Program = struct {
                 if (sharing.isSet(@backingInt(fn_id))) break true;
             } else false;
         }
+        if (classes) |known| if (@import("builtin").mode == .debug) {
+            var first_order_fns = first_order.iterator(.{});
+            while (first_order_fns.next()) |raw| {
+                var checker: FirstOrderLocals = .{ .program = self, .classes = known, .row_free = row_free.isSet(raw) };
+                try self.visitFnLocals(allocator, @fromBackingInt(@intCast(raw)), &checker);
+            }
+        };
         const owned_row_types = try row_types.toOwnedSlice(allocator);
         return .{
             .fns = fns,
@@ -1762,6 +1769,23 @@ pub const Program = struct {
             .row_type_starts = row_type_starts,
         };
     }
+
+    /// Debug builds: every local a first-order function names holds no
+    /// function type, and no tag row when the function is row-free. A local
+    /// holding a tag row of a function that is not row-free holds a part of
+    /// the type of an expression that produces or reads it, which the walk
+    /// recorded.
+    const FirstOrderLocals = struct {
+        program: *const Program,
+        classes: TypeClasses,
+        row_free: bool,
+
+        pub fn bindLocal(self: *FirstOrderLocals, local: LocalId) std.mem.Allocator.Error!void {
+            const ty = @backingInt(self.program.getLocal(local).ty);
+            if (self.classes.contains_callable.isSet(ty)) Common.invariant("a first-order function names a local holding a function");
+            if (self.row_free and self.classes.contains_tag_row.isSet(ty)) Common.invariant("a row-free first-order function names a local holding a tag row");
+        }
+    };
 
     /// Classifies the types of one function at a time for
     /// `bindingGroupsClassified`.

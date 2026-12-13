@@ -25928,9 +25928,12 @@ expressions and the function's signature are all it reads. A row-free group
 the sharing solve left unsolved is unsolved there too, so both solves relate
 the same pairs of different Monotypes.
 
-Debug builds check, for every function left unsolved, that each local it
-binds or reads has a type with no function type and no tag row a join can
-change (`Solver.verifyBypassedLocals`). The developer-only
+Debug builds check, for every first-order function, that each local it
+binds or reads holds no function type, and no tag row when the function is
+row-free (`Lifted.Program.FirstOrderLocals`). A local of a function that is
+not row-free may hold a tag row: it holds a part of the type of an
+expression that produces or reads it, and a join marks every type containing
+a joined one. The developer-only
 `ROC_LAMBDA_SOLVE_STATS` diagnostic counts the unsolved groups
 (`bypassed_groups`).
 

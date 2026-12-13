@@ -994,7 +994,6 @@ const Solver = struct {
             if (!try self.bypassesGroup(groups.group(group_index))) continue;
             self.bypassed_groups.set(group_index);
             self.countWork(.bypassed_groups, 1);
-            if (@import("builtin").mode == .debug) for (groups.group(group_index)) |fn_id| try self.verifyBypassedLocals(fn_id);
         }
     }
 
@@ -1030,26 +1029,6 @@ const Solver = struct {
             if (self.row_joined.isSet(@backingInt(ty))) return true;
         }
         return false;
-    }
-
-    /// Debug builds: every local an unsolved function names has a type its
-    /// classification covers, one with no function type and no tag row a
-    /// join can change.
-    fn verifyBypassedLocals(self: *Solver, fn_id: Lifted.FnId) Allocator.Error!void {
-        const Visitor = struct {
-            solver: *Solver,
-
-            pub fn bindLocal(visitor: *@This(), local: Lifted.LocalId) Allocator.Error!void {
-                const solver = visitor.solver;
-                const ty = @backingInt(solver.lifted.locals[@backingInt(local)].ty);
-                if (solver.contains_callable.isSet(ty)) Common.invariant("an unsolved first-order function names a local holding a function");
-                if (solver.contains_tag_row.isSet(ty) and (solver.join_sides != null or solver.row_joined.isSet(ty))) {
-                    Common.invariant("an unsolved first-order function names a local holding a tag row a join can change");
-                }
-            }
-        };
-        var visitor: Visitor = .{ .solver = self };
-        try self.program.lifted.visitFnLocals(self.allocator, fn_id, &visitor);
     }
 
     /// Apply the erasure requirements a binding group's own types carry once
