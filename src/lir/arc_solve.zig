@@ -1003,8 +1003,9 @@ const Solver = struct {
     /// dead-lender transfer can ask what its lender does afterwards.
     consuming_slices: std.ArrayList(ConsumingSlice),
     /// Every reachable operand an operation consumes and may check at
-    /// runtime (`RcEffect.may_runtime_uniqueness_check_args`), once per
-    /// procedure the statement is reachable from.
+    /// runtime to mutate in place (`RcEffect.may_runtime_uniqueness_check_args`
+    /// within `consume_args`; a count query only reads), once per procedure
+    /// the statement is reachable from.
     checked_consumes: std.ArrayList(CheckedConsume),
     /// Bit set => the local is the borrowed result of an operation that
     /// points into its lender's payload without sharing the lender's outer
@@ -2557,7 +2558,9 @@ fn liftProcStmtFacts(
         }),
         .assign_low_level => |assign| {
             const rc_effect = inferenceRcEffect(solver, assign.op, solver.store.stmtRow(assign.rc_effect));
-            const checked = rc_effect.may_runtime_uniqueness_check_args;
+            // A count query reads its operand's count without an in-place
+            // path; only a consumed operand's check can mutate or copy.
+            const checked = rc_effect.may_runtime_uniqueness_check_args & rc_effect.consume_args;
             if (checked == 0) return;
             const args = solver.store.getLocalSpan(assign.args);
             for (0..@min(GuardedList.borrowLen(args), 64)) |position| {

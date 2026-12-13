@@ -28291,8 +28291,10 @@ generates constraints per statement:
   lender's outer allocation (`result_borrows_args` without
   `result_shares_args`: a list item from `list_get_unsafe`, a box payload
   from `box_unbox_borrowed`); owning it retains the component and never the
-  lender's own allocation. A checked consume is an operand in an operation's
-  `may_runtime_uniqueness_check_args`, or an owned argument at a position of
+  lender's own allocation. A checked consume is an operand in both an
+  operation's `may_runtime_uniqueness_check_args` and its `consume_args` (a
+  count query only reads a count, so a borrow held across it adds no holder),
+  or an owned argument at a position of
   a direct callee whose signature's `checked_params` names it. A procedure's
   `checked_params` is the least fixpoint of its parameters whose unit reaches,
   through pure same-value aliases, a checked operand of its body or a checked
