@@ -93,6 +93,19 @@ check_text! = |label, text, family, parse, from_str, render| {
 				}
 				Star.mark!("mutant:zero magnitude")
 			}
+			if literal == "1E+2".to_utf8() {
+				if judge(expected, Err(Rejected)) != RejectedValid {
+					crash "rejecting an uppercase or signed exponent went undetected"
+				}
+				Star.mark!("mutant:reject exponent spelling")
+			}
+			# Narrowing an F64 result rounds this F32 tie a second time.
+			if label == "F32" and literal == f32_tie.to_utf8() {
+				if judge(expected, Ok("1065353216")) != ChangedNumber {
+					crash "double rounding through F64 went undetected"
+				}
+				Star.mark!("mutant:double rounding")
+			}
 		}
 		Err(Rejected) => {
 			if literal == "1_0".to_utf8() {
@@ -107,9 +120,23 @@ check_text! = |label, text, family, parse, from_str, render| {
 				}
 				Star.mark!("mutant:allow suffix")
 			}
+			# Roc literals that JSON rejects: an exponent or a zero fraction
+			# on an integer, a missing integer part, and non-JSON whitespace.
+			for (roc_only, value, goal) in [("1e2", "100", "mutant:integer exponent"), ("2.0", "2", "mutant:integer fraction"), (".5", "0", "mutant:leading point"), ("\u(0C)1", "1", "mutant:non-JSON whitespace")] {
+				if literal == roc_only.to_utf8() {
+					if judge(expected, Ok(value)) != AcceptedInvalid {
+						crash "${goal} went undetected"
+					}
+					Star.mark!(goal)
+				}
+			}
 		}
 	}
 }
+
+## The F32 midpoint between 1 and its successor, plus 1e-38.
+f32_tie : Str
+f32_tie = "1.00000005960464477539062500000000000001"
 
 f32_bits : F32 -> Str
 f32_bits = |v| v.to_bits().to_str()
@@ -244,12 +271,19 @@ property = Fuzz.target_with!({
 		("hex", "0x1", 7),
 		("incomplete fraction", "1.", 8),
 		("incomplete exponent", "1e-", 9),
+		("integer exponent", "1e2", 10),
+		("integer fraction", "2.0", 11),
+		("exponent spelling", "1E+2", 12),
+		("leading point", ".5", 13),
+		("form feed", "\u(0C)1", 14),
+		("F32 tie plus a distant bit", f32_tie, 15),
+		("F32 overflow", "1e39", 16),
 	].map(|(name, text, a)| Fuzz.example({ name, revision: "1", make: || { body: text.to_utf8(), lead: 6.U8, trail: 7.U8, a, b: 3.U64 } })),
 	name: "jsonNumberPrefix",
 	generator,
 	test!,
 	show: Str.inspect,
-}).with_goals(["parse scalar", "mutant:reject valid", "mutant:zero magnitude", "mutant:allow separators", "mutant:allow suffix"])
+}).with_goals(["parse scalar", "mutant:reject valid", "mutant:zero magnitude", "mutant:allow separators", "mutant:allow suffix", "mutant:reject exponent spelling", "mutant:integer exponent", "mutant:integer fraction", "mutant:leading point", "mutant:non-JSON whitespace", "mutant:double rounding"])
 
 target = Star.suite([
 	property,
