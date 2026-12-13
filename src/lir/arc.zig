@@ -6186,7 +6186,7 @@ const Inserter = struct {
     /// unit to the next split or exit would keep it live across everything
     /// the body does afterwards.
     fn lifetimeEndsAtProducerOverwrite(self: *const Inserter, local: LIR.LocalId) bool {
-        return self.solution.maybeUninitializedCondition(local) != null;
+        return self.solution.isJoinParam(local) and self.solution.maybeUninitializedCondition(local) != null;
     }
 
     fn noteDeathIfUnused(
