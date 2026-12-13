@@ -261,6 +261,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 					crash "chunks_of produced chunks of an empty list or of size zero"
 				}
 				ListMut.require(ListMut.footprint(info, rejected, stats), "chunks_of none", stats)
+				ListMut.footprint_mutants!(info, rejected, stats)
 				Star.mark!(if (size == 0) "chunks_of size zero" else "chunks_of empty")
 			} else {
 				expected = pieces(values, size)
@@ -412,6 +413,8 @@ cases = [
 	{ name: "single", case: { values: [7], steps: across(Intersperse(110)).concat(across(Rev)) } },
 	{ name: "insert ends", case: { values: ten, steps: across(Insert(Front(0), 120)).concat(across(Insert(Past(0), 121))).concat(across(Insert(Past(1), 122))) } },
 	{ name: "rev and intersperse", case: { values: ten, steps: across(Rev).concat(across(Intersperse(130))) } },
+	{ name: "chunks of nothing", case: { values: [], steps: [ChunksOf(2), ChunksOf(0)].map(|op| { shape: Exact, op }) } },
+	{ name: "chunks of size zero", case: { values: ten, steps: [ChunksOf(0)].map(|op| { shape: Exact, op }).concat(across(ChunksOf(0))) } },
 	{ name: "chunks", case: { values: ten, steps: [ChunksOf(0), ChunksOf(1), ChunksOf(3), ChunksOf(5), ChunksOf(7), ChunksOf(10)].map(|op| { shape: Slice(2), op }).concat(across(ChunksOf(4))) } },
 	{ name: "repeat", case: { values: [1], steps: [Repeat(0, 140), Repeat(1, 141), Repeat(7, 142), Repeat(20, 145)].map(|op| { shape: Exact, op }).concat([{ shape: Carried, op: Intersperse(143) }, { shape: Carried, op: Rev }, { shape: Carried, op: Insert(Front(2), 144) }]) } },
 	{ name: "from_iter", case: { values: ten, steps: across(FromIter(Forward)).concat(across(FromIter(Backward))).concat(across(FromIter(Unsized))) } },
