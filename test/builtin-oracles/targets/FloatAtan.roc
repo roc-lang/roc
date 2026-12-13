@@ -30,6 +30,16 @@ FloatAtan :: {}.{
 		(angle.sin() - sy / length).abs() <= 3e-15 and (angle.cos() - sx / length).abs() <= 3e-15
 	}
 
+	# For |y| < 1 the alternating series brackets atan(y) between
+	# y - y^3/3 and y - y^3/3 + y^5/5. Allow four binary64 ULP of y for
+	# rounding. This bound is relative, so it also holds for tiny y, where
+	# the absolute direction tolerance cannot see a linear approximation.
+	series : F64, F64 -> Bool
+	series = |y, value| {
+		cubic = y - y * y * y / 3
+		(value - cubic).abs() <= y.abs() * y * y * y * y / 5 + y.abs() * F64.from_bits(0x3cd0000000000000)
+	}
+
 	check : Width, F64, F64, Result -> Verdict
 	check = |width, x, y, { unary, angle }| {
 		pi = F64.from_bits(0x400921fb54442d18)
@@ -51,6 +61,9 @@ FloatAtan :: {}.{
 				return WrongUnary
 			}
 			if width == Double and !direction(1, y, unary) {
+				return WrongUnary
+			}
+			if width == Double and y.abs() < 0.0625 and !series(y, unary) {
 				return WrongUnary
 			}
 			if width == Single and !near(width, unary, F64.atan(y)) {
@@ -91,6 +104,9 @@ FloatAtan :: {}.{
 		}
 		# At x = 1 the same series bound as for unary atan applies.
 		if x == 1 and y.abs() < F64.from_bits(0x3e40000000000000) and angle.to_bits() != y.to_bits() {
+			return WrongAngle
+		}
+		if width == Double and x == 1 and y.abs() < 0.0625 and !series(y, angle) {
 			return WrongAngle
 		}
 		# Rounded binary64 values of atan(1/2) and pi - atan(1/2),
@@ -171,6 +187,32 @@ FloatAtan :: {}.{
 		if x.is_infinite() and y == -1 {
 			Star.mark!("infinite x")
 		}
+		pi = F64.from_bits(0x400921fb54442d18)
+		if x == -1 and y.is_zero() and negative(y) {
+			Star.mark!("negative zero below the branch cut")
+			if check(width, x, y, { ..actual, angle: pi }) != WrongSign {
+				crash "accepted +pi for a negative zero y"
+			}
+			Star.mark!("mutant:ignore-zero-y-sign")
+		}
+		if x == 0.5 and y == -3 {
+			Star.mark!("steep vector")
+			if check(width, x, y, { ..actual, angle: -actual.angle }) != WrongSign {
+				crash "accepted the wrong half-plane for a steep vector"
+			}
+			Star.mark!("mutant:steep-half-plane")
+			if check(width, x, y, { ..actual, unary: pi / 2 - F64.atan(-1.0 / 3.0) }) != WrongUnary {
+				crash "accepted atan(y) = pi/2 - atan(1/y) for negative y"
+			}
+			Star.mark!("mutant:reciprocal-sign")
+		}
+		if x == 1 and y == small_y(width) {
+			Star.mark!("small argument")
+			if check(width, x, y, { ..actual, unary: y }) != WrongUnary {
+				crash "accepted atan(y) = y above its exact range"
+			}
+			Star.mark!("mutant:linear-small-atan")
+		}
 		if y.is_infinite() and x == 1 {
 			Star.mark!("infinite y")
 		}
@@ -193,8 +235,23 @@ FloatAtan :: {}.{
 		}
 	}
 
+	## An argument small enough for a linear shortcut, yet where atan(y)
+	## rounds away from y: 2^-8 for F32 and 2^-20 for F64.
+	small_y : Width -> F64
+	small_y = |width| match width {
+		Single => F64.from_bits(0x3f70000000000000)
+		Double => F64.from_bits(0x3eb0000000000000)
+	}
+
 	goals : List(Str)
 	goals = [
+		"negative zero below the branch cut",
+		"steep vector",
+		"small argument",
+		"mutant:ignore-zero-y-sign",
+		"mutant:steep-half-plane",
+		"mutant:reciprocal-sign",
+		"mutant:linear-small-atan",
 		"finite vector",
 		"positive zero origin",
 		"negative zero branch",

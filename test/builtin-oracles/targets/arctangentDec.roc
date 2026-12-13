@@ -129,6 +129,20 @@ test! = |input| {
 		}
 		Star.mark!("mutant:lose-y-sign")
 	}
+	if x == 0.5 and y == -3 {
+		Star.mark!("steep vector")
+		if check(input, { ..actual, angle: Dec.pi / 2 - Dec.atan(x / y) }) != WrongSign {
+			crash "accepted a steep vector in the wrong half-plane"
+		}
+		Star.mark!("mutant:steep-half-plane")
+	}
+	if x == 1 and y == 0.001 {
+		Star.mark!("small argument")
+		if check(input, { ..actual, unary: y }) != WrongUnary {
+			crash "accepted atan(y) = y for a small argument"
+		}
+		Star.mark!("mutant:linear-small-atan")
+	}
 	if x.to_attos() == 1 and y.to_attos() == 1 {
 		if (angle - 0.785398163397448310).abs() > 0.000000000000000064 {
 			crash "one-atto diagonal did not give pi/4"
@@ -146,6 +160,8 @@ target = Fuzz.target_with!({
 		Fuzz.example({ name: "finite-vector", revision: "1", make: || { x: -1, y: 0.5 } }),
 		Fuzz.example({ name: "full-range", revision: "1", make: || { x: Dec.highest, y: Dec.lowest } }),
 		Fuzz.example({ name: "one-atto-diagonal", revision: "1", make: || { x: Dec.from_attos(1), y: Dec.from_attos(1) } }),
+		Fuzz.example({ name: "steep-vector", revision: "1", make: || { x: 0.5, y: -3 } }),
+		Fuzz.example({ name: "small-argument", revision: "1", make: || { x: 1, y: 0.001 } }),
 	],
 	name: "arctangentDec",
 	generator: { x: decimal, y: decimal }.Fuzz,
@@ -162,4 +178,8 @@ target = Fuzz.target_with!({
 	"mutant:ignore-negative-x",
 	"mutant:truncate-atan",
 	"mutant:lose-y-sign",
+	"steep vector",
+	"small argument",
+	"mutant:steep-half-plane",
+	"mutant:linear-small-atan",
 ])
