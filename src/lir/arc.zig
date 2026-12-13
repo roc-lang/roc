@@ -4124,7 +4124,9 @@ const Inserter = struct {
         for (deaths) |death| {
             const root = self.unitOf(death.root);
             if (!owned.contains(root)) continue;
-            if (self.dismantleFor(root) == null) continue;
+            // Dismantle analysis commits every death entry's root as an
+            // ordinary container in the same step that records the entry.
+            if (self.dismantleFor(root) == null) arcInvariant("ARC field death had no committed container");
             const mask = owned.residualMask(root) & death.field_mask;
             if (mask == 0) continue;
             try owned.takeResidualField(root, mask);
@@ -8307,7 +8309,10 @@ const Inserter = struct {
         const root = self.unitOf(plan.root);
         if (root != self.unitOf(local)) return null;
         if (!owned.contains(root)) return null;
-        const container = self.dismantleFor(root) orelse return null;
+        // Dismantle analysis commits a whole-move site's root as a container
+        // in the same step that records the site, and an owned-only
+        // container is in the owned set only in emissions that own it.
+        const container = self.dismantleFor(root) orelse arcInvariant("ARC whole-move residual had no committed container");
         // Another position lending the same value reads the callee's unit
         // of these fields, which the callee may release first.
         if (span) |operands| {
