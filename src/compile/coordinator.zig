@@ -4987,7 +4987,7 @@ pub const Coordinator = struct {
                 .{rejected_names.items},
             );
         defer self.gpa.free(headline);
-        var report = try Report.init(self.gpa, "Import Cycle Detected", headline, .runtime_error);
+        var report = try Report.init(self.gpa, "Import Cycle Detected", headline, .runtime_error, .source);
         errdefer report.deinit();
         try member.reports.append(self.gpa, report);
 
@@ -6485,7 +6485,7 @@ pub const Coordinator = struct {
             },
         };
         defer self.gpa.free(headline);
-        const report = try Report.init(self.gpa, title, headline, .runtime_error);
+        const report = try Report.init(self.gpa, title, headline, .runtime_error, .source);
         try mod.reports.append(self.gpa, report);
     }
 
@@ -7178,7 +7178,7 @@ pub const Coordinator = struct {
         };
         const after = try std.fmt.allocPrint(self.gpa, ": {s}.", .{@errorName(operation_error)});
         defer self.gpa.free(after);
-        const report = try Report.initWithPath(self.gpa, title, "", mod.path, after, .fatal);
+        const report = try Report.initWithPath(self.gpa, title, "", mod.path, after, .fatal, .build);
         try appendReportOwned(self.gpa, &mod.reports, report);
         return operation_error;
     }
@@ -7808,6 +7808,7 @@ pub const Coordinator = struct {
                 "Import Escapes Package Root",
                 "This relative import traverses above the current package's source root.",
                 .runtime_error,
+                .source,
             );
             try appendReportOwned(worker_alloc, reports, report);
             try discovered.append(worker_alloc, .{

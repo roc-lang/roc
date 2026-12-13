@@ -26,16 +26,26 @@ machine has already been configured with `afl-system-config`.
 
 ## Building
 
-Fuzz executables are linked as roc-compiler-fuzz's scheduled job links them:
+This command builds the parser fuzzer with system AFL++ on Linux.
 
 ```sh
 zig build -Dfuzz -Doptimize=ReleaseSafe -Dtarget=native-native-gnu -Dsystem-afl build-fuzz-parse
 ```
 
 On Linux, system AFL++ needs the gnu target because its `afl-compiler-rt.o` is
-built against glibc. `-Dsystem-afl=false` builds AFL++ from source instead.
-PR CI links `fuzz-tokenize`, `fuzz-parse` and `fuzz-format` this way; the
-nightly `fuzz-link` job in `.github/workflows/ci_zig.yml` links every target.
+built against glibc. PR CI links `fuzz-tokenize`, `fuzz-parse` and `fuzz-format`
+this way. The nightly `fuzz-link` job links every target.
+
+On x86_64 Linux, use the following command to match the roc-compiler-fuzz
+release. Zig builds the pinned AFL++ sources and statically links both the
+fuzzer and the tools in `zig-out/AFLplusplus/bin` with musl.
+
+```sh
+zig build -Dfuzz -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl -Dsystem-afl=false build-fuzz-parse
+```
+
+If you need to load a shared library as a custom mutator, use the system
+AFL++ build. Static musl executables cannot load shared libraries at runtime.
 
 ## Corpus replay
 

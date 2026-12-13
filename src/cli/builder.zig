@@ -1133,7 +1133,7 @@ pub fn isLLVMAvailable() bool {
 // --- Error Reporting Helpers ---
 
 fn renderLLVMNotAvailableError(allocator: Allocator, config: reporting.ReportingConfig) Allocator.Error!void {
-    var report = try reporting.Report.init(allocator, "LLVM Not Available", "LLVM is not available at compile time.", .fatal);
+    var report = try reporting.Report.init(allocator, "LLVM Not Available", "LLVM is not available at compile time.", .fatal, .build);
     defer report.deinit();
 
     try report.document.addLineBreak();
@@ -1151,7 +1151,7 @@ fn renderFileNotAccessibleError(
     err: std.Io.Dir.AccessError,
     config: reporting.ReportingConfig,
 ) Allocator.Error!void {
-    var report = try reporting.Report.init(allocator, "File Not Accessible", "Input bitcode file does not exist or is not accessible.", .fatal);
+    var report = try reporting.Report.init(allocator, "File Not Accessible", "Input bitcode file does not exist or is not accessible.", .fatal, .build);
     defer report.deinit();
 
     try report.document.addLineBreak();
@@ -1172,7 +1172,7 @@ fn renderLLVMError(
     llvm_message: []const u8,
     config: reporting.ReportingConfig,
 ) Allocator.Error!void {
-    var report = try reporting.Report.init(allocator, title, message, .fatal);
+    var report = try reporting.Report.init(allocator, title, message, .fatal, .build);
     defer report.deinit();
 
     try report.document.addLineBreak();
@@ -1187,7 +1187,7 @@ fn renderTargetError(
     llvm_message: []const u8,
     config: reporting.ReportingConfig,
 ) Allocator.Error!void {
-    var report = try reporting.Report.init(allocator, "Invalid Target", "Failed to get LLVM target for triple.", .fatal);
+    var report = try reporting.Report.init(allocator, "Invalid Target", "Failed to get LLVM target for triple.", .fatal, .build);
     defer report.deinit();
 
     try report.document.addLineBreak();
@@ -1206,7 +1206,7 @@ fn renderTargetMachineError(
     features: []const u8,
     config: reporting.ReportingConfig,
 ) Allocator.Error!void {
-    var report = try reporting.Report.init(allocator, "Target Machine Error", "Failed to create LLVM target machine with configuration.", .fatal);
+    var report = try reporting.Report.init(allocator, "Target Machine Error", "Failed to create LLVM target machine with configuration.", .fatal, .build);
     defer report.deinit();
 
     try report.document.addLineBreak();
@@ -1239,7 +1239,7 @@ fn renderEmitError(
     llvm_message: []const u8,
     config: reporting.ReportingConfig,
 ) Allocator.Error!void {
-    var report = try reporting.Report.init(allocator, "Object File Emit Error", "Failed to emit object file.", .fatal);
+    var report = try reporting.Report.init(allocator, "Object File Emit Error", "Failed to emit object file.", .fatal, .build);
     defer report.deinit();
 
     try report.document.addLineBreak();
