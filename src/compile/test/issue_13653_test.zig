@@ -7,7 +7,7 @@
 const std = @import("std");
 const expectLowersToLir = @import("lower_to_lir_harness.zig").expectLowersToLir;
 
-fn bigEncodedUnionSource(allocator: std.mem.Allocator, tag_count: usize) ![]u8 {
+fn bigEncodedUnionSource(allocator: std.mem.Allocator, tag_count: usize) std.mem.Allocator.Error![]u8 {
     var source: std.ArrayList(u8) = .empty;
     errdefer source.deinit(allocator);
     try source.appendSlice(allocator, "Big := [\n");
@@ -40,7 +40,7 @@ test "issue 13653: a 256-tag union deriving encoder_for lowers" {
     try expectLowersToLir(source);
 }
 
-fn bigRecordSource(allocator: std.mem.Allocator, field_count: usize, comptime use: []const u8) ![]u8 {
+fn bigRecordSource(allocator: std.mem.Allocator, field_count: usize, comptime use: []const u8) std.mem.Allocator.Error![]u8 {
     var source: std.ArrayList(u8) = .empty;
     errdefer source.deinit(allocator);
     try source.appendSlice(allocator, "big : Str -> { ");
