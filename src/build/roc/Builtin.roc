@@ -4619,20 +4619,25 @@ Builtin :: [].{
 			if index > length {
 				Err(OutOfBounds)
 			} else {
-				# The two loops append exactly `index` then `length - index` items plus
-				# the inserted one, so every unchecked append stays within `length + 1`.
-				var $result = List.with_capacity(length + 1)
-				var $i = 0
-				while $i < index {
-					$result = list_append_unsafe($result, list_get_unsafe(list, $i))
-					$i = $i + 1
+				# The reserved list is uniquely owned and not a slice, so its items
+				# can be moved within the buffer without refcount work. Appending
+				# puts the item at the end; when it belongs earlier, it is taken back
+				# out, the items from `index` on shift one slot toward the end, and
+				# the item fills the vacated slot.
+				appended = list_append_unsafe(list_reserve_for_append(list, 1), item)
+				if index == length {
+					Ok(appended)
+				} else {
+					inserted = list_move_out_unsafe(appended, length)
+					var $out = appended
+					var $slot = length
+					while $slot > index {
+						previous = minus_infallible($slot, 1)
+						$out = list_move_in_unsafe($out, $slot, list_move_out_unsafe($out, previous))
+						$slot = previous
+					}
+					Ok(list_move_in_unsafe($out, index, inserted))
 				}
-				$result = list_append_unsafe($result, item)
-				while $i < length {
-					$result = list_append_unsafe($result, list_get_unsafe(list, $i))
-					$i = $i + 1
-				}
-				Ok($result)
 			}
 		}
 
@@ -4642,11 +4647,7 @@ Builtin :: [].{
 		## expect [].rev() == []
 		## ```
 		rev : List(item) -> List(item)
-		rev = |list| {
-			# TODO: Optimize with in-place update when list is unique
-			empty_list = List.with_capacity(list.len())
-			list.fold_rev(empty_list, |item, newlist| list_append_unsafe(newlist, item))
-		}
+		rev = |list| list_reverse(list)
 
 		for_each! : List(item), (item => {}) => {}
 		for_each! = |items, fun!| {
@@ -28279,6 +28280,10 @@ list_release_excess_capacity : List(item) -> List(item)
 # Implemented by the compiler: removes every item, keeping the allocation and
 # its capacity when the list is uniquely owned
 list_clear : List(item) -> List(item)
+
+# Implemented by the compiler: reverses the items, in place when the list is
+# uniquely owned and into a copy otherwise
+list_reverse : List(item) -> List(item)
 
 # Unsafe conversion functions - these return simple records instead of Try types
 # They are low-level operations that get replaced by the compiler
