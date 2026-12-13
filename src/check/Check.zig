@@ -11030,7 +11030,8 @@ fn nextTagRowPart(self: *Self, cursor: *Var) ?types_mod.Tag.SafeMultiList.Range 
 /// root, named by its binding. Any other cycle is in a type no binding's type
 /// reaches (a lambda passed to a call, say), and is reported at the published
 /// root whose walk found it; one of its types becomes `.err`, after every
-/// report has its snapshot, so no checked type holds the cycle.
+/// report has its snapshot, so no checked type holds the cycle, and the code
+/// whose types reach it is retired (`retireCodeReachingRejectedCycles`).
 fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_root: ?CIR.Expr.Idx, env: *Env) std.mem.Allocator.Error!void {
     if (cycles.len == 0) return;
     const trace = tracy.trace(@src());
@@ -11070,7 +11071,215 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
     for (rejected.items) |var_| {
         try self.types.setVarContent(var_, .err);
     }
+    if (rejected.items.len != 0) try self.retireCodeReachingRejectedCycles(rejected.items);
 }
+
+/// Retire the code whose types reach a cycle `rejectSettledInfiniteTypes`
+/// rejected outside every binding root, once each such cycle's rejected
+/// variable is `.err` (`rejected`). The `.err` is the cycle's diagnostic
+/// recovery only: post-check lowering instantiates the type of every
+/// expression and pattern it lowers, so each one whose type reaches a rejected
+/// variable must be explicit recovery data (design.md "Every Rejection Is
+/// Explicit Recovery"). No binding's type reaches such a cycle, so the code
+/// holding it is a region of one expression, which this retires:
+///
+/// - Every expression whose own type, or whose call or dispatch type, reaches
+///   a rejected variable is an erroneous value.
+/// - Every expression whose types reach none but that reads a child that does
+///   (a call reads its callee's and arguments' types, a `match` its
+///   scrutinee's and branch patterns') is retired.
+/// - Either kind evaluates its operands before the first erroneous one, then
+///   crashes (Erroneous Call Operand Retirement).
+/// - Every statement over such a child (an expression statement, a `dbg`, a
+///   loop whose pattern binds such a type) is rejected.
+fn retireCodeReachingRejectedCycles(self: *Self, rejected: []const Var) Allocator.Error!void {
+    var targets = collections.DenseMap(Var, void).init(self.gpa);
+    defer targets.deinit();
+    for (rejected) |var_| try targets.put(self.types.resolveVar(var_).var_, {});
+
+    const node_count: usize = @intCast(self.cir.store.nodes.len());
+    var reaching = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, node_count);
+    defer reaching.deinit(self.gpa);
+    var roots: RejectedCycleRootReach = .{ .checker = self, .targets = &targets };
+    const tags = self.cir.store.nodes.field(.tag);
+    for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
+        const raw_node_idx: u32 = @intCast(node_slot);
+        roots.reached = false;
+        if (isExprNodeTag(tag)) {
+            const expr_idx: CIR.Expr.Idx = @fromBackingInt(raw_node_idx);
+            try roots.visit(ModuleEnv.varFrom(expr_idx));
+            if (tag == .expr_call or tag == .expr_field_access) {
+                try output_type_roots.forEachCallTypeRoot(self.cir, expr_idx, &roots);
+            } else if (isStaticDispatchExprTag(tag)) {
+                try output_type_roots.forEachStaticDispatchTypeRoot(self.cir, expr_idx, &roots);
+            }
+        } else if (isPatternNodeTag(tag)) {
+            try roots.visit(@fromBackingInt(raw_node_idx));
+        }
+        if (roots.reached) reaching.set(node_slot);
+    }
+
+    var consumers: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+    defer consumers.deinit(self.gpa);
+    var statements: std.ArrayListUnmanaged(CIR.Statement.Idx) = .empty;
+    defer statements.deinit(self.gpa);
+    var children: RejectedCycleChildReach = .{ .reaching = &reaching };
+    for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
+        if (!isExprNodeTag(tag) or reaching.isSet(node_slot)) continue;
+        const expr_idx: CIR.Expr.Idx = @fromBackingInt(@as(u32, @intCast(node_slot)));
+        if (self.cir.store.exprAs(expr_idx, .e_block)) |block| {
+            for (self.cir.store.sliceStatements(block.stmts)) |statement| {
+                children.found = false;
+                try self.visitStatementChildren(statement, &children);
+                if (children.found) try statements.append(self.gpa, statement);
+            }
+            // The block's value is its final expression's, so that one
+            // reaches no rejected variable either.
+            continue;
+        }
+        children.found = false;
+        try self.visitExprChildren(expr_idx, &children);
+        if (children.found) try consumers.append(self.gpa, expr_idx);
+    }
+
+    var retired: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+    defer retired.deinit(self.gpa);
+    for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
+        if (!isExprNodeTag(tag) or !reaching.isSet(node_slot)) continue;
+        const expr_idx: CIR.Expr.Idx = @fromBackingInt(@as(u32, @intCast(node_slot)));
+        self.call_operand_type_error_exprs.items[nodeSlot(expr_idx)] = true;
+        if (self.cir.store.exprKind(expr_idx) == .e_runtime_error or self.erroneous_value_exprs.contains(expr_idx)) continue;
+        try self.markErroneousValueExpr(expr_idx);
+        try retired.append(self.gpa, expr_idx);
+    }
+    for (consumers.items) |expr_idx| {
+        if (self.cir.store.exprKind(expr_idx) == .e_runtime_error or self.erroneous_value_exprs.contains(expr_idx)) continue;
+        try self.markErroneousValueExpr(expr_idx);
+        try retired.append(self.gpa, expr_idx);
+    }
+    // Every reaching operand is marked above.
+    for (retired.items) |expr_idx| try self.recordRejectedCycleOperandSequence(expr_idx, &reaching);
+    for (statements.items) |statement| {
+        const value: collections.OptionalId(CIR.Expr.Idx) = if (self.statementValueExpr(statement)) |expr_idx|
+            (if (reaching.isSet(nodeSlot(expr_idx))) .some(expr_idx) else .none)
+        else
+            .none;
+        const recorded = try self.erroneous_statements.getOrPut(self.gpa, statement);
+        if (!recorded.found_existing) recorded.value_ptr.* = value;
+    }
+}
+
+/// `recordRetiredOperandSequence` for an expression
+/// `retireCodeReachingRejectedCycles` retires. A name whose type reaches a
+/// rejected cycle is an erroneous value only because its use was instantiated
+/// at that type (`pick` in `pick(dbg 41, f(0, Z))`, which `f(0, Z)` relates
+/// to the cycle): reading a name runs nothing, so it is no operand the
+/// expression evaluates. The expression evaluates its other operands up to
+/// and including the first erroneous one, or all of them when none is, then
+/// crashes.
+fn recordRejectedCycleOperandSequence(self: *Self, expr_idx: CIR.Expr.Idx, reaching: *const std.DynamicBitSetUnmanaged) Allocator.Error!void {
+    const start = self.retired_operand_pool.items.len;
+    try self.appendEvaluationOperands(expr_idx, &self.retired_operand_pool);
+    var len: usize = 0;
+    var erroneous_len: ?usize = null;
+    for (start..self.retired_operand_pool.items.len) |index| {
+        const operand = self.retired_operand_pool.items[index];
+        if (reaching.isSet(nodeSlot(operand)) and exprIsNameUse(self.cir.store.exprKind(operand))) continue;
+        self.retired_operand_pool.items[start + len] = operand;
+        len += 1;
+        if (try self.operandIsErroneousValue(operand)) {
+            erroneous_len = len;
+            break;
+        }
+    }
+    const kept = erroneous_len orelse len;
+    self.retired_operand_pool.shrinkRetainingCapacity(start + kept);
+    if (kept == 0) {
+        _ = self.retired_operand_sequences.remove(expr_idx);
+        return;
+    }
+    try self.retired_operand_sequences.put(expr_idx, .{ .start = @intCast(start), .len = @intCast(kept) });
+}
+
+/// Whether an expression kind reads a name and computes nothing else.
+fn exprIsNameUse(kind: CIR.Expr.Kind) bool {
+    return switch (kind) {
+        .e_lookup_local,
+        .e_lookup_external,
+        .e_lookup_associated_local,
+        .e_lookup_associated,
+        .e_lookup_associated_resolved,
+        .e_lookup_required,
+        => true,
+        else => false,
+    };
+}
+
+/// The value expression a statement evaluates and consumes, if it has one.
+fn statementValueExpr(self: *const Self, statement: CIR.Statement.Idx) ?CIR.Expr.Idx {
+    const view = self.cir.store.statementView(statement);
+    return switch (self.cir.store.statementKind(statement)) {
+        .s_decl => view.s_decl.decode().expr,
+        .s_var => view.s_var.decode().expr,
+        .s_reassign => view.s_reassign.decode().expr,
+        .s_dbg => view.s_dbg.get(.expr),
+        .s_expr => view.s_expr.get(.expr),
+        .s_expect => view.s_expect.get(.body),
+        .s_for => view.s_for.decode().expr,
+        .s_return => view.s_return.get(.expr),
+        .s_var_uninitialized,
+        .s_while,
+        .s_infinite_loop,
+        .s_breakable_loop,
+        .s_crash,
+        .s_break,
+        .s_import,
+        .s_alias_decl,
+        .s_nominal_decl,
+        .s_where_alias_decl,
+        .s_type_anno,
+        .s_type_var_alias,
+        .s_runtime_error,
+        => null,
+    };
+}
+
+/// Whether any type root a node publishes reaches one of `targets`
+/// (`retireCodeReachingRejectedCycles`).
+const RejectedCycleRootReach = struct {
+    checker: *Self,
+    targets: *const collections.DenseMap(Var, void),
+    reached: bool = false,
+
+    pub fn visit(self: *RejectedCycleRootReach, var_: Var) Allocator.Error!void {
+        if (self.reached) return;
+        self.reached = try self.checker.varReachesAnyOf(var_, self.targets);
+    }
+
+    pub fn visitRequired(self: *RejectedCycleRootReach, maybe_var: ?Var, comptime _: []const u8) Allocator.Error!void {
+        if (maybe_var) |var_| try self.visit(var_);
+    }
+};
+
+/// Whether any direct child of a node (`visitExprChildren`,
+/// `visitStatementChildren`) reaches a rejected cycle's variable
+/// (`retireCodeReachingRejectedCycles`).
+const RejectedCycleChildReach = struct {
+    reaching: *const std.DynamicBitSetUnmanaged,
+    found: bool = false,
+
+    fn expr(self: *RejectedCycleChildReach, child: CIR.Expr.Idx) Allocator.Error!void {
+        if (self.reaching.isSet(nodeSlot(child))) self.found = true;
+    }
+
+    fn boundPattern(self: *RejectedCycleChildReach, pattern: CIR.Pattern.Idx) Allocator.Error!void {
+        if (self.reaching.isSet(nodeSlot(pattern))) self.found = true;
+    }
+
+    fn reassignTarget(self: *RejectedCycleChildReach, pattern: CIR.Pattern.Idx) Allocator.Error!void {
+        if (self.reaching.isSet(nodeSlot(pattern))) self.found = true;
+    }
+};
 
 /// One type variable flowing into another through a recorded scheme use
 /// (`rejectPolymorphicRecursion`): the use gave the scheme variable `to` a
@@ -69252,6 +69461,55 @@ fn varReachesError(self: *Self, root_var: Var) std.mem.Allocator.Error!bool {
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
     return self.varContainsError(root_var, &self.closed_walk_seen);
+}
+
+/// Whether `root_var` reaches one of `targets` (resolved variables), in a
+/// closed walk of its own over the edges `varContainsError` follows.
+fn varReachesAnyOf(self: *Self, root_var: Var, targets: *const collections.DenseMap(Var, void)) std.mem.Allocator.Error!bool {
+    self.closed_walk_seen.beginTraversal();
+    defer self.closed_walk_seen.endTraversal();
+    const stack = &self.type_visit_stack;
+    const stack_base = stack.items.len;
+    defer stack.items.len = stack_base;
+    try stack.append(self.gpa, root_var);
+
+    while (stack.items.len > stack_base) {
+        const resolved = self.types.resolveVar(stack.pop().?);
+        if (try visitOnce(&self.closed_walk_seen, resolved.var_)) continue;
+        if (targets.contains(resolved.var_)) return true;
+        switch (resolved.desc.content) {
+            .err, .flex, .rigid, .field_presence => {},
+            .alias => |alias| {
+                try stack.append(self.gpa, self.types.getAliasBackingVar(alias));
+                try stack.appendSlice(self.gpa, self.types.sliceAliasArgs(alias));
+            },
+            .structure => |flat_type| switch (flat_type) {
+                .tuple => |tuple| try stack.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
+                .nominal_type => |nominal| try stack.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
+                .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                    try stack.appendSlice(self.gpa, self.types.sliceVars(func.args));
+                    try stack.append(self.gpa, func.ret);
+                },
+                .record => |record| {
+                    const fields = self.types.getRecordFieldsSlice(record.fields);
+                    for (fields.items(.presence)) |presence| {
+                        try stack.append(self.gpa, presence.typeVar());
+                        if (presence.presenceVar()) |presence_var| try stack.append(self.gpa, presence_var);
+                    }
+                    try stack.append(self.gpa, record.ext);
+                },
+                .tag_union => |tag_union| {
+                    const tags = self.types.getTagsSlice(tag_union.tags);
+                    for (tags.items(.args)) |tag_args| {
+                        try stack.appendSlice(self.gpa, self.types.sliceVars(tag_args));
+                    }
+                    try stack.append(self.gpa, tag_union.ext);
+                },
+                .empty_record, .empty_tag_union => {},
+            },
+        }
+    }
+    return false;
 }
 
 fn varContainsError(self: *Self, root_var: Var, visited: anytype) std.mem.Allocator.Error!bool {

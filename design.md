@@ -15721,7 +15721,27 @@ the occurs check, which follows the same edges, and the tightest root whose
 type reaches a cycle reports it by name and becomes `.err`. A cycle no
 rejected root's type reaches, such as one in a lambda passed straight to a
 call, is reported at the output root whose walk found it, and one of the
-cycle's variables becomes `.err` after every report has its snapshot.
+cycle's variables becomes `.err` after every report has its snapshot. That
+`.err` is the report's recovery only, which is incomplete wherever lowering
+instantiates a type reaching it (Every Rejection Is Explicit Recovery), so
+the code holding the cycle is retired as well
+(`retireCodeReachingRejectedCycles`). No binding's type reaches the cycle,
+so that code is one region of a single expression: every expression whose
+own type, or whose call or dispatch type, reaches the rejected variable is
+an erroneous value; an expression whose types do not but that reads such a
+child (a call its callee and arguments, a `match` its scrutinee and branch
+patterns, a `for` its pattern) is retired; either kind evaluates its
+operands before the first erroneous one (Erroneous Call Operand
+Retirement); and a statement over such a child (an expression statement, a
+`dbg`) is rejected. A name whose use was instantiated at the cycle reads
+nothing, so it is no evaluated operand: in `pick(dbg 41, f(0, Z), dbg 42)`,
+where the use of an anonymously recursive `f` copies its cycle, `pick` and
+the call are erroneous, the call evaluates `dbg 41` and then `f(0, Z)`,
+which crashes, and `dbg 42` never runs. In
+`List.map([Nil], |x| if x == Cons(x) 1 else 0)` the callee (instantiated at
+the cyclic type), the list and the lambda are erroneous and the call is the
+runtime error, while an enclosing
+`List.len(...)` keeps its `U64` and runs up to that crash.
 A dispatch this module resolved to a definition the check rejected was
 selected while that definition still had its inferred type, so it succeeded
 then; it is rejected now at the expression that owns it, with no report of
