@@ -106,3 +106,4 @@ simdU32x4 targets/simd/simdU32x4.roc 00ffffffff800000
 simdI32x4 targets/simd/simdI32x4.roc 0080000000ffffff
 simdU64x2 targets/simd/simdU64x2.roc 00ffffffffffffff
 simdI64x2 targets/simd/simdI64x2.roc 008000000000000001
+simdStore targets/simd/simdStore.roc 100f0102030405060708090a0b0c0d0e
