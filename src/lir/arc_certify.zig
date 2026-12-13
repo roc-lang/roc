@@ -6100,7 +6100,44 @@ const Certifier = struct {
                     cursor = rc.next;
                 },
                 .dyn => |dyn_stmt| {
-                    try self.applyDyn(&state, dyn_stmt.target, self.store.stmtRow(dyn_stmt.data));
+                    const op = self.store.stmtRow(dyn_stmt.data);
+                    try self.applyDyn(&state, dyn_stmt.target, op);
+                    switch (op) {
+                        // A descriptor read of a call result's discriminant
+                        // refines that call's outcomes, as a layout read does.
+                        .tag_discriminant => |read| {
+                            const target = dyn_stmt.target.?;
+                            const source_value = try self.requireAggregateRepresentation(&state, read.base);
+                            try state.removeOutcomeDiscriminant(target);
+                            if (source_value != no_value and
+                                !self.values.items[source_value].call_outcomes.isEmpty())
+                            {
+                                try state.setOutcomeDiscriminant(target, source_value);
+                            }
+                        },
+                        .frame_alloc,
+                        .table_entry,
+                        .copy,
+                        .field_addr,
+                        .list_item_addr,
+                        .box_payload_addr,
+                        .tag_payload_addr,
+                        .record,
+                        .record_update,
+                        .tag,
+                        .list,
+                        .box,
+                        .slot_alloc,
+                        .slot_store,
+                        .eq,
+                        .hash,
+                        .inspect,
+                        .call_erased,
+                        .closure,
+                        .view,
+                        .adapt,
+                        => {},
+                    }
                     cursor = dyn_stmt.next;
                 },
                 .decref_if_initialized => |rc| {

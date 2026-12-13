@@ -1568,6 +1568,39 @@ pub fn findOutcomeRefinement(
                 },
                 .field, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return null,
             },
+            .dyn => |dyn_stmt| switch (store.stmtRow(dyn_stmt.data)) {
+                // A result known by its descriptor reads its discriminant
+                // through it; a union with a closed row switches on the same
+                // constant positions its callee's `dyn.tag` constructs.
+                .tag_discriminant => |read| {
+                    if (discriminant != null) return null;
+                    if (std.mem.findScalar(LIR.LocalId, aliases.items, read.base) == null) return null;
+                    discriminant = dyn_stmt.target.?;
+                    cursor = dyn_stmt.next;
+                },
+                .frame_alloc,
+                .table_entry,
+                .copy,
+                .field_addr,
+                .list_item_addr,
+                .box_payload_addr,
+                .tag_payload_addr,
+                .record,
+                .record_update,
+                .tag,
+                .list,
+                .box,
+                .slot_alloc,
+                .slot_store,
+                .eq,
+                .hash,
+                .inspect,
+                .call_erased,
+                .closure,
+                .view,
+                .adapt,
+                => return null,
+            },
             .join => |join| {
                 // A statement `match` over the result declares its merge join
                 // before reading the discriminant and switches in the join's
@@ -1606,7 +1639,6 @@ pub fn findOutcomeRefinement(
             .jump,
             .ret,
             .crash,
-            .dyn,
             => return null,
         }
     }
