@@ -29,6 +29,7 @@ const arc_solve = @import("arc_solve.zig");
 const arc_liveness = @import("arc_liveness.zig");
 const arc_certify = @import("arc_certify.zig");
 const arc_dismantle = @import("arc_dismantle.zig");
+const arc_read_slots = @import("arc_read_slots.zig");
 const ArcSnapshot = @import("arc_state.zig").Snapshot;
 const LoopForest = collections.LoopForest;
 const Row = arc_liveness.Row;
@@ -628,6 +629,7 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
     );
     defer solution.deinit();
     inserter.solution = &solution;
+    try arc_read_slots.solve(store.allocator, store, layouts, local_contains_refcounted, &solution);
     step_started = timingLap(timing, step_started, .solve);
 
     var dismantle_metrics: arc_dismantle.TaskMetrics = .{};
@@ -689,7 +691,7 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
     var projection_decisions: ?CompleteProjectionDecisions = null;
     defer if (projection_decisions) |*decisions| decisions.deinit(store.allocator);
     if (fused) {
-        try recordProcedureFacts(store, &solution);
+        try recordProcedureFacts(store, layouts, &solution);
         step_started = timingLap(timing, step_started, .settle);
     } else {
         const source_prefix = store.captureBodyPrefix();
@@ -721,7 +723,7 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
             const takes: arc_solve.TakeSource = if (any_take) .{ .set = planned } else .none;
             try arc_solve.settleUniquenessWithOptions(store.allocator, store, layouts, local_contains_refcounted, &solution, takes, options.consume_dead_boxes, uniqueness_options);
         }
-        try recordProcedureFacts(store, &solution);
+        try recordProcedureFacts(store, layouts, &solution);
         step_started = timingLap(timing, step_started, .settle);
     }
 
@@ -837,10 +839,20 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
             else
                 variants.sigs.items[proc_index - solution.sigs.len];
         }
+        // A variant shares its source's body, and so its read-slot rows.
+        const all_read_slot_spans = try store.allocator.alloc(arc_sig.ReadSlotSpan, store.procSpecCount());
+        defer store.allocator.free(all_read_slot_spans);
+        @memset(all_read_slot_spans, .empty);
+        @memcpy(all_read_slot_spans[0..solution.read_slot_spans.len], solution.read_slot_spans);
+        if (solution.read_slot_spans.len != 0) for (variants.queue.items) |job| {
+            all_read_slot_spans[@backingInt(job.variant)] = solution.read_slot_spans[@backingInt(job.source)];
+        };
         try arc_certify.certifyStoreOrPanic(store.allocator, store, layouts, .{
             .sigs = all_sigs,
             .outcomes = solution.outcomes,
             .ret_conditions = solution.ret_conditions,
+            .read_slots = solution.read_slots,
+            .read_slot_spans = all_read_slot_spans,
         }, options.roots);
     }
     return .{ .deferred_erased_calls = deferred_erased_calls };
@@ -1119,7 +1131,7 @@ fn requireHoleParamsBorrowed(store: *const LirStore, layouts: *const layout_mod.
     }
 }
 
-fn recordProcedureFacts(store: *LirStore, solution: *const arc_solve.Solution) ResourceError!void {
+fn recordProcedureFacts(store: *LirStore, layouts: *const layout_mod.Store, solution: *const arc_solve.Solution) ResourceError!void {
     const proc_count = store.procSpecCount();
     try recordTailGroups(store, solution);
     var words = std.ArrayList(u32).empty;
@@ -1133,7 +1145,21 @@ fn recordProcedureFacts(store: *LirStore, solution: *const arc_solve.Solution) R
         try words.ensureTotalCapacity(store.allocator, rows.len);
         for (rows) |row| words.appendAssumeCapacity(@bitCast(row));
         const conditions = try store.addU32Span(words.items);
+        words.clearRetainingCapacity();
+        const read_rows = solution.sigTable().readSlotsOf(proc);
+        if (read_rows.len != 0) {
+            const params = store.getLocalSpan(store.getProcSpecImmediate(proc).args);
+            for (read_rows) |row| {
+                const refcounted = try arc_read_slots.refcountedSlots(store.allocator, layouts, store.getLocal(GuardedList.at(params, row.position)).layout_idx);
+                const unread = refcounted & ~row.slots;
+                try words.appendSlice(store.allocator, &.{ row.position, @popCount(unread) });
+                var bits = unread;
+                while (bits != 0) : (bits &= bits - 1) try words.append(store.allocator, @ctz(bits));
+            }
+        }
+        const unread_slots = try store.addU32Span(words.items);
         const spec = store.getProcSpecPtr(proc);
+        spec.rc_param_unread_slots = unread_slots;
         spec.rc_read_only_params = sig.read_only_params;
         spec.rc_ret_unique = sig.ret_unique;
         spec.rc_ret_unique_fields = sig.ret_unique_fields;
@@ -2011,6 +2037,8 @@ const VariantTable = struct {
             // The variant's body is the source's, so it has the source's shapes.
             .shapes = source_spec.shapes,
             .stack_probe = source_spec.stack_probe,
+            // It reads the same slots of the positions it keeps borrowed.
+            .rc_param_unread_slots = source_spec.rc_param_unread_slots,
         }, store.procLoc(callee));
         try store.copyProcDebugInfo(variant, callee);
         entry.value_ptr.* = variant;
@@ -7409,6 +7437,12 @@ const Inserter = struct {
                 if (callee) |direct| {
                     if (self.solution.isPinnedProc(direct)) continue;
                 }
+                // A container that has given a field away no longer holds a
+                // unit of every field, so it lends its remaining fields to
+                // a callee that never reads the others and cannot move
+                // (design.md "Borrowed Read Slots").
+                if (owned.contains(self.unitOf(local)) and
+                    owned.residualMask(self.unitOf(local)) != owned.fullResidualMask(self.unitOf(local))) continue;
                 const requires_tail_transfer = if (tail_call) |fact|
                     !fact.argumentOutlivesScc(position, self.current_sig)
                 else

@@ -270,6 +270,10 @@ pub const Solution = struct {
     unique_conds: []arc_sig.ParamMask,
     /// Flat conditional-return rows referenced by `RcSig.ret_conditions`.
     ret_conditions: []arc_sig.RetCondition,
+    /// Flat borrowed read-slot rows and each procedure's span of them
+    /// (`arc_read_slots.solve`, `SigTable.read_slot_spans`).
+    read_slots: []arc_sig.ParamReadSlots = &.{},
+    read_slot_spans: []arc_sig.ReadSlotSpan = &.{},
     /// Bit set => the proc's signature is pinned by ABI (roots, hosted,
     /// erased-callable, bodyless, and address-escaping procs) or for
     /// stability (`LIR.LirProcSpec.stable_signature`). Pinned procs are never
@@ -297,6 +301,8 @@ pub const Solution = struct {
         self.allocator.free(self.sigs);
         self.allocator.free(self.outcomes);
         self.allocator.free(self.ret_conditions);
+        self.allocator.free(self.read_slots);
+        self.allocator.free(self.read_slot_spans);
         self.allocator.free(self.proc_statements.starts);
         self.allocator.free(self.proc_statements.items);
         self.allocator.free(self.available_outcome_spans);
@@ -578,7 +584,7 @@ pub const Solution = struct {
     }
 
     pub fn sigTable(self: *const Solution) arc_sig.SigTable {
-        return .{ .sigs = self.sigs, .outcomes = self.outcomes, .ret_conditions = self.ret_conditions };
+        return .{ .sigs = self.sigs, .outcomes = self.outcomes, .ret_conditions = self.ret_conditions, .read_slots = self.read_slots, .read_slot_spans = self.read_slot_spans };
     }
 
     pub fn sigOf(self: *const Solution, proc: LIR.LirProcSpecId) arc_sig.RcSig {

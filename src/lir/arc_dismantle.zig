@@ -791,7 +791,7 @@ const Analysis = struct {
     }
 
     /// The container a source local stands for: itself, or its alias root.
-    fn resolveRoot(self: *Analysis, local: LIR.LocalId) LIR.LocalId {
+    fn resolveRoot(self: *const Analysis, local: LIR.LocalId) LIR.LocalId {
         const index = @backingInt(local);
         if (self.projected_container[index].get()) |container| {
             if (container != index) return @fromBackingInt(container);
@@ -3421,6 +3421,50 @@ fn readsThroughHeldView(analysis: *const Analysis, held: *const std.AutoHashMapU
     return false;
 }
 
+/// The pieces a whole use of container `local` observes: every piece, except
+/// at a direct call passing the container only at borrowed positions whose
+/// callee reads only some of its slots, which observes the pieces holding
+/// those slots (design.md "Borrowed Read Slots"). A frame-replacing call
+/// moves every argument out of the frame it replaces, so it observes every
+/// piece. Bits outside `rc_mask` stay set: a whole use reads the container's
+/// inline representation.
+fn wholeUseObservation(
+    store: *const LirStore,
+    solution: *const arc_solve.Solution,
+    analysis: *const Analysis,
+    owner: LIR.LirProcSpecId,
+    local: LIR.LocalId,
+    pieces: []const SlotRange,
+    rc_mask: u64,
+    stmt: LIR.CFStmtId,
+) u64 {
+    const every_piece = ~@as(u64, 0);
+    const call = switch (store.getCFStmtImmediate(stmt).*) {
+        .assign_call => |call| call,
+        else => return every_piece,
+    };
+    if (solution.tailCallAt(owner, stmt) != null) return every_piece;
+    const local_layout = store.getLocal(local).layout_idx;
+    const args = store.getLocalSpan(call.args);
+    var read_slots: u64 = 0;
+    var passed = false;
+    for (0..GuardedList.borrowLen(args)) |position| {
+        const arg = GuardedList.at(args, position);
+        if (analysis.isView(arg) or analysis.resolveRoot(arg) != local) continue;
+        if (store.getLocal(arg).layout_idx != local_layout) return every_piece;
+        read_slots |= solution.sigTable().paramReadSlots(call.proc, position) orelse return every_piece;
+        passed = true;
+    }
+    if (!passed) return every_piece;
+    var observed = ~rc_mask;
+    for (pieces, 0..) |piece, index| {
+        if (piece.first >= 64) continue;
+        const piece_slots = (if (piece.count >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(piece.count)) - 1) << @intCast(piece.first);
+        if (read_slots & piece_slots != 0) observed |= @as(u64, 1) << @intCast(index);
+    }
+    return observed;
+}
+
 /// A reachable statement naming the candidate, which places it in its
 /// procedure's call-graph component, or null for a candidate with no
 /// occurrence (which never commits a plan).
@@ -4566,12 +4610,16 @@ pub fn compute(
                     // view dismantles is a whole use of the view's slots.
                     const union_whole_uses: []const LIR.CFStmtId = if (union_root) |root_entry| root_entry.whole_uses.items else &.{};
                     for (candidate.whole_uses.items) |stmt| {
+                        const observed = if (entry.view or union_root != null)
+                            ~@as(u64, 0)
+                        else
+                            wholeUseObservation(store, solution, &analysis, @fromBackingInt(@intCast(owner)), local, pieces.items, rc_mask, stmt);
                         const slot = try read_kinds.getOrPut(stmt);
                         if (slot.found_existing) {
-                            slot.value_ptr.bit = ~@as(u64, 0);
+                            slot.value_ptr.bit |= observed;
                             slot.value_ptr.consuming = false;
                         } else {
-                            slot.value_ptr.* = .{ .bit = ~@as(u64, 0), .consuming = false };
+                            slot.value_ptr.* = .{ .bit = observed, .consuming = false };
                         }
                     }
                     for (union_whole_uses) |stmt| {

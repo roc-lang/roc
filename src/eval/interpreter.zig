@@ -1500,6 +1500,22 @@ pub const Interpreter = struct {
         );
     }
 
+    /// The ownership slots of borrowed parameter `position` the procedure
+    /// never reads, as a residual-shell span (`LirProcSpec.rc_param_unread_slots`).
+    fn unreadParamSlots(self: *const LirInterpreter, proc_spec: LirProcSpec, position: usize) LIR.U32Span {
+        if (position >= 64 or (proc_spec.rc_borrowed_params & (@as(u64, 1) << @intCast(position))) == 0) return .empty();
+        const words = self.store.getU32Span(proc_spec.rc_param_unread_slots);
+        var cursor: u32 = 0;
+        while (cursor < words.len) {
+            const count = GuardedList.at(words, cursor + 1);
+            if (GuardedList.at(words, cursor) == position) {
+                return .{ .start = proc_spec.rc_param_unread_slots.start + cursor + 2, .len = count };
+            }
+            cursor += 2 + count;
+        }
+        return .empty();
+    }
+
     fn setLocalCheckedWithResidualShell(
         self: *LirInterpreter,
         frame: *Frame,
@@ -2210,7 +2226,10 @@ pub const Interpreter = struct {
                 }
                 frame.setLocal(param, coerced);
             } else {
-                try self.setLocalChecked(&frame, null, param, coerced, false);
+                // A borrowed struct parameter's caller may have given away
+                // the slots its body never reads (design.md "Borrowed Read
+                // Slots"), so only the others hold live units.
+                try self.setLocalCheckedWithResidualShell(&frame, null, param, coerced, false, self.unreadParamSlots(proc_spec, i), .items);
             }
         }
         const body = self.requireProcBody(proc_id, proc_spec);
