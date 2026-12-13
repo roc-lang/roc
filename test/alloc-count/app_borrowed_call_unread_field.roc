@@ -31,8 +31,10 @@ step_sibling = |state, x| {
 	{ stack: next_stack, pc: next_pc, env: state.env }
 }
 
+# The stack's capacity depends on `n`, so it is allocated at run time rather
+# than built as a constant, which the first append would have to copy.
 initial : U64 -> VmState
-initial = |n| { stack: List.with_capacity(256), pc: n, env: List.with_capacity(4).append(n) }
+initial = |n| { stack: List.with_capacity(256 + n), pc: n, env: List.with_capacity(4).append(n) }
 
 scalar! : U64 => Str
 scalar! = |n| {
