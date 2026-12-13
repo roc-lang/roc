@@ -16,7 +16,7 @@ runs:
         echo "version=$version" >> "$GITHUB_OUTPUT"
 
     # Release versions are supported on setup-roc main, not yet in a tagged release.
-    - uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf # ratchet:roc-lang/setup-roc@main
+    - uses: roc-lang/setup-roc@c4ad532054c48a3a67f9eba42371d9b02e0dee55 # ratchet:roc-lang/setup-roc@main
       with:
         version: ${{ steps.pin.outputs.version }}
         cache: 'false'
