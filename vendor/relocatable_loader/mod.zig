@@ -157,7 +157,8 @@ pub const Parsed = struct {
     /// The `len` bytes the global symbol `name` defines, read from the object
     /// without loading it. Null when the object defines no global of that
     /// name, when the bytes are not all in its section's file bytes, or when
-    /// a relocation patches them, since then they are not the loaded value.
+    /// a relocation starts inside them, since then they are not the loaded
+    /// value.
     pub fn globalBytes(self: Parsed, name: []const u8, len: usize) ?[]const u8 {
         for (self.symbols) |symbol| {
             if (symbol.kind != .defined or !symbol.global or !std.mem.eql(u8, symbol.name, name)) continue;

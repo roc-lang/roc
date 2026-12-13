@@ -1135,12 +1135,16 @@ test "glue plugin stamp is read-only data checked before loading" {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const parsed = try eval_mod.object_image.parse(arena.allocator(), plugin.bytes);
+    var stamp_symbols: usize = 0;
     for (parsed.symbols) |symbol| {
         if (!std.mem.eql(u8, symbol.name, "roc_plugin_stamp_v1")) continue;
+        stamp_symbols += 1;
         try std.testing.expect(symbol.kind == .defined and symbol.global);
         try std.testing.expect(parsed.sections[symbol.section].kind == .readonly);
     }
-    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&stamp), parsed.globalBytes("roc_plugin_stamp_v1", @sizeOf(GluePluginStampV1)).?);
+    try std.testing.expectEqual(@as(usize, 1), stamp_symbols);
+    const stamp_bytes = parsed.globalBytes("roc_plugin_stamp_v1", @sizeOf(GluePluginStampV1)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&stamp), stamp_bytes);
 
     var image = try loadVerifiedGluePlugin(gpa, &diagnostics.writer, plugin, &stamp, false);
     image.deinit();
