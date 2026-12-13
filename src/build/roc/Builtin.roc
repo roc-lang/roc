@@ -8571,15 +8571,18 @@ Builtin :: [].{
 			## ```
 			rem_by : I8, I8 -> I8
 
-			## Return the modulus of the first [I8] by the second. The modulus is
-			## the remainder left after dividing one number by another, and is
-			## always in the range `0` up to (but not including) the absolute value
-			## of the divisor. Unlike [I8.rem_by], the sign of the result matches the
-			## sign of the divisor.
+			## Return the modulus of the first [I8] by the second: the remainder left
+			## after dividing with the quotient rounded toward negative infinity, as
+			## [I8.div_floor_by] does. The result is `0` or has the sign of the
+			## divisor, and its absolute value is less than the absolute value of the
+			## divisor. Unlike [I8.rem_by], whose result has the sign of the dividend,
+			## a negative divisor gives a result from just above the divisor up to `0`.
 			## ```roc
 			## expect I8.mod_by(7, 3) == 1
 			##
 			## expect I8.mod_by(-7, 3) == 2
+			##
+			## expect I8.mod_by(7, -3) == -2
 			## ```
 			mod_by : I8, I8 -> I8
 
@@ -10281,15 +10284,18 @@ Builtin :: [].{
 			## ```
 			rem_by : I16, I16 -> I16
 
-			## Return the modulus of the first [I16] by the second. The modulus is
-			## the remainder left after dividing one number by another, and is
-			## always in the range `0` up to (but not including) the absolute value
-			## of the divisor. Unlike [I16.rem_by], the sign of the result matches the
-			## sign of the divisor.
+			## Return the modulus of the first [I16] by the second: the remainder left
+			## after dividing with the quotient rounded toward negative infinity, as
+			## [I16.div_floor_by] does. The result is `0` or has the sign of the
+			## divisor, and its absolute value is less than the absolute value of the
+			## divisor. Unlike [I16.rem_by], whose result has the sign of the dividend,
+			## a negative divisor gives a result from just above the divisor up to `0`.
 			## ```roc
 			## expect I16.mod_by(7, 3) == 1
 			##
 			## expect I16.mod_by(-7, 3) == 2
+			##
+			## expect I16.mod_by(7, -3) == -2
 			## ```
 			mod_by : I16, I16 -> I16
 
@@ -12064,15 +12070,18 @@ Builtin :: [].{
 			## ```
 			rem_by : I32, I32 -> I32
 
-			## Return the modulus of the first [I32] by the second. The modulus is
-			## the remainder left after dividing one number by another, and is
-			## always in the range `0` up to (but not including) the absolute value
-			## of the divisor. Unlike [I32.rem_by], the sign of the result matches the
-			## sign of the divisor.
+			## Return the modulus of the first [I32] by the second: the remainder left
+			## after dividing with the quotient rounded toward negative infinity, as
+			## [I32.div_floor_by] does. The result is `0` or has the sign of the
+			## divisor, and its absolute value is less than the absolute value of the
+			## divisor. Unlike [I32.rem_by], whose result has the sign of the dividend,
+			## a negative divisor gives a result from just above the divisor up to `0`.
 			## ```roc
 			## expect I32.mod_by(7, 3) == 1
 			##
 			## expect I32.mod_by(-7, 3) == 2
+			##
+			## expect I32.mod_by(7, -3) == -2
 			## ```
 			mod_by : I32, I32 -> I32
 
@@ -13930,15 +13939,18 @@ Builtin :: [].{
 			## ```
 			rem_by : I64, I64 -> I64
 
-			## Return the modulus of the first [I64] by the second. The modulus is
-			## the remainder left after dividing one number by another, and is
-			## always in the range `0` up to (but not including) the absolute value
-			## of the divisor. Unlike [I64.rem_by], the sign of the result matches the
-			## sign of the divisor.
+			## Return the modulus of the first [I64] by the second: the remainder left
+			## after dividing with the quotient rounded toward negative infinity, as
+			## [I64.div_floor_by] does. The result is `0` or has the sign of the
+			## divisor, and its absolute value is less than the absolute value of the
+			## divisor. Unlike [I64.rem_by], whose result has the sign of the dividend,
+			## a negative divisor gives a result from just above the divisor up to `0`.
 			## ```roc
 			## expect I64.mod_by(7, 3) == 1
 			##
 			## expect I64.mod_by(-7, 3) == 2
+			##
+			## expect I64.mod_by(7, -3) == -2
 			## ```
 			mod_by : I64, I64 -> I64
 
@@ -15835,15 +15847,18 @@ Builtin :: [].{
 			## ```
 			rem_by : I128, I128 -> I128
 
-			## Return the modulus of the first [I128] by the second. The modulus is
-			## the remainder left after dividing one number by another, and is
-			## always in the range `0` up to (but not including) the absolute value
-			## of the divisor. Unlike [I128.rem_by], the sign of the result matches the
-			## sign of the divisor.
+			## Return the modulus of the first [I128] by the second: the remainder left
+			## after dividing with the quotient rounded toward negative infinity, as
+			## [I128.div_floor_by] does. The result is `0` or has the sign of the
+			## divisor, and its absolute value is less than the absolute value of the
+			## divisor. Unlike [I128.rem_by], whose result has the sign of the dividend,
+			## a negative divisor gives a result from just above the divisor up to `0`.
 			## ```roc
 			## expect I128.mod_by(7, 3) == 1
 			##
 			## expect I128.mod_by(-7, 3) == 2
+			##
+			## expect I128.mod_by(7, -3) == -2
 			## ```
 			mod_by : I128, I128 -> I128
 
