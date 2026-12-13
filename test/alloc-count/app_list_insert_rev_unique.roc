@@ -9,8 +9,11 @@ run! : Str => Str
 run! = |input| {
 	offset = Str.count_utf8_bytes(input)
 
-	var $inserted = List.with_capacity(32)
+	# A constant capacity is reserved at compile time and allocated when the
+	# list first grows, so the count starts before the list is created: making
+	# and filling it allocates once, and the inserts themselves allocate nothing.
 	insert_before = Host.alloc_count!()
+	var $inserted = List.with_capacity(32)
 	var $i = 0
 	while $i < 32 {
 		# Insert at the front so every element shifts.
