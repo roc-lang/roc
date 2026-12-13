@@ -94,27 +94,30 @@ duplicate_cost! = |shape, keys| {
 }
 
 ## Build the source list in the requested storage shape. Returns the list,
-## an optional retained owner, and the allocations the list releases when
-## `from_list` consumes it (none while another owner keeps it).
-Source(item) : { list : List(item), keeper : List(item), owned : U64 }
+## an optional retained owner, the allocations the list releases when
+## `from_list` consumes it (none while another owner keeps it), and the keys
+## of the members its allocation holds outside its view. A seamless slice
+## keeps the members dropped before it until its allocation is freed, so
+## consuming a unique slice releases those members too.
+Source(item) : { list : List(item), keeper : List(item), owned : U64, hidden : List(U8) }
 
 source : Shape(item), List(U8), U8 -> Source(item)
 source = |shape, keys, form| {
 	items = keys.map(shape.fresh)
 	match form % 5 {
-		0 => { list: items, keeper: [], owned: if (keys.is_empty()) 0 else 1 }
-		1 => { list: items, keeper: items, owned: 0 }
+		0 => { list: items, keeper: [], owned: if (keys.is_empty()) 0 else 1, hidden: [] }
+		1 => { list: items, keeper: items, owned: 0, hidden: [] }
 		2 => {
 			big = [(shape.fresh)(0), (shape.fresh)(1)].concat(items)
-			{ list: big.drop_first(2), keeper: [], owned: 1 }
+			{ list: big.drop_first(2), keeper: [], owned: 1, hidden: [0, 1] }
 		}
 		3 => {
 			big = [(shape.fresh)(0)].concat(items)
-			{ list: big.drop_first(1), keeper: big, owned: 0 }
+			{ list: big.drop_first(1), keeper: big, owned: 0, hidden: [0] }
 		}
 		_ => {
 			spare = items.fold(List.with_capacity(keys.len() + 16), |acc, item| acc.append(item))
-			{ list: spare, keeper: [], owned: 1 }
+			{ list: spare, keeper: [], owned: 1, hidden: [] }
 		}
 	}
 }
@@ -154,14 +157,18 @@ from_list_statement! : Shape(item), List(U8), U8, U8 => {}
 from_list_statement! = |shape, keys, form, removal| {
 	expected = first_seen(keys)
 	duplicates = duplicate_cost!(shape, keys)
-	{ list, keeper, owned } = source(shape, keys, form)
+	{ list, keeper, owned, hidden } = source(shape, keys, form)
+	var $hidden_cost = 0
+	for k in hidden {
+		$hidden_cost = $hidden_cost + cost!(shape, k)
+	}
 	consumed = keeper.is_empty() and form % 2 == 0
 	snapshot = keeper.map(shape.token)
 	before = Star.live_alloc_count!()
 	built = Star.measure!("from_list", || Set.from_list(list))
 	after = Star.live_alloc_count!()
 	allocations = built.stats.allocs + built.stats.reallocs
-	released = if (consumed) owned + duplicates else 0
+	released = if (consumed) owned + $hidden_cost + duplicates else 0
 	expected_live = before + allocations - released
 	actual = built.value.to_list().map(shape.token)
 	verdict = judge(expected, actual, expected_live, after, allocations)
