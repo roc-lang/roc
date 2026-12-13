@@ -58,7 +58,7 @@ trap = |case| {
 }
 
 ## Every decoder's result on the slice must equal its result on a fresh list.
-same! : Wide.Ops(e, eb), List(U8), List(U8) => {}
+same! : Wide.Ops(e, eb, p), List(U8), List(U8) => {}
 same! = |ops, slice, fresh| {
 	if (ops.observe)((ops.le)(slice)) != (ops.observe)((ops.le)(fresh)) or (ops.observe)((ops.be)(slice)) != (ops.observe)((ops.be)(fresh)) {
 		crash "Str.from_${ops.name}_le/be decoded a slice differently from a fresh list"
@@ -176,7 +176,7 @@ property = Fuzz.target_with!({
 	generator,
 	test!,
 	show: |case| if (!in_bounds(case)) "outside bounds" else "parent=${Str.inspect(case.before.concat(body(case)).concat(trap(case)).concat(case.after))} start=${case.before.len().to_str()} len=${body(case).len().to_str()} how=${case.how.to_str()}",
-}).with_goals(Wide.goals.concat(["odd sublist", "odd drop", "odd split", "partial before trap", "mutant:pair-outside-slice", "mutant:partial-outside-slice"]))
+}).with_goals(Wide.goals.concat(["odd sublist", "odd drop", "odd split", "partial before trap", "mutant:pair-outside-slice", "mutant:partial-outside-slice", "utf16 problem equal and unequal", "utf32 problem equal and unequal"]))
 
 ## A view one byte into its parent: misaligned for code units and loads.
 view : List(U8) -> List(U8)

@@ -189,7 +189,7 @@ property = Fuzz.target_with!({
 	Wide.goals
 		.concat(Utf.position_goals)
 		.concat(["last inline byte", "first heap byte", "pair across eight units", "ASCII then dense", "probe starts a chunk", "probe ends a chunk", "invalid at block edge", "partial after chunk"])
-		.concat(["marked utf16 le", "marked utf16 be", "marked utf32 le", "marked utf32 be", "high before partial", "mutant:partial-before-high"])
+		.concat(["marked utf16 le", "marked utf16 be", "marked utf32 le", "marked utf32 be", "high before partial", "mutant:partial-before-high", "utf16 problem equal and unequal", "utf32 problem equal and unequal"])
 		.concat(List.from_iter((0.U64).until(16)).map(|k| "tail ${k.to_str()}")),
 )
 

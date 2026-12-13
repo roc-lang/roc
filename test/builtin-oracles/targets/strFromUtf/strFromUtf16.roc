@@ -145,7 +145,7 @@ property = Fuzz.target_with!({
 	generator,
 	test!,
 	show: |case| Str.inspect(Utf.case16_bytes(case)),
-}).with_goals(Wide.goals.concat(Utf.position_goals).concat(["heap le", "heap be", "no marker", "largest scalar", "preserved second marker", "partial unit", "high before partial", "unpaired high", "unpaired low", "pair across blocks le", "pair across blocks be", "mutant:pair-split-at-block"]))
+}).with_goals(Wide.goals.concat(Utf.position_goals).concat(["heap le", "heap be", "no marker", "largest scalar", "preserved second marker", "partial unit", "high before partial", "unpaired high", "unpaired low", "pair across blocks le", "pair across blocks be", "mutant:pair-split-at-block", "utf16 problem equal and unequal"]))
 
 sizes : List(U64)
 sizes = [1024, 4096, 16384, 65536]

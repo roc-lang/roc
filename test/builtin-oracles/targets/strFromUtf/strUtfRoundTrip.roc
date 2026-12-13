@@ -38,7 +38,7 @@ replace_astral = |expected| {
 ## allocation ceilings, unique copies, offset views, no leaks). Decoded
 ## strings must be independent of the borrowed bytes: growing one must not
 ## disturb the input, and the input must decode the same way afterwards.
-round_trip! : Wide.Ops(e, eb), Str, Bool => {}
+round_trip! : Wide.Ops(e, eb, p), Str, Bool => {}
 round_trip! = |ops, original, little| {
 	label = "${ops.name} ${if (little) "le" else "be"}"
 	bytes = (ops.encode)(original, little)
@@ -148,12 +148,15 @@ property = Fuzz.target_with!({
 		Fuzz.example({ name: "astral across eight units", revision: "1", make: || "x".repeat(7).concat("🐦").concat("y".repeat(9)) }),
 		# Read in the other byte order, U+00D8 and U+00DC become surrogates.
 		Fuzz.example({ name: "swapped surrogate bytes", revision: "1", make: || text([0xD8, 0xDC, 0x41]) }),
+		# There they pair, so these are separated: the swapped UTF-16 is an
+		# unpaired high surrogate, then an unpaired low one.
+		Fuzz.example({ name: "swapped lone surrogate bytes", revision: "1", make: || text([0xD8, 0x41, 0xDC, 0x41]) }),
 	],
 	name: "strUtfRoundTrip",
 	generator,
 	test!,
 	show: Str.inspect,
-}).with_goals(Wide.goals.concat(["empty", "all widths", "leading U+FEFF", "grown heap string", "mutant:replace-astral", "pair across eight units", "mutant:pair-split-at-block"]))
+}).with_goals(Wide.goals.concat(["empty", "all widths", "leading U+FEFF", "grown heap string", "mutant:replace-astral", "pair across eight units", "mutant:pair-split-at-block", "utf16 problem equal and unequal", "utf32 problem equal and unequal"]))
 
 sizes : List(U64)
 sizes = [256, 1024, 4096, 16384]

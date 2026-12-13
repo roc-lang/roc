@@ -7,8 +7,11 @@ Wide :: {}.{
 	# encodings and every form: little-endian, big-endian and marker-led,
 	# each strict and lossy.
 
+	## A strict decode's error payload, as the builtin's own values.
+	Reported(p) : [Accepted, Rejected({ problem : p, index : U64 })]
+
 	## The six decoders of one encoding, with the oracle and encoder for it.
-	Ops(e, eb) : {
+	Ops(e, eb, p) : {
 		name : Str,
 		le : List(U8) -> Try(Str, e),
 		be : List(U8) -> Try(Str, e),
@@ -24,9 +27,17 @@ Wide :: {}.{
 		marker : Bool -> List(U8),
 		# The same offset reported as another problem this encoding can have.
 		wrong : Utf.Problem -> Utf.Problem,
+		# The payload of a strict decode's error, every problem value of this
+		# encoding, the position in that list of the value the oracle's problem
+		# names, and the builtin's `==` and `!=` on problem values.
+		reported : Try(Str, e) -> Reported(p),
+		variants : List(p),
+		variant : Utf.Problem -> U64,
+		eq : p, p -> Bool,
+		ne : p, p -> Bool,
 	}
 
-	utf16 : Ops([BadUtf16({ problem : Str.Utf16Problem, index : U64 })], [BadUtf16({ problem : Str.Utf16Problem, index : U64 }), MissingByteOrderMark])
+	utf16 : Ops([BadUtf16({ problem : Str.Utf16Problem, index : U64 })], [BadUtf16({ problem : Str.Utf16Problem, index : U64 }), MissingByteOrderMark], Str.Utf16Problem)
 	utf16 = {
 		name: "utf16",
 		le: Str.from_utf16_le,
@@ -51,9 +62,22 @@ Wide :: {}.{
 			EndOfSequence(i) => UnpairedHigh(i)
 			_ => crash "not a UTF-16 problem"
 		},
+		reported: |result| match result {
+			Ok(_) => Accepted
+			Err(BadUtf16(bad)) => Rejected(bad)
+		},
+		variants: [UnpairedHighSurrogate, UnpairedLowSurrogate, UnexpectedEndOfSequence],
+		variant: |problem| match problem {
+			UnpairedHigh(_) => 0
+			UnpairedLow(_) => 1
+			EndOfSequence(_) => 2
+			_ => crash "not a UTF-16 problem"
+		},
+		eq: |a, b| a == b,
+		ne: |a, b| a != b,
 	}
 
-	utf32 : Ops([BadUtf32({ problem : Str.Utf32Problem, index : U64 })], [BadUtf32({ problem : Str.Utf32Problem, index : U64 }), MissingByteOrderMark])
+	utf32 : Ops([BadUtf32({ problem : Str.Utf32Problem, index : U64 })], [BadUtf32({ problem : Str.Utf32Problem, index : U64 }), MissingByteOrderMark], Str.Utf32Problem)
 	utf32 = {
 		name: "utf32",
 		le: Str.from_utf32_le,
@@ -78,6 +102,19 @@ Wide :: {}.{
 			EndOfSequence(i) => TooLarge(i)
 			_ => crash "not a UTF-32 problem"
 		},
+		reported: |result| match result {
+			Ok(_) => Accepted
+			Err(BadUtf32(bad)) => Rejected(bad)
+		},
+		variants: [CodePointTooLarge, SurrogateCodePoint, UnexpectedEndOfSequence],
+		variant: |problem| match problem {
+			TooLarge(_) => 0
+			Surrogate(_) => 1
+			EndOfSequence(_) => 2
+			_ => crash "not a UTF-32 problem"
+		},
+		eq: |a, b| a == b,
+		ne: |a, b| a != b,
 	}
 
 	# A decode that produces more than 23 bytes (the small-string limit on
@@ -133,8 +170,8 @@ Wide :: {}.{
 		$width
 	}
 
-	# Goals every wide-UTF target reaches. Encoding-specific problem classes
-	# are declared by the targets.
+	# Goals every wide-UTF target reaches. Encoding-specific goals, such as
+	# "utf16 problem equal and unequal", are declared by the targets.
 	goals : List(Str)
 	goals = [
 		"valid little endian", "valid big endian", "missing BOM", "leading BOM",
@@ -142,22 +179,70 @@ Wide :: {}.{
 		"mutant:wrong-endian", "mutant:dropped-last-scalar", "mutant:error-offset",
 		"mutant:wrong-problem", "mutant:accept-invalid", "mutant:lossy-dropped-scalar",
 		"mutant:invent-marker", "mutant:keep-marker", "mutant:extra-allocation",
-		"mutant:ignored-offset", "mutant:over-capacity",
+		"mutant:ignored-offset", "mutant:over-capacity", "mutant:problem-index",
+		"mutant:problem-variant",
 	]
+
+	## Whether a reported payload is the problem value at position `want` of
+	## `ops.variants`, at byte offset `at`, by the builtin's own comparisons:
+	## `==` holds against exactly that value, `!=` against every other one, and
+	## each is the negation of the other.
+	matches : Ops(e, eb, p), { problem : p, index : U64 }, U64, U64 -> Bool
+	matches = |ops, got, want, at| {
+		var $agrees = got.index == at
+		for k in (0.U64).until(ops.variants.len()) {
+			value = ops.variants.get(k) ?? crash "variant index past the end"
+			equal = (ops.eq)(got.problem, value)
+			if equal != (k == want) or (ops.ne)(got.problem, value) == equal {
+				$agrees = False
+			}
+		}
+		$agrees
+	}
+
+	## The strict error compared with `==` and `!=` against the problem value
+	## the oracle names (equal) and the encoding's other problem values
+	## (unequal), with the reported offset. The same comparisons must reject
+	## the payload with the offset one byte later, or with any other problem.
+	check_problem! : Ops(e, eb, p), Utf.Decoded, Try(Str, e) => {}
+	check_problem! = |ops, expected, result| match ((ops.reported)(result), Utf.offset(expected.problem)) {
+		(Accepted, None) => {}
+		(Rejected(got), At(at)) => {
+			want = (ops.variant)(expected.problem)
+			if !matches(ops, got, want, at) {
+				crash "Str.from_${ops.name}: ${Str.inspect(got)} does not compare equal to the oracle's problem ${Str.inspect(expected.problem)} alone"
+			}
+			Star.mark!("${ops.name} problem equal and unequal")
+			if matches(ops, { problem: got.problem, index: at + 1 }, want, at) {
+				crash "accepted a problem one byte past its offset"
+			}
+			Star.mark!("mutant:problem-index")
+			for k in (0.U64).until(ops.variants.len()) {
+				if k != want {
+					other = ops.variants.get(k) ?? crash "variant index past the end"
+					if matches(ops, { problem: other, index: at }, want, at) {
+						crash "accepted another problem at the right offset"
+					}
+				}
+			}
+			Star.mark!("mutant:problem-variant")
+		}
+		_ => crash "Str.from_${ops.name}: strict status disagrees with the oracle"
+	}
 
 	order_name : Bool -> Str
 	order_name = |little| if (little) "le" else "be"
 
-	strict_of : Ops(e, eb), Bool -> (List(U8) -> Try(Str, e))
+	strict_of : Ops(e, eb, p), Bool -> (List(U8) -> Try(Str, e))
 	strict_of = |ops, little| if (little) ops.le else ops.be
 
-	lossy_of : Ops(e, eb), Bool -> (List(U8) -> Str)
+	lossy_of : Ops(e, eb, p), Bool -> (List(U8) -> Str)
 	lossy_of = |ops, little| if (little) ops.le_lossy else ops.be_lossy
 
 	## One byte order: strict and lossy against the oracle, their allocations,
 	## the same results from a uniquely owned copy, strict agreeing with lossy
 	## on valid input, and the re-encoding round trip.
-	check_order! : Ops(e, eb), List(U8), Bool => {}
+	check_order! : Ops(e, eb, p), List(U8), Bool => {}
 	check_order! = |ops, bytes, little| {
 		label = "Str.from_${ops.name}_${order_name(little)}"
 		strict_decode = strict_of(ops, little)
@@ -174,6 +259,7 @@ Wide :: {}.{
 		if verdict != Correct {
 			crash "${label} ${Str.inspect(verdict)} got ${Str.inspect({ got, output })}, expected ${Str.inspect(expected)}"
 		}
+		check_problem!(ops, expected, strict.value)
 		check_allocs!(label, strict.stats, count, length)
 		check_allocs!("${label}_lossy", lossy.stats, lossy_count, length)
 
@@ -270,7 +356,7 @@ Wide :: {}.{
 
 	## The marker-led forms: a missing marker in both, otherwise the payload
 	## after exactly one marker, with indices that count the marker.
-	check_bom! : Ops(e, eb), List(U8) => {}
+	check_bom! : Ops(e, eb, p), List(U8) => {}
 	check_bom! = |ops, bytes| {
 		label = "Str.from_${ops.name}_bom"
 		expected = (ops.decode_bom)(bytes)
@@ -332,7 +418,7 @@ Wide :: {}.{
 
 	## A seamless view of the same bytes inside a larger parent decodes
 	## exactly like the list itself, and leaves the parent unchanged.
-	check_view! : Ops(e, eb), List(U8) => {}
+	check_view! : Ops(e, eb, p), List(U8) => {}
 	check_view! = |ops, bytes| {
 		parent = pad.concat(bytes).concat(trap)
 		parent_snapshot = Utf.copy(parent)
@@ -373,7 +459,7 @@ Wide :: {}.{
 	## Every decoder of one encoding on `bytes`: both byte orders (the same
 	## bytes read either way), the marker-led forms, a view of the bytes, the
 	## source left unchanged, and no leaks.
-	check! : Ops(e, eb), List(U8) => {}
+	check! : Ops(e, eb, p), List(U8) => {}
 	check! = |ops, bytes| {
 		snapshot = Utf.copy(bytes)
 		check_order!(ops, bytes, Bool.True)
@@ -393,7 +479,7 @@ Wide :: {}.{
 	}
 
 	## Every decoder through the same function values as the measured path.
-	sizes : Ops(e, eb), List(U8) -> U64
+	sizes : Ops(e, eb, p), List(U8) -> U64
 	sizes = |ops, bytes| {
 		strict = size((ops.le)(bytes)) + size((ops.be)(bytes)) + size((ops.bom)(bytes))
 		lossy = (ops.le_lossy)(bytes).count_utf8_bytes() + (ops.be_lossy)(bytes).count_utf8_bytes() + size((ops.bom_lossy)(bytes))

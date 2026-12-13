@@ -1,5 +1,5 @@
-Str.Utf16Problem.is_eq - no target compares two Str.Utf16Problem values: the UTF-16 targets read the problem with an exhaustive match (Utf.strict16 in targets/strFromUtf/Utf.roc) and compare the model value it converts to. Like Str.Utf8Problem.is_eq, which strFromUtf8 covers, it has no Roc body; the compiler supplies it
-Str.Utf32Problem.is_eq - no target compares two Str.Utf32Problem values: the UTF-32 targets read the problem with an exhaustive match (Utf.strict32 in targets/strFromUtf/Utf.roc) and compare the model value it converts to. Like Str.Utf8Problem.is_eq, which strFromUtf8 covers, it has no Roc body; the compiler supplies it
+Str.Utf16Problem.is_eq strFromUtf16,strFromUtfBoundaries,strFromUtfSlices,strUtfRoundTrip
+Str.Utf32Problem.is_eq strFromUtf32,strFromUtfBoundaries,strFromUtfSlices,strUtfRoundTrip
 Str.Utf8Problem.is_eq strFromUtf8
 Str.caseless_ascii_equals strAsciiCase
 Str.concat strConcat

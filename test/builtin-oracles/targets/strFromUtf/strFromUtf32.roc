@@ -124,7 +124,7 @@ property = Fuzz.target_with!({
 	generator,
 	test!,
 	show: |case| Str.inspect(Utf.case32_bytes(case)),
-}).with_goals(Wide.goals.concat(Utf.position_goals).concat(["heap le", "heap be", "no marker", "largest scalar", "preserved second marker", "partial unit", "surrogate", "out of range"]))
+}).with_goals(Wide.goals.concat(Utf.position_goals).concat(["heap le", "heap be", "no marker", "largest scalar", "preserved second marker", "partial unit", "surrogate", "out of range", "utf32 problem equal and unequal"]))
 
 sizes : List(U64)
 sizes = [1024, 4096, 16384, 65536]
