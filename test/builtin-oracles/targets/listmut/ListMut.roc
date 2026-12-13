@@ -22,23 +22,26 @@ ListMut :: {}.{
 	## * `Spare(k)`: unique, `k` spare slots.
 	## * `Shared`: a second reference stays alive and is compared with an
 	##   independent snapshot afterwards.
+	## * `SharedSpare(k)`: the same with `k` spare slots, so even an empty
+	##   list owns an allocation that the other reference keeps.
 	## * `Slice(k)`: a unique seamless slice that starts `k` elements into its
 	##   allocation; the elements before the window are still alive.
 	## * `SharedSlice(k)`: the same slice while its whole owner stays alive.
 	## * `Carried`: the previous step's result, as that step left it.
-	Shape : [Exact, Spare(U8), Shared, Slice(U8), SharedSlice(U8), Carried]
+	Shape : [Exact, Spare(U8), Shared, SharedSpare(U8), Slice(U8), SharedSlice(U8), Carried]
 
 	shape_gen : Fuzz.Generator(Shape)
 	shape_gen = |state0| {
-		{ value: kind, state: state1 } = state0.u64_in_inclusive_range(0, 5)
+		{ value: kind, state: state1 } = state0.u64_in_inclusive_range(0, 6)
 		{ value: amount, state: state2 } = state1.u64_in_inclusive_range(1, 20)
 		k = amount.to_u8_wrap()
 		shape = match kind {
 			0 => Exact
 			1 => Spare(k)
 			2 => Shared
-			3 => Slice(k)
-			4 => SharedSlice(k)
+			3 => SharedSpare(k)
+			4 => Slice(k)
+			5 => SharedSlice(k)
 			_ => Carried
 		}
 		{ value: shape, state: state2 }
@@ -215,6 +218,10 @@ ListMut :: {}.{
 				list = build(values, kind, 0)
 				{ list, keep: list, keep_values: values, info: { storage: Aliased, spare: 0, had_block: owns(n > 0), unit: kind.unit } }
 			}
+			SharedSpare(k) => {
+				list = build(values, kind, k.to_u64())
+				{ list, keep: list, keep_values: values, info: { storage: Aliased, spare: k.to_u64(), had_block: owns(True), unit: kind.unit } }
+			}
 			Slice(k) => {
 				prefix = junk(values, k)
 				owner = build(prefix.concat(values), kind, 0)
@@ -249,13 +256,14 @@ ListMut :: {}.{
 		Exact => "shape exact"
 		Spare(_) => "shape spare"
 		Shared => "shape shared"
+		SharedSpare(_) => "shape shared spare"
 		Slice(_) => "shape slice"
 		SharedSlice(_) => "shape shared slice"
 		Carried => "shape carried"
 	}
 
 	shape_goals : List(Str)
-	shape_goals = ["shape exact", "shape spare", "shape shared", "shape slice", "shape shared slice", "shape carried"]
+	shape_goals = ["shape exact", "shape spare", "shape shared", "shape shared spare", "shape slice", "shape shared slice", "shape carried"]
 
 	## What an operation may allocate and must release.
 	##
@@ -442,7 +450,7 @@ ListMut :: {}.{
 
 	## Every storage shape once, ending with the carried result.
 	every_shape : List(Shape)
-	every_shape = [Exact, Spare(2), Shared, Slice(3), SharedSlice(1), Carried]
+	every_shape = [Exact, Spare(2), Shared, SharedSpare(2), Slice(3), SharedSlice(1), Carried]
 
 	require : Fault, Str, Star.Stats -> {}
 	require = |fault, label, stats| {

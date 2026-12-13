@@ -1462,6 +1462,12 @@ const no_op_copy_on_write_stdout =
     "bytes [0, 1, 2, 3] [44, 1, 2, 3]\n" ++
     "drop_swap [\"heap string number 0 padded out\", \"heap string number 1 padded out\", \"heap string number 2 padded out\", \"heap string number 3 padded out\"] [\"heap string number 0 padded out\", \"heap string number 1 padded out\", \"heap string number 2 padded out\"]\n";
 
+/// A reserve of nothing and of three items on an empty list with capacity
+/// that another reference holds, and then that list with an item appended.
+const reserve_of_shared_empty_stdout =
+    "numbers [] 0 [] 3 [7]\n" ++
+    "strs [] 0 [] 3 [\"a heap string that outlives the reserves\"]\n";
+
 const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "Str.from_utf8 reports the first ill-formed sequence at every position (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/utf8_errors_at_every_position.roc", .stdout_exact = "ok 18702\n" } } },
     .{ .id = 0, .suite = .echo, .name = "Str.from_utf8 reports the first ill-formed sequence at every position (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/utf8_errors_at_every_position.roc", .stdout_exact = "ok 18702\n" } } },
@@ -1483,6 +1489,10 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "a copy-on-write list op given no-op arguments leaves a shared list unchanged (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/no_op_copy_on_write_keeps_shared_list.roc", .stdout_exact = no_op_copy_on_write_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "a copy-on-write list op given no-op arguments leaves a shared list unchanged (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/no_op_copy_on_write_keeps_shared_list.roc", .stdout_exact = no_op_copy_on_write_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "a copy-on-write list op given no-op arguments leaves a shared list unchanged (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/no_op_copy_on_write_keeps_shared_list.roc", .stdout_exact = no_op_copy_on_write_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a reserve of a shared empty list with capacity copies it into exactly the requested room (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/reserve_of_shared_empty_list_with_capacity.roc", .stdout_exact = reserve_of_shared_empty_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a reserve of a shared empty list with capacity copies it into exactly the requested room (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/reserve_of_shared_empty_list_with_capacity.roc", .stdout_exact = reserve_of_shared_empty_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a reserve of a shared empty list with capacity copies it into exactly the requested room (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/reserve_of_shared_empty_list_with_capacity.roc", .stdout_exact = reserve_of_shared_empty_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a reserve of a shared empty list with capacity copies it into exactly the requested room (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/reserve_of_shared_empty_list_with_capacity.roc", .stdout_exact = reserve_of_shared_empty_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12917: dropping deeply nested recursive values (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/issue_12917_deep_recursive_drop.roc", .app_args = &.{"60000"}, .stdout_exact = "node fork link 2\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12917: dropping deeply nested recursive values (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_12917_deep_recursive_drop.roc", .app_args = &.{"1000000"}, .stdout_exact = "node fork link 2\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12917: dropping deeply nested recursive values (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/issue_12917_deep_recursive_drop.roc", .app_args = &.{"1000000"}, .stdout_exact = "node fork link 2\n" } } },

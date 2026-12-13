@@ -275,7 +275,8 @@ chained = |ops| ops.map(|op| { shape: Carried, op })
 
 cases : List({ name : Str, case : Case })
 cases = [
-	{ name: "empty", case: { values: [], steps: across(AppendRange(Front(0), 0)).concat(across(AppendRange(Front(0), 1))).concat(across(CopyRange(Front(0), Front(0), Small(0)))).concat(across(CopyRange(Front(0), Front(0), Small(1)))) } },
+	{ name: "empty appends", case: { values: [], steps: across(AppendRange(Front(0), 0)).concat(across(AppendRange(Front(0), 1))) } },
+	{ name: "empty copies", case: { values: [], steps: across(CopyRange(Front(0), Front(0), Small(0))).concat(across(CopyRange(Front(0), Front(0), Small(1)))) } },
 	{ name: "single", case: { values: [3], steps: across(AppendRange(Front(0), 4)).concat(across(CopyRange(Front(0), Front(0), Small(1)))) } },
 	{ name: "doc examples", case: { values: [1, 2], steps: [{ shape: Exact, op: AppendRange(Back(0), 4) }, { shape: Exact, op: AppendRange(Front(0), 3) }, { shape: Exact, op: AppendRange(Past(3), 1) }] } },
 	{ name: "repeat past the end", case: { values: eight, steps: across(AppendRange(Back(1), 12)) } },

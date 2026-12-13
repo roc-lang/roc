@@ -673,6 +673,8 @@ pub const RocList = extern struct {
     /// list's items at its start and `new_length` as its length. An
     /// allocation this list cannot reuse is copied, and the copy keeps the
     /// capacity `copyCapacity` gives it when that exceeds `new_length`.
+    /// A copy with neither items nor capacity is the empty list, which holds
+    /// no allocation.
     pub fn reallocate(
         self: RocList,
         alignment: u32,
@@ -727,18 +729,23 @@ pub const RocList = extern struct {
         // the out-of-window elements before freeing the raw allocation.
         const move_slice_elements = self.isSeamlessSlice() and self.isUnique(roc_ops);
 
-        if (self.bytes) |source_ptr| {
-            // transfer the memory
-            const dest_ptr = result.bytes orelse utils.builtinInvariant(roc_ops, "reallocateFresh of an allocated list requested a zero new_length");
+        // A zero `new_length` gives the empty list, which holds no
+        // allocation. A list that owns an allocation but no elements, such
+        // as a shared `List.with_capacity` result, then has nothing to copy:
+        // the copy is the empty list, and the input is released below.
+        if (result.bytes) |dest_ptr| {
+            if (self.bytes) |source_ptr| {
+                @memcpy(dest_ptr[0..(old_length * element_width)], source_ptr[0..(old_length * element_width)]);
 
-            @memcpy(dest_ptr[0..(old_length * element_width)], source_ptr[0..(old_length * element_width)]);
-
-            if (elements_refcounted and !move_slice_elements) {
-                var i: usize = 0;
-                while (i < old_length) : (i += 1) {
-                    inc(inc_context, dest_ptr + i * element_width);
+                if (elements_refcounted and !move_slice_elements) {
+                    var i: usize = 0;
+                    while (i < old_length) : (i += 1) {
+                        inc(inc_context, dest_ptr + i * element_width);
+                    }
                 }
             }
+        } else if (old_length != 0) {
+            utils.builtinInvariant(roc_ops, "reallocateFresh asked for fewer elements than the list holds");
         }
 
         if (move_slice_elements) {
@@ -3422,6 +3429,46 @@ test "copy-on-write ops given no-op arguments copy a shared list and keep a uniq
             return listReverse(list, a, w, false, null, rcNone, null, rcNone, .Immutable, &copy_fallback, ops);
         }
     }.run, 1);
+}
+
+/// Runs `op` on an empty list that has room for 4 elements of `width` bytes
+/// while another reference holds it. The input owns an allocation but no
+/// elements, so a copy of it may need no allocation at all.
+fn expectSharedEmptyWithCapacity(comptime op: fn (RocList, *RocOps) RocList, width: usize, capacity: usize) !void {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+    const ops = test_env.getOps();
+
+    const shared = listWithCapacity(4, 8, width, false, null, rcNone, ops);
+    shared.incref(1, false, ops);
+    const copied = op(shared, ops);
+    defer copied.decref(8, width, false, null, rcNone, ops);
+    defer shared.decref(8, width, false, null, rcNone, ops);
+    try std.testing.expect(copied.bytes != shared.bytes);
+    try std.testing.expect(copied.isUnique(ops));
+    try std.testing.expect(shared.isUnique(ops));
+    try std.testing.expectEqual(@as(usize, 0), copied.len());
+    try std.testing.expectEqual(capacity, copied.getCapacity());
+    try std.testing.expectEqual(@as(usize, 4), shared.getCapacity());
+}
+
+test "growing ops on a shared empty list with capacity copy it into the requested room" {
+    try expectSharedEmptyWithCapacity(struct {
+        fn run(list: RocList, ops: *RocOps) RocList {
+            return listReserve(list, 8, 0, @sizeOf(u64), false, null, rcNone, null, rcNone, .Immutable, ops);
+        }
+    }.run, @sizeOf(u64), 0);
+    try expectSharedEmptyWithCapacity(struct {
+        fn run(list: RocList, ops: *RocOps) RocList {
+            return listReserve(list, 8, 5, @sizeOf(u64), false, null, rcNone, null, rcNone, .Immutable, ops);
+        }
+    }.run, @sizeOf(u64), 5);
+    // An element wider than the first growth step leaves that step at zero.
+    try expectSharedEmptyWithCapacity(struct {
+        fn run(list: RocList, ops: *RocOps) RocList {
+            return listReserveForAppend(list, 8, 0, 128, false, null, rcNone, null, rcNone, .Immutable, ops);
+        }
+    }.run, 128, 0);
 }
 
 test "listAppendUnsafe basic functionality" {

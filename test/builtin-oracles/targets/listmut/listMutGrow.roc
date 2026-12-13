@@ -182,8 +182,10 @@ step! = |{ shape, op }, values, carried, kind| {
 			extra = k.to_u64()
 			{ value, stats } = Star.measure!("reserve", || list.reserve(extra))
 			# A unique list with the room does nothing; anything else grows to
-			# exactly the length plus the request.
-			room = info.storage != Aliased and info.spare >= extra
+			# exactly the length plus the request. A list of zero-sized items
+			# holds no allocation, so an alias cannot share one, and its room
+			# is its own.
+			room = (info.storage != Aliased or info.unit) and info.spare >= extra
 			contract = { calls: if (room) 0 else 1, released: 0, discarded: 0, out_block: value.capacity() > 0, lingering: 0 }
 			ListMut.require(ListMut.footprint(info, contract, stats), "reserve", stats)
 			ListMut.check_content(value, values, kind, "reserve")
@@ -270,6 +272,7 @@ cases : List({ name : Str, case : Case })
 cases = [
 	{ name: "empty", case: { values: [], steps: across(Append(100)).concat(across(Prepend(101))) } },
 	{ name: "empty reserve", case: { values: [], steps: across(Reserve(0)).concat(across(Reserve(5))).concat(across(Release)) } },
+	{ name: "reserve of a shared empty list with capacity", case: { values: [], steps: [{ shape: SharedSpare(4), op: Reserve(0) }, { shape: SharedSpare(4), op: Reserve(3) }, { shape: SharedSpare(4), op: Reserve(4) }, { shape: SharedSpare(4), op: Release }] } },
 	{ name: "append every shape", case: { values: ten, steps: across(Append(110)).concat(across(AppendIfOk(111, True))).concat(across(AppendIfOk(112, False))) } },
 	{ name: "prepend every shape", case: { values: ten, steps: across(Prepend(120)).concat(across(PrependIfOk(121, True))).concat(across(PrependIfOk(122, False))) } },
 	{ name: "reserve every shape", case: { values: ten, steps: across(Reserve(0)).concat(across(Reserve(1))).concat(across(Reserve(40))) } },

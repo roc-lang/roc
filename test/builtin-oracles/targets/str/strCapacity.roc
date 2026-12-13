@@ -326,6 +326,7 @@ property = Fuzz.target_with!({
 		ex("inline limit", "abcdefghijklmnopqrstuvw", 0, [mk(0, 0), mk(2, 0), mk(1, 0)]),
 		ex("inline reserve", "abc", 0, [mk(0, 20), mk(2, 22), mk(0, 1)]),
 		ex("release empty spare", "", 1, [mk(1, 0), mk(2, 1)]),
+		ex("reserve of a shared empty heap string", "", 0, [mk(3, 80), mk(128, 0), mk(3, 80), mk(128, 30), mk(3, 80), mk(129, 0)]),
 		ex("release after growth", long, 0, [mk(2, 22), mk(2, 22), mk(1, 0), mk(2, 1)]),
 	],
 	test!: property!,
