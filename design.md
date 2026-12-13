@@ -28824,7 +28824,11 @@ completed plans to rebuild statement chains:
   earliest point its precise lifetime permits on each path. Early placement
   is required, not optional: it bounds liveness growth from borrowing and
   returns refcounts to 1 before later mutation points, preserving in-place
-  mutation in the runtime uniqueness checks.
+  mutation in the runtime uniqueness checks. The stored field units of a
+  dismantlable container are placed the same way, field by field: a field
+  nothing observes any more is released there even while the container is
+  still read for other fields or its scalar bytes (field-death points, in
+  Field Takes From Dying Aggregates).
 - owned binding that is never used: dropped immediately after creation.
 - reassignable local write (`replace_existing`): the previous resource ends
   at the write (decremented unless moved), and the write starts a fresh
@@ -30287,18 +30291,53 @@ it. The certifier needs no rule for it: a retained aggregate that dismantles
 one unit while an intact surplus unit is consumed whole is a form it already
 certifies.
 
-Emission changes in exactly three places. A take emits no retain at its read or
+A field can also die while its container lives on with no whole use at all.
+`{ list, tag } = make(n)` binds `list` as a borrowed read of the record, and
+a read of `tag` placed after the last use of `list` (inlining places
+projections at their uses) keeps the record read; left to the record's
+ordinary release, the list stays allocated, and shared with anything that
+copied it, until that read. The same holds for `{ input, keep }` when `keep`
+is read after `input`'s last use. A field-death point is a point past which a
+refcounted field is observed on no path while the container is still
+observed, by another field, a whole use, or a scalar read under the spare mask
+bit: right after the container's definition, right after a straight-line
+statement that observes the dying field, or where a successor of a control
+split that observes it begins. A point after which nothing observes the
+container is its ordinary death and needs none. The observations are the same
+backward solution that demotes takes and masks whole-move sites: a point in a
+loop that does not re-run the container's definition observes itself again
+and releases nothing, the definition reached through a back edge starts a
+fresh value whose observations do not reach back past it, and a write of a
+join-parameter container ends the old value's observations, so no point is
+placed after such a write. Each point's mask names every field nothing
+observes from there on. Emission releases the masked fields the path still
+holds, after the point's statement or on its branch's entry, and removes them
+from the residual mask; the container stays present with its remaining fields
+or as a representation shell for its later reads. This is the
+earliest-placement rule applied to the stored units of a dismantlable
+container, which the per-edge residual state already tracks as independent
+resources: the RC statements are the ones the container's death would have
+emitted for those fields, moved to where each field's lifetime ends, and join
+normalization settles a field one path released and another did not exactly
+as it settles a take. Points are solved for struct containers that hold
+their unit in every emission and have no view holding slots; held views,
+tag-union payload views and projected containers keep their ordinary release.
+A container whose only plan is its field-death points still commits its
+field domain, so its eventual death dismantles whatever residual remains.
+
+Emission changes in exactly four places. A take emits no retain at its read or
 operand: the value's unit is the container's stored unit for that field,
 moved rather than duplicated. A use-point operand whose path no longer holds
 the field retains instead. A whole-move site that retains releases its masked
-fields right after the retain. The container's release becomes its dismantling: at the
+fields right after the retain. A field-death point releases its masked fields
+the path still holds. The container's release becomes its dismantling: at the
 point its whole-value `decref` would have been placed, emission instead reads
 each refcounted field that was not taken into a fresh temporary and releases
 that temporary, using the field layout's helper and the container's
 atomicity. Fields that were taken need nothing: their units continue in the
 take targets, which are ordinary owned locals, or in the consumers of the
-use-point operands. Liveness, death placement, and
-path balancing are untouched.
+use-point operands. Liveness, the container's own death placement, and path
+balancing are untouched.
 
 Like precise lifetimes, take solving is order-sensitive and therefore runs in
 the ARC stage against the solved modes rather than inside the mode fixpoint.
@@ -30408,6 +30447,8 @@ or source names:
 - a retained whole move at a committed whole-move site with mask `D` requires
   `R(a) = F(a)`, gives the receiver a retained unit of every field, dismantles
   `D` before the receiver runs, and leaves `R'(a) = F(a) - D`
+- releasing the fields `D` of a committed field-death point emits one field
+  read and release for every `f in D ∩ R(a)` and leaves `R'(a) = R(a) - D`
 - dismantling a residual `S` emits one field read and release for every
   `f in S`, then leaves `R'(a) = empty`
 - rebinding a name first settles its exact residual state; it cannot silently

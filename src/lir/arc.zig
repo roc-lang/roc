@@ -3635,7 +3635,7 @@ const Inserter = struct {
                     self.death_scratch.clearRetainingCapacity();
                     if (moved_residual) |release| try self.death_scratch.append(self.lane_allocator, release);
                     try self.postStmtDeaths(&segment.owned, &singles, null, assign.next, self.death_scratch);
-                    try self.copyDeathScratchToStep(step);
+                    try self.copyDeathScratchToStep(step, &segment.owned);
                 },
                 .dyn => |dyn_stmt| try self.planDynStmt(segment, dyn_stmt),
                 .init_uninitialized => |uninit| {
@@ -3678,7 +3678,7 @@ const Inserter = struct {
                     } else {
                         try self.noteCallResultDeathIfUnused(&segment.owned, assign.target, transfer.args.demanded.ret_mode, assign.next, self.death_scratch);
                         try self.postStmtDeaths(&segment.owned, &.{}, assign.args, assign.next, self.death_scratch);
-                        try self.copyDeathScratchToStep(step);
+                        try self.copyDeathScratchToStep(step, &segment.owned);
                     }
                 },
                 .assign_call_erased => |assign_stmt| {
@@ -3705,7 +3705,7 @@ const Inserter = struct {
                         try self.noteCallResultDeathIfUnused(&segment.owned, assign_stmt.target, .owned, assign_stmt.next, self.death_scratch);
                         const singles = [_]LIR.LocalId{ assign.closure, owner };
                         try self.postStmtDeaths(&segment.owned, &singles, assign.args, assign_stmt.next, self.death_scratch);
-                        try self.copyDeathScratchToStep(step);
+                        try self.copyDeathScratchToStep(step, &segment.owned);
                     }
                 },
                 .assign_packed_erased_fn => |assign_stmt| {
@@ -3790,7 +3790,7 @@ const Inserter = struct {
                         }
                     }
                     try self.postStmtDeaths(&segment.owned, &singles, assign.fields, assign.next, self.death_scratch);
-                    try self.copyDeathScratchToStep(step);
+                    try self.copyDeathScratchToStep(step, &segment.owned);
                 },
                 .assign_tag => |assign| {
                     const step = try self.nextArcPlanStep(segment.plan_index, segment.cursor);
@@ -4099,8 +4099,37 @@ const Inserter = struct {
         try step.pre_retain.append(PreRetain, self.solve_allocator, &self.arc_plans.retains, &.{retain});
     }
 
-    fn copyDeathScratchToStep(self: *Inserter, step: *ArcPlanStep) ResourceError!void {
+    /// Ends the step's planning with the units that die right after it: the
+    /// collected whole-unit deaths, then the fields that nothing observes
+    /// past it of containers that are still read afterwards.
+    fn copyDeathScratchToStep(self: *Inserter, step: *ArcPlanStep, owned: *OwnedSet) ResourceError!void {
+        try self.appendFieldDeaths(owned, self.dismantles.fieldDeathsAfter(step.stmt), self.death_scratch, self.lane_allocator);
         try step.post_release.append(ReleaseDecision, self.solve_allocator, &self.arc_plans.releases, self.death_scratch.items);
+    }
+
+    /// Releases the fields that dismantle analysis found observed on no path
+    /// past this point, of each container this path still holds, and removes
+    /// them from the container's residual mask. The container stays present
+    /// for its later reads of other fields or of its scalar bytes. These are
+    /// the RC statements the container's death would have emitted for those
+    /// fields, placed at the earliest point the fields' lifetimes permit
+    /// (design.md "RC Planning and Materialization").
+    fn appendFieldDeaths(
+        self: *Inserter,
+        owned: *OwnedSet,
+        deaths: []const arc_dismantle.Take,
+        releases: *std.ArrayList(ReleaseDecision),
+        allocator: Allocator,
+    ) ResourceError!void {
+        for (deaths) |death| {
+            const root = self.unitOf(death.root);
+            if (!owned.contains(root)) continue;
+            if (self.dismantleFor(root) == null) continue;
+            const mask = owned.residualMask(root) & death.field_mask;
+            if (mask == 0) continue;
+            try owned.takeResidualField(root, mask);
+            try releases.append(allocator, .{ .residual = .{ .value = root, .field_mask = mask, .extent = .fields } });
+        }
     }
 
     fn finishArcPlanStepDeaths(
@@ -4113,7 +4142,7 @@ const Inserter = struct {
     ) ResourceError!void {
         self.death_scratch.clearRetainingCapacity();
         try self.postStmtDeaths(owned, singles, span, next, self.death_scratch);
-        try self.copyDeathScratchToStep(step);
+        try self.copyDeathScratchToStep(step, owned);
     }
 
     fn setPlanTerminalState(self: *Inserter, plan_index: u32, owned: *const OwnedSet) ResourceError!void {
@@ -4731,6 +4760,9 @@ const Inserter = struct {
             try plan.entry_releases.append(self.solve_allocator, self.releaseDecisionFrom(bit, segment.owned.entryAt(bit)));
             try segment.owned.putEntry(bit, .{});
         }
+        // A container this successor still reads may hold fields it never
+        // observes: they die here too.
+        try self.appendFieldDeaths(&segment.owned, self.dismantles.fieldDeathsAtEntry(segment.cursor), &plan.entry_releases, self.solve_allocator);
     }
 
     fn scheduleSolveJoinProcess(self: *Inserter, tasks: *std.ArrayList(SolveTask), summary: *JoinSummary) ResourceError!void {
@@ -5912,14 +5944,14 @@ const Inserter = struct {
                 }
                 try self.noteCallResultDeathIfUnused(owned, target, .owned, next, self.death_scratch);
                 try self.postStmtDeaths(owned, operands, null, next, self.death_scratch);
-                try self.copyDeathScratchToStep(step);
+                try self.copyDeathScratchToStep(step, owned);
                 return;
             },
         }
         self.death_scratch.clearRetainingCapacity();
         try self.postStmtDeaths(owned, operands, null, next, self.death_scratch);
         try self.postStmtDeaths(owned, &.{target}, null, next, self.death_scratch);
-        try self.copyDeathScratchToStep(step);
+        try self.copyDeathScratchToStep(step, owned);
     }
 
     const LowLevelTransfer = struct {
@@ -15963,12 +15995,36 @@ test "RC borrow: read-only payload read emits no RC statements for the borrow" {
     const body = try f.assignStr(a, "a", assign_b);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
-    // The field borrow needs no RC statements; the pair is released after
-    // the borrow's last use; a and b move into the pair.
+    // The field borrow needs no RC statements; a and b move into the pair.
+    // Nothing ever reads the pair's second string, so it is released right
+    // after the pair is built, and the first one right after the borrow's
+    // last use.
     try f.expectRc(field, 0, 0, 0);
-    try f.expectRc(pair, 0, 1, 0);
+    try f.expectRc(pair, 0, 0, 0);
     try f.expectRc(a, 0, 0, 0);
     try f.expectRc(b, 0, 0, 0);
+    try testing.expectEqual(@as(usize, 2), f.countAllRc());
+    var cursor = f.procBody();
+    var releases_before_use: usize = 0;
+    var releases_after_use: usize = 0;
+    var used = false;
+    while (true) {
+        const stmt = f.store.getCFStmt(cursor);
+        switch (stmt) {
+            .decref => |rc| {
+                if (used) releases_after_use += 1 else releases_before_use += 1;
+                cursor = rc.next;
+            },
+            .expect => |expect_stmt| {
+                used = true;
+                cursor = expect_stmt.next;
+            },
+            .ret => break,
+            else => cursor = body_clone.linearNextOrNull(stmt) orelse return error.TestUnexpectedResult,
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), releases_before_use);
+    try testing.expectEqual(@as(usize, 1), releases_after_use);
 }
 
 test "RC borrow: payload read consumed by a call stays owned" {
@@ -19137,6 +19193,137 @@ test "RC a record moved into a call keeps the field read afterwards shared with 
     try f.expectRc(kept, 0, 0, 0);
     try testing.expectEqual(@as(usize, 2), f.countAllRc());
     try testing.expectEqual(@as(u32, 1), try takenFieldReleasedBeforeCall(&f, f.procBody()));
+}
+
+/// The position, on the straight line from `start`, of the first `decref`
+/// and of the read `target = ref.field source[index]`, for tests of where a
+/// container's field is released relative to a later read of the container.
+fn releaseAndReadOrder(f: *const ArcTest, start: LIR.CFStmtId, source: LIR.LocalId, index: u32) error{TestUnexpectedResult}!struct { release: usize, read: usize } {
+    var cursor = start;
+    var release: ?usize = null;
+    var read: ?usize = null;
+    var position: usize = 0;
+    while (position <= f.store.cfStmtCount()) : (position += 1) {
+        const stmt = f.store.getCFStmt(cursor);
+        switch (stmt) {
+            .decref => |rc| {
+                if (release == null) release = position;
+                cursor = rc.next;
+            },
+            .assign_ref => |assign| {
+                if (read == null and assign.op.kind == .field and assign.op.source == source and assign.op.index == index) read = position;
+                cursor = assign.next;
+            },
+            .ret => break,
+            else => cursor = body_clone.linearNextOrNull(stmt) orelse return error.TestUnexpectedResult,
+        }
+    }
+    return .{ .release = release orelse return error.TestUnexpectedResult, .read = read orelse return error.TestUnexpectedResult };
+}
+
+test "RC a record's list is released after its last read, before a later read of the record's number" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // `{ list, tag } = make()`, `list` read through a borrow, and `tag` read
+    // only afterwards. The number needs only the record's inline bytes, so
+    // the list, which nothing reads again, is released right after its last
+    // read rather than when the record is read for the last time.
+    const record_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const list = try f.local(f.list_i64);
+    const tag = try f.local(.i64);
+    const record = try f.local(record_layout);
+    const read_list = try f.local(f.list_i64);
+    const read_tag = try f.local(.i64);
+
+    const ret = try f.ret(read_tag);
+    const tag_read = try f.assignRefField(read_tag, record, 1, ret);
+    const use_list = try f.expectStmt(read_list, tag_read);
+    const list_read = try f.assignRefField(read_list, record, 0, use_list);
+    const build = try f.assignStruct(record, &.{ list, tag }, list_read);
+    const tag_assign = try f.assignI64(tag, 7, build);
+    const body = try f.assignList(list, &.{}, tag_assign);
+    _ = try f.addProc(&.{}, body, .i64);
+    try f.run();
+
+    try f.expectRc(read_list, 0, 0, 0);
+    try testing.expectEqual(@as(usize, 1), f.countAllRc());
+    const order = try releaseAndReadOrder(&f, f.procBody(), record, 1);
+    try testing.expect(order.release < order.read);
+}
+
+test "RC a record's first list is released after its last read, before its second list is read" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // `{ input, keep } = make()`, `input` read through a borrow, then `keep`.
+    // Nothing reads `input` after its read, so the pair releases it there and
+    // keeps only `keep` until that read.
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const pair = try f.local(f.pair_list);
+    const input = try f.local(f.list_i64);
+    const keep = try f.local(f.list_i64);
+    const result = try f.local(.i64);
+
+    const ret = try f.ret(result);
+    const result_assign = try f.assignI64(result, 1, ret);
+    const use_keep = try f.expectStmt(keep, result_assign);
+    const keep_read = try f.assignRefField(keep, pair, 1, use_keep);
+    const use_input = try f.expectStmt(input, keep_read);
+    const input_read = try f.assignRefField(input, pair, 0, use_input);
+    const pair_assign = try f.assignStruct(pair, &.{ a, b }, input_read);
+    const b_assign = try f.assignList(b, &.{}, pair_assign);
+    const body = try f.assignList(a, &.{}, b_assign);
+    _ = try f.addProc(&.{}, body, .i64);
+    try f.run();
+
+    try f.expectRc(input, 0, 0, 0);
+    try f.expectRc(keep, 0, 0, 0);
+    try testing.expectEqual(@as(usize, 2), f.countAllRc());
+    const order = try releaseAndReadOrder(&f, f.procBody(), pair, 1);
+    try testing.expect(order.release < order.read);
+}
+
+test "RC a branch that reads only a record's number releases the record's list where it begins" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // One arm reads the record's list and its number, the other only its
+    // number. The list is dead where the second arm begins, so it is
+    // released there rather than after that arm's read of the number.
+    const record_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const list = try f.local(f.list_i64);
+    const tag = try f.local(.i64);
+    const record = try f.local(record_layout);
+    const flag = try f.local(.i64);
+    const read_list = try f.local(f.list_i64);
+    const read_tag = try f.local(.i64);
+    const other_tag = try f.local(.i64);
+
+    const used_ret = try f.ret(read_tag);
+    const used_tag = try f.assignRefField(read_tag, record, 1, used_ret);
+    const use_list = try f.expectStmt(read_list, used_tag);
+    const used_arm = try f.assignRefField(read_list, record, 0, use_list);
+    const other_ret = try f.ret(other_tag);
+    const other_arm = try f.assignRefField(other_tag, record, 1, other_ret);
+    const split = try f.switchStmt(flag, used_arm, other_arm, null);
+    const flag_assign = try f.assignI64(flag, 1, split);
+    const build = try f.assignStruct(record, &.{ list, tag }, flag_assign);
+    const tag_assign = try f.assignI64(tag, 7, build);
+    const body = try f.assignList(list, &.{}, tag_assign);
+    _ = try f.addProc(&.{}, body, .i64);
+    try f.run();
+
+    const default_entry = f.walkToSwitch(f.procBody()).default_branch;
+    const order = try releaseAndReadOrder(&f, default_entry, record, 1);
+    try testing.expect(order.release < order.read);
 }
 
 test "RC a record moved into a call on one branch gives up its unread field on every edge into the join" {
