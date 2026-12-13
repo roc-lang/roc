@@ -107,9 +107,9 @@ UNUSED VARIABLE - can_var_scoping_regular_var.md:2:17:2:22
 			(annotated symbol-unqualified "items")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_items")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "can_var_scoping_regular_var.md") (start 2 17) (end 2 22) (annotation error) (line-text "processItems = |items| {")))))
 ~~~
