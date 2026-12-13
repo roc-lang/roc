@@ -446,7 +446,7 @@ pub const ModuleType = enum {
             },
             .echo_platform => .{
                 .root = "src/echo_platform/mod.zig",
-                .deps = &.{ .builtins, .roc_args },
+                .deps = &.{ .builtins, .roc_args, .host_alloc },
                 .tests = .{ .unit = .{} },
             },
             .docs => .{

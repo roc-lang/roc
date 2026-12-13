@@ -2228,7 +2228,7 @@ const Pass = struct {
             .target = loop_join,
             .args = try self.program.addExprSpan(initial_values.items),
         } } });
-        self.program.setExprData(call_expr_id, .{ .join_point = .{
+        try self.program.setExprData(call_expr_id, .{ .join_point = .{
             .id = loop_join,
             .params = try self.program.addTypedLocalSpan(params.items),
             .body = localized_body,
@@ -2290,7 +2290,7 @@ const Pass = struct {
                     const args = self.program.exprSpan(call.args);
                     for (0..args.len) |index| try values.append(self.allocator, GuardedList.at(args, index));
                     try self.appendCaptureValuesForSlots(capture_slots, call.captures, &values);
-                    self.program.setExprData(expr_id, .{ .jump = .{
+                    try self.program.setExprData(expr_id, .{ .jump = .{
                         .target = loop_join,
                         .args = try self.program.addExprSpan(values.items),
                     } });
@@ -3761,7 +3761,7 @@ const Pass = struct {
                     .is_cold = call.is_cold,
                 } };
                 if (bindings.isEmpty()) {
-                    self.program.setExprData(expr_id, new_call);
+                    try self.program.setExprData(expr_id, new_call);
                 } else {
                     // Decomposing the argument created bindings its leaves
                     // reference; the rewritten call site becomes a let chain
@@ -3769,7 +3769,7 @@ const Pass = struct {
                     const call_ty = self.program.getExpr(expr_id).ty;
                     const call_expr = try cloner.addExpr(.{ .ty = call_ty, .data = new_call });
                     const wrapped = try cloner.wrapBindings(bindings, call_expr);
-                    self.program.setExprData(expr_id, self.program.getExpr(wrapped).data);
+                    try self.program.setExprData(expr_id, self.program.getExpr(wrapped).data);
                 }
                 return;
             }
@@ -7733,7 +7733,7 @@ const Cloner = struct {
             },
         };
         const wrapped = try self.wrapBindings(task.bindings.*, body);
-        self.pass.program.setExprData(task.site.expr, self.pass.program.getExpr(wrapped).data);
+        try self.pass.program.setExprData(task.site.expr, self.pass.program.getExpr(wrapped).data);
         return .{ .ret = .none };
     }
 
@@ -7881,7 +7881,7 @@ const Cloner = struct {
                 .args = try self.pass.program.addExprSpan(list.items),
             } } });
             const wrapped = try self.wrapBindings(site.bindings, jump);
-            self.pass.program.setExprData(site.expr, self.pass.program.getExpr(wrapped).data);
+            try self.pass.program.setExprData(site.expr, self.pass.program.getExpr(wrapped).data);
         }
 
         return .{

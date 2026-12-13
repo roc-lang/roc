@@ -8,7 +8,7 @@ app [main!] { pf: platform "./platform/main.roc" }
 # default strategy already does; running it must then produce the correct
 # result (`h(Ok(3)) == 3`, so `main!` returns `Ok({})`).
 
-h = |t| match t {
+h = |value| match value {
     Ok(x) => x
     _ => 0
 }

@@ -61,11 +61,10 @@ jobs:
       - name: Replay the fuzz corpus
         run: zig build run-test-fuzz-corpus
 
-  # Links every fuzz executable as roc-compiler-fuzz's scheduled job builds
-  # them (ReleaseSafe, system AFL++, the gnu target). PR CI links only the
-  # cheap targets (ci_manager.yml `fuzz-link-check`); the rest each compile
-  # the whole compiler, so they are linked here, one target per build to bound
-  # peak memory. Nothing waits on this job.
+  # Links every fuzz executable with system AFL++ and the GNU target.
+  # PR CI links only the cheap targets (ci_manager.yml `fuzz-link-check`).
+  # The other targets compile the whole compiler, so link them one at a time
+  # here to bound peak memory. Nothing waits on this job.
   fuzz-link:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -318,7 +317,7 @@ jobs:
   # one job per core, four of them overlap: without the enlarged pagefile that
   # fails with OutOfMemory, and with it the runner pages so heavily that the
   # build takes hours and the runner stops answering GitHub. `-j2` caps the
-  # overlap at two compiles on both Windows jobs.
+  # overlap at two compiles on every Windows job.
   zig-tests:
     needs: check-once
     runs-on: ${{ matrix.os }}
@@ -352,6 +351,11 @@ jobs:
             release_jobs_flag: -j2  # See the memory note above.
             zig_test_timeout_flag: --test-timeout 5m
           - os: windows-2025
+            cpu_flag: ''
+            target_flag: ''
+            release_jobs_flag: -j2  # See the memory note above.
+            zig_test_timeout_flag: --test-timeout 5m
+          - os: windows-11-arm
             cpu_flag: ''
             target_flag: ''
             release_jobs_flag: -j2  # See the memory note above.
@@ -597,6 +601,7 @@ jobs:
         target:
           - aarch64-linux-musl
           - aarch64-macos-none
+          - aarch64-windows-gnu
           - arm-linux-musleabihf
           - x86-linux-musl
           - x86_64-macos-none

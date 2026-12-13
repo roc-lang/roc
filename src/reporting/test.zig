@@ -20,7 +20,7 @@ test "SYNTAX_PROBLEM report along with all four render types" {
     defer writer.deinit();
 
     // Create a Report
-    var r = try Report.init(gpa, "Syntax Problem", "", .runtime_error);
+    var r = try Report.init(gpa, "Syntax Problem", "", .runtime_error, .source);
     defer r.deinit();
 
     // Add the document which describes the problem
@@ -84,14 +84,14 @@ test "LSP diagnostics begin with the description instead of the error category" 
     var writer = std.Io.Writer.Allocating.init(gpa);
     defer writer.deinit();
 
-    var plain = try Report.init(gpa, "Type Mismatch", "This value has an incompatible type.", .runtime_error);
+    var plain = try Report.init(gpa, "Type Mismatch", "This value has an incompatible type.", .runtime_error, .source);
     defer plain.deinit();
     try plain.document.addText("Expected U8, but found Str.");
     try reporting.renderReportToLsp(&plain, &writer.writer, ReportingConfig.initLsp());
     try testing.expectEqualStrings("This value has an incompatible type.\nExpected U8, but found Str.", writer.written());
 
     writer.clearRetainingCapacity();
-    var rich = try Report.init(gpa, "Trailing `?`", "", .warning);
+    var rich = try Report.init(gpa, "Trailing `?`", "", .warning, .source);
     defer rich.deinit();
     try rich.headline.addText("This ");
     try rich.headline.addBinaryOperator("?");
@@ -124,7 +124,7 @@ fn buildDuplicateDefinitionReport(allocator: Allocator) Allocator.Error!Report {
     const second_line: u32 = @intCast(first_newline + 1);
     const line_starts = [_]u32{ 0, second_line };
 
-    var report = try Report.init(allocator, "Duplicate Definition", "", .warning);
+    var report = try Report.init(allocator, "Duplicate Definition", "", .warning, .source);
     errdefer report.deinit();
 
     try report.headline.addReflowingText("The name ");

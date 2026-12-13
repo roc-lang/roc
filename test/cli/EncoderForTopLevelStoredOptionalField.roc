@@ -20,10 +20,10 @@ Format := [Default].{
 	}
 
 	encode_str : Str, List(Str) -> Try(List(Str), [])
-	encode_str = |value, state| Ok(List.append(state, value))
+	encode_str = |text, state| Ok(List.append(state, text))
 
 	encode_u64 : U64, List(Str) -> Try(List(Str), [])
-	encode_u64 = |value, state| Ok(List.append(state, value.to_str()))
+	encode_u64 = |number, state| Ok(List.append(state, number.to_str()))
 }
 
 Value : { count : U64, foo_bar : Str, note ?: Str }

@@ -133,6 +133,11 @@ pub const LowLevel = enum(u16) {
     /// Moves the item at an index out of a uniquely owned list's buffer. The
     /// result is an item of the list's own type.
     list_move_out_unsafe,
+    /// Sets a uniquely owned, non-slice list's length to one no greater than
+    /// its current length, keeping its capacity and releasing nothing: the
+    /// caller has already moved out or released every item past the new
+    /// length.
+    list_set_len_unsafe,
     /// Whether the list's item layout occupies at most the given number of
     /// bytes: 1 or 0. A `match` on it with a literal bound folds at lowering
     /// (see `layoutResolved`); anywhere else a backend answers it from the
@@ -202,6 +207,10 @@ pub const LowLevel = enum(u16) {
     num_int_mul_crash_on_overflow,
     num_int_mul_overflows,
     num_int_mul_proven_cannot_overflow,
+    /// The high 128 bits of the 256-bit product of two U128 operands. Only
+    /// the compiler emits it, when it lowers a 128-bit division by a constant
+    /// or a Dec multiplication by a literal (`src/lir/constant_operands.zig`).
+    u128_mul_high,
     num_float_add,
     num_float_sub,
     num_float_mul,
@@ -1274,6 +1283,10 @@ pub const LowLevel = enum(u16) {
         // type does not change.
         .list_move_out_unsafe = byLayout(.none()).elements(&.{ .layout, .none }).mutatesMemory(),
 
+        // Rewrites the length of a list the caller holds uniquely, so its
+        // result is the consumed list itself; it touches no item.
+        .list_set_len_unsafe = byLayout(.consumesArgsReturningConsumedArgs(arg_0)).elements(&.{ .none, .none }).mutatesMemory(),
+
         // Stores an owned element into the slot vacated by
         // `list_map_extract_unsafe`, mirroring `list_append_unsafe`.
         .list_map_write_unsafe = byLayout(.consumesArgsReturningConsumedArgsRetainingArgs(arg_0, arg_2)).elements(&.{ .layout, .none, .layout }).mutatesMemory(),
@@ -1418,6 +1431,7 @@ pub const LowLevel = enum(u16) {
         .num_int_sub_overflows = byType(.none()).total(),
         .num_int_sub_proven_cannot_overflow = byType(.none()),
         .num_int_mul_wrap = byType(.none()).total(),
+        .u128_mul_high = byType(.none()).total(),
         .num_int_mul_crash_on_overflow = byType(.none()),
         .num_int_mul_overflows = byType(.none()).total(),
         .num_int_mul_proven_cannot_overflow = byType(.none()),
