@@ -164,7 +164,7 @@ test! = |input| {
 	}
 	required = observations(mode)
 	match decoded.value {
-		Ok({ rest }) => {
+		Ok({ rest, .. }) => {
 			seen = RecordFormat.seen_of(rest)
 			if seen != required {
 				crash "the field-name intrinsics reported ${Str.inspect(seen)}, expected ${Str.inspect(required)}"
