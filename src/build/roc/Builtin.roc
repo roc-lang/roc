@@ -14155,11 +14155,8 @@ Builtin :: [].{
 					if start > end {
 						Ok(0)
 					} else {
-						match I64.minus_try(end, start) {
-							Ok(diff) => match I64.plus_try(diff, 1) {
-								Ok(d1) => Ok(I64.to_u64_wrap(d1))
-								Err(Overflow) => Err(Unknown)
-							}
+						match start.abs_diff(end).plus_try(1) {
+							Ok(len) => Ok(len)
 							Err(Overflow) => Err(Unknown)
 						}
 					},
@@ -14198,10 +14195,7 @@ Builtin :: [].{
 					if start >= end {
 						Ok(0)
 					} else {
-						match I64.minus_try(end, start) {
-							Ok(diff) => Ok(I64.to_u64_wrap(diff))
-							Err(Overflow) => Err(Unknown)
-						}
+						Ok(start.abs_diff(end))
 					},
 					|current|
 						if current < end {
@@ -16064,15 +16058,12 @@ Builtin :: [].{
 					if start > end {
 						Ok(0)
 					} else {
-						match I128.minus_try(end, start) {
-							Ok(diff) => match I128.to_u64_try(diff) {
-								Ok(diff_u64) => match U64.plus_try(diff_u64, 1) {
-									Ok(len) => Ok(len)
-									Err(Overflow) => Err(Unknown)
-								}
-								Err(OutOfRange) => Err(Unknown)
+						match start.abs_diff(end).to_u64_try() {
+							Ok(diff) => match diff.plus_try(1) {
+								Ok(len) => Ok(len)
+								Err(Overflow) => Err(Unknown)
 							}
-							Err(Overflow) => Err(Unknown)
+							Err(OutOfRange) => Err(Unknown)
 						}
 					},
 					||
@@ -16110,12 +16101,9 @@ Builtin :: [].{
 					if start >= end {
 						Ok(0)
 					} else {
-						match I128.minus_try(end, start) {
-							Ok(diff) => match I128.to_u64_try(diff) {
-								Ok(len) => Ok(len)
-								Err(OutOfRange) => Err(Unknown)
-							}
-							Err(Overflow) => Err(Unknown)
+						match start.abs_diff(end).to_u64_try() {
+							Ok(len) => Ok(len)
+							Err(OutOfRange) => Err(Unknown)
 						}
 					},
 					|current|

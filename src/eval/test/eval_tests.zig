@@ -6991,6 +6991,21 @@ const core_tests = [_]TestCase{
         .expected = .{ .inspect_str = "Ok(4)" },
     },
     .{
+        .name = "inspect: I64.until reports an exact length past I64.highest",
+        .source = "(I64.until(I64.lowest, I64.highest).len_if_known(), I64.until(-1, I64.highest).len_if_known())",
+        .expected = .{ .inspect_str = "(Ok(18446744073709551615), Ok(9223372036854775808))" },
+    },
+    .{
+        .name = "inspect: I64.to reports an exact length past I64.highest and Err(Unknown) past U64.highest",
+        .source = "(I64.to(I64.lowest, I64.highest - 1).len_if_known(), I64.to(I64.lowest, I64.highest).len_if_known())",
+        .expected = .{ .inspect_str = "(Ok(18446744073709551615), Err(Unknown))" },
+    },
+    .{
+        .name = "inspect: I128.to and I128.until report exact lengths up to U64.highest",
+        .source = "(I128.to(-1, 18446744073709551613).len_if_known(), I128.to(-1, 18446744073709551614).len_if_known(), I128.until(-1, 18446744073709551614).len_if_known(), I128.until(-1, 18446744073709551615).len_if_known())",
+        .expected = .{ .inspect_str = "(Ok(18446744073709551615), Err(Unknown), Ok(18446744073709551615), Err(Unknown))" },
+    },
+    .{
         .name = "inspect: Iter.step_by of 0 has known length zero",
         .source = "Iter.len_if_known([1.I64, 2, 3].iter().step_by(0))",
         .expected = .{ .inspect_str = "Ok(0)" },

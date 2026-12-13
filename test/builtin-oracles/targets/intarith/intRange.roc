@@ -164,22 +164,19 @@ check! = |w, input| {
 	unit_exclusive = expected(model, lower_m, upper_m, one, Bool.False, To)
 	stepped = |inclusive, direction| expected(model, lower_m, upper_m, step_m, inclusive, direction)
 
-	# Iter.len_if_known promises only that a known length is exact. I64's `to`
-	# and `until` take their length from an I64 difference, so a length from
-	# 2^63 up to U64.highest may be reported unknown. Every other length that
-	# fits a U64 must be known, as Range.len_if_known reports for the same
-	# bounds.
-	iter_hint! = |count, seen| match count {
-		Ok(n) if model.signed and model.bits == 64 and n > I64.highest.to_u64_wrap() => {
-			Star.mark!("${name} iterator length past I64.highest")
-			if (seen.hint == Err(Unknown)) Err(Unknown) else count
-		}
-		_ => count
+	# Iter.len_if_known reports every length that fits a U64 exactly, as
+	# Range.len_if_known does for the same bounds. I64's `to` and `until`
+	# once took theirs from an I64 difference and lost lengths from 2^63 up.
+	past_i64! = |label, count| match count {
+		Ok(n) if model.signed and model.bits == 64 and n > I64.highest.to_u64_wrap() => Star.mark!("${name} ${label} length past I64.highest is exact")
+		_ => {}
 	}
 	to = observe!("to", lower.to(upper))
-	verify!("to", unit_inclusive, to, iter_hint!(unit_inclusive.count, to))
+	verify!("to", unit_inclusive, to, unit_inclusive.count)
+	past_i64!("to", unit_inclusive.count)
 	until = observe!("until", lower.until(upper))
-	verify!("until", unit_exclusive, until, iter_hint!(unit_exclusive.count, until))
+	verify!("until", unit_exclusive, until, unit_exclusive.count)
+	past_i64!("until", unit_exclusive.count)
 
 	plain = lower.range_inclusive_to(upper)
 	verify!("range_inclusive_to", unit_inclusive, observe!("range_inclusive_to", plain.iter()), unit_inclusive.count)
@@ -256,7 +253,9 @@ check! = |w, input| {
 			witness!(judge(w, unit_exclusive, { ..until, items: to.items }, unit_exclusive.count), "items", "mutant:exclusive range includes the end")
 		}
 		Ok(n) => {
-			witness!(judge(w, unit_inclusive, { ..to, hint: Ok(n + 1) }, unit_inclusive.count), "length", "mutant:length off by one")
+			# n is at least 2 here and may be U64.highest, so the off-by-one
+			# length is one short rather than one long.
+			witness!(judge(w, unit_inclusive, { ..to, hint: Ok(n - 1) }, unit_inclusive.count), "length", "mutant:length off by one")
 			if n < cap {
 				witness!(judge(w, unit_inclusive, { ..to, items: to.items.drop_last(1) }, unit_inclusive.count), "items", "mutant:inclusive range drops the end")
 				if (model.same)(upper_m, model.highest) {
@@ -304,7 +303,7 @@ goals : List(Str)
 goals =
 	IntModel.names.join_map(|n| ["${n} stepped range reaches highest", "${n} descending range aligned to lower", "${n} zero step", "${n} empty range", "${n} single item", "${n} range ends at highest"])
 		.concat(["U64", "I64", "U128", "I128"].map(|n| "${n} length unknown"))
-		.concat(["I64 iterator length past I64.highest"])
+		.concat(["I64 to length past I64.highest is exact", "I64 until length past I64.highest is exact"])
 		.concat(IntModel.signed_names.map(|n| "${n} negative step"))
 		.concat([
 			"mutant:range wraps past highest",
@@ -330,6 +329,7 @@ property = Fuzz.target_with!({
 		example("negative step", small(-2), 6, small(-1)),
 		example("around zero", small(-3), 6, small(2)),
 		apart("whole width", IntModel.lowest_pick, IntModel.highest_pick, IntModel.one_pick),
+		apart("whole width but the highest", IntModel.lowest_pick, IntModel.below_highest_pick, IntModel.one_pick),
 		apart("whole width by highest", IntModel.lowest_pick, IntModel.highest_pick, IntModel.highest_pick),
 		example("up from lowest", IntModel.lowest_pick, 4, small(1)),
 		apart("random", IntModel.raw_pick(0x9e3779b97f4a7c15, 0xbf58476d1ce4e5b9), IntModel.raw_pick(0x94d049bb133111eb, 0x2545f4914f6cdd1d), IntModel.masked_pick(40, 7, 7)),
