@@ -3306,6 +3306,7 @@ fn buildRewrittenCaptureProgram(allocator: Allocator, rewrite: bool) Allocator.E
     const first_value = try program.addExpr(.{ .ty = ty, .data = .{ .local = first } });
     const second_value = try program.addExpr(.{ .ty = ty, .data = .{ .local = second } });
     const callee_fn: Ast.Fn = .{
+        .decl_loc = .none,
         .symbol = @fromBackingInt(@intCast(1)),
         .args = .empty(),
         .captures = .empty(),

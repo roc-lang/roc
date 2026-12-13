@@ -121,26 +121,37 @@ const nested_body =
     \\}
 ;
 
-/// Lower `nested_body` with `strategy` and check that `outer` and its local
-/// `inner` are located at their lambdas rather than their bodies.
+/// Every source location a procedure or an inlined function's debug entry
+/// names when `nested_body` lowers with `strategy`. `outer` and its local
+/// `inner` are named at their lambdas (`|n|` and `|m|`), never at their bodies
+/// (`{` and `m * 7 + n`), whether or not they were inlined.
 fn expectNestedLocatedAtDefinitions(strategy: @import("base").SpecializationStrategy) !void {
     try harness.expectLirInspectionWithOptions(nested_body, .{ .specialization_strategy = strategy }, struct {
         fn inspect(store: *const lir.LirStore, _: *const layout.Store) harness.LowerToLirHarnessError!void {
+            var locs: std.ArrayList(@import("base").SourceLoc) = .empty;
+            defer locs.deinit(std.testing.allocator);
+            for (0..store.getProcSpecs().len) |index| {
+                try locs.append(std.testing.allocator, store.procLoc(@enumFromInt(index)));
+            }
+            for (0..store.bodyOwnedInlineScopeCount()) |index| {
+                try locs.append(std.testing.allocator, store.inlineScope(.fromRow(@intCast(index))).source_loc);
+            }
+
+            const outer_lambda = .{ 2 + header_lines, 9 };
+            const outer_body = .{ 2 + header_lines, 13 };
+            const inner_lambda = .{ 3 + header_lines, 13 };
+            const inner_body = .{ 4 + header_lines, 9 };
             var outer_located = false;
             var inner_located = false;
-            for (store.getProcSpecs(), 0..) |_, index| {
-                const id: lir.LIR.LirProcSpecId = @enumFromInt(index);
-                const loc = store.procLoc(id);
-                if (store.procDebugName(id)) |name| if (endsWithName(name, "outer")) {
-                    try std.testing.expectEqual(@as(u32, 2 + header_lines), loc.line);
-                    outer_located = true;
-                };
-                // `inner`'s lambda `|m|` starts on line 3; its body on line 4.
-                if (loc.line == 4 + header_lines) {
-                    std.debug.print("a procedure is located at a body line: {d}:{d}\n", .{ loc.line, loc.column });
+            for (locs.items) |loc| {
+                if (!loc.hasLocation()) continue;
+                const at = .{ loc.line, loc.column };
+                if (std.meta.eql(at, outer_body) or std.meta.eql(at, inner_body)) {
+                    std.debug.print("a function is located at its body, {d}:{d}\n", .{ loc.line, loc.column });
                     return error.TestUnexpectedResult;
                 }
-                if (loc.line == 3 + header_lines and loc.column == 13) inner_located = true;
+                if (std.meta.eql(at, outer_lambda)) outer_located = true;
+                if (std.meta.eql(at, inner_lambda)) inner_located = true;
             }
             try std.testing.expect(outer_located);
             try std.testing.expect(inner_located);

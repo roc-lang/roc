@@ -3501,6 +3501,7 @@ test "monotype call target verifier checks local slots" {
         try program.defs.append(std.testing.allocator, .{
             .symbol = undefined, // symbol is not inspected by the call-target verifier
             .fn_id = .some(fn_id),
+            .decl_loc = base.SourceLoc.none,
             .args = Span(TypedLocal).empty(),
             .body = .{ .hosted = .empty() },
             .ret = unit_ty,
