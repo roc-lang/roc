@@ -198,12 +198,22 @@ pub fn overflowMessage(op: LIR.LowLevel) ?[]const u8 {
 }
 
 /// Returns the overflow message for a checked operation and operand layout.
+///
+/// Dec is a fixed-point decimal (an i128 count of 10^-18 units), not an
+/// integer, so a Dec result that leaves Dec's range gets a Decimal message.
+/// The addition, subtraction and multiplication messages are the ones the Dec
+/// builtins (`builtins.dec.RocDec`) crash with for the same operations.
 pub fn overflowMessageForLayout(op: LIR.LowLevel, layout_idx: layout.Idx) ?[]const u8 {
-    if (op == .num_abs_checked and layout_idx == .dec) {
-        return "Decimal absolute value overflow!";
-    }
-    if (op == .num_negate_checked and layout_idx == .dec) {
-        return "Decimal negation overflow!";
+    if (layout_idx == .dec) {
+        if (classify(op)) |entry| {
+            return switch (entry.operation) {
+                .add => "Decimal addition overflowed!",
+                .sub => "Decimal subtraction overflowed!",
+                .mul => "Decimal multiplication overflowed!",
+            };
+        }
+        if (op == .num_abs_checked) return "Decimal absolute value overflow!";
+        if (op == .num_negate_checked) return "Decimal negation overflow!";
     }
     return overflowMessage(op);
 }
@@ -342,6 +352,10 @@ test "checked arithmetic messages are canonical and operation specific" {
     try std.testing.expectEqualStrings("Integer division overflowed", overflowMessage(.num_div_trunc_by_checked).?);
     try std.testing.expectEqualStrings("Decimal absolute value overflow!", overflowMessageForLayout(.num_abs_checked, .dec).?);
     try std.testing.expectEqualStrings("Decimal negation overflow!", overflowMessageForLayout(.num_negate_checked, .dec).?);
+    try std.testing.expectEqualStrings("Decimal addition overflowed!", overflowMessageForLayout(.num_int_add_crash_on_overflow, .dec).?);
+    try std.testing.expectEqualStrings("Decimal subtraction overflowed!", overflowMessageForLayout(.num_int_sub_crash_on_overflow, .dec).?);
+    try std.testing.expectEqualStrings("Integer addition overflowed", overflowMessageForLayout(.num_int_add_crash_on_overflow, .i128).?);
+    try std.testing.expectEqualStrings("Integer subtraction overflowed", overflowMessageForLayout(.num_int_sub_crash_on_overflow, .u8).?);
 
     const cases = [_]struct {
         layout_idx: layout.Idx,

@@ -8869,7 +8869,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 return .{ .general_reg = overflow_reg };
                             }
                             try self.emitCmpImm(widths.word_width, overflow_reg, 0);
-                            try self.emitCrashOnCond(condCode(.not_equal), checkedOverflowMessage(entry.op));
+                            try self.emitCrashOnCond(condCode(.not_equal), checkedOverflowMessage(entry.op, operand_layout));
                             self.codegen.freeGeneral(overflow_reg);
                         }
                     } else if (checked_op) |tag| try self.emitCheckedIntAddSubOverflow(tag, result_reg, operand_layout, is_unsigned);
@@ -8893,7 +8893,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 return .{ .general_reg = overflow_reg };
                             }
                             try self.emitCmpImm(widths.word_width, overflow_reg, 0);
-                            try self.emitCrashOnCond(condCode(.not_equal), checkedOverflowMessage(entry.op));
+                            try self.emitCrashOnCond(condCode(.not_equal), checkedOverflowMessage(entry.op, operand_layout));
                             self.codegen.freeGeneral(overflow_reg);
                         }
                     } else if (checked_op) |tag| try self.emitCheckedIntAddSubOverflow(tag, result_reg, operand_layout, is_unsigned);
@@ -9133,7 +9133,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             operand_layout: layout.Idx,
             is_unsigned: bool,
         ) Allocator.Error!void {
-            const message = checkedOverflowMessage(op);
+            const message = checkedOverflowMessage(op, operand_layout);
 
             switch (operand_layout) {
                 .u8, .u16, .u32, .i8, .i16, .i32 => try self.emitNarrowIntRangeCheck(result_reg, operand_layout, message),
@@ -9203,7 +9203,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitCmpRegImm64(widths.scalar_width, lhs_reg, lowest);
             const lhs_not_lowest = try self.emitJumpIfNotEqual();
             try self.emitCmpRegImm64(widths.scalar_width, rhs_reg, -1);
-            try self.emitCrashOnCond(condCode(.equal), checkedOverflowMessage(op));
+            try self.emitCrashOnCond(condCode(.equal), checkedOverflowMessage(op, operand_layout));
             try self.codegen.patchJump(lhs_not_lowest, self.codegen.currentOffset());
         }
 
@@ -9236,7 +9236,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             operand_layout: layout.Idx,
             is_unsigned: bool,
         ) Allocator.Error!void {
-            const message = checkedOverflowMessage(op);
+            const message = checkedOverflowMessage(op, operand_layout);
             switch (operand_layout) {
                 .u8,
                 .u16,
@@ -9310,7 +9310,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             op: lir.LowLevel,
             operand_layout: layout.Idx,
         ) Allocator.Error!void {
-            const message = checkedOverflowMessage(op);
+            const message = checkedOverflowMessage(op, operand_layout);
 
             switch (operand_layout) {
                 .u128 => try self.emitCrashOnCond(unsignedAddSubOverflowCond(op), message),
@@ -9371,8 +9371,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             };
         }
 
-        fn checkedOverflowMessage(op: lir.LowLevel) []const u8 {
-            return CheckedArithmetic.overflowMessage(op) orelse base.invariant("LIR/codegen invariant violated: {t} has no overflow message", .{op});
+        fn checkedOverflowMessage(op: lir.LowLevel, operand_layout: layout.Idx) []const u8 {
+            return CheckedArithmetic.overflowMessageForLayout(op, operand_layout) orelse base.invariant("LIR/codegen invariant violated: {t} has no overflow message for layout {d}", .{ op, @backingInt(operand_layout) });
         }
 
         fn checkedZeroDenominatorMessage(op: lir.LowLevel, operand_layout: layout.Idx) []const u8 {
@@ -9460,7 +9460,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 return .{ .general_reg = overflow_reg };
                             }
                             try self.emitCmpImm(widths.word_width, overflow_reg, 0);
-                            try self.emitCrashOnCond(condCode(.not_equal), checkedOverflowMessage(entry.op));
+                            try self.emitCrashOnCond(condCode(.not_equal), checkedOverflowMessage(entry.op, operand_layout));
                             self.codegen.freeGeneral(overflow_reg);
                         }
                     } else if (checked_op) |tag| try self.emitCheckedI128AddSubOverflow(tag, operand_layout);
@@ -9478,7 +9478,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             return .{ .general_reg = overflow_reg };
                         }
                         try self.emitCmpImm(widths.word_width, overflow_reg, 0);
-                        try self.emitCrashOnCond(condCode(.not_equal), checkedOverflowMessage(entry.op));
+                        try self.emitCrashOnCond(condCode(.not_equal), checkedOverflowMessage(entry.op, operand_layout));
                         self.codegen.freeGeneral(overflow_reg);
                     } else if (checked_op) |_| {
                         base.invariant("LIR/codegen invariant violated: i128 multiply reached unhandled checked op {t}", .{op});
@@ -10324,7 +10324,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitCmpRegImm64(widths.wide64_width, rhs_parts.low, -1);
             const rhs_low_not_neg_one = try self.emitJumpIfNotEqual();
             try self.emitCmpRegImm64(widths.wide64_width, rhs_parts.high, -1);
-            try self.emitCrashOnCond(condCode(.equal), checkedOverflowMessage(op));
+            try self.emitCrashOnCond(condCode(.equal), checkedOverflowMessage(op, operand_layout));
 
             const normal_offset = self.codegen.currentOffset();
             try self.codegen.patchJump(lhs_low_not_zero, normal_offset);

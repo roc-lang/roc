@@ -8508,6 +8508,8 @@ const core_tests = [_]TestCase{
     .{ .name = "inspect: dec round lowest overflows", .source = "Dec.round_try(Dec.lowest)", .expected = .{ .inspect_str = "Err(Overflow)" } },
     .{ .name = "inspect: dec round near highest ok", .source = "Dec.round_try(170141183460469231731.4)", .expected = .{ .inspect_str = "Ok(170141183460469231731.0)" } },
     .{ .name = "inspect: dec round crashes on overflow", .source = "Dec.round(Dec.highest)", .expected = .{ .crash = {} } },
+    .{ .name = "inspect: dec addition crashes on overflow", .source = "Dec.highest + 1.0", .expected = .{ .crash = {} } },
+    .{ .name = "inspect: dec subtraction crashes on overflow", .source = "Dec.lowest - 1.0", .expected = .{ .crash = {} } },
     .{ .name = "inspect: dec floor positive", .source = "Dec.floor(2.7)", .expected = .{ .inspect_str = "2.0" } },
     .{ .name = "inspect: dec floor negative", .source = "Dec.floor(-2.1)", .expected = .{ .inspect_str = "-3.0" } },
     .{ .name = "inspect: dec floor whole negative", .source = "Dec.floor(-2.0)", .expected = .{ .inspect_str = "-2.0" } },

@@ -7833,6 +7833,15 @@ pub const Interpreter = struct {
         return self.triggerCrash(message);
     }
 
+    /// Crash for a checked Dec operation whose result left Dec's range. Dec is a
+    /// fixed-point decimal (an i128 count of 10^-18 units), so it gets the
+    /// Decimal message for its operation rather than an integer's.
+    fn checkedDecOverflow(self: *LirInterpreter, op: LIR.LowLevel) Error {
+        const message = CheckedArithmetic.overflowMessageForLayout(op, .dec) orelse
+            return self.invariantFailedError("LIR/interpreter invariant violated: checked op has no Dec overflow message {s}", .{@tagName(op)});
+        return self.triggerCrash(message);
+    }
+
     fn checkedZeroDenominator(self: *LirInterpreter, op: LIR.LowLevel, layout_idx: layout_mod.Idx) Error {
         const message = CheckedArithmetic.zeroDenominatorMessage(op, layout_idx) orelse
             return self.invariantFailedError("LIR/interpreter invariant violated: checked op has no zero denominator message {s}", .{@tagName(op)});
@@ -7865,11 +7874,11 @@ pub const Interpreter = struct {
     fn decBinOp(self: *LirInterpreter, av: i128, bv: i128, op: NumOp, checked_op: ?LIR.LowLevel) Error!i128 {
         return switch (op) {
             .add => if (checked_op) |op_tag|
-                checkedIntAdd(i128, av, bv) orelse return self.checkedOverflow(op_tag)
+                checkedIntAdd(i128, av, bv) orelse return self.checkedDecOverflow(op_tag)
             else
                 av +% bv,
             .sub => if (checked_op) |op_tag|
-                checkedIntSub(i128, av, bv) orelse return self.checkedOverflow(op_tag)
+                checkedIntSub(i128, av, bv) orelse return self.checkedDecOverflow(op_tag)
             else
                 av -% bv,
             .negate => blk: {
