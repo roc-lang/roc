@@ -55,7 +55,9 @@ check! = |input| {
 	shift = input.initial.first() ?? input.capacity.to_u8_wrap()
 	keys = Model.inputs(256, |i| make(i.plus_wrap(shift)))
 	lookup = |k| keys.get(k.minus_wrap(shift).to_u64()) ?? crash "missing representative"
-	Model.run!(input, lookup, |k| k.raw, token, |k| k, measure!, Star.mark!)
+	# Shared table representatives drive the sequence; every replay builds
+	# fresh keys, each owning its payload string and nested list.
+	Model.run!(input, lookup, make, |k| k.raw, token, |k| k, measure!, Star.live_alloc_count!, Star.mark!)
 	match input.initial.first() {
 		Ok(k) => {
 			key = lookup(k)

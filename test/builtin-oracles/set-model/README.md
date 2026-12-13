@@ -36,6 +36,33 @@ sequence. Both the previous and initial snapshots must retain their original
 capacity. The collision target constructs the heap keys from a runtime input
 before measuring the operations. Each key holds two references to its payload.
 
+## Item shapes and exact ownership
+
+`setOps` runs the whole model four times, with U8, heap `Str`, `List(Str)`
+and nested `Dict(Str, List(Str))` members. `setCollisions` uses its
+colliding `Key`, which owns a heap string and a nested list. The operation
+sequence uses members shared with a table built from a runtime byte.
+
+After every operation the model replays the same operation on storage built
+from freshly constructed members, once on a unique set and once on a set whose
+previous version stays alive, with the right operand of a binary operation
+also retained in the shared replay. Each replay drops its result and requires
+the live allocation count to return to the count before its inputs were
+built. Insert and remove have exact contracts, checked right after the
+statement while the result is alive:
+
+| Statement | Unique set with room | Set with a live previous version |
+| --- | --- | --- |
+| insert of an absent member | no allocation, member moved in | at most two allocations (one copy), member moved in |
+| insert of an equal member | no allocation, the argument released | no allocation, the argument released |
+| remove of a present member | no allocation, argument and removed member released | at most one copy, the argument released |
+| remove of an absent member | no allocation, the argument released | no allocation, the argument released |
+
+A member's allocation count is observed by building one and reading the live
+count. The `mutant:retained argument`, `mutant:double release` and
+`mutant:second copy` goals require the same judgement to reject a live count
+one member too high or one allocation too low, and a third allocation.
+
 ## Local validation
 
 Run deterministic examples, required goals and inventory seeds from the

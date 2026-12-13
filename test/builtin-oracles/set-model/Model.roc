@@ -68,6 +68,7 @@ Model :: {}.{
 		("iterator skips", { initial: [], capacity: 0, stop: 1, shared: Bool.True, ops: [FromIter([31, 1, 9, 2, 34, 30, 3], 4), FromIter([1, 2], 0), FromIter(keys, 32)] }),
 		("long cluster", { initial: keys.concat(keys.rev()), capacity: 0, stop: 35, shared: Bool.True, ops: keys.map(|k| Remove(k + 32)) }),
 		("operand order", { initial: [1, 2, 3, 4], capacity: 0, stop: 0, shared: Bool.False, ops: [Intersection([36, 3, 34, 9])] }),
+		("cutoff boundaries", { initial: keys, capacity: 0, stop: 3, shared: Bool.True, ops: [Drop(32), Keep(32), FromIter([4, 36, 5, 3], 4), Drop(0)] }),
 	]
 
 	label : Op -> Str
@@ -117,6 +118,14 @@ Model :: {}.{
 		"mutant:repeated copying",
 		"mutant:swapped operands",
 		"mutant:length-only equality",
+		"balanced",
+		"exact unique insert",
+		"exact shared insert",
+		"exact unique remove",
+		"exact shared remove",
+		"mutant:retained argument",
+		"mutant:double release",
+		"mutant:second copy",
 	]
 
 	## Reference operations work on the original raw bytes. Each keeps the
@@ -305,9 +314,9 @@ Model :: {}.{
 			if (allocations > 8 * work + 32 or bytes > 2048 + 1024 * work + 192 * reserved) OverBudget else Correct
 		}
 
-	run! : Input, (U8 -> item), (item -> U8), (item -> U8), (U8 -> U8), (Str, (() -> Set(item)) => Cost(item)), (Str => {}) => {}
+	run! : Input, (U8 -> item), (U8 -> item), (item -> U8), (item -> U8), (U8 -> U8), (Str, (() -> Set(item)) => Cost(item)), (() => U64), (Str => {}) => {}
 		where [item.is_eq : item, item -> Bool, item.to_hash : item, Hasher -> Hasher]
-	run! = |input, make, raw, token, canonical, measure!, mark!| {
+	run! = |input, make, fresh, raw, token, canonical, measure!, live!, mark!| {
 		initial = Set.with_capacity(input.capacity)
 		if initial.capacity() < input.capacity or !initial.is_empty() {
 			crash "Set.with_capacity violated request"
@@ -357,6 +366,7 @@ Model :: {}.{
 			}
 			verify!($set, $model, make, token, canonical, input.stop, mark!)
 			mark!(label(op))
+			replay!(before_model, op, make, fresh, raw, token, canonical, input.stop, measure!, live!, mark!)
 			if input.shared {
 				verify!(previous, before_model, make, token, canonical, input.stop, mark!)
 				if previous.capacity() != before_capacity {
@@ -426,6 +436,155 @@ Model :: {}.{
 			}
 			if input.ops.len() > 1 {
 				mark!("long-lived snapshot")
+			}
+		}
+	}
+
+	## Live allocations at the end of a statement against the count its
+	## ownership contract predicts, and a ceiling on the copies it made.
+	Ownership : [Exact, Leaked, OverReleased, Copied]
+
+	ownership : U64, U64, U64, U64 -> Ownership
+	ownership = |expected, actual, allocations, limit|
+		if allocations > limit {
+			Copied
+		} else if actual > expected {
+			Leaked
+		} else if actual < expected {
+			OverReleased
+		} else {
+			Exact
+		}
+
+	## Allocations a freshly constructed representative owns, observed by
+	## building one and keeping it alive until after the count.
+	item_cost! : U8, (U8 -> item), (item -> U8), (U8 -> U8), (() => U64) => U64
+	item_cost! = |r, fresh, token, canonical, live!| {
+		before = live!()
+		item = fresh(r)
+		after = live!()
+		if token(item) != canonical(r) {
+			crash "a fresh Set representative did not round-trip its key"
+		}
+		after - before
+	}
+
+	## Independent storage for a replay: every representative is built
+	## fresh, so the set owns it uniquely, with room for one more member.
+	build_fresh : List(U8), (U8 -> item), U64 -> Set(item)
+		where [item.is_eq : item, item -> Bool, item.to_hash : item, Hasher -> Hasher]
+	build_fresh = |model, fresh, extra| model.fold(Set.with_capacity(model.len() + extra), |set, r| set.insert(fresh(r)))
+
+	## Replay one operation on independently built storage, once on a unique
+	## set and once on a set whose previous version stays alive. Each replay
+	## drops its result and must return the live count to its baseline.
+	replay! : List(U8), Op, (U8 -> item), (U8 -> item), (item -> U8), (item -> U8), (U8 -> U8), U64, (Str, (() -> Set(item)) => Cost(item)), (() => U64), (Str => {}) => {}
+		where [item.is_eq : item, item -> Bool, item.to_hash : item, Hasher -> Hasher]
+	replay! = |model, op, make, fresh, raw, token, canonical, stop, measure!, live!, mark!| {
+		for shared in [Bool.False, Bool.True] {
+			base = live!()
+			match op {
+				Insert(k) | Remove(k) => replay_point!(model, op, k, shared, make, fresh, token, canonical, stop, measure!, live!, mark!)
+				_ => replay_bulk!(model, op, shared, make, fresh, raw, token, canonical, stop, measure!, mark!)
+			}
+			left = live!()
+			if left != base {
+				crash "Set.${label(op)} replay (shared: ${Str.inspect(shared)}) left ${left.to_str()} live allocations against a baseline of ${base.to_str()}"
+			}
+			mark!("balanced")
+		}
+	}
+
+	## Insert and remove have exact ownership contracts. A rejected or
+	## borrowed argument is released at once, a removed member is released
+	## by a unique set, and a unique set with room allocates nothing. A set
+	## whose previous version is alive copies its storage at most once.
+	replay_point! : List(U8), Op, U8, Bool, (U8 -> item), (U8 -> item), (item -> U8), (U8 -> U8), U64, (Str, (() -> Set(item)) => Cost(item)), (() => U64), (Str => {}) => {}
+		where [item.is_eq : item, item -> Bool, item.to_hash : item, Hasher -> Hasher]
+	replay_point! = |model, op, k, shared, make, fresh, token, canonical, stop, measure!, live!, mark!| {
+		present = contains(model, k)
+		removing = match op {
+			Remove(_) => Bool.True
+			_ => Bool.False
+		}
+		member_cost = match model.find_first(|r| r % 32 == k % 32) {
+			Ok(r) => item_cost!(r, fresh, token, canonical, live!)
+			Err(_) => 0
+		}
+		set = build_fresh(model, fresh, 1)
+		previous = if (shared) set else Set.empty()
+		start = live!()
+		arg = fresh(k)
+		arg_cost = live!() - start
+		before = live!()
+		observed = if (removing) measure!("replay", || set.remove(arg)) else measure!("replay", || set.insert(arg))
+		after = live!()
+		copies = observed.allocs
+		{ expected, limit } =
+			if removing {
+				if !present {
+					{ expected: before - arg_cost, limit: 0 }
+				} else if shared {
+					{ expected: before + copies - arg_cost, limit: 2 }
+				} else {
+					{ expected: before - arg_cost - member_cost, limit: 0 }
+				}
+			} else if present {
+				{ expected: before - arg_cost, limit: 0 }
+			} else if shared {
+				{ expected: before + copies, limit: 2 }
+			} else {
+				{ expected: before, limit: 0 }
+			}
+		verdict = ownership(expected, after, copies, limit)
+		if verdict != Exact {
+			crash "Set.${label(op)} ownership (shared: ${Str.inspect(shared)}, present: ${Str.inspect(present)}): ${Str.inspect(verdict)}, ${after.to_str()} live against ${expected.to_str()}, ${copies.to_str()} allocations"
+		}
+		verify!(observed.value, reference(model, op), make, token, canonical, stop, mark!)
+		if shared {
+			verify!(previous, model, make, token, canonical, stop, mark!)
+		}
+		mode = if (shared) "shared" else "unique"
+		mark!("exact ${mode} ${label(op)}")
+		if arg_cost > 0 and (present or removing) {
+			if ownership(expected, expected + arg_cost, 0, 0) != Leaked {
+				crash "a retained argument went undetected"
+			}
+			mark!("mutant:retained argument")
+		}
+		if removing and present and !shared and member_cost > 0 {
+			if ownership(expected, expected - 1, 0, 0) != OverReleased {
+				crash "a double release went undetected"
+			}
+			mark!("mutant:double release")
+		}
+		if shared and !present and !removing {
+			if ownership(expected, expected, limit + 1, limit) != Copied {
+				crash "a second copy went undetected"
+			}
+			mark!("mutant:second copy")
+		}
+	}
+
+	## Other operations: correct results on fresh unique or retained
+	## storage, with the right operand retained in the shared replay.
+	replay_bulk! : List(U8), Op, Bool, (U8 -> item), (U8 -> item), (item -> U8), (item -> U8), (U8 -> U8), U64, (Str, (() -> Set(item)) => Cost(item)), (Str => {}) => {}
+		where [item.is_eq : item, item -> Bool, item.to_hash : item, Hasher -> Hasher]
+	replay_bulk! = |model, op, shared, make, fresh, raw, token, canonical, stop, measure!, mark!| {
+		raws = match op {
+			Union(items) | Intersection(items) | Difference(items) => items
+			_ => []
+		}
+		set = build_fresh(model, fresh, 0)
+		previous = if (shared) set else Set.empty()
+		other = Set.from_list(raws.map(fresh))
+		kept = if (shared) other else Set.empty()
+		observed = measure!("replay", || apply(set, other, op, make, raw))
+		verify!(observed.value, reference(model, op), make, token, canonical, stop, mark!)
+		if shared {
+			verify!(previous, model, make, token, canonical, stop, mark!)
+			if kept.to_list().map(token) != from_list(raws).map(canonical) {
+				crash "Set.${label(op)} changed its retained right operand"
 			}
 		}
 	}

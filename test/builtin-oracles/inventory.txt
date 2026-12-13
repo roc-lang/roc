@@ -173,3 +173,6 @@ heFieldNames targets/hashenc/heFieldNames.roc 616c7068613d34320a63
 elemsDictApi targets/elems/dictApi.roc 0001020304050607080910111213141516171819202122232425262728293031
 elemsDictHash targets/elems/dictHash.roc 1f00ff0710ab0213
 elemsDictCapacity targets/elems/dictCapacity.roc 0500060d0102
+elemsSetHash targets/elems/setHash.roc 0302010003013e3f00
+elemsSetBuild targets/elems/setBuild.roc 05030503090100020304
+elemsSetCodec targets/elems/setCodec.roc 3f003e0903090401

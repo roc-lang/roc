@@ -17,12 +17,56 @@ generator = {
 make : U8 -> U8
 make = |raw| raw % 32
 
-check! : Model.Input => {}
-check! = |input| {
-	Model.run!(input, make, |k| k, |k| k, make, measure!, Star.mark!)
+## Heap text for key `k`: past the 24-byte small-string limit, with the key
+## recoverable from its length alone.
+text : U8 -> Str
+text = |k| "k".repeat(24 + k.to_u64())
+
+other_text : U8 -> Str
+other_text = |k| "v".repeat(24 + k.to_u64())
+
+key_of : Str -> U8
+key_of = |s| (s.count_utf8_bytes() - 24).to_u8_wrap()
+
+fresh_str : U8 -> Str
+fresh_str = |raw| text(raw % 32)
+
+fresh_list : U8 -> List(Str)
+fresh_list = |raw| [text(raw % 32), other_text(raw % 32)]
+
+fresh_dict : U8 -> Dict(Str, List(Str))
+fresh_dict = |raw| Dict.single(text(raw % 32), [other_text(raw % 32), text(raw % 32)])
+
+list_key : List(Str) -> U8
+list_key = |items| key_of(items.first() ?? crash "an empty List(Str) Set member")
+
+dict_key : Dict(Str, List(Str)) -> U8
+dict_key = |dict| dict.fold(0, |_, key, _| key_of(key))
+
+## The 32 representatives, built from a runtime byte so the compiler cannot
+## lift the refcounted members into static storage. Lookups share them.
+table : U8, (U8 -> item) -> (U8 -> item)
+table = |shift, fresh| {
+	items = Model.inputs(32, |i| fresh(i.plus_wrap(shift)))
+	|raw| items.get((raw.minus_wrap(shift) % 32).to_u64()) ?? crash "missing representative"
 }
 
-measure! : Str, (() -> Set(U8)) => Model.Cost(U8)
+## Each item shape runs the whole model: shared table members through the
+## operation sequence, and freshly built unique members in every replay.
+check! : Model.Input => {}
+check! = |input| {
+	shift = input.initial.first() ?? input.capacity.to_u8_wrap()
+	Star.expect_allocs_at_most!(20000, || Model.run!(input, make, make, |k| k, |k| k, make, measure!, Star.live_alloc_count!, Star.mark!))
+	Star.mark!("shape U8")
+	Star.expect_allocs_at_most!(60000, || Model.run!(input, table(shift, fresh_str), fresh_str, key_of, key_of, make, measure!, Star.live_alloc_count!, Star.mark!))
+	Star.mark!("shape Str")
+	Star.expect_allocs_at_most!(80000, || Model.run!(input, table(shift, fresh_list), fresh_list, list_key, list_key, make, measure!, Star.live_alloc_count!, Star.mark!))
+	Star.mark!("shape List(Str)")
+	Star.expect_allocs_at_most!(120000, || Model.run!(input, table(shift, fresh_dict), fresh_dict, dict_key, dict_key, make, measure!, Star.live_alloc_count!, Star.mark!))
+	Star.mark!("shape Dict(Str, List(Str))")
+}
+
+measure! : Str, (() -> Set(item)) => Model.Cost(item)
 measure! = |label, action| {
 	{ value, stats } = Star.measure!(label, || action())
 	{ value, allocs: stats.allocs + stats.reallocs, bytes: stats.requested_bytes }
@@ -36,13 +80,11 @@ property = Fuzz.target_with!({
 		if !Model.valid(input) {
 			return Fuzz.reject
 		}
-		# Keep the original whole-property guard in addition to the
-		# operation-level measurements used for regression detection.
-		Star.expect_no_leaks!(|| Star.expect_allocs_at_most!(20000, || check!(input)))
+		Star.expect_no_leaks!(|| check!(input))
 		Fuzz.keep
 	},
 	show: Str.inspect,
-}).with_goals(Model.goals)
+}).with_goals(Model.goals.concat(["shape U8", "shape Str", "shape List(Str)", "shape Dict(Str, List(Str))"]))
 
 target = Star.suite([
 	property,
