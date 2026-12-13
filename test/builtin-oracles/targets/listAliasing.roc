@@ -17,6 +17,15 @@ append_offset = |items| {
 	items.append_sublist(window, { start: 1, len: width })
 }
 
+## The range lies strictly inside the source window, so the clamp to the
+## window's end never shortens it and its length is observable.
+append_interior : List(U64) -> List(U64)
+append_interior = |items| {
+	width = items.len() // 2
+	window = items.sublist({ start: 1, len: width })
+	items.append_sublist(window, { start: 1, len: width // 2 })
+}
+
 ## The source spans both sides of the destination window on larger inputs.
 append_sibling : List(U64) -> List(U64)
 append_sibling = |items| {
@@ -75,6 +84,11 @@ test! = |items| {
 	if valid(items, snapshot, combined.value, expected) != Correct or !append_budget(n, combined.stats) {
 		crash "offset append changed a value or exceeded one linear buffer"
 	}
+	interior = Star.measure!("interior", || append_interior(items))
+	interior_expected = snapshot.concat(copy_range(snapshot, 2, 2 + width // 2))
+	if valid(items, snapshot, interior.value, interior_expected) != Correct or !append_budget(n, interior.stats) {
+		crash "interior append changed a value or exceeded one linear buffer"
+	}
 	siblings = Star.measure!("siblings", || append_sibling(items))
 	sibling_expected = copy_range(snapshot, 2, 2 + width).concat(copy_range(snapshot, 1, n))
 	if valid(items, snapshot, siblings.value, sibling_expected) != Correct or !append_budget(n, siblings.stats) {
@@ -98,6 +112,10 @@ test! = |items| {
 			crash "changed alias survived"
 		}
 		Star.mark!("mutant:alias")
+		if valid(items, snapshot, interior.value.drop_last(1), interior_expected) != WrongResult {
+			crash "shortened interior range survived"
+		}
+		Star.mark!("mutant:short range")
 	}
 	Fuzz.keep
 }
@@ -112,7 +130,7 @@ aliases = Fuzz.target_with!({
 	show: Str.inspect,
 	examples: [0.U64, 1, 2, 3, 4, 5, 8, 31, 32, 63, 128, 257, 512].map(|n|
 		Fuzz.example({ name: "length-${n.to_str()}", revision: "1", make: || sample(n) })),
-}).with_goals(["empty", "clamped", "overlapping windows", "offset", "siblings", "fold", "mutant:offset", "mutant:alias"])
+}).with_goals(["empty", "clamped", "overlapping windows", "offset", "interior", "siblings", "fold", "mutant:offset", "mutant:alias", "mutant:short range"])
 
 sizes : List(U64)
 sizes = [256, 512, 1024, 2048, 4096, 8192]
@@ -120,6 +138,7 @@ sizes = [256, 512, 1024, 2048, 4096, 8192]
 target = Star.suite([
 	aliases,
 	Bench.workload({ name: "offset append", cases: sizes, setup: sample, run: append_offset, max_growth: Linear }),
+	Bench.workload({ name: "interior append", cases: sizes, setup: sample, run: append_interior, max_growth: Linear }),
 	Bench.workload({ name: "sibling append", cases: sizes, setup: sample, run: append_sibling, max_growth: Linear }),
 	Bench.workload({ name: "mixed fold", cases: sizes, setup: sample, run: double_items, max_growth: Linear }),
 ])
