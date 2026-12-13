@@ -6176,6 +6176,19 @@ const Inserter = struct {
         return !(try self.groupUsedInPathExcept(next, value, target));
     }
 
+    /// A maybe-initialized join parameter's lifetime is not read-based: its
+    /// producer makes the overwrite of the cell the end of the previous
+    /// payload, and the join keep places it conditionally on every arrival
+    /// (design.md "RC Planning and Materialization"). Every other owned unit,
+    /// ordinary join parameters included, dies right after the last read of
+    /// its liveness group, exactly like any binding: a join that merges the
+    /// arms of a conditional hands its body a fresh unit, and holding that
+    /// unit to the next split or exit would keep it live across everything
+    /// the body does afterwards.
+    fn lifetimeEndsAtProducerOverwrite(self: *const Inserter, local: LIR.LocalId) bool {
+        return self.solution.maybeUninitializedCondition(local) != null;
+    }
+
     fn noteDeathIfUnused(
         self: *Inserter,
         owned: *OwnedSet,
@@ -6189,11 +6202,7 @@ const Inserter = struct {
         const bit = owned.domain.resourceBitOf(owner) orelse return;
         const entry = owned.entryAt(bit);
         if (!entry.present) return;
-        // Join parameters carry their unit into the join body, whose release
-        // statements are not visible to use scans.
-        if (self.solution.isJoinParam(owner) or self.solution.isJoinParam(local)) {
-            return;
-        }
+        if (self.lifetimeEndsAtProducerOverwrite(owner) or self.lifetimeEndsAtProducerOverwrite(local)) return;
         const used = try self.groupUsedInPath(next, owner);
         if (used) {
             return;
@@ -6229,7 +6238,7 @@ const Inserter = struct {
         const bit = owned.domain.resourceBitOf(local) orelse return;
         const entry = owned.entryAt(bit);
         if (!entry.present) return;
-        if (self.solution.isJoinParam(local)) return;
+        if (self.lifetimeEndsAtProducerOverwrite(local)) return;
         if (try self.valueUsedInPath(next, local)) return;
         if (collected) |list| {
             try list.append(self.lane_allocator, self.releaseDecisionFrom(bit, entry));
@@ -12345,6 +12354,50 @@ test "RC join param the body never reads is released at the jump, not at the bod
     const joined = f.store.getCFStmt(f.procBody());
     if (joined != .join) return error.TestUnexpectedResult;
     try expectReleasedRightAfterCall(&f, joined.join.remainder, param);
+}
+
+test "RC join param is released right after the body's last read, not at the body's exit" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const param = try f.local(.str);
+    const length = try f.local(.u64);
+    const result = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    // join j(param) { length = str_count_utf8_bytes(param); result = hosted(); ret result }
+    // remainder: param = call(); jump j
+    // Every arrival hands the param a fresh unit, so the body owns it, and
+    // its precise lifetime ends at the borrowed byte count. The release
+    // belongs right there, before the hosted call, exactly as it would for
+    // an ordinary binding; a join that merges the arms of an inlined
+    // conditional must not hold the value until the next split or exit.
+    const ret = try f.ret(result);
+    const hosted = try f.assignHostedCall(result, &.{}, ret);
+    const read = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = length,
+        .op = .str_count_utf8_bytes,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_count_utf8_bytes.rcEffect()),
+        .args = try f.span(&.{param}),
+        .next = hosted,
+    } }, .test_fixture);
+    const jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const remainder = try f.assignCall(param, &.{}, jump);
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{param}),
+        .body = read,
+        .remainder = remainder,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{}, join, .i64);
+    try f.run();
+
+    try f.expectRc(param, 0, 1, 0);
+    const body = f.store.getCFStmt(f.joinBody(join_id));
+    if (body != .assign_low_level) return error.TestUnexpectedResult;
+    const release = f.store.getCFStmt(body.assign_low_level.next);
+    if (release != .decref) return error.TestUnexpectedResult;
+    try testing.expectEqual(param, release.decref.value);
+    if (f.store.getCFStmt(release.decref.next) != .assign_call) return error.TestUnexpectedResult;
 }
 
 test "RC loop join param the body never reads is released at every arrival" {
