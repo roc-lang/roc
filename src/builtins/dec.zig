@@ -749,11 +749,6 @@ fn u256Le(lhs: U256, rhs: U256) bool {
     return lhs.hi < rhs.hi or (lhs.hi == rhs.hi and lhs.lo <= rhs.lo);
 }
 
-fn decRemKnownNonZero(self: RocDec, other: RocDec) RocDec {
-    std.debug.assert(other.num != 0);
-    return RocDec{ .num = i128h.rem_i128(self.num, other.num) };
-}
-
 fn decLnPositive(value: RocDec, roc_ops: *RocOps) RocDec {
     if (value.num <= 0) {
         roc_ops.crash("Decimal log is undefined for non-positive input!");
@@ -835,26 +830,51 @@ fn decScaleByPowerOfTwo(value: RocDec, exponent: i128, roc_ops: *RocOps) RocDec 
     return result;
 }
 
+/// `2^257 / (pi * 10^18)`, truncated to an integer and split into its high and
+/// low 128 bits. A magnitude in attos times this constant is the angle measured
+/// in quarter turns (`x / (pi/2)`) with 256 fraction bits. Truncating the
+/// constant errs by under `2^-129` quarter turns over the whole Dec range.
+const dec_quarter_turns_per_atto_hi: u128 = 0xbbe5a1480eec5abfd;
+const dec_quarter_turns_per_atto_lo: u128 = 0xcdf0c24f3961c8d69ea841066b15a84c;
+
+/// `pi/2 * 10^18 * 2^64`, rounded to the nearest integer: one quarter turn in
+/// attos with 64 extra fraction bits.
+const dec_attos_per_quarter_turn_q64: u128 = 0x15cc96efd11924eb3b37e5fc72b895fe;
+
+/// Sine and cosine of a Dec angle. The angle is reduced exactly: it is
+/// converted to quarter turns with a 256-bit-precise `2/pi`, rounded to the
+/// nearest quarter turn, and the remainder (at most an eighth of a turn) is
+/// converted back to attos. Reducing modulo the 18-place `Dec.tau` instead
+/// would err by about `1.5e-19` per radian of input, which grows past the
+/// 18th place well inside the Dec range.
 fn decSinCos(value: RocDec) DecSinCos {
-    var angle = decRemKnownNonZero(value, RocDec.tau);
-    if (angle.num > RocDec.pi.num) {
-        angle = RocDec{ .num = angle.num - RocDec.tau.num };
-    } else if (angle.num < -RocDec.pi.num) {
-        angle = RocDec{ .num = angle.num + RocDec.tau.num };
-    }
+    const magnitude: u128 = @abs(value.num);
 
-    var cos_sign: i128 = 1;
-    if (angle.num > RocDec.half_pi.num) {
-        angle = RocDec{ .num = RocDec.pi.num - angle.num };
-        cos_sign = -1;
-    } else if (angle.num < -RocDec.half_pi.num) {
-        angle = RocDec{ .num = -RocDec.pi.num - angle.num };
-        cos_sign = -1;
-    }
+    // magnitude * 2/pi as integer quarter turns plus a 128-bit fraction. The
+    // dropped low product word only lowers the fraction by under 2^-128.
+    const high = mul_u128(magnitude, dec_quarter_turns_per_atto_hi);
+    const low = mul_u128(magnitude, dec_quarter_turns_per_atto_lo);
+    const fraction_sum = @addWithOverflow(high.lo, low.hi);
+    const whole_turns_low: u2 = @truncate(high.hi +% @as(u128, fraction_sum[1]));
 
-    var pair = decCordicSinCos(angle);
-    pair.cos.num *= cos_sign;
-    return pair;
+    // Reading the fraction as signed rounds to the nearest quarter turn: a
+    // fraction of at least one half becomes the negative distance to the next.
+    const centered: i128 = @bitCast(fraction_sum[0]);
+    const quadrant: u2 = whole_turns_low +% @intFromBool(centered < 0);
+
+    const scaled = mul_u128(@abs(centered), dec_attos_per_quarter_turn_q64);
+    const reduced_magnitude: i128 = @intCast(i128h.shr(scaled.hi, 64) + (i128h.shr(scaled.hi, 63) & 1));
+    const reduced = RocDec{ .num = if (centered < 0) -reduced_magnitude else reduced_magnitude };
+
+    const pair = decCordicSinCos(reduced);
+    var result: DecSinCos = switch (quadrant) {
+        0 => pair,
+        1 => .{ .sin = pair.cos, .cos = .{ .num = -pair.sin.num } },
+        2 => .{ .sin = .{ .num = -pair.sin.num }, .cos = .{ .num = -pair.cos.num } },
+        3 => .{ .sin = .{ .num = -pair.cos.num }, .cos = pair.sin },
+    };
+    if (value.num < 0) result.sin.num = -result.sin.num;
+    return result;
 }
 
 fn decCordicSinCos(angle: RocDec) DecSinCos {
@@ -2275,24 +2295,6 @@ test "Dec rem carries sign of dividend; mod carries sign of divisor" {
     }
 }
 
-test "known-nonzero Dec remainder matches checked remainder" {
-    var test_env = TestEnv.init(std.testing.allocator);
-    defer test_env.deinit();
-
-    inline for ([_]RocDec{
-        RocDec{ .num = -RocDec.tau.num * 2 - 1 },
-        RocDec{ .num = -RocDec.pi.num },
-        RocDec{ .num = 0 },
-        RocDec.pi,
-        RocDec{ .num = RocDec.tau.num * 2 + 1 },
-    }) |input| {
-        try std.testing.expectEqual(
-            RocDec.rem(input, RocDec.tau, test_env.getOps()),
-            decRemKnownNonZero(input, RocDec.tau),
-        );
-    }
-}
-
 test "Dec trig matches f128 oracle envelope" {
     var test_env = TestEnv.init(std.testing.allocator);
     defer test_env.deinit();
@@ -2358,6 +2360,40 @@ test "cordic trig range reduction and quadrant signs" {
     try expectApproxDec(RocDec.neg_one_point_zero, neg_half_pi.sin(), tolerance);
     try expectApproxDec(RocDec{ .num = 0 }, neg_half_pi.cos(), tolerance);
     try expectApproxDec(RocDec.one_point_zero, quarter_pi.tan(test_env.getOps()), tolerance);
+}
+
+test "Dec sin, cos and tan reduce large angles exactly" {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+
+    // References from a 200-digit decimal evaluation, rounded to the nearest
+    // atto. Reducing by the 18-place Dec.tau put sin(10^6) off by 1.4e-13 and
+    // sin(10^20) off in its first digit.
+    const Case = struct { input: i128, sin: i128, cos: i128, tan: i128 };
+    const cases = [_]Case{
+        .{ .input = 1000000000000000000, .sin = 841470984807896507, .cos = 540302305868139717, .tan = 1557407724654902231 },
+        .{ .input = 3000000000000000000, .sin = 141120008059867222, .cos = -989992496600445457, .tan = -142546543074277805 },
+        .{ .input = 4000000000000000000, .sin = -756802495307928251, .cos = -653643620863611915, .tan = 1157821282349577583 },
+        .{ .input = 5000000000000000000, .sin = -958924274663138469, .cos = 283662185463226264, .tan = -3380515006246585637 },
+        .{ .input = 7000000000000000000, .sin = 656986598718789090, .cos = 753902254343304638, .tan = 871447982724318736 },
+        .{ .input = -2000000000000000000, .sin = -909297426825681695, .cos = -416146836547142387, .tan = 2185039863261518992 },
+        .{ .input = 1000000000000000000000000, .sin = -349993502171292952, .cos = 936752127533144787, .tan = -373624453987599029 },
+        .{ .input = -1000000000000000000000000, .sin = 349993502171292952, .cos = 936752127533144787, .tan = 373624453987599029 },
+        .{ .input = 100000000000000000000000000000000000000, .sin = -645251285265780844, .cos = 763970404441728300, .tan = -844602463019884254 },
+        .{ .input = 123456789012345678901234567890123456789, .sin = 368335614963361111, .cos = 929692892706813474, .tan = 396190632253783257 },
+        .{ .input = math.minInt(i128), .sin = 988229642639096191, .cos = -152977689253708615, .tan = -6459959275500291207 },
+        .{ .input = math.maxInt(i128), .sin = -988229642639096190, .cos = -152977689253708616, .tan = 6459959275500291165 },
+    };
+
+    const sin_cos_tolerance: u128 = 100;
+    for (cases) |case| {
+        const input = RocDec{ .num = case.input };
+        try expectDecWithin(.{ .num = case.sin }, input.sin(), sin_cos_tolerance);
+        try expectDecWithin(.{ .num = case.cos }, input.cos(), sin_cos_tolerance);
+        // tan divides by the cosine, which scales the error by up to 1/cos^2.
+        const tan_tolerance: u128 = sin_cos_tolerance * 64;
+        try expectDecWithin(.{ .num = case.tan }, input.tan(test_env.getOps()), tan_tolerance);
+    }
 }
 
 test "cordic atan and inverse trig identities" {
