@@ -68,6 +68,8 @@ time. The byte-list chain instead skips one byte between numbers.
 | strToDec | 0.0000000000000000001 | truncate a nineteenth fractional digit |
 | strToF32 and strToF64 | minimum subnormal | flip the low bit |
 | strToF32 and strToF64 | negative zero | discard the sign |
+| strToF32 and strToF64 | 1e4294967297 | wrap a 32-bit exponent accumulator |
+| strToF32 and strToF64 | 0.000…1e338 | reject a literal exponent past the format's range |
 | jsonToU64, jsonToDec, jsonToStr | trailing data | discard a non-whitespace suffix |
 | jsonToU64, jsonToDec, jsonToStr | long valid | copy the entire document once per byte |
 | jsonNumberPrefix | 1_0 | allow a Roc-only separator |
