@@ -483,22 +483,26 @@ fn readFailureMeaning(reader: *Reader) ReadError!lir.LIR.FailureMeaning {
             .node = try reader.word(),
             .kind = try storedEnum(lir.LIR.LiteralRejectionKind, try reader.byte()),
         } },
-        2 => .{ .exhaustiveness = .{
-            .module = (try reader.raw(32))[0..32].*,
-            .checked_site = switch (try reader.byte()) {
-                0 => null,
-                1 => @fromBackingInt(try reader.word()),
-                else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
+        2 => .{
+            .exhaustiveness = .{
+                .module = (try reader.raw(32))[0..32].*,
+                .checked_site = switch (try reader.byte()) {
+                    0 => null,
+                    1 => @fromBackingInt(try reader.word()),
+                    else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
+                },
             },
-        } },
-        3 => .{ .failed_value = .{
-            .module = (try reader.raw(32))[0..32].*,
-            .producer = switch (try reader.byte()) {
-                0 => .{ .checked = @fromBackingInt(try reader.word()) },
-                1 => .{ .literal = @fromBackingInt(try reader.word()) },
-                else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
+        },
+        3 => .{
+            .failed_value = .{
+                .module = (try reader.raw(32))[0..32].*,
+                .producer = switch (try reader.byte()) {
+                    0 => .{ .checked = @fromBackingInt(try reader.word()) },
+                    1 => .{ .literal = @fromBackingInt(try reader.word()) },
+                    else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
+                },
             },
-        } },
+        },
         else => if (checks) error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
     };
 }
