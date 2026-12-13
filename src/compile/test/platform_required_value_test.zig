@@ -26,8 +26,8 @@ const platform_main =
     \\
     \\import Program
     \\
-    \\main_for_host! : {} => U64
-    \\main_for_host! = |_| Program.run(main)
+    \\main_for_host! : () => U64
+    \\main_for_host! = || Program.run(main)
     \\
 ;
 
