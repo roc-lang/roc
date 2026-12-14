@@ -122,8 +122,8 @@ jobs:
         if: matrix.target == 'arm32musl' && runner.os == 'Linux'
         run: zig build run-check-arm32-linked
 
-      # The sljmp, base and relocatable loader unit tests, built for
-      # arm32musl and run under qemu on the CPU floor.
+      # The sljmp, base, relocatable loader and machine-code shim unit
+      # tests, built for arm32musl and run under qemu on the CPU floor.
       - name: Run the arm32 unit tests
         if: matrix.target == 'arm32musl' && runner.os == 'Linux'
         run: zig build run-test-arm32-unit

@@ -16,6 +16,12 @@ const ipc = @import("ipc");
 const sljmp = @import("sljmp");
 const shim_host_abi = @import("shim_host_abi");
 const shim_io = @import("shim_io");
+/// The shim's own compiler-rt helpers, which the build supplies on Linux x86
+/// and arm (`createMachineCodeShimCompilerRtModule` in build.zig).
+const private_compiler_rt = if (builtin.os.tag == .linux and (builtin.cpu.arch == .x86 or builtin.cpu.arch.isArm()))
+    @import("private_compiler_rt")
+else
+    struct {};
 
 /// This archive runs inside user programs; compiler profiling must not add
 /// Tracy client dependencies to its sealed symbol contract.
@@ -805,7 +811,21 @@ fn resolveShimFunction(name: []const u8) ?usize {
     if (resolveRuntimeSymbol(name)) |address| return address;
     if (resolveHostedSymbol(name)) |address| return address;
     if (resolvePackageSymbol(name)) |address| return address;
+    if (resolveAeabiSymbol(name)) |address| return address;
     return resolveSystemSymbol(name);
+}
+
+/// An `__aeabi_*` function arm32 dev code divides and converts 64-bit
+/// integers with (`native_runtime_libcalls.arm_eabi_routines`), bound to the
+/// shim's private compiler-rt rather than to a name the platform host would
+/// have to supply. Only an arm32 Linux shim runs code that calls them.
+fn resolveAeabiSymbol(name: []const u8) ?usize {
+    if (comptime !(builtin.os.tag == .linux and builtin.cpu.arch == .arm)) return null;
+    for (builtins.native_runtime_libcalls.arm_eabi_routines) |routine| {
+        if (std.mem.eql(u8, name, routine)) return private_compiler_rt.resolve(routine) orelse
+            invariant("machine-code shim invariant violated: the private compiler-rt does not define {s}", .{routine});
+    }
+    return null;
 }
 
 /// A function of the system libraries the support image's builtins call,
@@ -1272,7 +1292,7 @@ fn shimDefaultMain(argc: usize, argv: [*][*:0]const u8) callconv(.c) usize {
     stack_probe.retain();
     if (!builtin.is_test and builtin.os.tag == .linux and
         (builtin.cpu.arch == .x86 or builtin.cpu.arch.isArm()))
-        @import("private_compiler_rt").retain();
+        private_compiler_rt.retain();
     const ops = shim_host_abi.getOps();
     const app_args = if (argc > 1) argv[1..argc] else argv[0..0];
     var cli_args_list = shim_host_abi.buildDefaultRunCliArgs(app_args, allocator()) catch {
@@ -1342,6 +1362,23 @@ test "a jump stub jumps to its target" {
 
     const stub: *const fn () callconv(.c) u32 = @ptrCast(@alignCast(executable.codePtr()));
     try std.testing.expectEqual(@as(u32, 42), stub());
+}
+
+test "an arm32 shim binds the __aeabi functions arm32 code divides and converts with" {
+    if (comptime !(builtin.os.tag == .linux and builtin.cpu.arch == .arm)) return error.SkipZigTest;
+    for (builtins.native_runtime_libcalls.arm_eabi_routines) |routine| {
+        try std.testing.expect(resolveShimFunction(routine) != null);
+    }
+    // The quotient comes back in r0 and the remainder in r1: as a C
+    // function, one 64-bit result with the quotient in its low word.
+    const uidivmod: *const fn (u32, u32) callconv(.c) u64 = @ptrFromInt(resolveShimFunction("__aeabi_uidivmod").?);
+    const result = uidivmod(47, 5);
+    try std.testing.expectEqual(@as(u32, 9), @as(u32, @truncate(result)));
+    try std.testing.expectEqual(@as(u32, 2), @as(u32, @truncate(result >> 32)));
+    // A conversion returns its F64 in r0:r1 (the base procedure call
+    // standard), not in d0: read it as the 64-bit integer C returns there.
+    const l2d: *const fn (i64) callconv(.c) u64 = @ptrFromInt(resolveShimFunction("__aeabi_l2d").?);
+    try std.testing.expectEqual(@as(f64, -4294967296.0), @as(f64, @bitCast(l2d(-(1 << 32)))));
 }
 
 test "data relocations patch data pointers" {

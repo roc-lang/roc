@@ -35038,7 +35038,9 @@ The CPU floor has no divide instruction, so integer division, and the
 conversion of a 64-bit integer to a float, call compiler-rt's `__aeabi_*`
 routines (`AeabiFunction`). A program links them from compiler-rt; code an
 arm32 compiler runs in its own process gets them from the compiler binary's
-own compiler-rt (`native_runtime_libcalls.arm_eabi_routines`).
+own compiler-rt (`native_runtime_libcalls.arm_eabi_routines`); code the
+machine-code shim runs in the platform host's process gets them from the
+shim's private compiler-rt (`src/machine_code_shim/compiler_rt.zig`).
 
 Objects are ELF32 with REL relocations, so each addend is in the field it
 patches, and carry the hard-float attribute. The dev backend emits five
@@ -35073,8 +35075,8 @@ out, but qemu's Cortex-A9 has it.
   under qemu (`ci/arm32_linked_tests.zig`). A case is an expression, never a
   module: compile-time evaluation computes a module's constant `main` on the
   host, so its object would only print a stored value.
-- `zig build run-test-arm32-unit` runs the sljmp, base and relocatable loader
-  unit tests, built for `arm32musl`, under qemu.
+- `zig build run-test-arm32-unit` runs the sljmp, base, relocatable loader
+  and machine-code shim unit tests, built for `arm32musl`, under qemu.
 - The eval test runner, built for `arm32musl` and run under qemu, runs the
   eval corpus on a 4-byte-word host, where compile-time evaluation runs native
   arm32 code.
@@ -37774,6 +37776,9 @@ host the resolver also binds the `__aeabi_*` routines arm32 code divides and
 converts 64-bit integers with (`native_runtime_libcalls.arm_eabi_routines`)
 to the compiler binary's own compiler-rt, which implements them for the same
 ABI; a test keeps that list equal to the code generator's `AeabiFunction`.
+The machine-code shim runs code in the platform host's process, not the
+compiler's, so it binds the same list to its private compiler-rt instead, a
+name that runtime does not define being a compiler invariant.
 
 Windows C runtime ABI is part of target identity. `x64win` and `arm64win`
 (plus their `v1` twins) retain the existing MSVC meaning. `x64mingw` and
