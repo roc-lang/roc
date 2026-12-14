@@ -2190,7 +2190,10 @@ pub const Builder = struct {
             const recipe = self.recipes.get(id);
             switch (recipe) {
                 .input, .inherited, .scope_table => break :walk true,
-                .desc => |desc| if (!self.program.store.isClosed(desc.ty)) break :walk true,
+                // A stored descriptor already belongs to its producer's scope:
+                // its type is never instantiated at this worker's inputs, even
+                // where it mentions a variable its representation never stores.
+                .desc => |desc| if (desc.substitute_inputs and !self.program.store.isClosed(desc.ty)) break :walk true,
                 .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => {},
             }
             operands.clearRetainingCapacity();
@@ -7384,10 +7387,12 @@ pub const Builder = struct {
     /// its components first.
     pub fn restoreStep(self: *Builder, source: lower.ConstSource, node: checked.ConstNodeId, raw_ty: TypeId, root: ?checked.ComptimeRootId) Allocator.Error!void {
         const const_store = self.program.constStore(source);
-        const store = &self.program.store;
         // Every restore starts at a closed type (`pushStoredRestore`), and a
-        // closed type's components are closed.
-        if (!store.isClosed(raw_ty)) invariant("a stored value is restored at an open type");
+        // closed type's components are closed. A completed function's
+        // capture is restored at its own type, which may name a variable
+        // its representation never stores (a phantom or function-only
+        // nominal argument); its nominal's backing no longer names it.
+        if (!try self.closed(raw_ty)) invariant("a stored value is restored at a type whose representation is open");
         const ty = try self.structuralType(raw_ty);
         const key: lower.Program.StoredValueKey = .{ .module = source.module, .node = node, .ty = raw_ty };
         if (const_store.imageOf(node)) |image| return try self.restoreImageStep(source, node, image, raw_ty);
@@ -7494,8 +7499,8 @@ pub const Builder = struct {
     }
 
     /// The tag name of stored constant `node` when it is a payload-free tag,
-    /// possibly inside nominal wrappers, of a closed `ty` whose committed
-    /// tag union stores its discriminant alone.
+    /// possibly inside nominal wrappers, of `ty`, whose representation is
+    /// closed, when its committed tag union stores its discriminant alone.
     fn storedEnumTag(self: *Builder, source: lower.ConstSource, node: checked.ConstNodeId, ty: TypeId) Allocator.Error!?types.NameId {
         const const_store = self.program.constStore(source);
         var current = node;
@@ -7508,8 +7513,8 @@ pub const Builder = struct {
         return try self.enumTagOf(ty, tag.tag_name);
     }
 
-    /// The payload-free tag `tag_name` of a closed `ty` when its committed
-    /// tag union stores its discriminant alone.
+    /// The payload-free tag `tag_name` of `ty`, whose representation is
+    /// closed, when its committed tag union stores its discriminant alone.
     fn enumTagOf(self: *Builder, ty: TypeId, tag_name: []const u8) Allocator.Error!?types.NameId {
         const layouts = &self.program.result.layouts;
         const committed = layouts.getLayout(try self.program.layouts.layoutOf(ty));
@@ -7533,7 +7538,7 @@ pub const Builder = struct {
     fn restorePartStep(self: *Builder, source: lower.ConstSource, node: checked.ConstNodeId, raw_ty: TypeId) Allocator.Error!void {
         const const_store = self.program.constStore(source);
         const store = &self.program.store;
-        if (!store.isClosed(raw_ty)) invariant("a stored value is restored at an open type");
+        if (!try self.closed(raw_ty)) invariant("a stored value is restored at a type whose representation is open");
         const ty = try self.structuralType(raw_ty);
         const key: lower.Program.StoredValueKey = .{ .module = source.module, .node = node, .ty = raw_ty };
         if (self.program.stored_value_slots.get(key)) |slot| return try self.static_parts.append(self.allocator, slot);

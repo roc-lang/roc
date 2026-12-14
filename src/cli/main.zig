@@ -11100,15 +11100,15 @@ fn composeBoxyProgramObject(
     if (program_key) |key| if (cache_manager) |manager| if (manager.loadFamilyBytes(.boxy_object, key, program_scope)) |loaded| {
         const record = loaded.bytes;
         defer manager.allocator.free(record);
-        // The object's size is part of its identity; it must fit the record.
-        const identity: ?link_artifacts.Identity = if (record.len >= 40) .{ .digest = record[0..32].*, .size = std.mem.readInt(u64, record[32..40], .little) } else null;
-        if (identity) |known| if (known.size <= record.len - 40) {
-            reporter.begin("Object Materialization");
-            const path = link_objects.materializeKnown(record[40..][0..@intCast(known.size)], known) catch return error.NativeCompilationFailed;
-            reporter.end();
-            return path;
-        };
-        manager.rejectEntry(.checked, .boxy_object, key, program_scope, loaded.stamp, "its object does not fit the record", .{});
+        // The object's size is part of its identity. Only Debug builds
+        // check that the object fits the record (design.md "Cache storage").
+        if (base.checks_cache_contents and (record.len < 40 or std.mem.readInt(u64, record[32..40], .little) > record.len - 40))
+            base.invariant("the program object cache entry for key {x} does not hold the object its identity records", .{&key});
+        const known: link_artifacts.Identity = .{ .digest = record[0..32].*, .size = std.mem.readInt(u64, record[32..40], .little) };
+        reporter.begin("Object Materialization");
+        const path = link_objects.materializeKnown(record[40..][0..@intCast(known.size)], known) catch return error.NativeCompilationFailed;
+        reporter.end();
+        return path;
     };
     reporter.begin("Composing Program Object");
     const inputs = try ctx.arena.alloc(*const backend.dev.UnitPieces.Pieces, library.pieces.len + 1);
@@ -13726,13 +13726,15 @@ fn admitCliTestOutcomes(
         for (planned.test_roots, planned.reused) |root, *reused| {
             const index = std.sort.binarySearch(test_outcome_file.Outcome, outcomes, root.order, compareTestRootOrder) orelse continue;
             const outcome = outcomes[index];
-            // The file's bytes are data: an event this compiler cannot
-            // render, like an inline expect it cannot report against, makes
-            // the entry a miss rather than an assumption.
+            // This compiler wrote every event, so each is one it renders;
+            // only Debug builds check that (design.md "Cache storage").
+            if (base.checks_cache_contents) for (outcome.events) |event| {
+                if (std.enums.fromInt(CliTestTranscriptStream, event.stream) == null or std.enums.fromInt(CliTestTranscriptEventKind, event.kind) == null)
+                    base.invariant("a test outcome file records a transcript event this compiler does not write", .{});
+            };
+            // An outcome naming an inline expect in a module this plan
+            // cannot report against is not reused.
             var renderable = true;
-            for (outcome.events) |event| {
-                if (std.enums.fromInt(CliTestTranscriptStream, event.stream) == null or std.enums.fromInt(CliTestTranscriptEventKind, event.kind) == null) renderable = false;
-            }
             for (outcome.inline_expects) |inline_expect| {
                 const source_module = source_modules.byIdentity(inline_expect.module) orelse {
                     renderable = false;
