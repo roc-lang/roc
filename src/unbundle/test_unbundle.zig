@@ -11,6 +11,7 @@ const testing = std.testing;
 const unbundle = @import("unbundle.zig");
 const base58 = @import("base58");
 const test_support = @import("test_support.zig");
+const tar = @import("tar.zig");
 
 test "bundle links - symlink followed by a file creates only a regular file" {
     const bytes = try test_support.archive(testing.allocator, &.{
@@ -84,14 +85,11 @@ test "bundle links - hard links are rejected before a link is created" {
     var tar_reader = std.Io.Reader.fixed(bytes[12..]);
     var name_buffer: [1024]u8 = undefined;
     var link_buffer: [1024]u8 = undefined;
-    var iterator = std.tar.Iterator.init(&tar_reader, .{
-        .file_name_buffer = &name_buffer,
-        .link_name_buffer = &link_buffer,
-    });
+    var iterator = tar.Reader.init(&tar_reader, &name_buffer, &link_buffer);
     const target = (try iterator.next()).?;
     try testing.expectEqualStrings("target", target.name);
-    try testing.expectEqual(std.tar.FileKind.file, target.kind);
-    try testing.expectError(error.TarUnsupportedHeader, iterator.next());
+    try testing.expectEqual(tar.Kind.file, target.kind);
+    try testing.expectError(error.InvalidTarHeader, iterator.next());
 
     const hash = test_support.hash(bytes);
     var reader = std.Io.Reader.fixed(bytes);
@@ -383,15 +381,15 @@ test "unbundle filename validation" {
     defer tmp.cleanup();
 
     // Test with invalid filename (no .tar.zst extension)
-    try testing.expectError(error.InvalidFilename, unbundle.unbundle(testing.allocator, &stream_reader, tmp.dir, io, "invalid.txt", null));
+    try testing.expectError(error.InvalidFilename, unbundle.unbundle(testing.allocator, &stream_reader, tmp.dir, io, "invalid.txt", null, .{}));
 
     // Test with invalid base58 hash (create a new reader)
     var stream_reader2 = std.Io.Reader.fixed(dummy_data);
-    try testing.expectError(error.InvalidFilename, unbundle.unbundle(testing.allocator, &stream_reader2, tmp.dir, io, "not-valid-base58!@#.tar.zst", null));
+    try testing.expectError(error.InvalidFilename, unbundle.unbundle(testing.allocator, &stream_reader2, tmp.dir, io, "not-valid-base58!@#.tar.zst", null, .{}));
 
     // Test with empty hash (create a new reader)
     var stream_reader3 = std.Io.Reader.fixed(dummy_data);
-    try testing.expectError(error.InvalidFilename, unbundle.unbundle(testing.allocator, &stream_reader3, tmp.dir, io, ".tar.zst", null));
+    try testing.expectError(error.InvalidFilename, unbundle.unbundle(testing.allocator, &stream_reader3, tmp.dir, io, ".tar.zst", null, .{}));
 }
 
 test "pathHasUnbundleErr - long paths" {
@@ -437,7 +435,7 @@ test "pathHasUnbundleErr - special characters in filenames" {
 
 test "validateBase58Hash - edge cases" {
     // Exactly 32 characters (minimum valid)
-    const short_valid = "11111111111111111111111111111111";
+    const short_valid = "21111111111111111111111111111111";
     const result1 = try unbundle.validateBase58Hash(short_valid);
     try testing.expect(result1 != null);
 
@@ -447,9 +445,15 @@ test "validateBase58Hash - edge cases" {
     try testing.expect(result2 == null);
 
     // 45 characters (too long)
-    const too_long = "111111111111111111111111111111111111111111111";
+    const too_long = "211111111111111111111111111111111111111111111";
     const result3 = try unbundle.validateBase58Hash(too_long);
     try testing.expect(result3 == null);
+
+    // A leading '1' (zero digit) is not how the hash is spelled, so the same
+    // hash cannot be named a second way.
+    const non_canonical = "1" ++ "21111111111111111111111111111111";
+    const result4 = try unbundle.validateBase58Hash(non_canonical);
+    try testing.expect(result4 == null);
 }
 
 test "BufferExtractWriter - overwrite existing file" {
@@ -887,6 +891,8 @@ test "download routes plain HTTP to an exact loopback address and HTTPS by host"
     // TLS checks the certificate against it.
     try testing.expectEqual(download.Route.loopback_https, try route("https://localhost:8443/x.tar.zst"));
     try testing.expectEqual(download.Route.loopback_https, try route("https://127.0.0.1/x.tar.zst"));
+    // Host names ignore letter case, so every spelling of localhost routes alike.
+    try testing.expectEqual(download.Route.loopback_https, try route("https://LocalHost:8443/x.tar.zst"));
     try testing.expectEqual(download.Route.remote_https, try route("https://example.com/x.tar.zst"));
 }
 
@@ -898,8 +904,222 @@ test "download writes a loopback request whose only Host header is the URL autho
         "GET /a/b.tar.zst?x=1 HTTP/1.1\r\n" ++
             "host: [::1]:8000\r\n" ++
             "connection: close\r\n" ++
-            "accept-encoding: zstd, gzip, deflate\r\n" ++
+            "accept-encoding: identity\r\n" ++
             "\r\n",
         writer.buffered(),
+    );
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13452
+// A redirect from a remote HTTPS package URL must not downgrade to plain HTTP
+// or move to a loopback host, while loopback-to-loopback redirects stay allowed.
+test "issue 13452: redirects from remote HTTPS cannot downgrade or reach loopback" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const remote = try std.Uri.parse("https://example.com/pkg/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst");
+
+    const rejected = [_][]const u8{
+        "http://127.0.0.1:8080/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "http://localhost:8080/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "http://[::1]:8080/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "https://127.0.0.1:8443/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "https://localhost:8443/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "http://127.0.0.1:8080/admin/delete?all=1#/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        // Other spellings of this machine: host names ignore case and a
+        // trailing dot, all of 127.0.0.0/8 is loopback, 0.0.0.0 connects
+        // locally, and a client decodes a percent-encoded host.
+        "https://LOCALHOST:8443/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "https://localhost.:8443/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "https://127.0.0.2:8443/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "https://0.0.0.0:8443/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "https://%6Cocalhost:8443/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+    };
+    for (rejected) |location| {
+        if (download.resolveRedirect(a, remote, location)) |_| {
+            std.debug.print("redirect from remote HTTPS to {s} was accepted\n", .{location});
+            return error.TestUnexpectedResult;
+        } else |err| try testing.expectEqual(error.InvalidUrl, err);
+    }
+
+    // Remote-to-remote HTTPS redirects (e.g. CDN presigned URLs) stay allowed.
+    _ = try download.resolveRedirect(a, remote, "https://cdn.example.com/blob/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst?sig=abc");
+    // Loopback-to-loopback redirects stay allowed.
+    const local = try std.Uri.parse("http://127.0.0.1:8080/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst");
+    _ = try download.resolveRedirect(a, local, "http://127.0.0.1:8080/next/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst");
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13452
+// A canonical package URL must not carry a `#fragment`: the hash after `#`
+// is never sent to the server, so it cannot identify what is downloaded.
+test "issue 13452: package URLs with a fragment are rejected" {
+    try testing.expectError(error.InvalidUrl, download.validateUrl("https://example.com/other/path#/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst"));
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13452
+// Control characters, spaces, and non-ASCII bytes cannot appear in a URL that
+// may be written verbatim into an HTTP request line.
+test "issue 13452: isSafeUrl rejects CR, LF, space, and other bytes outside RFC 3986" {
+    const base = @import("base");
+    const unsafe = [_][]const u8{
+        "http://127.0.0.1:8080/a\r\nX-Injected: 1\r\n/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "http://127.0.0.1:8080/a\n/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "http://127.0.0.1:8080/a HTTP/1.1/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "https://example.com/a\tb/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "https://example.com/a\x7fb/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "https://example.com/a\xc3\xa9b/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+    };
+    for (unsafe) |url| {
+        if (base.url.isSafeUrl(url)) {
+            std.debug.print("isSafeUrl accepted \"{f}\"\n", .{std.zig.fmtString(url)});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13452
+// The download itself must respect `max_expanded_bytes`: a server streaming a
+// body far larger than the limit must not have the whole body accepted.
+test "issue 13452: download stops reading a body larger than max_expanded_bytes" {
+    const io = testing.io;
+    var allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(path);
+
+    const loopback = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try loopback.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+
+    const body_len: usize = 64 * 1024 * 1024;
+    const Server = struct {
+        server: *std.Io.net.Server,
+        written: usize = 0,
+        fn run(self: *@This()) void {
+            const thread_io = testing.io;
+            const stream = self.server.accept(thread_io) catch return;
+            defer stream.close(thread_io);
+            var read_buffer: [1024]u8 = undefined;
+            var reader = stream.reader(thread_io, &read_buffer);
+            var request_buffer: [1024]u8 = undefined;
+            var slices = [_][]u8{&request_buffer};
+            _ = std.Io.Reader.readVec(&reader.interface, &slices) catch return;
+            var write_buffer: [512]u8 = undefined;
+            var writer = stream.writer(thread_io, &write_buffer);
+            writer.interface.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body_len}) catch return;
+            writer.interface.flush() catch return;
+            const chunk: [65536]u8 = @splat(0);
+            while (self.written < body_len) {
+                writer.interface.writeAll(&chunk) catch return;
+                writer.interface.flush() catch return;
+                self.written += chunk.len;
+            }
+        }
+    };
+    var context = Server{ .server = &server };
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&context});
+
+    const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst", .{server.socket.address.getPort()});
+    defer allocator.free(url);
+    const result = download.downloadAndExtract(&allocator, io, url, path, .{ .max_expanded_bytes = 1024 * 1024 });
+    thread.join();
+    if (result) |_| return error.TestUnexpectedResult else |_| {}
+    if (context.written >= body_len) {
+        std.debug.print("download accepted the whole {d}-byte body despite a {d}-byte limit\n", .{ body_len, 1024 * 1024 });
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// The gzip encoding of `data`. The caller owns the returned bytes.
+fn gzipBytes(allocator: std.mem.Allocator, data: []const u8) (std.mem.Allocator.Error || std.Io.Writer.Error)![]u8 {
+    const flate = std.compress.flate;
+    var out: std.Io.Writer.Allocating = try .initCapacity(allocator, 64);
+    defer out.deinit();
+    const window = try allocator.alloc(u8, flate.max_window_len);
+    defer allocator.free(window);
+    const compress = try allocator.create(flate.Compress);
+    defer allocator.destroy(compress);
+    compress.* = try .init(&out.writer, window, .gzip, .default);
+    try compress.writer.writeAll(data);
+    try compress.finish();
+    return out.toOwnedSlice();
+}
+
+/// Serves one gzip-encoded response with `body` to the first connection.
+const GzipServer = struct {
+    server: *std.Io.net.Server,
+    body: []const u8,
+
+    fn run(self: *@This()) void {
+        const thread_io = testing.io;
+        const stream = self.server.accept(thread_io) catch return;
+        defer stream.close(thread_io);
+        var read_buffer: [1024]u8 = undefined;
+        var reader = stream.reader(thread_io, &read_buffer);
+        var request_buffer: [1024]u8 = undefined;
+        var slices = [_][]u8{&request_buffer};
+        _ = std.Io.Reader.readVec(&reader.interface, &slices) catch return;
+        var write_buffer: [512]u8 = undefined;
+        var writer = stream.writer(thread_io, &write_buffer);
+        writer.interface.print(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+            .{self.body.len},
+        ) catch return;
+        writer.interface.writeAll(self.body) catch return;
+        writer.interface.flush() catch return;
+    }
+};
+
+/// Download `url_name` from a loopback server that answers with `body`
+/// gzip-encoded, extracting into `path` under `max_expanded_bytes`.
+fn downloadGzipped(path: []const u8, url_name: []const u8, body: []const u8, max_expanded_bytes: u64) download.DownloadError!u64 {
+    const io = testing.io;
+    var allocator = testing.allocator;
+    const encoded = gzipBytes(allocator, body) catch return error.OutOfMemory;
+    defer allocator.free(encoded);
+
+    const loopback = std.Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable; // a literal IPv4 address always parses
+    var server = loopback.listen(io, .{ .reuse_address = true }) catch return error.HttpError;
+    defer server.deinit(io);
+    var context = GzipServer{ .server = &server, .body = encoded };
+    const thread = std.Thread.spawn(.{}, GzipServer.run, .{&context}) catch return error.HttpError;
+    defer thread.join();
+
+    const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/{s}.tar.zst", .{ server.socket.address.getPort(), url_name });
+    defer allocator.free(url);
+    return download.downloadAndExtract(&allocator, io, url, path, .{ .max_expanded_bytes = max_expanded_bytes });
+}
+
+test "download decodes a gzip-encoded bundle within the size limit" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(path);
+
+    const bundle = try test_support.archive(testing.allocator, &.{.{ .name = "main.roc", .data = "app [main] {}\n" }});
+    defer testing.allocator.free(bundle);
+    var name_buffer: [44]u8 = undefined;
+    _ = try downloadGzipped(path, test_support.hashName(bundle, &name_buffer), bundle, 64 * 1024);
+
+    const extracted = try tmp.dir.readFileAlloc(testing.io, "main.roc", testing.allocator, .unlimited);
+    defer testing.allocator.free(extracted);
+    try testing.expectEqualStrings("app [main] {}\n", extracted);
+}
+
+test "download rejects a gzip-encoded body that decodes past the size limit" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(path);
+
+    // Its encoding, and so its Content-Length, is far under the limit; only
+    // the decoded body exceeds it.
+    const body = try testing.allocator.alloc(u8, 4 * 1024 * 1024);
+    defer testing.allocator.free(body);
+    @memset(body, 0);
+    try testing.expectError(
+        error.ExpandedSizeLimitExceeded,
+        downloadGzipped(path, "6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV", body, 64 * 1024),
     );
 }
