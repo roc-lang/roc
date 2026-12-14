@@ -178,7 +178,7 @@ fn notAnAppReport(
         .checking => unreachable, // stage returns .unmodified for a checked non-app before reporting
     };
 
-    var report = try Report.init(gpa, "Execution Requires App Or Default App", headline, .runtime_error);
+    var report = try Report.init(gpa, "Execution Requires App Or Default App", headline, .runtime_error, .build);
     errdefer report.deinit();
 
     const header = ast.store.getHeader(ast.store.getFile().header);
