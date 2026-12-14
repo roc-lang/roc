@@ -5062,6 +5062,14 @@ pub const Interpreter = struct {
         return RocList.zeroSized(len, len);
     }
 
+    /// `length` as the length of a list of zero-sized items, crashing when it
+    /// exceeds `RocList.max_zero_sized_capacity`, as any other collection too
+    /// large for its capacity word does.
+    fn checkedZstLen(self: *LirInterpreter, length: u64) Error!usize {
+        if (length > RocList.max_zero_sized_capacity) return self.triggerCrash(builtins.utils.allocation_too_large_message);
+        return @intCast(length);
+    }
+
     fn zstSublistLen(size: usize, start_u64: u64, len_u64: u64) usize {
         if (size == 0 or len_u64 == 0 or start_u64 >= @as(u64, @intCast(size))) return 0;
 
@@ -5611,7 +5619,7 @@ pub const Interpreter = struct {
                 const info = self.listElemInfo(list_elems);
                 const list_val = self.listValue(list_elems, args[0]);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + 1));
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(try self.checkedZstLen(@as(u64, list_val.len()) + 1)));
                 }
                 const result = builtins.list.listAppendUnsafe(
                     list_val,
@@ -5627,8 +5635,8 @@ pub const Interpreter = struct {
                 const list_a = self.listValue(list_elems, args[0]);
                 const list_b = self.listValue(list_elems, args[1]);
                 if (info.width == 0) {
-                    const total_len = list_a.len() + list_b.len();
-                    break :blk self.listResult(ll, list_a.zeroSizedKeeping(total_len));
+                    const total_len = @as(u64, list_a.len()) + list_b.len();
+                    break :blk self.listResult(ll, list_a.zeroSizedKeeping(try self.checkedZstLen(total_len)));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -5659,7 +5667,7 @@ pub const Interpreter = struct {
                 const list_val = self.listValue(list_elems, args[0]);
                 const count = args[2].read(u64);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + @as(usize, @intCast(count))));
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(try self.checkedZstLen(@as(u64, list_val.len()) +| count)));
                 }
                 if (count == 0) {
                     break :blk self.listResult(ll, list_val);
@@ -5718,7 +5726,7 @@ pub const Interpreter = struct {
                 const list_val = self.listValue(list_elems, args[0]);
                 const count = args[2].read(u64);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + @as(usize, @intCast(count))));
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(try self.checkedZstLen(@as(u64, list_val.len()) +| count)));
                 }
                 if (count == 0) {
                     break :blk self.listResult(ll, list_val);
@@ -5760,7 +5768,7 @@ pub const Interpreter = struct {
                 const src_val = self.listValue(list_elems, args[1]);
                 const count = args[3].read(u64);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + @as(usize, @intCast(count))));
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(try self.checkedZstLen(@as(u64, list_val.len()) +| count)));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -5788,7 +5796,7 @@ pub const Interpreter = struct {
                 const elems_rc = self.builtinListElemRc(list_elems);
                 const list_val = self.listValue(list_elems, args[0]);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + 1));
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(try self.checkedZstLen(@as(u64, list_val.len()) + 1)));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -6155,6 +6163,12 @@ pub const Interpreter = struct {
             .num_int_mul_overflows,
             .num_int_mul_proven_cannot_overflow,
             => self.evalIntegerFamily(ll.op, args[0], args[1], ll.ret_layout, arg_layout),
+            .u128_mul_high => blk: {
+                const val = try self.alloc(ll.ret_layout);
+                const product = std.math.mulWide(u128, args[0].read(u128), args[1].read(u128));
+                val.write(u128, @truncate(product >> 128));
+                break :blk val;
+            },
             .num_float_add => self.numBinOp(args[0], args[1], ll.ret_layout, arg_layout, .add, null),
             .num_float_sub => self.numBinOp(args[0], args[1], ll.ret_layout, arg_layout, .sub, null),
             .num_float_mul, .dec_mul => self.numBinOp(args[0], args[1], ll.ret_layout, arg_layout, .mul, null),
