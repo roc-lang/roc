@@ -245,7 +245,8 @@ release build: unreachable
 No stage adds release-build runtime checks for compiler invariants, emits
 fallback code, or silently repairs missing data in response to one. A
 user-facing failure (malformed source, a type error, a missing or unreadable
-file, allocation failure, a corrupt cache entry) is not a compiler invariant:
+file, allocation failure, a cache file that is not the length it records) is
+not a compiler invariant:
 it is reported or propagated as described for that failure, never asserted.
 
 Every `unreachable` keyword in the compiler's source carries a `//` comment
@@ -897,7 +898,8 @@ content-addressed files. Each cache
 identity includes compiler compatibility, family, logical group and key.
 Writers stage complete files beside their destination and install them by atomic
 rename. Readers own an open file or mapping; no writer truncates an installed
-file. Missing, corrupt, or incompatible entries are ordinary cache misses.
+file. A missing entry, and one that is not the length it records, is an
+ordinary cache miss.
 
 Every cache file the compiler reads back as data records its own total length
 in bytes at both ends: a 16-byte prefix holding the length (prefix and trailer
@@ -917,29 +919,80 @@ it computes no checksum. It catches truncation and appended bytes, and, because
 entries are renamed into place without being synced, a power loss that leaves
 a file at its full length with never-flushed blocks reading as zeros: flushing
 usually proceeds from the front, so such a file's trailer is what is lost. Loss
-confined to the middle of a file is not detected. A format's header lengths
-only locate its bodies: each body is bounds-checked against the payload (the
-file without its prefix and trailer) before it is sliced, so a header with a
-correct file length and garbage body lengths is still memory-safe, but bodies
-need not cover the payload exactly.
+confined to the middle of a file is not detected.
 
 The two prelinked-host families are not framed. A prelinked host record is
 copied into outputs by file range from block-aligned offsets, and each of its
 formats (ELF, Mach-O and COFF records, wasm unit images) already records its
-total size in its own header and checks it on load; a run host is an
-executable copied whole and launched, with no header of ours to carry a
-length.
+total size, which the reader compares with the file's length
+(`View.lengthMatches`) as its one check, in place of the framing: the Mach-O
+and COFF records in their trailer, which catches what the framing catches,
+and the ELF record and the wasm image at their start, which catches
+truncation and appended bytes but not a tail a power loss left zero-filled. A run host is an executable copied whole and launched, with no
+header of ours to carry a length.
 
-A loaded entry that fails the length check, or that its format then rejects as
-corrupt (an envelope that does not decode, a body that does not fit, an
-environment that fails validation, a parse-stage record or Boxy object that
-does not decode, a prelinked host record that is not one), is a miss: it is
-counted as an invalidation, named in one line under `--verbose`, and its file
-is deleted so no later build reads it again. The delete removes the path only
-while it still names the file that was loaded (same inode and size); a file
-another writer has renamed into place since is left alone. A failed delete is
-not an error. A test outcome file that does not parse records no outcomes and
-is replaced when the run files its outcomes.
+A loaded entry that fails its length check is a miss: it is counted as an
+invalidation, named in one line under `--verbose`, and its file is deleted so
+no later build reads it again. The delete removes the path only while it
+still names the file that was loaded (same inode and size); a file another
+writer has renamed into place since is left alone. A failed delete is not an
+error.
+
+Validating what a cache entry contains is FORBIDDEN in release builds. The
+length check above is the only check a release compiler makes of bytes it
+reads from its cache; everything past it (magic numbers, format versions,
+recorded keys and digests, header body lengths, list bounds, enum and bool
+values, table shapes, references between records, whether a record decodes
+at all) is read as written, with no bounds check, no decode error and no
+miss. The reasoning:
+
+- An entry is only ever written by this compiler, under a key that already
+  names everything the entry depends on, the compiler itself included (the
+  cache namespace is the compiler's compatibility identity, which changes
+  with its source and build options). A complete entry that the compiler
+  finds wrong can therefore only have been written wrong, by a compiler bug,
+  and the compiler does not defend against its own bugs with release-build
+  runtime checks ("Core Principles"). Those checks belong in
+  Debug builds.
+- Accidental damage, which is what a cache must survive, comes from writes
+  that did not finish: a killed process or a power loss. Atomic renames rule
+  out a partly written file at the final path, and the lengths at both ends
+  catch the file left short or zero-filled at its end by a power loss (for
+  the unframed prelinked hosts, as far as their recorded size does, above). That
+  is the whole of the damage the cache defends against.
+- Defending against deliberately crafted entries is futile. Whoever can
+  write to the cache can write a well-formed entry whose code does whatever
+  they want, which the compiler then links and runs; they already have code
+  execution and gain nothing from a malformed entry, so rejecting malformed
+  ones protects nothing.
+
+Debug builds check every entry they read, beyond its length, for exactly
+what release builds take on trust (`base.checks_cache_contents`), and a
+failed check is a compiler invariant: `base.invariant` (or its stage's
+wrapper), never a miss. These checks run in Debug builds only, and new ones
+may be added freely as long as they are gated the same way. Shared decoders
+for formats the compiler writes (Dev and wasm unit images, prelinked host
+records, Boxy function metadata, code location tables) follow the same rule
+for every caller, since every byte they decode was written by this compiler:
+cached, embedded in the compiler, or just built.
+
+None of this forbids:
+
+- Choosing among entries by what they record, which is not validation: an
+  entry filed under a typing key may hold the finalized output of another
+  evaluation, so a checked load compares its complete key to reuse either
+  all of it or only its typing; a canonicalized entry records the source pin
+  state its parse ran under, which its key does not name; a typing restore
+  reuses metadata only when its recorded sources are the current ones and its
+  references bind; a test outcome naming an inline expect in a module the
+  run cannot report against is not reused; and a package sidecar, which
+  every compiler version shares, is read only in its own format version.
+  These are ordinary misses in every build.
+- Handling I/O errors (a file that cannot be opened, mapped, or read), which
+  are misses or propagate as their reader says.
+- Validating inputs the compiler did not write: source files, packages and
+  their bundles, platform host executables and objects, and anything else a
+  user or another tool supplies.
 
 There is no cache catalog, index, lease, or background maintenance protocol.
 Each invocation owns a unique scratch directory and removes it on completion
@@ -983,13 +1036,16 @@ sorted method and exposure tables, and the type store's
 `invalid_nominal_decl_written` and `err_written` flags are all stored in the
 entry and used as loaded.
 
-Validation runs before the loader dereferences anything: every relocatable list
-must lie inside the body, and each probe table must have its stored shape (a
-power-of-two length, or empty with no entries; parallel columns of equal
-length; fewer entries than cells; list lengths agreeing with their counts). A
-violation is a cache miss. The checks are constant time and read no cell, so a
-corrupt table whose occupied cells outnumber its count, or a cell naming an
-entry that does not exist, is not detected.
+Debug builds check each body before the loader dereferences anything (see
+"Cache storage"; release builds do not): every relocatable list must lie
+inside the body, every exhaustive enum and bool stored in a body's header (not
+in its lists) must hold one of its values, and each probe table must have its
+stored shape (a power-of-two length, or empty with no entries; parallel
+columns of equal length; fewer entries than cells; list lengths agreeing with
+their counts). The same checks cover every body of a checked entry: the env,
+the artifact, the typing metadata and the stored reports (whose checking
+problems must be a prefix of its problems). A violation is a compiler
+invariant.
 
 The stores of a checked artifact relocated beside its env, and of a pairing
 entry, load over the entry's bytes the same way. Every list field of such a
@@ -1019,11 +1075,11 @@ order, so equal stores hold byte-identical tables. Growing rehashes from the
 recorded hashes alone. A loaded store therefore returns the same id for an
 existing entry as the store it was written from and deduplicates new entries
 against loaded ones; nothing marks a store as loaded and no store refuses
-additions. A table's shape is validated when the artifact or pairing body is
-loaded, together with every list's bounds (`validateLayout`, constant time):
-its length is a power of two or zero, it holds at most half as many entries as
-cells, and it holds no more entries than its column (the blob and proc-base
-indexes exactly as many). A violation is a miss.
+additions. Debug builds check a table's shape when the artifact or pairing
+body is loaded, together with every list's bounds (`validateLayout`, constant
+time): its length is a power of two or zero, it holds at most half as many
+entries as cells, and it holds no more entries than its column (the blob and
+proc-base indexes exactly as many). A violation is a compiler invariant.
 
 Reopening a finalized artifact for evaluation (`reopenForEvaluation`) copies
 nothing. Its evaluation columns and name store keep the storage they have;
@@ -1104,8 +1160,9 @@ declared: a recorded root is neither lowered nor run, its results are
 rebuilt from its entry, and the counters report how many roots were reused.
 After the run, each module's file is replaced with the reused entries
 and every outcome just observed, unless it already records exactly those.
-A file this compiler version did not write, or one that does not decode
-completely, records nothing.
+Only this compiler writes these files, under a key naming it, so a file is
+read as written; Debug builds check that it decodes completely as outcomes in
+strictly increasing order of roots ("Cache storage").
 
 ### Atomic installation of native binaries
 
@@ -5240,8 +5297,8 @@ the modules that import them.
 
 Parsing and error reporting may recover malformed source in order to construct
 the explicit malformed/runtime-error nodes that later stages consume. I/O,
-allocation failure, unsupported compiler hosts, and corrupt serialized
-CheckedModule inputs are operational aborts, not user-error module outcomes.
+allocation failure, and unsupported compiler hosts are operational aborts,
+not user-error module outcomes.
 They must propagate as operation errors rather than being converted into a user
 diagnostic or a module `Failure` value. A compiler invariant violation is
 neither: it is a debug-only assertion and unreachable in release builds, as
@@ -5502,8 +5559,8 @@ source text: each takes a digest, so a consumer has nothing to rehash.
 outside the coordinator; a caller that already holds the digest passes it to
 `ModuleEnv.initWithSourceDigest`. A serialized `ModuleEnv` records the digest of
 the source it was built from. A loader supplies the source bytes separately,
-and an entry whose recorded digest differs from the digest of those bytes is
-corrupt and is a miss.
+and the entry's key already names that digest, so only Debug builds compare
+the two ("Cache storage").
 
 A data file a module imports is likewise hashed once, when the canonicalize
 task reads it. Its digest is the file dependency's `content_hash`, which both
@@ -5555,7 +5612,7 @@ or workspaces.
 
 Inside the file's length framing, an entry holds two bodies behind one header
 (magic, entry-version hash, the key, and both body lengths, which locate the
-bodies and are bounds-checked):
+bodies; Debug builds check all of them, as "Cache storage" describes):
 
 - the serialized `ModuleEnv` exactly as canonicalization left it, which carries
   its diagnostics, import store, deferred import worklist, file-dependency
@@ -5566,9 +5623,9 @@ bodies and are bounds-checked):
   spelling, base, and parent count, and each package-qualified import name).
   The parse stage produces these source-local records in the AST rather than in
   the env, and a hit has no AST, so they are stored as an extern header over
-  lists of fixed-size records and one name-byte list, read in place after their
-  bounds are checked; each record's enum values and name ranges are checked as
-  it is read, and any failure is a miss. Nothing is re-parsed to recover them.
+  lists of fixed-size records and one name-byte list, read in place; Debug
+  builds check their bounds, and each record's enum values and name ranges as
+  it is read. Nothing is re-parsed to recover them.
   The env body is padded to 16 bytes so the record starts aligned.
 
 Location-dependent import normalization is deliberately absent from an entry:
@@ -5580,7 +5637,7 @@ against its own task inputs on a hit exactly as it does on a miss.
 The parse task probes this cache after reading and digesting the source and
 before parsing. A hit first reads the parse-stage record, renders its reports (a
 diagnostic's report reads only the source and the line starts of the env's
-common store, which alone is validated for it), and delivers them with the
+common store), and delivers them with the
 discovered imports as a `cached_parse` result. It then loads the env in place
 with a writable type store ("Loading environments in place"); the drain patches
 nodes in place and appends nodes, diagnostics, identifiers, string literals,
@@ -5590,8 +5647,9 @@ its `loaded_entry`. A hit then reads the module's file imports and renders the
 canonicalization reports in a `canonicalized_cached` result. The coordinator
 handles the two results as a parse result followed by a canonicalized result,
 through the same two steps a miss takes. A miss parses, canonicalizes, and
-stores the entry before the env leaves the canonicalize task. A corrupt,
-truncated, stale, or misaligned entry is a miss.
+stores the entry before the env leaves the canonicalize task. An entry that
+is not the length it records is a miss, and so is one whose recorded source
+pin state is not the parse's.
 
 Cache state never changes compiler output: a warm, cold, or disabled
 canonicalized cache yields identical diagnostics, identical checked data, and
@@ -5673,11 +5731,9 @@ module's imports are therefore registered once, and its reports keep the order
 a miss gives them (parse-stage reports, then import-registration reports, then
 canonicalization reports), whatever the cache state. A module that
 registration, or anything after it, finished is left finished when the task's
-own result arrives. When the env cannot be loaded after its parse stage was
-delivered, the module is parsed after all and its parse result is marked as
-already delivered: its reports and imports, which come from the same source
-bytes as the record, are not taken a second time (debug builds check that they
-match).
+own result arrives. Once its parse stage is delivered, the hit is decided: the
+env is loaded as written ("Cache storage"), and only an allocation failure
+stops it.
 
 The coordinator's loop waits only while a frontend task is out, and then for
 a worker's result: every event it reacts to arrives through the result
@@ -5716,13 +5772,13 @@ observations without evaluation.
 The canonicalized module cache is a separate, non-checked boundary; the rules
 below bind the checked module and pairing caches.
 Checked module cache entries are trusted compiler-produced data, not adversarial
-inputs. Payload-integrity checksums and recursive payload-validation scans are
-forbidden. File completeness is the file's recorded lengths compared with the
-loaded byte slice's length ("Cache storage"), without an additional file-length
-syscall; header body lengths are bounds-checked to slice the bodies safely, not
-summed against the file. Do not scan payloads to defend against malicious input,
-arbitrary malformed data or bit flips. Header identity, version and lengths
-establish which producer data to consume. Cache writers stage complete files and atomically
+inputs. Release builds validate nothing in them ("Cache storage"): file
+completeness is the file's recorded lengths compared with the loaded byte
+slice's length, without an additional file-length syscall, and header body
+lengths only locate the bodies. Do not scan payloads to defend against
+malicious input, arbitrary malformed data or bit flips. The key, and the
+complete key a typing-only entry is compared by, establish which producer
+data to consume. Cache writers stage complete files and atomically
 renames them. Content hashes identifying compilation inputs are separate from
 integrity verification. A cache hit never reruns checked validation, reselects
 hoisted roots, reconstructs checked data or walks expressions to prove cached
@@ -5794,9 +5850,9 @@ store is part of the checked module cache data. A cache hit materializes it as a
 view of its byte buffer and stops. Cache reads must not scan the string entries,
 rebuild a string interning table, check every string length header, or check
 every entry boundary. This design adds no
-store-specific release-build validation; cache reads perform only the existing
-cache-entry admission and decode checks before trusting the blob. Once those
-pass, the internal string buffer structure is a producer invariant. Debug builds
+store-specific release-build validation; release cache reads check only the
+entry's length before trusting the blob ("Cache storage"). The internal string
+buffer structure is a producer invariant. Debug builds
 may assert this invariant while constructing fresh stores and in focused store
 tests; optimized cache reads consume the store directly.
 
