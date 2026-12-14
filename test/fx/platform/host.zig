@@ -1266,7 +1266,14 @@ fn hostedHostCallBoxed(boxed: ?[*]u8, value: i64) callconv(.c) i64 {
     return consumeBoxedI64ToI64(g_roc_ops.?, boxed, value);
 }
 
-const TryU64Result = extern struct {
+/// Roc's `Try(U64, [HostErr(Str)])`. Roc puts the tag right after the
+/// largest payload, so on a 32-bit target the tag sits at 12, inside the 16
+/// bytes the payload union rounds up to there. That target spells the payload
+/// as bytes, as the Zig glue does for a 32-bit tag union.
+const TryU64Result = if (@sizeOf(usize) == 4) extern struct {
+    payload: [12]u8 align(8),
+    tag: u8,
+} else extern struct {
     payload: extern union {
         err: RocStr,
         ok: u64,
@@ -1274,11 +1281,29 @@ const TryU64Result = extern struct {
     tag: u8,
 };
 
+comptime {
+    // Lock in the size and tag offset of Roc's layout for each pointer width.
+    std.debug.assert(@sizeOf(TryU64Result) == if (@sizeOf(usize) == 4) 16 else 32);
+    std.debug.assert(@offsetOf(TryU64Result, "tag") == if (@sizeOf(usize) == 4) 12 else 24);
+}
+
+/// The `Ok(value)` of a `TryU64Result`.
+fn tryU64Ok(value: u64) TryU64Result {
+    var result: TryU64Result = .{ .payload = undefined, .tag = 1 };
+    const ok: *u64 = @ptrCast(&result.payload);
+    ok.* = value;
+    return result;
+}
+
 fn assertLiveHandle(handle: ?[*]u8) *u64 {
     const ops = g_roc_ops.?;
     const host: *HostEnv = @ptrCast(@alignCast(ops.env));
     const ptr = handle orelse ops.crash("null handle");
-    const base = host_alloc.basePtr(@ptrCast(ptr - @sizeOf(usize)), @alignOf(u64));
+    // For a `Box(U64)`, `allocateWithRefcount` both aligns its `roc_alloc`
+    // allocation to and puts the data this far past the allocation's start:
+    // the larger of the pointer width and the payload's alignment.
+    const allocation_alignment = @max(@sizeOf(usize), @alignOf(u64));
+    const base = host_alloc.basePtr(@ptrCast(ptr - allocation_alignment), allocation_alignment);
     for (host.roc_allocations.items) |alloc| {
         if (alloc.ptr == base) return @ptrCast(@alignCast(ptr));
     }
@@ -1294,13 +1319,13 @@ fn hostedHostHandleNew(value: u64) callconv(.c) ?[*]u8 {
 fn hostedHostHandlePoll(handle: ?[*]u8) callconv(.c) TryU64Result {
     const value = assertLiveHandle(handle).*;
     builtins.utils.decrefDataPtrC(handle, @alignOf(u64), false, g_roc_ops.?);
-    return .{ .payload = .{ .ok = value }, .tag = 1 };
+    return tryU64Ok(value);
 }
 
 fn hostedHostHandleReadExactly(handle: ?[*]u8, count: u64, timeout_nanos: u64) callconv(.c) TryU64Result {
     const value = assertLiveHandle(handle).*;
     builtins.utils.decrefDataPtrC(handle, @alignOf(u64), false, g_roc_ops.?);
-    return .{ .payload = .{ .ok = value + count + timeout_nanos }, .tag = 1 };
+    return tryU64Ok(value + count + timeout_nanos);
 }
 
 const TryUnitResult = extern struct {
