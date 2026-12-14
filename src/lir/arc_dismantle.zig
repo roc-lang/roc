@@ -868,6 +868,17 @@ const Analysis = struct {
         self.disqualify(local);
     }
 
+    /// A local whose value nothing may dismantle, though no statement uses
+    /// it whole: the container it stands for, or its view, keeps every slot.
+    fn keepWhole(self: *Analysis, local: LIR.LocalId) Error!void {
+        try self.touchUnion(local);
+        if (self.isView(local)) {
+            self.viewCandidateOf(local).disqualified = true;
+            return;
+        }
+        self.disqualify(local);
+    }
+
     /// The container a view local stands for once its view holds its slots.
     fn viewCandidateOf(self: *Analysis, local: LIR.LocalId) *Candidate {
         return self.view_candidates.getPtr(self.view_head.get(@backingInt(local))) orelse
@@ -2922,10 +2933,15 @@ fn operandSiteUse(
                 const bit = arc_sig.paramBit(position).?;
                 // A borrowed position takes a field only through the
                 // callee's owned variant, which only a call within the
-                // callee's emission unit may demand.
+                // callee's emission unit may demand. A call writing a
+                // borrowed join parameter through a return that borrows this
+                // position keeps the position borrowed: the parameter holds
+                // no unit on any path into its join.
+                const keeps_borrowed_return = sig.ret_mode == .borrowed and (sig.ret_lenders & bit) != 0 and
+                    solution.isJoinParam(stmt.target) and solution.isBorrowed(stmt.target);
                 const consumes = switch (sig.paramMode(position)) {
                     .owned => true,
-                    .borrowed => !solution.isPinnedProc(stmt.proc) and arc_solve.sharesEmissionUnit(store, owner, stmt.proc) and (param_benefits[@backingInt(stmt.proc)] & bit) != 0,
+                    .borrowed => !keeps_borrowed_return and !solution.isPinnedProc(stmt.proc) and arc_solve.sharesEmissionUnit(store, owner, stmt.proc) and (param_benefits[@backingInt(stmt.proc)] & bit) != 0,
                 };
                 if (!consumes) return null;
                 found = .{ .operand = arg, .position = @intCast(position), .next = stmt.next };
@@ -3944,6 +3960,14 @@ pub fn compute(
                 try analysis.useWholeAt(GuardedList.at(proc_params, position), current);
             }
         }
+    }
+
+    // A borrowed join parameter or several-lender call result anchors on
+    // the solved lenders it reads through; a take from any of them would
+    // move a unit the merged borrow still reads. They stay whole.
+    var merge_lenders = solution.merge_lender.iterator(.{});
+    while (merge_lenders.next()) |local_index| {
+        try analysis.keepWhole(@fromBackingInt(@intCast(local_index)));
     }
 
     analysis.mentions = try analysis.mention_builder.buildReversed(gpa);
