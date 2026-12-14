@@ -19,6 +19,7 @@ pub const Store = store.Store;
 // Re-export all problem data types
 pub const ExtraStringIdx = types.ExtraStringIdx;
 pub const MissingPatternsRange = types.MissingPatternsRange;
+pub const UnlistedMissingPatterns = types.UnlistedMissingPatterns;
 pub const RelationOwner = types.RelationOwner;
 
 // Type mismatch types

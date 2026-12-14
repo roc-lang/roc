@@ -100,3 +100,112 @@ test "issue 13521: a tag column after a literal column closes like one before it
         try std.testing.expect(std.mem.startsWith(u8, def_type, "[A, B], "));
     }
 }
+
+test "issue 13521: a tag column after a wildcard-only miss closes like one before it" {
+    // With the tag column first, `(<other>, True)` is missed. With it second,
+    // the missed values `(<other>, _)` hide the other tag under a wildcard; it
+    // is missed all the same, so both orders close `x`.
+    const source =
+        \\tag_first = |x, b| match (x, b) {
+        \\    (A, True) => 1.I64
+        \\    (_, True) => 2
+        \\}
+        \\tag_second = |b, x| match (b, x) {
+        \\    (True, A) => 1.I64
+        \\    (True, _) => 2
+        \\}
+    ;
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+    try env.assertDefType("tag_first", "[A], [True] -> I64");
+    try env.assertDefType("tag_second", "[True], [A] -> I64");
+}
+
+test "issue 13521: a tail whose other tag is missed after the listed rows still closes" {
+    // Thirteen rows are missed under `A` before the walk reaches `x`'s other
+    // tag, more than a report lists.
+    const source =
+        \\late = |x, a, b, c, d| match (x, a, b, c, d) {
+        \\    (A, 0, 0, 0, 0) => 1.I64
+        \\    (A, 1, 1, 1, 1) => 2
+        \\    (A, 2, 2, 2, 2) => 3
+        \\    (A, 3, 3, 3, 3) => 4
+        \\}
+    ;
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+    const def_type = try env.allocDefType(std.testing.allocator, "late");
+    defer std.testing.allocator.free(def_type);
+    if (!std.mem.startsWith(u8, def_type, "[A], ")) std.debug.print("late : {s}\n", .{def_type});
+    try std.testing.expect(std.mem.startsWith(u8, def_type, "[A], "));
+    // Every missed row was found, so the report counts the ones it leaves out.
+    try env.assertOneTypeProblemMsgContains("Non Exhaustive Match", "...and 5 more.");
+}
+
+test "issue 13521: a report calls a partial list of missing patterns examples" {
+    const source =
+        \\value : [A, B], [A, B], [A, B], [A, B] -> I64
+        \\value = |a, b, c, d| match (a, b, c, d) {
+        \\    (A, A, A, A) => 1
+        \\}
+    ;
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+    const rendered = try env.allocOneTypeProblemMsg("Non Exhaustive Match");
+    defer env.gpa.free(rendered);
+    try std.testing.expect(std.mem.find(u8, rendered, "Here are some examples of missing patterns:") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "more.") == null);
+    try std.testing.expectEqual(@as(usize, 8), std.mem.count(u8, rendered, "\n    `("));
+}
+
+test "issue 13521: a guarded wildcard does not keep a tail open" {
+    const source =
+        \\guarded = |x, n| match x {
+        \\    A => 1.I64
+        \\    _ if n > 5.I64 => 2
+        \\}
+        \\unguarded = |x| match x {
+        \\    A => 1.I64
+        \\    _ => 2
+        \\}
+    ;
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+    try env.assertDefTypeOptions("guarded", "[A], I64 -> I64", .{ .allow_type_errors = true });
+    try env.assertDefTypeOptions("unguarded", "[A, ..] -> I64", .{ .allow_type_errors = true });
+}
+
+test "issue 13521: one tail in two positions closes when either misses its other tag" {
+    const source =
+        \\both = |x| match (x, x) {
+        \\    (A, _) => 1.I64
+        \\    (_, A) => 2
+        \\}
+        \\covered = |x| match (x, x) {
+        \\    (A, _) => 1.I64
+        \\    (_, _) => 2
+        \\}
+    ;
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+    try env.assertDefType("both", "[A] -> I64");
+    try env.assertDefType("covered", "[A, ..] -> I64");
+}
+
+test "issue 13521: a tail inside list items a wildcard covers closes when those lists are missed" {
+    const source =
+        \\items = |xs| match xs {
+        \\    [] => 1.I64
+        \\    [A] => 2
+        \\    [_, _, ..] => 3
+        \\}
+        \\longer = |xs| match xs {
+        \\    [] => 1.I64
+        \\    [A, ..] => 2
+        \\}
+    ;
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+    try env.assertDefType("items", "List([A]) -> I64");
+    try env.assertDefType("longer", "List([A]) -> I64");
+}

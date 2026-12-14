@@ -1262,7 +1262,16 @@ a wildcard and keeps it open, coverage must hold with that tail open in both
 positions. A wildcard keeps the tail open only if the rows cover its open
 alternative; when some combination of the open alternative is missed, the
 match closes the tail at every position sharing it, as it closes a tail whose
-tags every row names. A zero-column product has one value, but a
+tags every row names. Exactly: a match closes an inference tail when some
+value with another tag in the tail's place, at any depth and under any
+wildcard, goes unmatched, and leaves it open otherwise, whatever order the
+check examines columns in. Closing a tail only removes values, so it never
+makes another tail's open alternative go unmatched: one walk with every tail
+open finds the tails to close, and a second with those closed finds what the
+match misses. A row of wildcards therefore ends a walk at once. A report lists
+at most eight missing patterns; when there are more, it gives their count if
+the walk saw them all, and otherwise calls the list examples, since finding
+the rest could take exponentially long. A zero-column product has one value, but a
 product with an uninhabited column has none. A guard can fail, so its branch
 is checked for reachability but never contributes unconditional coverage. A
 record rest binds the remainder rather than testing a field.

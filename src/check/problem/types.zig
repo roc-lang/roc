@@ -31,6 +31,16 @@ pub const ExtraStringIdx = ByteListRange;
 /// A range of patterns
 pub const MissingPatternsRange = struct { start: u64, count: u64 };
 
+/// The missing patterns a non-exhaustive report does not list.
+pub const UnlistedMissingPatterns = union(enum) {
+    /// The list holds every missing pattern.
+    none,
+    /// This many more patterns are missing.
+    counted: u64,
+    /// More patterns are missing; the check stopped before counting them.
+    uncounted,
+};
+
 /// The checker relation that recorded a problem, or whose unification queued
 /// a dispatch obligation whose problems then belong to it, unless the
 /// obligation is an expression's own dispatch, which that expression's
@@ -895,6 +905,8 @@ pub const NonExhaustiveMatch = struct {
     condition_type: ExtraStringIdx,
     /// Range into the problems store's missing_patterns_backing for pattern indices
     missing_patterns: MissingPatternsRange,
+    /// The missing patterns `missing_patterns` leaves out.
+    unlisted_missing: UnlistedMissingPatterns,
     /// This was discovered by compile-time evaluation taking the generated miss branch.
     empirical: bool = false,
 };
@@ -906,6 +918,8 @@ pub const NonExhaustiveDestructure = struct {
     value_type: ExtraStringIdx,
     /// Range into the problems store's missing_patterns_backing for pattern indices
     missing_patterns: MissingPatternsRange,
+    /// The missing patterns `missing_patterns` leaves out.
+    unlisted_missing: UnlistedMissingPatterns,
     /// This was discovered by compile-time evaluation taking the generated miss branch.
     empirical: bool = false,
 };
