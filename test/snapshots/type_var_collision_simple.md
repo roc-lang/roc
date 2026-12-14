@@ -43,9 +43,9 @@ UNUSED VARIABLE - type_var_collision_simple.md:20:5:20:12
 			(annotated symbol-unqualified "result3")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_result3")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "type_var_collision_simple.md") (start 20 5) (end 20 12) (annotation error) (line-text "    result3 = pair(result1, result2)")))))
 ~~~

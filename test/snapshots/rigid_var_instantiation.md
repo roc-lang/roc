@@ -41,9 +41,9 @@ UNUSED VARIABLE - rigid_var_instantiation.md:16:5:16:8
 			(annotated symbol-unqualified "num")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_num")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "rigid_var_instantiation.md") (start 10 5) (end 10 8) (annotation error) (line-text "    num = identity(42)"))))
 	(report
@@ -55,9 +55,9 @@ UNUSED VARIABLE - rigid_var_instantiation.md:16:5:16:8
 			(annotated symbol-unqualified "str")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_str")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "rigid_var_instantiation.md") (start 13 5) (end 13 8) (annotation error) (line-text "    str = identity(\"hello\")"))))
 	(report
@@ -69,9 +69,9 @@ UNUSED VARIABLE - rigid_var_instantiation.md:16:5:16:8
 			(annotated symbol-unqualified "lst")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_lst")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "rigid_var_instantiation.md") (start 16 5) (end 16 8) (annotation error) (line-text "    lst = identity([1, 2, 3])")))))
 ~~~

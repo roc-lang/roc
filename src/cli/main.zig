@@ -2929,6 +2929,7 @@ fn rocRunSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, arg0: []const u8
         try runHotReloadDevShim(
             ctx,
             arg0,
+            temp_dir_path,
             exe_path,
             shm_handle,
             args,
@@ -4098,6 +4099,7 @@ fn buildHotReloadChildArgv(
 fn spawnHotReloadRebuild(
     ctx: *CliCtx,
     arg0: []const u8,
+    scratch_dir: []const u8,
     args: cli_args.RunArgs,
     selected_target: RocTarget,
     shm_handle: SharedMemoryHandle,
@@ -4108,7 +4110,7 @@ fn spawnHotReloadRebuild(
 ) CliMainError!HotReloadRebuild {
     try makeSharedMemoryHandleInheritable(ctx, shm_handle);
 
-    const inputs_path = try createWatchInputsPath(ctx);
+    const inputs_path = try createWatchInputsPath(ctx, scratch_dir);
     errdefer ctx.gpa.free(inputs_path);
     errdefer std.Io.Dir.cwd().deleteFile(ctx.io.std_io, inputs_path) catch {};
 
@@ -4704,6 +4706,7 @@ fn hotReloadChooseImageAllocation(
 fn runHotReloadDevShim(
     ctx: *CliCtx,
     arg0: []const u8,
+    scratch_dir: []const u8,
     exe_path: []const u8,
     shm_handle: SharedMemoryHandle,
     args: cli_args.RunArgs,
@@ -4809,6 +4812,7 @@ fn runHotReloadDevShim(
             active_rebuild = spawnHotReloadRebuild(
                 ctx,
                 arg0,
+                scratch_dir,
                 args,
                 selected_target,
                 shm_handle,
@@ -8660,6 +8664,7 @@ fn requireLinkedWasmExports(
         "Missing Wasm Exports",
         "Linked WebAssembly targets must explicitly declare their host-visible function exports.",
         .runtime_error,
+        .build,
     );
     defer report.deinit();
 
@@ -11095,15 +11100,15 @@ fn composeBoxyProgramObject(
     if (program_key) |key| if (cache_manager) |manager| if (manager.loadFamilyBytes(.boxy_object, key, program_scope)) |loaded| {
         const record = loaded.bytes;
         defer manager.allocator.free(record);
-        // The object's size is part of its identity; it must fit the record.
-        const identity: ?link_artifacts.Identity = if (record.len >= 40) .{ .digest = record[0..32].*, .size = std.mem.readInt(u64, record[32..40], .little) } else null;
-        if (identity) |known| if (known.size <= record.len - 40) {
-            reporter.begin("Object Materialization");
-            const path = link_objects.materializeKnown(record[40..][0..@intCast(known.size)], known) catch return error.NativeCompilationFailed;
-            reporter.end();
-            return path;
-        };
-        manager.rejectEntry(.checked, .boxy_object, key, program_scope, loaded.stamp, "its object does not fit the record", .{});
+        // The object's size is part of its identity. Only Debug builds
+        // check that the object fits the record (design.md "Cache storage").
+        if (base.checks_cache_contents and (record.len < 40 or std.mem.readInt(u64, record[32..40], .little) > record.len - 40))
+            base.invariant("the program object cache entry for key {x} does not hold the object its identity records", .{&key});
+        const known: link_artifacts.Identity = .{ .digest = record[0..32].*, .size = std.mem.readInt(u64, record[32..40], .little) };
+        reporter.begin("Object Materialization");
+        const path = link_objects.materializeKnown(record[40..][0..@intCast(known.size)], known) catch return error.NativeCompilationFailed;
+        reporter.end();
+        return path;
     };
     reporter.begin("Composing Program Object");
     const inputs = try ctx.arena.alloc(*const backend.dev.UnitPieces.Pieces, library.pieces.len + 1);
@@ -11399,7 +11404,7 @@ fn reportKeptTempDir(ctx: *CliCtx, dir: []const u8) Allocator.Error!void {
     }
     const config = ctx.reportConfig(.stderr);
     const palette = reporting.ColorUtils.getPaletteForConfig(config);
-    var report = try reporting.Report.initWithPath(ctx.arena, "Kept Temporary Directory", "Kept temporary directory: ", dir, ".", .warning);
+    var report = try reporting.Report.initWithPath(ctx.arena, "Kept Temporary Directory", "Kept temporary directory: ", dir, ".", .warning, .build);
     defer report.deinit();
     reporting.renderReportToTerminal(&report, ctx.io.stderr(), palette, config) catch {};
 }
@@ -13721,13 +13726,15 @@ fn admitCliTestOutcomes(
         for (planned.test_roots, planned.reused) |root, *reused| {
             const index = std.sort.binarySearch(test_outcome_file.Outcome, outcomes, root.order, compareTestRootOrder) orelse continue;
             const outcome = outcomes[index];
-            // The file's bytes are data: an event this compiler cannot
-            // render, like an inline expect it cannot report against, makes
-            // the entry a miss rather than an assumption.
+            // This compiler wrote every event, so each is one it renders;
+            // only Debug builds check that (design.md "Cache storage").
+            if (base.checks_cache_contents) for (outcome.events) |event| {
+                if (std.enums.fromInt(CliTestTranscriptStream, event.stream) == null or std.enums.fromInt(CliTestTranscriptEventKind, event.kind) == null)
+                    base.invariant("a test outcome file records a transcript event this compiler does not write", .{});
+            };
+            // An outcome naming an inline expect in a module this plan
+            // cannot report against is not reused.
             var renderable = true;
-            for (outcome.events) |event| {
-                if (std.enums.fromInt(CliTestTranscriptStream, event.stream) == null or std.enums.fromInt(CliTestTranscriptEventKind, event.kind) == null) renderable = false;
-            }
             for (outcome.inline_expects) |inline_expect| {
                 const source_module = source_modules.byIdentity(inline_expect.module) orelse {
                     renderable = false;
@@ -16454,7 +16461,7 @@ const WatchReadInputsError = WatchCollectPathsError || WatchSnapshotError || err
 const WatcherStartError = std.Thread.SpawnError || error{ AlreadyStarted, UnsupportedWatchMode, WatchBackendFailed };
 const WatchRefreshError = WatchSnapshotError || WatcherStartError;
 const WatchChangeError = WatchRefreshError;
-const WatchInputsPathError = Allocator.Error || std.Io.Dir.CreateDirPathError;
+const WatchInputsPathError = Allocator.Error || CliError;
 const WatchSpawnChildError = Allocator.Error || std.process.SpawnError || std.Thread.SpawnError;
 const CliOutputWriteError = error{WriteFailed};
 const WatchChildOutputError = std.Io.File.MultiReader.UnendingError || std.Io.Timeout.Error || std.process.Child.WaitError;
@@ -17183,14 +17190,21 @@ fn waitForWatchChange(ctx: *CliCtx, signal: *WatchEventSignal, state: *WatchStat
     }
 }
 
-fn createWatchInputsPath(ctx: *CliCtx) WatchInputsPathError![]const u8 {
-    try std.Io.Dir.cwd().createDirPath(ctx.io.std_io, ".zig-cache");
+/// Creates the invocation's scratch directory under Roc's cache, which holds
+/// the inputs files a watcher's child builds write.
+fn createWatchScratchDir(ctx: *CliCtx) CliError![]const u8 {
+    return createUniqueTempDir(ctx) catch |err| ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
+}
 
+/// A fresh path, inside `scratch_dir`, for one child build's inputs file.
+fn createWatchInputsPath(ctx: *CliCtx, scratch_dir: []const u8) Allocator.Error![]const u8 {
     var random: [16]u8 = undefined;
     ctx.io.std_io.random(&random);
     const hex = std.fmt.bytesToHex(random, .lower);
+    const file_name = try std.fmt.allocPrint(ctx.gpa, "roc-watch-{s}.inputs", .{hex[0..]});
+    defer ctx.gpa.free(file_name);
 
-    return std.fmt.allocPrint(ctx.gpa, ".zig-cache/roc-watch-{s}.inputs", .{hex[0..]});
+    return std.fs.path.join(ctx.gpa, &.{ scratch_dir, file_name });
 }
 
 fn watchExtraPaths(command: WatchCommand) [2]?[]const u8 {
@@ -17489,9 +17503,11 @@ fn runWatchCommand(ctx: *CliCtx, arg0: []const u8, command: WatchCommand) WatchC
     var extra_buf: [2][]const u8 = undefined;
     const extra_paths = appendExtraWatchPaths(command, &extra_buf);
 
+    const scratch_dir = try createWatchScratchDir(ctx);
+
     var first_run = true;
     while (true) {
-        const inputs_path = try createWatchInputsPath(ctx);
+        const inputs_path = try createWatchInputsPath(ctx, scratch_dir);
         defer ctx.gpa.free(inputs_path);
         defer std.Io.Dir.cwd().deleteFile(ctx.io.std_io, inputs_path) catch {};
 
@@ -18838,7 +18854,7 @@ fn printTestProblem(
     }
     defer if (headline_owned) allocator.free(headline);
 
-    var report = try reporting.Report.init(allocator, label, headline, severity);
+    var report = try reporting.Report.init(allocator, label, headline, severity, .build);
     defer report.deinit();
 
     try report.addSourceContext(region_info, path, src, env.getLineStartsAll());
@@ -19668,7 +19684,7 @@ fn recordLoweringDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipel
     {
         const Lss = lir.CheckedPipeline.LssStep;
         const rows = [_]progress.SubTiming{
-            .{ .name = "Analysis Solve", .ns = snapshot.lss_steps_ns[@backingInt(Lss.lambda_analysis_solve)] },
+            .{ .name = "Row-Joined Types", .ns = snapshot.lss_steps_ns[@backingInt(Lss.lambda_row_joins)] },
             .{ .name = "Solver Setup", .ns = snapshot.lss_steps_ns[@backingInt(Lss.lambda_solver_setup)] },
             .{ .name = "Solve + Finish", .ns = snapshot.lss_steps_ns[@backingInt(Lss.lambda_solve)] },
         };
@@ -19730,6 +19746,7 @@ fn passStepLabel(step: lir.CheckedPipeline.PassStep) []const u8 {
         .erased_owner => "Erased Owner",
         .return_slot => "Return Slot",
         .str_append => "Str Append",
+        .constant_operands => "Constant Operands",
         .tag_reachability => "Tag Reachability",
         .reachable_procs_before_arc => "Reachable Procs",
         .scoped_gvn => "Scoped GVN",
@@ -19806,7 +19823,7 @@ fn recordLirPassDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipeli
                 after_len += 1;
                 after_total +|= ns;
             },
-            .erased_owner, .return_slot, .str_append, .tag_reachability, .reachable_procs_before_arc, .scoped_gvn, .sink_pure => {
+            .erased_owner, .return_slot, .str_append, .constant_operands, .tag_reachability, .reachable_procs_before_arc, .scoped_gvn, .sink_pure => {
                 before[before_len] = .{ .name = passStepLabel(step), .ns = ns };
                 before_len += 1;
             },
@@ -21219,9 +21236,9 @@ fn drainedReportsCarryError(drained: []const BuildEnv.DrainedModuleReports) bool
 
 test "a check failure is carried only by a report of error severity" {
     const gpa = std.testing.allocator;
-    var warnings = [_]reporting.Report{try reporting.Report.init(gpa, "Unused Value", "unused", .warning)};
+    var warnings = [_]reporting.Report{try reporting.Report.init(gpa, "Unused Value", "unused", .warning, .source)};
     defer warnings[0].deinit();
-    var errors = [_]reporting.Report{try reporting.Report.init(gpa, "Type Mismatch", "mismatch", .runtime_error)};
+    var errors = [_]reporting.Report{try reporting.Report.init(gpa, "Type Mismatch", "mismatch", .runtime_error, .source)};
     defer errors[0].deinit();
     try std.testing.expect(!drainedReportsCarryError(&.{}));
     try std.testing.expect(!drainedReportsCarryError(&.{.{ .abs_path = "App.roc", .reports = &warnings }}));
@@ -21988,20 +22005,91 @@ fn rocBump(ctx: *CliCtx, args_in: cli_args.BumpArgs) CliMainError!void {
         .roc_ctx = ctx.coreCtx(),
     };
 
-    var old_result = try bumpCheckSide(ctx, old_path, null, cache_config, args, "old");
-    defer old_result.deinit(ctx.gpa);
-    var new_result = try bumpCheckSide(ctx, args.path, args.root_source_url, cache_config, args, "new");
+    // The new package is checked first, and every problem in it fails the
+    // command, whatever happens with the old package.
+    var new_result = try bumpCheckSide(ctx, args.path, args.root_source_url, cache_config, args, .new);
     defer new_result.deinit(ctx.gpa);
-
-    var old_api = try bumpExtractApi(ctx, &old_result.build_env, "old");
-    defer old_api.deinit();
     var new_api = try bumpExtractApi(ctx, &new_result.build_env, "new");
     defer new_api.deinit();
 
-    var result = try bump.diff.diff(ctx.gpa, &old_api, &new_api);
-    defer result.deinit();
+    var old_result = try bumpCheckSide(ctx, old_path, null, cache_config, args, .old);
+    defer old_result.deinit(ctx.gpa);
 
     stdout.print("Comparing {s} (old, {f}) with {s} (new)...\n", .{ try ctx.displayPath(args.old), old_version_value, try ctx.displayPath(args.path) }) catch {};
+
+    const magnitude: bump.diff.Magnitude = if (old_result.check_result.error_count > 0) blk: {
+        // bumpCheckSide returns an old package with errors only when every
+        // error is a rejection of its source text. Its API cannot be
+        // compared, so compatibility is unknown and only a major bump is safe.
+        try bumpRequireOldPackage(ctx, &old_result.build_env);
+        stdout.print(
+            "\nThe old package does not compile with this compiler, so its public API could\n" ++
+                "not be compared with the new one. Whether the new version is compatible is\n" ++
+                "unknown, so roc bump requires a MAJOR bump to be safe. The errors above may\n" ++
+                "come from language changes since the old release or from problems that were\n" ++
+                "already in it; roc bump cannot tell which.\n",
+            .{},
+        ) catch {};
+        break :blk .major;
+    } else try bumpPrintApiDiff(ctx, &old_result.build_env, &new_api);
+
+    const next = bump.diff.nextVersion(old_version_value, magnitude);
+    stdout.print("\nThis is a {s} change.\n", .{magnitude.name()}) catch {};
+    stdout.print("\n{f} -> {f}\n", .{ old_version_value, next }) catch {};
+    if (old_version_value.major == 0) {
+        stdout.print("\n(Pre-1.0.0 versions are 0.X.Y: breaking changes bump X, everything else bumps Y.)\n", .{}) catch {};
+    }
+
+    // With --expect, fail unless the declared version bumps at least as far
+    // as required. Bumping further than required is allowed.
+    if (expect_version) |expected| {
+        const declared = bump.diff.declaredMagnitude(old_version_value, expected) orelse {
+            return ctx.fail(.{ .bump_failed = .{
+                .title = "Insufficient Version Bump",
+                .message = try std.fmt.allocPrint(ctx.arena, "The expected version {f} does not move forward from {f}.", .{ expected, old_version_value }),
+            } });
+        };
+        if (@backingInt(declared) < @backingInt(magnitude)) {
+            return ctx.fail(.{ .bump_failed = .{
+                .title = "Insufficient Version Bump",
+                .message = try std.fmt.allocPrint(
+                    ctx.arena,
+                    "This is a {s} change, so the next version must be at least {f}, but --expect was {f}.",
+                    .{ magnitude.name(), next, expected },
+                ),
+            } });
+        }
+        stdout.print("\n{f} satisfies the required {s} bump.\n", .{ expected, magnitude.name() }) catch {};
+    }
+}
+
+/// Fail unless the old side's root module is a package or platform. An old
+/// side whose header could not be read has no root package, and its syntax
+/// errors are the rejection that requires a major bump.
+fn bumpRequireOldPackage(ctx: *CliCtx, build_env: *compile.BuildEnv) CliMainError!void {
+    const root_name = build_env.discovered_pkg_name orelse return;
+    const root_pkg = build_env.packages.getPtr(root_name) orelse return;
+    if (root_pkg.kind != .package and root_pkg.kind != .platform) {
+        return ctx.fail(.{ .bump_failed = .{
+            .title = "Not A Package",
+            .message = try std.fmt.allocPrint(
+                ctx.arena,
+                "roc bump compares package APIs, but the old module ({s}) has neither a package nor a platform header.",
+                .{try ctx.displayPath(root_pkg.root_file)},
+            ),
+        } });
+    }
+}
+
+/// Print the changes between the old package's public API and `new_api`, and
+/// return the bump they require.
+fn bumpPrintApiDiff(ctx: *CliCtx, old_build_env: *compile.BuildEnv, new_api: *const bump.PackageApi) CliMainError!bump.diff.Magnitude {
+    const stdout = ctx.io.stdout();
+    var old_api = try bumpExtractApi(ctx, old_build_env, "old");
+    defer old_api.deinit();
+
+    var result = try bump.diff.diff(ctx.gpa, &old_api, new_api);
+    defer result.deinit();
 
     if (result.changes.len == 0) {
         stdout.print("\nNo API changes detected.\n", .{}) catch {};
@@ -22033,45 +22121,27 @@ fn rocBump(ctx: *CliCtx, args_in: cli_args.BumpArgs) CliMainError!void {
         }
     }
 
-    const next = bump.diff.nextVersion(old_version_value, result.magnitude);
-    stdout.print("\nThis is a {s} change.\n", .{result.magnitude.name()}) catch {};
-    stdout.print("\n{f} -> {f}\n", .{ old_version_value, next }) catch {};
-    if (old_version_value.major == 0) {
-        stdout.print("\n(Pre-1.0.0 versions are 0.X.Y: breaking changes bump X, everything else bumps Y.)\n", .{}) catch {};
-    }
-
-    // With --expect, fail unless the declared version bumps at least as far
-    // as the API diff requires. Bumping further than required is allowed.
-    if (expect_version) |expected| {
-        const declared = bump.diff.declaredMagnitude(old_version_value, expected) orelse {
-            return ctx.fail(.{ .bump_failed = .{
-                .title = "Insufficient Version Bump",
-                .message = try std.fmt.allocPrint(ctx.arena, "The expected version {f} does not move forward from {f}.", .{ expected, old_version_value }),
-            } });
-        };
-        if (@backingInt(declared) < @backingInt(result.magnitude)) {
-            return ctx.fail(.{ .bump_failed = .{
-                .title = "Insufficient Version Bump",
-                .message = try std.fmt.allocPrint(
-                    ctx.arena,
-                    "This is a {s} change, so the next version must be at least {f}, but --expect was {f}.",
-                    .{ result.magnitude.name(), next, expected },
-                ),
-            } });
-        }
-        stdout.print("\n{f} satisfies the required {s} bump.\n", .{ expected, result.magnitude.name() }) catch {};
-    }
+    return result.magnitude;
 }
+
+/// Which package of a bump comparison is being checked.
+const BumpSide = enum {
+    old,
+    new,
+};
 
 /// Check one side of a bump comparison, keeping its BuildEnv alive so the
 /// public API can be extracted from the checked artifacts afterwards.
+///
+/// Any error fails the command, except that the old package is returned with
+/// its errors when every one of them is a rejection of its source text.
 fn bumpCheckSide(
     ctx: *CliCtx,
     path: []const u8,
     root_source_url: ?[]const u8,
     cache_config: CacheConfig,
     args: cli_args.BumpArgs,
-    side: []const u8,
+    side: BumpSide,
 ) CliMainError!CheckResultWithBuildEnv {
     const stderr = ctx.io.stderr();
     const report_config = ctx.reportConfig(.stderr);
@@ -22101,17 +22171,27 @@ fn bumpCheckSide(
             reporting.renderReportToTerminal(report, stderr, reporting.ColorUtils.getPaletteForConfig(report_config), report_config) catch {};
         }
     }
-    if (result.check_result.error_count > 0) {
+    if (result.check_result.error_count > 0 and !(side == .old and onlySourceRejections(result.check_result.reports))) {
         return ctx.fail(.{ .bump_failed = .{
             .title = "Package Does Not Compile",
             .message = try std.fmt.allocPrint(
                 ctx.arena,
                 "The {s} package ({s}) does not compile with this compiler. roc bump needs both packages to compile so their public APIs can be compared.",
-                .{ side, path },
+                .{ @tagName(side), try ctx.displayPath(path) },
             ),
         } });
     }
     return result;
+}
+
+/// Whether every error among `reports` is a rejection of source text.
+fn onlySourceRejections(reports: []const DrainedReport) bool {
+    for (reports) |module| {
+        for (module.reports) |report| {
+            if (report.severity.isError() and report.cause != .source) return false;
+        }
+    }
+    return true;
 }
 
 /// Extract a local .tar.zst bundle into the content-addressed package cache
