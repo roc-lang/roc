@@ -109,3 +109,13 @@ test "issue 13800: names a destructuring binds read the constant's values, wheth
         , .{ .specialization_strategy = strategy }, expectAppRuns);
     }
 }
+
+test "issue 13800: a function destructuring an imported tuple constant holding a tag reads its value" {
+    for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
+        try harness.runAppPathLoweredInspection(
+            "test/postcheck/issue_13800_imported_destructure/app.roc",
+            .{ .specialization_strategy = strategy },
+            expectAppRuns,
+        );
+    }
+}
