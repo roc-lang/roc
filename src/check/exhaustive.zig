@@ -3273,7 +3273,10 @@ const ExhaustiveCtx = struct {
         defer seen_tails.deinit(allocator);
 
         try nodes.append(allocator, .{ .var_ = root_var, .parent = 0, .step = .root });
-        try visited.put(allocator, root_var, {});
+        // Constructed tags restrict the scrutinee alone: where its type
+        // recurs inside it, any of its tags, and its open alternative, can
+        // appear, so the search visits that type again.
+        if (root_constructed == null) try visited.put(allocator, root_var, {});
         var next: usize = 0;
         while (next < nodes.items.len) : (next += 1) {
             const node_index: u32 = @intCast(next);
