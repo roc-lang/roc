@@ -4338,7 +4338,7 @@ fn emitCheckedI128AddSub(self: *Self, checked_op: LIR.LowLevel, plain_op: Numeri
     } else {
         try self.emitI128SignedAddSubOverflowCondition(plain_op, lhs_local, rhs_local, result_local);
     }
-    try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op));
+    try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op, operand_layout));
     try self.emitLocalGet(result_local);
 }
 
@@ -4357,7 +4357,7 @@ fn emitCheckedI128Mul(self: *Self, checked_op: LIR.LowLevel, lhs_local: u32, rhs
     } else {
         try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.checkedMul128(false)));
     }
-    try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op));
+    try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op, operand_layout));
     try self.emitLocalGet(result_local);
 }
 
@@ -4451,7 +4451,7 @@ fn emitCheckedCompositeNumericOp(self: *Self, checked_op: LIR.LowLevel, plain_op
             try self.emitCrashIfStackBool(checkedZeroDenominatorMessage(checked_op, operand_layout));
             if (operand_layout == .i128) {
                 try self.emitCompositeIsSignedMinNegOne(lhs_local, rhs_local);
-                try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op));
+                try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op, operand_layout));
             }
             if (operand_layout == .i128) {
                 try self.emitI128BuiltinBinOp(lhs_local, rhs_local, BuiltinSignatures.kindOf(comptime LowLevelBuiltins.i128DivRem(false, false)));
@@ -4625,7 +4625,7 @@ fn emitCheckedScalarAddSub(self: *Self, checked_op: LIR.LowLevel, plain_op: Nume
         .i64 => try self.emitCheckedI64AddSubOverflowCondition(plain_op, lhs, rhs, result, layout_idx),
         .f32, .f64, .v128 => unreachable, // checked scalar arithmetic covers only integer layouts, which wasm holds in i32 or i64
     }
-    try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op));
+    try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op, layout_idx));
     try self.emitLocalGet(result);
 }
 
@@ -4662,7 +4662,7 @@ fn emitCheckedI32Mul(self: *Self, checked_op: LIR.LowLevel, args: anytype, layou
         try self.emitI64Const(unsignedMaxForI32Scalar(layout_idx));
         self.currentCode().append(self.allocator, Op.i64_gt_u) catch return error.OutOfMemory;
     }
-    try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op));
+    try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op, layout_idx));
 
     try self.emitLocalGet(product);
     self.currentCode().append(self.allocator, Op.i32_wrap_i64) catch return error.OutOfMemory;
@@ -4678,7 +4678,7 @@ fn emitCheckedU64Mul(self: *Self, checked_op: LIR.LowLevel, args: anytype) Alloc
     try self.emitLoadAt(result_ptr, .i64, 8);
     try self.emitI64Const(0);
     self.currentCode().append(self.allocator, Op.i64_ne) catch return error.OutOfMemory;
-    try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op));
+    try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op, .u64));
 
     try self.emitLoadAt(result_ptr, .i64, 0);
 }
@@ -4713,7 +4713,7 @@ fn emitCheckedI64Mul(self: *Self, checked_op: LIR.LowLevel, args: anytype) Alloc
     try self.emitLocalGets(.{ signed_high, low });
     try self.emitI64Const(63);
     try self.emitOps(.{ Op.i64_shr_s, Op.i64_ne });
-    try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op));
+    try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op, .i64));
 
     try self.emitLocalGet(low);
 }
@@ -4806,7 +4806,7 @@ fn emitCheckedScalarDivRemMod(self: *Self, checked_op: LIR.LowLevel, plain_op: N
         switch (plain_op) {
             .num_div_by, .num_div_trunc_by => {
                 try self.emitScalarSignedMinNegOneCondition(lhs, rhs, layout_idx, vt);
-                try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op));
+                try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op, layout_idx));
                 return self.emitCheckedScalarDivRemModPlain(plain_op, lhs, rhs, layout_idx, vt);
             },
             .num_rem_by, .num_mod_by => {
@@ -4831,7 +4831,7 @@ fn emitCheckedScalarUnary(self: *Self, checked_op: LIR.LowLevel, plain_op: Numer
 
     const value = try self.emitScalarArgLocal(GuardedList.at(args, 0), vt);
     try self.emitScalarEqConst(value, signedMinForScalar(layout_idx), vt);
-    try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op));
+    try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op, layout_idx));
 
     switch (plain_op) {
         .num_negate => {
@@ -18772,8 +18772,8 @@ fn resolveListElementPairLayout(self: *Self, ret_layout: layout.Idx) ListElement
     };
 }
 
-fn checkedOverflowMessage(op: LIR.LowLevel) []const u8 {
-    return CheckedArithmetic.overflowMessage(op) orelse wasmInvariantFmt("WASM/codegen invariant violated: {s} has no overflow message", .{@tagName(op)});
+fn checkedOverflowMessage(op: LIR.LowLevel, operand_layout: layout.Idx) []const u8 {
+    return CheckedArithmetic.overflowMessageForLayout(op, operand_layout) orelse wasmInvariantFmt("WASM/codegen invariant violated: {s} has no overflow message for layout {d}", .{ @tagName(op), @backingInt(operand_layout) });
 }
 
 fn checkedZeroDenominatorMessage(op: LIR.LowLevel, layout_idx: layout.Idx) []const u8 {
