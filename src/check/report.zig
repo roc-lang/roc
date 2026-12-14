@@ -1033,6 +1033,8 @@ pub const ReportBuilder = struct {
                 }
                 var report = try self.buildTypeMismatchForContext(mismatch);
                 errdefer report.deinit();
+                // The checker decides every conversion before it finishes.
+                std.debug.assert(mismatch.pending_str_methods == null);
                 try self.addStrConversionHint(&report, mismatch.str_conversion, false);
                 if (mismatch.host_fixed_row) try self.appendHostFixedRowHint(&report, mismatch.host_fixed_origin, mismatch.types.actual_snapshot);
                 if (mismatch.record_tail_refusal) |refusal| try self.appendRecordTailRefusal(&report, refusal);
