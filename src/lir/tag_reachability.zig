@@ -1286,9 +1286,12 @@ test "tag reachability solves mutually recursive procedures to a fixpoint" {
     var f = try TestProgram.init(testing.allocator);
     defer f.deinit();
     const store = &f.result.store;
-    const caller_id: LIR.LirProcSpecId = @fromBackingInt(0);
-    const first_id: LIR.LirProcSpecId = @fromBackingInt(1);
-    const second_id: LIR.LirProcSpecId = @fromBackingInt(2);
+    // The three procedures take the next ids in order, and the first two
+    // name each other before both exist.
+    const next_proc: u32 = @intCast(store.procSpecCount());
+    const caller_id: LIR.LirProcSpecId = @fromBackingInt(next_proc);
+    const first_id: LIR.LirProcSpecId = @fromBackingInt(next_proc + 1);
+    const second_id: LIR.LirProcSpecId = @fromBackingInt(next_proc + 2);
 
     // The caller switches on the first procedure's result. The first
     // procedure returns the second's result; the second returns either the
