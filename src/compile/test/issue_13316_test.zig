@@ -33,7 +33,7 @@ const Counts = struct { shared: usize, root: usize };
 
 /// Builds `Main`, which imports `importer_count` modules that each import
 /// `Shared`, and reports the canonicalize calls the build made.
-fn countCanonicalizations(importer_count: usize) TestError!Counts {
+fn countCanonicalizeCalls(importer_count: usize) TestError!Counts {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -77,8 +77,8 @@ fn countCanonicalizations(importer_count: usize) TestError!Counts {
 }
 
 test "issue 13316: import path validation canonicalizes each path a fixed number of times" {
-    const one = try countCanonicalizations(1);
-    const eight = try countCanonicalizations(8);
+    const one = try countCanonicalizeCalls(1);
+    const eight = try countCanonicalizeCalls(8);
     // Eight importers of `Shared` must not canonicalize `Shared.roc` or the
     // package root more often than one importer does.
     try std.testing.expectEqual(one.shared, eight.shared);
