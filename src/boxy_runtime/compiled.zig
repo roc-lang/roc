@@ -639,7 +639,7 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
                 value_out = req.out_value.?;
             }
             writeList(list_out, if (m0 == .InPlace)
-                list.listReplaceInPlace(a, req.n[0], req.element, e.width, value_out, &walk.elemCopy)
+                list.listReplaceInPlace(a, req.n[0], req.element, e.width, value_out, &walk.elemCopy, ops)
             else
                 list.listReplace(a, e.alignment, req.n[0], req.element, e.width, e.rc, e.context, e.inc, e.context, e.dec, value_out, &walk.elemCopy, ops));
         },

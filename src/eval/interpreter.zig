@@ -6006,6 +6006,7 @@ pub const Interpreter = struct {
                         info.width,
                         value_dest_ptr,
                         &builtins.list.copy_fallback,
+                        &self.roc_ops,
                     )
                 else
                     builtins.list.listReplace(
@@ -6051,6 +6052,7 @@ pub const Interpreter = struct {
                         info.width,
                         @ptrCast(old_elem.ptr),
                         &builtins.list.copy_fallback,
+                        &self.roc_ops,
                     )
                 else
                     builtins.list.listReplace(
@@ -6976,6 +6978,8 @@ pub const Interpreter = struct {
         }
         const index: usize = @intCast(ll.args[2].read(u64));
         @memcpy(list.bytes.?[index..][0..16], ll.args[0].ptr[0..16]);
+        // The op's row claims a unique result.
+        std.debug.assert(list.isUnique(&self.roc_ops));
         return self.rocListToValue(list, ll.ret_layout);
     }
 
@@ -6997,6 +7001,8 @@ pub const Interpreter = struct {
         for (ll.args[0].readBytes(16)) |*byte| {
             list = builtins.list.listAppendUnsafe(list, @ptrCast(@constCast(byte)), 1, &builtins.list.copy_fallback);
         }
+        // The op's row claims a unique result.
+        std.debug.assert(list.isUnique(&self.roc_ops));
         return self.rocListToValue(list, ll.ret_layout);
     }
 
@@ -8079,6 +8085,10 @@ pub const Interpreter = struct {
                 };
 
                 if (box_info.elem_size == 0 or (unique_args & 1) != 0 or builtins.utils.isUnique(data_ptr, &self.roc_ops)) {
+                    // An in-place claim is the compiler's proof that nothing
+                    // else holds the box, and the op's row claims a unique
+                    // result.
+                    std.debug.assert(box_info.elem_size == 0 or builtins.utils.isUnique(data_ptr, &self.roc_ops));
                     const result = try self.alloc(ret_layout);
                     self.writeBoxedDataPointer(result, data_ptr);
                     return result;

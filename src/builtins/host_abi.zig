@@ -295,7 +295,7 @@ const ReturningCrashHost = struct {
 
 /// Run `work` in a child process and require that it dies on a trap instead
 /// of exiting normally after its crash.
-fn expectChildTraps(comptime work: fn () void) error{ ForkFailed, WaitFailed, SkipZigTest, TestUnexpectedResult }!void {
+pub fn expectChildTraps(comptime work: fn () void) error{ ForkFailed, WaitFailed, SkipZigTest, TestUnexpectedResult }!void {
     const std = @import("std");
     const builtin = @import("builtin");
     if (comptime builtin.os.tag != .linux and !builtin.os.tag.isDarwin()) return error.SkipZigTest;
