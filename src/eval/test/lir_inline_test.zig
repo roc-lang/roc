@@ -17625,7 +17625,9 @@ test "LLVM unwind tables cover every generated function without changing its ins
     // Issue 13610: debuggers, crash reporters and sampling profilers unwind
     // through Roc code from its unwind tables. The program has Roc
     // procedures, their fast-convention bodies and an out-of-line
-    // reference-counting helper that drops the list of strings.
+    // reference-counting helper that drops the list of strings. It passes no
+    // arguments on the stack and is compiled for speed, so having unwind
+    // entries leaves LLVM's choices unchanged (see `addUnwindTableAttr`).
     const allocator = std.testing.allocator;
     const llvm_compile = @import("llvm_compile");
     const source =
