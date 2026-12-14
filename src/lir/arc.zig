@@ -13367,6 +13367,99 @@ test "RC tag union dismantles through its payload view when one field remains fo
     try testing.expectEqual(@as(usize, 3), f.countAllRc());
 }
 
+test "RC owned tag union parameter dismantles through its payload view" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const dict_data = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = f.list_i64 },
+        .{ .index = 2, .layout = .u64 },
+        .{ .index = 3, .layout = .u8 },
+    });
+    const single_tag = try f.layouts.putTagUnion(&[_]layout_mod.Idx{dict_data});
+
+    // Callee like List.clear with stable_signature = true (all owned).
+    const clear_param = try f.local(f.list_i64);
+    const clear_proc = try f.addProc(&.{clear_param}, try f.ret(clear_param), f.list_i64);
+    f.store.getProcSpecPtr(clear_proc).stable_signature = true;
+
+    const param = try f.local(single_tag);
+    const param_alias = try f.local(single_tag);
+    const view = try f.local(dict_data);
+    const view_alias_1 = try f.local(dict_data);
+    const view_alias_2 = try f.local(dict_data);
+    const view_alias_buckets = try f.local(dict_data);
+    const view_alias_3 = try f.local(dict_data);
+    const view_alias_4 = try f.local(dict_data);
+    const entries_read = try f.local(f.list_i64);
+    const cleared_entries = try f.local(f.list_i64);
+    const buckets_read = try f.local(f.list_i64);
+    const mapped_buckets = try f.local(f.list_i64);
+    const max_entries = try f.local(.u64);
+    const shifts = try f.local(.u8);
+    const out_struct = try f.local(dict_data);
+    const out_tag = try f.local(single_tag);
+    const cond = try f.local(.i64);
+
+    const ret = try f.ret(out_tag);
+    const mk_tag_default = try f.assignTag(out_tag, 0, out_struct, ret);
+    const mk_struct_default = try f.assignStruct(out_struct, &.{ mapped_buckets, cleared_entries, max_entries, shifts }, mk_tag_default);
+    const read_shifts = try f.assignRefField(shifts, view_alias_4, 3, mk_struct_default);
+    const alias_4 = try f.assignRefLocal(view_alias_4, view_alias_1, read_shifts);
+    const read_max = try f.assignRefField(max_entries, view_alias_3, 2, alias_4);
+    const alias_3 = try f.assignRefLocal(view_alias_3, view_alias_1, read_max);
+    const map_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = mapped_buckets,
+        .proc = clear_proc,
+        .args = try f.span(&.{buckets_read}),
+        .next = alias_3,
+    } }, .test_fixture);
+    const read_buckets = try f.assignRefField(buckets_read, view_alias_buckets, 0, map_call);
+    const alias_buckets = try f.assignRefLocal(view_alias_buckets, view_alias_1, read_buckets);
+
+    const empty_buckets = try f.local(f.list_i64);
+    const zero_u64 = try f.local(.u64);
+    const init_u8 = try f.local(.u8);
+    const empty_struct = try f.local(dict_data);
+    const mk_tag_empty = try f.assignTag(out_tag, 0, empty_struct, ret);
+    const mk_struct_empty = try f.assignStruct(empty_struct, &.{ empty_buckets, cleared_entries, zero_u64, init_u8 }, mk_tag_empty);
+    const lit_u8 = try f.assignI64(init_u8, 61, mk_struct_empty);
+    const lit_u64 = try f.assignI64(zero_u64, 0, lit_u8);
+    const lit_list = try f.store.addCFStmt(.{ .assign_list = .{
+        .target = empty_buckets,
+        .elems = .empty(),
+        .next = lit_u64,
+    } }, .test_fixture);
+
+    const switch_stmt = try f.switchStmt(cond, lit_list, alias_buckets, null);
+    const clear_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = cleared_entries,
+        .proc = clear_proc,
+        .args = try f.span(&.{entries_read}),
+        .next = switch_stmt,
+    } }, .test_fixture);
+    const read_entries = try f.assignRefField(entries_read, view_alias_2, 1, clear_call);
+    const alias_2 = try f.assignRefLocal(view_alias_2, view_alias_1, read_entries);
+    const alias_1 = try f.assignRefLocal(view_alias_1, view, alias_2);
+    const view_read = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = view,
+        .op = .tagPayloadStruct(param_alias, 0, 0),
+        .next = alias_1,
+    } }, .test_fixture);
+    const body = try f.assignRefLocal(param_alias, param, view_read);
+    const proc = try f.addProc(&.{ param, cond }, body, single_tag);
+    f.store.getProcSpecPtr(proc).stable_signature = true;
+    const rc = try arc_solve.computeLocalContainsRefcounted(testing.allocator, &f.store, &f.layouts);
+    defer testing.allocator.free(rc);
+    var sol = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, rc, &.{}, false);
+    defer sol.deinit();
+    try testing.expect(sol.availableOutcomeSpanOf(proc).isEmpty());
+    _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+
+    try f.expectRc(entries_read, 0, 0, 0);
+    try f.expectRc(buckets_read, 0, 0, 0);
+}
+
 fn chainedJoinSolveWork(join_count: usize) Allocator.Error!u64 {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();

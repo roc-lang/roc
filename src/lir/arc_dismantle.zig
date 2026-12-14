@@ -4454,7 +4454,8 @@ pub fn compute(
 
                 // A payload view dismantles its tag union: the view holds no unit of
                 // its own, but an ownership-complete view of a root that dies whole,
-                // is defined once, and is otherwise only aliased or discriminated
+                // is bound once (a parameter never redefined in the body, or a local
+                // defined once), and is otherwise only aliased or discriminated
                 // spends the root's unit through its fields.
                 const union_root: ?*UnionRoot = if (entry.view) null else if (analysis.view_root.items[@backingInt(local)].get()) |view_root| blk: {
                     const root_entry = analysis.union_roots.getPtr(view_root) orelse continue :candidates;
@@ -4466,7 +4467,11 @@ pub fn compute(
                         root_entry.def_count = 1;
                         root_entry.def_stmt = analysis.view_candidates.getPtr(view_root).?.def_stmt;
                     }
-                    if (root_entry.disqualified or root_entry.def_count != 1 or root_entry.view != OptionalU32.some(@backingInt(local))) continue :candidates;
+                    const single_binding = if (analysis.is_param[view_root])
+                        root_entry.def_count == 0
+                    else
+                        root_entry.def_count == 1;
+                    if (root_entry.disqualified or !single_binding or root_entry.view != OptionalU32.some(@backingInt(local))) continue :candidates;
                     break :blk root_entry;
                 } else null;
 
@@ -4838,8 +4843,10 @@ pub fn compute(
                         var poison: u64 = 0;
                         // A borrowed payload view supplies no unit of its own. Only producing
                         // its union root again restores fresh fields across a loop back edge;
-                        // recreating the view still observes the same stored units.
-                        const fresh_def = if (union_root) |root| root.def_stmt.get().? else candidate.def_stmt.get();
+                        // recreating the view still observes the same stored units. An owned
+                        // parameter has no defining statement in the body, so no loop back
+                        // edge can restore its fields.
+                        const fresh_def = if (union_root) |root| root.def_stmt.get() else candidate.def_stmt.get();
                         const redefinition: ?LIR.CFStmtId = if (candidate.join_starts.items.len == 0) fresh_def else null;
                         try future_fields.compute(gpa, store, solution, local, proc_graphs[owner], &read_kinds, field_restitutions.items, redefinition);
                         for (candidate.reads.items) |read| {

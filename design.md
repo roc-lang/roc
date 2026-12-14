@@ -29393,7 +29393,7 @@ is needed. A nonempty
 capability retains every outcome row, including zero masks on consuming paths.
 
 The initial closed capability is deliberately exact and total. It applies only
-to a direct Roc procedure whose result is an RC-bearing tag union or
+to a direct Roc procedure whose result is a multi-variant RC-bearing tag union or
 descriptor-backed result storage, whose every normal return is reached with one
 statically known tag-constructor discriminant for the current binding of the
 returned local, and whose ownership-neutral
@@ -29783,7 +29783,8 @@ is owned when some branch moves `data` whole, and the branch that reads its
 fields still updates them in place.
 
 A tag union qualifies through a payload view. The union must be owned, bound
-exactly once by a value-producing statement, and not a join parameter, and
+once (an owned parameter never reassigned in the body, or a local bound once by
+a value-producing statement), and not a join parameter, and
 every occurrence of it must be a discriminant read, a borrowed pure alias, an
 operand-position whole use, or exactly one borrowed `tag_payload_struct` view
 that owns every refcounted byte of the union (the union's other variants carry

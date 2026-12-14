@@ -1819,7 +1819,10 @@ fn computeOutcomeRestitution(
         }
         if (solution.isPinnedProc(proc_id) and !solution.stability_pinned.isSet(proc_index)) continue;
         const body = proc.arcBody() orelse continue;
-        if (layouts.getLayout(proc.ret_layout).tag != .tag_union and proc.dyn_result == .none) continue;
+        if (proc.dyn_result == .none) {
+            const ret_layout = layouts.getLayout(proc.ret_layout);
+            if (ret_layout.tag != .tag_union or layouts.getTagUnionInfo(ret_layout).variants.len < 2) continue;
+        }
 
         const proc_stmts = statements_by_proc.of(proc_index);
         var returned_local: ?LIR.LocalId = null;
