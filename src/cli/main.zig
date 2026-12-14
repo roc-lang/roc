@@ -2929,6 +2929,7 @@ fn rocRunSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, arg0: []const u8
         try runHotReloadDevShim(
             ctx,
             arg0,
+            temp_dir_path,
             exe_path,
             shm_handle,
             args,
@@ -4098,6 +4099,7 @@ fn buildHotReloadChildArgv(
 fn spawnHotReloadRebuild(
     ctx: *CliCtx,
     arg0: []const u8,
+    scratch_dir: []const u8,
     args: cli_args.RunArgs,
     selected_target: RocTarget,
     shm_handle: SharedMemoryHandle,
@@ -4108,7 +4110,7 @@ fn spawnHotReloadRebuild(
 ) CliMainError!HotReloadRebuild {
     try makeSharedMemoryHandleInheritable(ctx, shm_handle);
 
-    const inputs_path = try createWatchInputsPath(ctx);
+    const inputs_path = try createWatchInputsPath(ctx, scratch_dir);
     errdefer ctx.gpa.free(inputs_path);
     errdefer std.Io.Dir.cwd().deleteFile(ctx.io.std_io, inputs_path) catch {};
 
@@ -4704,6 +4706,7 @@ fn hotReloadChooseImageAllocation(
 fn runHotReloadDevShim(
     ctx: *CliCtx,
     arg0: []const u8,
+    scratch_dir: []const u8,
     exe_path: []const u8,
     shm_handle: SharedMemoryHandle,
     args: cli_args.RunArgs,
@@ -4809,6 +4812,7 @@ fn runHotReloadDevShim(
             active_rebuild = spawnHotReloadRebuild(
                 ctx,
                 arg0,
+                scratch_dir,
                 args,
                 selected_target,
                 shm_handle,
@@ -11115,15 +11119,15 @@ fn composeBoxyProgramObject(
     if (program_key) |key| if (cache_manager) |manager| if (manager.loadFamilyBytes(.boxy_object, key, program_scope)) |loaded| {
         const record = loaded.bytes;
         defer manager.allocator.free(record);
-        // The object's size is part of its identity; it must fit the record.
-        const identity: ?link_artifacts.Identity = if (record.len >= 40) .{ .digest = record[0..32].*, .size = std.mem.readInt(u64, record[32..40], .little) } else null;
-        if (identity) |known| if (known.size <= record.len - 40) {
-            reporter.begin("Object Materialization");
-            const path = link_objects.materializeKnown(record[40..][0..@intCast(known.size)], known) catch return error.NativeCompilationFailed;
-            reporter.end();
-            return path;
-        };
-        manager.rejectEntry(.checked, .boxy_object, key, program_scope, loaded.stamp, "its object does not fit the record", .{});
+        // The object's size is part of its identity. Only Debug builds
+        // check that the object fits the record (design.md "Cache storage").
+        if (base.checks_cache_contents and (record.len < 40 or std.mem.readInt(u64, record[32..40], .little) > record.len - 40))
+            base.invariant("the program object cache entry for key {x} does not hold the object its identity records", .{&key});
+        const known: link_artifacts.Identity = .{ .digest = record[0..32].*, .size = std.mem.readInt(u64, record[32..40], .little) };
+        reporter.begin("Object Materialization");
+        const path = link_objects.materializeKnown(record[40..][0..@intCast(known.size)], known) catch return error.NativeCompilationFailed;
+        reporter.end();
+        return path;
     };
     reporter.begin("Composing Program Object");
     const inputs = try ctx.arena.alloc(*const backend.dev.UnitPieces.Pieces, library.pieces.len + 1);
@@ -13741,13 +13745,15 @@ fn admitCliTestOutcomes(
         for (planned.test_roots, planned.reused) |root, *reused| {
             const index = std.sort.binarySearch(test_outcome_file.Outcome, outcomes, root.order, compareTestRootOrder) orelse continue;
             const outcome = outcomes[index];
-            // The file's bytes are data: an event this compiler cannot
-            // render, like an inline expect it cannot report against, makes
-            // the entry a miss rather than an assumption.
+            // This compiler wrote every event, so each is one it renders;
+            // only Debug builds check that (design.md "Cache storage").
+            if (base.checks_cache_contents) for (outcome.events) |event| {
+                if (std.enums.fromInt(CliTestTranscriptStream, event.stream) == null or std.enums.fromInt(CliTestTranscriptEventKind, event.kind) == null)
+                    base.invariant("a test outcome file records a transcript event this compiler does not write", .{});
+            };
+            // An outcome naming an inline expect in a module this plan
+            // cannot report against is not reused.
             var renderable = true;
-            for (outcome.events) |event| {
-                if (std.enums.fromInt(CliTestTranscriptStream, event.stream) == null or std.enums.fromInt(CliTestTranscriptEventKind, event.kind) == null) renderable = false;
-            }
             for (outcome.inline_expects) |inline_expect| {
                 const source_module = source_modules.byIdentity(inline_expect.module) orelse {
                     renderable = false;
@@ -16474,7 +16480,7 @@ const WatchReadInputsError = WatchCollectPathsError || WatchSnapshotError || err
 const WatcherStartError = std.Thread.SpawnError || error{ AlreadyStarted, UnsupportedWatchMode, WatchBackendFailed };
 const WatchRefreshError = WatchSnapshotError || WatcherStartError;
 const WatchChangeError = WatchRefreshError;
-const WatchInputsPathError = Allocator.Error || std.Io.Dir.CreateDirPathError;
+const WatchInputsPathError = Allocator.Error || CliError;
 const WatchSpawnChildError = Allocator.Error || std.process.SpawnError || std.Thread.SpawnError;
 const CliOutputWriteError = error{WriteFailed};
 const WatchChildOutputError = std.Io.File.MultiReader.UnendingError || std.Io.Timeout.Error || std.process.Child.WaitError;
@@ -17203,14 +17209,21 @@ fn waitForWatchChange(ctx: *CliCtx, signal: *WatchEventSignal, state: *WatchStat
     }
 }
 
-fn createWatchInputsPath(ctx: *CliCtx) WatchInputsPathError![]const u8 {
-    try std.Io.Dir.cwd().createDirPath(ctx.io.std_io, ".zig-cache");
+/// Creates the invocation's scratch directory under Roc's cache, which holds
+/// the inputs files a watcher's child builds write.
+fn createWatchScratchDir(ctx: *CliCtx) CliError![]const u8 {
+    return createUniqueTempDir(ctx) catch |err| ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
+}
 
+/// A fresh path, inside `scratch_dir`, for one child build's inputs file.
+fn createWatchInputsPath(ctx: *CliCtx, scratch_dir: []const u8) Allocator.Error![]const u8 {
     var random: [16]u8 = undefined;
     ctx.io.std_io.random(&random);
     const hex = std.fmt.bytesToHex(random, .lower);
+    const file_name = try std.fmt.allocPrint(ctx.gpa, "roc-watch-{s}.inputs", .{hex[0..]});
+    defer ctx.gpa.free(file_name);
 
-    return std.fmt.allocPrint(ctx.gpa, ".zig-cache/roc-watch-{s}.inputs", .{hex[0..]});
+    return std.fs.path.join(ctx.gpa, &.{ scratch_dir, file_name });
 }
 
 fn watchExtraPaths(command: WatchCommand) [2]?[]const u8 {
@@ -17509,9 +17522,11 @@ fn runWatchCommand(ctx: *CliCtx, arg0: []const u8, command: WatchCommand) WatchC
     var extra_buf: [2][]const u8 = undefined;
     const extra_paths = appendExtraWatchPaths(command, &extra_buf);
 
+    const scratch_dir = try createWatchScratchDir(ctx);
+
     var first_run = true;
     while (true) {
-        const inputs_path = try createWatchInputsPath(ctx);
+        const inputs_path = try createWatchInputsPath(ctx, scratch_dir);
         defer ctx.gpa.free(inputs_path);
         defer std.Io.Dir.cwd().deleteFile(ctx.io.std_io, inputs_path) catch {};
 

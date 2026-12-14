@@ -167,6 +167,32 @@ test "an N-branch tag match lowers to one multiway switch with one discriminant 
     try expectLirInspection(six_tag_match_app, checkRankProcShape);
 }
 
+test "a Boxy match mixing bare and qualified tags of a nominal union reads one discriminant" {
+    // `Color.Green` and `Green` name the same tag of the same value, so every
+    // row tests one tag position.
+    try harness.expectLirInspectionWithOptions(
+        \\Color := [Red, Green, Blue, Yellow, Purple, Orange]
+        \\
+        \\rank : Color -> I64
+        \\rank = |c| match c {
+        \\    Red => 1
+        \\    Color.Green => 2
+        \\    Blue => 3
+        \\    Color.Yellow => 4
+        \\    Purple => 5
+        \\    Orange => 6
+        \\}
+        \\
+        \\main! : List(Str) => Try({}, [Exit(I8), ..])
+        \\main! = |args| {
+        \\    colors : List(Color)
+        \\    colors = if List.len(args) > 100 { [Red] } else { [Red, Color.Green, Blue, Yellow, Purple, Orange] }
+        \\    echo!(Str.inspect(List.map(colors, rank)))
+        \\    Ok({})
+        \\}
+    , .{ .specialization_strategy = .boxy }, checkRankProcShape);
+}
+
 fn listMatchApp(comptime branch_count: usize) []const u8 {
     const built = comptime blk: {
         var body: []const u8 =
