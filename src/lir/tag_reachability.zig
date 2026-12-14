@@ -185,6 +185,19 @@ const ValueInfo = struct {
     }
 };
 
+/// A half-open range of a flat list.
+const Range = struct {
+    start: u32,
+    end: u32,
+};
+
+/// A procedure on the call-graph search path, with the position in the flat
+/// callee list of the next callee to search from it.
+const SearchFrame = struct {
+    proc: u32,
+    next_call: u32,
+};
+
 const Pass = struct {
     result: *LirProgram.Result,
     store: *LirStore,
@@ -255,96 +268,45 @@ const Pass = struct {
     }
 
     /// Solves the facts one call-graph component at a time, callees first.
-    /// A statement reads its own procedure's locals, the return facts of the
-    /// procedures it calls, and the locals that constructions named by those
-    /// facts project, so once a component is solved nothing outside it can
-    /// grow its facts again. Procedures sharing statements form one graph
-    /// node, because a shared statement contributes to every owner's facts.
+    /// Tarjan's algorithm discovers the call graph while walking each
+    /// procedure's body once, and each component is solved as soon as the
+    /// search closes it. A statement reads the locals of the frame running
+    /// it, the return facts of the procedures it calls, and the locals that
+    /// constructions named by those facts project, so once a component is
+    /// solved nothing outside it can grow facts its procedures read.
+    ///
+    /// A statement that several procedures reach is analyzed with each of
+    /// them. The values a local holds while one procedure runs come only
+    /// from statements that procedure reaches, so a procedure solved before
+    /// another one sharing its statements already has facts covering all of
+    /// its own runs; the switches rewritten afterwards read each local's
+    /// facts as every procedure left them.
     fn analyze(self: *Pass) Allocator.Error!void {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const scratch = arena.allocator();
-        const proc_count = self.store.procSpecCount();
-
-        const no_owner = std.math.maxInt(u32);
-        const stmt_owner = try scratch.alloc(u32, self.store.cfStmtCount());
-        @memset(stmt_owner, no_owner);
-        var groups = try collections.DisjointSets.init(scratch, proc_count);
-        const stmt_starts = try scratch.alloc(u32, proc_count + 1);
-        var stmts = std.ArrayList(LIR.CFStmtId).empty;
-        var call_count: usize = 0;
-        for (0..proc_count) |proc_index| {
-            stmt_starts[proc_index] = @intCast(stmts.items.len);
-            const proc = self.store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index)))));
-            const body = proc.body.get() orelse continue;
-            var walk = try BodyClone.ReachableStmts.initWithScratch(self.store, body, &self.analysis);
-            defer walk.deinit();
-            while (try walk.next()) |stmt| {
-                try stmts.append(scratch, stmt);
-                if (self.store.getCFStmtImmediate(stmt).* == .assign_call) call_count += 1;
-                const owner = &stmt_owner[@backingInt(stmt)];
-                if (owner.* == no_owner) {
-                    owner.* = @intCast(proc_index);
-                } else {
-                    groups.unite(owner.*, @intCast(proc_index));
-                }
-            }
-        }
-        stmt_starts[proc_count] = @intCast(stmts.items.len);
-
-        const succ_starts = try scratch.alloc(u32, proc_count + 1);
-        @memset(succ_starts, 0);
-        for (0..proc_count) |proc_index| {
-            for (stmts.items[stmt_starts[proc_index]..stmt_starts[proc_index + 1]]) |stmt| {
-                if (self.store.getCFStmtImmediate(stmt).* == .assign_call) succ_starts[groups.find(@intCast(proc_index)) + 1] += 1;
-            }
-        }
-        for (1..proc_count + 1) |index| succ_starts[index] += succ_starts[index - 1];
-        const succs = try scratch.alloc(u32, call_count);
-        const succ_fill = try scratch.dupe(u32, succ_starts[0..proc_count]);
-        for (0..proc_count) |proc_index| {
-            const group = groups.find(@intCast(proc_index));
-            for (stmts.items[stmt_starts[proc_index]..stmt_starts[proc_index + 1]]) |stmt| {
-                const stmt_value = self.store.getCFStmtImmediate(stmt);
-                if (stmt_value.* != .assign_call) continue;
-                const call = stmt_value.assign_call;
-                const callee_index = @backingInt(call.proc);
-                if (callee_index >= proc_count) tagReachabilityInvariant("callee proc id exceeded proc table");
-                succs[succ_fill[group]] = groups.find(callee_index);
-                succ_fill[group] += 1;
-            }
-        }
-        const preds = try collections.csr.transpose(scratch, succ_starts, succs);
-        const components = try collections.scc.compute(scratch, succ_starts, succs, preds.starts, preds.targets);
-
-        // Each component's procedures, grouped by component.
-        const proc_starts = try scratch.alloc(u32, components.count() + 1);
-        @memset(proc_starts, 0);
-        for (0..proc_count) |proc_index| proc_starts[components.component_of[groups.find(@intCast(proc_index))] + 1] += 1;
-        for (1..proc_starts.len) |index| proc_starts[index] += proc_starts[index - 1];
-        const component_procs = try scratch.alloc(u32, proc_count);
-        const proc_fill = try scratch.dupe(u32, proc_starts[0..components.count()]);
-        for (0..proc_count) |proc_index| {
-            const component = components.component_of[groups.find(@intCast(proc_index))];
-            component_procs[proc_fill[component]] = @intCast(proc_index);
-            proc_fill[component] += 1;
-        }
-
-        // Components are numbered so that every call leads to a component
-        // numbered no lower than its caller's, so callees come last.
-        var component = components.count();
-        while (component > 0) {
-            component -= 1;
-            const procs = component_procs[proc_starts[component]..proc_starts[component + 1]];
-            var changed = true;
-            while (changed) {
-                changed = false;
-                for (procs) |proc_index| {
-                    const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(proc_index));
-                    for (stmts.items[stmt_starts[proc_index]..stmt_starts[proc_index + 1]]) |stmt| {
-                        if (try self.analyzeStmt(proc_id, stmt, self.store.getCFStmt(stmt))) changed = true;
+        var search = try Search.init(self, arena.allocator());
+        for (0..search.order.len) |root| {
+            if (search.order[root] != Search.unvisited) continue;
+            try search.visit(@intCast(root));
+            while (search.path.items.len > 0) {
+                const frame = &search.path.items[search.path.items.len - 1];
+                const proc = frame.proc;
+                if (frame.next_call < search.call_ranges[proc].end) {
+                    const callee = search.calls.items[frame.next_call];
+                    frame.next_call += 1;
+                    if (search.order[callee] == Search.unvisited) {
+                        try search.visit(callee);
+                    } else if (search.on_stack.isSet(callee)) {
+                        search.low[proc] = @min(search.low[proc], search.order[callee]);
                     }
+                    continue;
                 }
+                _ = search.path.pop();
+                if (search.path.items.len > 0) {
+                    const caller = search.path.items[search.path.items.len - 1].proc;
+                    search.low[caller] = @min(search.low[caller], search.low[proc]);
+                }
+                if (search.low[proc] == search.order[proc]) try search.solveComponent(proc);
             }
         }
     }
@@ -570,6 +532,101 @@ const Pass = struct {
 
     fn useCount(self: *Pass, local: LIR.LocalId) u32 {
         return self.use_counts[@backingInt(local)];
+    }
+};
+
+/// Tarjan's strongly-connected-components search over the call graph, which
+/// it discovers by walking each procedure's body when the search first
+/// reaches the procedure.
+const Search = struct {
+    const unvisited = std.math.maxInt(u32);
+
+    pass: *Pass,
+    scratch: Allocator,
+    /// Search order of each procedure, `unvisited` until the search reaches it.
+    order: []u32,
+    /// The lowest search order reachable from each procedure through
+    /// procedures still on the component stack.
+    low: []u32,
+    on_stack: std.bit_set.DynamicBitSetUnmanaged,
+    /// Each visited procedure's reachable statements and callees, as ranges
+    /// of `stmts` and `calls`.
+    stmt_ranges: []Range,
+    call_ranges: []Range,
+    stmts: std.ArrayList(LIR.CFStmtId) = .empty,
+    calls: std.ArrayList(u32) = .empty,
+    component_stack: std.ArrayList(u32) = .empty,
+    /// The procedures on the search path, each with its next callee.
+    path: std.ArrayList(SearchFrame) = .empty,
+    next_order: u32 = 0,
+
+    fn init(pass: *Pass, scratch: Allocator) Allocator.Error!Search {
+        const proc_count = pass.store.procSpecCount();
+        const order = try scratch.alloc(u32, proc_count);
+        @memset(order, unvisited);
+        return .{
+            .pass = pass,
+            .scratch = scratch,
+            .order = order,
+            .low = try scratch.alloc(u32, proc_count),
+            .on_stack = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(scratch, proc_count),
+            .stmt_ranges = try scratch.alloc(Range, proc_count),
+            .call_ranges = try scratch.alloc(Range, proc_count),
+        };
+    }
+
+    /// Opens a procedure in the search: walks its body once, recording its
+    /// reachable statements and its callees, and pushes it on the search
+    /// path and the component stack.
+    fn visit(self: *Search, proc: u32) Allocator.Error!void {
+        const store = self.pass.store;
+        self.order[proc] = self.next_order;
+        self.low[proc] = self.next_order;
+        self.next_order += 1;
+        self.on_stack.set(proc);
+        try self.component_stack.append(self.scratch, proc);
+
+        const stmt_start: u32 = @intCast(self.stmts.items.len);
+        const call_start: u32 = @intCast(self.calls.items.len);
+        if (store.getProcSpecImmediate(@fromBackingInt(proc)).body.get()) |body| {
+            var walk = try BodyClone.ReachableStmts.initWithScratch(store, body, &self.pass.analysis);
+            defer walk.deinit();
+            while (try walk.next()) |stmt| {
+                try self.stmts.append(self.scratch, stmt);
+                const stmt_value = store.getCFStmtImmediate(stmt);
+                if (stmt_value.* != .assign_call) continue;
+                const callee = @backingInt(stmt_value.assign_call.proc);
+                if (callee >= self.order.len) tagReachabilityInvariant("callee proc id exceeded proc table");
+                try self.calls.append(self.scratch, callee);
+            }
+        }
+        self.stmt_ranges[proc] = .{ .start = stmt_start, .end = @intCast(self.stmts.items.len) };
+        self.call_ranges[proc] = .{ .start = call_start, .end = @intCast(self.calls.items.len) };
+        try self.path.append(self.scratch, .{ .proc = proc, .next_call = call_start });
+    }
+
+    /// Solves the component `root` closes: the procedures above it on the
+    /// component stack, whose callees outside the component are all solved.
+    fn solveComponent(self: *Search, root: u32) Allocator.Error!void {
+        var first = self.component_stack.items.len;
+        while (true) {
+            first -= 1;
+            self.on_stack.unset(self.component_stack.items[first]);
+            if (self.component_stack.items[first] == root) break;
+        }
+        const members = self.component_stack.items[first..];
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (members) |member| {
+                const proc_id: LIR.LirProcSpecId = @fromBackingInt(member);
+                const range = self.stmt_ranges[member];
+                for (self.stmts.items[range.start..range.end]) |stmt| {
+                    if (try self.pass.analyzeStmt(proc_id, stmt, self.pass.store.getCFStmt(stmt))) changed = true;
+                }
+            }
+        }
+        self.component_stack.shrinkRetainingCapacity(first);
     }
 };
 
@@ -1171,6 +1228,160 @@ test "tag reachability retains branches for erased call results" {
 
     const read_stmt = store.getCFStmtImmediate(disc_read).assign_ref;
     try testing.expectEqual(switch_stmt, read_stmt.next);
+}
+
+test "tag reachability keeps branches a statement shared by two procedures reaches from either" {
+    var f = try TestProgram.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.result.store;
+
+    // Both procedures define `value` and then run the same statements, which
+    // switch on its discriminant. The first procedure's search closes before
+    // the second procedure defines the other variant.
+    const value = try f.local(f.outer_layout);
+    const disc = try f.local(.u16);
+    const zero_ret = try store.addCFStmt(.{ .ret = .{ .value = value } }, .test_fixture);
+    const other_ret = try store.addCFStmt(.{ .ret = .{ .value = value } }, .test_fixture);
+    const switch_stmt = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = disc,
+        .branches = try store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{.{ .value = 0, .body = zero_ret }}),
+        .default_branch = other_ret,
+    } }, .test_fixture);
+    const disc_read = try store.addCFStmt(.{ .assign_ref = .{
+        .target = disc,
+        .op = .discriminant(value),
+        .next = switch_stmt,
+    } }, .test_fixture);
+
+    var bodies: [2]LIR.CFStmtId = undefined;
+    for (&bodies, 0..) |*body, index| {
+        const discriminant: u16 = @intCast(index);
+        body.* = try store.addCFStmt(.{ .assign_tag = .{
+            .target = value,
+            .variant_index = discriminant,
+            .discriminant = discriminant,
+            .payload = null,
+            .next = disc_read,
+        } }, .test_fixture);
+        const proc = try store.addProcSpec(.{
+            .name = LIR.Symbol.fromRaw(@intCast(index + 1)),
+            .identity = LIR.ProcIdentity.forTest(@intCast(index + 1)),
+            .args = LIR.LocalSpan.empty(),
+            .body = .some(body.*),
+            .ret_layout = f.outer_layout,
+        }, .none);
+        try f.result.root_procs.append(testing.allocator, proc);
+    }
+
+    try run(&f.result);
+
+    for (bodies) |body| try testing.expectEqual(disc_read, store.getCFStmtImmediate(body).assign_tag.next);
+    try testing.expectEqual(switch_stmt, store.getCFStmtImmediate(disc_read).assign_ref.next);
+    const kept = store.getCFStmtImmediate(switch_stmt).switch_stmt;
+    try testing.expectEqual(other_ret, kept.default_branch);
+    try testing.expectEqual(@as(usize, 1), store.getCFSwitchBranches(kept.branches).len);
+}
+
+test "tag reachability solves mutually recursive procedures to a fixpoint" {
+    var f = try TestProgram.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.result.store;
+    const caller_id: LIR.LirProcSpecId = @fromBackingInt(0);
+    const first_id: LIR.LirProcSpecId = @fromBackingInt(1);
+    const second_id: LIR.LirProcSpecId = @fromBackingInt(2);
+
+    // The caller switches on the first procedure's result. The first
+    // procedure returns the second's result; the second returns either the
+    // first's result or a constructed variant 1, so the pair can return only
+    // variant 1, and only after facts flow around the cycle.
+    const call_result = try f.local(f.outer_layout);
+    const disc = try f.local(.u16);
+    const ok = try store.addCFStmt(.{ .ret = .{ .value = call_result } }, .test_fixture);
+    const bad = try store.addCFStmt(.{ .runtime_error = {} }, .test_fixture);
+    const bad_default = try store.addCFStmt(.{ .runtime_error = {} }, .test_fixture);
+    const caller_switch = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = disc,
+        .branches = try store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{
+            .{ .value = 0, .body = bad },
+            .{ .value = 1, .body = ok },
+        }),
+        .default_branch = bad_default,
+    } }, .test_fixture);
+    const disc_read = try store.addCFStmt(.{ .assign_ref = .{
+        .target = disc,
+        .op = .discriminant(call_result),
+        .next = caller_switch,
+    } }, .test_fixture);
+    const caller_sel = try f.local(.u16);
+    const caller_body = try store.addCFStmt(.{ .assign_call = .{
+        .target = call_result,
+        .proc = first_id,
+        .args = try store.addLocalSpan(&[_]LIR.LocalId{caller_sel}),
+        .next = disc_read,
+    } }, .test_fixture);
+    try testing.expectEqual(caller_id, try store.addProcSpec(.{
+        .name = LIR.Symbol.fromRaw(1),
+        .identity = LIR.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&[_]LIR.LocalId{caller_sel}),
+        .body = .some(caller_body),
+        .ret_layout = f.outer_layout,
+    }, .none));
+    try f.result.root_procs.append(testing.allocator, caller_id);
+
+    const first_sel = try f.local(.u16);
+    const first_result = try f.local(f.outer_layout);
+    const first_ret = try store.addCFStmt(.{ .ret = .{ .value = first_result } }, .test_fixture);
+    const first_body = try store.addCFStmt(.{ .assign_call = .{
+        .target = first_result,
+        .proc = second_id,
+        .args = try store.addLocalSpan(&[_]LIR.LocalId{first_sel}),
+        .next = first_ret,
+    } }, .test_fixture);
+    try testing.expectEqual(first_id, try store.addProcSpec(.{
+        .name = LIR.Symbol.fromRaw(2),
+        .identity = LIR.ProcIdentity.forTest(2),
+        .args = try store.addLocalSpan(&[_]LIR.LocalId{first_sel}),
+        .body = .some(first_body),
+        .ret_layout = f.outer_layout,
+    }, .none));
+
+    const second_sel = try f.local(.u16);
+    const recursive_result = try f.local(f.outer_layout);
+    const constructed = try f.local(f.outer_layout);
+    const recursive_ret = try store.addCFStmt(.{ .ret = .{ .value = recursive_result } }, .test_fixture);
+    const recurse = try store.addCFStmt(.{ .assign_call = .{
+        .target = recursive_result,
+        .proc = first_id,
+        .args = try store.addLocalSpan(&[_]LIR.LocalId{second_sel}),
+        .next = recursive_ret,
+    } }, .test_fixture);
+    const constructed_ret = try store.addCFStmt(.{ .ret = .{ .value = constructed } }, .test_fixture);
+    const construct = try store.addCFStmt(.{ .assign_tag = .{
+        .target = constructed,
+        .variant_index = 1,
+        .discriminant = 1,
+        .payload = null,
+        .next = constructed_ret,
+    } }, .test_fixture);
+    const second_body = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = second_sel,
+        .branches = try store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{.{ .value = 0, .body = recurse }}),
+        .default_branch = construct,
+    } }, .test_fixture);
+    try testing.expectEqual(second_id, try store.addProcSpec(.{
+        .name = LIR.Symbol.fromRaw(3),
+        .identity = LIR.ProcIdentity.forTest(3),
+        .args = try store.addLocalSpan(&[_]LIR.LocalId{second_sel}),
+        .body = .some(second_body),
+        .ret_layout = f.outer_layout,
+    }, .none));
+
+    try run(&f.result);
+
+    try testing.expectEqual(ok, store.getCFStmtImmediate(caller_body).assign_call.next);
+    const second_switch = store.getCFStmtImmediate(second_body).switch_stmt;
+    try testing.expectEqual(construct, second_switch.default_branch);
+    try testing.expectEqual(@as(usize, 1), store.getCFSwitchBranches(second_switch.branches).len);
 }
 
 /// Build a call chain `proc 0 -> proc 1 -> ... -> proc (depth - 1)` with
