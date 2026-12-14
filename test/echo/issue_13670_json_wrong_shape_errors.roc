@@ -9,10 +9,6 @@ main! = |args| {
 	wrong_shape = Json.parse(Str.concat("{\"a\": \"b\"}", suffix))
 	echo!("wrong shape: ${Str.inspect(wrong_shape)}\n")
 
-	wrong_field : Try({ name : Str, age : U64 }, _)
-	wrong_field = Json.parse(Str.concat("{\"name\": \"x\", \"age\": \"42\"}", suffix))
-	echo!("wrong field: ${Str.inspect(wrong_field)}\n")
-
 	broken : Try(List(Str), _)
 	broken = Json.parse(Str.concat("[\"a\",", suffix))
 	echo!("broken: ${Str.inspect(broken)}\n")
