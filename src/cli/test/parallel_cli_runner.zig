@@ -270,6 +270,17 @@ const OutputNeedleSet = struct {
     needles: []const OutputNeedle,
 };
 
+const issue_13670_json_wrong_shape_stdout =
+    \\wrong shape: Err(InvalidJson("Expected a list, but found an object"))
+    \\wrong field: Err(InvalidJson("Expected a number, but found a string"))
+    \\broken: Err(InvalidJson("Invalid JSON"))
+    \\out of range: Err(InvalidJson("Expected a U8, but found the number 300"))
+    \\too many: Err(InvalidJson("Expected a list of 2 items, but found a list of 3 items"))
+    \\too few: Err(InvalidJson("Expected a list of 3 items, but found a list of 1 item"))
+    \\malformed object: Err(InvalidJson("Invalid JSON"))
+    \\
+;
+
 const issue_12787_row_shapes_stdout =
     \\ok A 3 4
     \\Invalid JSON
@@ -1467,6 +1478,10 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "Str.from_utf16_le reports and replaces unpaired surrogates at every position (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/utf16_errors_at_every_position.roc", .stdout_exact = "ok 3800\n" } } },
     .{ .id = 0, .suite = .echo, .name = "Str.from_utf16_le reports and replaces unpaired surrogates at every position (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/utf16_errors_at_every_position.roc", .stdout_exact = "ok 3800\n" } } },
     .{ .id = 0, .suite = .echo, .name = "Str.from_utf16_le reports and replaces unpaired surrogates at every position (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/utf16_errors_at_every_position.roc", .stdout_exact = "ok 3800\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13670: JSON of the wrong shape reports the expected and found kinds (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/issue_13670_json_wrong_shape_errors.roc", .stdout_exact = issue_13670_json_wrong_shape_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13670: JSON of the wrong shape reports the expected and found kinds (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_13670_json_wrong_shape_errors.roc", .stdout_exact = issue_13670_json_wrong_shape_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13670: JSON of the wrong shape reports the expected and found kinds (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/issue_13670_json_wrong_shape_errors.roc", .stdout_exact = issue_13670_json_wrong_shape_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13670: JSON of the wrong shape reports the expected and found kinds (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/issue_13670_json_wrong_shape_errors.roc", .stdout_exact = issue_13670_json_wrong_shape_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12718: JSON parse of a record with a Dict field (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/issue_12718_json_record_dict_field.roc", .stdout_exact = "ok 0\nok 0\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12718: JSON parse of a record with a Dict field (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_12718_json_record_dict_field.roc", .stdout_exact = "ok 0\nok 0\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12718: JSON parse of a record with a Dict field (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/issue_12718_json_record_dict_field.roc", .stdout_exact = "ok 0\nok 0\n" } } },

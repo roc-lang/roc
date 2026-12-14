@@ -15516,7 +15516,11 @@ Required record fields demand the format method
 method with the missing field name. Optional and defaulted fields do not demand
 it and retain their absent-field behavior. JSON implements it with
 `InvalidJson` carrying an informative message; all JSON parsing entry points
-return only `[InvalidJson(Str)]`. A custom parser must return the format error
+return only `[InvalidJson(Str)]`. A JSON primitive that meets a well-formed value
+of the wrong kind names the expected and found kinds, and a fixed-arity array
+names both item counts; it first confirms, on the failure path only, that the
+value is well-formed, so malformed input keeps its syntax error and successful
+parsing does no extra work. A custom parser must return the format error
 or explicitly translate its domain errors.
 
 A dict key of a closed union of payload-free tags demands the format method
