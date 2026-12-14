@@ -789,8 +789,20 @@ fn hostedPaddedCheckSlot(slot: PaddedSlotArgs) callconv(.c) RocStr {
 }
 
 /// Hosted function: Padded.check_spaced!—`Spaced(U64)`, whose padding takes the
-/// size of a U64 with alignment one: first@0, _pad@4, second@12.
-const PaddedSpacedArgs = extern struct { first: u32, _pad: [2]u32, second: u32 };
+/// size of a U64 with alignment one: first@0, _pad0@4, _pad1@8, second@12.
+/// The padding is two `u32` fields, not a `[2]u32`: Zig 0.17.1 gives an extern
+/// struct with a field wider than 4 bytes 8-byte alignment in the arm32 C ABI,
+/// so it would read this argument from r2 instead of r1.
+const PaddedSpacedArgs = extern struct { first: u32, _pad0: u32, _pad1: u32, second: u32 };
+
+comptime {
+    // Lock in the byte offsets this test asserts against the Roc layout.
+    std.debug.assert(@offsetOf(PaddedSpacedArgs, "first") == 0);
+    std.debug.assert(@offsetOf(PaddedSpacedArgs, "_pad0") == 4);
+    std.debug.assert(@offsetOf(PaddedSpacedArgs, "_pad1") == 8);
+    std.debug.assert(@offsetOf(PaddedSpacedArgs, "second") == 12);
+    std.debug.assert(@sizeOf(PaddedSpacedArgs) == 16);
+}
 
 fn hostedPaddedCheckSpaced(spaced: PaddedSpacedArgs) callconv(.c) RocStr {
     const ops = g_roc_ops.?;
