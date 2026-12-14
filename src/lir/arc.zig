@@ -11834,7 +11834,7 @@ test "RC borrowed alias of a parameter names the slots its procedure never reads
     try testing.expectEqualSlices(u32, &.{0}, shell);
 }
 
-test "RC field take waits for a borrowed call forwarding to a position dismantling made owned" {
+test "RC field take waits for a call forwarding to a position dismantling made owned" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
 
@@ -11852,8 +11852,8 @@ test "RC field take waits for a borrowed call forwarding to a position dismantli
     const inner = try f.addProc(&.{inner_param}, inner_body, .i64);
     f.store.getProcSpecPtr(inner).exported = true;
 
-    // outer(q) = { n = inner(q); r = q.1; n } borrows the pair, forwards it,
-    // and reads field 1 afterwards.
+    // outer(q) = { n = inner(q); r = q.1; n } forwards the pair and reads
+    // field 1 afterwards. Its phase-one signature borrowed the pair too.
     const outer_param = try f.local(f.pair_list);
     const outer_result = try f.local(.i64);
     const outer_read = try f.local(f.list_i64);
@@ -11892,11 +11892,11 @@ test "RC field take waits for a borrowed call forwarding to a position dismantli
     _ = try f.addProc(&.{}, make_left, f.pair_list);
     try f.run();
 
-    // `inner` owns its parameter, so `outer` passes the whole pair to an
-    // owned position and reads every field: the take of field 0 cannot run
+    // `inner` owns its parameter, so `outer`, which passes the pair to it,
+    // owns its own, and reads every field: the take of field 0 cannot run
     // before the call.
     try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(inner).rc_borrowed_params & 1);
-    try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(outer).rc_borrowed_params & 1);
+    try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(outer).rc_borrowed_params & 1);
     try testing.expectEqual(@as(usize, 1), f.countRc(taken, .incref));
 }
 

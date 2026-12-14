@@ -29828,7 +29828,13 @@ node of that graph. A benefit once recorded keeps classifying its positions
 as consuming operands. A recursive component whose own new benefits make a
 further refcounted argument a consuming operand retracts its committed plans
 and solves again; the consuming operands only grow, so this terminates, and a
-non-recursive component solves once.
+non-recursive component solves once. A component's publication can own a
+callee parameter the signature solve borrowed (a total take, a whole forward,
+an exported benefit). The signature solve demands, and so owns, a parameter
+passed itself or through a pure alias to a position its callee owns; before a
+component is solved, that demand is applied again against the final callee
+signatures, to a fixpoint within the component, so its candidates are solved
+under the signatures it keeps.
 Admission of those mandatory owned variants uses the same definition-sensitive
 ownership-place query as complete payload transfers: scalar shell reads and
 uses after an explicit rebind do not retain the argument's old stored units.
@@ -30254,7 +30260,9 @@ again. Sites are solved for struct containers, held views and projected
 containers alike. A tag union's payload view has none. A container nothing
 takes from commits a plan for its sites alone only when it holds its unit in
 every emission: a borrowed parameter would otherwise earn an owned variant
-whose one difference is where a retained unit is released. A fresh struct
+whose one difference is where a retained unit is released. A parameter its
+signature owns holds its unit in every emission, even though its binding
+stays solved borrowed. A fresh struct
 that stores the container whole is a site too, at the field holding it: the
 aggregate owns what it stores, so the field is an owned position, whether
 lowering stores the container itself or an owned binding of it. Low-level

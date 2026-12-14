@@ -3030,6 +3030,48 @@ fn forwardsWholeOnEveryReturn(
     return true;
 }
 
+/// The procedure a parameter belongs to and its position, `ambiguous` when
+/// it is a parameter of several procedures.
+const ParamInfo = struct { proc: u32, position: u16, ambiguous: bool = false };
+
+/// Whether `local` is a parameter of one procedure whose signature owns it.
+fn ownedBySignature(
+    store: *const LirStore,
+    solution: *const arc_solve.Solution,
+    param_info: *const std.AutoHashMapUnmanaged(u32, ParamInfo),
+    local: LIR.LocalId,
+) bool {
+    const info = param_info.get(@backingInt(local)) orelse return false;
+    if (info.ambiguous) return false;
+    const proc: LIR.LirProcSpecId = @fromBackingInt(info.proc);
+    if (GuardedList.at(store.getLocalSpan(store.getProcSpecImmediate(proc).args), info.position) != local) return false;
+    return solution.sigOf(proc).paramMode(info.position) == .owned;
+}
+
+/// Owns the parameters of `requested` that `proc`'s signature borrows,
+/// except one its borrowed return lends and one whose layout holds a hole.
+/// Returns whether any changed.
+fn ownBorrowedParams(
+    store: *const LirStore,
+    layouts: *const layout_mod.Store,
+    solution: *arc_solve.Solution,
+    proc: LIR.LirProcSpecId,
+    requested: arc_sig.ParamMask,
+) bool {
+    const sig = solution.sigOf(proc);
+    var mask = requested & sig.borrowed_params;
+    if (sig.ret_mode == .borrowed) mask &= ~sig.ret_lenders;
+    if (mask == 0) return false;
+    const params = store.getLocalSpan(store.getProcSpecImmediate(proc).args);
+    for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
+        const bit = arc_sig.paramBit(position).?;
+        if ((mask & bit) != 0 and layouts.layoutHoldsHole(store.getLocal(GuardedList.at(params, position)).layout_idx)) mask &= ~bit;
+    }
+    if (mask == 0) return false;
+    solution.ownParams(proc, mask);
+    return true;
+}
+
 /// Whether every forest member among `operands` carries the parameter's
 /// whole unit into the aggregate, which consumes it.
 fn aggregateMovesWhole(
@@ -4244,9 +4286,6 @@ pub fn compute(
     for (proc_values, 0..) |*value, index| value.* = @intCast(index);
     const proc_buckets = try ComponentBuckets.build(scc_allocator, component_count, component_of_proc, proc_values);
 
-    // The procedure a parameter belongs to and its position, `ambiguous`
-    // when it is a parameter of several procedures.
-    const ParamInfo = struct { proc: u32, position: u16, ambiguous: bool = false };
     var param_info = std.AutoHashMapUnmanaged(u32, ParamInfo).empty;
     defer param_info.deinit(gpa);
     for (0..proc_count) |proc_index| {
@@ -4327,6 +4366,30 @@ pub fn compute(
         for (scc_calls) |call_index| {
             const callee = store.getCFStmtImmediate(@fromBackingInt(call_index)).assign_call.proc;
             if (component_of_proc[@backingInt(callee)] == component) recursive = true;
+        }
+        // The signature solve owns a parameter passed whole to a position its
+        // callee owns. A callee owned by this pass after that solve demands
+        // the same of what its callers pass it, so those parameters are owned
+        // before the component's candidates are solved under them.
+        while (true) {
+            var flipped = false;
+            for (scc_calls) |call_index| {
+                const call = store.getCFStmtImmediate(@fromBackingInt(call_index)).assign_call;
+                const callee_sig = solution.sigOf(call.proc);
+                const args = store.getLocalSpan(call.args);
+                for (0..@min(GuardedList.borrowLen(args), arc_sig.tracked_param_count)) |position| {
+                    if (callee_sig.paramMode(position) != .owned) continue;
+                    const arg = @backingInt(GuardedList.at(args, position));
+                    const param = if (analysis.state[arg] == .transparent_alias) analysis.alias_root.get(arg) else arg;
+                    if (!rc_local[param]) continue;
+                    const info = param_info.get(param) orelse continue;
+                    if (info.ambiguous) continue;
+                    const proc: LIR.LirProcSpecId = @fromBackingInt(info.proc);
+                    if (solution.isPinnedProc(proc)) continue;
+                    if (ownBorrowedParams(store, layouts, solution, proc, arc_sig.paramBit(info.position) orelse continue)) flipped = true;
+                }
+            }
+            if (!flipped) break;
         }
         undo.clearRetainingCapacity();
         var solved = false;
@@ -5012,7 +5075,8 @@ pub fn compute(
                 // moves alone only when it holds its unit in every emission:
                 // a borrowed parameter would otherwise gain an owned variant
                 // whose one difference is where a retained unit is released.
-                if (taken_mask == 0 and owned_only) continue;
+                // A parameter its signature owns is owned in every emission.
+                if (taken_mask == 0 and owned_only and !ownedBySignature(store, solution, &param_info, local)) continue;
                 // A parameter whose every stored unit is taken on every
                 // returning path: borrowing it saves no caller any work.
                 if (owned_only and !entry.view and !projected and is_param[candidate_index] and
@@ -5437,18 +5501,9 @@ pub fn compute(
             var mask = component_totals[proc_index];
             component_totals[proc_index] = 0;
             if (solution.isPinnedProc(proc)) continue;
-            const sig = solution.sigOf(proc);
             const spec = store.getProcSpecImmediate(proc);
             if (spec.exported or spec.module_worker) mask |= result.owned_only_param_benefits[proc_index];
-            mask &= sig.borrowed_params;
-            if (sig.ret_mode == .borrowed) mask &= ~sig.ret_lenders;
-            if (mask == 0) continue;
-            const params = store.getLocalSpan(spec.args);
-            for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
-                const bit = arc_sig.paramBit(position).?;
-                if ((mask & bit) != 0 and layouts.layoutHoldsHole(store.getLocal(GuardedList.at(params, position)).layout_idx)) mask &= ~bit;
-            }
-            if (mask != 0) solution.ownParams(proc, mask);
+            _ = ownBorrowedParams(store, layouts, solution, proc, mask);
         }
         read_summary.publishComponent(solution, scc_procs);
     }
