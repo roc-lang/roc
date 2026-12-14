@@ -1298,7 +1298,6 @@ pub fn solveWithOptions(
     @memset(solver.enclosing_join, .none);
 
     try liftReachableStatements(&solver);
-    try computeEnclosingJoins(&solver);
     try resolveJumpIndices(&solver);
     try computePins(&solver, roots);
     try computeSccs(&solver);
@@ -1390,13 +1389,12 @@ pub fn solveWithOptions(
     // Binding solve with the solved signatures: borrowed-return call results
     // become borrow-capable, and returned borrows of borrowed parameters
     // lose their return demand.
-    const borrow_dependents = try borrowDependents(&solver);
-    defer allocator.free(borrow_dependents.starts);
-    defer allocator.free(borrow_dependents.targets);
+    var binding_updates: BindingUpdates = .{};
+    defer binding_updates.deinit(allocator);
     var changed = std.ArrayList(u32).empty;
     defer changed.deinit(allocator);
     try updateDirectCallResultDefs(&solver, &changed);
-    try updateBindings(&solver, &borrow_dependents, &binding, changed.items);
+    try updateBindings(&solver, &binding_updates, &binding, changed.items);
 
     // Merged borrows that a consumer would have to retain are demanded. A
     // demand can flip a parameter to owned, which can leave a borrowed
@@ -1412,15 +1410,15 @@ pub fn solveWithOptions(
             try demandConsumedMergedBorrows(&solver, &binding, &merged_borrows, call_of_target, &changed);
             if (changed.items.len == 0) break;
             try propagateDemands(&solver, &param_graph, &changed);
-            try updateBindings(&solver, &borrow_dependents, &binding, changed.items);
+            try updateBindings(&solver, &binding_updates, &binding, changed.items);
             if (try withdrawUnlentReturns(&solver, &binding)) {
                 changed.clearRetainingCapacity();
                 try updateDirectCallResultDefs(&solver, &changed);
-                try updateBindings(&solver, &borrow_dependents, &binding, changed.items);
+                try updateBindings(&solver, &binding_updates, &binding, changed.items);
             }
         }
     }
-    try demandDeadLenderBorrows(&solver, &borrow_dependents, &binding);
+    try demandDeadLenderBorrows(&solver, &binding_updates, &binding);
     try collectMergeLenders(&solver, &binding);
 
     // Allocation-level cleanup ends at this ownership-transfer boundary.
@@ -2668,46 +2666,68 @@ fn stmtInsideJoin(solver: *const Solver, stmt: u32, join: u32) bool {
     return false;
 }
 
-/// Records the innermost join around each reachable statement on every
-/// path to it. Statements are shared between paths, so a statement can be
-/// reached inside different joins; each distinct innermost join is
-/// recorded once, and the statements after it are visited once per
-/// distinct innermost join reaching them.
-fn computeEnclosingJoins(solver: *Solver) SolveError!void {
-    const allocator = solver.allocator;
-    var reached = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, solver.store.cfStmtCount());
-    defer reached.deinit(allocator);
+/// The walk that records the innermost join around each reachable statement
+/// on every path to it (`Solver.enclosing_join`). Statements are shared
+/// between paths, so a statement can be reached inside different joins; each
+/// distinct innermost join is recorded once, and the statements after it are
+/// visited once per distinct innermost join reaching them.
+const EnclosingJoinWalk = struct {
+    reached: std.bit_set.DynamicBitSetUnmanaged,
+    work: std.ArrayList(Visit) = .empty,
+    successors: std.ArrayList(LIR.CFStmtId) = .empty,
+
     const Visit = struct { stmt: LIR.CFStmtId, enclosing: OptionalU32 };
-    var work = std.ArrayList(Visit).empty;
-    defer work.deinit(allocator);
-    var successors = std.ArrayList(LIR.CFStmtId).empty;
-    defer successors.deinit(allocator);
-    for (0..solver.store.procSpecCount()) |proc_index| {
-        const proc = solver.store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index)))));
-        const body = proc.arcBody() orelse continue;
-        try work.append(allocator, .{ .stmt = body, .enclosing = .none });
-        while (work.pop()) |visit| {
-            const stmt_index = @backingInt(visit.stmt);
-            if (!reached.isSet(stmt_index)) {
-                reached.set(stmt_index);
-                solver.enclosing_join[stmt_index] = visit.enclosing;
-            } else {
-                if (solver.enclosing_join[stmt_index] == visit.enclosing) continue;
-                const entry = try solver.extra_enclosing_joins.getOrPut(allocator, stmt_index);
-                if (!entry.found_existing) entry.value_ptr.* = .empty;
-                if (std.mem.findScalar(OptionalU32, entry.value_ptr.items, visit.enclosing) != null) continue;
-                try entry.value_ptr.append(allocator, visit.enclosing);
-            }
-            const inner: OptionalU32 = if (solver.store.getCFStmtImmediate(visit.stmt).* == .join)
-                .some(stmt_index)
-            else
-                visit.enclosing;
-            successors.clearRetainingCapacity();
-            try body_clone.appendSuccessorsInOrder(solver.store, &successors, visit.stmt, allocator, .{ .switch_edges = .arms_first });
-            for (successors.items) |successor| try work.append(allocator, .{ .stmt = successor, .enclosing = inner });
+
+    fn init(allocator: Allocator, stmt_count: usize) Allocator.Error!EnclosingJoinWalk {
+        return .{ .reached = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, stmt_count) };
+    }
+
+    fn deinit(self: *EnclosingJoinWalk, allocator: Allocator) void {
+        self.reached.deinit(allocator);
+        self.work.deinit(allocator);
+        self.successors.deinit(allocator);
+    }
+
+    /// Records `enclosing` as an innermost join around `stmt`, returning
+    /// whether it was not recorded before.
+    fn note(self: *EnclosingJoinWalk, solver: *Solver, stmt_index: u32, enclosing: OptionalU32) Allocator.Error!bool {
+        if (!self.reached.isSet(stmt_index)) {
+            self.reached.set(stmt_index);
+            solver.enclosing_join[stmt_index] = enclosing;
+            return true;
+        }
+        if (solver.enclosing_join[stmt_index] == enclosing) return false;
+        const entry = try solver.extra_enclosing_joins.getOrPut(solver.allocator, stmt_index);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        if (std.mem.findScalar(OptionalU32, entry.value_ptr.items, enclosing) != null) return false;
+        try entry.value_ptr.append(solver.allocator, enclosing);
+        return true;
+    }
+
+    /// The innermost join around the successors of `stmt` when `enclosing`
+    /// is the innermost join around `stmt`.
+    fn inner(solver: *const Solver, stmt: LIR.CFStmtId, enclosing: OptionalU32) OptionalU32 {
+        return if (solver.store.getCFStmtImmediate(stmt).* == .join) .some(@backingInt(stmt)) else enclosing;
+    }
+
+    /// Records `enclosing`, newly noted around the already walked `stmt`,
+    /// around every statement after it.
+    fn spread(self: *EnclosingJoinWalk, solver: *Solver, stmt: LIR.CFStmtId, enclosing: OptionalU32) SolveError!void {
+        try self.pushSuccessors(solver, stmt, enclosing);
+        while (self.work.pop()) |visit| {
+            if (!try self.note(solver, @backingInt(visit.stmt), visit.enclosing)) continue;
+            try self.pushSuccessors(solver, visit.stmt, visit.enclosing);
         }
     }
-}
+
+    fn pushSuccessors(self: *EnclosingJoinWalk, solver: *Solver, stmt: LIR.CFStmtId, enclosing: OptionalU32) SolveError!void {
+        const allocator = solver.allocator;
+        const successor_enclosing = inner(solver, stmt, enclosing);
+        self.successors.clearRetainingCapacity();
+        try body_clone.appendSuccessorsInOrder(solver.store, &self.successors, stmt, allocator, .{ .switch_edges = .arms_first });
+        for (self.successors.items) |successor| try self.work.append(allocator, .{ .stmt = successor, .enclosing = successor_enclosing });
+    }
+};
 
 /// Solves every local's binding mode and anchors against the current
 /// definitions and demands (design.md "ARC Borrow Inference"). A
@@ -2739,30 +2759,30 @@ fn resolveBindings(solver: *Solver) SolveError!BindingResult {
 fn borrowDependents(solver: *const Solver) SolveError!collections.csr.Csr {
     const allocator = solver.allocator;
     const local_count = solver.domain.arc_to_local.len;
+    const Edge = struct { source: u32, dependent: u32 };
+    var edges = std.ArrayList(Edge).empty;
+    defer edges.deinit(allocator);
+    const Collect = struct {
+        allocator: Allocator,
+        edges: *std.ArrayList(Edge),
+        fn edge(self: @This(), source: u32, dependent: u32) Allocator.Error!void {
+            try self.edges.append(self.allocator, .{ .source = source, .dependent = dependent });
+        }
+    };
+    try visitPossibleBorrows(solver, Collect{ .allocator = allocator, .edges = &edges });
     const starts = try allocator.alloc(u32, local_count + 1);
     errdefer allocator.free(starts);
     @memset(starts, 0);
-    const Count = struct {
-        starts: []u32,
-        fn edge(self: @This(), source: u32, _: u32) void {
-            self.starts[source + 1] += 1;
-        }
-    };
-    try visitPossibleBorrows(solver, Count{ .starts = starts });
+    for (edges.items) |edge| starts[edge.source + 1] += 1;
     for (1..starts.len) |index| starts[index] += starts[index - 1];
     const targets = try allocator.alloc(u32, starts[local_count]);
     errdefer allocator.free(targets);
     // Fill each source's row from its start, advancing `starts[source]` to
     // its end, then shift the starts back.
-    const Fill = struct {
-        starts: []u32,
-        targets: []u32,
-        fn edge(self: @This(), source: u32, dependent: u32) void {
-            self.targets[self.starts[source]] = dependent;
-            self.starts[source] += 1;
-        }
-    };
-    try visitPossibleBorrows(solver, Fill{ .starts = starts, .targets = targets });
+    for (edges.items) |edge| {
+        targets[starts[edge.source]] = edge.dependent;
+        starts[edge.source] += 1;
+    }
     var index = local_count;
     while (index > 0) : (index -= 1) starts[index] = starts[index - 1];
     starts[0] = 0;
@@ -2778,23 +2798,23 @@ fn visitPossibleBorrows(solver: *const Solver, visitor: anytype) Allocator.Error
     for (0..solver.domain.arc_to_local.len) |index| {
         scratch.clearRetainingCapacity();
         try appendDefSources(solver, @intCast(index), &scratch);
-        for (scratch.items) |source| visitor.edge(source, @intCast(index));
+        for (scratch.items) |source| try visitor.edge(source, @intCast(index));
     }
     for (solver.unique_calls.items) |call| {
         const target = solver.domain.indexOf(call.target) orelse continue;
-        visitCallArgs(solver, call, target, visitor);
+        try visitCallArgs(solver, call, target, visitor);
     }
     for (solver.join_defs.items) |def| {
         const call = def.call.get() orelse continue;
-        visitCallArgs(solver, solver.unique_calls.items[call], def.param, visitor);
+        try visitCallArgs(solver, solver.unique_calls.items[call], def.param, visitor);
     }
 }
 
-fn visitCallArgs(solver: *const Solver, call: UniqueCallFact, dependent: u32, visitor: anytype) void {
+fn visitCallArgs(solver: *const Solver, call: UniqueCallFact, dependent: u32, visitor: anytype) Allocator.Error!void {
     const args = solver.store.getLocalSpan(call.args);
     for (0..GuardedList.borrowLen(args)) |position| {
         const arg_index = solver.domain.indexOf(GuardedList.at(args, position)) orelse continue;
-        visitor.edge(arg_index, dependent);
+        try visitor.edge(arg_index, dependent);
     }
 }
 
@@ -2805,14 +2825,15 @@ fn visitCallArgs(solver: *const Solver, call: UniqueCallFact, dependent: u32, vi
 /// solution stands.
 fn updateBindings(
     solver: *Solver,
-    dependents: *const collections.csr.Csr,
+    updates: *BindingUpdates,
     binding: *BindingResult,
     changed: []const u32,
 ) SolveError!void {
     if (changed.len == 0) return;
     const allocator = solver.allocator;
+    const dependents = try updates.prepare(solver);
 
-    var region: BindingRegion = .{};
+    var region: BindingRegion = .{ .slots = updates.slots };
     defer region.deinit(allocator);
     for (changed) |local| try region.add(allocator, local);
     var next: usize = 0;
@@ -2840,21 +2861,49 @@ fn updateBindings(
     }
 }
 
+/// What incremental binding updates read, built by the first update that
+/// re-solves anything: each binding's possible borrowers, and a slot column
+/// that every region borrows and clears when it ends.
+const BindingUpdates = struct {
+    dependents: ?collections.csr.Csr = null,
+    slots: []OptionalU32 = &.{},
+
+    fn deinit(self: *BindingUpdates, allocator: Allocator) void {
+        if (self.dependents) |dependents| {
+            allocator.free(dependents.starts);
+            allocator.free(dependents.targets);
+        }
+        allocator.free(self.slots);
+    }
+
+    fn prepare(self: *BindingUpdates, solver: *const Solver) SolveError!*const collections.csr.Csr {
+        if (self.dependents == null) {
+            const local_count = solver.domain.arc_to_local.len;
+            const slots = try solver.allocator.alloc(OptionalU32, local_count);
+            errdefer solver.allocator.free(slots);
+            @memset(slots, .none);
+            self.dependents = try borrowDependents(solver);
+            self.slots = slots;
+        }
+        return &self.dependents.?;
+    }
+};
+
 /// The bindings an incremental binding solve re-solves, each at its slot.
+/// `slots` holds the slot of each member and none for every other binding.
 const BindingRegion = struct {
     members: std.ArrayList(u32) = .empty,
-    slots: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    slots: []OptionalU32,
 
     fn deinit(self: *BindingRegion, allocator: Allocator) void {
+        for (self.members.items) |local| self.slots[local] = .none;
         self.members.deinit(allocator);
-        self.slots.deinit(allocator);
     }
 
     fn add(self: *BindingRegion, allocator: Allocator, local: u32) Allocator.Error!void {
-        const entry = try self.slots.getOrPut(allocator, local);
-        if (entry.found_existing) return;
-        entry.value_ptr.* = @intCast(self.members.items.len);
+        if (self.slots[local] != .none) return;
         try self.members.append(allocator, local);
+        self.slots[local] = .some(@intCast(self.members.items.len - 1));
     }
 };
 
@@ -2867,7 +2916,7 @@ const SolveAnchors = struct {
 
     fn slotOf(self: *const SolveAnchors, local: u32) ?u32 {
         const region = self.region orelse return local;
-        return region.slots.get(local);
+        return region.slots[local].get();
     }
 
     fn get(self: *const SolveAnchors, local: u32) AnchorSets.Ref {
@@ -3323,11 +3372,17 @@ fn retLenderBit(solver: *const Solver, proc_index: usize, anchor: u32) ?arc_sig.
 /// once. The lists are the producer-authored CFG projected into a stable
 /// per-procedure inventory; pins, call SCCs, binding/signature facts,
 /// visibility, uniqueness, returns, and joins all consume this same lift.
+/// The same walk records each statement's enclosing joins.
 fn liftReachableStatements(solver: *Solver) SolveError!void {
     var seen = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(solver.allocator, solver.store.cfStmtCount());
     defer seen.deinit(solver.allocator);
     var facts_seen = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(solver.allocator, solver.store.cfStmtCount());
     defer facts_seen.deinit(solver.allocator);
+    var joins = try EnclosingJoinWalk.init(solver.allocator, solver.store.cfStmtCount());
+    defer joins.deinit(solver.allocator);
+    // The innermost join around each statement on `solver.stack`.
+    var stack_enclosing = std.ArrayList(OptionalU32).empty;
+    defer stack_enclosing.deinit(solver.allocator);
 
     for (0..solver.store.procSpecCount()) |proc_index| {
         const proc = solver.store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index)))));
@@ -3341,10 +3396,17 @@ fn liftReachableStatements(solver: *Solver) SolveError!void {
         }
         const stmts = &solver.proc_stmts;
         solver.stack.clearRetainingCapacity();
+        stack_enclosing.clearRetainingCapacity();
         try solver.stack.append(solver.allocator, body);
+        try stack_enclosing.append(solver.allocator, .none);
         while (solver.stack.pop()) |current| {
+            const enclosing = stack_enclosing.pop().?;
             const stmt_index = @backingInt(current);
-            if (seen.isSet(stmt_index)) continue;
+            const new_enclosing = try joins.note(solver, stmt_index, enclosing);
+            if (seen.isSet(stmt_index)) {
+                if (new_enclosing) try joins.spread(solver, current, enclosing);
+                continue;
+            }
             seen.set(stmt_index);
             try solver.proc_stmts.append(solver.allocator, current);
             try liftProcStmtFacts(solver, @intCast(proc_index), current);
@@ -3352,7 +3414,9 @@ fn liftReachableStatements(solver: *Solver) SolveError!void {
                 facts_seen.set(stmt_index);
                 try liftSharedStmtFacts(solver, @intCast(proc_index), current);
             }
+            const successors_start = solver.stack.items.len;
             try body_clone.appendSuccessorsInOrder(solver.store, &solver.stack, current, solver.allocator, .{ .switch_edges = .arms_first });
+            try stack_enclosing.appendNTimes(solver.allocator, EnclosingJoinWalk.inner(solver, current, enclosing), solver.stack.items.len - successors_start);
         }
         for (stmts.openRows()) |stmt| seen.unset(@backingInt(stmt));
     }
@@ -4087,7 +4151,7 @@ fn withdrawUnlentReturns(solver: *Solver, binding: *const BindingResult) SolveEr
 /// readers from its lender's place, which can leave another borrow of that
 /// place outliving the rest of it in turn, so the demands are settled to a
 /// fixpoint.
-fn demandDeadLenderBorrows(solver: *Solver, dependents: *const collections.csr.Csr, binding: *BindingResult) SolveError!void {
+fn demandDeadLenderBorrows(solver: *Solver, updates: *BindingUpdates, binding: *BindingResult) SolveError!void {
     if (solver.lender_borrows.items.len == 0) return;
     const allocator = solver.allocator;
     var demanded = std.ArrayList(u32).empty;
@@ -4130,7 +4194,7 @@ fn demandDeadLenderBorrows(solver: *Solver, dependents: *const collections.csr.C
             }
         }
         if (demanded.items.len == 0) return;
-        try updateBindings(solver, dependents, binding, demanded.items);
+        try updateBindings(solver, updates, binding, demanded.items);
     }
 }
 
