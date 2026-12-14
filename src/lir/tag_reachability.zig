@@ -185,19 +185,6 @@ const ValueInfo = struct {
     }
 };
 
-/// A half-open range of a flat list.
-const Range = struct {
-    start: u32,
-    end: u32,
-};
-
-/// A procedure on the call-graph search path, with the position in the flat
-/// callee list of the next callee to search from it.
-const SearchFrame = struct {
-    proc: u32,
-    next_call: u32,
-};
-
 const Pass = struct {
     result: *LirProgram.Result,
     store: *LirStore,
@@ -268,19 +255,19 @@ const Pass = struct {
     }
 
     /// Solves the facts one call-graph component at a time, callees first.
-    /// Tarjan's algorithm discovers the call graph while walking each
+    /// Tarjan's algorithm discovers the call graph while it walks each
     /// procedure's body once, and each component is solved as soon as the
-    /// search closes it. A statement reads the locals of the frame running
-    /// it, the return facts of the procedures it calls, and the locals that
-    /// constructions named by those facts project, so once a component is
-    /// solved nothing outside it can grow facts its procedures read.
+    /// search closes it.
     ///
-    /// A statement that several procedures reach is analyzed with each of
-    /// them. The values a local holds while one procedure runs come only
-    /// from statements that procedure reaches, so a procedure solved before
-    /// another one sharing its statements already has facts covering all of
-    /// its own runs; the switches rewritten afterwards read each local's
-    /// facts as every procedure left them.
+    /// A value a statement sees while a procedure runs comes from a statement
+    /// that procedure reaches, from a callee's return, or from a field of a
+    /// construction one of those made. Solving a component analyzes every
+    /// statement its procedures reach until nothing changes, after all of
+    /// their callees outside it are solved, so its facts cover every value
+    /// its procedures' runs can see. A statement several procedures reach is
+    /// analyzed again with each procedure solved later, which only grows its
+    /// facts; facts that cover the earlier procedure's runs stay sound, and
+    /// the switch rewrite afterwards reads facts covering every procedure.
     fn analyze(self: *Pass) Allocator.Error!void {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
@@ -541,6 +528,19 @@ const Pass = struct {
 const Search = struct {
     const unvisited = std.math.maxInt(u32);
 
+    /// A half-open range of `stmts` or `calls`.
+    const Range = struct {
+        start: u32,
+        end: u32,
+    };
+
+    /// A procedure on the search path, with the position in `calls` of the
+    /// next callee to search from it.
+    const Frame = struct {
+        proc: u32,
+        next_call: u32,
+    };
+
     pass: *Pass,
     scratch: Allocator,
     /// Search order of each procedure, `unvisited` until the search reaches it.
@@ -557,7 +557,7 @@ const Search = struct {
     calls: std.ArrayList(u32) = .empty,
     component_stack: std.ArrayList(u32) = .empty,
     /// The procedures on the search path, each with its next callee.
-    path: std.ArrayList(SearchFrame) = .empty,
+    path: std.ArrayList(Frame) = .empty,
     next_order: u32 = 0,
 
     fn init(pass: *Pass, scratch: Allocator) Allocator.Error!Search {
