@@ -581,12 +581,11 @@ pub const CacheConfig = struct {
     }
 };
 
-/// Statistics tracking for cache operations.
-///
-/// This struct tracks cache performance metrics that can be
-/// displayed with the --verbose flag. A `CacheManager`'s stats are shared
-/// between the coordinator and worker threads, so they are only ever recorded
-/// through the manager's `record*For` methods, which hold its stats mutex.
+/// Per-cache counters of a `CacheManager`'s hits, misses, invalidations and
+/// stores, which tests read. Only compilers that track them (see
+/// `CacheManager.tracks_stats`) keep them. They are shared between the
+/// coordinator and worker threads, so they are only ever recorded through the
+/// manager's `record*For` methods, which hold its stats mutex.
 pub const CacheStats = struct {
     /// Checked-module cache counters. These keep their original meaning: they
     /// count only checked-artifact entries.

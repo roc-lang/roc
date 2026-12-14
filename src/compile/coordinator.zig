@@ -7720,7 +7720,7 @@ pub const Coordinator = struct {
             .canonicalized_cache_hits = self.canonicalized_cache_hits,
             .canonicalized_cache_misses = self.canonicalized_cache_misses,
             .canonicalized_cache_stores = if (self.cache_manager) |manager|
-                @intCast(manager.stats.canonicalized_stores)
+                manager.canonicalized_stores.load(.monotonic)
             else
                 0,
             .modules_compiled = self.modules_compiled,
@@ -11764,9 +11764,11 @@ test "canonicalized module cache hits every module on a second compile and produ
     try std.testing.expect(first.build.canonicalized_cache_misses > 0);
     try std.testing.expect(first.cache.canonicalized_stores > 0);
     try std.testing.expectEqual(@as(u64, 0), first.cache.canonicalized_store_failures);
+    try std.testing.expectEqual(first.cache.canonicalized_stores, first.build.canonicalized_cache_stores);
 
     var second = try compileAppFacts(allocator, cache_dir, app_path);
     defer second.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 0), second.build.canonicalized_cache_stores);
 
     // Every module the first build canonicalized is loaded from the cache the
     // second time, and nothing is canonicalized again.
