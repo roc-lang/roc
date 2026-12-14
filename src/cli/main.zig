@@ -8274,17 +8274,14 @@ fn rocUnbundle(ctx: *CliCtx, args: cli_args.UnbundleArgs) CliMainError!void {
             => return err,
         };
 
-        if (cwd.openDir(ctx.io.std_io, dir_name, .{})) |_| {
+        if (cwd.openDir(ctx.io.std_io, dir_name, .{})) |existing_dir| {
+            existing_dir.close(ctx.io.std_io);
             try stderr.print("Error: Directory {s} already exists\n", .{dir_name});
             had_errors = true;
             continue;
         } else |_| {
             // Directory doesn't exist, proceed
         }
-
-        // Create the output directory
-        var output_dir = try cwd.createDirPathOpen(ctx.io.std_io, dir_name, .{});
-        defer output_dir.close(ctx.io.std_io);
 
         // Open the archive file
         const archive_file = cwd.openFile(ctx.io.std_io, archive_path, .{}) catch |err| {
@@ -8294,6 +8291,18 @@ fn rocUnbundle(ctx: *CliCtx, args: cli_args.UnbundleArgs) CliMainError!void {
         };
         defer archive_file.close(ctx.io.std_io);
 
+        // Extract into a staging directory and rename it into place only once
+        // the archive's hash has been verified, so a rejected archive leaves
+        // nothing behind under the name its hash claims.
+        const staging_dir_path = try compile.package_resolution.packageStagingDirPath(ctx.io.std_io, ctx.arena, dir_name);
+        var staging_dir = try cwd.createDirPathOpen(ctx.io.std_io, staging_dir_path, .{});
+        var staging_dir_open = true;
+        var published = false;
+        defer {
+            if (staging_dir_open) staging_dir.close(ctx.io.std_io);
+            if (!published) cwd.deleteTree(ctx.io.std_io, staging_dir_path) catch {};
+        }
+
         // Unbundle the archive
         var error_ctx: unbundle.ErrorContext = undefined;
         var archive_reader_buffer: [4096]u8 = undefined;
@@ -8301,10 +8310,11 @@ fn rocUnbundle(ctx: *CliCtx, args: cli_args.UnbundleArgs) CliMainError!void {
         unbundle.unbundleFiles(
             ctx.gpa,
             &archive_reader.interface,
-            output_dir,
+            staging_dir,
             ctx.io.std_io,
             basename,
             &error_ctx,
+            .{ .max_expanded_bytes = base.max_bundle_expanded_bytes },
         ) catch |err| {
             switch (err) {
                 error.HashMismatch => {
@@ -8345,6 +8355,15 @@ fn rocUnbundle(ctx: *CliCtx, args: cli_args.UnbundleArgs) CliMainError!void {
             }
             continue; // Skip success message on error
         };
+        staging_dir.close(ctx.io.std_io);
+        staging_dir_open = false;
+
+        cwd.rename(staging_dir_path, cwd, dir_name, ctx.io.std_io) catch |err| {
+            try stderr.print("Error unbundling {s}: {s}\n", .{ archive_path, @errorName(err) });
+            had_errors = true;
+            continue;
+        };
+        published = true;
 
         try stdout.print("Extracted: {s}\n", .{dir_name});
     }
@@ -22196,9 +22215,20 @@ fn onlySourceRejections(reports: []const DrainedReport) bool {
 
 /// Extract a local .tar.zst bundle into the content-addressed package cache
 /// (keyed by the hash in its filename) and return the path to its main.roc.
+///
+/// The cache trusts a hash-named directory holding a main.roc as that
+/// bundle's verified content, so the archive is extracted into a staging
+/// directory and published only once its hash has been verified and its
+/// main.roc found. A rejected archive leaves nothing in the cache.
 fn extractBundleForBump(ctx: *CliCtx, archive_path: []const u8) CliMainError![]const u8 {
     const basename = std.fs.path.basename(archive_path);
     const hash = basename[0 .. basename.len - ".tar.zst".len];
+    if ((try unbundle.validateBase58Hash(hash)) == null) {
+        return ctx.fail(.{ .bump_failed = .{
+            .title = "Cannot Extract Old Bundle",
+            .message = try std.fmt.allocPrint(ctx.arena, "Failed to extract {s}: {s}.", .{ archive_path, @errorName(error.InvalidFilename) }),
+        } });
+    }
 
     const cache_dir_path = compile.build.packagesCacheDir(ctx.coreCtx(), ctx.arena) catch {
         return ctx.fail(.{ .cache_dir_unavailable = .{ .reason = "Could not determine cache directory" } });
@@ -22214,13 +22244,25 @@ fn extractBundleForBump(ctx: *CliCtx, archive_path: []const u8) CliMainError![]c
     };
     if (already_cached) return main_roc_path;
 
-    var output_dir = try std.Io.Dir.cwd().createDirPathOpen(ctx.io.std_io, package_dir_path, .{});
-    defer output_dir.close(ctx.io.std_io);
-
     const archive_file = std.Io.Dir.cwd().openFile(ctx.io.std_io, archive_path, .{}) catch {
         return ctx.fail(.{ .file_not_found = .{ .path = archive_path } });
     };
     defer archive_file.close(ctx.io.std_io);
+
+    ensureCompilerCacheDirExists(ctx.io.std_io, cache_dir_path) catch |make_err| {
+        return ctx.fail(.{ .directory_create_failed = .{ .path = cache_dir_path, .err = make_err } });
+    };
+    compile.package_resolution.sweepStalePackageCacheEntries(ctx.coreCtx(), ctx.arena, cache_dir_path);
+    const staging_dir_path = try compile.package_resolution.packageStagingDirPath(ctx.io.std_io, ctx.arena, package_dir_path);
+    var staging_dir = std.Io.Dir.cwd().createDirPathOpen(ctx.io.std_io, staging_dir_path, .{}) catch |make_err| {
+        return ctx.fail(.{ .directory_create_failed = .{ .path = staging_dir_path, .err = make_err } });
+    };
+    var staging_dir_open = true;
+    var published = false;
+    defer {
+        if (staging_dir_open) staging_dir.close(ctx.io.std_io);
+        if (!published) std.Io.Dir.cwd().deleteTree(ctx.io.std_io, staging_dir_path) catch {};
+    }
 
     var error_ctx: unbundle.ErrorContext = undefined;
     var archive_reader_buffer: [4096]u8 = undefined;
@@ -22228,23 +22270,38 @@ fn extractBundleForBump(ctx: *CliCtx, archive_path: []const u8) CliMainError![]c
     unbundle.unbundleFiles(
         ctx.gpa,
         &archive_reader.interface,
-        output_dir,
+        staging_dir,
         ctx.io.std_io,
         basename,
         &error_ctx,
+        .{ .max_expanded_bytes = base.max_bundle_expanded_bytes },
     ) catch |err| {
         return ctx.fail(.{ .bump_failed = .{
             .title = "Cannot Extract Old Bundle",
             .message = try std.fmt.allocPrint(ctx.arena, "Failed to extract {s}: {s}.", .{ archive_path, @errorName(err) }),
         } });
     };
+    staging_dir.close(ctx.io.std_io);
+    staging_dir_open = false;
 
-    std.Io.Dir.cwd().access(ctx.io.std_io, main_roc_path, .{}) catch {
+    const staged_main_roc_path = try std.fs.path.join(ctx.arena, &.{ staging_dir_path, "main.roc" });
+    std.Io.Dir.cwd().access(ctx.io.std_io, staged_main_roc_path, .{}) catch {
         return ctx.fail(.{ .bump_failed = .{
             .title = "Cannot Extract Old Bundle",
             .message = try std.fmt.allocPrint(ctx.arena, "The bundle {s} does not contain a main.roc at its root.", .{archive_path}),
         } });
     };
+
+    // Whether this process or a concurrent one fills the slot, its content is
+    // this bundle's, so either way main_roc_path is ready.
+    _ = compile.package_resolution.publishStagedPackage(ctx.coreCtx(), ctx.arena, staging_dir_path, package_dir_path, main_roc_path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // The CLI's CoreCtx renames through `std.Io.Dir`, whose errors it
+        // passes through unchanged.
+        error.IoError => base.invariant("CLI CoreCtx rename reported a non-std error", .{}),
+        else => |rename_err| return ctx.fail(.{ .directory_create_failed = .{ .path = package_dir_path, .err = rename_err } }),
+    };
+    published = true;
     return main_roc_path;
 }
 

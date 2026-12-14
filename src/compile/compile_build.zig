@@ -63,6 +63,7 @@ const CacheManager = @import("cache_manager.zig").CacheManager;
 const package_source = @import("package_source.zig");
 const compiler_platforms = @import("compiler_platforms.zig");
 const package_resolution = @import("package_resolution.zig");
+const cache_config = @import("cache_config.zig");
 const package_identity = @import("package_identity.zig");
 const watch_inputs = @import("watch_inputs.zig");
 const module_discovery = @import("module_discovery.zig");
@@ -145,28 +146,21 @@ fn freeConstSlice(gpa: Allocator, s: []const u8) void {
 /// - Linux/macOS: ~/.cache/roc/packages/ (respects XDG_CACHE_HOME if set)
 /// - Windows: %LOCALAPPDATA%\roc\packages\
 pub fn packagesCacheDir(fs: CoreCtx, allocator: Allocator) error{ OutOfMemory, NoCacheDir }![]const u8 {
-    if (try optionalEnvVar(fs, allocator, "XDG_CACHE_HOME")) |xdg_cache| {
+    if (try cache_config.nonEmptyEnvVar(fs, allocator, "XDG_CACHE_HOME")) |xdg_cache| {
         defer allocator.free(xdg_cache);
         return std.fs.path.join(allocator, &.{ xdg_cache, "roc", "packages" });
     }
     if (comptime builtin.os.tag == .windows) {
-        if (try optionalEnvVar(fs, allocator, "LOCALAPPDATA")) |local_app_data| {
+        if (try cache_config.nonEmptyEnvVar(fs, allocator, "LOCALAPPDATA")) |local_app_data| {
             defer allocator.free(local_app_data);
             return std.fs.path.join(allocator, &.{ local_app_data, "roc", "packages" });
         }
     }
-    if (try optionalEnvVar(fs, allocator, "HOME")) |home| {
+    if (try cache_config.nonEmptyEnvVar(fs, allocator, "HOME")) |home| {
         defer allocator.free(home);
         return std.fs.path.join(allocator, &.{ home, ".cache", "roc", "packages" });
     }
     return error.NoCacheDir;
-}
-
-fn optionalEnvVar(fs: CoreCtx, allocator: Allocator, key: []const u8) Allocator.Error!?[]const u8 {
-    return fs.getEnvVar(key, allocator) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.EnvironmentVariableMissing => null,
-    };
 }
 
 // Rooted path + normalization helper
@@ -4773,4 +4767,21 @@ test "findModuleByQualifiedNameInPackage strictly preserves shorthand identity a
     coord.app_package_name = "app";
     const null_pkg_res = env.findModuleByQualifiedNameInPackage(null, "dep.RealModule");
     try std.testing.expect(null_pkg_res == null);
+}
+
+/// Environment for the empty-variable cache tests: every cache variable is
+/// set but empty, except HOME.
+fn emptyCacheEnvVar(_: ?*anyopaque, _: std.Io, key: []const u8, allocator: Allocator) CoreCtx.GetEnvVarError![]u8 {
+    if (std.mem.eql(u8, key, "HOME")) return allocator.dupe(u8, "/home/user");
+    return allocator.dupe(u8, "");
+}
+
+test "packagesCacheDir treats empty environment variables as unset" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = CoreCtx.testing(std.testing.allocator, arena.allocator());
+    ctx.vtable.getEnvVar = &emptyCacheEnvVar;
+    const dir = try packagesCacheDir(ctx, arena.allocator());
+    try std.testing.expectEqualStrings("/home/user/.cache/roc/packages", dir);
 }
