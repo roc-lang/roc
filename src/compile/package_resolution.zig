@@ -5089,7 +5089,7 @@ test "bundle links - rejected archives leave warm cache slots unchanged and no s
     defer harness.deinit();
     const io = std.testing.io;
 
-    const victim_hash = "11111111111111111111111111111111";
+    const victim_hash = "21111111111111111111111111111111";
     const victim_url = "https://example.com/victim/" ++ victim_hash ++ ".tar.zst";
     try harness.tmp.dir.createDir(io, victim_hash, .default_dir);
     try harness.tmp.dir.writeFile(io, .{ .sub_path = victim_hash ++ "/main.roc", .data = StubDownload.main_roc });
@@ -5545,7 +5545,7 @@ test "a download sweeps sidecars left in the old JSON format" {
 
     // Sidecars older compilers wrote for this package and for another one.
     const own_json = CacheTestHarness.hash ++ Sidecar.json_file_suffix;
-    const other_json = "11111111111111111111111111111111" ++ Sidecar.json_file_suffix;
+    const other_json = "21111111111111111111111111111111" ++ Sidecar.json_file_suffix;
     try harness.tmp.dir.writeFile(std.testing.io, .{ .sub_path = own_json, .data = "{\"format\":4}" });
     try harness.tmp.dir.writeFile(std.testing.io, .{ .sub_path = other_json, .data = "{\"format\":4}" });
 
