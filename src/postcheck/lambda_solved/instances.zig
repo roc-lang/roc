@@ -1404,7 +1404,6 @@ const Discovery = struct {
         }
     }
 
-
     /// The class of `occ` among the instances under `root`, a decision of
     /// one `occurrenceKey`: the instance it equals, or a new instance
     /// appended to `reps`. A leaf's instances are compared in turn; when
