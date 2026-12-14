@@ -455,6 +455,7 @@ pub const Solution = struct {
     /// borrow depends on several. Emission keeps each of them live until the
     /// local's last use, as it does the leader.
     pub fn extraAnchorsOf(self: *const Solution, local: LIR.LocalId) []const LIR.LocalId {
+        if (self.extra_anchors.count() == 0) return &.{};
         const range = self.extra_anchors.get(@backingInt(local)) orelse return &.{};
         return self.extra_anchor_items[range.start..][0..range.len];
     }
@@ -2518,6 +2519,7 @@ const BindingResult = struct {
     }
 
     fn extrasOf(self: *const BindingResult, local: u32) []const u32 {
+        if (self.extras.count() == 0) return &.{};
         const range = self.extras.get(local) orelse return &.{};
         return self.extra_items.items[range.start..][0..range.len];
     }

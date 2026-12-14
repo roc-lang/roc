@@ -6255,23 +6255,22 @@ const Inserter = struct {
         next: LIR.CFStmtId,
         collected: ?*std.ArrayList(ReleaseDecision),
     ) ResourceError!void {
-        // Join parameters carry their unit into the join body, whose release
-        // statements are not visible to use scans. A borrowed one carries no
-        // unit: its anchors die like any borrow's.
-        if (self.solution.isJoinParam(local) and !self.isBindingBorrowed(local)) return;
         // A borrowed operand's lifetime event belongs to its anchors: each
         // dies when no member of its group has a later use.
-        try self.noteAnchorDeathIfUnused(owned, self.solution.leaderOf(local), next, collected);
+        try self.noteAnchorDeathIfUnused(owned, local, self.solution.leaderOf(local), next, collected);
         // Only a borrowed binding has anchors beyond its leader.
         if (!self.solution.isBorrowed(local)) return;
         for (self.solution.extraAnchorsOf(local)) |anchor| {
-            try self.noteAnchorDeathIfUnused(owned, anchor, next, collected);
+            try self.noteAnchorDeathIfUnused(owned, local, anchor, next, collected);
         }
     }
 
-    fn noteAnchorDeathIfUnused(
+    /// Releases `owner`, an anchor of `local`, when it is still owned and
+    /// no member of its group has a later use.
+    inline fn noteAnchorDeathIfUnused(
         self: *Inserter,
         owned: *OwnedSet,
+        local: LIR.LocalId,
         owner: LIR.LocalId,
         next: LIR.CFStmtId,
         collected: ?*std.ArrayList(ReleaseDecision),
@@ -6280,6 +6279,10 @@ const Inserter = struct {
         const entry = owned.entryAt(bit);
         if (!entry.present) return;
         if (self.solution.isJoinParam(owner)) return;
+        // Join parameters carry their unit into the join body, whose release
+        // statements are not visible to use scans. A borrowed one carries no
+        // unit: its anchors die like any borrow's.
+        if (self.solution.isJoinParam(local) and !self.isBindingBorrowed(local)) return;
         const used = try self.groupUsedInPath(next, owner);
         if (used) {
             return;
