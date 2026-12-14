@@ -15,6 +15,12 @@
 //! `main` on the host, so its arm32 object would only print a stored value.
 //! An expression's procedures are compiled for arm32 and run there.
 //!
+//! Roc source cannot name `u128_mul_high`, the high 128 bits of a 256-bit
+//! product, so the multiply-high cases are LIR procedures built by hand, as
+//! the backend receives them: two U128 literals, their multiply-high, and its
+//! `Str`. Their expected text is the product's high half, worked out on the
+//! host in 256 bits.
+//!
 //! It also runs the executable the arm32 link smoke tool linked
 //! (ci/arm32_link_smoke.zig), whatever the filter, and compares what it
 //! prints with the smoke's `expected_stdout`.
@@ -36,6 +42,8 @@ const Io = std.Io;
 const eval = @import("eval");
 const backend = @import("backend");
 const base = @import("base");
+const layout = @import("layout");
+const lir = @import("lir");
 
 const link_smoke = @import("arm32_link_smoke");
 
@@ -338,6 +346,25 @@ const cases = [_]Case{
     },
 };
 
+/// Operand pairs for `u128_mul_high`: the extremes, where every UMAAL in the
+/// product is at its 64-bit limit or adds nothing, single words, and mixed
+/// values.
+const mul_high_cases = [_][2]u128{
+    .{ std.math.maxInt(u128), std.math.maxInt(u128) },
+    .{ 1 << 127, 1 << 127 },
+    .{ 1 << 127, std.math.maxInt(u128) },
+    .{ std.math.maxInt(u127), std.math.maxInt(u128) },
+    .{ 0, std.math.maxInt(u128) },
+    .{ 1, std.math.maxInt(u128) },
+    .{ 1, 1 },
+    .{ 0xFFFF_FFFF, std.math.maxInt(u128) },
+    .{ 0xFFFF_FFFF << 96, 0xFFFF_FFFF << 96 },
+    .{ 1 << 32, 1 << 96 },
+    .{ 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210, 0xDEAD_BEEF_0000_0001_FFFF_FFFF_8000_0000 },
+    .{ 0xFFFF_FFFF_0000_0000_FFFF_FFFF_0000_0000, 0x0000_0000_FFFF_FFFF_0000_0000_FFFF_FFFF },
+    .{ 0x8000_0000_8000_0000_8000_0000_8000_0001, 0x7FFF_FFFF_7FFF_FFFF_7FFF_FFFF_7FFF_FFFF },
+};
+
 /// The C host: the allocator and failure functions the builtins call, and a
 /// `main` that calls the case and prints the `Str` it returns. The allocator
 /// puts a guard page right after each block of 64 KiB or more, so a read
@@ -536,6 +563,15 @@ fn run(gpa: Allocator, io: Io, init: std.process.Init, report: Report) !void {
             };
         }
     }
+    for (mul_high_cases, 0..) |operands, index| {
+        const label = try std.fmt.allocPrint(gpa, "u128_mul_high 0x{x} 0x{x}", .{ operands[0], operands[1] });
+        if (filter) |wanted| if (std.mem.find(u8, label, wanted) == null) continue;
+        ran += 1;
+        runMulHighCase(gpa, io, paths, label, operands, index, report) catch |err| switch (err) {
+            error.Reported => failed += 1,
+            else => return err,
+        };
+    }
     if (failed != 0) return report.fail("arm32 linked tests: {d} of {d} failed", .{ failed, ran });
     try report.writer.print("arm32 linked tests: {d} passed\n", .{ran});
 }
@@ -568,9 +604,24 @@ fn runCase(gpa: Allocator, io: Io, paths: Paths, case: Case, index: usize, strat
         else => return report.fail("FAIL {s}: compiling failed: {s}", .{ label, @errorName(err) }),
     };
 
+    const stem = try std.fmt.allocPrint(gpa, "case{d}-{t}", .{ index, strategy });
+    return linkAndRun(gpa, io, paths, label, stem, object, case.expected, report);
+}
+
+fn runMulHighCase(gpa: Allocator, io: Io, paths: Paths, label: []const u8, operands: [2]u128, index: usize, report: Report) !void {
+    const object = compileMulHighCase(gpa, operands) catch |err| return report.fail("FAIL {s}: compiling failed: {s}", .{ label, @errorName(err) });
+    const high: u128 = @truncate(std.math.mulWide(u128, operands[0], operands[1]) >> 128);
+    const expected = try std.fmt.allocPrint(gpa, "{d}", .{high});
+    const stem = try std.fmt.allocPrint(gpa, "mul-high{d}", .{index});
+    return linkAndRun(gpa, io, paths, label, stem, object, expected, report);
+}
+
+/// Link `object` with the host, run it under qemu, and compare what it prints
+/// with `expected`.
+fn linkAndRun(gpa: Allocator, io: Io, paths: Paths, label: []const u8, stem: []const u8, object: []const u8, expected: []const u8, report: Report) !void {
     const cwd = Io.Dir.cwd();
-    const obj_path = try std.fmt.allocPrint(gpa, "{s}/case{d}-{t}.o", .{ paths.work_dir, index, strategy });
-    const exe_path = try std.fmt.allocPrint(gpa, "{s}/case{d}-{t}", .{ paths.work_dir, index, strategy });
+    const obj_path = try std.fmt.allocPrint(gpa, "{s}/{s}.o", .{ paths.work_dir, stem });
+    const exe_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ paths.work_dir, stem });
     try cwd.writeFile(io, .{ .sub_path = obj_path, .data = object });
 
     const link = try std.process.run(gpa, io, .{
@@ -584,8 +635,8 @@ fn runCase(gpa: Allocator, io: Io, paths: Paths, case: Case, index: usize, strat
     if (result.term != .exited or result.term.exited != 0) {
         return report.fail("FAIL {s}: the program ended with {any}:\n{s}", .{ label, result.term, result.stderr });
     }
-    if (!std.mem.eql(u8, result.stdout, case.expected)) {
-        return report.fail("FAIL {s}:\n  expected: {s}\n  printed:  {s}", .{ label, case.expected, result.stdout });
+    if (!std.mem.eql(u8, result.stdout, expected)) {
+        return report.fail("FAIL {s}:\n  expected: {s}\n  printed:  {s}", .{ label, expected, result.stdout });
     }
 }
 
@@ -612,6 +663,46 @@ fn compileCase(gpa: Allocator, io: Io, case: Case, strategy: base.Specialization
         &.{.{ .symbol_name = "roc_linked_case", .proc = main_proc, .arg_layouts = &.{}, .ret_layout = spec.ret_layout }},
         view.static_data,
         view.store.getProcSpecs(),
+        .arm32musl,
+    );
+    defer result.deinit();
+    return try gpa.dupe(u8, result.object_bytes);
+}
+
+/// An arm32 object whose global `roc_linked_case` returns the `Str` of
+/// `u128_mul_high` of the two operands, written as U128 literals.
+fn compileMulHighCase(gpa: Allocator, operands: [2]u128) ![]const u8 {
+    var store = lir.LirStore.init(gpa);
+    defer store.deinit();
+    var layouts = try layout.Store.init(gpa, .u32);
+    defer layouts.deinit();
+    const lhs = try store.addLocal(.{ .layout_idx = .u128 });
+    const rhs = try store.addLocal(.{ .layout_idx = .u128 });
+    const high = try store.addLocal(.{ .layout_idx = .u128 });
+    const text = try store.addLocal(.{ .layout_idx = .str });
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = text } }, .test_fixture);
+    const to_str = try store.addLowLevelStmt(text, .u128_to_str, &.{high}, ret, .test_fixture);
+    var body = try store.addLowLevelStmt(high, .u128_mul_high, &.{ lhs, rhs }, to_str, .test_fixture);
+    for ([_]lir.LIR.LocalId{ rhs, lhs }, [_]u128{ operands[1], operands[0] }) |local, value| {
+        const literal = try store.addStmtRow(lir.LIR.I128Literal, .{ .value = @bitCast(value), .layout_idx = .u128 });
+        body = try store.addCFStmt(.{ .assign_literal = .{ .target = local, .value = .{ .i128_literal = literal }, .next = body } }, .test_fixture);
+    }
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.ProcIdentity.forTest(0),
+        .args = .empty(),
+        .frame_locals = try store.addLocalSpan(&.{ lhs, rhs, high, text }),
+        .body = .some(body),
+        .ret_layout = .str,
+    }, .none);
+
+    var compiler = backend.ObjectFileCompiler.init(gpa);
+    var result = try compiler.compileToObjectFile(
+        &store,
+        &layouts,
+        &.{.{ .symbol_name = "roc_linked_case", .proc = proc, .arg_layouts = &.{}, .ret_layout = .str }},
+        &.{},
+        store.getProcSpecs(),
         .arm32musl,
     );
     defer result.deinit();
