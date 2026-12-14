@@ -1372,7 +1372,7 @@ const Discovery = struct {
     /// Checks `classes` against comparing each of `occs` with every instance
     /// of its `occurrenceKey` found before it and taking the first equal
     /// one, which the decision tree must agree with exactly. The comparisons
-    /// it makes leave nothing behind.
+    /// it makes leave no merges and no counts behind.
     fn expectFullScanClasses(self: *Discovery, group: u32, occs: []const Occ, classes: []const u32) Allocator.Error!void {
         if (occs.len < 2) return;
         const t = self.table();
