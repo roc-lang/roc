@@ -4164,6 +4164,7 @@ Builtin :: [].{
 		## repeatedly cycles through a nonempty list's items.
 		## ```roc
 		## expect [1, 2].cycle().take_first(4).collect() == [1, 2, 1, 2]
+		## expect [].cycle().collect() == []
 		## ```
 		cycle : List(item) -> Iter(item)
 		cycle = |list| {
