@@ -1780,6 +1780,9 @@ const MemoEntry = struct {
     digest: u64,
 };
 
+const ScalarFact = struct { value: u32, from_variant: bool };
+const ScalarFacts = collections.DenseMapUnmanaged(LIR.LocalId, ScalarFact);
+
 const WorkItem = union(enum) {
     segment: Segment,
     join_body: JoinWalk,
@@ -1944,6 +1947,10 @@ const RegionEdge = struct { region: u32, parent: u32 };
 const Segment = struct {
     cursor: LIR.CFStmtId,
     state: State,
+    /// Scalar facts of the path that reached this segment. A branch continues
+    /// its path, so a fact proven before the branch, like a literal read by a
+    /// comparison inside an arm, still holds in each arm.
+    scalars: ScalarFacts = .empty,
     /// Join whose body walk produced this segment, for diagnostics.
     origin_join: ?LIR.JoinPointId = null,
     /// Walk this segment belongs to.
@@ -2061,7 +2068,7 @@ const Certifier = struct {
     /// Exact scalar facts within one straight-line segment. Equality of a
     /// tag's known discriminant with a numeric literal is a tag test just
     /// like switching on the discriminant itself.
-    segment_scalars: collections.DenseMapUnmanaged(LIR.LocalId, ScalarFact) = .empty,
+    segment_scalars: ScalarFacts = .empty,
     /// Bound positions the join's body never reads that are nonetheless
     /// relevant to one summary: each is the only carrier of a container in a
     /// relevant value's payload chain.
@@ -5467,6 +5474,8 @@ const Certifier = struct {
                     .segment => |segment| {
                         var owned_state = segment.state;
                         owned_state.deinit();
+                        var owned_scalars = segment.scalars;
+                        owned_scalars.deinit(self.allocator);
                     },
                     .join_body, .replay => {},
                 }
@@ -5792,8 +5801,6 @@ const Certifier = struct {
         try self.processJump(work, arrival.walk, &merged, frame_record.target);
     }
 
-    const ScalarFact = struct { value: u32, from_variant: bool };
-
     fn scalarResult(self: *Certifier, state: *const State, stmt: LIR.CFStmt) ?ScalarFact {
         return switch (stmt) {
             .assign_literal => |s| if (s.value == .i64_literal)
@@ -5824,10 +5831,19 @@ const Certifier = struct {
         };
     }
 
+    /// Queues one arm of a branch in `segment`'s walk, carrying the scalar
+    /// facts its path has proven so far.
+    fn appendBranch(self: *Certifier, work: *WorkQueue, segment: Segment, cursor: LIR.CFStmtId, state: State) Allocator.Error!void {
+        var scalars = try self.segment_scalars.clone(self.allocator);
+        errdefer scalars.deinit(self.allocator);
+        try work.append(self.allocator, .{ .segment = .{ .cursor = cursor, .state = state, .scalars = scalars, .origin_join = segment.origin_join, .walk = segment.walk } });
+    }
+
     fn runSegment(self: *Certifier, work: *WorkQueue, segment: Segment) CertifyError!void {
         var state = segment.state;
         defer state.deinit();
-        self.segment_scalars.clearRetainingCapacity();
+        self.segment_scalars.deinit(self.allocator);
+        self.segment_scalars = segment.scalars;
         var cursor = segment.cursor;
         self.current_origin_join = segment.origin_join;
         while (true) {
@@ -6161,7 +6177,7 @@ const Certifier = struct {
                                 try self.restoreCallOutcome(&branch_state, result, mask);
                             }
                         }
-                        try work.append(self.allocator, .{ .segment = .{ .cursor = branch.body, .state = branch_state, .origin_join = segment.origin_join, .walk = segment.walk } });
+                        try self.appendBranch(work, segment, branch.body, branch_state);
                     }
                     if (!known_is_listed) {
                         var default_state = try state.clone();
@@ -6178,7 +6194,7 @@ const Certifier = struct {
                                 try self.restoreCallOutcome(&default_state, result, mask);
                             }
                         }
-                        try work.append(self.allocator, .{ .segment = .{ .cursor = switch_stmt.default_branch, .state = default_state, .origin_join = segment.origin_join, .walk = segment.walk } });
+                        try self.appendBranch(work, segment, switch_stmt.default_branch, default_state);
                     }
                     return;
                 },
@@ -6208,7 +6224,7 @@ const Certifier = struct {
                                 errdefer initialized_state.deinit();
                                 try initialized_state.markDefinitelyInitialized(payload_value);
                                 if (payload_dense) |index| try initialized_state.setMaybeUninitializedUnresolved(index, false);
-                                try work.append(self.allocator, .{ .segment = .{ .cursor = switch_stmt.initialized_branch, .state = initialized_state, .origin_join = segment.origin_join, .walk = segment.walk } });
+                                try self.appendBranch(work, segment, switch_stmt.initialized_branch, initialized_state);
 
                                 var uninitialized_state = try state.clone();
                                 errdefer uninitialized_state.deinit();
@@ -6216,7 +6232,7 @@ const Certifier = struct {
                                 if (units > 0) try uninitialized_state.addBalance(payload_value, -units);
                                 try uninitialized_state.bindValue(switch_stmt.payload, no_value);
                                 if (payload_dense) |index| try uninitialized_state.setMaybeUninitializedUnresolved(index, false);
-                                try work.append(self.allocator, .{ .segment = .{ .cursor = switch_stmt.uninitialized_branch, .state = uninitialized_state, .origin_join = segment.origin_join, .walk = segment.walk } });
+                                try self.appendBranch(work, segment, switch_stmt.uninitialized_branch, uninitialized_state);
                                 return;
                             }
                         }
@@ -6229,15 +6245,15 @@ const Certifier = struct {
                         var branch_state = try state.clone();
                         errdefer branch_state.deinit();
                         if (payload_dense) |index| try branch_state.setMaybeUninitializedUnresolved(index, false);
-                        try work.append(self.allocator, .{ .segment = .{ .cursor = target, .state = branch_state, .origin_join = segment.origin_join, .walk = segment.walk } });
+                        try self.appendBranch(work, segment, target, branch_state);
                         return;
                     }
                     var initialized_state = try state.clone();
                     errdefer initialized_state.deinit();
-                    try work.append(self.allocator, .{ .segment = .{ .cursor = switch_stmt.initialized_branch, .state = initialized_state, .origin_join = segment.origin_join, .walk = segment.walk } });
+                    try self.appendBranch(work, segment, switch_stmt.initialized_branch, initialized_state);
                     var uninitialized_state = try state.clone();
                     errdefer uninitialized_state.deinit();
-                    try work.append(self.allocator, .{ .segment = .{ .cursor = switch_stmt.uninitialized_branch, .state = uninitialized_state, .origin_join = segment.origin_join, .walk = segment.walk } });
+                    try self.appendBranch(work, segment, switch_stmt.uninitialized_branch, uninitialized_state);
                     return;
                 },
                 .str_match => |str_match_stmt| {
@@ -6255,11 +6271,11 @@ const Certifier = struct {
                             },
                         }
                     }
-                    try work.append(self.allocator, .{ .segment = .{ .cursor = str_match_stmt.on_match, .state = match_state, .origin_join = segment.origin_join, .walk = segment.walk } });
+                    try self.appendBranch(work, segment, str_match_stmt.on_match, match_state);
 
                     var miss_state = try state.clone();
                     errdefer miss_state.deinit();
-                    try work.append(self.allocator, .{ .segment = .{ .cursor = str_match_stmt.on_miss, .state = miss_state, .origin_join = segment.origin_join, .walk = segment.walk } });
+                    try self.appendBranch(work, segment, str_match_stmt.on_miss, miss_state);
                     return;
                 },
                 .str_match_set => |str_match_set| {
@@ -6279,12 +6295,12 @@ const Certifier = struct {
                                 },
                             }
                         }
-                        try work.append(self.allocator, .{ .segment = .{ .cursor = arm.on_match, .state = match_state, .origin_join = segment.origin_join, .walk = segment.walk } });
+                        try self.appendBranch(work, segment, arm.on_match, match_state);
                     }
 
                     var miss_state = try state.clone();
                     errdefer miss_state.deinit();
-                    try work.append(self.allocator, .{ .segment = .{ .cursor = str_match_set.on_miss, .state = miss_state, .origin_join = segment.origin_join, .walk = segment.walk } });
+                    try self.appendBranch(work, segment, str_match_set.on_miss, miss_state);
                     return;
                 },
                 .join => |join_stmt| {
@@ -11910,6 +11926,56 @@ test "certify a discriminant equality prunes only the infeasible Boolean arm" {
             .next = read,
         } }, .test_fixture);
         _ = try f.addProc(&.{payload}, body, .i64);
+        if (discriminant == 0) try testing.expectError(error.Certification, f.certify()) else try f.certify();
+    }
+}
+
+test "issue 13720 certify a discriminant equality inside a branch arm sees a literal defined before the branch" {
+    for ([_]u32{ 0, 1 }) |discriminant| {
+        var f = try CertifyTest.init(testing.allocator);
+        defer f.deinit();
+        const layout = try f.layouts.putTagUnion(&.{ .str, .str });
+        const tag = try f.local(layout);
+        const payload = try f.local(.str);
+        const flag = try f.local(.bool);
+        const disc = try f.local(.u8);
+        const zero = try f.local(.u8);
+        const eq = try f.local(.bool);
+        const result = try f.local(.i64);
+        // The arm for a true comparison leaks `tag`, so certification
+        // succeeds only when the comparison prunes that arm.
+        const leak = try f.assignI64(result, try f.ret(result));
+        const choose = try f.store.addCFStmt(.{ .switch_stmt = .{
+            .cond = eq,
+            .branches = try f.store.addCFSwitchBranches(&.{.{ .value = 1, .body = leak }}),
+            .default_branch = try f.decrefStmt(tag, layout, try f.assignI64(result, try f.ret(result))),
+        } }, .test_fixture);
+        const compare = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = eq,
+            .op = .num_is_eq,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.num_is_eq.rcEffect()),
+            .args = try f.store.addLocalSpan(&.{ disc, zero }),
+            .next = choose,
+        } }, .test_fixture);
+        const read = try f.store.addCFStmt(.{ .assign_ref = .{ .target = disc, .op = .discriminant(tag), .next = compare } }, .test_fixture);
+        const branch = try f.store.addCFStmt(.{ .switch_stmt = .{
+            .cond = flag,
+            .branches = try f.store.addCFSwitchBranches(&.{.{ .value = 1, .body = read }}),
+            .default_branch = try f.decrefStmt(tag, layout, try f.assignI64(result, try f.ret(result))),
+        } }, .test_fixture);
+        const constant = try f.store.addCFStmt(.{ .assign_literal = .{
+            .target = zero,
+            .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u8 } },
+            .next = branch,
+        } }, .test_fixture);
+        const body = try f.store.addCFStmt(.{ .assign_tag = .{
+            .target = tag,
+            .variant_index = discriminant,
+            .discriminant = discriminant,
+            .payload = payload,
+            .next = constant,
+        } }, .test_fixture);
+        _ = try f.addProc(&.{ payload, flag }, body, .i64);
         if (discriminant == 0) try testing.expectError(error.Certification, f.certify()) else try f.certify();
     }
 }
