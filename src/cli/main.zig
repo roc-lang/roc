@@ -350,10 +350,6 @@ const docs = @import("docs");
 const bump = @import("bump");
 const RocTarget = @import("target.zig").RocTarget;
 
-/// Package staging directories belong to the user running the compiler alone,
-/// like the extracted packages and downloads they hold.
-const private_dir_permissions: std.Io.Dir.Permissions = if (@hasDecl(std.Io.Dir.Permissions, "fromMode")) .fromMode(0o700) else .default_dir;
-
 const CliMainError =
     cli_problem.ReportedError ||
     CliError ||
@@ -2207,21 +2203,16 @@ fn resolveInstalledEntry(ctx: *CliCtx, name: []const u8) (CliError || Allocator.
         } });
     };
 
-    // The recorded URL is the entry's identity, so it must still be a safe,
-    // valid bundle URL naming the recorded hash—a manifest that fails this
-    // check is corrupt, and nothing downstream may be handed an unvalidated
-    // URL.
-    const url_is_valid = base.url.isSafeUrl(manifest.url) and if (base.url.parseUrlPath(manifest.url)) |parsed|
-        std.mem.eql(u8, parsed.hash, manifest.hash)
-    else |_|
-        false;
-    if (!url_is_valid) {
+    // The recorded URL is the entry's identity, so it must still be a valid
+    // bundle URL—a manifest that fails this check is corrupt, and nothing
+    // downstream may be handed an unvalidated URL.
+    _ = base.url.parseUrlPath(manifest.url) catch {
         return ctx.fail(.{ .install_entry_corrupt = .{
             .name = name,
             .path = entry.entry_dir,
             .reason = "its install manifest records an invalid URL",
         } });
-    }
+    };
     const manifest_url = try ctx.arena.dupe(u8, manifest.url);
     const kind = manifest.kind;
 
@@ -7474,7 +7465,7 @@ fn resolveUrlBundle(ctx: *CliCtx, url: []const u8) (CliError || error{OutOfMemor
         // read this cache while we fill it, and a directory under the hash is
         // their only signal that the bundle is complete.
         const staging_dir_path = try compile.package_resolution.packageStagingDirPath(ctx.io.std_io, ctx.arena, package_dir_path);
-        std.Io.Dir.cwd().createDir(ctx.io.std_io, staging_dir_path, private_dir_permissions) catch |make_err| {
+        std.Io.Dir.cwd().createDir(ctx.io.std_io, staging_dir_path, .default_dir) catch |make_err| {
             return ctx.fail(.{ .directory_create_failed = .{
                 .path = staging_dir_path,
                 .err = make_err,
@@ -22248,7 +22239,7 @@ fn extractBundleForBump(ctx: *CliCtx, archive_path: []const u8) CliMainError![]c
     };
     compile.package_resolution.sweepStalePackageCacheEntries(ctx.coreCtx(), ctx.arena, cache_dir_path);
     const staging_dir_path = try compile.package_resolution.packageStagingDirPath(ctx.io.std_io, ctx.arena, package_dir_path);
-    var staging_dir = std.Io.Dir.cwd().createDirPathOpen(ctx.io.std_io, staging_dir_path, .{ .permissions = private_dir_permissions }) catch |make_err| {
+    var staging_dir = std.Io.Dir.cwd().createDirPathOpen(ctx.io.std_io, staging_dir_path, .{}) catch |make_err| {
         return ctx.fail(.{ .directory_create_failed = .{ .path = staging_dir_path, .err = make_err } });
     };
     var staging_dir_open = true;

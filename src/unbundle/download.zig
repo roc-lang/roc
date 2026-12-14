@@ -321,9 +321,9 @@ fn downloadToFile(
         var redirects: usize = 0;
         while (true) {
             const next = switch (try routeFor(uri)) {
-                .loopback_http => |address| try getLoopbackHttp(io, address, redirect_arena.allocator(), uri, redirects, max_body_bytes, &file_writer.interface),
-                .loopback_https => try getHttps(&loopback_client, redirect_arena.allocator(), uri, redirects, max_body_bytes, &file_writer.interface),
-                .remote_https => try getHttps(&remote_client, redirect_arena.allocator(), uri, redirects, max_body_bytes, &file_writer.interface),
+                .loopback_http => |address| try getLoopbackHttp(allocator.*, io, address, redirect_arena.allocator(), uri, redirects, max_body_bytes, &file_writer.interface),
+                .loopback_https => try getHttps(allocator.*, &loopback_client, redirect_arena.allocator(), uri, redirects, max_body_bytes, &file_writer.interface),
+                .remote_https => try getHttps(allocator.*, &remote_client, redirect_arena.allocator(), uri, redirects, max_body_bytes, &file_writer.interface),
             };
             uri = next orelse break;
             redirects += 1;
@@ -348,6 +348,7 @@ fn downloadToFile(
 /// Request `uri` over HTTPS with the standard client, writing an OK body to
 /// `out`. Returns the validated next URI when the server redirects.
 fn getHttps(
+    allocator: Allocator,
     client: *std.http.Client,
     redirect_arena: Allocator,
     uri: std.Uri,
@@ -358,20 +359,22 @@ fn getHttps(
     var request = client.request(.GET, uri, .{
         .redirect_behavior = .unhandled,
         // A bundle is already zstd-compressed, so a content coding would only
-        // add a second decompression.
+        // add a second compression; a server that applies one anyway is still
+        // decoded.
         .headers = .{ .accept_encoding = .{ .override = "identity" } },
     }) catch return error.HttpError;
     defer request.deinit();
     request.sendBodiless() catch return error.HttpError;
     var head_buffer: [16 * 1024]u8 = undefined;
     const response = request.receiveHead(&head_buffer) catch return error.HttpError;
-    return followResponse(redirect_arena, uri, redirects, max_body_bytes, response.head, &request.reader, out);
+    return followResponse(allocator, redirect_arena, uri, redirects, max_body_bytes, response.head, &request.reader, out);
 }
 
 /// Request `uri` over plain HTTP on a connection to exactly `address`, writing
 /// an OK body to `out`. Returns the validated next URI when the server
 /// redirects.
 fn getLoopbackHttp(
+    allocator: Allocator,
     io: std.Io,
     address: std.Io.net.IpAddress,
     redirect_arena: Allocator,
@@ -392,14 +395,14 @@ fn getLoopbackHttp(
     var reader: std.http.Reader = .{
         .in = &stream_reader.interface,
         .state = .ready,
-        // Populated by `bodyReader`.
+        // Populated by `bodyReaderDecompressing`.
         .interface = undefined,
         .max_head_len = read_buffer.len,
         .side = .response,
     };
     const head_bytes = reader.receiveHead() catch return error.HttpError;
     const head = std.http.Client.Response.Head.parse(head_bytes) catch return error.HttpError;
-    return followResponse(redirect_arena, uri, redirects, max_body_bytes, head, &reader, out);
+    return followResponse(allocator, redirect_arena, uri, redirects, max_body_bytes, head, &reader, out);
 }
 
 /// Write a GET request for `uri` whose one Host header is the URL's own
@@ -414,10 +417,12 @@ pub fn writeLoopbackRequest(w: *std.Io.Writer, uri: std.Uri) std.Io.Writer.Error
 }
 
 /// Act on a received response head: resolve and validate a redirect, or
-/// stream an OK body to `out`. The request asked for no content coding, so a
-/// response with one is refused. A body longer than `max_body_bytes` fails
-/// with ExpandedSizeLimitExceeded, whatever its Content-Length claims.
+/// stream an OK body (decoding any content encoding the server chose despite
+/// the request asking for none) to `out`. A decoded body longer than
+/// `max_body_bytes` fails with ExpandedSizeLimitExceeded, whatever its
+/// Content-Length claims.
 fn followResponse(
+    allocator: Allocator,
     redirect_arena: Allocator,
     uri: std.Uri,
     redirects: usize,
@@ -432,18 +437,38 @@ fn followResponse(
         return try resolveRedirect(redirect_arena, uri, location);
     }
     if (head.status != .ok) return error.HttpError;
-    if (head.content_encoding != .identity) return error.HttpError;
     if (max_body_bytes) |max| {
-        if (head.content_length) |length| {
-            if (length > max) return error.ExpandedSizeLimitExceeded;
+        if (head.content_encoding == .identity) {
+            if (head.content_length) |length| {
+                if (length > max) return error.ExpandedSizeLimitExceeded;
+            }
         }
     }
 
     var transfer_buffer: [64]u8 = undefined;
-    const body = reader.bodyReader(&transfer_buffer, head.transfer_encoding, head.content_length);
+    var decompress: std.http.Decompress = undefined;
+    const decompress_len: usize = switch (head.content_encoding) {
+        .identity => 0,
+        .zstd => std.compress.zstd.default_window_len,
+        .deflate, .gzip => std.compress.flate.max_window_len,
+        .compress => return error.HttpError,
+    };
+    const decompress_buffer = try allocator.alloc(u8, decompress_len);
+    defer allocator.free(decompress_buffer);
+    const body = reader.bodyReaderDecompressing(
+        &transfer_buffer,
+        head.transfer_encoding,
+        head.content_length,
+        head.content_encoding,
+        &decompress,
+        decompress_buffer,
+    );
     var body_bytes: u64 = 0;
     while (true) {
-        body_bytes += body.stream(out, .unlimited) catch |err| switch (err) {
+        // Read at most one byte past the limit, so an oversized body is
+        // detected without decoding any more of it.
+        const limit: std.Io.Limit = if (max_body_bytes) |max| .limited64(max - body_bytes + 1) else .unlimited;
+        body_bytes += body.stream(out, limit) catch |err| switch (err) {
             error.EndOfStream => break,
             error.ReadFailed => return error.HttpError,
             error.WriteFailed => return error.FileError,

@@ -1030,3 +1030,96 @@ test "issue 13452: download stops reading a body larger than max_expanded_bytes"
         return error.TestUnexpectedResult;
     }
 }
+
+/// The gzip encoding of `data`. The caller owns the returned bytes.
+fn gzipBytes(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
+    const flate = std.compress.flate;
+    var out: std.Io.Writer.Allocating = try .initCapacity(allocator, 64);
+    defer out.deinit();
+    const window = try allocator.alloc(u8, flate.max_window_len);
+    defer allocator.free(window);
+    const compress = try allocator.create(flate.Compress);
+    defer allocator.destroy(compress);
+    compress.* = try .init(&out.writer, window, .gzip, .default);
+    try compress.writer.writeAll(data);
+    try compress.finish();
+    return out.toOwnedSlice();
+}
+
+/// Serves one gzip-encoded response with `body` to the first connection.
+const GzipServer = struct {
+    server: *std.Io.net.Server,
+    body: []const u8,
+
+    fn run(self: *@This()) void {
+        const thread_io = testing.io;
+        const stream = self.server.accept(thread_io) catch return;
+        defer stream.close(thread_io);
+        var read_buffer: [1024]u8 = undefined;
+        var reader = stream.reader(thread_io, &read_buffer);
+        var request_buffer: [1024]u8 = undefined;
+        var slices = [_][]u8{&request_buffer};
+        _ = std.Io.Reader.readVec(&reader.interface, &slices) catch return;
+        var write_buffer: [512]u8 = undefined;
+        var writer = stream.writer(thread_io, &write_buffer);
+        writer.interface.print(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+            .{self.body.len},
+        ) catch return;
+        writer.interface.writeAll(self.body) catch return;
+        writer.interface.flush() catch return;
+    }
+};
+
+/// Download `url_name` from a loopback server that answers with `body`
+/// gzip-encoded, extracting into `path` under `max_expanded_bytes`.
+fn downloadGzipped(path: []const u8, url_name: []const u8, body: []const u8, max_expanded_bytes: u64) download.DownloadError!u64 {
+    const io = testing.io;
+    var allocator = testing.allocator;
+    const encoded = gzipBytes(allocator, body) catch return error.OutOfMemory;
+    defer allocator.free(encoded);
+
+    const loopback = std.Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    var server = loopback.listen(io, .{ .reuse_address = true }) catch return error.HttpError;
+    defer server.deinit(io);
+    var context = GzipServer{ .server = &server, .body = encoded };
+    const thread = std.Thread.spawn(.{}, GzipServer.run, .{&context}) catch return error.HttpError;
+    defer thread.join();
+
+    const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/{s}.tar.zst", .{ server.socket.address.getPort(), url_name });
+    defer allocator.free(url);
+    return download.downloadAndExtract(&allocator, io, url, path, .{ .max_expanded_bytes = max_expanded_bytes });
+}
+
+test "download decodes a gzip-encoded bundle within the size limit" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(path);
+
+    const bundle = try test_support.archive(testing.allocator, &.{.{ .name = "main.roc", .data = "app [main] {}\n" }});
+    defer testing.allocator.free(bundle);
+    var name_buffer: [44]u8 = undefined;
+    _ = try downloadGzipped(path, test_support.hashName(bundle, &name_buffer), bundle, 64 * 1024);
+
+    const extracted = try tmp.dir.readFileAlloc(testing.io, "main.roc", testing.allocator, .unlimited);
+    defer testing.allocator.free(extracted);
+    try testing.expectEqualStrings("app [main] {}\n", extracted);
+}
+
+test "download rejects a gzip-encoded body that decodes past the size limit" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(path);
+
+    // Its encoding, and so its Content-Length, is far under the limit; only
+    // the decoded body exceeds it.
+    const body = try testing.allocator.alloc(u8, 4 * 1024 * 1024);
+    defer testing.allocator.free(body);
+    @memset(body, 0);
+    try testing.expectError(
+        error.ExpandedSizeLimitExceeded,
+        downloadGzipped(path, "6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV", body, 64 * 1024),
+    );
+}
