@@ -10079,6 +10079,16 @@ to reconstruct this category.
 Ordinary calls and method dispatches to the same intrinsic consume this exact
 identity through one Monotype lowering path. A call-site intrinsic never becomes
 an ordinary procedure specialization merely because static dispatch selected it.
+Only a use of the intrinsic as a function value
+(`.map(Encoding.FieldName.name)`, or the intrinsic passed to a helper that
+calls it) specializes its wrapper procedure. Monotype lowers that
+specialization's body through the same call-site body generator, over the
+specialization's parameters (`lowerCallsiteIntrinsicWrapperAtNode`); Boxy
+lowers the wrapper's worker through `Codec.lowerIntrinsic`. The
+specialization's request is the callable request, so the body defers exactly
+as a call's does, and a `ParseTagUnionSpec.parse` body generates its payload
+parsers under the codec contract the specialization inherits from the use that
+requested it.
 Direct-call result queries apply the intrinsic's declared result source to the
 same callable request used by call-site lowering. They do not draft the wrapper's
 placeholder body to obtain a result type.
@@ -24162,8 +24172,7 @@ closure or lambda. Each is a kind `checkedExprDivergence` never marks
 divergent, which a compile-time check beside the classification enforces.
 Its value is never used and its evaluation cannot be observed, so lowering
 requests no value, type, layout, callable, or specialization for it: a direct
-callee of a divergent call is not materialized as a procedure value (an
-intrinsic wrapper must only ever lower through a checked direct call), and a
+callee of a divergent call is not materialized as a procedure value, and a
 callee whose checked type holds the error type is never instantiated. A
 computed callee or an argument that can call, print, or crash still
 evaluates in source order. The walk stops at the first divergent operand: no

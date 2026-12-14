@@ -12,7 +12,10 @@ pub const tests = regression_cases ++
     underEachStrategy(var_reassigned_in_tail_match_scrutinee) ++
     underEachStrategy(var_reassigned_in_match_guard) ++
     underEachStrategy(refcounted_var_reassigned_in_guard_of_alternatives) ++
-    underEachStrategy(imported_top_level_nominal_record_destructure_read_from_method);
+    underEachStrategy(imported_top_level_nominal_record_destructure_read_from_method) ++
+    underEachStrategy(field_name_used_as_function_value) ++
+    underEachStrategy(field_names_intrinsics_used_as_function_values) ++
+    underEachStrategy(parse_tag_union_spec_parse_used_as_function_value);
 
 /// `case` lowered with specialization, then without (`--specialize=no`).
 /// The wasm evaluator runs a module without the Boxy runtime object that a
@@ -25,6 +28,262 @@ fn underEachStrategy(comptime case: TestCase) [2]TestCase {
     boxy.skip.wasm = true;
     return .{ case, boxy };
 }
+
+// A call-site intrinsic used as a function value is specialized through its
+// wrapper procedure, whose body is the one a checked call generates in place.
+// `.map(Encoding.FieldName.name)` in a custom format's `parse_record_field`
+// once specialized that wrapper with no body.
+const field_name_used_as_function_value: TestCase = .{
+    .name = "Encoding.FieldName.name passed as a function value in a custom record format",
+    .source_kind = .module,
+    .source =
+    \\Format := [Default].{
+    \\    missing_field : Format, Str -> [FormatError]
+    \\    missing_field = |_, _| FormatError
+    \\
+    \\    rename_field : Format, Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    parse_str : Format, State -> Try({ value : Str, rest : State }, [FormatError])
+    \\    parse_str = |_, state|
+    \\        match state {
+    \\            Present(value) => Ok({ value, rest: Done })
+    \\            Done => Err(FormatError)
+    \\        }
+    \\
+    \\    parse_record_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [FormatError])
+    \\    parse_record_start = |_, state| Ok(Uncounted(state))
+    \\
+    \\    parse_record_field : Format,
+    \\    Encoding.FieldName.FieldNames(_shape),
+    \\    State -> Try(
+    \\        [
+    \\            Field({ field : Encoding.FieldName(_shape), rest : State }),
+    \\            TryField({ name : Str, rest : State }),
+    \\            TryFieldCaseless({ name : Str, rest : State }),
+    \\            Continue(State),
+    \\            Done(State),
+    \\        ],
+    \\        [FormatError],
+    \\    )
+    \\    parse_record_field = |_, fields, state|
+    \\        match state {
+    \\            Present(_) => {
+    \\                names = List.from_iter(fields.iter()).map(Encoding.FieldName.name)
+    \\                if names == ["foo_bar"] {
+    \\                    match List.from_iter(fields.iter()).first() {
+    \\                        Ok(field) => Ok(Field({ field, rest: state }))
+    \\                        Err(_) => Err(FormatError)
+    \\                    }
+    \\                } else {
+    \\                    Err(FormatError)
+    \\                }
+    \\            }
+    \\            Done => Ok(Done(state))
+    \\        }
+    \\
+    \\    parse_record_after_field : Format, State -> Try([Continue(State), Done(State)], [FormatError])
+    \\    parse_record_after_field = |_, state| Ok(Continue(state))
+    \\
+    \\    skip_record_field : Format, State -> Try(State, [FormatError])
+    \\    skip_record_field = |_, _| Ok(Done)
+    \\}
+    \\
+    \\State := [Present(Str), Done]
+    \\
+    \\parse : Str -> Try(a, [FormatError])
+    \\    where [
+    \\        a.parser_for : Format -> (State -> Try({ value : a, rest : State }, [FormatError])),
+    \\    ]
+    \\parse = |input| {
+    \\    Shape : a
+    \\    parse_shape = Shape.parser_for(Format.Default)
+    \\    parsed = parse_shape(State.Present(input))?
+    \\    Ok(parsed.value)
+    \\}
+    \\
+    \\main : Try({ foo_bar : Str }, [FormatError])
+    \\main = parse("point-free")
+    ,
+    .expected = .{ .inspect_str = "Ok({ foo_bar: \"point-free\" })" },
+};
+
+// Every FieldNames intrinsic passed as a function value to a generic helper,
+// whose open `_shape` row defers each wrapper body until its draft is sealed.
+const field_names_intrinsics_used_as_function_values: TestCase = .{
+    .name = "every FieldNames intrinsic passed as a function value through a generic helper",
+    .source_kind = .module,
+    .source =
+    \\Format := [Default].{
+    \\    missing_field : Format, Str -> [FormatError]
+    \\    missing_field = |_, _| FormatError
+    \\
+    \\    rename_field : Format, Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    parse_str : Format, State -> Try({ value : Str, rest : State }, [FormatError])
+    \\    parse_str = |_, state|
+    \\        match state {
+    \\            Present(value) => Ok({ value, rest: Done })
+    \\            Done => Err(FormatError)
+    \\        }
+    \\
+    \\    parse_record_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [FormatError])
+    \\    parse_record_start = |_, state| Ok(Uncounted(state))
+    \\
+    \\    parse_record_field : Format,
+    \\    Encoding.FieldName.FieldNames(_shape),
+    \\    State -> Try(
+    \\        [
+    \\            Field({ field : Encoding.FieldName(_shape), rest : State }),
+    \\            TryField({ name : Str, rest : State }),
+    \\            TryFieldCaseless({ name : Str, rest : State }),
+    \\            Continue(State),
+    \\            Done(State),
+    \\        ],
+    \\        [FormatError],
+    \\    )
+    \\    parse_record_field = |_, fields, state|
+    \\        match state {
+    \\            Present(_) => {
+    \\                renamed = apply2(Encoding.FieldName.FieldNames.rename_fields, fields, |name| if name == "foo_bar" "foo-bar" else name)
+    \\                shortest = apply1(Encoding.FieldName.FieldNames.shortest_name, renamed)
+    \\                longest = apply1(Encoding.FieldName.FieldNames.longest_name, renamed)
+    \\                all = List.from_iter(apply1(Encoding.FieldName.FieldNames.iter, renamed))
+    \\                sized = List.from_iter(apply2(Encoding.FieldName.FieldNames.for_size, renamed, 7))
+    \\                if shortest == 7 and longest == 7 and all.map(Encoding.FieldName.name) == ["foo-bar"] and sized.map(Encoding.FieldName.name) == ["foo-bar"] {
+    \\                    match sized.first() {
+    \\                        Ok(field) => Ok(Field({ field, rest: state }))
+    \\                        Err(_) => Err(FormatError)
+    \\                    }
+    \\                } else {
+    \\                    Err(FormatError)
+    \\                }
+    \\            }
+    \\            Done => Ok(Done(state))
+    \\        }
+    \\
+    \\    parse_record_after_field : Format, State -> Try([Continue(State), Done(State)], [FormatError])
+    \\    parse_record_after_field = |_, state| Ok(Continue(state))
+    \\
+    \\    skip_record_field : Format, State -> Try(State, [FormatError])
+    \\    skip_record_field = |_, _| Ok(Done)
+    \\}
+    \\
+    \\State := [Present(Str), Done]
+    \\
+    \\apply1 : (a -> b), a -> b
+    \\apply1 = |f, a| f(a)
+    \\
+    \\apply2 : (a, b -> c), a, b -> c
+    \\apply2 = |f, a, b| f(a, b)
+    \\
+    \\parse : Str -> Try(a, [FormatError])
+    \\    where [
+    \\        a.parser_for : Format -> (State -> Try({ value : a, rest : State }, [FormatError])),
+    \\    ]
+    \\parse = |input| {
+    \\    Shape : a
+    \\    parse_shape = Shape.parser_for(Format.Default)
+    \\    parsed = parse_shape(State.Present(input))?
+    \\    Ok(parsed.value)
+    \\}
+    \\
+    \\main : Try({ foo_bar : Str }, [FormatError])
+    \\main = parse("point-free")
+    ,
+    .expected = .{ .inspect_str = "Ok({ foo_bar: \"point-free\" })" },
+};
+
+// `ParseTagUnionSpec.parse` passed as a function value: its wrapper body
+// generates the payload parsers under the codec contract its specialization
+// inherits from the format method that used it.
+const parse_tag_union_spec_parse_used_as_function_value: TestCase = .{
+    .name = "ParseTagUnionSpec.parse passed as a function value in a custom format's parse_tag_union",
+    .source_kind = .module,
+    .source =
+    \\apply2 = |f, a, b| f(a, b)
+    \\
+    \\Format := [Default].{
+    \\    parse_str : Format, State -> Try({ value : Str, rest : State }, [MissingRequired])
+    \\    parse_str = |_, state|
+    \\        match state {
+    \\            FieldValue(value) => Ok({ value, rest: Done })
+    \\            _ => Err(MissingRequired)
+    \\        }
+    \\
+    \\    parse_record_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [MissingRequired])
+    \\    parse_record_start = |_, state| Ok(Uncounted(state))
+    \\
+    \\    parse_record_field : Format,
+    \\    Encoding.FieldName.FieldNames(_shape),
+    \\    State -> Try(
+    \\        [
+    \\            Field({ field : Encoding.FieldName(_shape), rest : State }),
+    \\            TryField({ name : Str, rest : State }),
+    \\            TryFieldCaseless({ name : Str, rest : State }),
+    \\            Continue(State),
+    \\            Done(State),
+    \\        ],
+    \\        [MissingRequired],
+    \\    )
+    \\    parse_record_field = |_, _, state|
+    \\        match state {
+    \\            FieldValue(_) => Ok(TryField({ name: "foo!", rest: state }))
+    \\            Done => Ok(Done(state))
+    \\            Tag(_) => Err(MissingRequired)
+    \\        }
+    \\
+    \\    parse_record_after_field : Format, State -> Try([Continue(State), Done(State)], [MissingRequired])
+    \\    parse_record_after_field = |_, state| Ok(Continue(state))
+    \\
+    \\    skip_record_field : Format, State -> Try(State, [MissingRequired])
+    \\    skip_record_field = |_, _| Ok(Done)
+    \\
+    \\    missing_field : Format, Str -> [MissingRequired]
+    \\    missing_field = |_, _| MissingRequired
+    \\
+    \\    rename_field : Format, Str -> Str
+    \\    rename_field = |_, name| name.concat("!")
+    \\
+    \\    parse_tag_union = |format, spec, state|
+    \\        match state {
+    \\            Tag(tag_name) => {
+    \\                apply2(Encoding.ParseTagUnionSpec.parse,
+    \\                    spec,
+    \\                    {
+    \\                        tag: tag_name,
+    \\                        encoding: format,
+    \\                        state: State.FieldValue("payload"),
+    \\                        start_payloads: |payload_state, _count| Ok(payload_state),
+    \\                        next_payload: |payload_state, _index, _count| Ok(payload_state),
+    \\                        finish_payloads: |payload_state, _count| Ok(payload_state),
+    \\                        missing: MissingRequired,
+    \\                    },
+    \\                )
+    \\            }
+    \\            _ => Err(MissingRequired)
+    \\        }
+    \\}
+    \\
+    \\State := [Tag(Str), FieldValue(Str), Done]
+    \\
+    \\parse : Str -> Try(a, [MissingRequired])
+    \\    where [
+    \\        a.parser_for : Format -> (State -> Try({ value : a, rest : State }, [MissingRequired])),
+    \\    ]
+    \\parse = |input| {
+    \\    Shape : a
+    \\    parse_shape = Shape.parser_for(Format.Default)
+    \\    parsed = parse_shape(State.Tag(input))?
+    \\    Ok(parsed.value)
+    \\}
+    \\
+    \\main : Try([One({ foo : Str }), Two], [MissingRequired])
+    \\main = parse("One")
+    ,
+    .expected = .{ .inspect_str = "Ok(One({ foo: \"payload\" }))" },
+};
 
 // A top-level nominal record destructure in an imported type module must
 // materialize its required extraction roots so associated methods can read its
