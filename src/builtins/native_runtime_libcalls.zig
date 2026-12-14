@@ -131,7 +131,8 @@ const host_routines = struct {
 /// 64-bit integers to floats (`AeabiFunction` in the dev backend's
 /// `LirCodeGen.zig`). On an arm32 host they bind to this binary's own
 /// compiler-rt, which implements them for the same ABI. Like the C routines,
-/// they are resolved for a loaded object but never exported.
+/// they are resolved for a loaded object but never exported. The machine-code
+/// shim binds the same names to its private compiler-rt.
 pub const arm_eabi_routines = [_][]const u8{
     "__aeabi_idivmod",
     "__aeabi_uidivmod",

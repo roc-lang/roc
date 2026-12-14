@@ -196,6 +196,8 @@ const arm_helpers = .{
     .{ "__aeabi_memclr", &arm.__aeabi_memclr },
     .{ "__aeabi_memclr4", &arm.__aeabi_memclr4 },
     .{ "__aeabi_memclr8", &arm.__aeabi_memclr8 },
+    .{ "__aeabi_l2d", &l2d },
+    .{ "__aeabi_l2f", &l2f },
     .{ "__aeabi_ul2d", &ul2d },
     .{ "__aeabi_ul2f", &ul2f },
     .{ "__aeabi_d2lz", &d2lz },
@@ -207,6 +209,12 @@ const helpers = integer_helpers ++ (if (want_aeabi) arm_helpers else .{});
 
 // AAPCS libcalls use core registers even on hard-float targets. The upstream
 // public C wrappers use the target C convention, so adapt only the ABI here.
+fn l2d(a: i64) callconv(.{ .arm_aapcs = .{} }) f64 {
+    return float_from_int.f64_floatFromInt_i64(a);
+}
+fn l2f(a: i64) callconv(.{ .arm_aapcs = .{} }) f32 {
+    return float_from_int.f32_floatFromInt_i64(a);
+}
 fn ul2d(a: u64) callconv(.{ .arm_aapcs = .{} }) f64 {
     return float_from_int.f64_floatFromInt_u64(a);
 }
@@ -239,6 +247,16 @@ pub fn HalveInt(comptime T: type, comptime signed_half: bool) type {
         else
             extern struct { high: HalfT, low: HalfT },
     };
+}
+
+/// The address of this runtime's private definition of the helper `name`,
+/// or null if it defines none. The machine-code shim binds the `__aeabi_*`
+/// calls in arm32 dev code here.
+pub fn resolve(name: []const u8) ?usize {
+    inline for (helpers) |helper| {
+        if (std.mem.eql(u8, helper[0], name)) return @intFromPtr(helper[1]);
+    }
+    return null;
 }
 
 /// Keep compiler-inserted libcalls bound locally even after LLVM optimization.
