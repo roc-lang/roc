@@ -1032,7 +1032,7 @@ test "issue 13452: download stops reading a body larger than max_expanded_bytes"
 }
 
 /// The gzip encoding of `data`. The caller owns the returned bytes.
-fn gzipBytes(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
+fn gzipBytes(allocator: std.mem.Allocator, data: []const u8) (std.mem.Allocator.Error || std.Io.Writer.Error)![]u8 {
     const flate = std.compress.flate;
     var out: std.Io.Writer.Allocating = try .initCapacity(allocator, 64);
     defer out.deinit();
