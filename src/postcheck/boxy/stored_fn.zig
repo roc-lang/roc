@@ -28,6 +28,7 @@
 //! modules differently.
 
 const std = @import("std");
+const base = @import("base");
 const collections = @import("collections");
 const check = @import("check");
 const layout = @import("layout");
@@ -608,8 +609,10 @@ pub const Retained = struct {
 /// A callable and its exact symbol index in the producer's native image.
 pub const CompiledFunction = struct { identity: LIR.ProcIdentity, symbol: u32 };
 
-/// Validated view of one compiler-only unit's portable producer records.
-/// Validation performs no allocation and follows only the encoded counts.
+/// View of one compiler-only unit's portable producer records, which only
+/// this compiler writes. Debug builds check that the bytes are records it
+/// wrote (design.md "Cache storage"); checking performs no allocation and
+/// follows only the encoded counts.
 pub const MetadataView = struct {
     bytes: []const u8,
     functions_at: usize,
@@ -620,7 +623,7 @@ pub const MetadataView = struct {
         input.modules = try input.word();
         _ = try input.takeProduct(input.modules, 32);
         const count = try input.word();
-        if (count > input.remaining()) return error.InvalidMetadata;
+        if (checks and count > input.remaining()) return error.InvalidMetadata;
         for (0..count) |index| {
             input.types = @intCast(index);
             try input.typeEntry();
@@ -628,16 +631,16 @@ pub const MetadataView = struct {
         input.types = count;
         const graph_count = try input.captureGraph();
         const tables = try input.word();
-        if (tables > input.remaining() / 4) return error.InvalidMetadata;
+        if (checks and tables > input.remaining() / 4) return error.InvalidMetadata;
         for (0..tables) |_| try input.captureRefs(graph_count);
         const records = try input.word();
-        if (records > input.remaining() / 8) return error.InvalidMetadata;
+        if (checks and records > input.remaining() / 8) return error.InvalidMetadata;
         for (0..records) |_| {
             _ = try input.word(); // leading opaque words
             try input.captureRefs(graph_count);
         }
         const function_count = try input.word();
-        if (function_count > input.remaining() / 57) return error.InvalidMetadata;
+        if (checks and function_count > input.remaining() / 57) return error.InvalidMetadata;
         const at = input.at;
         for (0..function_count) |_| {
             _ = try input.take(32);
@@ -645,7 +648,7 @@ pub const MetadataView = struct {
             try input.typeSpan();
             _ = try input.word(); // table input count
             const levels = try input.word();
-            if (levels > input.remaining() / 12) return error.InvalidMetadata;
+            if (checks and levels > input.remaining() / 12) return error.InvalidMetadata;
             for (0..levels) |_| {
                 _ = try input.word(); // whether the table reads its creator's
                 _ = try input.word(); // the creator's scope's variables
@@ -654,11 +657,14 @@ pub const MetadataView = struct {
             _ = try input.word(); // table words before its producer identity
             try input.boolean();
             const len = try input.word();
-            var worker = MetadataReader{ .bytes = try input.take(len), .modules = input.modules, .types = input.types };
-            try worker.worker();
-            if (worker.remaining() != 0) return error.InvalidMetadata;
+            const worker_bytes = try input.take(len);
+            if (checks) {
+                var worker = MetadataReader{ .bytes = worker_bytes, .modules = input.modules, .types = input.types };
+                try worker.worker();
+                if (worker.remaining() != 0) return error.InvalidMetadata;
+            }
         }
-        if (input.remaining() != 0) return error.InvalidMetadata;
+        if (checks and input.remaining() != 0) return error.InvalidMetadata;
         return .{ .bytes = bytes, .functions_at = at, .function_count = function_count };
     }
 
@@ -688,6 +694,9 @@ pub const MetadataView = struct {
     };
 };
 
+/// Whether `MetadataReader` checks the records it reads.
+const checks = base.checks_cache_contents;
+
 const MetadataReader = struct {
     bytes: []const u8,
     at: usize = 0,
@@ -698,13 +707,13 @@ const MetadataReader = struct {
         return self.bytes.len - self.at;
     }
     fn take(self: *MetadataReader, len: usize) error{InvalidMetadata}![]const u8 {
-        if (len > self.remaining()) return error.InvalidMetadata;
+        if (checks and len > self.remaining()) return error.InvalidMetadata;
         const bytes = self.bytes[self.at..][0..len];
         self.at += len;
         return bytes;
     }
     fn takeProduct(self: *MetadataReader, count: u32, size: usize) error{InvalidMetadata}![]const u8 {
-        if (count > self.remaining() / size) return error.InvalidMetadata;
+        if (checks and count > self.remaining() / size) return error.InvalidMetadata;
         return try self.take(@as(usize, count) * size);
     }
     fn word(self: *MetadataReader) error{InvalidMetadata}!u32 {
@@ -714,10 +723,12 @@ const MetadataReader = struct {
         return (try self.take(1))[0];
     }
     fn boolean(self: *MetadataReader) error{InvalidMetadata}!void {
-        if (try self.byte() > 1) return error.InvalidMetadata;
+        const value = try self.byte();
+        if (checks and value > 1) return error.InvalidMetadata;
     }
     fn tag(self: *MetadataReader, comptime T: type) error{InvalidMetadata}!T {
         const value = try self.byte();
+        if (!checks) return @fromBackingInt(@intCast(value));
         inline for (@typeInfo(T).@"enum".field_values) |field| if (value == field) return @fromBackingInt(field);
         return error.InvalidMetadata;
     }
@@ -735,7 +746,7 @@ const MetadataReader = struct {
         _ = try self.tag(types.FieldKind);
         _ = try self.word();
         const has_default = try self.byte();
-        if (has_default > 1) return error.InvalidMetadata;
+        if (checks and has_default > 1) return error.InvalidMetadata;
         if (has_default == 1) {
             try self.module();
             _ = try self.word();
@@ -748,7 +759,7 @@ const MetadataReader = struct {
     /// below `padding` appears, and no entry appears twice.
     fn declaredEntries(self: *MetadataReader, fields_at: usize, field_count: u32, padding: u32) error{InvalidMetadata}!void {
         const count = try self.word();
-        if (count > self.remaining() / 5) return error.InvalidMetadata;
+        if (checks and count > self.remaining() / 5) return error.InvalidMetadata;
         const entries_at = self.at;
         var paddings: u32 = 0;
         for (0..count) |_| {
@@ -756,18 +767,21 @@ const MetadataReader = struct {
             switch (try self.tag(std.meta.Tag(types.DeclaredEntry))) {
                 .named => {
                     const label = try self.nameBytes();
+                    if (!checks) continue;
                     var record_fields = self.*;
                     record_fields.at = fields_at;
                     const found = for (0..field_count) |_| {
                         if (std.mem.eql(u8, try record_fields.recordField(), label)) break true;
                     } else false;
-                    if (!found) return error.InvalidMetadata;
+                    if (checks and !found) return error.InvalidMetadata;
                 },
                 .padding => {
-                    if (try self.word() >= padding) return error.InvalidMetadata;
+                    const position = try self.word();
+                    if (checks and position >= padding) return error.InvalidMetadata;
                     paddings += 1;
                 },
             }
+            if (!checks) continue;
             const entry = self.bytes[entry_at..self.at];
             var earlier = MetadataReader{ .bytes = self.bytes, .at = entries_at };
             while (earlier.at < entry_at) {
@@ -776,52 +790,58 @@ const MetadataReader = struct {
                     .named => _ = try earlier.nameBytes(),
                     .padding => _ = try earlier.word(),
                 }
-                if (std.mem.eql(u8, self.bytes[earlier_at..earlier.at], entry)) return error.InvalidMetadata;
+                if (checks and std.mem.eql(u8, self.bytes[earlier_at..earlier.at], entry)) return error.InvalidMetadata;
             }
         }
-        if (paddings != padding) return error.InvalidMetadata;
+        if (checks and paddings != padding) return error.InvalidMetadata;
     }
     fn module(self: *MetadataReader) error{InvalidMetadata}!void {
-        if (try self.word() >= self.modules) return error.InvalidMetadata;
+        const index = try self.word();
+        if (checks and index >= self.modules) return error.InvalidMetadata;
     }
     fn typeRef(self: *MetadataReader) error{InvalidMetadata}!void {
-        if (try self.word() >= self.types) return error.InvalidMetadata;
+        const index = try self.word();
+        if (checks and index >= self.types) return error.InvalidMetadata;
     }
     fn typeSpan(self: *MetadataReader) error{InvalidMetadata}!void {
         const count = try self.word();
-        if (count > self.remaining() / 4) return error.InvalidMetadata;
+        if (checks and count > self.remaining() / 4) return error.InvalidMetadata;
         for (0..count) |_| try self.typeRef();
     }
     fn captureRef(self: *MetadataReader, count: u32) error{InvalidMetadata}!void {
-        if (try self.word() >= count) return error.InvalidMetadata;
+        const index = try self.word();
+        if (checks and index >= count) return error.InvalidMetadata;
     }
     fn captureRefs(self: *MetadataReader, nodes: u32) error{InvalidMetadata}!void {
         const count = try self.word();
-        if (count > self.remaining() / 4) return error.InvalidMetadata;
+        if (checks and count > self.remaining() / 4) return error.InvalidMetadata;
         for (0..count) |_| try self.captureRef(nodes);
     }
     fn captureGraph(self: *MetadataReader) error{InvalidMetadata}!u32 {
         const count = try self.word();
-        if (count > self.remaining()) return error.InvalidMetadata;
+        if (checks and count > self.remaining()) return error.InvalidMetadata;
         for (0..count) |_| switch (try self.tag(std.meta.Tag(CaptureNode))) {
             .desc => {
                 try self.typeRef();
                 const scoped = try self.word();
-                if (scoped > self.remaining() / 7) return error.InvalidMetadata;
+                if (checks and scoped > self.remaining() / 7) return error.InvalidMetadata;
                 for (0..scoped) |_| {
                     try self.typeRef();
                     for (0..3) |_| {
                         const present = try self.byte();
-                        if (present > 1) return error.InvalidMetadata;
+                        if (checks and present > 1) return error.InvalidMetadata;
                         if (present != 0) try self.captureRef(count);
                     }
                 }
             },
             .callable, .table => {
                 const len = try self.word();
-                var worker_input = MetadataReader{ .bytes = try self.take(len), .modules = self.modules, .types = self.types };
-                try worker_input.worker();
-                if (worker_input.remaining() != 0) return error.InvalidMetadata;
+                const worker_bytes = try self.take(len);
+                if (checks) {
+                    var worker_input = MetadataReader{ .bytes = worker_bytes, .modules = self.modules, .types = self.types };
+                    try worker_input.worker();
+                    if (worker_input.remaining() != 0) return error.InvalidMetadata;
+                }
                 try self.captureRefs(count);
             },
             .zero => {},
@@ -830,7 +850,7 @@ const MetadataReader = struct {
     }
     fn ext(self: *MetadataReader) error{InvalidMetadata}!void {
         const id = @as(OptionalTypeIndex, @fromBackingInt(try self.word())).get() orelse return;
-        if (id >= self.types) return error.InvalidMetadata;
+        if (checks and id >= self.types) return error.InvalidMetadata;
     }
     fn typeEntry(self: *MetadataReader) error{InvalidMetadata}!void {
         switch (try self.tag(std.meta.Tag(types.Node))) {
@@ -840,15 +860,15 @@ const MetadataReader = struct {
             .empty_record => {},
             .record => {
                 const fields = try self.word();
-                if (fields > self.remaining() / 14) return error.InvalidMetadata;
+                if (checks and fields > self.remaining() / 14) return error.InvalidMetadata;
                 const fields_at = self.at;
                 for (0..fields) |_| _ = try self.recordField();
                 try self.ext();
                 const declared = try self.byte();
-                if (declared > 1) return error.InvalidMetadata;
+                if (checks and declared > 1) return error.InvalidMetadata;
                 if (declared == 1) {
                     const padding = try self.word();
-                    if (padding > self.remaining() / 4) return error.InvalidMetadata;
+                    if (checks and padding > self.remaining() / 4) return error.InvalidMetadata;
                     for (0..padding) |_| try self.typeRef();
                     try self.declaredEntries(fields_at, fields, padding);
                 }
@@ -856,7 +876,7 @@ const MetadataReader = struct {
             .tuple => try self.typeSpan(),
             .tag_union => {
                 const tags = try self.word();
-                if (tags > self.remaining() / 8) return error.InvalidMetadata;
+                if (checks and tags > self.remaining() / 8) return error.InvalidMetadata;
                 for (0..tags) |_| {
                     try self.name();
                     try self.typeSpan();
@@ -871,12 +891,12 @@ const MetadataReader = struct {
                 try self.name();
                 try self.boolean();
                 const builtin = try self.byte();
-                if (builtin != 0) {
+                if (checks and builtin != 0) {
                     var valid = false;
                     inline for (@typeInfo(checked.CheckedBuiltinNominal).@"enum".field_values) |field| if (builtin - 1 == field) {
                         valid = true;
                     };
-                    if (!valid) return error.InvalidMetadata;
+                    if (checks and !valid) return error.InvalidMetadata;
                 }
                 try self.boolean();
             },
@@ -918,10 +938,11 @@ const MetadataReader = struct {
                         try self.module();
                         _ = try self.word();
                     },
-                    else => return error.InvalidMetadata,
+                    else => if (checks) return error.InvalidMetadata else unreachable, // only this compiler writes these bytes, which only Debug builds check
                 }
                 _ = try self.word();
-                if (try self.word() > 1) return error.InvalidMetadata;
+                const flag = try self.word();
+                if (checks and flag > 1) return error.InvalidMetadata;
             },
             .adapter => {
                 try self.typeRef();
@@ -959,7 +980,8 @@ const MetadataReader = struct {
                 try self.name();
                 _ = try self.word();
                 _ = try self.word();
-                if (try self.word() > 1) return error.InvalidMetadata;
+                const flag = try self.word();
+                if (checks and flag > 1) return error.InvalidMetadata;
                 return;
             },
             .codec => {
@@ -2095,7 +2117,7 @@ test "stored type metadata preserves field defaults across module reindexing" {
         reader.types += 1;
     }
     try std.testing.expectEqual(@as(usize, 0), reader.remaining());
-    for (0..encoder.table.items.len) |len| {
+    if (base.checks_cache_contents) for (0..encoder.table.items.len) |len| {
         var truncated: MetadataReader = .{ .bytes = encoder.table.items[0..len], .modules = 1 };
         const result: error{InvalidMetadata}!void = blk: {
             for (0..encoder.table_len) |_| {
@@ -2104,7 +2126,7 @@ test "stored type metadata preserves field defaults across module reindexing" {
             }
         };
         try std.testing.expectError(error.InvalidMetadata, result);
-    }
+    };
 
     var decoder: Decoder = .{ .program = destination, .bytes = bytes };
     decoder.readModules();
@@ -2118,7 +2140,8 @@ test "stored type metadata preserves field defaults across module reindexing" {
     try std.testing.expectEqual(@as(u32, 10), restored_default.ordinal);
 }
 
-test "function unit metadata validates the integer list template tag, its single module reference, and its item type" {
+test "Debug builds check function unit metadata for the integer list template tag, its single module reference, and its item type" {
+    if (!base.checks_cache_contents) return error.SkipZigTest;
     try std.testing.expectEqual(@as(u8, 11), @backingInt(Tag.callable_eval_entry));
     try std.testing.expectEqual(@as(u8, 12), @backingInt(Tag.template_list_int));
     // An integer list template recipe has one module, the worker's
@@ -2194,7 +2217,8 @@ fn paddedRecordEntry(out: *std.ArrayList(u8), entries: []const EncodedDeclaredEn
     };
 }
 
-test "function unit metadata validates a padded record's declaration entries" {
+test "Debug builds check function unit metadata for a padded record's declaration entries" {
+    if (!base.checks_cache_contents) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const Case = struct { entries: []const EncodedDeclaredEntry, valid: bool };
     const cases = [_]Case{
@@ -2223,7 +2247,8 @@ test "function unit metadata validates a padded record's declaration entries" {
     }
 }
 
-test "function unit metadata validates both callable eval entry module references" {
+test "Debug builds check function unit metadata for both callable eval entry module references" {
+    if (!base.checks_cache_contents) return error.SkipZigTest;
     var bytes = [_]u8{ @backingInt(Tag.callable_eval_entry), 0, 0, 0, 0, 1, 0, 0, 0, 23, 0, 0, 0 };
     var reader = MetadataReader{ .bytes = &bytes, .modules = 2 };
     try reader.worker();
@@ -2241,7 +2266,7 @@ test "function unit metadata validates both callable eval entry module reference
     }
 }
 
-test "function unit metadata rejects truncated records and invalid type and module references" {
+test "function unit metadata reads its callables, and Debug builds reject truncated records and invalid type and module references" {
     const allocator = std.testing.allocator;
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(allocator);
@@ -2302,6 +2327,7 @@ test "function unit metadata rejects truncated records and invalid type and modu
     var functions = view.functions();
     try std.testing.expectEqual(CompiledFunction{ .identity = identity, .symbol = 23 }, functions.next().?);
     try std.testing.expectEqual(@as(?CompiledFunction, null), functions.next());
+    if (!base.checks_cache_contents) return;
     for (0..bytes.items.len) |len| try std.testing.expectError(error.InvalidMetadata, MetadataView.init(bytes.items[0..len]));
     bytes.items[origin_ref] = 3;
     try std.testing.expectError(error.InvalidMetadata, MetadataView.init(bytes.items));
