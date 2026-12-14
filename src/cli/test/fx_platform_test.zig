@@ -430,6 +430,18 @@ test "fx platform value a branch never reads is released at the branch entry (sp
     try runIoSpecTest("--opt=speed", fx_test_specs.branch_entry_release_test);
 }
 
+test "fx platform join parameter is released right after the join body's last read (interpreter)" {
+    try runIoSpecTest("--opt=interpreter", fx_test_specs.join_param_release_test);
+}
+
+test "fx platform join parameter is released right after the join body's last read (dev backend)" {
+    try runIoSpecTest("--opt=dev", fx_test_specs.join_param_release_test);
+}
+
+test "fx platform join parameter is released right after the join body's last read (speed backend)" {
+    try runIoSpecTest("--opt=speed", fx_test_specs.join_param_release_test);
+}
+
 test "fx platform promoted byte-append loop matches a byte-at-a-time construction (interpreter)" {
     try runIoSpecTest("--opt=interpreter", fx_test_specs.le_bytes_append_loop_test);
 }
