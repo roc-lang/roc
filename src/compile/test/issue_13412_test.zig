@@ -59,13 +59,15 @@ fn lowerOnSmallStack(source: []const u8, result: *harness.LowerToLirHarnessError
 
 test "issue 13412: occurrences differing only deep inside their types are told apart on a small stack" {
     // `keep` is instantiated twice at record types nested `depth` deep,
-    // whose innermost fields hold different lambdas, so the two occurrences
-    // first differ `depth` levels down.
+    // whose innermost fields hold the same wrapper lambda capturing
+    // different handlers. Every level is a node of `keep`'s scheme, so
+    // keying, comparing and telling apart the two occurrences, which share
+    // a key and differ only in that capture, each meet `depth` levels.
     const gpa = std.testing.allocator;
     var source: std.ArrayList(u8) = .empty;
     defer source.deinit(gpa);
-    try source.appendSlice(gpa, "keep = |r| r\n\nmain! = |args| {\n");
-    for ([_][]const u8{ "|x| x + List.len(args)", "|x| x * List.len(args)" }, 0..) |leaf, index| {
+    try source.appendSlice(gpa, "wrap = |f| |x| f(x)\n\nkeep = |r| r\n\nmain! = |args| {\n");
+    for ([_][]const u8{ "wrap(|x| x + List.len(args))", "wrap(|x| x * List.len(args))" }, 0..) |leaf, index| {
         try source.print(gpa, "    _kept{d} = keep(", .{index});
         for (0..depth) |_| try source.appendSlice(gpa, "{ a: ");
         try source.appendSlice(gpa, leaf);
