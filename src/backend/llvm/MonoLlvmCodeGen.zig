@@ -4188,7 +4188,8 @@ pub const MonoLlvmCodeGen = struct {
     /// than its LIR is. Two shapes are inlined everywhere, because their
     /// per-call cost in their callers' loops exceeds the work they do: a
     /// wrapper (no loop, few statements, at most one call other than
-    /// refcount helpers) and a leaf (moderate size, no loop, no calls). Larger, looping, or runtime-calling bodies remain ordinary
+    /// refcount helpers) and a leaf (moderate size, no loop, no calls).
+    /// Larger, looping, or runtime-calling bodies remain ordinary
     /// calls, so LLVM can simplify them before deciding whether to duplicate
     /// them into their callers. That is a speed policy: a size build selects
     /// nothing and leaves every decision to LLVM's size cost model, and an
