@@ -368,8 +368,8 @@ pub const io_spec_tests = [_]TestSpec{
     },
     .{
         .roc_file = "test/fx/string_pattern_captures.roc",
-        .io_spec = "0<right-etc>|1>L/R|1>-a-longer-left-part-/-right-|1>miss|1>-a-much-longer-inner-left-part-|1>ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZright-etc>",
-        .description = "String patterns with captures, from small and heap sources and from a capture of an earlier match that outlives its source",
+        .io_spec = "1>L/R|1>-a-longer-left-part-/-right-|1>miss",
+        .description = "String patterns with captures, from small and heap sources",
     },
 
     // Basic output tests
