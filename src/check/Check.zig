@@ -111,6 +111,11 @@ const PlatformRequiredDef = struct {
     required_ident: Ident.Idx,
     /// Where the platform's requires clause declares this requirement.
     platform_region: Region,
+    /// The requirement's type is a function type. A required value (any
+    /// other type) has one type throughout the application, so its
+    /// definition never generalizes, even as a bare alias
+    /// (`platformRequiredValue`).
+    is_function: bool,
     /// The annotated definition is a scheme and its requirement relation to
     /// an instance of that scheme was established. The platform's invocation
     /// instance is then related to the requirement the same way.
@@ -821,6 +826,10 @@ checking_binding_rhs_pattern: ?CIR.Pattern.Idx = null,
 /// constant's (`topLevelConstantGeneralizes`): its frame generalizes over
 /// every type variable that carries no requirement.
 checking_constant_rhs: bool = false,
+/// The right-hand side of a platform-required value definition
+/// (`platformRequiredValue`): its frame does not generalize, even as a bare
+/// alias, so the definition has one type throughout the application.
+weak_required_alias_rhs: ?CIR.Expr.Idx = null,
 /// The outer RHS expression of the currently checked `_ = ...` discard binding,
 /// if any. Nested instantiations inside that RHS use this as their error target:
 /// the whole discarded expression is the useful source region, rather than an
@@ -2069,6 +2078,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .checking_binding_rhs = .lexical,
     .checking_binding_rhs_pattern = .lexical,
     .checking_constant_rhs = .lexical,
+    .weak_required_alias_rhs = .lexical,
     .discarded_binding_rhs_expr = .lexical,
     .exhaustiveness_context = .lexical,
     .value_lookup_tracking = .settled,
@@ -22632,6 +22642,7 @@ fn processAppPlatformRequirements(self: *Self, env: *Env) std.mem.Allocator.Erro
                 .expected_var = instantiated.expected_var,
                 .required_ident = required_ident,
                 .platform_region = required_type.region,
+                .is_function = input.env.types.varResolvesToFunction(ModuleEnv.varFrom(required_type.type_anno)),
             };
         }
 
@@ -23255,6 +23266,7 @@ fn beginDef(self: *Self, state: *DefActivity, env: *Env) std.mem.Allocator.Error
     self.checking_binding_rhs = true;
     self.checking_binding_rhs_pattern = def.pattern;
     self.checking_constant_rhs = state.def_is_polymorphic_constant;
+    self.weak_required_alias_rhs = if (self.platformRequiredValue(def_idx)) def.expr else null;
     try self.recordPolymorphicAnnotationOwner(def.annotation, def.pattern);
     // A singleton value definition has no scheme boundary and therefore owns
     // no side-table candidates. Recursive groups still provisionally own every
@@ -23288,7 +23300,7 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: Fx, env: *Env) std.m
     // generalize, so a `..` in their output positions is redundant. Every
     // other value binding is weak (design.md "Value Bindings Generalize By
     // Expression").
-    const binding_generalizes = bindingRhsGeneralizes(&self.cir.store, def.expr) or state.def_is_polymorphic_constant;
+    const binding_generalizes = self.defRhsGeneralizes(def_idx) or state.def_is_polymorphic_constant;
     const applied_annotation = self.appliedAnnotation(def.pattern, def.annotation);
     try self.endBoundedAnnotationRows(state.saved.?.bounding_annotation, applied_annotation, binding_generalizes);
     if (applied_annotation) |annotation_idx| {
@@ -33808,7 +33820,9 @@ fn beginExprCheckFrame(
     frame.suppress_group_member_generalize = self.suppress_generalize_expr == expr_idx;
     if (frame.suppress_group_member_generalize) self.suppress_generalize_expr = null;
 
-    frame.should_generalize = !frame.suppress_group_member_generalize and
+    const weak_required_alias = self.weak_required_alias_rhs == expr_idx;
+    self.weak_required_alias_rhs = null;
+    frame.should_generalize = !frame.suppress_group_member_generalize and !weak_required_alias and
         (frame.generalizes_constant or
             self.shouldGeneralize(expr_idx, frame.is_binding_rhs, frame.is_call_arg, frame.is_forwarded_result));
     // A polymorphic constant's scheme quantifies only variables that carry
@@ -40329,6 +40343,22 @@ fn bindingRhsGeneralizes(store: *const CIR.NodeStore, expr_idx: CIR.Expr.Idx) bo
     return isFunctionDef(store, expr_idx) or isValueAlias(store.exprKind(expr_idx));
 }
 
+/// Whether top-level definition `def_idx` is one a platform requires at a
+/// type other than a function's (design.md "Platform-Required Values"). A
+/// required value has one type throughout the application, so it never
+/// generalizes, not even as a bare alias of a polymorphic binding.
+fn platformRequiredValue(self: *const Self, def_idx: CIR.Def.Idx) bool {
+    const required = self.platform_required_defs.get(def_idx) orelse return false;
+    return !required.is_function;
+}
+
+/// Whether top-level definition `def_idx` generalizes by its right-hand side
+/// (`bindingRhsGeneralizes`): a platform-required value never does
+/// (`platformRequiredValue`).
+fn defRhsGeneralizes(self: *const Self, def_idx: CIR.Def.Idx) bool {
+    return bindingRhsGeneralizes(&self.cir.store, self.cir.store.getDef(def_idx).expr) and !self.platformRequiredValue(def_idx);
+}
+
 /// Whether a top-level definition is a polymorphic constant (design.md
 /// "Polymorphic Constants"): a value definition (its right-hand side is not
 /// one `bindingRhsGeneralizes` admits) bound to one name, in a binding group
@@ -40432,7 +40462,7 @@ fn keepWeakGroupMembersWeak(self: *Self, defs: []const CIR.Def.Idx, env: *Env) s
     defer pending.deinit(self.gpa);
     for (defs) |def_idx| {
         const def = self.cir.store.getDef(def_idx);
-        if (bindingRhsGeneralizes(&self.cir.store, def.expr)) continue;
+        if (self.defRhsGeneralizes(def_idx)) continue;
         try pending.append(self.gpa, ModuleEnv.varFrom(def.pattern));
         try pending.append(self.gpa, ModuleEnv.varFrom(def.expr));
     }
@@ -40504,6 +40534,7 @@ fn valueAnnotationIsRejected(self: *const Self, annotation_idx: CIR.Annotation.I
 fn topLevelValueAnnotationIsRejected(self: *const Self, def_idx: CIR.Def.Idx, annotation_idx: CIR.Annotation.Idx) bool {
     const annotation = self.cir.store.getAnnotation(annotation_idx);
     if (self.topLevelConstantGeneralizes(def_idx)) return annotation.introduces_type_var and annotation.where != null;
+    if (self.platformRequiredValue(def_idx)) return annotation.introduces_type_var;
     return self.valueAnnotationIsRejected(annotation_idx, self.cir.store.getDef(def_idx).expr);
 }
 
