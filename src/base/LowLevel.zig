@@ -208,6 +208,10 @@ pub const LowLevel = enum(u16) {
     num_int_mul_crash_on_overflow,
     num_int_mul_overflows,
     num_int_mul_proven_cannot_overflow,
+    /// The high 128 bits of the 256-bit product of two U128 operands. Only
+    /// the compiler emits it, when it lowers a 128-bit division by a constant
+    /// or a Dec multiplication by a literal (`src/lir/constant_operands.zig`).
+    u128_mul_high,
     num_float_add,
     num_float_sub,
     num_float_mul,
@@ -1168,9 +1172,13 @@ pub const LowLevel = enum(u16) {
         .str_reserve = byType(.runtimeUniqueness(arg_0)),
         .str_release_excess_capacity = byType(.runtimeUniqueness(arg_0)).total(),
 
-        .str_drop_prefix = byType(.retainsSharingArgs(arg_0)).total(),
-        .str_drop_suffix = byType(.retainsSharingArgs(arg_0)).total(),
-        .str_substring_unsafe = byType(.retainsSharingArgs(arg_0)),
+        // A cut of a string never allocates and never consumes it: the
+        // result is the string itself or a seamless slice of its allocation.
+        // ARC solves it as a borrow of the string, and retains the result
+        // only where the cut must own its reference.
+        .str_drop_prefix = byType(.retainsResultBorrowingArgs(arg_0)).total(),
+        .str_drop_suffix = byType(.retainsResultBorrowingArgs(arg_0)).total(),
+        .str_substring_unsafe = byType(.retainsResultBorrowingArgs(arg_0)),
 
         .str_drop_prefix_caseless_ascii = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
         .str_split_first = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
@@ -1429,6 +1437,7 @@ pub const LowLevel = enum(u16) {
         .num_int_sub_overflows = byType(.none()).total(),
         .num_int_sub_proven_cannot_overflow = byType(.none()),
         .num_int_mul_wrap = byType(.none()).total(),
+        .u128_mul_high = byType(.none()).total(),
         .num_int_mul_crash_on_overflow = byType(.none()),
         .num_int_mul_overflows = byType(.none()).total(),
         .num_int_mul_proven_cannot_overflow = byType(.none()),
