@@ -138,9 +138,6 @@ const Phase = struct {
     /// failed), and the row prints without a memory column.
     mem_min: u64 = std.math.maxInt(u64),
     mem_max: u64 = 0,
-    /// Per-sub memory ranges, filled only for sequential breakdowns by
-    /// slicing the sample buffer over each sub's reconstructed window.
-    sub_mem: [max_subphases]Reporter.MemRange = @splat(.{}),
     /// Preformatted text written beneath the phase's rows (for example LLVM's
     /// per-pass timing report). Owned by the caller of `attachDetail`.
     detail: []const u8 = "",
@@ -171,13 +168,6 @@ pub const Reporter = struct {
     start_ts: std.Io.Timestamp,
 
     mutex: std.Io.Mutex = .init,
-    /// Timestamped footprint samples for slicing sequential breakdowns.
-    /// When full, every other sample is dropped and the stride doubles, so
-    /// resolution degrades gracefully on long operations.
-    samples: [4096]MemSample = undefined,
-    sample_len: u16 = 0,
-    sample_stride_ns: u64 = mem_tick_ns,
-    last_sample_ns: u64 = 0,
     /// Largest footprint sampled over the whole operation.
     peak_bytes: u64 = 0,
     phases: [max_phases]Phase = undefined,
@@ -256,14 +246,6 @@ pub const Reporter = struct {
         self.endActiveLocked(subs);
     }
 
-    /// End the active phase with a breakdown, excluding `excluded_ns` of its
-    /// wall time that a separately reported phase accounts for.
-    pub fn endWithBreakdownExcluding(self: *Reporter, subs: []const SubTiming, excluded_ns: u64) void {
-        self.mutex.lockUncancelable(self.std_io);
-        defer self.mutex.unlock(self.std_io);
-        self.endActiveExcludingLocked(subs, excluded_ns);
-    }
-
     /// End the active phase with aggregate/interleaved subtimings while keeping
     /// its wall-time parent row visible even when no memory sample was recorded.
     pub fn endWithParentBreakdown(self: *Reporter, subs: []const SubTiming) void {
@@ -274,26 +256,14 @@ pub const Reporter = struct {
         self.endActiveLocked(subs);
     }
 
-    /// A memory range observed by the producer of an externally timed phase.
-    /// The reporter cannot window-sample work that runs interleaved inside
-    /// another phase, so the producer supplies its own boundary readings.
-    pub const MemRange = struct {
-        min: u64 = std.math.maxInt(u64),
-        max: u64 = 0,
-    };
-
-    const MemSample = struct {
-        at_ns: u64,
-        bytes: u64,
-    };
-
     /// Append a phase that completed inside another synchronous operation.
     /// The parent row shows `duration_ns`, followed by indented sub-timings.
+    /// Its work ran inside another phase's window, so it has no memory range
+    /// of its own.
     pub fn recordCompletedWithBreakdown(
         self: *Reporter,
         name: []const u8,
         duration_ns: u64,
-        mem: MemRange,
         subs: []const SubTiming,
     ) void {
         self.mutex.lockUncancelable(self.std_io);
@@ -307,8 +277,6 @@ pub const Reporter = struct {
             .start_ns = 0,
             .end_ns = duration_ns,
             .show_parent_with_subs = true,
-            .mem_min = mem.min,
-            .mem_max = if (self.always) mem.max else 0,
         };
         const n = @min(subs.len, self.phases[idx].sub.len);
         for (subs[0..n], 0..) |sub, i| {
@@ -421,13 +389,9 @@ pub const Reporter = struct {
     }
 
     fn endActiveLocked(self: *Reporter, subs: []const SubTiming) void {
-        self.endActiveExcludingLocked(subs, 0);
-    }
-
-    fn endActiveExcludingLocked(self: *Reporter, subs: []const SubTiming, excluded_ns: u64) void {
         const idx = self.active orelse return;
         self.sampleMemoryLocked();
-        self.phases[idx].end_ns = @max(self.phases[idx].start_ns, self.elapsedNs() -| excluded_ns);
+        self.phases[idx].end_ns = self.elapsedNs();
         const n = @min(subs.len, self.phases[idx].sub.len);
         for (subs[0..n], 0..) |s, i| {
             std.debug.assert(s.name.len <= child_name_width);
@@ -537,8 +501,8 @@ pub const Reporter = struct {
     }
 
     /// Fold the current process footprint into the active phase's range and
-    /// the sample buffer. Caller holds the mutex. Only `--timings` runs pay
-    /// for the read.
+    /// the operation's peak. Caller holds the mutex. Only `--timings` runs
+    /// pay for the read.
     fn sampleMemoryLocked(self: *Reporter) void {
         if (!self.always) return;
         const idx = self.active orelse return;
@@ -547,22 +511,6 @@ pub const Reporter = struct {
         if (bytes < p.mem_min) p.mem_min = bytes;
         if (bytes > p.mem_max) p.mem_max = bytes;
         if (bytes > self.peak_bytes) self.peak_bytes = bytes;
-
-        const now = self.elapsedNs();
-        if (self.sample_len > 0 and now - self.last_sample_ns < self.sample_stride_ns) return;
-        if (self.sample_len == self.samples.len) {
-            var write: u16 = 0;
-            var read: u16 = 0;
-            while (read < self.sample_len) : (read += 2) {
-                self.samples[write] = self.samples[read];
-                write += 1;
-            }
-            self.sample_len = write;
-            self.sample_stride_ns *= 2;
-        }
-        self.samples[self.sample_len] = .{ .at_ns = now, .bytes = bytes };
-        self.sample_len += 1;
-        self.last_sample_ns = now;
     }
 
     /// One animation frame. Caller holds the mutex.
@@ -694,16 +642,13 @@ pub const Reporter = struct {
                 const parent_dur = formatCompletedRowDuration(&parent_buf, total);
                 self.writer.print("  {s} {f} {s}{s}\n", .{ check, padName(p.name), parent_dur, mem }) catch {};
             }
-            for (p.sub[0..p.sub_len], 0..) |s, sub_index| {
+            for (p.sub[0..p.sub_len]) |s| {
                 var buf: [32]u8 = undefined;
                 const dur = formatCompletedRowDuration(&buf, s.ns);
-                var sub_mem_buf: [48]u8 = undefined;
-                const sub_range = p.sub_mem[sub_index];
-                const sub_mem = formatMemRange(&sub_mem_buf, sub_range.min, sub_range.max);
                 if (show_parent) {
-                    self.writer.print("      {f} {s}{s}\n", .{ padChildName(s.name), dur, sub_mem }) catch {};
+                    self.writer.print("      {f} {s}\n", .{ padChildName(s.name), dur }) catch {};
                 } else {
-                    self.writer.print("  {s} {f} {s}{s}\n", .{ check, padName(s.name), dur, sub_mem }) catch {};
+                    self.writer.print("  {s} {f} {s}\n", .{ check, padName(s.name), dur }) catch {};
                 }
             }
             return;
@@ -970,7 +915,7 @@ fn collectStatic(buf: *std.Io.Writer.Allocating, timings_flag: bool) void {
         .{ .name = "Name Resolution", .ns = 20 * std.time.ns_per_ms },
         .{ .name = "Type Inference", .ns = 30 * std.time.ns_per_ms },
     });
-    reporter.recordCompletedWithBreakdown("Compile-Time Evaluation", 70 * std.time.ns_per_ms, .{}, &.{
+    reporter.recordCompletedWithBreakdown("Compile-Time Evaluation", 70 * std.time.ns_per_ms, &.{
         .{ .name = "Monotype Lowering", .ns = 40 * std.time.ns_per_ms },
         .{ .name = "LIR Generation", .ns = 10 * std.time.ns_per_ms },
         .{ .name = "LIR Passes", .ns = 3 * std.time.ns_per_ms },
@@ -1239,7 +1184,7 @@ test "totals, phase, and sub-timing durations end in one column" {
         .{ .name = "Parsing (summed)", .ns = 10 * std.time.ns_per_ms },
         .{ .name = "Specialization Lookup + Reservation", .ns = 3 * std.time.ns_per_ms },
     });
-    reporter.recordCompletedWithBreakdown("Shared Lowering + Compile-Time Eval", 1_309 * std.time.ns_per_ms, .{}, &.{
+    reporter.recordCompletedWithBreakdown("Shared Lowering + Compile-Time Eval", 1_309 * std.time.ns_per_ms, &.{
         .{ .name = "Specialization Lookup + Reservation", .ns = 46 * std.time.ns_per_ms },
         .{ .name = "Execution", .ns = 1_053 * std.time.ns_per_ms },
     });

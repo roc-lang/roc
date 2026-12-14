@@ -2060,7 +2060,8 @@ pub const StoredImageStaticData = struct {
     node: checked.ConstNodeId,
 };
 
-/// The value-form expression `expr` of `module` that its body keeps.
+/// The value-form expression `expr` of `module` that its body keeps, or a
+/// non-empty list that is a part of one.
 pub const InlineLiteralStaticData = struct {
     module: checked.ModuleId,
     expr: can.CIR.Expr.Idx,
