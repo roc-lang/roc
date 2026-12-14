@@ -101,10 +101,34 @@ test "issue 13521: a tag column after a literal column closes like one before it
     }
 }
 
-test "issue 13521: a tag column after a wildcard-only miss closes like one before it" {
-    // With the tag column first, `(<other>, True)` is missed. With it second,
-    // the missed values `(<other>, _)` hide the other tag under a wildcard; it
-    // is missed all the same, so both orders close `x`.
+test "issue 13521: a tag column closes the same way before or after a column a wildcard leaves unmatched" {
+    // `(<other>, 1)` is unmatched with `x`'s other tag alone, so `x` closes
+    // whichever column comes first, though with the number first the only
+    // missing row, `(_, _)`, hides that tag under a wildcard.
+    const source =
+        \\tag_first = |x, n| match (x, n) {
+        \\    (A, 0) => 1.I64
+        \\    (_, 0) => 2
+        \\}
+        \\tag_second = |n, x| match (n, x) {
+        \\    (0, A) => 1.I64
+        \\    (0, _) => 2
+        \\}
+    ;
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+    for ([_][]const u8{ "tag_first", "tag_second" }) |name| {
+        const def_type = try env.allocDefType(std.testing.allocator, name);
+        defer std.testing.allocator.free(def_type);
+        errdefer std.debug.print("{s} : {s}\n", .{ name, def_type });
+        try std.testing.expect(std.mem.find(u8, def_type, "[A]") != null);
+        try std.testing.expect(std.mem.find(u8, def_type, "[A, ..]") == null);
+    }
+}
+
+test "issue 13521: a tag column stays open the same way before or after a tail that explains the miss" {
+    // Every unmatched value has another tag in `b`'s place, and `b` closing
+    // alone covers them, so `b` closes and `x` stays open in both orders.
     const source =
         \\tag_first = |x, b| match (x, b) {
         \\    (A, True) => 1.I64
@@ -117,8 +141,8 @@ test "issue 13521: a tag column after a wildcard-only miss closes like one befor
     ;
     var env = try TestEnv.init("Test", source);
     defer env.deinit();
-    try env.assertDefType("tag_first", "[A], [True] -> I64");
-    try env.assertDefType("tag_second", "[True], [A] -> I64");
+    try env.assertDefType("tag_first", "[A, ..], [True] -> I64");
+    try env.assertDefType("tag_second", "[True], [A, ..] -> I64");
 }
 
 test "issue 13521: a tail whose other tag is missed after the listed rows still closes" {
@@ -138,24 +162,39 @@ test "issue 13521: a tail whose other tag is missed after the listed rows still 
     defer std.testing.allocator.free(def_type);
     if (!std.mem.startsWith(u8, def_type, "[A], ")) std.debug.print("late : {s}\n", .{def_type});
     try std.testing.expect(std.mem.startsWith(u8, def_type, "[A], "));
-    // Every missed row was found, so the report counts the ones it leaves out.
-    try env.assertOneTypeProblemMsgContains("Non Exhaustive Match", "...and 5 more.");
+    // With `x` closed, the walk that lists missing rows stops at the ninth.
+    try env.assertOneTypeProblemMsgContains("Non Exhaustive Match", "Here are some examples of missing patterns:");
 }
 
 test "issue 13521: a report calls a partial list of missing patterns examples" {
     const source =
-        \\value : [A, B], [A, B], [A, B], [A, B] -> I64
+        \\value : I64, I64, I64, I64 -> I64
         \\value = |a, b, c, d| match (a, b, c, d) {
-        \\    (A, A, A, A) => 1
+        \\    (0, 0, 0, 0) => 1
+        \\    (1, 1, 1, 1) => 2
+        \\    (2, 2, 2, 2) => 3
+        \\    (3, 3, 3, 3) => 4
         \\}
     ;
     var env = try TestEnv.init("Test", source);
     defer env.deinit();
     const rendered = try env.allocOneTypeProblemMsg("Non Exhaustive Match");
     defer env.gpa.free(rendered);
+    errdefer std.debug.print("{s}\n", .{rendered});
     try std.testing.expect(std.mem.find(u8, rendered, "Here are some examples of missing patterns:") != null);
     try std.testing.expect(std.mem.find(u8, rendered, "more.") == null);
-    try std.testing.expectEqual(@as(usize, 8), std.mem.count(u8, rendered, "\n    `("));
+    try std.testing.expectEqual(@as(usize, 8), listedPatterns(rendered));
+}
+
+/// The missing patterns a rendered report lists, one per line.
+fn listedPatterns(rendered: []const u8) usize {
+    var count: usize = 0;
+    var lines = std.mem.splitScalar(u8, rendered, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trimStart(u8, line, " `");
+        if (std.mem.startsWith(u8, trimmed, "(")) count += 1;
+    }
+    return count;
 }
 
 test "issue 13521: a guarded wildcard does not keep a tail open" {

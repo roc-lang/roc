@@ -3130,15 +3130,18 @@ const ExhaustiveCtx = struct {
     /// Inference tails this walk treats as closed, by root: their open
     /// alternative is not a value.
     closed: *const collections.DenseMapUnmanaged(Var, void),
+    /// The same tails as a list, for inhabitedness queries.
+    closed_list: []const Var,
     /// Whether the walk finds the inference tails whose open alternative
     /// some missing value has.
     finds_open_tails: bool,
     /// Those tails, by root, in the order found.
     open_tails: std.ArrayListUnmanaged(Var) = .empty,
     open_tail_index: collections.DenseMapUnmanaged(Var, u32) = .empty,
-    /// Every tail some value of the scrutinee has another tag in place of,
-    /// computed once the walk has more rows than it lists. When the walk has
-    /// found all of them, nothing it could still find matters.
+    /// Every tail the walk could find: given, or else every tail some value
+    /// of the scrutinee has another tag in place of, computed once the walk
+    /// has more rows than it lists. When the walk has found all of them,
+    /// nothing it could still find matters.
     candidates: ?collections.DenseMapUnmanaged(Var, void) = null,
     candidates_found: usize = 0,
     /// Missing rows found, each of which is one missing row of the match.
@@ -3148,11 +3151,37 @@ const ExhaustiveCtx = struct {
     /// `reachOpenTails` by type root.
     reached: std.AutoHashMapUnmanaged(Var, []const ReachedTail) = .empty,
 
+    /// Whether `type_var` has a value with this walk's tails closed.
+    fn inhabited(ctx: *const ExhaustiveCtx, type_var: Var) Allocator.Error!bool {
+        return isTypeInhabitedWithKnownEmpty(ctx.type_store, ctx.builtin_idents, type_var, ctx.closed_list);
+    }
+
+    /// Whether every one of a tag's payload types has a value with this
+    /// walk's tails closed.
+    fn argsInhabited(ctx: *const ExhaustiveCtx, args: CtorArgTypes) Allocator.Error!bool {
+        for (0..args.len()) |offset| {
+            if (!try ctx.inhabited(args.get(ctx.type_store, offset))) return false;
+        }
+        return true;
+    }
+
+    /// Whether a value of `alt`, a constructor of the first of `columns`,
+    /// exists with this walk's tails closed.
+    fn altInhabited(ctx: *const ExhaustiveCtx, alt: CtorInfo, family: Union, columns: ColumnTypes) Allocator.Error!bool {
+        return switch (family.render_as) {
+            .tag => ctx.argsInhabited(alt.tagArgs()),
+            .tuple, .record, .opaque_type => ctx.inhabited(columns.types[0]),
+        };
+    }
+
     /// Whether the rest of the walk can change nothing the check reports.
     /// Past the listed rows, only tails not found yet matter.
     fn shouldStop(ctx: *ExhaustiveCtx) PatternResolveError!bool {
-        if (ctx.found <= max_listed_missing) return false;
-        if (ctx.finds_open_tails and ctx.candidates == null) {
+        if (!ctx.finds_open_tails) {
+            if (ctx.found > max_listed_missing) ctx.stopped = true;
+            return ctx.stopped;
+        }
+        if (ctx.candidates == null and ctx.found > max_listed_missing) {
             var candidates: collections.DenseMapUnmanaged(Var, void) = .empty;
             const reached = try ctx.reachOpenTails(ctx.scrutinee_type, ctx.scrutinee_constructed_tags);
             for (reached) |entry| try candidates.put(ctx.allocator, entry.tail, {});
@@ -3160,9 +3189,11 @@ const ExhaustiveCtx = struct {
             ctx.candidates = candidates;
             ctx.candidates_found = ctx.open_tails.items.len;
         }
-        const stop = if (ctx.candidates) |candidates| ctx.candidates_found == candidates.count() else true;
-        if (stop) ctx.stopped = true;
-        return stop;
+        // Rows a walk that finds tails lists are used only when it finds
+        // none, and then it stops only past the listed rows.
+        const candidates = ctx.candidates orelse return false;
+        if (ctx.candidates_found == candidates.count()) ctx.stopped = true;
+        return ctx.stopped;
     }
 
     /// A missing row showing `row`, a missing value with another tag in place
@@ -3257,7 +3288,7 @@ const ExhaustiveCtx = struct {
                         .nominal_type => |nominal| {
                             if (idents.isBuiltinListType(nominal)) {
                                 const args = store.sliceNominalArgs(nominal);
-                                if (args.len == 1 and try isTypeInhabited(store, idents, args[0])) {
+                                if (args.len == 1 and try ctx.inhabited(args[0])) {
                                     try pushReachNode(allocator, store, &nodes, &visited, args[0], node_index, .list_elem);
                                 }
                                 break :expand;
@@ -3275,7 +3306,7 @@ const ExhaustiveCtx = struct {
                                     .opaque_type => {},
                                 }
                                 if (ctorNeverConstructed(restricted, union_info, alt)) continue;
-                                if (!try areAllCtorArgTypesInhabited(store, idents, alt.tagArgs())) continue;
+                                if (!try ctx.argsInhabited(alt.tagArgs())) continue;
                                 for (0..alt.arity) |arg| {
                                     try pushReachNode(allocator, store, &nodes, &visited, alt.tag_args.get(store, arg), node_index, .{ .tag_arg = .{
                                         .union_info = union_info,
@@ -3287,6 +3318,7 @@ const ExhaustiveCtx = struct {
                             const flex = union_info.flex_extension orelse break :expand;
                             if (restricted != null) break :expand;
                             const tail = resolveRoot(store, flex);
+                            if (ctx.closed.contains(tail)) break :expand;
                             if ((try seen_tails.getOrPut(allocator, tail)).found_existing) break :expand;
                             const open_alt = union_info.alternatives[union_info.alternatives.len - 1];
                             const open_pattern: Pattern = .{ .ctor = .{ .union_info = union_info, .tag_id = open_alt.tag_id, .args = &.{} } };
@@ -3305,7 +3337,7 @@ const ExhaustiveCtx = struct {
                                     for (0..fields.count) |offset| {
                                         const field = store.getRecordFieldAt(fields, @intCast(offset));
                                         const field_type = field.presence.typeVar();
-                                        if (!try isTypeInhabited(store, idents, field_type)) continue;
+                                        if (!try ctx.inhabited(field_type)) continue;
                                         try pushReachNode(allocator, store, &nodes, &visited, field_type, node_index, .{ .record_field = .{
                                             .name = field.name,
                                             .field_type = field_type,
@@ -3566,11 +3598,14 @@ const Coverage = struct {
 /// Check whether a sketched pattern matrix is exhaustive. Patterns are
 /// resolved on demand when type information is needed.
 ///
-/// A match closes an inference tail exactly when some value with another tag
-/// in the tail's place goes unmatched. Closing a tail only removes values, so
-/// it can make no other tail's open alternative go unmatched: one walk with
-/// every tail open finds the tails to close, and a second walk with them
-/// closed finds what the match leaves unmatched.
+/// A match closes an inference tail when some value with another tag in the
+/// tail's place, and a named tag everywhere else, goes unmatched: the other
+/// tag alone explains that miss. A value can need another tag in two or more
+/// places at once, as `(<other>, <other>)` does against `(A, _)` and
+/// `(_, A)`; once those first tails are closed, the match closes every tail
+/// such a remaining value has another tag in place of. Closing a tail only
+/// removes values, so neither step depends on the order columns are walked
+/// in, and closing never makes another tail's open alternative go unmatched.
 ///
 /// Each specialization is a queued call and each check waiting on one is an
 /// explicit frame, so nesting depth never becomes native call depth.
@@ -3583,43 +3618,119 @@ fn checkExhaustiveSketched(
     constructed_tags: ?[]const Ident.Idx,
 ) PatternResolveError!Coverage {
     std.debug.assert(column_types.types.len == 1);
-    const no_closed: collections.DenseMapUnmanaged(Var, void) = .empty;
-    var open_walk: ExhaustiveCtx = .{
+    const run: WalkRun = .{
         .allocator = allocator,
         .type_store = type_store,
         .builtin_idents = builtin_idents,
-        .scrutinee_type = column_types.types[0],
-        .scrutinee_constructed_tags = constructed_tags,
-        .closed = &no_closed,
-        .finds_open_tails = true,
+        .matrix = matrix,
+        .column_types = column_types,
+        .constructed_tags = constructed_tags,
     };
-    const open_rows = try walkExhaustiveness(&open_walk, matrix, column_types, constructed_tags);
-    const closed_tails = open_walk.open_tails.items;
-    if (closed_tails.len == 0) return coverage(&open_walk, open_rows, &.{}, &.{});
 
-    const closed_rows = try allocator.alloc([]const Pattern, closed_tails.len);
-    var witnessed: usize = 0;
-    for (open_rows) |row| {
-        const index = row.witness orelse continue;
-        closed_rows[index] = row.patterns;
-        witnessed += 1;
+    // Every tail open: the tails some unmatched value has another tag in
+    // place of. No other tail can close.
+    var open = try run.walk(&.{}, .all);
+    const missed = open.ctx.open_tails.items;
+    if (missed.len == 0) return coverage(&open.ctx, open.rows, &.{}, &.{});
+
+    var closed_tails: std.ArrayListUnmanaged(Var) = .empty;
+    var closed_rows: std.ArrayListUnmanaged([]const Pattern) = .empty;
+
+    // The tails whose other tag goes unmatched with every other tail closed.
+    if (missed.len == 1) {
+        try closed_tails.append(allocator, missed[0]);
+        try closed_rows.append(allocator, witnessRow(open.rows, 0));
+    } else {
+        const others = try allocator.alloc(Var, missed.len - 1);
+        for (missed, 0..) |tail, i| {
+            @memcpy(others[0..i], missed[0..i]);
+            @memcpy(others[i..], missed[i + 1 ..]);
+            const alone = try run.walk(others, .{ .only = (&tail)[0..1] });
+            const found = alone.ctx.open_tails.items;
+            std.debug.assert(found.len <= 1);
+            if (found.len == 0) continue;
+            std.debug.assert(found[0] == tail);
+            try closed_tails.append(allocator, tail);
+            try closed_rows.append(allocator, witnessRow(alone.rows, 0));
+        }
     }
-    std.debug.assert(witnessed == closed_tails.len);
 
-    var closed: collections.DenseMapUnmanaged(Var, void) = .empty;
-    for (closed_tails) |tail| try closed.put(allocator, tail, {});
-    var closed_walk: ExhaustiveCtx = .{
-        .allocator = allocator,
-        .type_store = type_store,
-        .builtin_idents = builtin_idents,
-        .scrutinee_type = column_types.types[0],
-        .scrutinee_constructed_tags = constructed_tags,
-        .closed = &closed,
-        .finds_open_tails = false,
-    };
-    const rows = try walkExhaustiveness(&closed_walk, matrix, column_types, constructed_tags);
-    return coverage(&closed_walk, rows, closed_tails, closed_rows);
+    // The tails a remaining unmatched value has another tag in place of.
+    if (closed_tails.items.len < missed.len) {
+        var unclosed: std.ArrayListUnmanaged(Var) = .empty;
+        for (missed) |tail| {
+            if (!varsContain(closed_tails.items, tail)) try unclosed.append(allocator, tail);
+        }
+        const remaining = try run.walk(closed_tails.items, .{ .only = unclosed.items });
+        for (remaining.ctx.open_tails.items, 0..) |tail, index| {
+            try closed_tails.append(allocator, tail);
+            try closed_rows.append(allocator, witnessRow(remaining.rows, @intCast(index)));
+        }
+    }
+
+    var listing = try run.walk(closed_tails.items, .none);
+    return coverage(&listing.ctx, listing.rows, closed_tails.items, closed_rows.items);
 }
+
+fn varsContain(vars: []const Var, var_: Var) bool {
+    for (vars) |candidate| {
+        if (candidate == var_) return true;
+    }
+    return false;
+}
+
+/// The row of `rows` that shows the open alternative of the walk's tail
+/// `index`.
+fn witnessRow(rows: MissingRows, index: u32) []const Pattern {
+    for (rows) |row| {
+        if (row.witness == index) return row.patterns;
+    }
+    exhaustiveInvariant("a tail a walk found has no row showing its open alternative", .{});
+}
+
+/// One match's coverage, walked with different tails closed.
+const WalkRun = struct {
+    allocator: std.mem.Allocator,
+    type_store: *TypeStore,
+    builtin_idents: BuiltinIdents,
+    matrix: SketchedMatrix,
+    column_types: ColumnTypes,
+    constructed_tags: ?[]const Ident.Idx,
+
+    const Result = struct { ctx: ExhaustiveCtx, rows: MissingRows };
+
+    /// Walk with `closed_list` closed. `finds` says whether the walk finds
+    /// tails whose open alternative goes unmatched, and when it is not
+    /// `.all`, the only ones it can find.
+    fn walk(run: WalkRun, closed_list: []const Var, finds: union(enum) { none, all, only: []const Var }) PatternResolveError!Result {
+        const closed = try run.allocator.create(collections.DenseMapUnmanaged(Var, void));
+        closed.* = .empty;
+        for (closed_list) |tail| try closed.put(run.allocator, tail, {});
+        var result: Result = .{
+            .ctx = .{
+                .allocator = run.allocator,
+                .type_store = run.type_store,
+                .builtin_idents = run.builtin_idents,
+                .scrutinee_type = run.column_types.types[0],
+                .scrutinee_constructed_tags = run.constructed_tags,
+                .closed = closed,
+                .closed_list = try run.allocator.dupe(Var, closed_list),
+                .finds_open_tails = finds != .none,
+            },
+            .rows = &.{},
+        };
+        switch (finds) {
+            .none, .all => {},
+            .only => |targets| {
+                var candidates: collections.DenseMapUnmanaged(Var, void) = .empty;
+                for (targets) |tail| try candidates.put(run.allocator, tail, {});
+                result.ctx.candidates = candidates;
+            },
+        }
+        result.rows = try walkExhaustiveness(&result.ctx, run.matrix, run.column_types, run.constructed_tags);
+        return result;
+    }
+};
 
 fn coverage(walk: *const ExhaustiveCtx, rows: MissingRows, closed_tails: []const Var, closed_rows: []const []const Pattern) Allocator.Error!Coverage {
     var listed: std.ArrayListUnmanaged([]const Pattern) = .empty;
@@ -3689,7 +3800,7 @@ fn exhaustiveEnter(
     // remaining product has one (including the zero-column product).
     if (matrix.isEmpty()) {
         for (column_types.types) |col| {
-            if (!try isTypeInhabited(type_store, builtin_idents, col)) return .{ .done = &.{} };
+            if (!try ctx.inhabited(col)) return .{ .done = &.{} };
         }
         return .{ .done = try ctx.emptyMatrixRows(column_types, call.constructed_tags) };
     }
@@ -3710,7 +3821,7 @@ fn exhaustiveEnter(
     switch (ctors) {
         .non_exhaustive_wildcards => {
             // A product with an uninhabited column has no values.
-            if (!try isTypeInhabited(type_store, builtin_idents, first_col_type)) return .{ .done = &.{} };
+            if (!try ctx.inhabited(first_col_type)) return .{ .done = &.{} };
             const new_matrix = try specializeByAnythingSketched(allocator, matrix);
             try frames.append(allocator, .{ .prepend_anything = first_col_type });
             return .{ .call = .{ .matrix = new_matrix, .column_types = column_types.dropFirst(), .close_open_extension = false } };
@@ -3745,7 +3856,7 @@ fn exhaustiveEnter(
 
             // Check if list elements are inhabited. If not, only the empty list exists.
             const elem_type = try getListElemType(type_store, builtin_idents, first_col_type);
-            const elem_inhabited = try isTypeInhabited(type_store, builtin_idents, elem_type);
+            const elem_inhabited = try ctx.inhabited(elem_type);
 
             try frames.append(allocator, .{ .lists = .{
                 .matrix = matrix,
@@ -3804,7 +3915,7 @@ fn exhaustiveResume(
                         .args = split.head_args,
                     } };
                     if (comptime builtin.mode == .debug) {
-                        if (!try missing_pattern.isInhabited(store, ctors.column_types.builtin_idents)) {
+                        if (!try missing_pattern.isInhabitedWithKnownEmpty(store, ctors.column_types.builtin_idents, ctx.closed_list)) {
                             exhaustiveInvariant("a missing row of an inhabited constructor is uninhabited", .{});
                         }
                     }
@@ -3826,7 +3937,7 @@ fn exhaustiveResume(
 
                 // Skip uninhabited constructors - they don't need to be matched
                 // because no values of that constructor can exist.
-                if (!try alt.inhabited(ctors.union_info, ctors.column_types)) {
+                if (!try ctx.altInhabited(alt, ctors.union_info, ctors.column_types)) {
                     continue;
                 }
 
@@ -3936,7 +4047,7 @@ fn keepConstructorTails(ctx: *ExhaustiveCtx, ctors: *ExhaustiveCtorsFrame, speci
             const store = ctx.type_store;
             for (try recordFieldsOf(allocator, store, ctx.builtin_idents, ctors.column_types.types[0])) |field| {
                 if (identSetContains(record.names, field.name)) continue;
-                if (!try isTypeInhabited(store, ctx.builtin_idents, field.field_type)) continue;
+                if (!try ctx.inhabited(field.field_type)) continue;
                 for (try ctx.reachOpenTails(field.field_type, null)) |reached| {
                     if (ctx.open_tail_index.contains(reached.tail)) continue;
                     const names = try allocator.alloc(Ident.Idx, record.names.len + 1);
@@ -4552,8 +4663,8 @@ pub const CheckResult = struct {
     /// Unmatchable rows (patterns on uninhabited types), in source order
     unmatchable_rows: []const UselessRow,
     /// Flex ext vars to close via unification with empty_tag_union: the
-    /// inference tails some value with another tag in their place leaves
-    /// unmatched.
+    /// inference tails whose other tag the match leaves unmatched (see
+    /// `checkExhaustiveSketched`).
     ext_vars_to_close: []const Var,
     /// For each of `ext_vars_to_close`, at the same index: an unmatched value
     /// with another tag in the tail's place, or null when that value is the
