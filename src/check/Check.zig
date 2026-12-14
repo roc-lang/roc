@@ -9197,7 +9197,7 @@ fn finishUnify(self: *Self, result: unifier.Result, b: Var, env: *Env, owner: De
             mismatch.context = self.mismatchContext(mismatch.context, b);
             const roots = self.unify_scratch.rejected_roots orelse
                 base.invariant("type checker invariant violated: a reported mismatch did not record its root operands", .{});
-            mismatch.str_conversion = try self.strConversionFor(mismatch.context, roots.expected, roots.actual);
+            try self.decideStrConversion(problem_idx, mismatch.context, roots.expected, roots.actual);
             try self.noteInterpolationTie(problem_idx);
             try self.refineMethodTypeMismatch(problem_idx);
         },
@@ -9532,12 +9532,13 @@ fn appendTypeMismatch(
         .local_type_escape = unifier.localTypeEscapeCause(&unify_env, expected, actual),
         .record_tail_refusal = self.unify_scratch.record_tail_refusal,
         .tag_tail_closing = self.failedTagTailClosing(),
-        .str_conversion = try self.strConversionFor(
-            diagnostic_ctx,
-            self.types.resolveThroughAliases(expected).desc.content,
-            self.types.resolveThroughAliases(actual).desc.content,
-        ),
     } });
+    try self.decideStrConversion(
+        problem_idx,
+        diagnostic_ctx,
+        self.types.resolveThroughAliases(expected).desc.content,
+        self.types.resolveThroughAliases(actual).desc.content,
+    );
     try unifier.poisonMethodConflictReceivers(&unify_env);
     try self.noteInterpolationTie(problem_idx);
     try self.refineMethodTypeMismatch(problem_idx);
@@ -9587,42 +9588,181 @@ fn exprAtVar(self: *const Self, var_: Var) ?CIR.Expr.Idx {
     return @fromBackingInt(@intCast(raw));
 }
 
-/// The conversion a mismatch's report suggests for a value of type `actual`
-/// used where `expected` is needed in `context`. Only a use where the builtin
-/// `Str` is needed gets one, and only for a value that is not a function.
-/// `to_str` converts a value in any context; defining `to_str` or using
-/// `Str.inspect` is suggested only where the value is handed over to be shown
-/// as a `Str`.
-fn strConversionFor(
+/// Decide the conversion the type mismatch `problem_idx` suggests for a value
+/// of type `actual` used where `expected` is needed in `context`. Only a use
+/// where the builtin `Str` is needed gets one, and only for a value that is
+/// not a function. A conversion method converts a value in any context;
+/// defining `to_str` or using `Str.inspect` is suggested only where the
+/// value is handed over to be shown as a `Str`.
+///
+/// Which conversion method applies is read from the methods' solved types,
+/// and for a type of this module their binding groups may not be checked
+/// yet, so that decision waits for the end of the module
+/// (`decidePendingStrMethodHints`).
+fn decideStrConversion(
     self: *Self,
+    problem_idx: problem.Problem.Idx,
     context: problem.Context,
     expected: types_mod.Content,
     actual: types_mod.Content,
+) Allocator.Error!void {
+    const mismatch = &self.problems.problems.items[@backingInt(problem_idx)].type_mismatch;
+    mismatch.str_conversion = conversion: {
+        // A pattern is not a value a conversion could apply to.
+        if (context == .match_pattern) break :conversion .none;
+        const expected_nominal = expected.unwrapNominalType() orelse break :conversion .none;
+        if (!self.nominalIsBuiltinStrType(expected_nominal)) break :conversion .none;
+        const flat = switch (actual) {
+            .structure => |flat| flat,
+            .flex => |flex| break :conversion if (self.constraintsIncludeNumeral(flex.constraints))
+                try self.numeralStrConversion()
+            else
+                .none,
+            .rigid, .alias, .field_presence, .err => break :conversion .none,
+        };
+        break :conversion switch (flat) {
+            .nominal_type => |nominal| try self.nominalStrConversion(mismatch, nominal, contextShowsValueAsStr(context)),
+            .record, .tuple, .tag_union, .empty_record, .empty_tag_union => if (contextShowsValueAsStr(context)) .inspect else .none,
+            .fn_pure, .fn_effectful, .fn_unbound => .none,
+        };
+    };
+}
+
+/// The conversion a value of the nominal type `nominal_type` gets.
+/// `shows_value` says the value is handed over to be shown as a `Str`. The
+/// conversion methods of a type of this module are recorded on `mismatch`
+/// and decided by `decidePendingStrMethodHints`; until then the problem has
+/// no hint.
+fn nominalStrConversion(
+    self: *Self,
+    mismatch: *problem.TypeMismatch,
+    nominal_type: types_mod.NominalType,
+    shows_value: bool,
 ) Allocator.Error!problem.StrConversion {
-    // A pattern is not a value a conversion could apply to.
-    if (context == .match_pattern) return .none;
-    const expected_nominal = expected.unwrapNominalType() orelse return .none;
-    if (!self.nominalIsBuiltinStrType(expected_nominal)) return .none;
-    const flat = switch (actual) {
-        .structure => |flat| flat,
-        .flex => |flex| return if (self.constraintsIncludeNumeral(flex.constraints))
-            try self.numeralStrConversion()
-        else
-            .none,
-        .rigid, .alias, .field_presence, .err => return .none,
+    const owner_env = self.getNominalOriginEnv(nominal_type);
+    const absent: problem.StrConversion = if (!shows_value)
+        .none
+    else if (nominal_type.origin_module == self.cir.selfModuleIdentity())
+        .define_to_str
+    else
+        .inspect;
+    var methods: problem.PendingStrMethods = .{
+        .method_vars = .initFill(null),
+        .owner_decl = nominal_type.sourceDeclOptional(),
+        .absent = absent,
     };
-    return switch (flat) {
-        .nominal_type => |nominal| if (self.nominalHasMethod(nominal, try self.toStrMethodName()))
-            .to_str
-        else if (!contextShowsValueAsStr(context))
-            .none
-        else if (nominal.origin_module == self.cir.selfModuleIdentity())
-            .define_to_str
-        else
-            .inspect,
-        .record, .tuple, .tag_union, .empty_record, .empty_tag_union => if (contextShowsValueAsStr(context)) .inspect else .none,
-        .fn_pure, .fn_effectful, .fn_unbound => .none,
+    var method_env: ?*const ModuleEnv = null;
+    for (std.enums.values(problem.StrMethod)) |method| {
+        const lookup = self.lookupStaticDispatchMethodBinding(
+            owner_env,
+            nominal_type.sourceDeclOptional(),
+            self.cir,
+            try @constCast(self.cir).insertIdent(base.Ident.for_text(method.text())),
+        ) orelse continue;
+        methods.method_vars.set(method, ModuleEnv.varFrom(lookup.binding.type_node_idx));
+        method_env = lookup.env;
+    }
+    // A type's methods are all declared in its own module.
+    const env = method_env orelse return absent;
+    if (env == self.cir) {
+        mismatch.pending_str_methods = methods;
+        return .none;
+    }
+    return self.strMethodsConversion(env, methods);
+}
+
+/// Decide the hints that wait for the conversion methods of a type of this
+/// module, now that every binding group of the module is checked and each
+/// method's type is solved.
+fn decidePendingStrMethodHints(self: *Self) void {
+    for (self.problems.problems.items) |*item| {
+        if (item.* != .type_mismatch) continue;
+        const mismatch = &item.type_mismatch;
+        const methods = mismatch.pending_str_methods orelse continue;
+        mismatch.str_conversion = self.strMethodsConversion(self.cir, methods);
+        mismatch.pending_str_methods = null;
+    }
+}
+
+/// What a conversion method's call on a value gives.
+const StrMethodResult = enum {
+    /// A `Str`.
+    str,
+    /// A `Try` whose `Ok` holds a `Str`, with any error type.
+    try_str,
+    /// Something else, or the method does not take the value alone.
+    unusable,
+};
+
+/// The conversion `methods` give a value. A `to_str` method decides it alone:
+/// a report never suggests a call that does not give a `Str`, and the other
+/// spellings are looked for only when `to_str` is absent, `try_to_str`
+/// before `to_str_try`. `method_env` declares the methods.
+fn strMethodsConversion(
+    self: *const Self,
+    method_env: *const ModuleEnv,
+    methods: problem.PendingStrMethods,
+) problem.StrConversion {
+    if (methods.method_vars.get(.to_str)) |to_str_var| {
+        return switch (self.strMethodResult(method_env, methods.owner_decl, to_str_var)) {
+            .str => .{ .call = .to_str },
+            .try_str => .{ .call_then_handle_err = .to_str },
+            .unusable => .none,
+        };
+    }
+    for ([_]problem.StrMethod{ .try_to_str, .to_str_try }) |method| {
+        const method_var = methods.method_vars.get(method) orelse continue;
+        switch (self.strMethodResult(method_env, methods.owner_decl, method_var)) {
+            .str => return .{ .call = method },
+            .try_str => return .{ .call_then_handle_err = method },
+            .unusable => {},
+        }
+    }
+    return methods.absent;
+}
+
+/// What calling the method whose type is `method_var` in `method_env` on a
+/// value of the type declared there at `owner_decl` gives: the method must
+/// take that value alone and return the builtin `Str`, or a builtin `Try`
+/// whose `Ok` type is the builtin `Str`.
+fn strMethodResult(self: *const Self, method_env: *const ModuleEnv, owner_decl: ?u32, method_var: Var) StrMethodResult {
+    const method_types: *const types_mod.Store = if (method_env == self.cir) self.types else &method_env.types;
+    const func = switch (method_types.resolveThroughAliases(method_var).desc.content) {
+        .structure => |flat| switch (flat) {
+            .fn_pure, .fn_effectful, .fn_unbound => |func| func,
+            .nominal_type, .record, .tuple, .tag_union, .empty_record, .empty_tag_union => return .unusable,
+        },
+        .flex, .rigid, .alias, .field_presence, .err => return .unusable,
     };
+    if (func.args.len() != 1) return .unusable;
+    switch (method_types.resolveThroughAliases(method_types.sliceVars(func.args)[0]).desc.content) {
+        .flex, .rigid => {},
+        .structure => |flat| switch (flat) {
+            .nominal_type => |receiver| if (receiver.origin_module != method_env.selfModuleIdentity() or
+                receiver.sourceDeclOptional() != owner_decl) return .unusable,
+            .record, .tuple, .tag_union, .empty_record, .empty_tag_union, .fn_pure, .fn_effectful, .fn_unbound => return .unusable,
+        },
+        .alias, .field_presence, .err => return .unusable,
+    }
+    const ret = method_types.resolveThroughAliases(func.ret).desc.content.unwrapNominalType() orelse return .unusable;
+    if (self.builtinNominalIsStr(method_env, ret)) return .str;
+    if (!ret.originIsBuiltin()) return .unusable;
+    const ret_decl = self.builtinNominalDeclForBuiltinSourceDecl(ret.sourceDeclOptional()) orelse return .unusable;
+    if (ret_decl != .try_type) return .unusable;
+    const try_args = method_types.sliceVars(ret.args);
+    if (try_args.len == 0) return .unusable;
+    const ok = method_types.resolveThroughAliases(try_args[0]).desc.content.unwrapNominalType() orelse return .unusable;
+    return if (self.builtinNominalIsStr(method_env, ok)) .try_str else .unusable;
+}
+
+/// Whether `nominal_type`, a type in `env`'s types store, is the builtin
+/// `Str`. Another module's store names its own module's idents, so there
+/// only the builtin declaration identifies `Str`.
+fn builtinNominalIsStr(self: *const Self, env: *const ModuleEnv, nominal_type: types_mod.NominalType) bool {
+    if (env == self.cir) return self.nominalIsBuiltinStrType(nominal_type);
+    const indices = self.builtin_ctx.builtin_indices orelse
+        base.invariant("type checker invariant violated: a method of another module is checked without the builtin indices", .{});
+    return nominal_type.originIsBuiltin() and nominal_type.sourceDeclOptional() == @backingInt(indices.str_type);
 }
 
 /// Whether a mismatch in `context` hands a value over to be shown as a `Str`:
@@ -9688,7 +9828,7 @@ fn numeralStrConversion(self: *Self) Allocator.Error!problem.StrConversion {
     for (builtin_number_kinds) |num_kind| {
         if (!self.builtinNumberHasMethod(num_kind, to_str)) return .none;
     }
-    return .to_str;
+    return .{ .call = .to_str };
 }
 
 /// The `to_str` method name, interned for lookup against a value's type.
@@ -16477,6 +16617,7 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
     try self.finishDispatchReplayFreezes();
     try self.withdrawUnavailableConditionWarnings();
     try self.withdrawSupersededLiteralDefaultWarnings();
+    self.decidePendingStrMethodHints();
 
     try self.publishCallableCheckingFacts();
     try self.recordErroneousNodes();
@@ -22924,6 +23065,7 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
     try self.extendSubstitutionsWithLateSettledRequirements();
     try self.finishDispatchReplayFreezes();
     try self.withdrawUnavailableConditionWarnings();
+    self.decidePendingStrMethodHints();
 
     self.debugAssertNominalDeclTableComplete();
     self.debugAssertFramesBalanced();
@@ -58951,7 +59093,7 @@ inline fn processDeferredDispatchEntryRelations(
 fn recordInterpolationPartTypeMismatch(self: *Self, expected_var: Var, actual_var: Var, actual_before_default: ?SnapshotContentIdx, region: Region) Allocator.Error!void {
     const expected_snapshot = try self.snapshotVarForError(expected_var);
     const actual_snapshot = actual_before_default orelse try self.snapshotVarForError(actual_var);
-    _ = try self.problems.appendProblem(.{ .type_mismatch = .{
+    const problem_idx = try self.problems.appendProblem(.{ .type_mismatch = .{
         .types = .{
             .expected_var = expected_var,
             .expected_snapshot = expected_snapshot,
@@ -58960,12 +59102,13 @@ fn recordInterpolationPartTypeMismatch(self: *Self, expected_var: Var, actual_va
         },
         .actual_region = self.getRegionAt(actual_var),
         .context = .{ .interpolation_part = region },
-        .str_conversion = try self.strConversionFor(
-            .{ .interpolation_part = region },
-            self.types.resolveThroughAliases(expected_var).desc.content,
-            self.types.resolveThroughAliases(actual_var).desc.content,
-        ),
     } });
+    try self.decideStrConversion(
+        problem_idx,
+        .{ .interpolation_part = region },
+        self.types.resolveThroughAliases(expected_var).desc.content,
+        self.types.resolveThroughAliases(actual_var).desc.content,
+    );
 }
 
 /// Inside an open probe, validate the constraints already attached to an
@@ -68352,7 +68495,7 @@ fn recordRolledBackTypeMismatch(self: *Self, actual: Var, expected: Var, ctx: pr
     const expected_snapshot = try self.snapshotVarForError(expected);
     const actual_snapshot = try self.snapshotVarForError(actual);
     const context = self.mismatchContext(ctx, actual);
-    _ = try self.problems.appendProblem(.{ .type_mismatch = .{
+    const problem_idx = try self.problems.appendProblem(.{ .type_mismatch = .{
         .types = .{
             .expected_var = expected,
             .expected_snapshot = expected_snapshot,
@@ -68361,12 +68504,13 @@ fn recordRolledBackTypeMismatch(self: *Self, actual: Var, expected: Var, ctx: pr
         },
         .actual_region = self.getRegionAt(actual),
         .context = context,
-        .str_conversion = try self.strConversionFor(
-            context,
-            self.types.resolveThroughAliases(expected).desc.content,
-            self.types.resolveThroughAliases(actual).desc.content,
-        ),
     } });
+    try self.decideStrConversion(
+        problem_idx,
+        context,
+        self.types.resolveThroughAliases(expected).desc.content,
+        self.types.resolveThroughAliases(actual).desc.content,
+    );
 }
 
 /// Small random types over a module's `Str`, `U64` and `Choice(a) := [Yes(a), No]`, for tests
