@@ -57,10 +57,9 @@ pub const Header = struct {
         }
 
         const header = @as(*Header, @ptrCast(buf.ptr));
-        const data_end = data_offset + header.data_size;
 
         // The buffer might not contain complete data after the header
-        if (buf.len < data_end) {
+        if (buf.len - data_offset < header.data_size) {
             return InitError.PartialRead;
         }
 
