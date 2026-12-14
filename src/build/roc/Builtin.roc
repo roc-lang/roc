@@ -16676,7 +16676,8 @@ Builtin :: [].{
 				}
 			}
 
-			## Negate a [Dec].
+			## Negate a [Dec]. Crashes on [Dec.lowest], since its positive magnitude
+			## does not fit in a [Dec].
 			## ```roc
 			## expect Dec.negate(3.5) == -3.5
 			##

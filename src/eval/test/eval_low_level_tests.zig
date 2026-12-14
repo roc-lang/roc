@@ -880,6 +880,21 @@ pub const tests = [_]TestCase{
         .expected = .{ .crash = {} },
     },
     .{
+        .name = "low_level - Dec.negate lowest crashes on overflow",
+        .source = "Dec.negate(Dec.lowest)",
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "low_level - unary minus on Dec.lowest crashes on overflow",
+        .source = "{\n    x = Dec.lowest\n    -x\n}",
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "low_level - Dec.negate just above lowest is exact",
+        .source = "Dec.negate(Dec.from_attos(I128.lowest + 1)) == Dec.highest",
+        .expected = .{ .inspect_str = "True" },
+    },
+    .{
         .name = "low_level - Dec.lowest divided by negative one crashes on overflow",
         .source = "Dec.lowest / -1.0",
         .expected = .{ .crash = {} },
