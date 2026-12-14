@@ -1066,6 +1066,11 @@ const ValueInfo = struct {
     lenders: []const ValueId,
     /// True for borrowed proc parameters: live for the whole call by ABI.
     always_live: bool,
+    /// An immortal value (design.md "Borrows Beyond One Lender"): an image
+    /// literal, an aggregate holding no refcounted operand, or a borrowed
+    /// call result with no lender. It is always live, and the units left on
+    /// it at a terminal are no leak: nothing it holds is ever freed.
+    immortal: bool = false,
     /// Container value this value was field-read from, or `no_value`. A
     /// unit-less consume or release of this value may claim the container's
     /// stored unit for that field instead of failing (a field take).
@@ -1582,6 +1587,12 @@ const LocalSummary = struct {
     /// ownership unit, so rebuilt states must keep it readable after the
     /// unit moves on.
     abi_live: bool = false,
+    /// True when the summarized value is immortal (design.md "Borrows Beyond
+    /// One Lender"): an image literal or a value built only from immortal
+    /// parts, exempt from the leak check and always live (so `abi_live` is
+    /// set too). An entry immortal in one state and mortal in another meets
+    /// to the mortal entry (`immortalMeetsMortal`).
+    immortal: bool = false,
     /// The payload's producer-declared conditional state is unresolved on this
     /// path. This is independent of ownership class because the cell can be
     /// physically uninitialized until its explicit refining switch.
@@ -2286,6 +2297,14 @@ const Certifier = struct {
         always_live: bool,
     ) CertifyError!ValueId {
         const value = try self.newValue(local, lenders, always_live);
+        try state.addBalance(value, units);
+        try state.bindValue(local, value);
+        return value;
+    }
+
+    fn bindImmortal(self: *Certifier, state: *State, local: LIR.LocalId, units: i32) CertifyError!ValueId {
+        const value = try self.newValue(local, &.{}, true);
+        self.values.items[value].immortal = true;
         try state.addBalance(value, units);
         try state.bindValue(local, value);
         return value;
@@ -3132,6 +3151,7 @@ const Certifier = struct {
             }
             if (units == 0) continue;
             const origin = self.values.items[value_index].origin;
+            if (units > 0 and self.values.items[value_index].immortal) continue;
             if (units > 0) {
                 self.diag.context_local = origin;
                 self.diag.context_proc = self.current_proc;
@@ -3312,6 +3332,7 @@ const Certifier = struct {
                     };
                 }
                 summary.abi_live = self.values.items[value].always_live;
+                summary.immortal = self.values.items[value].immortal;
                 if (summary.class != .unbound and summary.class != .representation) {
                     if (repr == dense) {
                         const made = try self.makeSummaryProvenance(state, value);
@@ -3670,6 +3691,7 @@ const Certifier = struct {
                 hasher.update(std.mem.asBytes(&provenance.payload_taken));
             }
             hasher.update(std.mem.asBytes(&entry.abi_live));
+            hasher.update(std.mem.asBytes(&entry.immortal));
             hasher.update(std.mem.asBytes(&entry.condition));
             hasher.update(std.mem.asBytes(&entry.condition_mask));
             entry.claims.hashInto(&hasher);
@@ -3708,6 +3730,7 @@ const Certifier = struct {
                 .unbound => unreachable, // the loop skips unbound entries above
             };
             if (entry.abi_live) self.values.items[value].always_live = true;
+            if (entry.immortal) self.values.items[value].immortal = true;
             if (!entry.claims.isEmpty()) try state.setClaims(value, entry.claims);
             if (entry.repeat_claims != null) try state.setRepeatClaims(value, entry.repeat_claims);
             if (entry.known_variant.get()) |known| try state.setKnownVariant(value, known);
@@ -3861,8 +3884,16 @@ const Certifier = struct {
             const ga = pair.a;
             const sb = pair.b;
             if (ga.class != sb.class) return false;
-            if (ga.abi_live != sb.abi_live) return false;
             if (ga.maybe_uninitialized_unresolved != sb.maybe_uninitialized_unresolved) return false;
+            if (immortalMeetsMortal(ga, sb)) {
+                // The meet keeps the mortal entry (`meetImmortal`), so only
+                // the components that entry cannot absorb must agree.
+                if (ga.class == .owned and (!ga.claims.eql(sb.claims) or
+                    !RepeatClaims.eql(ga.repeat_claims, sb.repeat_claims))) return false;
+                continue;
+            }
+            if (ga.abi_live != sb.abi_live) return false;
+            if (ga.immortal != sb.immortal) return false;
             switch (ga.class) {
                 .unbound, .representation => {},
                 // Claims are per-field spend records, not attributable
@@ -3883,6 +3914,7 @@ const Certifier = struct {
     /// `modesCompatible` has already proved every other component of the two
     /// proofs equal, and a `.representation` entry's proof is not compared.
     fn lendersDisagree(a: LocalSummary, b: LocalSummary) bool {
+        if (immortalMeetsMortal(a, b)) return false;
         return switch (a.class) {
             .unbound, .representation, .conditional_owned => false,
             .owned, .borrowed => !summaryProvenanceEql(a.provenance, b.provenance),
@@ -3909,6 +3941,33 @@ const Certifier = struct {
                 }
             }
         }
+        return true;
+    }
+
+    /// Whether an aligned pair holds an immortal value on one side and a
+    /// mortal value of the same owned or borrowed class on the other. Such a
+    /// pair meets to the mortal entry: the merged value must be released and
+    /// lives only by the mortal entry's units, lenders and ABI liveness, which
+    /// is stricter than an immortal value needs. Splitting the group instead
+    /// would double the groups at every join a literal or payload-free tag
+    /// reaches on some paths, so joins in sequence would walk exponentially
+    /// many groups.
+    fn immortalMeetsMortal(a: LocalSummary, b: LocalSummary) bool {
+        if (a.immortal == b.immortal) return false;
+        return switch (a.class) {
+            .owned, .borrowed => true,
+            .unbound, .representation, .conditional_owned => false,
+        };
+    }
+
+    /// Meets the group entry with an arriving entry of an immortal-mortal
+    /// pair. Reports whether the group entry changed.
+    fn meetImmortal(entry: *LocalSummary, arriving: LocalSummary) bool {
+        if (!immortalMeetsMortal(entry.*, arriving)) return false;
+        if (!entry.immortal) return false;
+        entry.immortal = false;
+        entry.abi_live = arriving.abi_live;
+        entry.provenance = arriving.provenance;
         return true;
     }
 
@@ -4019,6 +4078,7 @@ const Certifier = struct {
                 if (lendersDisagree(entry.*, arriving) and try self.joinLenders(entry, arriving)) {
                     changed = true;
                 }
+                if (meetImmortal(entry, arriving)) changed = true;
             }
             if (!changed) return .unchanged;
             try self.commitGroupSummary(group, g);
@@ -4027,6 +4087,9 @@ const Certifier = struct {
 
         for (g, incoming) |a, b| {
             if (lendersDisagree(a, b)) return .conflict;
+            // The mortal entry's lender positions name the group's
+            // partition, which this meet is about to refine.
+            if (immortalMeetsMortal(a, b) and (a.provenance != null or b.provenance != null)) return .conflict;
         }
 
         // The solver indexes classes by position, so representatives are
@@ -4062,6 +4125,7 @@ const Certifier = struct {
                 changed = true;
             }
             if (entry.class == .unbound) continue;
+            if (meetImmortal(entry, arriving)) changed = true;
             const representative = meet_repr[position];
             const new_repr = g[representative].dense;
             if (entry.repr != new_repr) {
@@ -5024,6 +5088,7 @@ const Certifier = struct {
                     };
                 }
                 summary.abi_live = self.values.items[value].always_live;
+                summary.immortal = self.values.items[value].immortal;
                 if (summary.class != .unbound and summary.class != .representation) {
                     if (repr == dense) {
                         const made = try self.makeSummaryProvenance(state, value);
@@ -5053,13 +5118,15 @@ const Certifier = struct {
         // a summarized local or, at an entry, a frame local; anything else
         // can never be released again. A fully dismantled value is exempt:
         // its unit is already spent by its claims and owes no further
-        // release.
+        // release. An immortal value is exempt too: no runtime count ever
+        // observes its units, as the leak check also holds.
         var outstanding = state.balance.iterator();
         while (outstanding.next()) |outstanding_entry| {
             const value_index = outstanding_entry.index;
             const units = outstanding_entry.value;
             ownership_entries_certified += 1;
             if (try self.claimsSpendUnit(state, @intCast(value_index))) continue;
+            if (units > 0 and self.values.items[value_index].immortal) continue;
             const origin = self.values.items[value_index].origin;
             if (units < 0) {
                 return self.fail(
@@ -5943,9 +6010,10 @@ const Certifier = struct {
                     cursor = assign.next;
                 },
                 .assign_literal => |assign| {
-                    if (self.isRc(assign.target)) {
-                        _ = try self.bindFresh(&state, assign.target, 1, &.{});
-                    }
+                    if (self.isRc(assign.target)) switch (assign.value) {
+                        .str_literal, .static_data, .bytes_literal => _ = try self.bindImmortal(&state, assign.target, 1),
+                        .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .proc_ref => _ = try self.bindFresh(&state, assign.target, 1, &.{}),
+                    };
                     cursor = assign.next;
                 },
                 .init_uninitialized => |init| {
@@ -6016,16 +6084,16 @@ const Certifier = struct {
                     cursor = assign.next;
                 },
                 .assign_struct => |assign| {
-                    try self.applyAggregate(&state, assign.target, self.store.getLocalSpan(assign.fields));
+                    try self.applyValueAggregate(&state, assign.target, self.store.getLocalSpan(assign.fields), assign.borrowed);
                     cursor = assign.next;
                 },
                 .assign_tag => |assign| {
                     if (assign.payload) |payload| {
                         const operands = [_]LIR.LocalId{payload};
-                        try self.applyAggregate(&state, assign.target, &operands);
+                        try self.applyValueAggregate(&state, assign.target, &operands, assign.borrowed);
                     } else {
                         const operands = [_]LIR.LocalId{};
-                        try self.applyAggregate(&state, assign.target, &operands);
+                        try self.applyValueAggregate(&state, assign.target, &operands, assign.borrowed);
                     }
                     // A constructor is as strong a witness as a switch arm.
                     // Track the value (not the local) so copies see the same
@@ -6051,11 +6119,14 @@ const Certifier = struct {
                         if (assign.mode == .initialize_join_param and
                             value != no_value and
                             state.balanceOf(value) == 0 and
+                            !assign.borrowed and
                             try self.tryClaim(&state, value))
                         {
-                            // A stamped take crossing into its explicit join
-                            // cell settles here, so later residual releases
-                            // cannot claim the transferred field first.
+                            // A take crossing into its explicit join cell
+                            // settles here, so later residual releases cannot
+                            // claim the transferred field first. A write ARC
+                            // stamped borrowed takes nothing: the parameter
+                            // borrows through its container.
                             try state.addBalance(value, 1);
                         }
                         if (self.isRc(assign.target)) {
@@ -6888,7 +6959,11 @@ const Certifier = struct {
                         lenders_buffer[lender_count] = value;
                         lender_count += 1;
                     }
-                    target_value = try self.bindFresh(state, target, 0, lenders_buffer[0..lender_count]);
+                    // A borrowed return with no lender is an immortal value.
+                    target_value = if (lender_count == 0)
+                        try self.bindImmortal(state, target, 0)
+                    else
+                        try self.bindFresh(state, target, 0, lenders_buffer[0..lender_count]);
                 },
             }
         }
@@ -6976,13 +7051,18 @@ const Certifier = struct {
         if (self.isRc(assign.target)) {
             if (self.store.stmtRow(assign.rc_effect).retain_result) {
                 // The result reads payload data out of the op's refcounted
-                // arguments; it borrows until the trailing incref lands.
+                // arguments; it borrows until the trailing incref lands. When
+                // the row names the arguments the result borrows, only those
+                // lend: a string cut borrows the string it cuts, not the
+                // prefix it compared against.
+                const borrows = self.store.stmtRow(assign.rc_effect).result_borrows_args;
                 var lenders_buffer: [64]ValueId = undefined;
                 var lender_count: usize = 0;
                 for (0..GuardedList.borrowLen(arg_locals)) |index| {
                     const arg = GuardedList.at(arg_locals, index);
                     if (index >= lenders_buffer.len) break;
                     if (!self.isRc(arg)) continue;
+                    if (borrows != 0 and (borrows & (@as(u64, 1) << @as(u6, @intCast(index)))) == 0) continue;
                     lenders_buffer[lender_count] = arg_values_buffer[index];
                     lender_count += 1;
                 }
@@ -7009,6 +7089,40 @@ const Certifier = struct {
             if ((self.store.stmtRow(assign.rc_effect).retain_args & bit) == 0) continue;
             try self.consumeIntoHolder(state, arg_values_buffer[index], target_value);
         }
+    }
+
+    /// `assign_struct` and `assign_tag`, whose layouts are by value: with no
+    /// refcounted operand the aggregate is immortal; stamped borrowed, it
+    /// holds no unit and lives while its refcounted operand does; otherwise
+    /// each refcounted operand moves one unit into it.
+    fn applyValueAggregate(
+        self: *Certifier,
+        state: *State,
+        target: LIR.LocalId,
+        operands: anytype,
+        borrowed: bool,
+    ) CertifyError!void {
+        var lenders_buffer: [64]ValueId = undefined;
+        var lender_count: usize = 0;
+        for (0..GuardedList.borrowLen(operands)) |index| {
+            const operand = GuardedList.at(operands, index);
+            const value = try self.requireLive(state, operand);
+            if (!self.isRc(operand)) continue;
+            if (lender_count == lenders_buffer.len) return self.fail("aggregate had more refcounted operands than the certifier tracks", .{});
+            lenders_buffer[lender_count] = value;
+            lender_count += 1;
+        }
+        if (borrowed) {
+            if (lender_count != 1) return self.fail("borrowed aggregate {d} had {d} refcounted operands", .{ @backingInt(target), lender_count });
+            if (!self.isRc(target)) return self.fail("borrowed aggregate {d} is not refcounted", .{@backingInt(target)});
+            _ = try self.bindFresh(state, target, 0, lenders_buffer[0..1]);
+            return;
+        }
+        if (lender_count == 0) {
+            if (self.isRc(target)) _ = try self.bindImmortal(state, target, 1);
+            return;
+        }
+        try self.applyAggregate(state, target, operands);
     }
 
     fn applyAggregate(
@@ -7334,10 +7448,13 @@ const CertifyTest = struct {
         return LIR.RcHelper.fromConcrete(.{ .op = op, .layout_idx = layout_idx });
     }
 
+    /// Binds `target` to a fresh heap string the proc owns.
     fn assignStr(self: *CertifyTest, target: LIR.LocalId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
-        return try self.store.addCFStmt(.{ .assign_literal = .{
+        return try self.store.addCFStmt(.{ .assign_low_level = .{
             .target = target,
-            .value = .{ .str_literal = try self.store.insertStringView("cert", 0, 4) },
+            .op = .str_with_capacity,
+            .rc_effect = try self.store.addRcEffect(LIR.LowLevel.RcEffect.allocates()),
+            .args = LIR.LocalSpan.empty(),
             .next = next,
         } }, .test_fixture);
     }
