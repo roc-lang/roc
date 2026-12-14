@@ -1079,7 +1079,7 @@ fn downloadGzipped(path: []const u8, url_name: []const u8, body: []const u8, max
     const encoded = gzipBytes(allocator, body) catch return error.OutOfMemory;
     defer allocator.free(encoded);
 
-    const loopback = std.Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    const loopback = std.Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable; // a literal IPv4 address always parses
     var server = loopback.listen(io, .{ .reuse_address = true }) catch return error.HttpError;
     defer server.deinit(io);
     var context = GzipServer{ .server = &server, .body = encoded };
