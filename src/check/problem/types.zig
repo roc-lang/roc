@@ -920,7 +920,9 @@ pub const StrMethod = enum {
     /// A call of the method on a value, as a hint writes it.
     pub fn callText(self: StrMethod) []const u8 {
         return switch (self) {
-            inline else => |method| "." ++ @tagName(method) ++ "()",
+            .to_str => ".to_str()",
+            .try_to_str => ".try_to_str()",
+            .to_str_try => ".to_str_try()",
         };
     }
 };

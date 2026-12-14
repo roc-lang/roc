@@ -17,7 +17,7 @@ const str_hint = "**Hint:** Convert it to a `Str` with `.to_str()`.";
 
 /// The hint line of `env`'s sole type problem, a type mismatch, or null when
 /// the report has none.
-fn expectHint(env: *TestEnv, expected: ?[]const u8) !void {
+fn expectHint(env: *TestEnv, expected: ?[]const u8) TestEnv.TestEnvError!void {
     const rendered = try env.allocOneTypeProblemMsg("Type Mismatch");
     defer env.gpa.free(rendered);
 
@@ -38,7 +38,7 @@ fn expectHint(env: *TestEnv, expected: ?[]const u8) !void {
 
 /// Check `methods`, the body of a `Path` type's method block, with a `Path`
 /// value interpolated into a string.
-fn expectInterpolationHint(comptime methods: []const u8, expected: ?[]const u8) !void {
+fn expectInterpolationHint(comptime methods: []const u8, expected: ?[]const u8) TestEnv.TestEnvError!void {
     const source =
         "Path := [Path(Str)].{\n" ++ methods ++ "\n}\n" ++
         \\
@@ -46,7 +46,7 @@ fn expectInterpolationHint(comptime methods: []const u8, expected: ?[]const u8) 
         \\path = Path.Path("out.json")
         \\
         \\main = "${path}\n"
-    ;
+        ;
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
     try expectHint(&test_env, expected);
@@ -100,7 +100,7 @@ test "issue 13671: to_str passed where Str is needed gets the same hint" {
 
 test "issue 13671: methods defined after the use are read from their solved types" {
     const later = struct {
-        fn check(comptime methods: []const u8, expected: ?[]const u8) !void {
+        fn check(comptime methods: []const u8, expected: ?[]const u8) TestEnv.TestEnvError!void {
             const source =
                 \\main = "${path}\n"
                 \\
@@ -220,7 +220,7 @@ test "issue 13671: unusable fallback spellings leave the define-to_str hint" {
 
 /// Check `methods`, the body of the method block of a `Path` type declared in
 /// another module, with a `Path` value interpolated into a string.
-fn expectImportedInterpolationHint(comptime methods: []const u8, expected: ?[]const u8) !void {
+fn expectImportedInterpolationHint(comptime methods: []const u8, expected: ?[]const u8) TestEnv.TestEnvError!void {
     var path_module = try TestEnv.init("Path", "Path := [Path(Str)].{\n" ++ methods ++
         \\
         \\

@@ -9730,9 +9730,9 @@ fn strMethodResult(self: *const Self, method_env: *const ModuleEnv, owner_decl: 
     const func = switch (method_types.resolveThroughAliases(method_var).desc.content) {
         .structure => |flat| switch (flat) {
             .fn_pure, .fn_effectful, .fn_unbound => |func| func,
-            else => return .unusable,
+            .nominal_type, .record, .tuple, .tag_union, .empty_record, .empty_tag_union => return .unusable,
         },
-        else => return .unusable,
+        .flex, .rigid, .alias, .field_presence, .err => return .unusable,
     };
     if (func.args.len() != 1) return .unusable;
     switch (method_types.resolveThroughAliases(method_types.sliceVars(func.args)[0]).desc.content) {
@@ -9740,7 +9740,7 @@ fn strMethodResult(self: *const Self, method_env: *const ModuleEnv, owner_decl: 
         .structure => |flat| switch (flat) {
             .nominal_type => |receiver| if (receiver.origin_module != method_env.selfModuleIdentity() or
                 receiver.sourceDeclOptional() != owner_decl) return .unusable,
-            else => return .unusable,
+            .record, .tuple, .tag_union, .empty_record, .empty_tag_union, .fn_pure, .fn_effectful, .fn_unbound => return .unusable,
         },
         .alias, .field_presence, .err => return .unusable,
     }
