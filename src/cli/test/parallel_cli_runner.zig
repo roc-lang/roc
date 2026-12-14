@@ -396,7 +396,7 @@ const json_record_field_names_stdout =
     \\Ok({ age: 3, name: "x" })
     \\Ok({ outer: { name: "x" } })
     \\Ok([{ name: "x" }, { name: "y" }])
-    \\Err(InvalidJson("Invalid JSON"))
+    \\Err(InvalidJson("Expected an object, but found a string"))
     \\
 ;
 
@@ -461,7 +461,7 @@ const stored_parser_captures_stdout =
 const issue_12787_widened_question_row_stdout =
     \\Ann <ann@example.com> ***
     \\Invalid email: not an email
-    \\Invalid JSON
+    \\Expected a U64, but found the number -3
     \\Missing field: email
     \\aardvark first second 3
     \\zebra
@@ -4420,7 +4420,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 12747: an app boxing a function shares a package function with an app that boxes none", .timeout_ms = 600_000, .body = .{ .custom = .issue_12747_shared_package } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12701: a package parser cached by one app's check builds in an app that omits the module sharing its codec", .timeout_ms = 600_000, .body = .{ .custom = .issue_12701_shared_package_codec_cache } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12728: a boxy dev executable runs derived codecs at runtime", .timeout_ms = 600_000, .body = .{ .custom = .issue_12728_boxy_built_codecs } },
-    .{ .id = 0, .suite = .subcommands, .name = "issue 12701: a package parser stored from another module's generic plans its codec dictionary (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/cli/issue_12701_shared_package_codec_cache/Repro.roc", .exit = .success, .stdout_exact = "Err(InvalidJson(\"Invalid JSON\"))\n", .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 12701: a package parser stored from another module's generic plans its codec dictionary (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/cli/issue_12701_shared_package_codec_cache/Repro.roc", .exit = .success, .stdout_exact = "Err(InvalidJson(\"Expected a string or an object, but found a number\"))\n", .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11826: a warm dev build keeps the ARC ownership variants of the cold build", .timeout_ms = 600_000, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .custom = .issue_11826_cache_ownership_variants } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12241: writing to a list read from a top-level constant allocates the same in cold, warm, and uncached builds", .timeout_ms = 600_000, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .custom = .issue_12241_cached_constant_insert } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12294: reading a top-level list of boxed capturing closures allocates the same in cold, warm, and uncached builds", .timeout_ms = 600_000, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .custom = .issue_12294_cached_capturing_closures } },
@@ -13908,7 +13908,7 @@ fn customIssue12701SharedPackageCodecCache(
     }
     return runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{exe}, env.dirs.work_dir, .{
         .args = &.{},
-        .stdout_exact = "Err(InvalidJson(\"Invalid JSON\"))\n",
+        .stdout_exact = "Err(InvalidJson(\"Expected a string or an object, but found a number\"))\n",
     });
 }
 
@@ -14028,7 +14028,7 @@ fn customIssue12728BoxyBuiltCodecs(
         \\Err(InvalidJson("Invalid JSON"))
         \\Ok("1")
         \\Ok(1)
-        \\Err(InvalidJson("Invalid JSON"))
+        \\Err(InvalidJson("Expected a string or an object, but found a number"))
         \\Ok(["1"])
         \\"1"
         \\{"a":"1"}
