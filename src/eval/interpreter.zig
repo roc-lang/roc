@@ -5669,9 +5669,6 @@ pub const Interpreter = struct {
                 if (info.width == 0) {
                     break :blk self.listResult(ll, list_val.zeroSizedKeeping(try self.checkedZstLen(@as(u64, list_val.len()) +| count)));
                 }
-                if (count == 0) {
-                    break :blk self.listResult(ll, list_val);
-                }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
                 if (crash_boundary.set() != 0) return self.crashError();
@@ -5697,7 +5694,7 @@ pub const Interpreter = struct {
                 const elems_rc = self.builtinListElemRc(list_elems);
                 const list_val = self.listValue(list_elems, args[0]);
                 const count = args[3].read(u64);
-                if (info.width == 0 or count == 0) {
+                if (info.width == 0) {
                     break :blk self.listResult(ll, list_val);
                 }
                 var crash_boundary = self.enterCrashBoundary();
