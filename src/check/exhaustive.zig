@@ -3416,7 +3416,10 @@ fn reachWitness(allocator: std.mem.Allocator, store: *TypeStore, nodes: []const 
                     .args = args,
                 } };
             },
-            .list_elem => current = .{ .list = .{ .arity = .{ .exact = 1 }, .elements = try allocator.dupe(Pattern, &.{current}) } },
+            .list_elem => {
+                const elements = try allocator.dupe(Pattern, &.{current});
+                current = .{ .list = .{ .arity = .{ .exact = 1 }, .elements = elements } };
+            },
         }
         node_index = node.parent;
     }

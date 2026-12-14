@@ -248,3 +248,16 @@ test "issue 13521: a tail inside list items a wildcard covers closes when those 
     try env.assertDefType("items", "List([A]) -> I64");
     try env.assertDefType("longer", "List([A]) -> I64");
 }
+
+test "issue 13521: a tail inside the items of a list a wildcard covers is shown in a missing value" {
+    // The open alternative of `x` goes unmatched with any list, so the
+    // search also finds the tail of the list's items under the wildcard.
+    const source =
+        \\pair = |x| match (x, [B]) {
+        \\    (A, _) => 1.I64
+        \\}
+    ;
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+    try env.assertDefType("pair", "[A] -> I64");
+}
