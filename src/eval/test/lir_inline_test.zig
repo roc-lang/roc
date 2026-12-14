@@ -10020,6 +10020,7 @@ test "spec constr keeps a same-binder scalar distinct from a substituted aggrega
         .args = try mono.addTypedLocalSpan(&.{.{ .local = pair_local, .ty = pair_ty }}),
         .body = .{ .roc = worker_body },
         .ret = pair_ty,
+        .decl_loc = base.SourceLoc.none,
     });
 
     const lit_a = try mono.addExpr(.{ .ty = u32_ty, .data = .{ .int_lit = .{ .bytes = @bitCast(@as(u128, 3)), .kind = .u128 } } });
@@ -10034,6 +10035,7 @@ test "spec constr keeps a same-binder scalar distinct from a substituted aggrega
         .args = MonoAst.Span(MonoAst.TypedLocal).empty(),
         .body = .{ .roc = caller_body },
         .ret = pair_ty,
+        .decl_loc = base.SourceLoc.none,
     });
 
     var lifted = try postcheck.MonotypeLifted.Lift.run(allocator, mono);

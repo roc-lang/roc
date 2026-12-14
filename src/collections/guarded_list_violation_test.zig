@@ -357,6 +357,7 @@ fn dummyLiftedFn(raw: u32, ret: Mono.Type.TypeId) Lifted.Ast.Fn {
         .captures = Lifted.Ast.Span(Lifted.Ast.TypedLocal).empty(),
         .body = .{ .hosted = .empty() },
         .ret = ret,
+        .decl_loc = .none,
     };
 }
 
