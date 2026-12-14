@@ -17547,6 +17547,8 @@ fn summarizeElf(allocator: Allocator, bytes: []const u8) TestError!UnwindObjectS
     return .{ .code = try code.toOwnedSlice(allocator), .functions = functions, .unwind_entries = unwind_entries };
 }
 
+const ObjectFormat = enum { macho, elf };
+
 /// Compile `bitcode` to a relocatable object for its own target triple,
 /// optionally with `uwtable` removed from every function first, and summarize
 /// the result.
@@ -17554,7 +17556,7 @@ fn compileUnwindObject(
     allocator: Allocator,
     bitcode: []const u32,
     strip_uwtable: bool,
-    os: std.Target.Os.Tag,
+    format: ObjectFormat,
 ) TestError!UnwindObjectSummary {
     const bindings = @import("llvm_compile").bindings;
     bindings.initializeAllTargets();
@@ -17615,9 +17617,9 @@ fn compileUnwindObject(
     if (machine.emitObjectToMemory(module, &error_message, &emit_options, &object_ptr, &object_len)) return error.TestUnexpectedResult;
     defer bindings.TargetMachine.freeEmittedObject(object_ptr);
     const object = object_ptr[0..object_len];
-    return switch (os) {
-        .macos => summarizeMachO(allocator, object),
-        else => summarizeElf(allocator, object),
+    return switch (format) {
+        .macho => summarizeMachO(allocator, object),
+        .elf => summarizeElf(allocator, object),
     };
 }
 
@@ -17670,9 +17672,10 @@ test "LLVM unwind tables cover every generated function without changing its ins
         };
         defer bitcode.deinit();
 
-        var with_tables = try compileUnwindObject(allocator, bitcode.bitcode, false, query.os_tag.?);
+        const format: ObjectFormat = if (query.os_tag.? == .macos) .macho else .elf;
+        var with_tables = try compileUnwindObject(allocator, bitcode.bitcode, false, format);
         defer with_tables.deinit(allocator);
-        var without_tables = try compileUnwindObject(allocator, bitcode.bitcode, true, query.os_tag.?);
+        var without_tables = try compileUnwindObject(allocator, bitcode.bitcode, true, format);
         defer without_tables.deinit(allocator);
 
         errdefer std.debug.print("{s}-{s}: {d} functions, {d} unwind entries ({d} without uwtable), code {s}\n", .{
