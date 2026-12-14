@@ -12730,6 +12730,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn emitWide128Product(self: *Self, low: i32, high: ?i32, lhs: i32, rhs: i32) Allocator.Error!void {
             switch (isa) {
                 .arm32 => {
+                    std.debug.assert(low != lhs and low != rhs);
+                    if (high) |high_slot| std.debug.assert(high_slot != lhs and high_slot != rhs);
                     const a, const b, const sum, const carry = try self.allocTempGenerals(4);
                     try self.emitLoadImm(widths.word_width, sum, 0);
                     var word: i32 = 0;
@@ -12771,8 +12773,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         /// Shift an I128 or U128 at a 4-byte word by its count modulo 128,
         /// without a branch. Bits 6 and 5 of the count move whole words, and
-        /// its low five bits shift each word, with the bits that cross in from
-        /// its neighbour. Uses seven registers.
+        /// the count's low five bits shift each word, with the bits that cross
+        /// in from the next word down (left) or up (right). Uses seven
+        /// registers.
         fn generateWide128Shift(
             self: *Self,
             op: lir.LowLevel,
@@ -12786,13 +12789,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const lhs = try self.wide128OnStack(lhs_loc);
                     const count = try self.ensureInGeneralReg(count_loc);
                     const words = try self.allocTempGenerals(4);
-                    const inverse, const fill = try self.allocTempGenerals(2);
+                    const complement, const fill = try self.allocTempGenerals(2);
                     for (words, 0..) |reg, k| try self.codegen.emitLoadStack(widths.word_width, reg, lhs + @as(i32, @intCast(k)) * target_ptr_size);
                     // The words shifted in: the sign for an arithmetic shift,
                     // and 0 otherwise.
                     const left = op == .num_shift_left_by;
                     const arithmetic = op == .num_shift_right_by and operand_layout != .u128;
-                    if (arithmetic) try emit.asrRegRegImm(fill, words[3], 31) else try emit.movRegModImm(fill, arm32.ModImm.of(0));
+                    if (arithmetic) try emit.asrRegRegImm(fill, words[3], 31) else try self.emitLoadImm(widths.word_width, fill, 0);
                     // Bit 6 moves every word two places, and bit 5 one place.
                     // The moves run in an order that reads each word before
                     // another move writes it.
@@ -12811,24 +12814,24 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     // or logical right shift by 32 gives 0: with a count of 0,
                     // no bits cross in.
                     try emit.andRegRegModImm(count, count, arm32.ModImm.of(31));
-                    try emit.rsbRegRegModImm(inverse, count, arm32.ModImm.of(32));
+                    try emit.rsbRegRegModImm(complement, count, arm32.ModImm.of(32));
                     if (left) {
                         var k: usize = 3;
                         while (k > 0) : (k -= 1) {
                             try emit.lslRegRegReg(words[k], words[k], count);
-                            try emit.dataProc(.al, .orr, false, words[k], words[k], .{ .shift_reg = .{ .rm = words[k - 1], .kind = .lsr, .rs = inverse } });
+                            try emit.dataProc(.al, .orr, false, words[k], words[k], .{ .shift_reg = .{ .rm = words[k - 1], .kind = .lsr, .rs = complement } });
                         }
                         try emit.lslRegRegReg(words[0], words[0], count);
                     } else {
                         for (0..3) |k| {
                             try emit.lsrRegRegReg(words[k], words[k], count);
-                            try emit.dataProc(.al, .orr, false, words[k], words[k], .{ .shift_reg = .{ .rm = words[k + 1], .kind = .lsl, .rs = inverse } });
+                            try emit.dataProc(.al, .orr, false, words[k], words[k], .{ .shift_reg = .{ .rm = words[k + 1], .kind = .lsl, .rs = complement } });
                         }
                         if (arithmetic) try emit.asrRegRegReg(words[3], words[3], count) else try emit.lsrRegRegReg(words[3], words[3], count);
                     }
                     const slot = self.codegen.allocStackSlot(16);
                     for (words, 0..) |reg, k| try self.codegen.emitStoreStack(widths.word_width, slot + @as(i32, @intCast(k)) * target_ptr_size, reg);
-                    self.freeGenerals(.{ count, words[0], words[1], words[2], words[3], inverse, fill });
+                    self.freeGenerals(.{ count, words[0], words[1], words[2], words[3], complement, fill });
                     return .{ .stack_i128 = slot };
                 },
                 .aarch64, .x86_64 => @compileError("a 128-bit integer only fits two registers at an 8-byte word"),
@@ -33817,9 +33820,19 @@ test "arm32 multiplies 128-bit values inline, or calls a builtin that checks for
 }
 
 test "arm32 multiplies two U128 values for the high 128 bits of the product" {
-    const result = try expectArm32Unary(Arm32Wide128Case{ .op = .u128_mul_high, .layout_idx = .u128 }, runArm32TestWide128Binop, struct {
+    // The operands get slots of their own, since neither result may be an
+    // operand.
+    const result = try expectArm32Unary(Arm32Wide128Case{ .op = .u128_mul_high, .layout_idx = .u128 }, struct {
+        fn run(cg: *Arm32CodeGen, case: Arm32Wide128Case) Arm32TestError!Arm32CodeGen.ValueLocation {
+            const lhs = cg.codegen.allocStackSlot(16);
+            const rhs = cg.codegen.allocStackSlot(16);
+            return cg.generateI128Binop(case.op, .{ .stack_i128 = lhs }, .{ .stack_i128 = rhs }, case.layout_idx);
+        }
+    }.run, struct {
         fn build(want: *Arm32CodeGen, _: Arm32Wide128Case) Arm32TestError!void {
             const emit = &want.codegen.emit;
+            const lhs = want.codegen.allocStackSlot(16);
+            const rhs = want.codegen.allocStackSlot(16);
             const low = want.codegen.allocStackSlot(16);
             const high = want.codegen.allocStackSlot(16);
             // r0 and r1 are the two words, r2 the sum and r3 the carry. The
@@ -33827,11 +33840,11 @@ test "arm32 multiplies two U128 values for the high 128 bits of the product" {
             try emit.movRegImm32(.r2, 0);
             for ([_]i32{ 0, 4, 8, 12 }) |word| try emit.strRegMem(.r2, .fp, low + word);
             for ([_]i32{ 0, 4, 8, 12 }) |i| {
-                try emit.ldrRegMem(.r0, .fp, -32 + i);
+                try emit.ldrRegMem(.r0, .fp, lhs + i);
                 try emit.movRegImm32(.r3, 0);
                 for ([_]i32{ 0, 4, 8, 12 }) |j| {
                     const place = if (i + j < 16) low + i + j else high + i + j - 16;
-                    try emit.ldrRegMem(.r1, .fp, -48 + j);
+                    try emit.ldrRegMem(.r1, .fp, rhs + j);
                     try emit.ldrRegMem(.r2, .fp, place);
                     try emit.umaal(.r2, .r3, .r0, .r1);
                     try emit.strRegMem(.r2, .fp, place);
@@ -33842,7 +33855,7 @@ test "arm32 multiplies two U128 values for the high 128 bits of the product" {
     }.build);
     var slots = arm32.CodeGen(.arm32_aapcs_vfp).init(std.testing.allocator);
     defer slots.deinit();
-    _ = slots.allocStackSlot(16);
+    for (0..3) |_| _ = slots.allocStackSlot(16);
     try std.testing.expectEqual(Arm32CodeGen.ValueLocation{ .stack_i128 = slots.allocStackSlot(16) }, result);
 }
 
@@ -33916,16 +33929,20 @@ test "arm32 divides 128-bit values with a call, after its checks" {
 }
 
 test "arm32 shifts 128-bit values inline, moving words by bits 6 and 5 of the count" {
-    const Case = struct { op: lir.LowLevel, layout_idx: layout.Idx, count_in_memory: bool };
+    // A literal count, like the shifts division by a constant emits,
+    // arrives as an immediate.
+    const Count = enum { register, memory, literal };
+    const Case = struct { op: lir.LowLevel, layout_idx: layout.Idx, count: Count };
     for ([_]lir.LowLevel{ .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by }) |op| {
         for ([_]layout.Idx{ .u128, .i128 }) |layout_idx| {
-            for ([_]bool{ false, true }) |count_in_memory| {
-                const result = try expectArm32Unary(Case{ .op = op, .layout_idx = layout_idx, .count_in_memory = count_in_memory }, struct {
+            for (std.enums.values(Count)) |count_kind| {
+                const result = try expectArm32Unary(Case{ .op = op, .layout_idx = layout_idx, .count = count_kind }, struct {
                     fn run(cg: *Arm32CodeGen, case: Case) Arm32TestError!Arm32CodeGen.ValueLocation {
-                        const count: Arm32CodeGen.ValueLocation = if (case.count_in_memory)
-                            .{ .stack = .{ .offset = -49, .size = .byte, .layout_idx = .u8 } }
-                        else
-                            .{ .general_reg = try cg.allocTempGeneral() };
+                        const count: Arm32CodeGen.ValueLocation = switch (case.count) {
+                            .register => .{ .general_reg = try cg.allocTempGeneral() },
+                            .memory => .{ .stack = .{ .offset = -49, .size = .byte, .layout_idx = .u8 } },
+                            .literal => .{ .immediate_i64 = 69 },
+                        };
                         // generateLowLevel passes the count through the same helper.
                         return cg.generateI128Binop(case.op, arm32_test_wide128_lhs, Arm32CodeGen.i128BinopRhs(case.op, count), case.layout_idx);
                     }
@@ -33936,9 +33953,13 @@ test "arm32 shifts 128-bit values inline, moving words by bits 6 and 5 of the co
                         const arithmetic = case.op == .num_shift_right_by and case.layout_idx == .i128;
                         // r0 is the count, r1 to r4 the words from the lowest,
                         // r5 the count's complement to 32 and r6 the fill.
-                        if (case.count_in_memory) try want.codegen.emitLoadStackByte(.r0, -49);
+                        switch (case.count) {
+                            .register => {},
+                            .memory => try want.codegen.emitLoadStackByte(.r0, -49),
+                            .literal => try emit.movRegImm32(.r0, 69),
+                        }
                         for ([_]arm32.GeneralReg{ .r1, .r2, .r3, .r4 }, [_]i32{ -32, -28, -24, -20 }) |reg, offset| try emit.ldrRegMem(reg, .fp, offset);
-                        if (arithmetic) try emit.asrRegRegImm(.r6, .r4, 31) else try emit.movRegModImm(.r6, arm32.ModImm.of(0));
+                        if (arithmetic) try emit.asrRegRegImm(.r6, .r4, 31) else try emit.movRegImm32(.r6, 0);
                         // Destination and source of each move: bit 6 moves
                         // two words, then bit 5 one word.
                         const moves: [2][4][2]arm32.GeneralReg = if (left) .{
