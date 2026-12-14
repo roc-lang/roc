@@ -262,6 +262,30 @@ const cases = [_]Case{
         ,
         .expected = "(\"1234567\", \"12345678\", \"miss\")",
     },
+    // A capture of a capture, taken by a helper from a heap string built at
+    // run time, outlives that string, and another heap string is built in
+    // its place.
+    .{
+        .name = "a string pattern capture outlives its heap source",
+        .source =
+        \\{
+        \\    left = |s| match s {
+        \\        "foo${bar}baz${_qux}etc" => bar
+        \\        _ => "miss"
+        \\    }
+        \\    inner_left = |s| match s {
+        \\        "ABCDEFGH${inner}>" => left(inner)
+        \\        _ => "miss"
+        \\    }
+        \\    tail = "right-etc>"
+        \\    kept = inner_left(Str.concat("ABCDEFGHfoo-a-much-longer-inner-left-part-baz-", tail))
+        \\    other = Str.concat("ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ", tail)
+        \\    (kept, other)
+        \\}
+        ,
+        .expected = "(\"-a-much-longer-inner-left-part-\", \"ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZright-etc>\")",
+        .lowers_to = .str_concat,
+    },
     // Strings: small ones fit three words, bigger ones live on the heap.
     .{ .name = "a small string", .source = "\"hi\"", .expected = "\"hi\"" },
     .{ .name = "the longest small string", .source = "\"elevenchars\"", .expected = "\"elevenchars\"" },
