@@ -3362,6 +3362,13 @@ Builtin :: [].{
 		iter : Iter(item) -> Iter(item)
 		iter = |self| self
 
+		## Returns an iterator that yields no items.
+		## ```roc
+		## expect Iter.empty().collect() == []
+		## ```
+		empty : () -> Iter(item)
+		empty = || Iter.custom({}, Ok(0), |_| Err(NoMore))
+
 		## Returns an iterator that yields exactly one item.
 		## ```roc
 		## expect Iter.fold(Iter.single(42.I64), [], |acc, item| acc.append(item)) == [42]
@@ -4151,6 +4158,24 @@ Builtin :: [].{
 				)
 
 			make(List.len(list))
+		}
+
+		## Returns an empty iterator when the list is empty, or a lazy iterator that
+		## repeatedly cycles through a nonempty list's items.
+		## ```roc
+		## expect [1, 2].cycle().take_first(4).collect() == [1, 2, 1, 2]
+		## ```
+		cycle : List(item) -> Iter(item)
+		cycle = |list| {
+			if (list.is_empty()) return Iter.empty()
+
+			advance : U64 -> Try((item, U64), [NoMore])
+			advance = |n| {
+				item = list.get(n.mod_by(list.len())) ?? crash "unreachable"
+				Ok((item, n + 1))
+			}
+
+			Iter.custom(0.U64, Err(Unknown), advance)
 		}
 
 		## Build a list from a pure [Iter], pre-sizing the allocation from the
