@@ -30593,7 +30593,11 @@ recomputes its parameters' reads from the emitted body and rejects a row
 that omits a refcounted slot the body reads, using the callees' rows for
 forwarded positions, so the rows hold by induction over the call graph. At
 every borrowed call position it rejects a taken slot of the argument's
-container that the callee's row (or every slot, without a row) names. The
+container that the callee's row (or every slot, without a row) names. A
+position whose row names none of an inline aggregate argument's refcounted
+slots reads only the argument's inline bytes, like a scalar field read, so it
+needs the argument's representation rather than a live unit: the container
+may have given every stored unit away. The
 debug interpreter validates a borrowed parameter's value without the slots
 its procedure never reads (`LirProcSpec.rc_param_unread_slots`), which may
 hold stale bytes of a field its caller gave away; ARC names the same slots

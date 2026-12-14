@@ -6546,6 +6546,26 @@ const Certifier = struct {
         return listed.eql(required);
     }
 
+    /// Whether a direct call's borrowed position `index` reads none of the
+    /// refcounted slots of `arg`, an inline aggregate: the callee's row names
+    /// none of them. Such a position reads only the argument's inline bytes,
+    /// like a scalar field read, so it needs the argument's representation
+    /// rather than a live unit (design.md "Borrowed Read Slots").
+    fn lendsOnlyRepresentation(
+        self: *Certifier,
+        callee: ?LIR.LirProcSpecId,
+        callee_sig: arc_sig.RcSig,
+        index: usize,
+        arg: LIR.LocalId,
+    ) Allocator.Error!bool {
+        const direct = callee orelse return false;
+        if (index >= arc_sig.tracked_param_count or callee_sig.paramMode(index) != .borrowed) return false;
+        if (!self.isRc(arg) or !self.isInlineAggregateRepresentation(arg)) return false;
+        const slots = self.sigs.paramReadSlots(direct, index) orelse return false;
+        const refcounted = try arc_read_slots.refcountedSlots(self.allocator, self.layouts, self.store.getLocal(arg).layout_idx);
+        return slots & refcounted == 0;
+    }
+
     /// A borrowed call position lends the callee the stored units of every
     /// slot it may read: `read_slots`, or every slot when null. A slot whose
     /// unit the caller has already taken must be one the callee never reads
@@ -6964,7 +6984,10 @@ const Certifier = struct {
         var receipts_buffer = @as([arc_sig.tracked_param_count]RestitutionReceipt, @splat(.{}));
         for (0..GuardedList.borrowLen(arg_locals)) |index| {
             const arg = GuardedList.at(arg_locals, index);
-            const value = try self.requireLive(state, arg);
+            const value = if (try self.lendsOnlyRepresentation(callee, callee_sig, index, arg))
+                try self.requireAggregateRepresentation(state, arg)
+            else
+                try self.requireLive(state, arg);
             if (index < arg_values_buffer.len) arg_values_buffer[index] = value;
         }
         if (restitutable_mask != 0) {
@@ -12210,6 +12233,65 @@ test "certify flags a borrowed call after a take when the callee has no read-slo
     defer f.deinit();
     try testing.expectError(error.Certification, certifyBorrowedCallAfterTake(&f, 1, null));
     try testing.expect(std.mem.find(u8, f.diag.message(), "may read slot 0") != null);
+}
+
+/// pair = {a, b}; x = pair.0 (take); release x; y = pair.1 (take); release y;
+/// helper(pair), whose body reads no field of its borrowed parameter.
+fn certifyBorrowedCallAfterEveryTake(f: *CertifyTest, row_slots: ?u64) CertifyError!void {
+    const param = try f.local(f.pair_str);
+    const read_count = try f.local(.i64);
+    const helper_ret = try f.ret(read_count);
+    const helper_body = try f.assignI64(read_count, helper_ret);
+    const helper = try f.addProc(&.{param}, helper_body, .i64);
+
+    const a = try f.local(.str);
+    const b = try f.local(.str);
+    const pair = try f.local(f.pair_str);
+    const x = try f.local(.str);
+    const y = try f.local(.str);
+    const count = try f.local(.i64);
+    const ret = try f.ret(count);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = count,
+        .proc = helper,
+        .args = try f.store.addLocalSpan(&.{pair}),
+        .next = ret,
+    } }, .test_fixture);
+    const release_y = try f.decrefStmt(y, .str, call);
+    const take_y = try takeFieldStmt(f, y, pair, 1, release_y);
+    const release_x = try f.decrefStmt(x, .str, take_y);
+    const take_x = try takeFieldStmt(f, x, pair, 0, release_x);
+    const make_pair = try f.store.addCFStmt(.{ .assign_struct = .{
+        .target = pair,
+        .fields = try f.store.addLocalSpan(&.{ a, b }),
+        .next = take_x,
+    } }, .test_fixture);
+    const assign_b = try f.assignStr(b, make_pair);
+    const body = try f.assignStr(a, assign_b);
+    _ = try f.addProc(&.{}, body, .i64);
+
+    var sigs: [2]arc_sig.RcSig = .{ .{}, .{} };
+    sigs[@backingInt(helper)] = .{ .borrowed_params = 1 };
+    const rows = [_]arc_sig.ParamReadSlots{.{ .position = 0, .slots = row_slots orelse 0 }};
+    var spans: [2]arc_sig.ReadSlotSpan = .{ .empty, .empty };
+    if (row_slots != null) spans[@backingInt(helper)] = .{ .start = 0, .len = 1 };
+    return certifyStore(f.allocator, &f.store, &f.layouts, .{
+        .sigs = &sigs,
+        .read_slots = &rows,
+        .read_slot_spans = &spans,
+    }, &.{}, &f.diag);
+}
+
+test "certify accepts a borrowed call reading no stored slot of a container that gave every one away" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try certifyBorrowedCallAfterEveryTake(&f, 0);
+}
+
+test "certify flags a borrowed call without a read-slot row on a container that gave every stored slot away" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyBorrowedCallAfterEveryTake(&f, null));
 }
 
 test "certify flags a read-slot row that omits a slot its body reads" {
