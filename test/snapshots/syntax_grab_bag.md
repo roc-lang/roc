@@ -243,6 +243,7 @@ VAR NAME MISSING `$` - syntax_grab_bag.md:146:6:146:12
 NAME NOT IN SCOPE - syntax_grab_bag.md:147:9:147:13
 NAME NOT IN SCOPE - syntax_grab_bag.md:158:2:158:11
 NAME NOT IN SCOPE - syntax_grab_bag.md:178:63:178:69
+DUPLICATE DEFINITION - syntax_grab_bag.md:179:2:179:7
 NAME NOT IN SCOPE - syntax_grab_bag.md:179:42:179:48
 INVALID ASSIGNMENT TO ITSELF - syntax_grab_bag.md:179:50:179:55
 NAME NOT IN SCOPE - syntax_grab_bag.md:183:3:183:7
@@ -399,9 +400,9 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(annotated symbol-unqualified "lower")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_lower")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "syntax_grab_bag.md") (start 97 3) (end 97 8) (annotation error) (line-text "\t\tlower # After pattern comment"))))
 	(report
@@ -413,9 +414,9 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(annotated symbol-unqualified "rest")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_rest")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "syntax_grab_bag.md") (start 102 19) (end 102 23) (annotation error) (line-text "\t\t[1, 2, 3, .. as rest] # After pattern comment"))))
 	(report
@@ -442,9 +443,9 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(annotated symbol-unqualified "rest")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_rest")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "syntax_grab_bag.md") (start 108 23) (end 108 27) (annotation error) (line-text "\t\t[1, 2 | 5, 3, .. as rest] => 123"))))
 	(report
@@ -471,9 +472,9 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(annotated symbol-unqualified "rest")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_rest")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "syntax_grab_bag.md") (start 115 6) (end 115 10) (annotation error) (line-text "\t\t\t\t\trest, # After last pattern in list"))))
 	(report
@@ -513,9 +514,9 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(annotated symbol-unqualified "rest")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_rest")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "syntax_grab_bag.md") (start 121 21) (end 121 27) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12->add(34)"))))
 	(report
@@ -527,9 +528,9 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(annotated symbol-unqualified "rest")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_rest")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "syntax_grab_bag.md") (start 127 4) (end 128 9) (annotation error) (line-text "\t\t\t.. # After spread operator\n\t\t\t\trest, # After last field"))))
 	(report
@@ -571,9 +572,9 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(annotated symbol-unqualified "b")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_b")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "syntax_grab_bag.md") (start 82 2) (end 82 3) (annotation error) (line-text "\tb,"))))
 	(report
@@ -660,6 +661,27 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(line-break)
 			(source-region (file "syntax_grab_bag.md") (start 178 63) (end 178 69) (annotation error) (line-text "\trecord = { foo: 123, bar: \"Hello\", baz: tag, qux: Ok(world), punned }"))))
 	(report
+		(severity warning)
+		(title "Duplicate Definition")
+		(region (start 179 2) (end 179 7))
+		(headline
+			(reflow "The name ")
+			(annotated symbol-unqualified "tuple")
+			(reflow " is being redeclared here."))
+		(document
+			(source-region (file "syntax_grab_bag.md") (start 179 2) (end 179 7) (annotation error) (line-text "\ttuple = (123, \"World\", tag, Ok(world), (nested, tuple), [1, 2, 3])"))
+			(line-break)
+			(reflow "In this scope, ")
+			(annotated symbol-unqualified "tuple")
+			(reflow " was already defined in ")
+			(source-location
+				(file "syntax_grab_bag.md")
+				(line 201)
+				(column 1))
+			(reflow ".")
+			(line-break)
+			(source-region (file "syntax_grab_bag.md") (start 201 1) (end 201 25) (annotation dim) (line-text "tuple : Value((a, b, c))"))))
+	(report
 		(severity runtime_error)
 		(title "Name Not In Scope")
 		(region (start 179 42) (end 179 48))
@@ -694,7 +716,9 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(annotated symbol-unqualified "tag1")
 			(reflow " in this scope."))
 		(document
-			(reflow "Is it misspelled, or is there an import missing?")
+			(reflow "Did you mean ")
+			(annotated symbol-unqualified "tag")
+			(reflow "?")
 			(line-break)
 			(line-break)
 			(source-region (file "syntax_grab_bag.md") (start 183 3) (end 183 7) (annotation error) (line-text "\t\ttag1,"))))
@@ -783,9 +807,9 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(annotated symbol-unqualified "tag_with_payload")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_tag_with_payload")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "syntax_grab_bag.md") (start 164 2) (end 164 18) (annotation error) (line-text "\ttag_with_payload = Ok(number)"))))
 	(report
@@ -797,9 +821,9 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(annotated symbol-unqualified "record")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_record")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "syntax_grab_bag.md") (start 178 2) (end 178 8) (annotation error) (line-text "\trecord = { foo: 123, bar: \"Hello\", baz: tag, qux: Ok(world), punned }"))))
 	(report
@@ -811,9 +835,9 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(annotated symbol-unqualified "multiline_tuple")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_multiline_tuple")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "syntax_grab_bag.md") (start 180 2) (end 180 17) (annotation error) (line-text "\tmultiline_tuple = ("))))
 	(report
@@ -825,9 +849,9 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(annotated symbol-unqualified "bin_op_result")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_bin_op_result")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "syntax_grab_bag.md") (start 188 2) (end 188 15) (annotation error) (line-text "\tbin_op_result = Err(foo) ?? 12 > 5 * 5 or 13 + 2 < 5 and 10 - 1 >= 16 or 12 <= 3 / 5"))))
 	(report
@@ -839,9 +863,9 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(annotated symbol-unqualified "static_dispatch_style")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_static_dispatch_style")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "syntax_grab_bag.md") (start 189 2) (end 189 23) (annotation error) (line-text "\tstatic_dispatch_style = some_fn(arg1)?.static_dispatch_method()?.next_static_dispatch_method()?.record_field?"))))
 	(report
@@ -984,13 +1008,23 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 		(document
 			(source-region (file "syntax_grab_bag.md") (start 99 3) (end 99 8) (annotation error) (line-text "\t\t\"foo\" => # After arrow comment"))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "[Blue, Green, Red]")
-			(annotation-end)))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or another type with a")
+			(reflow " ")
+			(annotated code "from_quote")
+			(reflow " ")
+			(reflow "method.")))
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
@@ -1000,13 +1034,23 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 		(document
 			(source-region (file "syntax_grab_bag.md") (start 99 3) (end 99 8) (annotation error) (line-text "\t\t\"foo\" => # After arrow comment"))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "[Blue, Green, Red, ..d] where [d.is_eq : d, d -> Bool]")
-			(annotation-end)))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or another type with a")
+			(reflow " ")
+			(annotated code "from_quote")
+			(reflow " ")
+			(reflow "method.")))
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
@@ -1403,8 +1447,7 @@ EndOfFile,
 					(text "line!"))
 				(exposed-lower-ident
 					(text "write!"))))
-		(s-import (raw "pf # Comment after qualifier
-		.StdoutMultiline")
+		(s-import (raw "pf.StdoutMultiline")
 			(exposing
 				(exposed-lower-ident
 					(text "line!"))
@@ -2167,8 +2210,7 @@ expect {
 						(if-branch
 							(e-runtime-error (tag "erroneous_value_expr"))
 							(e-block
-								(s-dbg
-									(e-runtime-error (tag "erroneous_value_expr")))
+								(s-runtime-error (tag "erroneous_value_expr"))
 								(e-num (value "0")))))
 					(if-else
 						(e-block

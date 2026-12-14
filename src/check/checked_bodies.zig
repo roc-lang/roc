@@ -1257,10 +1257,11 @@ pub const CheckedBodies = struct {
         return self.analyses.exprEvaluationMayBeElidedForInspect(self, id);
     }
 
-    /// The binders an `if`, `match`, or `for` expression reassigns anywhere
-    /// inside it, in source order with each binder's first occurrence kept.
-    /// An `expect` body can reassign only vars declared inside it, so the
-    /// set is the same whether or not inline expects run.
+    /// The binders an `if`, `match`, or `for` expression, or a `match`'s
+    /// scrutinee or guard, reassigns anywhere inside it, in source order with
+    /// each binder's first occurrence kept. An `expect` body can reassign
+    /// only vars declared inside it, so the set is the same whether or not
+    /// inline expects run.
     pub fn stateMergeBinders(self: *const CheckedBodies, control_flow: ExprId) Allocator.Error![]const BinderId {
         return self.analyses.stateMergeBinders(self, @backingInt(control_flow));
     }

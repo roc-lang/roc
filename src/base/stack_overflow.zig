@@ -29,7 +29,7 @@ pub const program_message = "This Roc program overflowed its stack memory. This 
 pub threadlocal var interpreting_roc_program: bool = false;
 
 /// Write `bytes` to stderr with signal-safe output.
-fn writeStderr(bytes: []const u8) void {
+pub fn writeStderr(bytes: []const u8) void {
     if (comptime builtin.os.tag == .windows) {
         const DWORD = u32;
         const HANDLE = ?*anyopaque;

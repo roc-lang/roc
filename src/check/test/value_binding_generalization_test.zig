@@ -96,6 +96,40 @@ test "value binding generalization: a constant whose variable carries a requirem
     try test_env.assertOneTypeError("Type Mismatch");
 }
 
+test "value binding generalization: a value in a recursive group with a function stays weak" {
+    // `x` reads `f` without calling it, and `f` reads `x`, so they are one
+    // binding group. The group's shared boundary generalizes `f`, but `x`
+    // is a value: it is weak exactly as it would be alone, so its two uses
+    // at different number types are a mismatch.
+    var test_env = try TestEnv.init("Test",
+        \\f = |_| x
+        \\
+        \\x = {
+        \\    _y = f
+        \\    5
+        \\}
+        \\
+        \\both = (x + 1.U8, x + 1.U16)
+    );
+    defer test_env.deinit();
+    try test_env.assertOneTypeError("Type Mismatch");
+}
+
+test "value binding generalization: a value in a recursive group with a function defaults like a weak value" {
+    // The weak number type `x` shares with `f`'s result is no scheme
+    // variable of either binding: nothing else fixes it, so it defaults.
+    var test_env = try TestEnv.init("Test",
+        \\f = |_| x
+        \\
+        \\x = {
+        \\    _y = f
+        \\    5
+        \\}
+    );
+    defer test_env.deinit();
+    try test_env.assertDefType("x", "Dec");
+}
+
 test "value binding generalization: a constant generalizes its unconstrained variables and keeps its constrained ones weak" {
     // The list's item type carries no requirement and generalizes; the
     // number's type carries one and is one weak type shared by every use.

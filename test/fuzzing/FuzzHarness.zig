@@ -8,6 +8,7 @@ const compile = @import("compile");
 const BuildEnv = compile.BuildEnv;
 const CoreCtx = compile.CoreCtx;
 const signal_handler = base.signal_handler;
+const writeStderr = base.stack_overflow.writeStderr;
 
 /// Install the compiler's fault handling on the fuzzing thread, as the CLI's
 /// `main` and every compile worker thread do. A single-threaded `BuildEnv`
@@ -32,10 +33,6 @@ pub fn installCrashHandling() void {
     })) {
         @panic("fuzz harness could not install the compiler's fault handling on this thread");
     }
-}
-
-fn writeStderr(bytes: []const u8) void {
-    _ = std.c.write(std.posix.STDERR_FILENO, bytes.ptr, bytes.len);
 }
 
 fn abortOnCompilerStackOverflow() noreturn {

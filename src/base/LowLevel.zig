@@ -117,7 +117,12 @@ pub const LowLevel = enum(u16) {
     /// never shared, so unlike `list_sublist` the result is born unique.
     list_clear,
     list_map_prepare_reuse,
+    /// Whether `List.map` may write its output into the prepared list's
+    /// allocation. Its second operand is `typeOnlyOperands`' output list,
+    /// whose item type is the one the in-place loop writes.
     list_map_can_reuse,
+    /// Retypes the prepared list to the output list's type, which its
+    /// type-only second operand has.
     list_map_cast_unsafe,
     /// `list_move_out_unsafe` for a buffer retyped to `List.map`'s output item.
     /// Its third operand is `typeOnlyOperands`' input list, the list the
@@ -128,6 +133,11 @@ pub const LowLevel = enum(u16) {
     /// Moves the item at an index out of a uniquely owned list's buffer. The
     /// result is an item of the list's own type.
     list_move_out_unsafe,
+    /// Sets a uniquely owned, non-slice list's length to one no greater than
+    /// its current length, keeping its capacity and releasing nothing: the
+    /// caller has already moved out or released every item past the new
+    /// length.
+    list_set_len_unsafe,
     /// Whether the list's item layout occupies at most the given number of
     /// bytes: 1 or 0. A `match` on it with a literal bound folds at lowering
     /// (see `layoutResolved`); anywhere else a backend answers it from the
@@ -197,6 +207,10 @@ pub const LowLevel = enum(u16) {
     num_int_mul_crash_on_overflow,
     num_int_mul_overflows,
     num_int_mul_proven_cannot_overflow,
+    /// The high 128 bits of the 256-bit product of two U128 operands. Only
+    /// the compiler emits it, when it lowers a 128-bit division by a constant
+    /// or a Dec multiplication by a literal (`src/lir/constant_operands.zig`).
+    u128_mul_high,
     num_float_add,
     num_float_sub,
     num_float_mul,
@@ -732,6 +746,9 @@ pub const LowLevel = enum(u16) {
     /// - `result_unique`: the result's outermost allocation has count 1 on
     ///   return, so ARC records a birth. A result that shares an argument's
     ///   outer allocation is never unique; interior sharing is irrelevant.
+    /// - `args_stored_into`: the op stores its consumed arguments into the
+    ///   memory those arguments hold or address. Host-visibility analysis links
+    ///   each to every argument stored.
     ///
     /// ## What checks the claims
     ///
@@ -766,6 +783,10 @@ pub const LowLevel = enum(u16) {
         /// outermost result—interior sharing described by
         /// `result_shares_args` is irrelevant to the outermost count.
         result_unique: bool = false,
+        /// Argument positions whose memory the op stores its consumed arguments
+        /// into. Host-visibility analysis links them to what is stored, in both
+        /// directions, since a later load reads the one out of the other.
+        args_stored_into: u64 = 0,
 
         pub fn none() RcEffect {
             return .{};
@@ -927,7 +948,7 @@ pub const LowLevel = enum(u16) {
     /// layouts of its operands and result, so every specialization of its
     /// wrapper whose closed request types commit the same layouts emits the
     /// same procedure. An operation whose lowering reads a solved type (for
-    /// example `list_map_can_reuse`, which inspects its transform's function
+    /// example `list_map_can_reuse`, which reads its type-only output list's
     /// type) or program-wide lowering state (`dict_pseudo_seed`) is not a
     /// member, and neither is any operation whose meaning depends on anything
     /// but its operands' runtime representation.
@@ -1150,9 +1171,13 @@ pub const LowLevel = enum(u16) {
         .str_reserve = byType(.runtimeUniqueness(arg_0)),
         .str_release_excess_capacity = byType(.runtimeUniqueness(arg_0)).total(),
 
-        .str_drop_prefix = byType(.retainsSharingArgs(arg_0)).total(),
-        .str_drop_suffix = byType(.retainsSharingArgs(arg_0)).total(),
-        .str_substring_unsafe = byType(.retainsSharingArgs(arg_0)),
+        // A cut of a string never allocates and never consumes it: the
+        // result is the string itself or a seamless slice of its allocation.
+        // ARC solves it as a borrow of the string, and retains the result
+        // only where the cut must own its reference.
+        .str_drop_prefix = byType(.retainsResultBorrowingArgs(arg_0)).total(),
+        .str_drop_suffix = byType(.retainsResultBorrowingArgs(arg_0)).total(),
+        .str_substring_unsafe = byType(.retainsResultBorrowingArgs(arg_0)),
 
         .str_drop_prefix_caseless_ascii = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
         .str_split_first = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
@@ -1241,7 +1266,7 @@ pub const LowLevel = enum(u16) {
         // Reads the prepared list's refcount (and slice bit) without
         // changing it. List.map additionally gates this result on item
         // representation compatibility during lowering.
-        .list_map_can_reuse = byType(.none()).observesRefcount(),
+        .list_map_can_reuse = byType(.none()).observesRefcount().typeOnly(1),
         // The owned flag reads the list's count and nothing else; it is
         // the check a versioned loop dispatches on, so a list proven
         // unique makes it a constant.
@@ -1250,7 +1275,7 @@ pub const LowLevel = enum(u16) {
         // Retypes a unique non-slice list to the output element type,
         // keeping the same allocation. Only reachable behind a true
         // `list_map_can_reuse`, so the result's count is 1 on return.
-        .list_map_cast_unsafe = byLayout(.consumesArgsReturningConsumedArgsRetainingArgs(arg_0, 0)).elements(&.{.layout}).mutatesMemory(),
+        .list_map_cast_unsafe = byLayout(.consumesArgsReturningConsumedArgsRetainingArgs(arg_0, 0)).elements(&.{ .layout, .none }).typeOnly(1).mutatesMemory(),
 
         // Moves one element's ownership out of a unique list's buffer.
         // The buffer slot keeps stale bytes until `list_map_write_unsafe`
@@ -1261,6 +1286,10 @@ pub const LowLevel = enum(u16) {
         // The move `list_map_extract_unsafe` performs, on a list whose item
         // type does not change.
         .list_move_out_unsafe = byLayout(.none()).elements(&.{ .layout, .none }).mutatesMemory(),
+
+        // Rewrites the length of a list the caller holds uniquely, so its
+        // result is the consumed list itself; it touches no item.
+        .list_set_len_unsafe = byLayout(.consumesArgsReturningConsumedArgs(arg_0)).elements(&.{ .none, .none }).mutatesMemory(),
 
         // Stores an owned element into the slot vacated by
         // `list_map_extract_unsafe`, mirroring `list_append_unsafe`.
@@ -1344,7 +1373,7 @@ pub const LowLevel = enum(u16) {
 
         // The stored value's ownership transfers into the pointed-at structure.
         // A ptr address is never refcounted; a Box address is borrowed.
-        .ptr_store = byType(.consumesArgsRetainingArgs(arg_1, 0)).mutatesMemory(),
+        .ptr_store = byType(.{ .may_retain_or_release = true, .consume_args = arg_1, .args_stored_into = arg_0 }).mutatesMemory(),
 
         .ptr_alloca = byType(.none()),
         .ptr_load = byType(.none()),
@@ -1406,6 +1435,7 @@ pub const LowLevel = enum(u16) {
         .num_int_sub_overflows = byType(.none()).total(),
         .num_int_sub_proven_cannot_overflow = byType(.none()),
         .num_int_mul_wrap = byType(.none()).total(),
+        .u128_mul_high = byType(.none()).total(),
         .num_int_mul_crash_on_overflow = byType(.none()),
         .num_int_mul_overflows = byType(.none()).total(),
         .num_int_mul_proven_cannot_overflow = byType(.none()),

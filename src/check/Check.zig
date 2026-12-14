@@ -39,6 +39,7 @@ const PatternRefutability = can.PatternRefutability;
 const Allocator = std.mem.Allocator;
 const Ident = base.Ident;
 const Region = base.Region;
+const EffectCause = problem.EffectCause;
 const DeferredConstraintCheck = unifier.DeferredConstraintCheck;
 const StaticDispatchConstraint = types_mod.StaticDispatchConstraint;
 const LiteralDispatchPlan = can.NodeStore.LiteralDispatchPlan;
@@ -82,12 +83,16 @@ const ExpectEffectSlot = struct {
     region: Region,
     /// The condition the effect makes erroneous.
     body: CIR.Expr.Idx,
-    effectful: bool = false,
+    /// What makes the condition effectful, if anything does.
+    cause: ?EffectCause = null,
 };
 
 const ExpectDispatchWatcher = struct {
     slot: ExpectEffectSlotId,
     fn_var: Var,
+    /// The dispatching operation, which is the effect's cause when its
+    /// selected method turns out effectful.
+    region: Region,
 };
 
 /// Transient checker input carrying the platform root's requirement surface:
@@ -106,6 +111,11 @@ const PlatformRequiredDef = struct {
     required_ident: Ident.Idx,
     /// Where the platform's requires clause declares this requirement.
     platform_region: Region,
+    /// The requirement's type is a function type. A required value (any
+    /// other type) has one type throughout the application, so its
+    /// definition never generalizes, even as a bare alias
+    /// (`platformRequiredValue`).
+    is_function: bool,
     /// The annotated definition is a scheme and its requirement relation to
     /// an instance of that scheme was established. The platform's invocation
     /// instance is then related to the requirement the same way.
@@ -816,6 +826,10 @@ checking_binding_rhs_pattern: ?CIR.Pattern.Idx = null,
 /// constant's (`topLevelConstantGeneralizes`): its frame generalizes over
 /// every type variable that carries no requirement.
 checking_constant_rhs: bool = false,
+/// The right-hand side of a platform-required value definition
+/// (`platformRequiredValue`): its frame does not generalize, even as a bare
+/// alias, so the definition has one type throughout the application.
+weak_required_alias_rhs: ?CIR.Expr.Idx = null,
 /// The outer RHS expression of the currently checked `_ = ...` discard binding,
 /// if any. Nested instantiations inside that RHS use this as their error target:
 /// the whole discarded expression is the useful source region, rather than an
@@ -1568,6 +1582,19 @@ scratch_embed_memo: std.AutoHashMapUnmanaged(DispatchEmbedPair, DispatchEmbedGra
 /// began. A result computed below a cut is path-specific, so it is not
 /// memoized; this counter is how completed pairs detect that.
 scratch_embed_cut_count: usize = 0,
+/// Reusable scratch for the receiver-size pre-check of recursive-dispatch
+/// detection: each var on the current walk path, and the measure of each var
+/// whose walk completed. Sizes count types as trees, so the memo is what
+/// keeps a shared variable (such as an alias argument that its backing type
+/// repeats) from being walked once per path that reaches it. Cleared at each
+/// growth-rule invocation.
+scratch_size_memo: std.AutoHashMapUnmanaged(Var, DispatchSizeState) = .empty,
+/// Reusable stacks and row buffers of one receiver-size walk, cleared as
+/// each walk and each row begins.
+scratch_size_work: std.ArrayListUnmanaged(DispatchSizeItem) = .empty,
+scratch_size_measures: std.ArrayListUnmanaged(DispatchMeasure) = .empty,
+scratch_size_fields: std.ArrayListUnmanaged(DispatchRecordField) = .empty,
+scratch_size_tags: std.ArrayListUnmanaged(DispatchUnionTag) = .empty,
 /// Scratch buffer for the (scheme var → fresh var) pairs of one constrained
 /// scheme instantiation, flushed into `cir.scheme_uses`.
 scratch_evidence_pairs: std.ArrayListUnmanaged(ModuleEnv.SchemeUsePair) = .empty,
@@ -1742,6 +1769,10 @@ boundary_leak_vars: collections.EpochBitSet(Var, .insertion),
 // at the start of its step and never read across the step-4 cascade.
 literal_defaulting_open_roots: std.ArrayListUnmanaged(Var) = .empty,
 literal_defaulting_seen_roots: collections.DenseMap(Var, void),
+/// Every root a scan for open literals has examined, whatever it found, so
+/// a root that many pool vars resolve to has its constraints read once per
+/// scan rather than once per var.
+literal_candidate_scanned_roots: collections.EpochBitSet(Var, .unlisted),
 /// Each pair of distinct gathered literals where the first's method
 /// signatures reach the second.
 literal_defaulting_reaches: std.AutoHashMapUnmanaged(LiteralReach, void) = .empty,
@@ -1791,15 +1822,24 @@ useless_match_parts: std.AutoHashMapUnmanaged(UselessMatchPart, void) = .empty,
 /// rows they reach are settled; a walk when the lambda finishes would miss
 /// row parts that later relations split off.
 matching_lambda_params: std.ArrayListUnmanaged(CIR.Pattern.Span) = .empty,
-/// Lambdas whose bodies actually perform effects. This records direct checker
-/// output so binding-name diagnostics do not infer effectfulness from
-/// annotations that only make a pure body have an effectful function type.
-effectful_lambda_bodies: collections.DenseMap(CIR.Expr.Idx, void),
+/// Lambdas whose bodies are effectful, each with its body's effect cause.
+/// This records direct checker output so binding-name diagnostics do not
+/// infer effectfulness from annotations that only make a pure body have an
+/// effectful function type.
+effectful_lambda_bodies: collections.DenseMap(CIR.Expr.Idx, EffectCause),
+/// Lambdas whose bodies' effects depended on callees still unresolved when
+/// the lambda finished checking: each lambda's range of
+/// `lambda_effect_dependencies`. The body is effectful once one of them is,
+/// and that dependency's call is the cause.
+pending_lambda_effects: collections.DenseMap(CIR.Expr.Idx, LambdaEffectDependencies),
+lambda_effect_dependencies: std.ArrayListUnmanaged(LambdaEffectDependency) = .empty,
 /// Directed function-effect dependencies accumulated for the lambda body
 /// currently being checked. Each active lambda owns the suffix beginning at
 /// its matching frame start; nested lambda dependencies are copied into the
 /// nested function type and removed before returning to the parent body.
 pending_function_effect_dependencies: std.ArrayListUnmanaged(Var) = .empty,
+/// The call each entry of `pending_function_effect_dependencies` comes from.
+pending_function_effect_dependency_calls: std.ArrayListUnmanaged(Region) = .empty,
 function_effect_dependency_frame_starts: std.ArrayListUnmanaged(usize) = .empty,
 /// Active function frames below this offset belong to a forcing definition.
 function_effect_dependency_scope_start: usize = 0,
@@ -2038,6 +2078,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .checking_binding_rhs = .lexical,
     .checking_binding_rhs_pattern = .lexical,
     .checking_constant_rhs = .lexical,
+    .weak_required_alias_rhs = .lexical,
     .discarded_binding_rhs_expr = .lexical,
     .exhaustiveness_context = .lexical,
     .value_lookup_tracking = .settled,
@@ -2254,6 +2295,11 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_embed_active_pairs = .scratch,
     .scratch_embed_memo = .scratch,
     .scratch_embed_cut_count = .scratch,
+    .scratch_size_memo = .scratch,
+    .scratch_size_work = .scratch,
+    .scratch_size_measures = .scratch,
+    .scratch_size_fields = .scratch,
+    .scratch_size_tags = .scratch,
     .scratch_evidence_pairs = .scratch,
     .scratch_evidence_pairs_sorted = .scratch,
     .scratch_generated_codec_calls = .scratch,
@@ -2293,6 +2339,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .boundary_leak_vars = .scratch,
     .literal_defaulting_open_roots = .scratch,
     .literal_defaulting_seen_roots = .scratch,
+    .literal_candidate_scanned_roots = .scratch,
     .literal_defaulting_reaches = .scratch,
     .literal_defaulting_waiting = .scratch,
     .literal_defaulting_footprint = .scratch,
@@ -2311,7 +2358,10 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .useless_match_parts = .keyed,
     .matching_lambda_params = .settled,
     .effectful_lambda_bodies = .keyed,
+    .pending_lambda_effects = .keyed,
+    .lambda_effect_dependencies = .settled,
     .pending_function_effect_dependencies = .frame_partitioned,
+    .pending_function_effect_dependency_calls = .frame_partitioned,
     .function_effect_dependency_frame_starts = .frame_stack,
     .function_effect_dependency_scope_start = .lexical,
     .function_effect_resolution = .scratch,
@@ -4474,7 +4524,7 @@ const HoistFrameGuard = struct {
     expr: CIR.Expr.Idx,
     active: bool = true,
 
-    fn finish(self: *HoistFrameGuard, does_fx: bool) Allocator.Error!void {
+    fn finish(self: *HoistFrameGuard, does_fx: Fx) Allocator.Error!void {
         try self.checker.finishHoistFrame(self.expr, does_fx);
         self.active = false;
     }
@@ -5108,13 +5158,15 @@ fn initAssumePrepared(
         .boundary_reachable_vars = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .boundary_leak_vars = collections.EpochBitSet(Var, .insertion).init(gpa),
         .literal_defaulting_seen_roots = collections.DenseMap(Var, void).init(gpa),
+        .literal_candidate_scanned_roots = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .literal_defaulting_waiting = collections.DenseMap(Var, void).init(gpa),
         .literal_defaulting_footprint = collections.EpochBitSet(Var, .insertion).init(gpa),
         .literal_defaulting_receiver_copy_heads = collections.DenseMap(Var, u32).init(gpa),
         .literal_defaulting_joined_receivers = collections.DenseMap(Var, void).init(gpa),
         .alt_pattern_baseline = std.AutoHashMap(u32, MatchAltBaselineEntry).init(gpa),
         .alt_pattern_current = std.AutoHashMap(u32, CIR.Pattern.Idx).init(gpa),
-        .effectful_lambda_bodies = collections.DenseMap(CIR.Expr.Idx, void).init(gpa),
+        .effectful_lambda_bodies = collections.DenseMap(CIR.Expr.Idx, EffectCause).init(gpa),
+        .pending_lambda_effects = collections.DenseMap(CIR.Expr.Idx, LambdaEffectDependencies).init(gpa),
         .function_effect_resolution = effect_solver.Solver.init(gpa),
         .where_method_use_record_by_fn_var = rehydrated_where_method_uses,
     };
@@ -6937,7 +6989,7 @@ fn abortHoistFrame(self: *Self, expr: CIR.Expr.Idx) void {
     self.last_hoist_result = null;
 }
 
-fn finishHoistFrame(self: *Self, expr: CIR.Expr.Idx, does_fx: bool) Allocator.Error!void {
+fn finishHoistFrame(self: *Self, expr: CIR.Expr.Idx, does_fx: Fx) Allocator.Error!void {
     if (self.hoist_frames.items.len == 0) {
         base.invariant("check invariant violated: finishing the hoist frame of expression {d} but no hoist frame is open", .{@backingInt(expr)});
     }
@@ -6946,7 +6998,7 @@ fn finishHoistFrame(self: *Self, expr: CIR.Expr.Idx, does_fx: bool) Allocator.Er
     if (frame.expr != expr) {
         base.invariant("check invariant violated: finishing the hoist frame of expression {d} but the innermost hoist frame belongs to expression {d}", .{ @backingInt(expr), @backingInt(frame.expr) });
     }
-    if (does_fx) frame.has_observable_effect = true;
+    if (does_fx.isEffectful()) frame.has_observable_effect = true;
 
     const semantically_eligible = frame.eligible();
     // Allocate before committing selected roots, preserving finish's atomicity
@@ -8544,7 +8596,7 @@ test "hoist frame finish leaves child candidates unchanged when selection alloca
     });
     state.checker.gpa = failing_allocator.allocator();
 
-    try std.testing.expectError(error.OutOfMemory, guard.finish(false));
+    try std.testing.expectError(error.OutOfMemory, guard.finish(.none));
     try std.testing.expectEqual(@as(usize, 1), state.checker.hoist_frames.items.len);
     try std.testing.expectEqual(@as(usize, 1), state.checker.hoist_expr_candidates.items.len);
     try std.testing.expectEqual(child_expr, state.checker.hoist_expr_candidates.items[0]);
@@ -8552,7 +8604,7 @@ test "hoist frame finish leaves child candidates unchanged when selection alloca
     try std.testing.expectEqual(@as(usize, 0), state.checker.hoist_selected_exprs.count());
 
     state.checker.gpa = std.testing.allocator;
-    try guard.finish(false);
+    try guard.finish(.none);
     try std.testing.expectEqual(@as(usize, 0), state.checker.hoist_frames.items.len);
     try std.testing.expectEqual(@as(usize, 0), state.checker.hoist_expr_candidates.items.len);
     try std.testing.expectEqual(@as(usize, 1), state.checker.selected_hoisted_roots.items.len);
@@ -8578,7 +8630,7 @@ test "fresh expected context suppresses hoist selection by default" {
     try state.checker.hoist_expr_candidates.append(std.testing.allocator, child_expr);
     state.checker.markCurrentHoistRuntimeDependency();
 
-    try guard.finish(false);
+    try guard.finish(.none);
     try std.testing.expectEqual(@as(usize, 0), state.checker.hoist_frames.items.len);
     try std.testing.expectEqual(@as(usize, 0), state.checker.hoist_expr_candidates.items.len);
     try std.testing.expectEqual(@as(usize, 0), state.checker.selected_hoisted_roots.items.len);
@@ -8612,7 +8664,7 @@ test "hoist frame finish is atomic when child flush precedes deferred dependency
         });
         state.checker.gpa = failing_allocator.allocator();
 
-        guard.finish(false) catch |err| switch (err) {
+        guard.finish(.none) catch |err| switch (err) {
             error.OutOfMemory => {
                 if (fail_index > 0) saw_late_oom = true;
                 try std.testing.expectEqual(@as(usize, 1), state.checker.hoist_frames.items.len);
@@ -9155,7 +9207,7 @@ fn finishUnify(self: *Self, result: unifier.Result, b: Var, env: *Env, owner: De
             mismatch.context = self.mismatchContext(mismatch.context, b);
             const roots = self.unify_scratch.rejected_roots orelse
                 base.invariant("type checker invariant violated: a reported mismatch did not record its root operands", .{});
-            mismatch.str_conversion = try self.strConversionFor(mismatch.context, roots.expected, roots.actual);
+            try self.decideStrConversion(problem_idx, mismatch.context, roots.expected, roots.actual);
             try self.noteInterpolationTie(problem_idx);
             try self.refineMethodTypeMismatch(problem_idx);
         },
@@ -9490,15 +9542,19 @@ fn appendTypeMismatch(
         .local_type_escape = unifier.localTypeEscapeCause(&unify_env, expected, actual),
         .record_tail_refusal = self.unify_scratch.record_tail_refusal,
         .tag_tail_closing = self.failedTagTailClosing(),
-        .str_conversion = try self.strConversionFor(
-            diagnostic_ctx,
-            self.types.resolveThroughAliases(expected).desc.content,
-            self.types.resolveThroughAliases(actual).desc.content,
-        ),
     } });
+    try self.decideStrConversion(
+        problem_idx,
+        diagnostic_ctx,
+        self.types.resolveThroughAliases(expected).desc.content,
+        self.types.resolveThroughAliases(actual).desc.content,
+    );
     try unifier.poisonMethodConflictReceivers(&unify_env);
     try self.noteInterpolationTie(problem_idx);
     try self.refineMethodTypeMismatch(problem_idx);
+    if (self.exprAtVar(actual)) |actual_expr| {
+        try self.noteEffectfulBodyMismatch(.{ .problem = problem_idx }, actual_expr, .{});
+    }
     return problem_idx;
 }
 
@@ -9517,7 +9573,7 @@ fn refineMethodTypeMismatch(self: *Self, problem_idx: problem.Problem.Idx) Alloc
     }
     const requirement = self.instantiatedDispatchCopy(requirement_fn_var) orelse return;
     const failure = try self.copiedRequirementFailure(requirement, ctx.method_type.owner_expr) orelse return;
-    self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.context.method_type.copied = failure.copied;
+    self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.copied_requirement = failure.copied;
 }
 
 /// The `match` that closed a tag row whose empty tail refused the other
@@ -9542,42 +9598,181 @@ fn exprAtVar(self: *const Self, var_: Var) ?CIR.Expr.Idx {
     return @fromBackingInt(@intCast(raw));
 }
 
-/// The conversion a mismatch's report suggests for a value of type `actual`
-/// used where `expected` is needed in `context`. Only a use where the builtin
-/// `Str` is needed gets one, and only for a value that is not a function.
-/// `to_str` converts a value in any context; defining `to_str` or using
-/// `Str.inspect` is suggested only where the value is handed over to be shown
-/// as a `Str`.
-fn strConversionFor(
+/// Decide the conversion the type mismatch `problem_idx` suggests for a value
+/// of type `actual` used where `expected` is needed in `context`. Only a use
+/// where the builtin `Str` is needed gets one, and only for a value that is
+/// not a function. A conversion method converts a value in any context;
+/// defining `to_str` or using `Str.inspect` is suggested only where the
+/// value is handed over to be shown as a `Str`.
+///
+/// Which conversion method applies is read from the methods' solved types,
+/// and for a type of this module their binding groups may not be checked
+/// yet, so that decision waits for the end of the module
+/// (`decidePendingStrMethodHints`).
+fn decideStrConversion(
     self: *Self,
+    problem_idx: problem.Problem.Idx,
     context: problem.Context,
     expected: types_mod.Content,
     actual: types_mod.Content,
+) Allocator.Error!void {
+    const mismatch = &self.problems.problems.items[@backingInt(problem_idx)].type_mismatch;
+    mismatch.str_conversion = conversion: {
+        // A pattern is not a value a conversion could apply to.
+        if (context == .match_pattern) break :conversion .none;
+        const expected_nominal = expected.unwrapNominalType() orelse break :conversion .none;
+        if (!self.nominalIsBuiltinStrType(expected_nominal)) break :conversion .none;
+        const flat = switch (actual) {
+            .structure => |flat| flat,
+            .flex => |flex| break :conversion if (self.constraintsIncludeNumeral(flex.constraints))
+                try self.numeralStrConversion()
+            else
+                .none,
+            .rigid, .alias, .field_presence, .err => break :conversion .none,
+        };
+        break :conversion switch (flat) {
+            .nominal_type => |nominal| try self.nominalStrConversion(mismatch, nominal, contextShowsValueAsStr(context)),
+            .record, .tuple, .tag_union, .empty_record, .empty_tag_union => if (contextShowsValueAsStr(context)) .inspect else .none,
+            .fn_pure, .fn_effectful, .fn_unbound => .none,
+        };
+    };
+}
+
+/// The conversion a value of the nominal type `nominal_type` gets.
+/// `shows_value` says the value is handed over to be shown as a `Str`. The
+/// conversion methods of a type of this module are recorded on `mismatch`
+/// and decided by `decidePendingStrMethodHints`; until then the problem has
+/// no hint.
+fn nominalStrConversion(
+    self: *Self,
+    mismatch: *problem.TypeMismatch,
+    nominal_type: types_mod.NominalType,
+    shows_value: bool,
 ) Allocator.Error!problem.StrConversion {
-    // A pattern is not a value a conversion could apply to.
-    if (context == .match_pattern) return .none;
-    const expected_nominal = expected.unwrapNominalType() orelse return .none;
-    if (!self.nominalIsBuiltinStrType(expected_nominal)) return .none;
-    const flat = switch (actual) {
-        .structure => |flat| flat,
-        .flex => |flex| return if (self.constraintsIncludeNumeral(flex.constraints))
-            try self.numeralStrConversion()
-        else
-            .none,
-        .rigid, .alias, .field_presence, .err => return .none,
+    const owner_env = self.getNominalOriginEnv(nominal_type);
+    const absent: problem.StrConversion = if (!shows_value)
+        .none
+    else if (nominal_type.origin_module == self.cir.selfModuleIdentity())
+        .define_to_str
+    else
+        .inspect;
+    var methods: problem.PendingStrMethods = .{
+        .method_vars = .initFill(null),
+        .owner_decl = nominal_type.sourceDeclOptional(),
+        .absent = absent,
     };
-    return switch (flat) {
-        .nominal_type => |nominal| if (self.nominalHasMethod(nominal, try self.toStrMethodName()))
-            .to_str
-        else if (!contextShowsValueAsStr(context))
-            .none
-        else if (nominal.origin_module == self.cir.selfModuleIdentity())
-            .define_to_str
-        else
-            .inspect,
-        .record, .tuple, .tag_union, .empty_record, .empty_tag_union => if (contextShowsValueAsStr(context)) .inspect else .none,
-        .fn_pure, .fn_effectful, .fn_unbound => .none,
+    var method_env: ?*const ModuleEnv = null;
+    for (std.enums.values(problem.StrMethod)) |method| {
+        const lookup = self.lookupStaticDispatchMethodBinding(
+            owner_env,
+            nominal_type.sourceDeclOptional(),
+            self.cir,
+            try @constCast(self.cir).insertIdent(base.Ident.for_text(method.text())),
+        ) orelse continue;
+        methods.method_vars.set(method, ModuleEnv.varFrom(lookup.binding.type_node_idx));
+        method_env = lookup.env;
+    }
+    // A type's methods are all declared in its own module.
+    const env = method_env orelse return absent;
+    if (env == self.cir) {
+        mismatch.pending_str_methods = methods;
+        return .none;
+    }
+    return self.strMethodsConversion(env, methods);
+}
+
+/// Decide the hints that wait for the conversion methods of a type of this
+/// module, now that every binding group of the module is checked and each
+/// method's type is solved.
+fn decidePendingStrMethodHints(self: *Self) void {
+    for (self.problems.problems.items) |*item| {
+        if (item.* != .type_mismatch) continue;
+        const mismatch = &item.type_mismatch;
+        const methods = mismatch.pending_str_methods orelse continue;
+        mismatch.str_conversion = self.strMethodsConversion(self.cir, methods);
+        mismatch.pending_str_methods = null;
+    }
+}
+
+/// What a conversion method's call on a value gives.
+const StrMethodResult = enum {
+    /// A `Str`.
+    str,
+    /// A `Try` whose `Ok` holds a `Str`, with any error type.
+    try_str,
+    /// Something else, or the method does not take the value alone.
+    unusable,
+};
+
+/// The conversion `methods` give a value. A `to_str` method decides it alone:
+/// a report never suggests a call that does not give a `Str`, and the other
+/// spellings are looked for only when `to_str` is absent, `try_to_str`
+/// before `to_str_try`. `method_env` declares the methods.
+fn strMethodsConversion(
+    self: *const Self,
+    method_env: *const ModuleEnv,
+    methods: problem.PendingStrMethods,
+) problem.StrConversion {
+    if (methods.method_vars.get(.to_str)) |to_str_var| {
+        return switch (self.strMethodResult(method_env, methods.owner_decl, to_str_var)) {
+            .str => .{ .call = .to_str },
+            .try_str => .{ .call_then_handle_err = .to_str },
+            .unusable => .none,
+        };
+    }
+    for ([_]problem.StrMethod{ .try_to_str, .to_str_try }) |method| {
+        const method_var = methods.method_vars.get(method) orelse continue;
+        switch (self.strMethodResult(method_env, methods.owner_decl, method_var)) {
+            .str => return .{ .call = method },
+            .try_str => return .{ .call_then_handle_err = method },
+            .unusable => {},
+        }
+    }
+    return methods.absent;
+}
+
+/// What calling the method whose type is `method_var` in `method_env` on a
+/// value of the type declared there at `owner_decl` gives: the method must
+/// take that value alone and return the builtin `Str`, or a builtin `Try`
+/// whose `Ok` type is the builtin `Str`.
+fn strMethodResult(self: *const Self, method_env: *const ModuleEnv, owner_decl: ?u32, method_var: Var) StrMethodResult {
+    const method_types: *const types_mod.Store = if (method_env == self.cir) self.types else &method_env.types;
+    const func = switch (method_types.resolveThroughAliases(method_var).desc.content) {
+        .structure => |flat| switch (flat) {
+            .fn_pure, .fn_effectful, .fn_unbound => |func| func,
+            .nominal_type, .record, .tuple, .tag_union, .empty_record, .empty_tag_union => return .unusable,
+        },
+        .flex, .rigid, .alias, .field_presence, .err => return .unusable,
     };
+    if (func.args.len() != 1) return .unusable;
+    switch (method_types.resolveThroughAliases(method_types.sliceVars(func.args)[0]).desc.content) {
+        .flex, .rigid => {},
+        .structure => |flat| switch (flat) {
+            .nominal_type => |receiver| if (receiver.origin_module != method_env.selfModuleIdentity() or
+                receiver.sourceDeclOptional() != owner_decl) return .unusable,
+            .record, .tuple, .tag_union, .empty_record, .empty_tag_union, .fn_pure, .fn_effectful, .fn_unbound => return .unusable,
+        },
+        .alias, .field_presence, .err => return .unusable,
+    }
+    const ret = method_types.resolveThroughAliases(func.ret).desc.content.unwrapNominalType() orelse return .unusable;
+    if (self.builtinNominalIsStr(method_env, ret)) return .str;
+    if (!ret.originIsBuiltin()) return .unusable;
+    const ret_decl = self.builtinNominalDeclForBuiltinSourceDecl(ret.sourceDeclOptional()) orelse return .unusable;
+    if (ret_decl != .try_type) return .unusable;
+    const try_args = method_types.sliceVars(ret.args);
+    if (try_args.len == 0) return .unusable;
+    const ok = method_types.resolveThroughAliases(try_args[0]).desc.content.unwrapNominalType() orelse return .unusable;
+    return if (self.builtinNominalIsStr(method_env, ok)) .try_str else .unusable;
+}
+
+/// Whether `nominal_type`, a type in `env`'s types store, is the builtin
+/// `Str`. Another module's store names its own module's idents, so there
+/// only the builtin declaration identifies `Str`.
+fn builtinNominalIsStr(self: *const Self, env: *const ModuleEnv, nominal_type: types_mod.NominalType) bool {
+    if (env == self.cir) return self.nominalIsBuiltinStrType(nominal_type);
+    const indices = self.builtin_ctx.builtin_indices orelse
+        base.invariant("type checker invariant violated: a method of another module is checked without the builtin indices", .{});
+    return nominal_type.originIsBuiltin() and nominal_type.sourceDeclOptional() == @backingInt(indices.str_type);
 }
 
 /// Whether a mismatch in `context` hands a value over to be shown as a `Str`:
@@ -9643,7 +9838,7 @@ fn numeralStrConversion(self: *Self) Allocator.Error!problem.StrConversion {
     for (builtin_number_kinds) |num_kind| {
         if (!self.builtinNumberHasMethod(num_kind, to_str)) return .none;
     }
-    return .to_str;
+    return .{ .call = .to_str };
 }
 
 /// The `to_str` method name, interned for lookup against a value's type.
@@ -10238,6 +10433,18 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
     defer invalid_rows.deinit(self.gpa);
     var repeating_rows: std.ArrayListUnmanaged(Var) = .empty;
     defer repeating_rows.deinit(self.gpa);
+    // A row variable is a record row or a tag-union row, never both. Unifying
+    // a variable with structure of one kind and then the other is already a
+    // mismatch, but a variable that ends two rows as their open tail is never
+    // unified with either row's structure: a rigid written as both `{ ..a }`
+    // and `[A, ..a]` reaches here with no diagnostic. Each record row's open
+    // tail maps to the first record row ending at it, and each tag row ending
+    // at an open tail waits until every record row has been seen.
+    var record_row_tails: collections.DenseMapUnmanaged(Var, Var) = .empty;
+    defer record_row_tails.deinit(self.gpa);
+    const TagRowTail = struct { row: Var, tail: Var, repeats: bool };
+    var tag_row_tails: std.ArrayListUnmanaged(TagRowTail) = .empty;
+    defer tag_row_tails.deinit(self.gpa);
 
     for (row_roots.items) |row_root| {
         seen_names.clearRetainingCapacity();
@@ -10248,6 +10455,7 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
         };
         var current = row_root;
         var invalid_at: ?Var = null;
+        var open_tail: ?Var = null;
         var repeats = false;
 
         while (true) {
@@ -10288,10 +10496,28 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
                         .tag_union, .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => break,
                     },
                 },
-                .flex, .rigid, .err => break,
+                .flex, .rigid => {
+                    open_tail = resolved.var_;
+                    break;
+                },
+                .err => break,
                 .field_presence => {
                     invalid_at = resolved.var_;
                     break;
+                },
+            }
+        }
+
+        if (open_tail) |tail| {
+            std.debug.assert(invalid_at == null);
+            switch (row_kind) {
+                .fields => {
+                    const entry = try record_row_tails.getOrPut(self.gpa, tail);
+                    if (!entry.found_existing) entry.value_ptr.* = row_root;
+                },
+                .tags => {
+                    try tag_row_tails.append(self.gpa, .{ .row = row_root, .tail = tail, .repeats = repeats });
+                    continue;
                 },
             }
         }
@@ -10307,6 +10533,26 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
             try repeating_rows.append(self.gpa, row_root);
         }
     }
+
+    // A tag row whose open tail also ends a record row is invalid exactly as
+    // if that tail had been unified with the record row: the tag row's
+    // extension is a record. The tag row is blamed and recovered, so the
+    // shared tail is left the tail of record rows alone.
+    for (tag_row_tails.items) |tag_row| {
+        if (record_row_tails.get(tag_row.tail)) |record_row| {
+            const problem_idx = try self.reportInvalidRow(.tag_union, record_row, env, self.getRegionAt(tag_row.row), .none);
+            self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.types.actual_var = tag_row.row;
+            self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.actual_region = self.getRegionAt(tag_row.row);
+            try invalid_rows.append(self.gpa, tag_row.row);
+        } else if (tag_row.repeats) {
+            try repeating_rows.append(self.gpa, tag_row.row);
+        }
+    }
+    std.mem.sort(Var, repeating_rows.items, {}, struct {
+        fn lessThan(_: void, a: Var, b: Var) bool {
+            return @backingInt(a) < @backingInt(b);
+        }
+    }.lessThan);
 
     // Row roots are in ascending var order, so normalization order, and
     // therefore every diagnostic, is independent of traversal order.
@@ -16381,6 +16627,7 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
     try self.finishDispatchReplayFreezes();
     try self.withdrawUnavailableConditionWarnings();
     try self.withdrawSupersededLiteralDefaultWarnings();
+    self.decidePendingStrMethodHints();
 
     try self.publishCallableCheckingFacts();
     try self.recordErroneousNodes();
@@ -21364,7 +21611,23 @@ fn reportPolymorphicTopLevelValues(self: *Self) std.mem.Allocator.Error!void {
 
         if (!try self.varHasUnresolvedStaticDispatchConstraintsAlone(def_var)) continue;
 
-        try self.reportPolymorphicValueProblem(def_var, ModuleEnv.varFrom(def.pattern), self.getPatternIdent(def.pattern));
+        const pattern_var = ModuleEnv.varFrom(def.pattern);
+        try self.reportPolymorphicValueProblem(def_var, pattern_var, self.getPatternIdent(def.pattern));
+
+        // A binding that generalized by its right-hand side (a function
+        // definition under a non-function annotation, which the right-hand
+        // side then failed) has a scheme quantifying the requirement-carrying
+        // variable. No instantiation can supply that requirement's evidence
+        // to the value's one evaluation, so the reported binding is retired
+        // (Every Rejection Is Explicit Recovery): its name is erroneous, so
+        // every use becomes a runtime error, and its own solved class is
+        // erroneous, so its compile-time root lowers no quantified
+        // requirement. A weak binding's variables are shared with its uses
+        // and are closed or defaulted when the module finishes instead.
+        if (self.isBindingSchemeVar(pattern_var)) {
+            try self.markErroneousValuePattern(def.pattern);
+            try self.markErroneous(def_var);
+        }
     }
 }
 
@@ -21388,10 +21651,11 @@ fn reportPolymorphicExecutableRootResults(self: *Self) std.mem.Allocator.Error!v
 
 fn rejectEffectfulCompileTimeExecutableRoots(self: *Self) Allocator.Error!void {
     for (self.compile_time_executable_roots.items) |root| {
-        if (!try self.lambdaBodyIsEffectful(root.lambda)) continue;
+        const cause = try self.lambdaBodyEffectCause(root.lambda) orelse continue;
 
         _ = try self.problems.appendProblem(.{ .effectful_comptime_expression = .{
             .region = self.cir.store.getExprRegion(root.body),
+            .cause = cause,
         } });
         try self.markErroneousValueExpr(root.body);
     }
@@ -21423,7 +21687,7 @@ fn reportPolymorphicValueProblem(
 
 fn recordCurrentExpectDispatchWatcher(self: *Self, fn_var: Var) Allocator.Error!void {
     const slot = self.current_expect_effect_slot orelse return;
-    try self.expect_dispatch_effect_watchers.append(self.gpa, .{ .slot = slot, .fn_var = fn_var });
+    try self.expect_dispatch_effect_watchers.append(self.gpa, .{ .slot = slot, .fn_var = fn_var, .region = self.getRegionAt(fn_var) });
 }
 
 /// Record a committed successful dispatch edge. Expect watchers are resolved
@@ -21457,15 +21721,17 @@ fn finalizeExpectEffectSlots(self: *Self) Allocator.Error!void {
             const fn_root = self.types.resolveVar(watcher.fn_var).var_;
             if (!successful_roots.contains(fn_root)) continue;
             if (try self.functionEffectStateHelp(fn_root) == .effectful) {
-                self.expect_effect_slots.items[@backingInt(watcher.slot)].effectful = true;
+                const slot = &self.expect_effect_slots.items[@backingInt(watcher.slot)];
+                slot.cause = EffectCause.earlier(slot.cause, .{ .kind = .effectful_call, .region = watcher.region });
             }
         }
     }
 
     for (self.expect_effect_slots.items) |slot| {
-        if (!slot.effectful) continue;
+        const cause = slot.cause orelse continue;
         _ = try self.problems.appendProblem(.{ .effectful_expect = .{
             .region = slot.region,
+            .cause = cause,
         } });
         // The diagnostic owns the failure, so the condition becomes the
         // checked runtime error every checker-owned problem leaves behind.
@@ -21533,16 +21799,17 @@ fn functionEffectStateHelp(self: *Self, var_: Var) Allocator.Error!FunctionEffec
 
 /// Calls retain unresolved effect formulas until their dispatch and arguments
 /// settle. Creating a callback value contributes no effect to its caller.
-fn recordCallEffect(self: *Self, function_var: Var) Allocator.Error!bool {
+/// `call_region` is the call's own region, the effect's cause.
+fn recordCallEffect(self: *Self, function_var: Var, call_region: Region) Allocator.Error!Fx {
     switch (try self.functionEffectState(function_var)) {
-        .pure => return false,
+        .pure => return .none,
         .effectful => {
             self.markCurrentHoistObservableEffect();
-            return true;
+            return .effectfulCall(call_region);
         },
         .unresolved => {
-            try self.recordCurrentFunctionEffectDependency(function_var);
-            return false;
+            try self.recordCurrentFunctionEffectDependency(function_var, call_region);
+            return .none;
         },
     }
 }
@@ -21551,17 +21818,19 @@ fn recordCallEffect(self: *Self, function_var: Var) Allocator.Error!bool {
 /// on the copy's effect dependencies, not on the copy: nothing else holds
 /// the copy, so its own effect-polymorphic kind is never made effectful,
 /// and calling it is effectful exactly when a dependency is.
-fn recordFreshCalleeEffectDependencies(self: *Self, function_var: Var) Allocator.Error!void {
+fn recordFreshCalleeEffectDependencies(self: *Self, function_var: Var, call_region: Region) Allocator.Error!void {
     switch (self.types.resolveVar(function_var).desc.content) {
         .structure => |flat| switch (flat) {
-            .fn_unbound => |func| for (self.types.sliceVars(func.effect_deps)) |dep| try self.recordCurrentFunctionEffectDependency(dep),
-            .fn_pure, .fn_effectful, .record, .tuple, .nominal_type, .empty_record, .tag_union, .empty_tag_union => try self.recordCurrentFunctionEffectDependency(function_var),
+            .fn_unbound => |func| for (self.types.sliceVars(func.effect_deps)) |dep| try self.recordCurrentFunctionEffectDependency(dep, call_region),
+            .fn_pure, .fn_effectful, .record, .tuple, .nominal_type, .empty_record, .tag_union, .empty_tag_union => try self.recordCurrentFunctionEffectDependency(function_var, call_region),
         },
-        .flex, .rigid, .alias, .field_presence, .err => try self.recordCurrentFunctionEffectDependency(function_var),
+        .flex, .rigid, .alias, .field_presence, .err => try self.recordCurrentFunctionEffectDependency(function_var, call_region),
     }
 }
 
-fn recordCurrentFunctionEffectDependency(self: *Self, function_var: Var) Allocator.Error!void {
+/// `call_region` is the region of the call the dependency comes from, the
+/// body's effect cause if the dependency turns out effectful.
+fn recordCurrentFunctionEffectDependency(self: *Self, function_var: Var, call_region: Region) Allocator.Error!void {
     if (self.function_effect_dependency_frame_starts.items.len == self.function_effect_dependency_scope_start) return;
     // The unifier rewrites a dependency in place when a pure function type
     // demands it, which needs the dependency to already have a function shape.
@@ -21570,6 +21839,7 @@ fn recordCurrentFunctionEffectDependency(self: *Self, function_var: Var) Allocat
     // Each call contributes one edge. Repeated calls may share a target; keeping
     // those edges is linear in source calls and needs no mutable-root index.
     try self.pending_function_effect_dependencies.append(self.gpa, root);
+    try self.pending_function_effect_dependency_calls.append(self.gpa, call_region);
 }
 
 /// A dispatch can be evaluated as one module-level constant only when checking
@@ -21680,24 +21950,51 @@ fn localProcedureTargetPattern(self: *Self, env: *const ModuleEnv, binding: Modu
     return null;
 }
 
-fn exprHasEffectfulFunctionBody(self: *Self, expr_idx: CIR.Expr.Idx) Allocator.Error!bool {
+/// Why the function `expr_idx` defines is effectful, or null when it is not
+/// a function or its body is pure.
+fn exprFunctionEffectCause(self: *Self, expr_idx: CIR.Expr.Idx) Allocator.Error!?problem.FunctionEffectCause {
     const expr_kind = self.cir.store.exprKind(expr_idx);
-    const expr = self.cir.store.exprAs(expr_idx, .e_closure);
-    if (expr_kind == .e_lambda) return self.lambdaBodyIsEffectful(expr_idx);
-    if (expr_kind == .e_closure) return self.lambdaBodyIsEffectful(expr.?.lambda_idx);
-    return expr_kind == .e_hosted_lambda;
+    if (expr_kind == .e_hosted_lambda) return .hosted;
+    const lambda_idx = if (expr_kind == .e_lambda)
+        expr_idx
+    else if (self.cir.store.exprAs(expr_idx, .e_closure)) |closure|
+        closure.lambda_idx
+    else
+        return null;
+    const cause = try self.lambdaBodyEffectCause(lambda_idx) orelse return null;
+    return .{ .body = cause };
 }
 
-fn lambdaBodyIsEffectful(self: *Self, lambda_idx: CIR.Expr.Idx) Allocator.Error!bool {
-    if (self.effectful_lambda_bodies.contains(lambda_idx)) return true;
-    const resolved = self.types.resolveVar(ModuleEnv.varFrom(lambda_idx));
-    const func = resolved.desc.content.unwrapFunc() orelse return false;
+/// What makes a checked lambda's body effectful, or null when it is pure.
+/// A body whose effects depended on callees unresolved when it finished
+/// checking is effectful once one of those callees is, and its call is then
+/// the cause.
+fn lambdaBodyEffectCause(self: *Self, lambda_idx: CIR.Expr.Idx) Allocator.Error!?EffectCause {
+    if (self.effectful_lambda_bodies.get(lambda_idx)) |cause| return cause;
+    const pending = self.pending_lambda_effects.get(lambda_idx) orelse return null;
     self.function_effect_resolution.reset();
-    for (self.types.sliceVars(func.effect_deps)) |dep| {
-        if (try self.functionEffectStateHelp(dep) == .effectful) return true;
+    var fx: Fx = .none;
+    for (self.lambda_effect_dependencies.items[pending.start..][0..pending.len]) |entry| {
+        const candidate = Fx.effectfulCall(entry.call_region);
+        if (fx.cause != null and std.meta.eql(fx.with(candidate), fx)) continue;
+        if (try self.functionEffectStateHelp(entry.dependency) == .effectful) fx = fx.with(candidate);
     }
-    return false;
+    return fx.cause;
 }
+
+/// A dependency of a checked lambda's body on a callee whose effect was
+/// unresolved when the lambda finished checking.
+const LambdaEffectDependency = struct {
+    dependency: Var,
+    /// The call the dependency comes from.
+    call_region: Region,
+};
+
+/// A lambda's range of `lambda_effect_dependencies`.
+const LambdaEffectDependencies = struct {
+    start: u32,
+    len: u32,
+};
 
 /// Whether `def_idx` belongs to a binding group that is still on the check
 /// stack—mid-check, or checked but suspended at its boundary, so its
@@ -21772,10 +22069,11 @@ fn checkEffectfulFunctionName(self: *Self, pattern_idx: CIR.Pattern.Idx, expr_id
     if (self.erroneous_value_exprs.contains(expr_idx)) return;
     const ident = self.getPatternIdent(pattern_idx) orelse return;
     if (ident.attributes.effectful) return;
-    if (!try self.exprHasEffectfulFunctionBody(expr_idx)) return;
+    const cause = try self.exprFunctionEffectCause(expr_idx) orelse return;
 
     _ = try self.problems.appendProblem(.{ .effectful_function_name = .{
         .region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(pattern_idx)),
+        .cause = cause,
     } });
 }
 
@@ -22344,6 +22642,7 @@ fn processAppPlatformRequirements(self: *Self, env: *Env) std.mem.Allocator.Erro
                 .expected_var = instantiated.expected_var,
                 .required_ident = required_ident,
                 .platform_region = required_type.region,
+                .is_function = input.env.types.varResolvesToFunction(ModuleEnv.varFrom(required_type.type_anno)),
             };
         }
 
@@ -22777,6 +23076,7 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
     try self.extendSubstitutionsWithLateSettledRequirements();
     try self.finishDispatchReplayFreezes();
     try self.withdrawUnavailableConditionWarnings();
+    self.decidePendingStrMethodHints();
 
     self.debugAssertNominalDeclTableComplete();
     self.debugAssertFramesBalanced();
@@ -22966,6 +23266,7 @@ fn beginDef(self: *Self, state: *DefActivity, env: *Env) std.mem.Allocator.Error
     self.checking_binding_rhs = true;
     self.checking_binding_rhs_pattern = def.pattern;
     self.checking_constant_rhs = state.def_is_polymorphic_constant;
+    self.weak_required_alias_rhs = if (self.platformRequiredValue(def_idx)) def.expr else null;
     try self.recordPolymorphicAnnotationOwner(def.annotation, def.pattern);
     // A singleton value definition has no scheme boundary and therefore owns
     // no side-table candidates. Recursive groups still provisionally own every
@@ -22987,7 +23288,7 @@ fn beginDef(self: *Self, state: *DefActivity, env: *Env) std.mem.Allocator.Error
     return .{ .push = .{ .expr = try self.newExprKernelActivity(&.{ .expr = def.expr, .expected = def_expectation, .function_owner = def.expr }) } };
 }
 
-fn finishDef(self: *Self, state: *DefActivity, def_does_fx: bool, env: *Env) std.mem.Allocator.Error!void {
+fn finishDef(self: *Self, state: *DefActivity, def_does_fx: Fx, env: *Env) std.mem.Allocator.Error!void {
     const def_idx = state.def_idx;
     const def = self.cir.store.getDef(def_idx);
     const def_var = ModuleEnv.varFrom(def_idx);
@@ -22999,7 +23300,7 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: bool, env: *Env) std
     // generalize, so a `..` in their output positions is redundant. Every
     // other value binding is weak (design.md "Value Bindings Generalize By
     // Expression").
-    const binding_generalizes = bindingRhsGeneralizes(&self.cir.store, def.expr) or state.def_is_polymorphic_constant;
+    const binding_generalizes = self.defRhsGeneralizes(def_idx) or state.def_is_polymorphic_constant;
     const applied_annotation = self.appliedAnnotation(def.pattern, def.annotation);
     try self.endBoundedAnnotationRows(state.saved.?.bounding_annotation, applied_annotation, binding_generalizes);
     if (applied_annotation) |annotation_idx| {
@@ -23064,11 +23365,16 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: bool, env: *Env) std
     if (self.rejected_value_annotations.contains(def.pattern)) {
         try self.markErroneousValueExpr(def.expr);
     }
-    if (def_does_fx) {
+    // An effectful top-level value's right-hand side is retired as a runtime
+    // error, and (when unannotated, or destructuring) its binders become
+    // erroneous below. Never poison `expr_var`'s solved class: it may be
+    // shared with another binding or an imported/builtin nominal type
+    // (design.md "Every Rejection Is Explicit Recovery").
+    if (def_does_fx.cause) |cause| {
         _ = try self.problems.appendProblem(.{ .effectful_top_level = .{
             .region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(def.expr)),
+            .cause = cause,
         } });
-        try self.markErroneous(expr_var);
         try self.markErroneousValueExpr(def.expr);
     }
     // An unannotated value that always crashes has no value: the crash
@@ -23077,7 +23383,7 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: bool, env: *Env) std
     // erroneous at the use. The value is still evaluated once, for its
     // effects, by a root of its own (`recordValuelessTopLevelValue`). An
     // effectful value is rejected instead, and never evaluated at compile time.
-    const value_always_crashes = applied_annotation == null and platform_required == null and !def_does_fx and
+    const value_always_crashes = applied_annotation == null and platform_required == null and !def_does_fx.isEffectful() and
         self.patternNodeTag(def.pattern) == .pattern_identifier and
         !def_is_function and
         try self.exprAlwaysCrashes(def.expr, .erroneous_values_crash);
@@ -24454,12 +24760,12 @@ const CheckActivity = union(enum) {
 
 const CheckActivityResult = union(enum) {
     none,
-    /// Whether a checked expression performs effects.
-    does_fx: bool,
+    /// What makes a checked expression effectful, if anything does.
+    does_fx: Fx,
     /// Whether an early annotated use replayed against pending requirements.
     replayed: bool,
 
-    fn doesFx(result: CheckActivityResult) bool {
+    fn doesFx(result: CheckActivityResult) Fx {
         return switch (result) {
             .does_fx => |does_fx| does_fx,
             .none, .replayed => unreachable, // callers read doesFx only from a finished expression activity, which completes with .does_fx
@@ -24756,6 +25062,9 @@ fn stepGroup(self: *Self, state: *GroupActivity, env: *Env) std.mem.Allocator.Er
             // (see `judgeRecordDestructBinds`).
             try self.judgeRecordDestructBinds(env);
             try self.dischargeDeferredResultRelations(env);
+            // A weak member's classes leave the boundary before its literal
+            // defaulting, so the boundary decides none of them.
+            try self.keepWeakGroupMembersWeak(scc.defs, env);
             state.stage = .boundary;
             return .{ .push = .{ .boundary = .{ .roots = state.member_roots.items } } };
         },
@@ -24887,6 +25196,7 @@ fn finishRecursiveGroupBoundary(self: *Self, defs: []const CIR.Def.Idx, member_r
     try self.judgePendingAccessesAtBoundary(env);
     self.unify_scratch.clearPersistentOpenings();
     try self.linkDeferredUsesFrom(env.rank());
+    try self.keepWeakGroupMembersWeak(defs, env);
     {
         var interfaces: std.ArrayListUnmanaged(Var) = .empty;
         defer interfaces.deinit(self.gpa);
@@ -30704,6 +31014,11 @@ const AliasRowFrame = union(enum) {
 /// contributes. Field names collected so far live in a run of
 /// `alias_row_names` starting at `names_base`.
 const RecordRowFrame = struct {
+    /// The record this row starts at.
+    row: Var,
+    /// The flex or rigid variable the row's extension chain ends at, once the
+    /// chain has been exhausted.
+    open_tail: ?Var = null,
     names_base: u32,
     fields: types_mod.RecordField.SafeMultiList.Range,
     idx: u32 = 0,
@@ -30723,6 +31038,11 @@ const RecordRowFrame = struct {
 /// contributes. Tag names collected so far live in a run of `alias_row_names`
 /// starting at `names_base`.
 const TagRowFrame = struct {
+    /// The tag union this row starts at.
+    row: Var,
+    /// The flex or rigid variable the row's extension chain ends at, once the
+    /// chain has been exhausted.
+    open_tail: ?Var = null,
     names_base: u32,
     tags: types_mod.Tag.SafeMultiList.Range,
     idx: u32 = 0,
@@ -30758,6 +31078,13 @@ fn validateAliasRowsHelp(
         frames.items.len = frames_base;
         self.truncateAliasRowNames(names_base);
     }
+    // A row variable is a record row or a tag-union row, never both; see
+    // `validateSettledValueRows`. Each record row's open tail maps to the
+    // first record row ending at it, checked once every row has been seen.
+    var record_row_tails: collections.DenseMapUnmanaged(Var, Var) = .empty;
+    defer record_row_tails.deinit(self.gpa);
+    var tag_row_tails: std.ArrayListUnmanaged(struct { row: Var, tail: Var }) = .empty;
+    defer tag_row_tails.deinit(self.gpa);
     try frames.append(self.gpa, .{ .node = root_var });
 
     while (frames.items.len > frames_base) {
@@ -30774,6 +31101,11 @@ fn validateAliasRowsHelp(
                 switch (try self.stepRecordRow(frame, env, region)) {
                     .suspended => {},
                     .finished => {
+                        // A finished step pushed nothing, so `frame` is still the top.
+                        if (frame.open_tail) |tail| {
+                            const entry = try record_row_tails.getOrPut(self.gpa, tail);
+                            if (!entry.found_existing) entry.value_ptr.* = frame.row;
+                        }
                         frames.items.len -= 1;
                         self.truncateAliasRowNames(row_names_base);
                     },
@@ -30785,12 +31117,20 @@ fn validateAliasRowsHelp(
                 switch (try self.stepTagRow(frame, env, region)) {
                     .suspended => {},
                     .finished => {
+                        // A finished step pushed nothing, so `frame` is still the top.
+                        if (frame.open_tail) |tail| try tag_row_tails.append(self.gpa, .{ .row = frame.row, .tail = tail });
                         frames.items.len -= 1;
                         self.truncateAliasRowNames(row_names_base);
                     },
                     .failed => return false,
                 }
             },
+        }
+    }
+    for (tag_row_tails.items) |tag_row| {
+        if (record_row_tails.get(tag_row.tail)) |record_row| {
+            _ = try self.failAliasRow(.tag_union, record_row, env, region);
+            return false;
         }
     }
     return true;
@@ -30820,6 +31160,7 @@ fn stepAliasRowNode(
             },
             .record => |record| {
                 try self.alias_row_frames.append(self.gpa, .{ .record_row = .{
+                    .row = resolved.var_,
                     .names_base = @intCast(self.alias_row_names.items.len),
                     .fields = record.fields,
                     .ext = record.ext,
@@ -30828,6 +31169,7 @@ fn stepAliasRowNode(
             },
             .tag_union => |tag_union| {
                 try self.alias_row_frames.append(self.gpa, .{ .tag_row = .{
+                    .row = resolved.var_,
                     .names_base = @intCast(self.alias_row_names.items.len),
                     .tags = tag_union.tags,
                     .report_var = tag_union.ext,
@@ -30973,7 +31315,11 @@ fn stepRecordRow(self: *Self, frame: *RecordRowFrame, env: *Env, region: Region)
                                 return try self.failAliasRow(.record, current, env, region);
                             },
                         },
-                        .flex, .rigid, .field_presence, .err => return .finished,
+                        .flex, .rigid => {
+                            frame.open_tail = resolved.var_;
+                            return .finished;
+                        },
+                        .field_presence, .err => return .finished,
                     }
                 }
             },
@@ -31064,6 +31410,7 @@ fn stepTagRow(self: *Self, frame: *TagRowFrame, env: *Env, region: Region) Alloc
                         },
                         .flex, .rigid => {
                             try self.types.requireTagRow(current);
+                            frame.open_tail = resolved.var_;
                             return .finished;
                         },
                         .field_presence, .err => return .finished,
@@ -33197,7 +33544,7 @@ const ExprCheckFrame = struct {
         self.active = false;
     }
 
-    fn finishHoistFrame(self: *ExprCheckFrame, checker: *Self, does_fx: bool) Allocator.Error!void {
+    fn finishHoistFrame(self: *ExprCheckFrame, checker: *Self, does_fx: Fx) Allocator.Error!void {
         std.debug.assert(self.hoist_frame_open);
         try checker.finishHoistFrame(self.expr_idx, does_fx);
         self.hoist_frame_open = false;
@@ -33208,7 +33555,7 @@ const ExprCheckFrame = struct {
     /// Finish the frame up to its group's generalization boundary, when it is
     /// one; `.boundary` means the boundary must run before
     /// `finishAfterBoundary` completes the frame.
-    fn finishBeforeBoundary(self: *ExprCheckFrame, checker: *Self, env: *Env, does_fx: bool) std.mem.Allocator.Error!FinishProgress {
+    fn finishBeforeBoundary(self: *ExprCheckFrame, checker: *Self, env: *Env, does_fx: Fx) std.mem.Allocator.Error!FinishProgress {
 
         // Check if we have an annotation
         if (self.mb_anno_vars) |anno_vars| {
@@ -33220,6 +33567,10 @@ const ExprCheckFrame = struct {
                 try checker.runUnify(anno_vars.anno_var, self.expr_var, env, &unifyOptionsForContext(anno_vars.context, .write_no_report))
             else
                 try checker.unifyInContext(anno_vars.anno_var, self.expr_var, env, anno_vars.context);
+            try checker.noteEffectfulBodyMismatch(annotation_result, self.expr_idx, .{
+                .annotation = self.annotation,
+                .binding_pattern = self.binding_pattern,
+            });
             if (!annotation_result.isEstablished()) {
                 // Suppression by an erroneous annotation does not establish
                 // the relation either; its executable value must be retired.
@@ -33344,7 +33695,7 @@ const ExprCheckFrame = struct {
     }
 
     /// Complete a frame whose group's generalization boundary has run.
-    fn finishAfterBoundary(self: *ExprCheckFrame, checker: *Self, env: *Env, does_fx: bool) std.mem.Allocator.Error!void {
+    fn finishAfterBoundary(self: *ExprCheckFrame, checker: *Self, env: *Env, does_fx: Fx) std.mem.Allocator.Error!void {
         try self.generalize(checker, env);
         try self.finishHoistFrame(checker, does_fx);
         self.deinit(checker, env);
@@ -33469,7 +33820,9 @@ fn beginExprCheckFrame(
     frame.suppress_group_member_generalize = self.suppress_generalize_expr == expr_idx;
     if (frame.suppress_group_member_generalize) self.suppress_generalize_expr = null;
 
-    frame.should_generalize = !frame.suppress_group_member_generalize and
+    const weak_required_alias = self.weak_required_alias_rhs == expr_idx;
+    self.weak_required_alias_rhs = null;
+    frame.should_generalize = !frame.suppress_group_member_generalize and !weak_required_alias and
         (frame.generalizes_constant or
             self.shouldGeneralize(expr_idx, frame.is_binding_rhs, frame.is_call_arg, frame.is_forwarded_result));
     // A polymorphic constant's scheme quantifies only variables that carry
@@ -33534,7 +33887,7 @@ fn beginExprCheckFrame(
     self.checking_binding_rhs_pattern = null;
 }
 
-fn checkExpr(self: *Self, expr_idx: CIR.Expr.Idx, env: *Env, expected: *const Expected) std.mem.Allocator.Error!bool {
+fn checkExpr(self: *Self, expr_idx: CIR.Expr.Idx, env: *Env, expected: *const Expected) std.mem.Allocator.Error!Fx {
     return self.checkExprWithFunctionOwner(expr_idx, env, expected, expr_idx);
 }
 
@@ -33555,12 +33908,44 @@ const ExprChildRequest = struct {
 /// checking and cleanup are complete and it wrote no request.
 const ExprStep = enum { child, done };
 
+/// What checking an expression found about its effects: the operation that
+/// makes it effectful, or none when it is pure. When it holds several
+/// effectful operations, the cause is the one that starts first in the source.
+const Fx = struct {
+    cause: ?EffectCause = null,
+
+    const none: Fx = .{};
+
+    fn effectfulCall(region: Region) Fx {
+        return .{ .cause = .{ .kind = .effectful_call, .region = region } };
+    }
+
+    fn isEffectful(self: Fx) bool {
+        return self.cause != null;
+    }
+
+    /// The effects of evaluating both `self` and `other`.
+    fn with(self: Fx, other: Fx) Fx {
+        return .{ .cause = EffectCause.earlier(self.cause, other.cause) };
+    }
+};
+
+/// A `for!` loop's own effect: each item is pulled with the effectful
+/// `next!`. The cause is the loop's header, from `for!` through the iterable.
+fn streamForLoopFx(self: *const Self, loop: *const ForLoopCheck) Fx {
+    std.debug.assert(loop.kind == .stream);
+    return .{ .cause = .{ .kind = .stream_for_loop, .region = .{
+        .start = loop.loop_region.start,
+        .end = self.cir.store.getExprRegion(loop.iterable).end,
+    } } };
+}
+
 /// A suspended expression: its checker frame plus the resumable state of the
 /// expression-specific checking that remains after its current child.
 const ExprTask = struct {
     frame: ExprCheckFrame,
     function_owner: CIR.Expr.Idx,
-    does_fx: bool = false,
+    does_fx: Fx = .none,
     state: ExprTaskState,
 };
 
@@ -33616,15 +34001,15 @@ const ExprTaskState = union(enum) {
 const ExprKernelActivity = struct {
     tasks: std.ArrayList(ExprTask) = .empty,
     next: ?ExprChildRequest,
-    child_does_fx: ?bool = null,
+    child_does_fx: ?Fx = null,
     /// A finished frame suspended at its group's generalization boundary.
-    finishing: ?struct { frame: ExprCheckFrame, does_fx: bool } = null,
+    finishing: ?struct { frame: ExprCheckFrame, does_fx: Fx } = null,
     /// The suspended frame's boundary root. The boundary activity borrows it;
     /// this kernel stays suspended until that activity completes.
     boundary_root: BoundaryRoot = undefined,
 };
 
-fn checkExprWithFunctionOwner(self: *Self, expr_idx: CIR.Expr.Idx, env: *Env, expected: *const Expected, function_owner: CIR.Expr.Idx) std.mem.Allocator.Error!bool {
+fn checkExprWithFunctionOwner(self: *Self, expr_idx: CIR.Expr.Idx, env: *Env, expected: *const Expected, function_owner: CIR.Expr.Idx) std.mem.Allocator.Error!Fx {
     const trace = tracy.trace(@src());
     defer trace.end();
     return (try self.runCheckActivities(.{ .expr = try self.newExprKernelActivity(&.{
@@ -33677,7 +34062,7 @@ fn stepExprKernel(self: *Self, state: *ExprKernelActivity, env: *Env) std.mem.Al
                 const task_index = state.tasks.items.len;
                 const task = try state.tasks.addOne(self.gpa);
                 task.function_owner = owner;
-                task.does_fx = false;
+                task.does_fx = .none;
                 task.state = task_state;
                 self.beginExprCheckFrame(&task.frame, expr_idx, expr, env, &request.expected) catch |err| {
                     std.debug.assert(state.tasks.items.len == task_index + 1);
@@ -33739,7 +34124,7 @@ fn stepExprKernel(self: *Self, state: *ExprKernelActivity, env: *Env) std.mem.Al
 
 /// Finish a checked expression's frame; a frame at its group's generalization
 /// boundary suspends until the boundary activity completes.
-fn finishExprFrame(self: *Self, state: *ExprKernelActivity, frame: *ExprCheckFrame, env: *Env, does_fx: bool) std.mem.Allocator.Error!?CheckActivityStep {
+fn finishExprFrame(self: *Self, state: *ExprKernelActivity, frame: *ExprCheckFrame, env: *Env, does_fx: Fx) std.mem.Allocator.Error!?CheckActivityStep {
     const previous_relation = try self.enterRelation(.of(.value, frame.expr_idx, 0));
     const finish = try frame.finishBeforeBoundary(self, env, does_fx);
     try self.leaveRelation(previous_relation);
@@ -33835,7 +34220,7 @@ fn exprTaskState(expr: CIR.Expr) ?ExprTaskState {
 /// `child_request` and returns `.child`, or returns `.done` once the
 /// expression's own checking and cleanup are complete; the kernel then
 /// finishes its frame.
-fn resumeExprTask(self: *Self, task: *ExprTask, env: *Env, child_does_fx: ?bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+fn resumeExprTask(self: *Self, task: *ExprTask, env: *Env, child_does_fx: ?Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     if (child_does_fx) |does_fx| {
         switch (task.state) {
             // These kinds consume their children's effects themselves.
@@ -33862,7 +34247,7 @@ fn resumeExprTask(self: *Self, task: *ExprTask, env: *Env, child_does_fx: ?bool,
             .type_dispatch_call,
             .return_,
             .run_low_level,
-            => task.does_fx = does_fx or task.does_fx,
+            => task.does_fx = task.does_fx.with(does_fx),
         }
     }
     return switch (task.state) {
@@ -34000,7 +34385,7 @@ const SingleChildCheck = struct {
 
 /// Check an expression that has no child expressions. Its frame has begun;
 /// the kernel finishes it.
-fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected, env: *Env) std.mem.Allocator.Error!bool {
+fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected, env: *Env) std.mem.Allocator.Error!Fx {
     const expr_idx = frame.expr_idx;
     const expr = frame.expr;
     const expr_region = frame.expr_region;
@@ -34023,7 +34408,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 },
                 .empty_list, .zero_argument_tag => try self.takeLiteralRulePart(expr_var, part, env),
             }
-            return false;
+            return .none;
         }
     }
 
@@ -34650,7 +35035,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
     }
 
     // A leaf expression performs no effects of its own.
-    return false;
+    return .none;
 }
 
 // str //
@@ -35584,7 +35969,7 @@ const BlockCheck = struct {
     saved_call_position: CallPositionFlags = undefined,
 };
 
-fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env, child_does_fx: ?bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env, child_does_fx: ?Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     const frame = &task.frame;
     const expr_var = frame.expr_var;
     const nested_expected = &frame.nested_expected;
@@ -35605,7 +35990,7 @@ fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env
         .statements => {},
         .final_expr => {
             self.restoreCallPosition(state.saved_call_position);
-            task.does_fx = child_does_fx.? or task.does_fx;
+            task.does_fx = task.does_fx.with(child_does_fx.?);
 
             // If the block diverges (has a return/crash), use a flex var for
             // the block's type since the final expression is unreachable
@@ -35635,7 +36020,7 @@ fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env
         try self.stepBlockStatements(&state.statements, block.stmts, env, child_request);
     if (statement_step == .child) return .child;
 
-    task.does_fx = state.statements.does_fx or task.does_fx;
+    task.does_fx = task.does_fx.with(state.statements.does_fx);
 
     // Check the final expression
     state.phase = .final_expr;
@@ -35671,7 +36056,7 @@ fn releaseBlockCheck(self: *Self, state: *BlockCheck) void {
 const BlockStatementsCheck = struct {
     /// The expectation the block's statements were requested with.
     expected: Expected,
-    does_fx: bool = false,
+    does_fx: Fx = .none,
     diverges: bool = false,
     offset: u32 = 0,
     current: ?StatementCheck = null,
@@ -35781,8 +36166,8 @@ fn stepBlockStatements(self: *Self, state: *BlockStatementsCheck, statements: CI
 /// expression it was suspended on: a requirement such a relation makes
 /// concrete takes its failure owner from `instantiation_source_expr`, and a
 /// rejection retires that expression alone rather than the whole block.
-fn resumeBlockStatements(self: *Self, state: *BlockStatementsCheck, statements: CIR.Statement.Span, env: *Env, child_does_fx: bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
-    state.does_fx = child_does_fx or state.does_fx;
+fn resumeBlockStatements(self: *Self, state: *BlockStatementsCheck, statements: CIR.Statement.Span, env: *Env, child_does_fx: Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+    state.does_fx = state.does_fx.with(child_does_fx);
     const step = step: {
         const block_source_expr = self.instantiation_source_expr;
         defer self.instantiation_source_expr = block_source_expr;
@@ -36134,7 +36519,7 @@ fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *S
 
 /// Continue a statement after its child expression. Writes the next child to
 /// `child_request`; `.done` when the statement is fully checked.
-fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *StatementCheck, env: *Env, child_does_fx: bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *StatementCheck, env: *Env, child_does_fx: Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     const stmt_idx = statement.stmt_idx;
     const stmt = statement.stmt;
     const stmt_var = ModuleEnv.varFrom(stmt_idx);
@@ -36338,9 +36723,11 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
         .s_for => {
             if (try self.resumeForLoop(&statement.kind.for_, &statement.statement_expected, env, child_request) == .child) return .child;
             self.assertLoopBodyHasNoFinalExpr(statement.kind.for_.body);
-            // Every `for!` pulls its items with the effectful `next!`.
-            if (statement.kind.for_.kind == .stream) block_state.does_fx = true;
             const for_region = self.cir.store.getStatementRegion(stmt_idx);
+            // Every `for!` pulls its items with the effectful `next!`.
+            if (statement.kind.for_.kind == .stream) {
+                block_state.does_fx = block_state.does_fx.with(self.streamForLoopFx(&statement.kind.for_));
+            }
             const empty_rec = try self.freshFromContent(.{ .structure = .empty_record }, env, for_region);
             _ = try self.unify(stmt_var, empty_rec, env);
             return .done;
@@ -36413,6 +36800,17 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
         },
         .s_dbg => |expr| {
             const expr_var: Var = ModuleEnv.varFrom(expr.expr);
+            // `dbg` inspects its operand's value. An operand whose checked
+            // value type contains an error has already reported that error
+            // and has no value to inspect, so, exactly like an expression
+            // statement over such a value, the statement is rejected and
+            // becomes the evaluation of the operand's runtime error.
+            if (self.call_operand_type_error_exprs.items[nodeSlot(expr.expr)]) {
+                try self.markErroneousValueExpr(expr.expr);
+                try self.erroneous_statements.put(self.gpa, stmt_idx, .some(expr.expr));
+                try self.markErroneous(stmt_var);
+                return .done;
+            }
             _ = try self.unify(stmt_var, expr_var, env);
             return .done;
         },
@@ -36639,13 +37037,13 @@ fn resumeForLoop(self: *Self, state: *ForLoopCheck, expected: *const Expected, e
     return .child;
 }
 
-fn resumeForExprCheck(self: *Self, task: *ExprTask, state: *ForLoopCheck, env: *Env, child_does_fx: ?bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+fn resumeForExprCheck(self: *Self, task: *ExprTask, state: *ForLoopCheck, env: *Env, child_does_fx: ?Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     const frame = &task.frame;
     if (child_does_fx) |does_fx| {
-        task.does_fx = does_fx or task.does_fx;
+        task.does_fx = task.does_fx.with(does_fx);
         if (try self.resumeForLoop(state, &frame.nested_expected.forStatement(), env, child_request) == .child) return .child;
         // Every `for!` pulls its items with the effectful `next!`.
-        if (state.kind == .stream) task.does_fx = true;
+        if (state.kind == .stream) task.does_fx = task.does_fx.with(self.streamForLoopFx(state));
 
         // A loop body only includes statements, so each of its expressions
         // was checked as a statement, and the loop evaluates to {}.
@@ -36691,8 +37089,8 @@ fn beginExpectBody(self: *Self, expect_region: Region, body: CIR.Expr.Idx) std.m
     return .{ .slot = slot, .saved_slot = saved_slot };
 }
 
-fn finishExpectBody(self: *Self, scope: ExpectBodyScope, does_fx: bool) void {
-    self.expect_effect_slots.items[@backingInt(scope.slot)].effectful = does_fx;
+fn finishExpectBody(self: *Self, scope: ExpectBodyScope, does_fx: Fx) void {
+    self.expect_effect_slots.items[@backingInt(scope.slot)].cause = does_fx.cause;
     self.current_expect_effect_slot = scope.saved_slot;
 }
 
@@ -36706,7 +37104,7 @@ fn checkExpectBody(
     env: *Env,
     expected: *const Expected,
     expect_region: Region,
-) std.mem.Allocator.Error!bool {
+) std.mem.Allocator.Error!Fx {
     const scope = try self.beginExpectBody(expect_region, body);
     errdefer self.abortExpectBody(scope);
     const does_fx = try self.checkExpr(body, env, &expectBodyExpected(expected));
@@ -36722,13 +37120,13 @@ fn abortExpectCheck(self: *Self, state: ExpectCheck) void {
     if (state.scope) |scope| self.abortExpectBody(scope);
 }
 
-fn resumeExpectCheck(self: *Self, task: *ExprTask, state: *ExpectCheck, env: *Env, child_does_fx: ?bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+fn resumeExpectCheck(self: *Self, task: *ExprTask, state: *ExpectCheck, env: *Env, child_does_fx: ?Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     const frame = &task.frame;
     const expect = frame.expr.e_expect;
     if (child_does_fx) |expect_does_fx| {
         self.finishExpectBody(state.scope.?, expect_does_fx);
         state.scope = null;
-        task.does_fx = expect_does_fx or task.does_fx;
+        task.does_fx = task.does_fx.with(expect_does_fx);
 
         _ = try self.checkBoolOperand(expect.body, frame.expr_region, .expect, env);
 
@@ -36756,7 +37154,7 @@ const LambdaCheck = struct {
     match_tag_patterns_start: usize = 0,
 };
 
-fn resumeLambdaCheck(self: *Self, task: *ExprTask, state: *LambdaCheck, env: *Env, child_does_fx: ?bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+fn resumeLambdaCheck(self: *Self, task: *ExprTask, state: *LambdaCheck, env: *Env, child_does_fx: ?Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     const frame = &task.frame;
     const expr_idx = frame.expr_idx;
     const expr_var = frame.expr_var;
@@ -36815,15 +37213,17 @@ fn resumeLambdaCheck(self: *Self, task: *ExprTask, state: *LambdaCheck, env: *En
         // unifying with an annotation; only genuinely unresolved formulas
         // remain attached to an unbound function type.
         const effect_dependencies_start = state.effect_dependencies_start.?;
-        var body_is_effectful = body_does_fx;
-        if (!body_is_effectful) {
-            for (self.pending_function_effect_dependencies.items[effect_dependencies_start..]) |dependency| {
-                if (try self.functionEffectState(dependency) == .effectful) {
-                    body_is_effectful = true;
-                    break;
-                }
-            }
+        const dependencies = self.pending_function_effect_dependencies.items[effect_dependencies_start..];
+        const dependency_calls = self.pending_function_effect_dependency_calls.items[effect_dependencies_start..];
+        var body_fx = body_does_fx;
+        for (dependencies, dependency_calls) |dependency, call_region| {
+            // Only a call that starts before the cause found so far can
+            // become the cause, so no other dependency needs resolving.
+            const candidate = Fx.effectfulCall(call_region);
+            if (body_fx.cause != null and std.meta.eql(body_fx.with(candidate), body_fx)) continue;
+            if (try self.functionEffectState(dependency) == .effectful) body_fx = body_fx.with(candidate);
         }
+        const body_is_effectful = body_fx.isEffectful();
 
         // A body that matches tag patterns may match its parameters' values,
         // which come from callers the module may not see, so their rows count
@@ -36835,7 +37235,16 @@ fn resumeLambdaCheck(self: *Self, task: *ExprTask, state: *LambdaCheck, env: *En
         }
 
         // Create the function type
-        if (body_is_effectful) try self.effectful_lambda_bodies.put(expr_idx, {});
+        if (body_fx.cause) |cause| {
+            try self.effectful_lambda_bodies.put(expr_idx, cause);
+        } else if (dependencies.len != 0) {
+            const start: u32 = @intCast(self.lambda_effect_dependencies.items.len);
+            try self.lambda_effect_dependencies.ensureUnusedCapacity(self.gpa, dependencies.len);
+            for (dependencies, dependency_calls) |dependency, call_region| {
+                self.lambda_effect_dependencies.appendAssumeCapacity(.{ .dependency = dependency, .call_region = call_region });
+            }
+            try self.pending_lambda_effects.put(expr_idx, .{ .start = start, .len = @intCast(dependencies.len) });
+        }
         const arg_vars_top = try self.pushLambdaArgVars(lambda.args);
         const func_content = blk: {
             defer self.scratch_vars.clearFrom(arg_vars_top);
@@ -37045,6 +37454,7 @@ fn releaseLambdaCheck(self: *Self, state: *LambdaCheck) void {
             base.invariant("type checker invariant violated: closing the function-effect frame starting at {d} but the innermost function-effect frame starts at {d}", .{ effect_dependencies_start, popped });
         }
         self.pending_function_effect_dependencies.shrinkRetainingCapacity(effect_dependencies_start);
+        self.pending_function_effect_dependency_calls.shrinkRetainingCapacity(effect_dependencies_start);
         state.effect_dependencies_start = null;
     }
     if (state.return_frame_pushed) {
@@ -37095,7 +37505,7 @@ fn abortClosureCheck(self: *Self, state: ClosureCheck) void {
     if (state.saved_call_position) |saved| self.restoreCallPosition(saved);
 }
 
-fn resumeClosureCheck(self: *Self, task: *ExprTask, state: *ClosureCheck, env: *Env, child_does_fx: ?bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+fn resumeClosureCheck(self: *Self, task: *ExprTask, state: *ClosureCheck, env: *Env, child_does_fx: ?Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     const frame = &task.frame;
     const expr_idx = frame.expr_idx;
     const closure = frame.expr.e_closure;
@@ -37103,7 +37513,7 @@ fn resumeClosureCheck(self: *Self, task: *ExprTask, state: *ClosureCheck, env: *
     if (child_does_fx) |does_fx| {
         self.restoreCallPosition(state.saved_call_position.?);
         state.saved_call_position = null;
-        task.does_fx = does_fx or task.does_fx;
+        task.does_fx = task.does_fx.with(does_fx);
 
         // The inner lambda owns generalization, while every source lookup
         // names the closure wrapper. Register that explicit source-level
@@ -37433,12 +37843,12 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
     switch (call_effect_state) {
         .effectful => {
             callee_effectful = true;
-            task.does_fx = true;
+            task.does_fx = task.does_fx.with(.effectfulCall(frame.expr_region));
         },
         .unresolved => if (state.callee_scheme != null and !in_flight_recursive)
-            try self.recordFreshCalleeEffectDependencies(func_var)
+            try self.recordFreshCalleeEffectDependencies(func_var, frame.expr_region)
         else
-            try self.recordCurrentFunctionEffectDependency(func_var),
+            try self.recordCurrentFunctionEffectDependency(func_var, frame.expr_region),
         .pure => if (callee_effectful) self.markCurrentHoistObservableEffect(),
     }
 
@@ -37987,7 +38397,7 @@ fn resumeMethodCallCheck(self: *Self, task: *ExprTask, state: *MethodCallCheck, 
             );
         }
         // A closed method is a pure function: the call has no effect.
-        if (!state.closed) task.does_fx = try self.recordCallEffect(constraint_fn_var) or task.does_fx;
+        if (!state.closed) task.does_fx = task.does_fx.with(try self.recordCallEffect(constraint_fn_var, frame.expr_region));
     }
     return .done;
 }
@@ -38021,7 +38431,7 @@ fn resumeDispatchCallCheck(self: *Self, task: *ExprTask, state: *OperandsCheck, 
     }
     _ = try self.retireCallLikeExprWithErroneousOperands(expr_idx, expr_var, arg_expr_idxs);
 
-    task.does_fx = try self.recordCallEffect(method_call.constraint_fn_var) or task.does_fx;
+    task.does_fx = task.does_fx.with(try self.recordCallEffect(method_call.constraint_fn_var, frame.expr_region));
     return .done;
 }
 
@@ -38138,7 +38548,7 @@ fn resumeTypeMethodCallCheck(self: *Self, task: *ExprTask, state: *OperandsCheck
             method_call.args,
             constraint_fn_var,
         );
-        task.does_fx = try self.recordCallEffect(constraint_fn_var) or task.does_fx;
+        task.does_fx = task.does_fx.with(try self.recordCallEffect(constraint_fn_var, frame.expr_region));
     }
     return .done;
 }
@@ -38161,7 +38571,7 @@ fn resumeTypeDispatchCallCheck(self: *Self, task: *ExprTask, state: *OperandsChe
     }
     _ = try self.retireCallLikeExprWithErroneousOperands(frame.expr_idx, frame.expr_var, arg_expr_idxs);
 
-    task.does_fx = try self.recordCallEffect(method_call.constraint_fn_var) or task.does_fx;
+    task.does_fx = task.does_fx.with(try self.recordCallEffect(method_call.constraint_fn_var, frame.expr_region));
     return .done;
 }
 
@@ -38190,7 +38600,12 @@ fn resumeDbgCheck(self: *Self, task: *ExprTask, state: *SingleChildCheck, env: *
         child_request.* = .{ .expr = frame.expr.e_dbg.expr, .expected = frame.nested_expected.forStatement() };
         return .child;
     }
-    task.does_fx = false;
+    task.does_fx = .none;
+    // `dbg` inspects its operand's value, so an erroneous operand retires it
+    // as it retires any other consumer of an operand's value (Erroneous Call
+    // Operand Retirement): the runtime error evaluates the operand, which
+    // crashes before anything is inspected.
+    if (try self.retireCallLikeExprWithErroneousOperands(frame.expr_idx, frame.expr_var, &.{frame.expr.e_dbg.expr})) return .done;
     try self.unifyWith(frame.expr_var, .{ .structure = .empty_record }, env);
     return .done;
 }
@@ -38312,7 +38727,7 @@ fn requestIfChild(self: *Self, child_request: *?ExprChildRequest, state: *IfChec
     return .child;
 }
 
-fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child_does_fx: ?bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child_does_fx: ?Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     const frame = &task.frame;
     const if_ = frame.expr.e_if;
     const if_expr_idx = frame.expr_idx;
@@ -38334,7 +38749,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
     if (child_does_fx) |does_fx| {
         self.restoreCallPosition(state.saved_call_position.?);
         state.saved_call_position = null;
-        task.does_fx = does_fx or task.does_fx;
+        task.does_fx = task.does_fx.with(does_fx);
     }
 
     while (true) {
@@ -38577,7 +38992,7 @@ fn abortMatchCheck(self: *Self, state: *MatchCheck) void {
     if (state.mismatch_scope) |scope| self.endHoistLexicalScope(scope);
 }
 
-fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env, child_does_fx: ?bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env, child_does_fx: ?Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     const frame = &task.frame;
     const expr_idx = frame.expr_idx;
     const expr_region = frame.expr_region;
@@ -38588,7 +39003,7 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
     const cond_var = ModuleEnv.varFrom(match.cond);
     const branch_idxs = self.cir.store.sliceMatchBranches(match.branches);
 
-    if (child_does_fx) |does_fx| task.does_fx = does_fx or task.does_fx;
+    if (child_does_fx) |does_fx| task.does_fx = task.does_fx.with(does_fx);
 
     switch (state.phase) {
         .start => {
@@ -39400,6 +39815,7 @@ fn appendEvaluationOperands(self: *Self, expr_idx: CIR.Expr.Idx, pool: *std.Arra
         .e_field_access => try pool.append(self.gpa, store.exprView(expr_idx).e_field_access.get(.receiver)),
         .e_tuple_access => try pool.append(self.gpa, store.exprView(expr_idx).e_tuple_access.get(.tuple)),
         .e_for => try pool.append(self.gpa, store.exprView(expr_idx).e_for.get(.expr)),
+        .e_dbg => try pool.append(self.gpa, store.exprView(expr_idx).e_dbg.get(.expr)),
         .e_num,
         .e_frac_f32,
         .e_frac_f64,
@@ -39428,7 +39844,6 @@ fn appendEvaluationOperands(self: *Self, expr_idx: CIR.Expr.Idx, pool: *std.Arra
         .e_lambda,
         .e_runtime_error,
         .e_crash,
-        .e_dbg,
         .e_expect_err,
         .e_expect,
         .e_ellipsis,
@@ -39928,6 +40343,22 @@ fn bindingRhsGeneralizes(store: *const CIR.NodeStore, expr_idx: CIR.Expr.Idx) bo
     return isFunctionDef(store, expr_idx) or isValueAlias(store.exprKind(expr_idx));
 }
 
+/// Whether top-level definition `def_idx` is one a platform requires at a
+/// type other than a function's (design.md "Platform-Required Values"). A
+/// required value has one type throughout the application, so it never
+/// generalizes, not even as a bare alias of a polymorphic binding.
+fn platformRequiredValue(self: *const Self, def_idx: CIR.Def.Idx) bool {
+    const required = self.platform_required_defs.get(def_idx) orelse return false;
+    return !required.is_function;
+}
+
+/// Whether top-level definition `def_idx` generalizes by its right-hand side
+/// (`bindingRhsGeneralizes`): a platform-required value never does
+/// (`platformRequiredValue`).
+fn defRhsGeneralizes(self: *const Self, def_idx: CIR.Def.Idx) bool {
+    return bindingRhsGeneralizes(&self.cir.store, self.cir.store.getDef(def_idx).expr) and !self.platformRequiredValue(def_idx);
+}
+
 /// Whether a top-level definition is a polymorphic constant (design.md
 /// "Polymorphic Constants"): a value definition (its right-hand side is not
 /// one `bindingRhsGeneralizes` admits) bound to one name, in a binding group
@@ -40014,6 +40445,36 @@ fn keepRequirementVarsWeak(self: *Self, env: *Env, instantiation_dispatchers_sta
         try pending.append(self.gpa, parked.dispatcher_var);
         try pending.append(self.gpa, parked.constraint.fn_var);
     }
+    try self.pinWeakClasses(&pending, outer_rank, env);
+}
+
+/// Keep every class a recursive group's weak value member reaches out of the
+/// group's shared generalization (design.md "Value Bindings Generalize By
+/// Expression"). Only a member whose right-hand side generalizes on its own
+/// (`bindingRhsGeneralizes`) may quantify. A value member, such as a block
+/// that reads a member function `f = |_| x` without calling it and ends in a
+/// number literal, is weak exactly as it would be alone, and it is no
+/// polymorphic constant, which needs a group of its own
+/// (`topLevelConstantGeneralizes`): every member whose type shares one of its
+/// classes, and every use, shares that class.
+fn keepWeakGroupMembersWeak(self: *Self, defs: []const CIR.Def.Idx, env: *Env) std.mem.Allocator.Error!void {
+    var pending: std.ArrayListUnmanaged(Var) = .empty;
+    defer pending.deinit(self.gpa);
+    for (defs) |def_idx| {
+        const def = self.cir.store.getDef(def_idx);
+        if (self.defRhsGeneralizes(def_idx)) continue;
+        try pending.append(self.gpa, ModuleEnv.varFrom(def.pattern));
+        try pending.append(self.gpa, ModuleEnv.varFrom(def.expr));
+    }
+    if (pending.items.len == 0) return;
+    try self.pinWeakClasses(&pending, env.rank().prev(), env);
+}
+
+/// Pin at `outer_rank` every class in `pending` and every class each one
+/// reaches, its static-dispatch requirements' callables among them, so none of
+/// them generalizes at the boundary being judged: each stays one weak variable
+/// shared by every use. Consumes `pending`.
+fn pinWeakClasses(self: *Self, pending: *std.ArrayListUnmanaged(Var), outer_rank: Rank, env: *Env) std.mem.Allocator.Error!void {
     var seen: collections.DenseMapUnmanaged(Var, void) = .empty;
     defer seen.deinit(self.gpa);
     while (pending.pop()) |var_| {
@@ -40073,6 +40534,7 @@ fn valueAnnotationIsRejected(self: *const Self, annotation_idx: CIR.Annotation.I
 fn topLevelValueAnnotationIsRejected(self: *const Self, def_idx: CIR.Def.Idx, annotation_idx: CIR.Annotation.Idx) bool {
     const annotation = self.cir.store.getAnnotation(annotation_idx);
     if (self.topLevelConstantGeneralizes(def_idx)) return annotation.introduces_type_var and annotation.where != null;
+    if (self.platformRequiredValue(def_idx)) return annotation.introduces_type_var;
     return self.valueAnnotationIsRejected(annotation_idx, self.cir.store.getDef(def_idx).expr);
 }
 
@@ -45730,10 +46192,11 @@ fn checkPendingDefaults(self: *Self, env: *Env) std.mem.Allocator.Error!void {
         // construction site that omits the field—running effects at those
         // unpredictable points is rejected here, after callee effects have
         // resolved.
-        if (default_does_fx) {
+        if (default_does_fx.cause) |cause| {
             _ = try self.problems.appendProblem(.{ .effectful_default_value = .{
                 .region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(pending.default_expr)),
                 .field_name = pending.field_name,
+                .cause = cause,
             } });
             // Diagnostic recovery after the reported problem: record the
             // rejection explicitly (see `rejected_default_exprs`), so the
@@ -47338,12 +47801,14 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
         // --- 1. Gather the still-open literal roots (deduped). ---
         self.literal_defaulting_open_roots.clearRetainingCapacity();
         self.literal_defaulting_seen_roots.clearRetainingCapacity();
+        self.literal_candidate_scanned_roots.clearRetainingCapacity();
         switch (universe) {
             .finalize => |finalize| {
                 for (self.open_literal_vars.items[0..finalize.literal_count]) |literal_var| {
                     const resolved = self.types.resolveVar(literal_var);
                     if (resolved.desc.content != .flex) continue;
                     if (resolved.desc.rank == .generalized) continue;
+                    if (try self.literal_candidate_scanned_roots.testAndInsert(resolved.var_)) continue;
                     if (self.varLiteralKind(resolved.var_) == null) continue;
                     const gop = try self.literal_defaulting_seen_roots.getOrPut(resolved.var_);
                     if (gop.found_existing) continue;
@@ -47359,6 +47824,7 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
                     const resolved = self.types.resolveVar(pool_var);
                     if (resolved.desc.content != .flex) continue;
                     if (resolved.desc.rank != boundary.rank) continue;
+                    if (try self.literal_candidate_scanned_roots.testAndInsert(resolved.var_)) continue;
                     if (self.varLiteralKind(resolved.var_) == null) continue;
                     // A signature-reachable literal stays open (let-polymorphic) and
                     // generalizes—quotes and interpolations included (interpolations
@@ -50063,12 +50529,14 @@ fn boundaryDefaultsReceiver(self: *Self, defaulting: BoundaryDefaulting, resolve
 
 /// Whether this boundary's pool holds an open literal: a var still flex at
 /// this rank with literal-conversion provenance.
-fn boundaryHasLiteralCandidate(self: *Self, env: *Env) bool {
+fn boundaryHasLiteralCandidate(self: *Self, env: *Env) Allocator.Error!bool {
     const rank = env.rank();
+    self.literal_candidate_scanned_roots.clearRetainingCapacity();
     for (env.var_pool.getVarsForRank(rank)) |pool_var| {
         const resolved = self.types.resolveVar(pool_var);
         if (resolved.desc.content != .flex) continue;
         if (resolved.desc.rank != rank) continue;
+        if (try self.literal_candidate_scanned_roots.testAndInsert(resolved.var_)) continue;
         if (self.varLiteralKind(resolved.var_) == null) continue;
         return true;
     }
@@ -50111,7 +50579,7 @@ fn collectBoundaryReachableVars(self: *Self, roots: []const BoundaryRoot) std.me
 /// revisited until a pass relates no new interpolation. Returns whether any
 /// same-method requirements were related.
 fn relateBoundaryRequirements(self: *Self, roots: []const BoundaryRoot, env: *Env) std.mem.Allocator.Error!bool {
-    const defaulting: BoundaryDefaulting = if (self.boundaryHasLiteralCandidate(env)) .gated else .none;
+    const defaulting: BoundaryDefaulting = if (try self.boundaryHasLiteralCandidate(env)) .gated else .none;
     var related_interpolations: std.AutoHashMapUnmanaged(Var, void) = .empty;
     defer related_interpolations.deinit(self.gpa);
     var related_methods = false;
@@ -50161,7 +50629,7 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
     const pool_vars = env.var_pool.getVarsForRank(rank);
 
     // Fast path: no open literal at this boundary, nothing to do.
-    if (!self.boundaryHasLiteralCandidate(env)) {
+    if (!try self.boundaryHasLiteralCandidate(env)) {
         // A boundary without literals still owns the instantiated relations
         // its definition created, so they settle here, in this definition's
         // context, exactly as the literal path's round zero settles them.
@@ -51960,6 +52428,48 @@ fn refineAnnotatedBodyMismatch(self: *Self, body_result: unifier.Result, body: C
 
 /// A rejected annotated-body relation against a platform requirement reports
 /// the requirement's return, not the whole requirement.
+/// What a type mismatch's expected type is, for `noteEffectfulBodyMismatch`.
+const EffectfulBodyExpectation = struct {
+    /// The annotation the expected type comes from, when it is the value's
+    /// own annotation.
+    annotation: ?CIR.Annotation.Idx = null,
+    /// The binding the annotated value is the right-hand side of.
+    binding_pattern: ?CIR.Pattern.Idx = null,
+};
+
+/// Give a type mismatch whose actual value is a lambda with an effectful body
+/// that body's effect cause, so its report can show what makes the function
+/// effectful when a pure one was expected.
+fn noteEffectfulBodyMismatch(
+    self: *Self,
+    result: unifier.Result,
+    actual_expr: CIR.Expr.Idx,
+    expectation: EffectfulBodyExpectation,
+) Allocator.Error!void {
+    const problem_idx = switch (result) {
+        .problem => |idx| idx,
+        .unified, .suppressed_by_error, .mismatch => return,
+    };
+    const problem_entry = &self.problems.problems.items[@backingInt(problem_idx)];
+    if (problem_entry.* != .type_mismatch) return;
+    const cause = switch (try self.exprFunctionEffectCause(actual_expr) orelse return) {
+        .body => |cause| cause,
+        .hosted => return,
+    };
+    const name_lacks_bang = if (expectation.binding_pattern) |pattern_idx|
+        if (self.getPatternIdent(pattern_idx)) |ident| !ident.attributes.effectful else false
+    else
+        false;
+    problem_entry.type_mismatch.effectful_body = .{
+        .cause = cause,
+        .annotation_region = if (expectation.annotation) |annotation_idx|
+            self.cir.store.getTypeAnnoRegion(self.cir.store.getAnnotation(annotation_idx).anno)
+        else
+            null,
+        .name_lacks_bang = name_lacks_bang,
+    };
+}
+
 fn refinePlatformRequirementReturnContext(self: *Self, body_result: unifier.Result) void {
     if (!body_result.isProblem()) return;
     std.debug.assert(body_result == .problem);
@@ -53722,16 +54232,17 @@ fn dispatchStateGrowsAlongLineage(
     self.scratch_embed_memo.clearRetainingCapacity();
     self.scratch_embed_active_pairs.clearRetainingCapacity();
     self.scratch_embed_cut_count = 0;
+    self.scratch_size_memo.clearRetainingCapacity();
 
-    // Embedding never shrinks the normalized walk, so a linear-cost size
-    // comparison on the receivers skips the pairwise embedding walks for
-    // every ancestor whose receiver cannot possibly embed—on a legal
-    // same-binding chain each requirement hop peels structure off the
-    // receiver, so every ancestor is larger and the walks never run. Equal
-    // sizes must fall through: a chain can hold its receiver fixed and pump
-    // the callable instead. A size walk that crossed cyclic structure has no
-    // reliable total, so it runs the embedding walk (which cuts cycles
-    // pairwise) instead of pruning.
+    // Embedding never shrinks the normalized walk's size or height, so a
+    // linear-cost comparison of the receivers' measures skips the pairwise
+    // embedding walks for every ancestor whose receiver cannot possibly
+    // embed—on a legal same-binding chain each requirement hop peels
+    // structure off the receiver, so every ancestor is larger and the walks
+    // never run. Equal measures must fall through: a chain can hold its
+    // receiver fixed and pump the callable instead. A receiver reaching
+    // cyclic structure has no finite measure, so it runs the embedding walk
+    // (which cuts cycles pairwise) instead of pruning.
     var dispatcher_size: ?DispatchSizeResult = null;
 
     var steps: usize = 0;
@@ -53749,8 +54260,14 @@ fn dispatchStateGrowsAlongLineage(
                 dispatcher_size = try self.dispatchReceiverSize(dispatcher_var);
             }
             const ancestor_size = try self.dispatchReceiverSize(ancestor.receiver_var);
-            const sizes_conclusive = !dispatcher_size.?.saw_cycle and !ancestor_size.saw_cycle;
-            if (!sizes_conclusive or ancestor_size.count <= dispatcher_size.?.count) {
+            const ancestor_cannot_embed = switch (ancestor_size) {
+                .cyclic => false,
+                .acyclic => |ancestor_measure| switch (dispatcher_size.?) {
+                    .cyclic => false,
+                    .acyclic => |dispatcher_measure| ancestor_measure.exceeds(dispatcher_measure),
+                },
+            };
+            if (!ancestor_cannot_embed) {
                 const receiver_grade = try self.dispatchReceiverEmbedGrade(ancestor.receiver_var, dispatcher_var);
                 if (receiver_grade != .none) {
                     const callable_grade = try self.dispatchReceiverEmbedGrade(ancestor.constraint_fn_var, constraint.fn_var);
@@ -53774,7 +54291,33 @@ const DispatchEmbedPair = struct { small: Var, big: Var };
 /// coupled a strictly embedded child, so the big receiver properly grew.
 const DispatchEmbedGrade = enum(u8) { none, equal, strict };
 
-const DispatchSizeResult = struct { count: u32, saw_cycle: bool };
+/// A receiver's measure, or `cyclic` when it reaches cyclic structure and so
+/// has no finite measure.
+const DispatchSizeResult = union(enum) { acyclic: DispatchMeasure, cyclic };
+
+/// Two measures of a receiver's tree that embedding never decreases: its
+/// node count and its height. Either one exceeding the other receiver's
+/// proves the receiver cannot embed. The count saturates at the top of
+/// `u64`, which keeps it sound (a saturated count is truly larger than any
+/// unsaturated one, and two saturated counts never prune); the height
+/// cannot overflow, since an acyclic receiver's height is bounded by its
+/// variable count, so it keeps pruning where the tree is too large to count
+/// (an alias whose backing type repeats its arguments doubles the tree at
+/// every level of nesting).
+const DispatchMeasure = struct {
+    count: u64,
+    height: u32,
+
+    const leaf: DispatchMeasure = .{ .count = 1, .height = 1 };
+
+    fn exceeds(self: DispatchMeasure, other: DispatchMeasure) bool {
+        return self.count > other.count or self.height > other.height;
+    }
+};
+
+/// One var's entry in the size memo: still on the walk path, or its
+/// completed measure.
+const DispatchSizeState = union(enum) { active, done: DispatchMeasure };
 
 const DispatchRowTailKind = enum { closed, open };
 
@@ -54229,9 +54772,9 @@ fn dispatchEmbedTagRowSteps(
     }
 }
 
-/// The big-side children `small_var` may embed into. The child set is exactly
-/// the structure the size walk counts, so a strict embedding always implies a
-/// strictly smaller size.
+/// The big-side children `small_var` may embed into. Each one is a child the
+/// size walk counts, so diving never lets an embedded receiver have a larger
+/// count or height.
 fn dispatchEmbedDiveSteps(
     self: *Self,
     steps: *std.ArrayListUnmanaged(DispatchEmbedStep),
@@ -54337,50 +54880,85 @@ fn dispatchCollectRow(
     }
 }
 
-/// Size of one receiver over exactly the structure the embedding walk can
+/// Measure of one receiver over exactly the structure the embedding walk can
 /// couple or dive through: identity leaves count one apiece (their attached
 /// callable relations are not receiver structure), aliases count their
-/// backing and arguments, rows count their normalized chain. Any strictly
-/// embedded receiver therefore has a strictly smaller size, which is what
-/// lets the size comparison prune the pairwise walk. Crossing an in-progress
-/// var means cyclic structure whose totals are path-dependent, so the result
-/// is flagged inconclusive.
+/// backing and arguments, rows count their normalized chain, and each record
+/// field counts its type and one presence leaf, whether its presence is a
+/// variable or a concrete required field (the walk couples the two by kind).
+/// Any embedded receiver therefore has no larger a count or height, which is
+/// what lets the comparison prune the pairwise walk.
+///
+/// The measure is of the receiver as a tree, but it is computed over the
+/// type graph: each var's measure is memoized once its walk completes, so the
+/// cost is linear in the vars reached even where the tree is exponentially
+/// larger. A completed var reached nothing on the walk path, so everything it
+/// reaches is acyclic and its measure is the same from any path. Reaching a
+/// var already on the walk path means cyclic structure, which has no finite
+/// measure.
 fn dispatchReceiverSize(self: *Self, var_: Var) Allocator.Error!DispatchSizeResult {
-    var active: std.ArrayListUnmanaged(Var) = .empty;
-    defer active.deinit(self.gpa);
-    var work: std.ArrayListUnmanaged(DispatchSizeItem) = .empty;
-    defer work.deinit(self.gpa);
-    var result: DispatchSizeResult = .{ .count = 0, .saw_cycle = false };
+    const work = &self.scratch_size_work;
+    const measures = &self.scratch_size_measures;
+    work.clearRetainingCapacity();
+    measures.clearRetainingCapacity();
     try work.append(self.gpa, .{ .visit = var_ });
     while (work.pop()) |item| {
         switch (item) {
-            // Every descendant of a var is popped before its exit marker, so
-            // `active` always holds exactly the vars on the current path.
-            .exit => _ = active.pop(),
-            .visit => |visit_var| try self.dispatchReceiverSizeVisit(&active, &work, visit_var, &result),
+            .leaf => try measures.append(self.gpa, .leaf),
+            .visit => |visit_var| {
+                const resolved = self.types.resolveVar(visit_var);
+                const entry = try self.scratch_size_memo.getOrPut(self.gpa, resolved.var_);
+                if (entry.found_existing) switch (entry.value_ptr.*) {
+                    .done => |measure| {
+                        try measures.append(self.gpa, measure);
+                        continue;
+                    },
+                    .active => {
+                        // The vars still on the walk path are exactly those
+                        // whose exit markers remain; none of them completed.
+                        for (work.items) |pending| switch (pending) {
+                            .exit => |exit| _ = self.scratch_size_memo.remove(exit.var_),
+                            .visit, .leaf => {},
+                        };
+                        return .cyclic;
+                    },
+                };
+                entry.value_ptr.* = .active;
+                // Every child is popped, and leaves its measure on
+                // `measures`, before this var's exit marker.
+                const exit_index = work.items.len;
+                try work.append(self.gpa, .{ .exit = .{ .var_ = resolved.var_, .children = 0 } });
+                try self.dispatchReceiverSizeChildren(resolved);
+                work.items[exit_index].exit.children = @intCast(work.items.len - exit_index - 1);
+            },
+            .exit => |exit| {
+                const children_start = measures.items.len - exit.children;
+                var measure: DispatchMeasure = .leaf;
+                for (measures.items[children_start..]) |child| {
+                    measure.count +|= child.count;
+                    measure.height = @max(measure.height, child.height + 1);
+                }
+                measures.shrinkRetainingCapacity(children_start);
+                self.scratch_size_memo.getPtr(exit.var_).?.* = .{ .done = measure };
+                try measures.append(self.gpa, measure);
+            },
         }
     }
-    return result;
+    std.debug.assert(measures.items.len == 1);
+    return .{ .acyclic = measures.items[0] };
 }
 
-const DispatchSizeItem = union(enum) { visit: Var, exit };
+const DispatchSizeItem = union(enum) {
+    visit: Var,
+    /// A record field's concrete required presence, which has no variable.
+    leaf,
+    exit: struct { var_: Var, children: u32 },
+};
 
-fn dispatchReceiverSizeVisit(
-    self: *Self,
-    active: *std.ArrayListUnmanaged(Var),
-    work: *std.ArrayListUnmanaged(DispatchSizeItem),
-    var_: Var,
-    result: *DispatchSizeResult,
-) Allocator.Error!void {
-    const resolved = self.types.resolveVar(var_);
-    result.count +|= 1;
-    if (dispatchVarInList(active.items, resolved.var_)) {
-        result.saw_cycle = true;
-        return;
-    }
-    try active.append(self.gpa, resolved.var_);
-    try work.append(self.gpa, .exit);
-
+/// Push one item per child the size walk counts below `resolved` onto the
+/// walk's work stack.
+fn dispatchReceiverSizeChildren(self: *Self, resolved: types_mod.ResolvedVarDesc) Allocator.Error!void {
+    const work = &self.scratch_size_work;
     switch (resolved.desc.content) {
         .flex, .rigid, .field_presence, .err => {},
         .alias => |alias| {
@@ -54408,21 +54986,22 @@ fn dispatchReceiverSizeVisit(
                 try work.append(self.gpa, .{ .visit = func.ret });
             },
             .record => {
-                var fields: std.ArrayListUnmanaged(DispatchRecordField) = .empty;
-                defer fields.deinit(self.gpa);
-                const tail = try self.dispatchCollectRow(DispatchRecordField, resolved.var_, &fields);
+                const fields = &self.scratch_size_fields;
+                fields.clearRetainingCapacity();
+                const tail = try self.dispatchCollectRow(DispatchRecordField, resolved.var_, fields);
                 for (fields.items) |field| {
                     try work.append(self.gpa, .{ .visit = field.presence.typeVar() });
-                    if (field.presence.presenceVar()) |presence_var| {
-                        try work.append(self.gpa, .{ .visit = presence_var });
-                    }
+                    try work.append(self.gpa, if (field.presence.presenceVar()) |presence_var|
+                        .{ .visit = presence_var }
+                    else
+                        .leaf);
                 }
                 if (tail.kind == .open) try work.append(self.gpa, .{ .visit = tail.var_ });
             },
             .tag_union => {
-                var tags: std.ArrayListUnmanaged(DispatchUnionTag) = .empty;
-                defer tags.deinit(self.gpa);
-                const tail = try self.dispatchCollectRow(DispatchUnionTag, resolved.var_, &tags);
+                const tags = &self.scratch_size_tags;
+                tags.clearRetainingCapacity();
+                const tail = try self.dispatchCollectRow(DispatchUnionTag, resolved.var_, tags);
                 for (tags.items) |tag| {
                     for (self.types.sliceVars(tag.args)) |arg| {
                         try work.append(self.gpa, .{ .visit = arg });
@@ -54432,6 +55011,68 @@ fn dispatchReceiverSizeVisit(
             },
         },
     }
+}
+
+test "receiver measure counts a settled-required presence variable like a concrete required field" {
+    // The embedding walk couples the two fields by kind, so the receiver
+    // whose field carries a presence variable embeds into the one whose field
+    // is concretely required, and its measure must not prune that pair.
+    const TestEnv = @import("test/TestEnv.zig");
+    var test_env = try TestEnv.initExprOpen("ReceiverMeasurePresence", "1.U64");
+    defer test_env.deinit();
+    const checker = &test_env.checker;
+    const store = checker.types;
+    const field_name = try test_env.module_env.insertIdent(Ident.for_text("a"));
+    const value = try store.fresh();
+    const presence = try store.freshFromContent(.{ .field_presence = .required });
+    const with_variable = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = field_name, .presence = .unknown(presence, value) }}),
+        .ext = try store.freshFromContent(.{ .structure = .empty_record }),
+    } } });
+    const concrete = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = field_name, .presence = .required(value) }}),
+        .ext = try store.freshFromContent(.{ .structure = .empty_record }),
+    } } });
+
+    checker.scratch_embed_memo.clearRetainingCapacity();
+    checker.scratch_embed_active_pairs.clearRetainingCapacity();
+    checker.scratch_embed_cut_count = 0;
+    try std.testing.expectEqual(DispatchEmbedGrade.equal, try checker.dispatchReceiverEmbedGrade(with_variable, concrete));
+
+    checker.scratch_size_memo.clearRetainingCapacity();
+    const small = (try checker.dispatchReceiverSize(with_variable)).acyclic;
+    const big = (try checker.dispatchReceiverSize(concrete)).acyclic;
+    try std.testing.expect(!small.exceeds(big));
+    try std.testing.expect(!big.exceeds(small));
+}
+
+test "receiver measure orders shared structure whose tree is too large to count" {
+    // Each level is a pair of the level below, so 80 levels are a tree of
+    // more than 2^80 nodes over 81 variables. The counts saturate; the
+    // heights still show that the shallower receiver cannot embed the deeper
+    // one's extra level.
+    const TestEnv = @import("test/TestEnv.zig");
+    var test_env = try TestEnv.initExprOpen("ReceiverMeasureShared", "1.U64");
+    defer test_env.deinit();
+    const checker = &test_env.checker;
+    const store = checker.types;
+    var shallow = try store.fresh();
+    for (0..80) |_| {
+        shallow = try store.freshFromContent(.{ .structure = .{ .tuple = .{
+            .elems = try store.appendVars(&.{ shallow, shallow }),
+        } } });
+    }
+    const deep = try store.freshFromContent(.{ .structure = .{ .tuple = .{
+        .elems = try store.appendVars(&.{ shallow, shallow }),
+    } } });
+
+    checker.scratch_size_memo.clearRetainingCapacity();
+    const small = (try checker.dispatchReceiverSize(shallow)).acyclic;
+    const big = (try checker.dispatchReceiverSize(deep)).acyclic;
+    try std.testing.expectEqual(std.math.maxInt(u64), small.count);
+    try std.testing.expectEqual(@as(u32, 81), small.height);
+    try std.testing.expect(big.exceeds(small));
+    try std.testing.expect(!small.exceeds(big));
 }
 
 /// Return an already-selected target for this raw dispatch edge. Parent
@@ -58483,7 +59124,7 @@ inline fn processDeferredDispatchEntryRelations(
 fn recordInterpolationPartTypeMismatch(self: *Self, expected_var: Var, actual_var: Var, actual_before_default: ?SnapshotContentIdx, region: Region) Allocator.Error!void {
     const expected_snapshot = try self.snapshotVarForError(expected_var);
     const actual_snapshot = actual_before_default orelse try self.snapshotVarForError(actual_var);
-    _ = try self.problems.appendProblem(.{ .type_mismatch = .{
+    const problem_idx = try self.problems.appendProblem(.{ .type_mismatch = .{
         .types = .{
             .expected_var = expected_var,
             .expected_snapshot = expected_snapshot,
@@ -58492,12 +59133,13 @@ fn recordInterpolationPartTypeMismatch(self: *Self, expected_var: Var, actual_va
         },
         .actual_region = self.getRegionAt(actual_var),
         .context = .{ .interpolation_part = region },
-        .str_conversion = try self.strConversionFor(
-            .{ .interpolation_part = region },
-            self.types.resolveThroughAliases(expected_var).desc.content,
-            self.types.resolveThroughAliases(actual_var).desc.content,
-        ),
     } });
+    try self.decideStrConversion(
+        problem_idx,
+        .{ .interpolation_part = region },
+        self.types.resolveThroughAliases(expected_var).desc.content,
+        self.types.resolveThroughAliases(actual_var).desc.content,
+    );
 }
 
 /// Inside an open probe, validate the constraints already attached to an
@@ -60595,8 +61237,11 @@ fn satisfyDerivedCodecForShape(
         );
     };
     switch (support) {
-        .supported => if (!try self.deferGeneratedCodecConstraintToFinalization(deferred, constraint)) {
-            try self.satisfyImplicitCodecConstraint(direction, deferred.var_, constraint, env, region, failure_expr);
+        .supported => {
+            if (try self.waitForDerivedCodecTarget(direction, deferred, constraint, env)) return .redeferred;
+            if (!try self.deferGeneratedCodecConstraintToFinalization(deferred, constraint)) {
+                try self.satisfyImplicitCodecConstraint(direction, deferred.var_, constraint, env, region, failure_expr);
+            }
         },
         .unresolved => {
             if (!is_numeric_default_pass or try self.deferredHasPendingOpenLiteral(direction, deferred)) {
@@ -60616,6 +61261,7 @@ fn satisfyDerivedCodecForShape(
             } else if (try self.closeRecordRowForDerivedCodec(direction, deferred.var_, env)) {
                 // Nothing further will arrive to close the row, so the
                 // fields it has are the fields it gets.
+                if (try self.waitForDerivedCodecTarget(direction, deferred, constraint, env)) return .redeferred;
                 try self.satisfyImplicitCodecConstraint(direction, deferred.var_, constraint, env, region, failure_expr);
             } else {
                 try self.reportConstraintError(deferred.var_, constraint, .not_nominal, env, failure_expr);
@@ -60624,6 +61270,116 @@ fn satisfyDerivedCodecForShape(
         .unsupported => return .unsupported,
     }
     return .done;
+}
+
+/// Whether a derived codec about to be generated for `deferred`'s receiver
+/// waits instead. The derivation instantiates the codec method of every nested
+/// nominal it reaches; one that this module has not checked yet is a dispatch
+/// target like any other, so the obligation waits for it exactly as an
+/// ordinary dispatch to it would.
+fn waitForDerivedCodecTarget(
+    self: *Self,
+    direction: DerivedCodecDirection,
+    deferred: DeferredConstraintCheck,
+    constraint: StaticDispatchConstraint,
+    env: *Env,
+) Allocator.Error!bool {
+    const target_def_idx = (try self.derivedCodecUncheckedTarget(direction, deferred.var_)) orelse return false;
+    try self.deferDispatchObligationForUncheckedTarget(deferred, constraint, target_def_idx, env);
+    return true;
+}
+
+/// The first codec method of this module, unchecked and unannotated, that a
+/// derived codec for `root` reaches: the declared `parser_for` or
+/// `encoder_for` of a nominal nested in the shape, through record fields, tag
+/// payloads, tuple elements, builtin container payloads, and the arguments and
+/// backing of every nominal whose codec the compiler generates.
+///
+/// Static dispatch is type-directed, so the check order does not place such
+/// a method before the definitions whose codecs reach it, and the derivation
+/// would otherwise read its unchecked type.
+fn derivedCodecUncheckedTarget(self: *Self, direction: DerivedCodecDirection, root: Var) Allocator.Error!?CIR.Def.Idx {
+    const method_name, const kind: CIR.DerivedMethodKind = switch (direction) {
+        .parse => .{ self.cir.idents.parser_for, .parser },
+        .encode => .{ self.cir.idents.encoder_for, .encoder },
+    };
+    var pending = std.ArrayListUnmanaged(Var).empty;
+    defer pending.deinit(self.gpa);
+    // Only a nominal's backing can lead back to a type already queued.
+    var walked_backings = std.AutoHashMapUnmanaged(types_mod.NominalDecl.Idx, void).empty;
+    defer walked_backings.deinit(self.gpa);
+    try pending.append(self.gpa, root);
+    while (pending.pop()) |var_| {
+        switch (self.types.resolveVar(var_).desc.content) {
+            .alias => |alias| try pending.append(self.gpa, self.types.getAliasBackingVar(alias)),
+            .structure => |structure| switch (structure) {
+                .record => |record| {
+                    try pending.append(self.gpa, record.ext);
+                    for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                        try pending.append(self.gpa, presence.typeVar());
+                    }
+                },
+                .tag_union => |tag_union| {
+                    try pending.append(self.gpa, tag_union.ext);
+                    for (self.types.getTagsSlice(tag_union.tags).items(.args)) |args| {
+                        try pending.appendSlice(self.gpa, self.types.sliceVars(args));
+                    }
+                },
+                .tuple => |tuple| try pending.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
+                .nominal_type => |nominal| {
+                    // The derivation walks into the payloads of builtin
+                    // containers, and every other builtin's codec is checked.
+                    if (nominal.originIsBuiltin()) {
+                        try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal));
+                        continue;
+                    }
+                    const owner_env, const owner_is_this_module = self.ownerEnvForOriginModule(
+                        nominal.origin_module,
+                        nominal.sourceDeclOptional(),
+                        false,
+                        "derived codec target",
+                    );
+                    const method = self.lookupStaticDispatchMethodBinding(
+                        owner_env,
+                        nominal.sourceDeclOptional(),
+                        self.cir,
+                        method_name,
+                    ) orelse continue;
+                    if (!isGeneratedStructuralCodecMethodBinding(method, kind)) {
+                        // A declared codec's requirements on the type's
+                        // arguments are ordinary dispatch obligations of its
+                        // instantiation, which wait on their own targets.
+                        if (self.uncheckedLocalDispatchTarget(method)) |def_idx| return def_idx;
+                        continue;
+                    }
+                    // The derivation walks the backing with these arguments
+                    // substituted. Another module's backing names this
+                    // module's types only through them.
+                    try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal));
+                    if (!owner_is_this_module) continue;
+                    const decl_idx = self.types.lookupNominalDecl(nominal) orelse continue;
+                    if ((try walked_backings.getOrPut(self.gpa, decl_idx)).found_existing) continue;
+                    try pending.append(self.gpa, self.types.getNominalDecl(decl_idx).backing);
+                },
+                .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => {},
+            },
+            .flex, .rigid, .err, .field_presence => {},
+        }
+    }
+    return null;
+}
+
+/// The method's definition when it is a top-level definition of this module
+/// that has neither been checked nor declared a scheme by an annotation.
+fn uncheckedLocalDispatchTarget(self: *const Self, method: StaticDispatchMethodBinding) ?CIR.Def.Idx {
+    if (!method.is_this_module) return null;
+    const def_idx = method.binding.def_idx;
+    if (self.predeclaredSchemeVar(def_idx) != null) return null;
+    const target = self.topLevelPattern(self.cir.store.getDef(def_idx).pattern) orelse return null;
+    return switch (target.status) {
+        .not_processed => def_idx,
+        .processing, .processed => null,
+    };
 }
 
 fn satisfyImplicitCodecConstraint(
@@ -64314,7 +65070,7 @@ fn stepDerivedMethodCall(self: *Self, task: *ExprTask, state: *CallCheck, env: *
     );
     if (try self.varIsEffectfulFunction(constraint_fn_var)) {
         self.markCurrentHoistObservableEffect();
-        task.does_fx = true;
+        task.does_fx = task.does_fx.with(.effectfulCall(frame.expr_region));
     }
     return .done;
 }
@@ -66464,15 +67220,14 @@ fn stepDerivedParse(
             switch (frame.stage) {
                 .start => {
                     frame.stage = .fields;
+                    // The format knows the expected arity from
+                    // `parse_tuple_start`, so it reports a wrong runtime item
+                    // count through these methods; a tuple parser calls no
+                    // other format method.
                     return try self.startParseMethodChecks(frame, &.{
                         .{ .format = .{ .shape_var = task.var_, .spec_decl = .tuple_start } },
                         .{ .format = .{ .shape_var = task.var_, .spec_decl = .tuple_next } },
                         .{ .format = .{ .shape_var = task.var_, .spec_decl = .tuple_end } },
-                        // A tuple with the wrong runtime element count is
-                        // rejected by the generated driver rather than by a
-                        // format method, so this call is an unconditional part
-                        // of the checked tuple-parser contract.
-                        .invalid_value,
                     });
                 },
                 .fields => {
@@ -67771,7 +68526,7 @@ fn recordRolledBackTypeMismatch(self: *Self, actual: Var, expected: Var, ctx: pr
     const expected_snapshot = try self.snapshotVarForError(expected);
     const actual_snapshot = try self.snapshotVarForError(actual);
     const context = self.mismatchContext(ctx, actual);
-    _ = try self.problems.appendProblem(.{ .type_mismatch = .{
+    const problem_idx = try self.problems.appendProblem(.{ .type_mismatch = .{
         .types = .{
             .expected_var = expected,
             .expected_snapshot = expected_snapshot,
@@ -67780,12 +68535,13 @@ fn recordRolledBackTypeMismatch(self: *Self, actual: Var, expected: Var, ctx: pr
         },
         .actual_region = self.getRegionAt(actual),
         .context = context,
-        .str_conversion = try self.strConversionFor(
-            context,
-            self.types.resolveThroughAliases(expected).desc.content,
-            self.types.resolveThroughAliases(actual).desc.content,
-        ),
     } });
+    try self.decideStrConversion(
+        problem_idx,
+        context,
+        self.types.resolveThroughAliases(expected).desc.content,
+        self.types.resolveThroughAliases(actual).desc.content,
+    );
 }
 
 /// Small random types over a module's `Str`, `U64` and `Choice(a) := [Yes(a), No]`, for tests
@@ -68940,6 +69696,7 @@ test "every checker frame stack and frame's own storage is checked for balance" 
         .hoist_frames,
         .function_effect_dependency_frame_starts,
         .pending_function_effect_dependencies,
+        .pending_function_effect_dependency_calls,
         .local_procedure_candidate_stack,
         .type_decl_generation_frames,
     }) |field| {

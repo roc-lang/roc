@@ -801,12 +801,26 @@ pub fn boxDropQueued(
     comptime dropPayload: fn (@TypeOf(context), [*]u8, *DropQueue) void,
     roc_ops: *RocOps,
 ) void {
-    stack_guard.check();
-    switch (mode) {
-        .decref_atomic => if (!releaseDataPtr(payload_ptr, .atomic, roc_ops)) return,
-        .decref_single_thread => if (!releaseDataPtr(payload_ptr, .single_thread, roc_ops)) return,
-        .free => {},
+    if (mode == .decref_single_thread) {
+        @branchHint(.likely);
+        if (!releaseDataPtr(payload_ptr, .single_thread, roc_ops)) return;
+    } else if (mode == .decref_atomic) {
+        if (!releaseDataPtr(payload_ptr, .atomic, roc_ops)) return;
     }
+    @call(.never_inline, boxDropQueuedSlow, .{ payload_ptr, alignment, child, outer, context, dropPayload, roc_ops });
+}
+
+fn boxDropQueuedSlow(
+    payload_ptr: ?[*]u8,
+    alignment: u32,
+    child: usize,
+    outer: ?*DropQueue,
+    context: anytype,
+    comptime dropPayload: fn (@TypeOf(context), [*]u8, *DropQueue) void,
+    roc_ops: *RocOps,
+) void {
+    @branchHint(.cold);
+    stack_guard.check();
     const data: [*]u8 = @ptrFromInt(@intFromPtr(payload_ptr) & ~DATA_PTR_TAG_MASK);
     if (@intFromPtr(data) == 0) return;
     const teardown: DropQueue.Teardown = .{ .child = child, .element_width = 0, .alignment = alignment, .kind = .box };
@@ -894,54 +908,65 @@ pub inline fn rcConstant(refcount: isize) bool {
 /// The next capacity step in the geometric growth progression. Appends that
 /// outgrow the current capacity reserve at least this much so a run of them
 /// stays amortized-linear.
+/// The step never exceeds `maxCollectionLen(element_width)`, so a collection
+/// close to that limit can still grow to it.
 pub inline fn geometricGrowth(old_capacity: usize, element_width: usize) usize {
-    if (element_width == 0) {
-        return old_capacity;
-    } else if (old_capacity == 0) {
-        return 64 / element_width;
-    } else if (old_capacity < 4096 / element_width) {
-        return old_capacity * 2;
-    } else if (old_capacity > 4096 * 32 / element_width) {
-        return old_capacity * 2;
-    } else {
-        return (old_capacity * 3 + 1) / 2;
-    }
+    std.debug.assert(!collectionTooLarge(old_capacity, element_width));
+    const step = if (element_width == 0)
+        old_capacity
+    else if (old_capacity == 0)
+        64 / element_width
+    else if (old_capacity < 4096 / element_width)
+        old_capacity * 2
+    else if (old_capacity > 4096 * 32 / element_width)
+        old_capacity * 2
+    else
+        (old_capacity * 3 + 1) / 2;
+    return if (collectionTooLarge(step, element_width)) maxCollectionLen(element_width) else step;
 }
 
 /// Crash message for an allocation whose size does not fit the address space.
 pub const allocation_too_large_message = "Attempted to allocate a collection larger than the platform address space";
 
-// Roc-controlled sizes must crash rather than wrap to a tiny allocation that
-// the next write overruns. `noinline` keeps the cold path out of callers.
-noinline fn crashAllocationTooLarge(roc_ops: *RocOps) noreturn {
+/// The most bytes, and the most elements, any string or list holds: the
+/// largest signed pointer-sized integer. A capacity word is shifted left by
+/// one to keep its low bit for the seamless-slice tag, and a string's length
+/// word keeps its high bit for the small-string flag, so neither encodes more.
+pub const max_collection_size: usize = std.math.maxInt(isize);
+
+/// The most elements a string or list of `element_width`-byte elements holds.
+/// Its bytes, and for zero-sized elements its count, stay within
+/// `max_collection_size`.
+pub inline fn maxCollectionLen(element_width: usize) usize {
+    return max_collection_size / @max(element_width, 1);
+}
+
+/// Crash for a collection too large to hold. Roc-controlled sizes must crash
+/// rather than wrap to a tiny allocation that the next write overruns, or to
+/// a length its capacity word cannot encode. `noinline` keeps the cold path
+/// out of callers.
+pub noinline fn crashAllocationTooLarge(roc_ops: *RocOps) noreturn {
     roc_ops.crash(allocation_too_large_message);
 }
 
-/// Returns `count * element_width`, or crashes if the product overflows `usize`.
+/// Returns `count * element_width`, or crashes if the collection would exceed
+/// `max_collection_size`.
 ///
-/// A comparison rather than `@mulWithOverflow`: the builtins are inlined as
-/// unoptimized bitcode, and LLVM cannot fold the intrinsic's `i1` flag once it
-/// is spilled, so the guard would survive even for constant sizes.
+/// A widened product rather than `@mulWithOverflow`: the builtins are inlined
+/// as unoptimized bitcode, and LLVM cannot fold the intrinsic's `i1` flag once
+/// it is spilled, so the guard would survive even for constant sizes. The
+/// widened product is one multiply, and folds away for constant sizes.
 pub inline fn checkedByteCount(count: usize, element_width: usize, roc_ops: *RocOps) usize {
-    if (byteCountOverflows(count, element_width)) crashAllocationTooLarge(roc_ops);
-    return count *% element_width;
+    if (collectionTooLarge(count, element_width)) crashAllocationTooLarge(roc_ops);
+    return count * element_width;
 }
 
-/// Whether `count * element_width` would overflow `usize`. Separate so tests
-/// can reach it without crashing.
-pub inline fn byteCountOverflows(count: usize, element_width: usize) bool {
-    return @mulWithOverflow(count, element_width)[1] != 0;
-}
-
-/// Returns `data_bytes + header_bytes`, or crashes if the sum overflows `usize`.
-pub inline fn checkedAllocLen(data_bytes: usize, header_bytes: usize, roc_ops: *RocOps) usize {
-    if (allocLenOverflows(data_bytes, header_bytes)) crashAllocationTooLarge(roc_ops);
-    return data_bytes +% header_bytes;
-}
-
-/// Whether `data_bytes + header_bytes` would overflow `usize`.
-pub inline fn allocLenOverflows(data_bytes: usize, header_bytes: usize) bool {
-    return @addWithOverflow(data_bytes, header_bytes)[1] != 0;
+/// Whether a collection of `count` elements of `element_width` bytes would
+/// exceed `max_collection_size`. Separate so tests can reach it without
+/// crashing.
+pub inline fn collectionTooLarge(count: usize, element_width: usize) bool {
+    const Wide = @Int(.unsigned, 2 * @bitSizeOf(usize));
+    return @as(Wide, count) * @max(element_width, 1) > max_collection_size;
 }
 
 /// Allocates memory with space for a reference count, for C compatibility
@@ -958,6 +983,7 @@ pub fn allocateWithRefcountC(
 /// Allocates memory with space for a reference count
 /// Creates memory layout with refcount stored before the data pointer
 /// Returns a pointer to the data portion, not the allocation start
+/// Crashes if `data_bytes` exceeds `max_collection_size`.
 pub fn allocateWithRefcount(
     data_bytes: usize,
     element_alignment: u32,
@@ -970,8 +996,10 @@ pub fn allocateWithRefcount(
     const alignment = @max(ptr_width, element_alignment);
     const required_space: usize = if (elements_refcounted) (2 * ptr_width) else ptr_width;
     const extra_bytes = @max(required_space, element_alignment);
-    // `data_bytes` is Roc-controlled.
-    const length = checkedAllocLen(data_bytes, extra_bytes, roc_ops);
+    // `data_bytes` is Roc-controlled. Bounded by `max_collection_size`, adding
+    // the small header cannot overflow.
+    if (data_bytes > max_collection_size) crashAllocationTooLarge(roc_ops);
+    const length = data_bytes + extra_bytes;
 
     const new_bytes = @as([*]u8, @ptrCast(roc_ops.allocRaw(length, alignment)));
 
@@ -1004,8 +1032,7 @@ pub fn unsafeReallocate(
     const extra_bytes = @max(required_space, element_alignment);
 
     // `new_length` is Roc-controlled.
-    const new_data_bytes = checkedByteCount(new_length, element_width, roc_ops);
-    const new_width = checkedAllocLen(new_data_bytes, extra_bytes, roc_ops);
+    const new_width = checkedByteCount(new_length, element_width, roc_ops) + extra_bytes;
 
     // Callers only grow, so `old_width` is bounded by the checked `new_width`.
     std.debug.assert(old_length <= new_length);
@@ -1385,52 +1412,40 @@ test "TestEnv allocation tracking" {
     try std.testing.expectEqual(@as(usize, 0), test_env.getAllocationCount());
 }
 
-// The guards' comparisons must match the overflow intrinsics exactly.
-test "byteCountOverflows agrees with the multiply overflow intrinsic" {
+test "collectionTooLarge bounds both the bytes and the element count" {
     const max = std.math.maxInt(usize);
     const widths = [_]usize{ 0, 1, 2, 3, 8, 16, 24, 4096, max / 2, max };
-    const counts = [_]usize{ 0, 1, 2, 3, 7, 8, 1000, max / 4096, max / 2, max - 1, max };
+    const counts = [_]usize{ 0, 1, 2, 3, 7, 8, 1000, max / 4096, max / 2, max / 2 + 1, max - 1, max };
     for (widths) |width| {
         for (counts) |count| {
-            const expected = @mulWithOverflow(count, width)[1] != 0;
-            try std.testing.expectEqual(expected, byteCountOverflows(count, width));
+            const product = @mulWithOverflow(count, width);
+            const expected = count > max_collection_size or product[1] != 0 or product[0] > max_collection_size;
+            try std.testing.expectEqual(expected, collectionTooLarge(count, width));
         }
     }
 }
 
-test "allocLenOverflows agrees with the add overflow intrinsic" {
-    const max = std.math.maxInt(usize);
-    const headers = [_]usize{ 0, 1, 8, 16, 24, max / 2, max };
-    const sizes = [_]usize{ 0, 1, 8, 1000, max / 2, max - 24, max - 1, max };
-    for (headers) |header| {
-        for (sizes) |size| {
-            const expected = @addWithOverflow(size, header)[1] != 0;
-            try std.testing.expectEqual(expected, allocLenOverflows(size, header));
-        }
-    }
-}
-
-test "checked size helpers return exact values at the largest safe input" {
+test "checkedByteCount returns exact values at the largest collection" {
     var test_env = TestEnv.init(std.testing.allocator);
     defer test_env.deinit();
     const ops = test_env.getOps();
-    const max = std.math.maxInt(usize);
 
     // An off-by-one in the guard would crash here.
+    for ([_]usize{ 0, 1, 2, 3, 8, 4096 }) |width| {
+        const largest = maxCollectionLen(width);
+        try std.testing.expect(!collectionTooLarge(largest, width));
+        try std.testing.expect(collectionTooLarge(largest + 1, width));
+        try std.testing.expectEqual(largest * width, checkedByteCount(largest, width, ops));
+    }
+}
+
+test "geometricGrowth stops at the largest collection" {
     for ([_]usize{ 1, 2, 3, 8, 4096 }) |width| {
-        const largest_safe = max / width;
-        try std.testing.expect(!byteCountOverflows(largest_safe, width));
-        try std.testing.expectEqual(largest_safe * width, checkedByteCount(largest_safe, width, ops));
+        const largest = maxCollectionLen(width);
+        try std.testing.expectEqual(largest, geometricGrowth(largest, width));
+        try std.testing.expectEqual(largest, geometricGrowth(largest / 2 + 1, width));
     }
-
-    // A zero element width can never overflow, whatever the count.
-    try std.testing.expectEqual(@as(usize, 0), checkedByteCount(max, 0, ops));
-
-    for ([_]usize{ 0, 8, 16, 24 }) |header| {
-        const largest_safe = max - header;
-        try std.testing.expect(!allocLenOverflows(largest_safe, header));
-        try std.testing.expectEqual(max, checkedAllocLen(largest_safe, header, ops));
-    }
+    try std.testing.expectEqual(max_collection_size, geometricGrowth(max_collection_size, 0));
 }
 
 test "allocateWithRefcount basic functionality" {

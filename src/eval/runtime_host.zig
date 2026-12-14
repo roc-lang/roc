@@ -498,10 +498,7 @@ fn rocReallocFn(ops: *RocOps, ptr: *anyopaque, new_length: usize, alignment: usi
 // Use a non-tracing allocator for Roc runtime bytes. RuntimeHostEnv's live
 // block list powers these tests' leak checks, so the underlying allocator
 // does not need to track the same bytes a second time.
-const runtime_bytes_allocator: std.mem.Allocator = if (@import("builtin").target.os.tag == .freestanding)
-    std.heap.wasm_allocator
-else
-    std.heap.smp_allocator;
+const runtime_bytes_allocator = @import("base").runtimeBytesAllocator();
 
 /// Allocate a live block for a payload of `size` bytes at `alignment`.
 fn allocateBlock(self: *RuntimeHostEnv, size: usize, alignment: usize) *Header {

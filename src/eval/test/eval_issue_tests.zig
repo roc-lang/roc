@@ -5261,4 +5261,144 @@ pub const tests = [_]TestCase{
         ,
         .expected = .{ .inspect_str = "\"x\"" },
     },
+    .{
+        // A function definition under a non-function annotation whose where
+        // clause constrains an introduced variable generalizes by its
+        // right-hand side, so the rejected binding's scheme quantifies the
+        // requirement-carrying variable; the polymorphic value report retires
+        // the binding instead of publishing a constant root at that scheme.
+        .name = "polymorphic value report retires a lambda binding annotated with a record extension (lss)",
+        .source_kind = .module,
+        .source =
+        \\f : {..a} where [a.g : a -> Str]
+        \\f = |_v| _v
+        \\
+        \\main = f
+        ,
+        .expected = .{ .problem_and_crash = {} },
+        .specialization_strategy = .lss,
+    },
+    .{
+        // A function definition under a non-function annotation whose where
+        // clause constrains an introduced variable generalizes by its
+        // right-hand side, so the rejected binding's scheme quantifies the
+        // requirement-carrying variable; the polymorphic value report retires
+        // the binding instead of publishing a constant root at that scheme.
+        .name = "polymorphic value report retires a lambda binding annotated with a record extension (boxy)",
+        .source_kind = .module,
+        .source =
+        \\f : {..a} where [a.g : a -> Str]
+        \\f = |_v| _v
+        \\
+        \\main = f
+        ,
+        .expected = .{ .problem_and_crash = {} },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        // A function definition under a non-function annotation whose where
+        // clause constrains an introduced variable generalizes by its
+        // right-hand side, so the rejected binding's scheme quantifies the
+        // requirement-carrying variable; the polymorphic value report retires
+        // the binding instead of publishing a constant root at that scheme.
+        .name = "polymorphic value report retires a lambda binding annotated with a list item (lss)",
+        .source_kind = .module,
+        .source =
+        \\f : List(a) where [a.g : a -> Str]
+        \\f = |_v| _v
+        \\
+        \\main = f
+        ,
+        .expected = .{ .problem_and_crash = {} },
+        .specialization_strategy = .lss,
+    },
+    .{
+        // A function definition under a non-function annotation whose where
+        // clause constrains an introduced variable generalizes by its
+        // right-hand side, so the rejected binding's scheme quantifies the
+        // requirement-carrying variable; the polymorphic value report retires
+        // the binding instead of publishing a constant root at that scheme.
+        .name = "polymorphic value report retires a lambda binding annotated with a list item (boxy)",
+        .source_kind = .module,
+        .source =
+        \\f : List(a) where [a.g : a -> Str]
+        \\f = |_v| _v
+        \\
+        \\main = f
+        ,
+        .expected = .{ .problem_and_crash = {} },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        // A function definition under a non-function annotation whose where
+        // clause constrains an introduced variable generalizes by its
+        // right-hand side, so the rejected binding's scheme quantifies the
+        // requirement-carrying variable; the polymorphic value report retires
+        // the binding instead of publishing a constant root at that scheme.
+        .name = "polymorphic value report retires a lambda binding annotated with a record field (lss)",
+        .source_kind = .module,
+        .source =
+        \\f : { x : a } where [a.g : a -> Str]
+        \\f = |_v| _v
+        \\
+        \\main = f
+        ,
+        .expected = .{ .problem_and_crash = {} },
+        .specialization_strategy = .lss,
+    },
+    .{
+        // A function definition under a non-function annotation whose where
+        // clause constrains an introduced variable generalizes by its
+        // right-hand side, so the rejected binding's scheme quantifies the
+        // requirement-carrying variable; the polymorphic value report retires
+        // the binding instead of publishing a constant root at that scheme.
+        .name = "polymorphic value report retires a lambda binding annotated with a record field (boxy)",
+        .source_kind = .module,
+        .source =
+        \\f : { x : a } where [a.g : a -> Str]
+        \\f = |_v| _v
+        \\
+        \\main = f
+        ,
+        .expected = .{ .problem_and_crash = {} },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        // A function definition under a non-function annotation whose where
+        // clause constrains an introduced variable generalizes by its
+        // right-hand side, so the rejected binding's scheme quantifies the
+        // requirement-carrying variable; the polymorphic value report retires
+        // the binding instead of publishing a constant root at that scheme.
+        .name = "polymorphic value report retires a lambda binding annotated with a tag union extension (lss)",
+        .source_kind = .module,
+        .source =
+        \\f : [A, ..a] where [a.g : a -> Str]
+        \\f = |_v| _v
+        \\
+        \\main = f
+        ,
+        .expected = .{ .problem_and_crash = {} },
+        .specialization_strategy = .lss,
+    },
+    .{
+        // A function definition under a non-function annotation whose where
+        // clause constrains an introduced variable generalizes by its
+        // right-hand side, so the rejected binding's scheme quantifies the
+        // requirement-carrying variable; the polymorphic value report retires
+        // the binding instead of publishing a constant root at that scheme.
+        .name = "polymorphic value report retires a lambda binding annotated with a tag union extension (boxy)",
+        .source_kind = .module,
+        .source =
+        \\f : [A, ..a] where [a.g : a -> Str]
+        \\f = |_v| _v
+        \\
+        \\main = f
+        ,
+        .expected = .{ .problem_and_crash = {} },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
 };

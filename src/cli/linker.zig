@@ -896,6 +896,15 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
                 try args.append("-z");
                 try args.append("text");
             }
+            // On CPUs that support it, OpenBSD kills a process whose indirect
+            // call or jump lands anywhere but an `endbr64` (or `bti`)
+            // instruction. Neither Roc's code generators nor the Zig-compiled
+            // objects it links mark their branch targets, so executables opt
+            // out with PT_OPENBSD_NOBTCFI.
+            if (target_os == .openbsd and !is_shared_lib) {
+                try args.append("-z");
+                try args.append("nobtcfi");
+            }
             // Suppress linker warnings
             if (suppress_linker_warnings) {
                 try args.append("-w");
@@ -2022,6 +2031,38 @@ test "BSD shared libraries have no program interpreter" {
 
     _ = findArg(args.items, "-shared") orelse return error.MissingSharedFlag;
     try std.testing.expectEqual(@as(?usize, null), findArg(args.items, "-dynamic-linker"));
+}
+
+test "only OpenBSD executables opt out of branch target enforcement" {
+    const cases = [_]struct { os: std.Target.Os.Tag, output_kind: OutputKind, nobtcfi: bool }{
+        .{ .os = .openbsd, .output_kind = .exe, .nobtcfi = true },
+        .{ .os = .openbsd, .output_kind = .shared_lib, .nobtcfi = false },
+        .{ .os = .freebsd, .output_kind = .exe, .nobtcfi = false },
+        .{ .os = .netbsd, .output_kind = .exe, .nobtcfi = false },
+    };
+
+    for (cases) |case| {
+        var arena_instance = collections.SingleThreadArena.init(std.testing.allocator);
+        defer arena_instance.deinit();
+
+        var io = Io.create(std.testing.io);
+        var ctx = CliCtx.init(std.testing.allocator, arena_instance.allocator(), &io, .build);
+        ctx.initIo();
+        defer ctx.deinit();
+
+        const config = LinkConfig{
+            .target_format = .elf,
+            .target_os = case.os,
+            .target_arch = .x86_64,
+            .output_path = "test_output",
+            .output_kind = case.output_kind,
+            .object_files = &.{"libroc_interpreter_shim.a"},
+        };
+
+        const args = try buildLinkArgs(&ctx, config);
+
+        try std.testing.expectEqual(case.nobtcfi, hasArgPair(args.items, "-z", "nobtcfi"));
+    }
 }
 
 test "freestanding BSD executables have no program interpreter" {

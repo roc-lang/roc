@@ -826,6 +826,11 @@ pub const io_spec_tests = [_]TestSpec{
         .description = "Leak coverage for refcounted-element list ops (concat/drop_at/sublist/replace/swap/append/release_excess_capacity callback paths in dev_wrappers.zig)",
     },
     .{
+        .roc_file = "test/fx/leak_list_str_keep_in_place.roc",
+        .io_spec = "0<xy|1>bb,dd aa,cc,ee b!,d! a?,c?,e? [] aa,bb,cc,dd,ee",
+        .description = "Leak coverage for List.keep_if, keep_oks, and keep_errs compacting a unique List(Str) in place (issue #12681)",
+    },
+    .{
         .roc_file = "test/fx/leak_list_str_drop_nested.roc",
         .io_spec = "0<xy|1>drop done",
         .description = "Leak coverage for dropped heap List(Str) and List(List(Str)) (roc_builtins_list_decref_str / _flat_list callback paths)",

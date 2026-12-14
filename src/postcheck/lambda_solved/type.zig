@@ -177,6 +177,17 @@ pub const Content = union(enum) {
         /// its own.
         ctx: collections.OptionalU32 = .none,
     },
+    /// Delayed image: this var's type is the scheme node `node` read through
+    /// the instantiation `inst` (design.md "Lambda Set Generalization"). The
+    /// solver expands an image one level the first time unification or a
+    /// shape read touches it. An image whose instantiation lives in a
+    /// generalized group's types is never expanded once that group is
+    /// generalized: every later reader reads it through a further
+    /// instantiation, which extends the chain instead.
+    image: struct {
+        inst: InstId,
+        node: TypeVarId,
+    },
 };
 
 /// Payload stored by `Content.named`.
@@ -220,6 +231,7 @@ pub const StoredNode = union(enum(u8)) {
     zst,
     hole,
     mono: @FieldType(Content, "mono"),
+    image: @FieldType(Content, "image"),
 };
 
 /// The content `node` stores, reading its payload from the side lists.
@@ -240,6 +252,7 @@ fn contentOf(node: StoredNode, named_payloads: []const NamedContent, erased_payl
         .zst => .zst,
         .hole => .hole,
         .mono => |leaf| .{ .mono = leaf },
+        .image => |image| .{ .image = image },
     };
 }
 
@@ -358,6 +371,7 @@ pub const Store = struct {
             .zst => .zst,
             .hole => .hole,
             .mono => |leaf| .{ .mono = leaf },
+            .image => |image| .{ .image = image },
         };
     }
 
@@ -444,7 +458,7 @@ pub const Store = struct {
         while (true) {
             switch (self.vars.items[@backingInt(current)]) {
                 .link => |target| current = target,
-                .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .lambda_set, .erased, .zst, .hole, .mono => return current,
+                .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .lambda_set, .erased, .zst, .hole, .mono, .image => return current,
             }
         }
     }
@@ -461,7 +475,7 @@ pub const Store = struct {
         while (current != root_id) {
             const next = switch (self.vars.items[@backingInt(current)]) {
                 .link => |target| target,
-                .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .lambda_set, .erased, .zst, .hole, .mono => break,
+                .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .lambda_set, .erased, .zst, .hole, .mono, .image => break,
             };
             // Existing links already transferred backing ownership. Compression
             // only shortens that exact path, without changing any dependency.
@@ -599,7 +613,7 @@ pub const Store = struct {
             while (true) {
                 switch (self.vars[@backingInt(current)]) {
                     .link => |target| current = target,
-                    .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .lambda_set, .erased, .zst, .hole, .mono => return current,
+                    .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .lambda_set, .erased, .zst, .hole, .mono, .image => return current,
                 }
             }
         }

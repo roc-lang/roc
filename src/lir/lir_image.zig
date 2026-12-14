@@ -114,7 +114,9 @@ pub const MAGIC: u32 = 0x52494c52; // "RLIR" in little-endian bytes.
 ///      record the recursion box they release.
 /// v88: ARC can acquire erased captures while preserving the allocation.
 /// v89: direct calls state their frame replacement storage plan.
-pub const FORMAT_VERSION: u32 = 89;
+/// v90: an effect names the arguments it stores others into
+///      (`args_stored_into`).
+pub const FORMAT_VERSION: u32 = 90;
 const StaticDataImage = @import("lir_image_static_data.zig").Schema(@This());
 
 /// Public `ImageError` declaration.
@@ -787,7 +789,9 @@ pub fn copyArrayRef(
 pub fn sliceFromRef(comptime T: type, base_ptr: [*]align(1) u8, image_size: usize, ref: ArrayRef) ImageError![]T {
     if (ref.len == 0) return &.{};
     const len = try checkSliceRef(T, image_size, ref);
-    const ptr: [*]T = @ptrCast(@alignCast(base_ptr + try checkedOffset(ref)));
+    const raw = base_ptr + try checkedOffset(ref);
+    if (!std.mem.isAligned(@intFromPtr(raw), @alignOf(T))) return error.InvalidLirImage;
+    const ptr: [*]T = @ptrCast(@alignCast(raw));
     return ptr[0..len];
 }
 
@@ -1418,4 +1422,11 @@ test "LIR image preserves the specialized runtime contract and rejects incompati
     header.format_version = FORMAT_VERSION;
     header.store.runtime_contract = 2;
     try std.testing.expectError(error.InvalidLirImage, viewMappedImageWithAllocator(header, buffer.ptr, buffer.len, .u64, allocator));
+    header.store.runtime_contract = @backingInt(LIR.RuntimeContract.specialized);
+    header.static_data_value_count = std.math.maxInt(u32);
+    try std.testing.expectError(error.InvalidLirImage, viewMappedImageWithAllocator(header, buffer.ptr, buffer.len, .u64, allocator));
+    var align_buf: [64]u8 align(16) = @splat(0);
+    try std.testing.expectError(error.InvalidLirImage, sliceFromRef(u64, &align_buf, align_buf.len, .{ .offset = 1, .len = 1, .capacity = 1 }));
+    const aligned = try sliceFromRef(u64, &align_buf, align_buf.len, .{ .offset = 8, .len = 1, .capacity = 1 });
+    try std.testing.expectEqual(@as(usize, 1), aligned.len);
 }

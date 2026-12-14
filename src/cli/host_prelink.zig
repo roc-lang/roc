@@ -1,5 +1,5 @@
-//! The pre-linked host of a fast dev link of an ELF executable: Linux or a
-//! BSD, x86_64 or AArch64.
+//! The pre-linked host of a fast dev link of an ELF executable: Linux,
+//! FreeBSD or NetBSD, x86_64 or AArch64.
 //!
 //! A platform's host is linked once, with the existing embedded LLD flags,
 //! from the platform's link inputs plus one generated object, and filed in
@@ -812,7 +812,8 @@ pub const Window = extern struct {
     reserved: u32 = 0,
 };
 
-/// Why bytes are not a host record this compiler wrote.
+/// Why bytes are not a host record this compiler wrote, which only Debug
+/// builds check.
 pub const ReadError = error{InvalidRecord};
 
 /// Read access to a host record, borrowing its bytes.
@@ -820,7 +821,22 @@ pub const View = struct {
     bytes: []align(16) const u8,
     header: Header,
 
+    /// Whether `bytes` is as long as the record's header says it was
+    /// written: the one check a release build makes of a cached record
+    /// (design.md "Cache storage").
+    pub fn lengthMatches(bytes: []align(16) const u8) bool {
+        if (bytes.len < @sizeOf(Header)) return false;
+        return std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]).total_size == bytes.len;
+    }
+
+    /// View `bytes`, which only this compiler writes. Debug builds check
+    /// that they are a record it wrote (design.md "Cache storage").
     pub fn init(bytes: []align(16) const u8) ReadError!View {
+        if (@import("base").checks_cache_contents) try check(bytes);
+        return .{ .bytes = bytes, .header = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]) };
+    }
+
+    fn check(bytes: []align(16) const u8) ReadError!void {
         if (bytes.len < @sizeOf(Header)) return error.InvalidRecord;
         const header = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]);
         if (!std.mem.eql(u8, &header.magic, &magic) or header.version != format_version) return error.InvalidRecord;
@@ -844,7 +860,6 @@ pub const View = struct {
         const machine = readU16(bytes[host_offset..], 18);
         if (machine != EM_X86_64 and machine != EM_AARCH64) return error.InvalidRecord;
         if (readU16(bytes[host_offset..], 16) != @as(u16, if (kind.positionIndependent()) ET_DYN else ET_EXEC)) return error.InvalidRecord;
-        return .{ .bytes = bytes, .header = header };
     }
 
     /// Whether the host is an AArch64 executable rather than an x86_64 one.

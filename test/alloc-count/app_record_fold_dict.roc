@@ -2,10 +2,10 @@ app [run!] { pf: platform "./platform/main.roc" }
 
 import pf.Host
 
-measure_allocs! : ({} => a) => { value : a, allocations : U64 }
+measure_allocs! : (() => a) => { value : a, allocations : U64 }
 measure_allocs! = |body!| {
 	before = Host.alloc_count!()
-	value = body!({})
+	value = body!()
 	after = Host.alloc_count!()
 	{ value, allocations: after - before }
 }
@@ -20,7 +20,7 @@ run! = |input| {
 	start = { list: [1, 2, 3], dict: Dict.with_capacity(count) }
 
 	measured = measure_allocs!(
-		|{}| keys.fold(start, |acc, k| { list: acc.list, dict: acc.dict.insert(k, k * 2) }),
+		|| keys.fold(start, |acc, k| { list: acc.list, dict: acc.dict.insert(k, k * 2) }),
 	)
 	expect measured.allocations == 0
 	expect Dict.len(measured.value.dict) == count

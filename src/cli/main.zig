@@ -108,7 +108,7 @@ comptime {
 
 comptime {
     // The compiler's `memset` on targets whose libc leaves it to compiler_rt.
-    _ = @import("fast_memset");
+    _ = @import("fast_mem");
 }
 const ipc = @import("ipc");
 const fmt = @import("fmt");
@@ -617,12 +617,20 @@ const EmbeddedTargetObjects = struct {
     default_runtime_digest: ?[32]u8 = null,
     /// The default platform's compiler-rt carrier: compiler-rt and the C math
     /// and memory routines code generation calls, for the targets whose
-    /// default platform is freestanding and so has no platform runtime library
-    /// to provide them. Every other default platform links its target's C
-    /// runtime, which does, and has no carrier.
+    /// default platform is freestanding, or links only the libc stub below,
+    /// and so has no platform runtime library to provide them. Every other
+    /// default platform links its target's C runtime, which does, and has no
+    /// carrier.
     default_compiler_rt: ?[]const u8 = null,
     default_compiler_rt_digest: ?[32]u8 = null,
     default_compiler_rt_link_digest: ?[32]u8 = null,
+    /// OpenBSD's process startup object and stub `libc.so`, which stand in
+    /// for a sysroot: the executable names `libc.so` as needed, and ld.so
+    /// binds it to the installed libc (src/default_platform/openbsd_libc_stub.zig).
+    default_crt0: ?[]const u8 = null,
+    default_crt0_link_digest: ?[32]u8 = null,
+    default_libc: ?[]const u8 = null,
+    default_libc_link_digest: ?[32]u8 = null,
     /// A wasm target's builtins and boxy runtime for platforms that reserve
     /// low memory, whose runtime functions check the stack bounds wherever
     /// they recurse (`builtins.stack_guard`).
@@ -633,7 +641,15 @@ const EmbeddedTargetObjects = struct {
     /// for the targets a fast dev link serves.
     support_image: ?[]const u8 = null,
 
-    const DefaultPlatform = enum { none, runtime, runtime_and_compiler_rt };
+    const DefaultPlatform = enum {
+        none,
+        /// Links its target's C runtime.
+        runtime,
+        /// Freestanding, with the compiler-rt carrier.
+        runtime_and_compiler_rt,
+        /// Links roc's own startup object and libc stub, and the carrier.
+        runtime_libc_stub_and_compiler_rt,
+    };
 
     fn embedded(comptime path: []const u8) []const u8 {
         return if (builtin.is_test) &[_]u8{} else @import("embedded_assets").file(path);
@@ -665,7 +681,7 @@ const EmbeddedTargetObjects = struct {
         }
         switch (default_platform) {
             .none => {},
-            .runtime, .runtime_and_compiler_rt => {
+            .runtime, .runtime_and_compiler_rt, .runtime_libc_stub_and_compiler_rt => {
                 objects.default_runtime = embedded(dir ++ "roc_default_runtime" ++ ext);
                 objects.default_platform = embedded(dir ++ "roc_default_platform" ++ ext);
                 objects.default_platform_link_digest = embeddedBlake3("default_platform_" ++ name);
@@ -674,10 +690,19 @@ const EmbeddedTargetObjects = struct {
         }
         switch (default_platform) {
             .none, .runtime => {},
-            .runtime_and_compiler_rt => {
+            .runtime_and_compiler_rt, .runtime_libc_stub_and_compiler_rt => {
                 objects.default_compiler_rt = embedded(dir ++ "roc_default_compiler_rt.o");
                 objects.default_compiler_rt_digest = embeddedDigest("default_compiler_rt_" ++ name);
                 objects.default_compiler_rt_link_digest = embeddedBlake3("default_compiler_rt_" ++ name);
+            },
+        }
+        switch (default_platform) {
+            .none, .runtime, .runtime_and_compiler_rt => {},
+            .runtime_libc_stub_and_compiler_rt => {
+                objects.default_crt0 = embedded(dir ++ "crt0.o");
+                objects.default_crt0_link_digest = embeddedBlake3("default_crt0_" ++ name);
+                objects.default_libc = embedded(dir ++ "libc.so");
+                objects.default_libc_link_digest = embeddedBlake3("default_libc_" ++ name);
             },
         }
         return objects;
@@ -729,9 +754,10 @@ const EmbeddedTargetObjects = struct {
             .arm64v1win,
             .arm64mingw,
             .arm64v1mingw,
-            .x64openbsd,
-            .x64v1openbsd,
             => |target| comptime cross(target, .runtime),
+            inline .x64openbsd,
+            .x64v1openbsd,
+            => |target| comptime cross(target, .runtime_libc_stub_and_compiler_rt),
             inline .wasm32, .wasm32v1 => |target| comptime cross(target, .none),
             .x64linux => comptime cross(.x64glibc, .runtime_and_compiler_rt),
             .x64v1linux => comptime cross(.x64v1glibc, .runtime_and_compiler_rt),
@@ -2903,6 +2929,7 @@ fn rocRunSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, arg0: []const u8
         try runHotReloadDevShim(
             ctx,
             arg0,
+            temp_dir_path,
             exe_path,
             shm_handle,
             args,
@@ -4072,6 +4099,7 @@ fn buildHotReloadChildArgv(
 fn spawnHotReloadRebuild(
     ctx: *CliCtx,
     arg0: []const u8,
+    scratch_dir: []const u8,
     args: cli_args.RunArgs,
     selected_target: RocTarget,
     shm_handle: SharedMemoryHandle,
@@ -4082,7 +4110,7 @@ fn spawnHotReloadRebuild(
 ) CliMainError!HotReloadRebuild {
     try makeSharedMemoryHandleInheritable(ctx, shm_handle);
 
-    const inputs_path = try createWatchInputsPath(ctx);
+    const inputs_path = try createWatchInputsPath(ctx, scratch_dir);
     errdefer ctx.gpa.free(inputs_path);
     errdefer std.Io.Dir.cwd().deleteFile(ctx.io.std_io, inputs_path) catch {};
 
@@ -4678,6 +4706,7 @@ fn hotReloadChooseImageAllocation(
 fn runHotReloadDevShim(
     ctx: *CliCtx,
     arg0: []const u8,
+    scratch_dir: []const u8,
     exe_path: []const u8,
     shm_handle: SharedMemoryHandle,
     args: cli_args.RunArgs,
@@ -4783,6 +4812,7 @@ fn runHotReloadDevShim(
             active_rebuild = spawnHotReloadRebuild(
                 ctx,
                 arg0,
+                scratch_dir,
                 args,
                 selected_target,
                 shm_handle,
@@ -6636,8 +6666,7 @@ fn lowerDiscoveredLir(
     runtime_lowering.target.host_boundary_digests = true;
     build_env.setRuntimeLowering(runtime_lowering);
 
-    if (reporter) |r| r.begin("Type Checking");
-    build_env.compileDiscovered() catch |err| {
+    compileDiscoveredInPhases(ctx.arena, ctx.reportConfig(.stderr), build_env, reporter) catch |err| {
         if (reporter) |r| r.fail();
         _ = try renderDrainedBuildEnvReports(ctx, build_env, display_path);
         return err;
@@ -6653,7 +6682,6 @@ fn lowerDiscoveredLir(
         if (reporter) |r| r.fail();
         return error.TypeCheckingFailed;
     }
-    if (reporter) |r| try finishFrontEndPhase(ctx.arena, ctx.reportConfig(.stderr), r, build_env.getTimingInfo());
 
     const root_artifact = build_env.executableRootCheckedArtifact();
     const imported_artifacts = try build_env.collectImportedArtifactViews(ctx.gpa, root_artifact);
@@ -6858,8 +6886,7 @@ fn lowerRunUnits(
         lowering.link_reads_pieces = false;
     };
 
-    reporter.begin("Type Checking");
-    build_env.compileDiscovered() catch |err| {
+    compileDiscoveredInPhases(ctx.arena, ctx.reportConfig(.stderr), build_env, reporter) catch |err| {
         reporter.fail();
         _ = try renderDrainedBuildEnvReports(ctx, build_env, display_path);
         return err;
@@ -6873,7 +6900,6 @@ fn lowerRunUnits(
         reporter.fail();
         return error.TypeCheckingFailed;
     }
-    try finishFrontEndPhase(ctx.arena, ctx.reportConfig(.stderr), reporter, build_env.getTimingInfo());
 
     const root_artifact = build_env.executableRootCheckedArtifact();
     // A `provides` entry whose type is erroneous declares no host ABI, so no
@@ -8244,17 +8270,14 @@ fn rocUnbundle(ctx: *CliCtx, args: cli_args.UnbundleArgs) CliMainError!void {
             => return err,
         };
 
-        if (cwd.openDir(ctx.io.std_io, dir_name, .{})) |_| {
+        if (cwd.openDir(ctx.io.std_io, dir_name, .{})) |existing_dir| {
+            existing_dir.close(ctx.io.std_io);
             try stderr.print("Error: Directory {s} already exists\n", .{dir_name});
             had_errors = true;
             continue;
         } else |_| {
             // Directory doesn't exist, proceed
         }
-
-        // Create the output directory
-        var output_dir = try cwd.createDirPathOpen(ctx.io.std_io, dir_name, .{});
-        defer output_dir.close(ctx.io.std_io);
 
         // Open the archive file
         const archive_file = cwd.openFile(ctx.io.std_io, archive_path, .{}) catch |err| {
@@ -8264,6 +8287,18 @@ fn rocUnbundle(ctx: *CliCtx, args: cli_args.UnbundleArgs) CliMainError!void {
         };
         defer archive_file.close(ctx.io.std_io);
 
+        // Extract into a staging directory and rename it into place only once
+        // the archive's hash has been verified, so a rejected archive leaves
+        // nothing behind under the name its hash claims.
+        const staging_dir_path = try compile.package_resolution.packageStagingDirPath(ctx.io.std_io, ctx.arena, dir_name);
+        var staging_dir = try cwd.createDirPathOpen(ctx.io.std_io, staging_dir_path, .{});
+        var staging_dir_open = true;
+        var published = false;
+        defer {
+            if (staging_dir_open) staging_dir.close(ctx.io.std_io);
+            if (!published) cwd.deleteTree(ctx.io.std_io, staging_dir_path) catch {};
+        }
+
         // Unbundle the archive
         var error_ctx: unbundle.ErrorContext = undefined;
         var archive_reader_buffer: [4096]u8 = undefined;
@@ -8271,10 +8306,11 @@ fn rocUnbundle(ctx: *CliCtx, args: cli_args.UnbundleArgs) CliMainError!void {
         unbundle.unbundleFiles(
             ctx.gpa,
             &archive_reader.interface,
-            output_dir,
+            staging_dir,
             ctx.io.std_io,
             basename,
             &error_ctx,
+            .{ .max_expanded_bytes = base.max_bundle_expanded_bytes },
         ) catch |err| {
             switch (err) {
                 error.HashMismatch => {
@@ -8315,6 +8351,15 @@ fn rocUnbundle(ctx: *CliCtx, args: cli_args.UnbundleArgs) CliMainError!void {
             }
             continue; // Skip success message on error
         };
+        staging_dir.close(ctx.io.std_io);
+        staging_dir_open = false;
+
+        cwd.rename(staging_dir_path, cwd, dir_name, ctx.io.std_io) catch |err| {
+            try stderr.print("Error unbundling {s}: {s}\n", .{ archive_path, @errorName(err) });
+            had_errors = true;
+            continue;
+        };
+        published = true;
 
         try stdout.print("Extracted: {s}\n", .{dir_name});
     }
@@ -8422,12 +8467,6 @@ test "default app output keeps the target's default extension" {
 fn rocBuildDefaultApp(ctx: *CliCtx, args: cli_args.BuildArgs, staged: *default_app.Staged) CliMainError!BuildResult {
     defer staged.deinit(ctx.gpa);
 
-    if (defaultBuildTarget(args).toOsTag() == .openbsd) {
-        return ctx.fail(.{ .unsupported_default_platform_target = .{
-            .target = "x64openbsd",
-        } });
-    }
-
     const temp_dir = createUniqueTempDir(ctx) catch |err| {
         return ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
     };
@@ -8505,13 +8544,6 @@ fn defaultBuildPlatformSource(args: cli_args.BuildArgs) []const u8 {
         }
     }
     return echo_platform.platform_main_source;
-}
-
-fn defaultBuildTarget(args: cli_args.BuildArgs) RocTarget {
-    if (args.target) |target_str| {
-        if (RocTarget.fromString(target_str)) |requested| return requested.defaultCpuTarget();
-    }
-    return RocTarget.detectNative().defaultCpuTarget();
 }
 
 fn nativeBuildEntrypoints(
@@ -8647,6 +8679,7 @@ fn requireLinkedWasmExports(
         "Missing Wasm Exports",
         "Linked WebAssembly targets must explicitly declare their host-visible function exports.",
         .runtime_error,
+        .build,
     );
     defer report.deinit();
 
@@ -8908,9 +8941,19 @@ fn writeDefaultPlatformExecutableObject(ctx: *CliCtx, artifact_dir: []const u8, 
     return runtime_path;
 }
 
-/// Add the default platform's own inputs to a standalone link: its process
-/// startup object and, where the platform is freestanding, its compiler-rt
-/// carrier.
+fn writeDefaultPlatformInput(ctx: *CliCtx, artifact_dir: []const u8, filename: []const u8, bytes: []const u8) CliMainError![]const u8 {
+    const path = try std.fs.path.join(ctx.arena, &.{ artifact_dir, filename });
+    backend.writeFileWindowsAvSafe(ctx.io.std_io, path, bytes) catch |err| {
+        std.log.err("Failed to write default platform input {s}: {}", .{ path, err });
+        return err;
+    };
+    return path;
+}
+
+/// Add the default platform's own inputs to a standalone link, in order: its
+/// process startup object; on OpenBSD, roc's `crt0.o`; where the platform is
+/// freestanding or links only roc's libc stub, its compiler-rt carrier; and
+/// on OpenBSD, that libc stub.
 ///
 /// The carrier defines the routines code generation calls for operations the
 /// target has no instruction for (`fmod` for a float remainder, `floor` on a
@@ -8929,11 +8972,18 @@ fn appendDefaultPlatformLinkInputs(
     artifact_dir: []const u8,
     target: RocTarget,
 ) CliMainError!void {
+    const embedded = EmbeddedTargetObjects.forTarget(target);
     const runtime_path = (try writeDefaultPlatformExecutableObject(ctx, artifact_dir, target)) orelse
         return error.UnsupportedTarget;
     try object_files.append(runtime_path);
+    if (embedded.default_crt0) |bytes| {
+        try object_files.append(try writeDefaultPlatformInput(ctx, artifact_dir, "crt0.o", bytes));
+    }
     if (try writeDefaultPlatformCompilerRtObject(ctx, artifact_dir, target)) |compiler_rt_path| {
         try object_files.append(compiler_rt_path);
+    }
+    if (embedded.default_libc) |bytes| {
+        try object_files.append(try writeDefaultPlatformInput(ctx, artifact_dir, "libc.so", bytes));
     }
 }
 
@@ -8959,6 +9009,7 @@ fn linkerOutputKind(output: roc_target.OutputKind) linker.OutputKind {
 
 /// The ABI a `roc build` executable links with. The default platform makes no
 /// libc calls, so Linux default apps link statically for every libc target.
+/// OpenBSD default apps call libc, and link it dynamically like any other.
 fn buildLinkAbi(target: RocTarget, synthetic_default_platform: bool) linker.TargetAbi {
     if (synthetic_default_platform) {
         const os = target.toOsTag();
@@ -9569,6 +9620,9 @@ const LlvmObjectPaths = struct {
     artifact_dir: []const u8,
     bitcode_path: []const u8,
     object_path: []const u8,
+    /// Objects that hold the rest of the app's code when LLVM split code
+    /// generation across threads; they link alongside `object_path`.
+    extra_object_paths: []const []const u8 = &.{},
 };
 
 fn staticDataLinkRootSymbols(
@@ -10065,11 +10119,32 @@ fn compileLlvmAppObject(
         r.begin("LLVM Optimize + Emit");
     }
 
+    // LLVM's code generation runs on one thread per module, so a large app
+    // module is split and compiled on as many threads as the rest of the build
+    // uses. It splits into more pieces than threads, so a thread that finishes
+    // early picks up another piece rather than idling. A wasm object feeds a
+    // further link step that expects exactly one object, debug info is spliced
+    // from a single object, and a fuzz build's coverage tables are registered
+    // by one module constructor per object, so those builds stay whole.
+    const codegen_threads: u32 = if (std_target.cpu.arch.isWasm() or args.debug or args.fuzz)
+        1
+    else
+        @intCast(@max(1, @min(args.max_threads orelse base.cpu_count.workerCount(), max_codegen_threads)));
+    const extra_object_paths = try ctx.arena.alloc([:0]const u8, if (codegen_threads > 1) codegen_threads * codegen_partitions_per_thread - 1 else 0);
+    for (extra_object_paths, 1..) |*path, index| {
+        const name = try std.fmt.allocPrint(ctx.arena, "{s}_part{d}.o", .{ object_filename[0 .. object_filename.len - ".o".len], index });
+        path.* = try std.fs.path.joinZ(ctx.arena, &.{ artifact_dir, name });
+    }
+    var objects_written: usize = 0;
+
     // The reporter prints the report when the build finishes.
     var time_report: builder.TimeReport = .{ .allocator = ctx.arena };
     const compile_config = builder.CompileConfig{
         .input_path = bitcode_path,
         .output_path = object_path,
+        .codegen_threads = codegen_threads,
+        .extra_output_paths = extra_object_paths,
+        .objects_written = &objects_written,
         .optimization = llvmOptimizationLevel(args.opt),
         .target = target,
         .report_config = ctx.reportConfig(.stderr),
@@ -10099,12 +10174,22 @@ fn compileLlvmAppObject(
     }
     if (compile_config.time_report) |report| reporter.?.attachDetail(report.text);
 
+    const written_extra_paths = try ctx.arena.alloc([]const u8, objects_written -| 1);
+    for (written_extra_paths, extra_object_paths[0..written_extra_paths.len]) |*path, extra| path.* = extra;
+
     return .{
         .artifact_dir = artifact_dir,
         .bitcode_path = bitcode_path,
         .object_path = object_path,
+        .extra_object_paths = written_extra_paths,
     };
 }
+
+/// The most threads LLVM code generation of one module uses. Past this the
+/// pieces are small enough that splitting them costs more than it saves.
+const max_codegen_threads = 16;
+/// How many pieces LLVM code generation splits a module into per thread.
+const codegen_partitions_per_thread = 2;
 
 fn validateWasmStaticFunctionRelocations(
     module: *const backend.wasm.WasmModule,
@@ -10444,13 +10529,11 @@ fn typeCheckBuildCommand(
     build_env: *BuildEnv,
     reporter: *progress.Reporter,
 ) CliMainError!struct { CheckDiagnosticCounts, roc_target.TargetsConfig } {
-    reporter.begin("Type Checking");
-    build_env.compileDiscovered() catch |err| {
+    compileDiscoveredInPhases(ctx.arena, ctx.reportConfig(.stderr), build_env, reporter) catch |err| {
         reporter.fail();
         try renderDiagnostics(ctx, build_env);
         return err;
     };
-    try finishFrontEndPhase(ctx.arena, ctx.reportConfig(.stderr), reporter, build_env.getTimingInfo());
 
     const diag = try build_env.renderDiagnostics(ctx.io.stderr(), ctx.reportConfig(.stderr));
     const total_warning_count = diag.warnings + try optimizedDbgWarningsForBuild(ctx, build_env, args.opt);
@@ -11030,15 +11113,15 @@ fn composeBoxyProgramObject(
     if (program_key) |key| if (cache_manager) |manager| if (manager.loadFamilyBytes(.boxy_object, key, program_scope)) |loaded| {
         const record = loaded.bytes;
         defer manager.allocator.free(record);
-        // The object's size is part of its identity; it must fit the record.
-        const identity: ?link_artifacts.Identity = if (record.len >= 40) .{ .digest = record[0..32].*, .size = std.mem.readInt(u64, record[32..40], .little) } else null;
-        if (identity) |known| if (known.size <= record.len - 40) {
-            reporter.begin("Object Materialization");
-            const path = link_objects.materializeKnown(record[40..][0..@intCast(known.size)], known) catch return error.NativeCompilationFailed;
-            reporter.end();
-            return path;
-        };
-        manager.rejectEntry(.checked, .boxy_object, key, program_scope, loaded.stamp, "its object does not fit the record", .{});
+        // The object's size is part of its identity. Only Debug builds
+        // check that the object fits the record (design.md "Cache storage").
+        if (base.checks_cache_contents and (record.len < 40 or std.mem.readInt(u64, record[32..40], .little) > record.len - 40))
+            base.invariant("the program object cache entry for key {x} does not hold the object its identity records", .{&key});
+        const known: link_artifacts.Identity = .{ .digest = record[0..32].*, .size = std.mem.readInt(u64, record[32..40], .little) };
+        reporter.begin("Object Materialization");
+        const path = link_objects.materializeKnown(record[40..][0..@intCast(known.size)], known) catch return error.NativeCompilationFailed;
+        reporter.end();
+        return path;
     };
     reporter.begin("Composing Program Object");
     const inputs = try ctx.arena.alloc(*const backend.dev.UnitPieces.Pieces, library.pieces.len + 1);
@@ -11334,7 +11417,7 @@ fn reportKeptTempDir(ctx: *CliCtx, dir: []const u8) Allocator.Error!void {
     }
     const config = ctx.reportConfig(.stderr);
     const palette = reporting.ColorUtils.getPaletteForConfig(config);
-    var report = try reporting.Report.initWithPath(ctx.arena, "Kept Temporary Directory", "Kept temporary directory: ", dir, ".", .warning);
+    var report = try reporting.Report.initWithPath(ctx.arena, "Kept Temporary Directory", "Kept temporary directory: ", dir, ".", .warning, .build);
     defer report.deinit();
     reporting.renderReportToTerminal(&report, ctx.io.stderr(), palette, config) catch {};
 }
@@ -11483,6 +11566,7 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
 
         var object_files = try std.array_list.Managed([]const u8).initCapacity(ctx.arena, 4);
         try object_files.append(app_object.object_path);
+        try object_files.appendSlice(app_object.extra_object_paths);
         if (static_data_obj_path) |path| {
             try object_files.append(path);
         }
@@ -11574,12 +11658,18 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
 /// compiler embeds.
 fn fastDevLinkFormat(target: RocTarget) ?fast_dev_link.Format {
     return switch (target) {
-        .x64musl, .x64glibc, .x64linux, .x64elf, .x64freebsd, .x64openbsd, .x64netbsd => .elf,
-        .x64v1musl, .x64v1glibc, .x64v1linux, .x64v1elf, .x64v1freebsd, .x64v1openbsd, .x64v1netbsd => .elf,
+        .x64musl, .x64glibc, .x64linux, .x64elf, .x64freebsd, .x64netbsd => .elf,
+        .x64v1musl, .x64v1glibc, .x64v1linux, .x64v1elf, .x64v1freebsd, .x64v1netbsd => .elf,
         .arm64musl, .arm64glibc, .arm64linux, .arm64v1musl, .arm64v1glibc, .arm64v1linux => .elf,
         .arm64mac, .x64mac, .x64v1mac => .macho,
         .x64win, .x64mingw, .arm64win, .arm64mingw, .x64v1win, .x64v1mingw, .arm64v1win, .arm64v1mingw => .coff,
         .arm32linux, .arm32musl, .wasm32, .wasm32v1 => null,
+        // Zig links libc into everything it builds for OpenBSD
+        // (`std.os.targetRequiresLibC`), so the builtins' compiler-rt imports
+        // libc's pthread functions for emulated thread-local storage, and a
+        // prelinked host exports only the symbols it defines, not those of
+        // the libc it links.
+        .x64openbsd, .x64v1openbsd => null,
     };
 }
 
@@ -12115,8 +12205,8 @@ const FastDevLink = struct {
             .win_gui => {},
         };
         // The synthetic default platform's host is the compiler's own
-        // startup object before the app and, where the platform is
-        // freestanding, its compiler-rt carrier after it
+        // startup object before the app and the rest of its inputs, such as
+        // the compiler-rt carrier, after it
         // (`appendDefaultPlatformLinkInputs`); the host's key names them
         // as link items and digests their contents like any input.
         var platform_files_pre: std.ArrayList([]const u8) = .empty;
@@ -12785,9 +12875,12 @@ fn linkNativeBuild(
         try object_files.append(objects.materializeKnown(boxy_runtime, .{ .digest = embedded.boxy_runtime_digest.?, .size = boxy_runtime.len }) catch return error.BuiltinsExtractionFailed);
     }
     if (args.synthetic_default_platform) {
+        // The same inputs, in the same order, as `appendDefaultPlatformLinkInputs`.
         const startup = embedded.default_platform orelse return error.UnsupportedTarget;
         try object_files.append(objects.materializeKnown(startup, .{ .digest = embedded.default_platform_link_digest.?, .size = startup.len }) catch return error.NativeCompilationFailed);
+        if (embedded.default_crt0) |bytes| try object_files.append(objects.materializeKnown(bytes, .{ .digest = embedded.default_crt0_link_digest.?, .size = bytes.len }) catch return error.NativeCompilationFailed);
         if (embedded.default_compiler_rt) |bytes| try object_files.append(objects.materializeKnown(bytes, .{ .digest = embedded.default_compiler_rt_link_digest.?, .size = bytes.len }) catch return error.NativeCompilationFailed);
+        if (embedded.default_libc) |bytes| try object_files.append(objects.materializeKnown(bytes, .{ .digest = embedded.default_libc_link_digest.?, .size = bytes.len }) catch return error.NativeCompilationFailed);
     }
     try object_files.appendSlice(extra_objects);
     const objects_ns: u64 = @intCast(std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds - objects_started.nanoseconds);
@@ -13646,13 +13739,15 @@ fn admitCliTestOutcomes(
         for (planned.test_roots, planned.reused) |root, *reused| {
             const index = std.sort.binarySearch(test_outcome_file.Outcome, outcomes, root.order, compareTestRootOrder) orelse continue;
             const outcome = outcomes[index];
-            // The file's bytes are data: an event this compiler cannot
-            // render, like an inline expect it cannot report against, makes
-            // the entry a miss rather than an assumption.
+            // This compiler wrote every event, so each is one it renders;
+            // only Debug builds check that (design.md "Cache storage").
+            if (base.checks_cache_contents) for (outcome.events) |event| {
+                if (std.enums.fromInt(CliTestTranscriptStream, event.stream) == null or std.enums.fromInt(CliTestTranscriptEventKind, event.kind) == null)
+                    base.invariant("a test outcome file records a transcript event this compiler does not write", .{});
+            };
+            // An outcome naming an inline expect in a module this plan
+            // cannot report against is not reused.
             var renderable = true;
-            for (outcome.events) |event| {
-                if (std.enums.fromInt(CliTestTranscriptStream, event.stream) == null or std.enums.fromInt(CliTestTranscriptEventKind, event.kind) == null) renderable = false;
-            }
             for (outcome.inline_expects) |inline_expect| {
                 const source_module = source_modules.byIdentity(inline_expect.module) orelse {
                     renderable = false;
@@ -16379,7 +16474,7 @@ const WatchReadInputsError = WatchCollectPathsError || WatchSnapshotError || err
 const WatcherStartError = std.Thread.SpawnError || error{ AlreadyStarted, UnsupportedWatchMode, WatchBackendFailed };
 const WatchRefreshError = WatchSnapshotError || WatcherStartError;
 const WatchChangeError = WatchRefreshError;
-const WatchInputsPathError = Allocator.Error || std.Io.Dir.CreateDirPathError;
+const WatchInputsPathError = Allocator.Error || CliError;
 const WatchSpawnChildError = Allocator.Error || std.process.SpawnError || std.Thread.SpawnError;
 const CliOutputWriteError = error{WriteFailed};
 const WatchChildOutputError = std.Io.File.MultiReader.UnendingError || std.Io.Timeout.Error || std.process.Child.WaitError;
@@ -17108,14 +17203,21 @@ fn waitForWatchChange(ctx: *CliCtx, signal: *WatchEventSignal, state: *WatchStat
     }
 }
 
-fn createWatchInputsPath(ctx: *CliCtx) WatchInputsPathError![]const u8 {
-    try std.Io.Dir.cwd().createDirPath(ctx.io.std_io, ".zig-cache");
+/// Creates the invocation's scratch directory under Roc's cache, which holds
+/// the inputs files a watcher's child builds write.
+fn createWatchScratchDir(ctx: *CliCtx) CliError![]const u8 {
+    return createUniqueTempDir(ctx) catch |err| ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
+}
 
+/// A fresh path, inside `scratch_dir`, for one child build's inputs file.
+fn createWatchInputsPath(ctx: *CliCtx, scratch_dir: []const u8) Allocator.Error![]const u8 {
     var random: [16]u8 = undefined;
     ctx.io.std_io.random(&random);
     const hex = std.fmt.bytesToHex(random, .lower);
+    const file_name = try std.fmt.allocPrint(ctx.gpa, "roc-watch-{s}.inputs", .{hex[0..]});
+    defer ctx.gpa.free(file_name);
 
-    return std.fmt.allocPrint(ctx.gpa, ".zig-cache/roc-watch-{s}.inputs", .{hex[0..]});
+    return std.fs.path.join(ctx.gpa, &.{ scratch_dir, file_name });
 }
 
 fn watchExtraPaths(command: WatchCommand) [2]?[]const u8 {
@@ -17414,9 +17516,11 @@ fn runWatchCommand(ctx: *CliCtx, arg0: []const u8, command: WatchCommand) WatchC
     var extra_buf: [2][]const u8 = undefined;
     const extra_paths = appendExtraWatchPaths(command, &extra_buf);
 
+    const scratch_dir = try createWatchScratchDir(ctx);
+
     var first_run = true;
     while (true) {
-        const inputs_path = try createWatchInputsPath(ctx);
+        const inputs_path = try createWatchInputsPath(ctx, scratch_dir);
         defer ctx.gpa.free(inputs_path);
         defer std.Io.Dir.cwd().deleteFile(ctx.io.std_io, inputs_path) catch {};
 
@@ -17651,7 +17755,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         // also handles modules that have no executable ownership anchor.
         build_env.setRuntimeLowering(runtime_config);
     }
-    build_env.finishCheckedProgram() catch |err| {
+    finishCheckedProgramPhase(ctx.arena, ctx.reportConfig(.stderr), &build_env, &reporter) catch |err| {
         _ = try build_env.renderDiagnostics(stderr, ctx.reportConfig(.stderr));
         return err;
     };
@@ -17662,7 +17766,6 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         if (report.severity.isError()) diag.errors += 1 else diag.warnings += 1;
         reporting.renderReportToTerminal(report, stderr, reporting.ColorUtils.getPaletteForConfig(ctx.reportConfig(.stderr)), ctx.reportConfig(.stderr)) catch {};
     };
-    try finishFrontEndPhase(ctx.arena, ctx.reportConfig(.stderr), &reporter, build_env.getTimingInfo());
     reporter.recordCounters("Test outcome admission", &.{
         .{ .name = "Checked dependency records", .count = test_plan.entries.len },
         .{ .name = "Roots reused from outcome files", .count = reused_roots },
@@ -18763,7 +18866,7 @@ fn printTestProblem(
     }
     defer if (headline_owned) allocator.free(headline);
 
-    var report = try reporting.Report.init(allocator, label, headline, severity);
+    var report = try reporting.Report.init(allocator, label, headline, severity, .build);
     defer report.deinit();
 
     try report.addSourceContext(region_info, path, src, env.getLineStartsAll());
@@ -19378,7 +19481,7 @@ test "typing reuse work counters display zero-duration hits without inference" {
     defer reporter.deinit();
     reporter.start();
     reporter.begin("Type Checking");
-    try finishFrontEndPhase(std.testing.allocator, reporting.ReportingConfig.initForTesting(), &reporter, timing);
+    try endCheckingPhase(std.testing.allocator, reporting.ReportingConfig.initForTesting(), &reporter, timing);
     reporter.finish();
     const output = buf.written();
     try std.testing.expect(std.mem.find(u8, output, "Type Inference") == null);
@@ -19519,7 +19622,6 @@ fn recordPostCheckLowering(
     reporter.recordCompletedWithBreakdown(
         aggregate_post_check_lowering_phase_name,
         postCheckLoweringTotalNs(snapshot),
-        .{},
         measuredSubTimings(&subs_buf, &postCheckLoweringBreakdown(snapshot)),
     );
     recordLoweringCounters(reporter, snapshot, strategy, "");
@@ -19593,13 +19695,13 @@ fn recordLoweringDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipel
     {
         const Lss = lir.CheckedPipeline.LssStep;
         const rows = [_]progress.SubTiming{
-            .{ .name = "Analysis Solve", .ns = snapshot.lss_steps_ns[@backingInt(Lss.lambda_analysis_solve)] },
+            .{ .name = "Row-Joined Types", .ns = snapshot.lss_steps_ns[@backingInt(Lss.lambda_row_joins)] },
             .{ .name = "Solver Setup", .ns = snapshot.lss_steps_ns[@backingInt(Lss.lambda_solver_setup)] },
             .{ .name = "Solve + Finish", .ns = snapshot.lss_steps_ns[@backingInt(Lss.lambda_solve)] },
         };
         var buf: [rows.len]progress.SubTiming = undefined;
         const measured = measuredSubTimings(&buf, &rows);
-        if (measured.len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "Lambda-Set Solving Detail", snapshot.lambda_solve_ns, .{}, measured);
+        if (measured.len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "Lambda-Set Solving Detail", snapshot.lambda_solve_ns, measured);
     }
     {
         var rows: [Pipeline.BoxyTiming.step_count]progress.SubTiming = undefined;
@@ -19608,7 +19710,7 @@ fn recordLoweringDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipel
         }
         var buf: [rows.len]progress.SubTiming = undefined;
         const measured = measuredSubTimings(&buf, &rows);
-        if (measured.len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "Boxy Lowering Detail", snapshot.boxy_lowering_ns, .{}, measured);
+        if (measured.len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "Boxy Lowering Detail", snapshot.boxy_lowering_ns, measured);
         var counters: [Pipeline.BoxyTiming.worker_kind_count + 1]progress.Counter = undefined;
         inline for (@typeInfo(std.meta.Tag(postcheck.Boxy.Lower.WorkerKey)).@"enum".field_names, 0..) |name, index| {
             counters[index] = .{ .name = "Workers lowered: " ++ name, .count = snapshot.boxy_workers_by_kind[index] };
@@ -19631,7 +19733,7 @@ fn recordLoweringDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipel
         }
         var buf: [rows.len]progress.SubTiming = undefined;
         const measured = measuredSubTimings(&buf, &rows);
-        if (measured.len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "Boxy Unit Steps (summed)", total, .{}, measured);
+        if (measured.len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "Boxy Unit Steps (summed)", total, measured);
     }
     if (!snapshot.units.isEmpty()) {
         var rows: [Pipeline.UnitRecords.capacity + 1]progress.TableRow = undefined;
@@ -19655,8 +19757,10 @@ fn passStepLabel(step: lir.CheckedPipeline.PassStep) []const u8 {
         .erased_owner => "Erased Owner",
         .return_slot => "Return Slot",
         .str_append => "Str Append",
+        .constant_operands => "Constant Operands",
         .tag_reachability => "Tag Reachability",
         .reachable_procs_before_arc => "Reachable Procs",
+        .scoped_gvn => "Scoped GVN",
         .sink_pure => "Sink Pure",
         .frame_callables => "Frame Callables",
         .tail_drive => "Tail Drive",
@@ -19673,7 +19777,7 @@ fn recordChunkedBreakdown(reporter: *progress.Reporter, name: []const u8, contin
     var start: usize = 0;
     while (start < rows.len) {
         const end = @min(rows.len, start + progress.max_subphase_rows);
-        reporter.recordCompletedWithBreakdown(if (start == 0) name else continued, total_ns, .{}, rows[start..end]);
+        reporter.recordCompletedWithBreakdown(if (start == 0) name else continued, total_ns, rows[start..end]);
         start = end;
     }
 }
@@ -19730,14 +19834,14 @@ fn recordLirPassDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipeli
                 after_len += 1;
                 after_total +|= ns;
             },
-            .erased_owner, .return_slot, .str_append, .tag_reachability, .reachable_procs_before_arc, .sink_pure => {
+            .erased_owner, .return_slot, .str_append, .constant_operands, .tag_reachability, .reachable_procs_before_arc, .scoped_gvn, .sink_pure => {
                 before[before_len] = .{ .name = passStepLabel(step), .ns = ns };
                 before_len += 1;
             },
         };
     }
-    if (before_len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "LIR Pass Steps", snapshot.lir_passes_ns, .{}, before[0..before_len]);
-    if (after_len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "Post-ARC Steps", after_total, .{}, after[0..after_len]);
+    if (before_len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "LIR Pass Steps", snapshot.lir_passes_ns, before[0..before_len]);
+    if (after_len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "Post-ARC Steps", after_total, after[0..after_len]);
 }
 
 fn arcStepLabel(step: lir.CheckedPipeline.ArcTiming.Step) []const u8 {
@@ -19778,7 +19882,7 @@ fn recordArcDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipeline.T
     }
     var buf: [rows.len]progress.SubTiming = undefined;
     const measured = measuredSubTimings(&buf, &rows);
-    if (measured.len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "ARC Detail", snapshot.arc_ns, .{}, measured);
+    if (measured.len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "ARC Detail", snapshot.arc_ns, measured);
 }
 
 fn codegenStepLabel(step: lir.CheckedPipeline.CodegenStep) []const u8 {
@@ -19817,7 +19921,7 @@ fn recordCodegenDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipeli
     var buf: [rows.len]progress.SubTiming = undefined;
     const measured = measuredSubTimings(&buf, &rows);
     if (measured.len == 0) return;
-    reporter.recordCompletedWithBreakdown(prefix ++ "Unit Codegen Detail (summed)", snapshot.boxy_unit_codegen_ns, .{}, measured);
+    reporter.recordCompletedWithBreakdown(prefix ++ "Unit Codegen Detail (summed)", snapshot.boxy_unit_codegen_ns, measured);
     var counts: [Pipeline.codegen_count_count]progress.Counter = undefined;
     inline for (@typeInfo(Pipeline.CodegenCount).@"enum".field_names, 0..) |name, index| {
         counts[index] = .{ .name = name, .count = snapshot.codegen_counts[index] };
@@ -19879,7 +19983,6 @@ fn recordDevTestExecution(reporter: *progress.Reporter, timing: *const eval.test
     reporter.recordCompletedWithBreakdown(
         "Dev Codegen + Execution",
         total_ns,
-        .{},
         &devTestExecutionBreakdown(snapshot),
     );
     reporter.recordCounters("Test backend work", &.{
@@ -20453,21 +20556,51 @@ test "timings display every Monotype graph counter" {
     }
 }
 
-/// End the front-end phase. Whole-program finalization runs after every
-/// module is checked, inside the same call, so its wall time is reported as
-/// its own phase and excluded from Type Checking.
+/// The reporter phase that finishes the checked program: the shared
+/// program's lowering and its compile-time evaluation.
+const checked_program_phase_name = "Shared Lowering + Compile-Time Eval";
+
+/// Check the discovered modules, then finish the checked program, each as
+/// its own reporter phase. The reporter samples memory over each phase's own
+/// window, so a footprint peak while the checked program is finished is
+/// charged to that phase rather than to Type Checking.
+fn compileDiscoveredInPhases(
+    gpa: Allocator,
+    config: reporting.ReportingConfig,
+    build_env: *BuildEnv,
+    reporter: ?*progress.Reporter,
+) compile.build.CompileDiscoveredError!void {
+    build_env.defer_post_check = true;
+    if (reporter) |r| r.begin("Type Checking");
+    build_env.compileDiscovered() catch |err| {
+        if (reporter) |r| try endCheckingPhase(gpa, config, r, build_env.getTimingInfo());
+        return err;
+    };
+    try finishCheckedProgramPhase(gpa, config, build_env, reporter);
+}
+
+/// End the active Type Checking phase, then finish the checked program in a
+/// phase of its own.
+fn finishCheckedProgramPhase(
+    gpa: Allocator,
+    config: reporting.ReportingConfig,
+    build_env: *BuildEnv,
+    reporter: ?*progress.Reporter,
+) compile.build.CompileDiscoveredError!void {
+    if (reporter) |r| {
+        try endCheckingPhase(gpa, config, r, build_env.getTimingInfo());
+        r.begin(checked_program_phase_name);
+    }
+    defer if (reporter) |r| endCheckedProgramPhase(r, build_env.getTimingInfo());
+    try build_env.finishCheckedProgram();
+}
+
+/// End the active Type Checking phase with its front-end breakdown and record
+/// the checking detail `--timings` prints after the phases.
 /// Packages without a shorthand are labeled by their path, which is shown
 /// relative to `config`'s working directory.
-fn finishFrontEndPhase(gpa: Allocator, config: reporting.ReportingConfig, reporter: *progress.Reporter, timing: anytype) Allocator.Error!void {
-    return finishFrontEndPhaseExcluding(gpa, config, reporter, timing, 0);
-}
-
-fn finishCheckFrontEndPhase(gpa: Allocator, config: reporting.ReportingConfig, reporter: *progress.Reporter, result: *const CheckResult) Allocator.Error!void {
-    try finishFrontEndPhase(gpa, config, reporter, result.timing);
-}
-
-fn finishFrontEndPhaseExcluding(gpa: Allocator, config: reporting.ReportingConfig, reporter: *progress.Reporter, timing: anytype, extra_excluded_ns: u64) Allocator.Error!void {
-    reporter.endWithBreakdownExcluding(&frontEndBreakdown(timing), timing.program_finalization_ns + extra_excluded_ns);
+fn endCheckingPhase(gpa: Allocator, config: reporting.ReportingConfig, reporter: *progress.Reporter, timing: anytype) Allocator.Error!void {
+    reporter.endWithBreakdown(&frontEndBreakdown(timing));
     const slowest = timing.slowest_type_checks.slice();
     var names = std.heap.ArenaAllocator.init(gpa);
     defer names.deinit();
@@ -20485,27 +20618,26 @@ fn finishFrontEndPhaseExcluding(gpa: Allocator, config: reporting.ReportingConfi
         .{ .name = "Full checked-artifact hits", .count = timing.checking_work.artifact_hits },
         .{ .name = "Checked publications", .count = timing.checking_work.publications },
     });
+}
+
+/// End the active checked-program phase with the breakdown of its shared
+/// lowering and compile-time evaluation, then record their detail. The
+/// breakdown's rows are summed over interleaved programs, so only the
+/// phase's own row carries a memory range.
+fn endCheckedProgramPhase(reporter: *progress.Reporter, timing: anytype) void {
     const compile_time = timing.compile_time_evaluation;
-    if (timing.program_finalization_ns != 0) {
-        var subs_buf: [18]progress.SubTiming = undefined;
+    var subs_buf: [18]progress.SubTiming = undefined;
+    reporter.endWithParentBreakdown(measuredSubTimings(&subs_buf, &compileTimeEvaluationBreakdown(compile_time)));
+    // The shared program's Monotype sub-phases, as the runtime program's
+    // breakdown shows them.
+    if (compile_time.lowering.monotype_ns != 0) {
+        var monotype_buf: [monotype_breakdown_rows]progress.SubTiming = undefined;
+        const rows = postCheckLoweringBreakdown(compile_time.lowering);
         reporter.recordCompletedWithBreakdown(
-            "Shared Lowering + Compile-Time Eval",
-            timing.program_finalization_ns,
-            .{ .min = compile_time.mem_min, .max = compile_time.mem_max },
-            measuredSubTimings(&subs_buf, &compileTimeEvaluationBreakdown(compile_time)),
+            "Shared Monotype Lowering Detail",
+            compile_time.lowering.monotype_ns,
+            measuredSubTimings(&monotype_buf, rows[0..monotype_breakdown_rows]),
         );
-        // The shared program's Monotype sub-phases, as the runtime program's
-        // breakdown shows them.
-        if (compile_time.lowering.monotype_ns != 0) {
-            var monotype_buf: [monotype_breakdown_rows]progress.SubTiming = undefined;
-            const rows = postCheckLoweringBreakdown(compile_time.lowering);
-            reporter.recordCompletedWithBreakdown(
-                "Shared Monotype Lowering Detail",
-                compile_time.lowering.monotype_ns,
-                .{ .min = compile_time.mem_min, .max = compile_time.mem_max },
-                measuredSubTimings(&monotype_buf, rows[0..monotype_breakdown_rows]),
-            );
-        }
     }
     if (timing.program_finalization_ns != 0) recordCompileTimeDetail(reporter, timing.program_finalization_ns, compile_time);
     if (compile_time.roots_declared != 0 or compile_time.roots_completed_directly != 0) {
@@ -20536,7 +20668,7 @@ fn recordPublicationDetail(reporter: *progress.Reporter, work: compile.package.C
     }
     var buf: [PublicationTiming.step_count]progress.SubTiming = undefined;
     const measured = measuredSubTimings(&buf, &steps);
-    if (measured.len != 0) reporter.recordCompletedWithBreakdown("Checked Publication Detail", work.publication_ns, .{}, measured);
+    if (measured.len != 0) reporter.recordCompletedWithBreakdown("Checked Publication Detail", work.publication_ns, measured);
 }
 
 fn publicationStepLabel(step: check.CheckedArtifact.PublicationTiming.Step) []const u8 {
@@ -20625,7 +20757,7 @@ fn recordCompileTimeDetail(reporter: *progress.Reporter, total_ns: u64, snapshot
     }
     var buf: [CtfeTiming.step_count]progress.SubTiming = undefined;
     const measured = measuredSubTimings(&buf, &steps);
-    if (measured.len != 0) reporter.recordCompletedWithBreakdown("Compile-Time Eval Detail", total_ns, .{}, measured);
+    if (measured.len != 0) reporter.recordCompletedWithBreakdown("Compile-Time Eval Detail", total_ns, measured);
     const kind_count = CtfeTiming.root_kind_count;
     var counters: [CtfeTiming.count_count + kind_count]progress.Counter = undefined;
     inline for (@typeInfo(CtfeTiming.Count).@"enum".field_names, 0..) |name, index| {
@@ -20720,7 +20852,7 @@ test "shared lowering reporting preserves counters for runtime reuse and continu
         reporter.begin("Type Checking");
         var slowest_type_checks: compile.package.SlowestTypeChecks = .{};
         slowest_type_checks.offer("pdf", "KernelFont", 7 * std.time.ns_per_ms);
-        try finishFrontEndPhase(std.testing.allocator, reporting.ReportingConfig.initForTesting(), &reporter, .{
+        const timing = .{
             .tokenize_parse_ns = @as(u64, 0),
             .canonicalize_ns = @as(u64, 0),
             .canonicalize_diagnostics_ns = @as(u64, 0),
@@ -20732,7 +20864,10 @@ test "shared lowering reporting preserves counters for runtime reuse and continu
             .compile_time_evaluation = shared_input,
             .compile_time_counters = shared_input,
             .slowest_type_checks = slowest_type_checks,
-        });
+        };
+        try endCheckingPhase(std.testing.allocator, reporting.ReportingConfig.initForTesting(), &reporter, timing);
+        reporter.begin(checked_program_phase_name);
+        endCheckedProgramPhase(&reporter, timing);
         var runtime = lir.CheckedPipeline.Timing.init(std.testing.io);
         if (case.runtime_continuation) runtime.addSnapshot(.{
             // Recorded counters must survive even when a duration is zero.
@@ -21143,9 +21278,9 @@ fn drainedReportsCarryError(drained: []const BuildEnv.DrainedModuleReports) bool
 
 test "a check failure is carried only by a report of error severity" {
     const gpa = std.testing.allocator;
-    var warnings = [_]reporting.Report{try reporting.Report.init(gpa, "Unused Value", "unused", .warning)};
+    var warnings = [_]reporting.Report{try reporting.Report.init(gpa, "Unused Value", "unused", .warning, .source)};
     defer warnings[0].deinit();
-    var errors = [_]reporting.Report{try reporting.Report.init(gpa, "Type Mismatch", "mismatch", .runtime_error)};
+    var errors = [_]reporting.Report{try reporting.Report.init(gpa, "Type Mismatch", "mismatch", .runtime_error, .source)};
     defer errors[0].deinit();
     try std.testing.expect(!drainedReportsCarryError(&.{}));
     try std.testing.expect(!drainedReportsCarryError(&.{.{ .abs_path = "App.roc", .reports = &warnings }}));
@@ -21158,6 +21293,7 @@ test "a check failure is carried only by a report of error severity" {
 /// Resolving dependencies can download packages, so it is reported as its own
 /// phase rather than as part of Type Checking.
 fn buildForCheckWithOptionalMain(
+    ctx: *CliCtx,
     build_env: *BuildEnv,
     filepath: []const u8,
     main_filepath: ?[]const u8,
@@ -21168,11 +21304,8 @@ fn buildForCheckWithOptionalMain(
         if (reporter) |r| r.end();
         return err;
     };
-    if (reporter) |r| {
-        r.end();
-        r.begin("Type Checking");
-    }
-    try build_env.compileDiscovered();
+    if (reporter) |r| r.end();
+    try compileDiscoveredInPhases(ctx.arena, ctx.reportConfig(.stderr), build_env, reporter);
 }
 
 /// Check a Roc file using BuildEnv and preserve the BuildEnv for further processing
@@ -21213,7 +21346,7 @@ fn checkFileWithBuildEnvPreserved(
     errdefer build_env.deinit();
     applySyntheticDefaultAppMapping(&build_env, synthetic_default_app);
 
-    buildForCheckWithOptionalMain(&build_env, filepath, main_filepath, reporter) catch |err| {
+    buildForCheckWithOptionalMain(ctx, &build_env, filepath, main_filepath, reporter) catch |err| {
         const drained = try drainReportedCheckFailure(&build_env, err);
         return CheckResultWithBuildEnv{
             .check_result = try collectCheckResult(ctx, &build_env, drained, true),
@@ -21265,7 +21398,7 @@ fn checkFileWithBuildEnv(
     defer build_env.deinit();
     applySyntheticDefaultAppMapping(&build_env, synthetic_default_app);
 
-    buildForCheckWithOptionalMain(&build_env, filepath, main_filepath, reporter) catch |err| {
+    buildForCheckWithOptionalMain(ctx, &build_env, filepath, main_filepath, reporter) catch |err| {
         const drained = try drainReportedCheckFailure(&build_env, err);
         return collectCheckResult(ctx, &build_env, drained, false);
     };
@@ -21546,12 +21679,6 @@ fn rocCheck(ctx: *CliCtx, args_in: cli_args.CheckArgs, arg0: []const u8) RocChec
             };
             defer default_result.deinit(ctx.gpa);
             const check_result = &default_result.result_with_env.check_result;
-
-            if (builtin.target.cpu.arch == .wasm32) {
-                reporter.end();
-            } else {
-                try finishCheckFrontEndPhase(ctx.arena, ctx.reportConfig(.stderr), &reporter, check_result);
-            }
             reporter.finish();
 
             try writeDefaultAppCheckWatchInputs(ctx, file_path, &default_result);
@@ -21580,12 +21707,6 @@ fn rocCheck(ctx: *CliCtx, args_in: cli_args.CheckArgs, arg0: []const u8) RocChec
         };
         defer result_with_env.deinit(ctx.gpa);
         const check_result = &result_with_env.check_result;
-
-        if (builtin.target.cpu.arch == .wasm32) {
-            reporter.end();
-        } else {
-            try finishCheckFrontEndPhase(ctx.arena, ctx.reportConfig(.stderr), &reporter, check_result);
-        }
         reporter.finish();
 
         try writeWatchInputsFile(ctx, file_path, &result_with_env.build_env, extra_paths);
@@ -21618,12 +21739,6 @@ fn rocCheck(ctx: *CliCtx, args_in: cli_args.CheckArgs, arg0: []const u8) RocChec
             return handleProcessFileError(err, stderr, args.path);
         };
     defer check_result.deinit(ctx.gpa);
-
-    if (builtin.target.cpu.arch == .wasm32) {
-        reporter.end();
-    } else {
-        try finishCheckFrontEndPhase(ctx.arena, ctx.reportConfig(.stderr), &reporter, &check_result);
-    }
     reporter.finish();
 
     return finishRocCheck(ctx, args, stdout, stderr, timer_start_ns, &check_result);
@@ -21912,20 +22027,91 @@ fn rocBump(ctx: *CliCtx, args_in: cli_args.BumpArgs) CliMainError!void {
         .roc_ctx = ctx.coreCtx(),
     };
 
-    var old_result = try bumpCheckSide(ctx, old_path, null, cache_config, args, "old");
-    defer old_result.deinit(ctx.gpa);
-    var new_result = try bumpCheckSide(ctx, args.path, args.root_source_url, cache_config, args, "new");
+    // The new package is checked first, and every problem in it fails the
+    // command, whatever happens with the old package.
+    var new_result = try bumpCheckSide(ctx, args.path, args.root_source_url, cache_config, args, .new);
     defer new_result.deinit(ctx.gpa);
-
-    var old_api = try bumpExtractApi(ctx, &old_result.build_env, "old");
-    defer old_api.deinit();
     var new_api = try bumpExtractApi(ctx, &new_result.build_env, "new");
     defer new_api.deinit();
 
-    var result = try bump.diff.diff(ctx.gpa, &old_api, &new_api);
-    defer result.deinit();
+    var old_result = try bumpCheckSide(ctx, old_path, null, cache_config, args, .old);
+    defer old_result.deinit(ctx.gpa);
 
     stdout.print("Comparing {s} (old, {f}) with {s} (new)...\n", .{ try ctx.displayPath(args.old), old_version_value, try ctx.displayPath(args.path) }) catch {};
+
+    const magnitude: bump.diff.Magnitude = if (old_result.check_result.error_count > 0) blk: {
+        // bumpCheckSide returns an old package with errors only when every
+        // error is a rejection of its source text. Its API cannot be
+        // compared, so compatibility is unknown and only a major bump is safe.
+        try bumpRequireOldPackage(ctx, &old_result.build_env);
+        stdout.print(
+            "\nThe old package does not compile with this compiler, so its public API could\n" ++
+                "not be compared with the new one. Whether the new version is compatible is\n" ++
+                "unknown, so roc bump requires a MAJOR bump to be safe. The errors above may\n" ++
+                "come from language changes since the old release or from problems that were\n" ++
+                "already in it; roc bump cannot tell which.\n",
+            .{},
+        ) catch {};
+        break :blk .major;
+    } else try bumpPrintApiDiff(ctx, &old_result.build_env, &new_api);
+
+    const next = bump.diff.nextVersion(old_version_value, magnitude);
+    stdout.print("\nThis is a {s} change.\n", .{magnitude.name()}) catch {};
+    stdout.print("\n{f} -> {f}\n", .{ old_version_value, next }) catch {};
+    if (old_version_value.major == 0) {
+        stdout.print("\n(Pre-1.0.0 versions are 0.X.Y: breaking changes bump X, everything else bumps Y.)\n", .{}) catch {};
+    }
+
+    // With --expect, fail unless the declared version bumps at least as far
+    // as required. Bumping further than required is allowed.
+    if (expect_version) |expected| {
+        const declared = bump.diff.declaredMagnitude(old_version_value, expected) orelse {
+            return ctx.fail(.{ .bump_failed = .{
+                .title = "Insufficient Version Bump",
+                .message = try std.fmt.allocPrint(ctx.arena, "The expected version {f} does not move forward from {f}.", .{ expected, old_version_value }),
+            } });
+        };
+        if (@backingInt(declared) < @backingInt(magnitude)) {
+            return ctx.fail(.{ .bump_failed = .{
+                .title = "Insufficient Version Bump",
+                .message = try std.fmt.allocPrint(
+                    ctx.arena,
+                    "This is a {s} change, so the next version must be at least {f}, but --expect was {f}.",
+                    .{ magnitude.name(), next, expected },
+                ),
+            } });
+        }
+        stdout.print("\n{f} satisfies the required {s} bump.\n", .{ expected, magnitude.name() }) catch {};
+    }
+}
+
+/// Fail unless the old side's root module is a package or platform. An old
+/// side whose header could not be read has no root package, and its syntax
+/// errors are the rejection that requires a major bump.
+fn bumpRequireOldPackage(ctx: *CliCtx, build_env: *compile.BuildEnv) CliMainError!void {
+    const root_name = build_env.discovered_pkg_name orelse return;
+    const root_pkg = build_env.packages.getPtr(root_name) orelse return;
+    if (root_pkg.kind != .package and root_pkg.kind != .platform) {
+        return ctx.fail(.{ .bump_failed = .{
+            .title = "Not A Package",
+            .message = try std.fmt.allocPrint(
+                ctx.arena,
+                "roc bump compares package APIs, but the old module ({s}) has neither a package nor a platform header.",
+                .{try ctx.displayPath(root_pkg.root_file)},
+            ),
+        } });
+    }
+}
+
+/// Print the changes between the old package's public API and `new_api`, and
+/// return the bump they require.
+fn bumpPrintApiDiff(ctx: *CliCtx, old_build_env: *compile.BuildEnv, new_api: *const bump.PackageApi) CliMainError!bump.diff.Magnitude {
+    const stdout = ctx.io.stdout();
+    var old_api = try bumpExtractApi(ctx, old_build_env, "old");
+    defer old_api.deinit();
+
+    var result = try bump.diff.diff(ctx.gpa, &old_api, new_api);
+    defer result.deinit();
 
     if (result.changes.len == 0) {
         stdout.print("\nNo API changes detected.\n", .{}) catch {};
@@ -21957,45 +22143,27 @@ fn rocBump(ctx: *CliCtx, args_in: cli_args.BumpArgs) CliMainError!void {
         }
     }
 
-    const next = bump.diff.nextVersion(old_version_value, result.magnitude);
-    stdout.print("\nThis is a {s} change.\n", .{result.magnitude.name()}) catch {};
-    stdout.print("\n{f} -> {f}\n", .{ old_version_value, next }) catch {};
-    if (old_version_value.major == 0) {
-        stdout.print("\n(Pre-1.0.0 versions are 0.X.Y: breaking changes bump X, everything else bumps Y.)\n", .{}) catch {};
-    }
-
-    // With --expect, fail unless the declared version bumps at least as far
-    // as the API diff requires. Bumping further than required is allowed.
-    if (expect_version) |expected| {
-        const declared = bump.diff.declaredMagnitude(old_version_value, expected) orelse {
-            return ctx.fail(.{ .bump_failed = .{
-                .title = "Insufficient Version Bump",
-                .message = try std.fmt.allocPrint(ctx.arena, "The expected version {f} does not move forward from {f}.", .{ expected, old_version_value }),
-            } });
-        };
-        if (@backingInt(declared) < @backingInt(result.magnitude)) {
-            return ctx.fail(.{ .bump_failed = .{
-                .title = "Insufficient Version Bump",
-                .message = try std.fmt.allocPrint(
-                    ctx.arena,
-                    "This is a {s} change, so the next version must be at least {f}, but --expect was {f}.",
-                    .{ result.magnitude.name(), next, expected },
-                ),
-            } });
-        }
-        stdout.print("\n{f} satisfies the required {s} bump.\n", .{ expected, result.magnitude.name() }) catch {};
-    }
+    return result.magnitude;
 }
+
+/// Which package of a bump comparison is being checked.
+const BumpSide = enum {
+    old,
+    new,
+};
 
 /// Check one side of a bump comparison, keeping its BuildEnv alive so the
 /// public API can be extracted from the checked artifacts afterwards.
+///
+/// Any error fails the command, except that the old package is returned with
+/// its errors when every one of them is a rejection of its source text.
 fn bumpCheckSide(
     ctx: *CliCtx,
     path: []const u8,
     root_source_url: ?[]const u8,
     cache_config: CacheConfig,
     args: cli_args.BumpArgs,
-    side: []const u8,
+    side: BumpSide,
 ) CliMainError!CheckResultWithBuildEnv {
     const stderr = ctx.io.stderr();
     const report_config = ctx.reportConfig(.stderr);
@@ -22025,24 +22193,45 @@ fn bumpCheckSide(
             reporting.renderReportToTerminal(report, stderr, reporting.ColorUtils.getPaletteForConfig(report_config), report_config) catch {};
         }
     }
-    if (result.check_result.error_count > 0) {
+    if (result.check_result.error_count > 0 and !(side == .old and onlySourceRejections(result.check_result.reports))) {
         return ctx.fail(.{ .bump_failed = .{
             .title = "Package Does Not Compile",
             .message = try std.fmt.allocPrint(
                 ctx.arena,
                 "The {s} package ({s}) does not compile with this compiler. roc bump needs both packages to compile so their public APIs can be compared.",
-                .{ side, path },
+                .{ @tagName(side), try ctx.displayPath(path) },
             ),
         } });
     }
     return result;
 }
 
+/// Whether every error among `reports` is a rejection of source text.
+fn onlySourceRejections(reports: []const DrainedReport) bool {
+    for (reports) |module| {
+        for (module.reports) |report| {
+            if (report.severity.isError() and report.cause != .source) return false;
+        }
+    }
+    return true;
+}
+
 /// Extract a local .tar.zst bundle into the content-addressed package cache
 /// (keyed by the hash in its filename) and return the path to its main.roc.
+///
+/// The cache trusts a hash-named directory holding a main.roc as that
+/// bundle's verified content, so the archive is extracted into a staging
+/// directory and published only once its hash has been verified and its
+/// main.roc found. A rejected archive leaves nothing in the cache.
 fn extractBundleForBump(ctx: *CliCtx, archive_path: []const u8) CliMainError![]const u8 {
     const basename = std.fs.path.basename(archive_path);
     const hash = basename[0 .. basename.len - ".tar.zst".len];
+    if ((try unbundle.validateBase58Hash(hash)) == null) {
+        return ctx.fail(.{ .bump_failed = .{
+            .title = "Cannot Extract Old Bundle",
+            .message = try std.fmt.allocPrint(ctx.arena, "Failed to extract {s}: {s}.", .{ archive_path, @errorName(error.InvalidFilename) }),
+        } });
+    }
 
     const cache_dir_path = compile.build.packagesCacheDir(ctx.coreCtx(), ctx.arena) catch {
         return ctx.fail(.{ .cache_dir_unavailable = .{ .reason = "Could not determine cache directory" } });
@@ -22058,13 +22247,25 @@ fn extractBundleForBump(ctx: *CliCtx, archive_path: []const u8) CliMainError![]c
     };
     if (already_cached) return main_roc_path;
 
-    var output_dir = try std.Io.Dir.cwd().createDirPathOpen(ctx.io.std_io, package_dir_path, .{});
-    defer output_dir.close(ctx.io.std_io);
-
     const archive_file = std.Io.Dir.cwd().openFile(ctx.io.std_io, archive_path, .{}) catch {
         return ctx.fail(.{ .file_not_found = .{ .path = archive_path } });
     };
     defer archive_file.close(ctx.io.std_io);
+
+    ensureCompilerCacheDirExists(ctx.io.std_io, cache_dir_path) catch |make_err| {
+        return ctx.fail(.{ .directory_create_failed = .{ .path = cache_dir_path, .err = make_err } });
+    };
+    compile.package_resolution.sweepStalePackageCacheEntries(ctx.coreCtx(), ctx.arena, cache_dir_path);
+    const staging_dir_path = try compile.package_resolution.packageStagingDirPath(ctx.io.std_io, ctx.arena, package_dir_path);
+    var staging_dir = std.Io.Dir.cwd().createDirPathOpen(ctx.io.std_io, staging_dir_path, .{}) catch |make_err| {
+        return ctx.fail(.{ .directory_create_failed = .{ .path = staging_dir_path, .err = make_err } });
+    };
+    var staging_dir_open = true;
+    var published = false;
+    defer {
+        if (staging_dir_open) staging_dir.close(ctx.io.std_io);
+        if (!published) std.Io.Dir.cwd().deleteTree(ctx.io.std_io, staging_dir_path) catch {};
+    }
 
     var error_ctx: unbundle.ErrorContext = undefined;
     var archive_reader_buffer: [4096]u8 = undefined;
@@ -22072,23 +22273,38 @@ fn extractBundleForBump(ctx: *CliCtx, archive_path: []const u8) CliMainError![]c
     unbundle.unbundleFiles(
         ctx.gpa,
         &archive_reader.interface,
-        output_dir,
+        staging_dir,
         ctx.io.std_io,
         basename,
         &error_ctx,
+        .{ .max_expanded_bytes = base.max_bundle_expanded_bytes },
     ) catch |err| {
         return ctx.fail(.{ .bump_failed = .{
             .title = "Cannot Extract Old Bundle",
             .message = try std.fmt.allocPrint(ctx.arena, "Failed to extract {s}: {s}.", .{ archive_path, @errorName(err) }),
         } });
     };
+    staging_dir.close(ctx.io.std_io);
+    staging_dir_open = false;
 
-    std.Io.Dir.cwd().access(ctx.io.std_io, main_roc_path, .{}) catch {
+    const staged_main_roc_path = try std.fs.path.join(ctx.arena, &.{ staging_dir_path, "main.roc" });
+    std.Io.Dir.cwd().access(ctx.io.std_io, staged_main_roc_path, .{}) catch {
         return ctx.fail(.{ .bump_failed = .{
             .title = "Cannot Extract Old Bundle",
             .message = try std.fmt.allocPrint(ctx.arena, "The bundle {s} does not contain a main.roc at its root.", .{archive_path}),
         } });
     };
+
+    // Whether this process or a concurrent one fills the slot, its content is
+    // this bundle's, so either way main_roc_path is ready.
+    _ = compile.package_resolution.publishStagedPackage(ctx.coreCtx(), ctx.arena, staging_dir_path, package_dir_path, main_roc_path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // The CLI's CoreCtx renames through `std.Io.Dir`, whose errors it
+        // passes through unchanged.
+        error.IoError => base.invariant("CLI CoreCtx rename reported a non-std error", .{}),
+        else => |rename_err| return ctx.fail(.{ .directory_create_failed = .{ .path = package_dir_path, .err = rename_err } }),
+    };
+    published = true;
     return main_roc_path;
 }
 

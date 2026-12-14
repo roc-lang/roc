@@ -9,7 +9,7 @@ name: Perf build
 # Builds the release roc binaries that ci_perf.yml compares: the base (the PR
 # merge commit's first parent) for Linux, macOS and Windows, and the head (the
 # merge commit) for macOS and Windows. The Linux head binary comes from
-# `bsd-build-hello-world` in ci_manager.yml, which runs alongside this.
+# `bsd-build-all-syntax` in ci_manager.yml, which runs alongside this.
 #
 # Everything builds on Linux, the macOS and Windows binaries by
 # cross-compiling, so the scarce runners only benchmark.

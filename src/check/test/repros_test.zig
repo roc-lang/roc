@@ -303,7 +303,7 @@ test "check - repro - issue 10365 - erroneous captured lambda poisons closure ow
     var test_env = try TestEnv.init("Test", src);
     defer test_env.deinit();
 
-    try test_env.assertOneTypeError("Type Mismatch");
+    try test_env.assertOneTypeError("Effectful Function Annotated As Pure");
 
     var raw_node_idx: u32 = 0;
     while (raw_node_idx < test_env.checker.cir.store.nodes.len()) : (raw_node_idx += 1) {
@@ -1606,7 +1606,7 @@ test "check - repro - issue 11940 - pure annotation rejects effectful for_each h
     var test_env = try TestEnv.init("Test", src);
     defer test_env.deinit();
 
-    try test_env.assertOneTypeError("Type Mismatch");
+    try test_env.assertOneTypeError("Effectful Function Annotated As Pure");
 }
 
 test "check - issue 11940 - effectful annotation accepts for_each helper" {
@@ -1687,7 +1687,7 @@ test "check - issue 11940 - imported deferred method helper rejects a pure annot
     , "Helper", &helper);
     defer test_env.deinit();
     try test_env.assertCanErrors(&.{});
-    try test_env.assertOneTypeError("Type Mismatch");
+    try test_env.assertOneTypeError("Effectful Function Annotated As Pure");
 }
 
 test "check - issue 11940 - creating an effectful callback leaves its enclosing function pure" {
@@ -2317,4 +2317,22 @@ test "check - repro - a top-level type variable first written in a dropped annot
         defer env.deinit();
         try env.assertDefTypeOptions("m", case.expected, .{ .allow_type_errors = false, .allow_can_errors = true });
     }
+}
+
+test "check - repro - rejecting an effectful top-level value leaves shared concrete types intact" {
+    var env = try TestEnv.init("T100",
+        \\T100 := [A].{
+        \\    f! : { r0 : U64 } => Bool
+        \\    f! = |{ r0: _ }| False
+        \\}
+        \\
+        \\xs : List(Bool)
+        \\xs = []
+        \\
+        \\bad = T100.f!({ r0: 0.U64 })
+    );
+    defer env.deinit();
+
+    try env.assertTypeErrorTitles(&.{"Effectful Top Level Value"});
+    try env.assertDefTypeOptions("xs", "List(Bool)", .{ .allow_type_errors = true });
 }

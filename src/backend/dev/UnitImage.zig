@@ -35,6 +35,10 @@
 //! This file depends on `std` alone, so Roc's build graph can convert the
 //! support objects with it.
 const std = @import("std");
+/// Whether reading an image checks that this compiler wrote it: Debug builds
+/// only, as `base.checks_cache_contents` says (design.md "Cache storage").
+/// This file depends on `std` alone, so it states the same rule itself.
+const checks_contents = @import("builtin").mode == .debug;
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
@@ -376,7 +380,8 @@ const Header = extern struct {
 /// The alignment an image's bytes need in memory for `View`.
 pub const alignment: std.mem.Alignment = .@"16";
 
-/// Why bytes are not an image this compiler wrote.
+/// Why bytes are not an image this compiler wrote, which only Debug builds
+/// check.
 pub const ReadError = error{InvalidImage};
 
 /// Read access to an encoded image, borrowing its bytes.
@@ -384,7 +389,14 @@ pub const View = struct {
     bytes: []align(alignment.toByteUnits()) const u8,
     header: Header,
 
+    /// View `bytes`, which only this compiler writes. Debug builds check
+    /// that they are an image it wrote (design.md "Cache storage").
     pub fn init(bytes: []align(alignment.toByteUnits()) const u8) ReadError!View {
+        if (checks_contents) try check(bytes);
+        return .{ .bytes = bytes, .header = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]) };
+    }
+
+    fn check(bytes: []align(alignment.toByteUnits()) const u8) ReadError!void {
         if (bytes.len < @sizeOf(Header)) return error.InvalidImage;
         const header = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]);
         if (!std.mem.eql(u8, &header.magic, &magic)) return error.InvalidImage;
@@ -402,20 +414,26 @@ pub const View = struct {
         try checkRange(bytes.len, header.debug_abbrev_offset, header.debug_abbrev_size, 1);
         try checkRange(bytes.len, header.pdata_offset, header.pdata_size, 1);
         try checkRange(bytes.len, header.xdata_offset, header.xdata_size, 1);
+        const total_atoms = std.math.add(u32, header.atom_count, header.data_atom_count) catch return error.InvalidImage;
+        const edge_starts_count = std.math.add(u32, total_atoms, 1) catch return error.InvalidImage;
+        const ref_starts_count = std.math.add(u32, header.atom_count, 1) catch return error.InvalidImage;
         try checkRange(bytes.len, header.atoms_offset, header.atom_count, @sizeOf(u32));
         try checkRange(bytes.len, header.symbol_atoms_offset, header.symbol_count, @sizeOf(u32));
         try checkRange(bytes.len, header.data_atoms_offset, header.data_atom_count, @sizeOf(u32));
-        try checkRange(bytes.len, header.edge_starts_offset, header.atom_count + header.data_atom_count + 1, @sizeOf(u32));
+        try checkRange(bytes.len, header.edge_starts_offset, edge_starts_count, @sizeOf(u32));
         try checkRange(bytes.len, header.edges_offset, header.edge_count, @sizeOf(u32));
         try checkRange(bytes.len, header.roots_offset, header.root_count, @sizeOf(u32));
-        try checkRange(bytes.len, header.ref_starts_offset, header.atom_count + 1, @sizeOf(u32));
+        try checkRange(bytes.len, header.ref_starts_offset, ref_starts_count, @sizeOf(u32));
         try checkRange(bytes.len, header.refs_offset, header.ref_count, @sizeOf(Ref));
         if (header.atom_count == 0 or header.data_atom_count == 0) return error.InvalidImage;
         if (header.text_size > header.block_size or header.import_site_count > header.site_count) return error.InvalidImage;
         if (header.strings_size == 0 or bytes[header.strings_offset + header.strings_size - 1] != 0) return error.InvalidImage;
         if (header.block_offset % page_size != 0 or header.symbols_offset % 8 != 0 or header.exports_offset % 8 != 0 or
-            header.imports_offset % 8 != 0 or header.sites_offset % 8 != 0) return error.InvalidImage;
-        return .{ .bytes = bytes, .header = header };
+            header.imports_offset % 8 != 0 or header.sites_offset % 8 != 0 or
+            header.atoms_offset % @alignOf(u32) != 0 or header.symbol_atoms_offset % @alignOf(OptionalAtom) != 0 or
+            header.data_atoms_offset % @alignOf(u32) != 0 or header.edge_starts_offset % @alignOf(u32) != 0 or
+            header.edges_offset % @alignOf(u32) != 0 or header.roots_offset % @alignOf(u32) != 0 or
+            header.ref_starts_offset % @alignOf(u32) != 0 or header.refs_offset % @alignOf(Ref) != 0) return error.InvalidImage;
     }
 
     pub fn block(self: View) []const u8 {
@@ -3759,7 +3777,8 @@ test "objects link to each other inside one image, strong over weak" {
     try std.testing.expectEqual(@as(usize, 3), view.exports().len);
 }
 
-test "a corrupt image is rejected" {
+test "Debug builds reject a corrupt image" {
+    if (!checks_contents) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var text: [4]u8 = @splat(0xc3);
     const object = try TestObject.encode(allocator, &.{

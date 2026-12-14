@@ -1,6 +1,6 @@
 //! A fast dev link: `roc build --opt=dev --specialize=no` of an executable
-//! for any 64-bit x86 or ARM target (ELF for Linux and the BSDs, Mach-O,
-//! COFF), linked by copying the
+//! for any 64-bit x86 or ARM target but OpenBSD (ELF for Linux, FreeBSD
+//! and NetBSD, Mach-O, COFF), linked by copying the
 //! pre-linked host (`host_prelink.zig`, `macho/HostPrelink.zig`,
 //! `coff/HostPrelink.zig`) and patching the program's unit images in after
 //! it (`patch_link.zig`, `macho/PatchLink.zig`, `coff/PatchLink.zig`)
@@ -17,6 +17,7 @@
 //! has them. On a miss the link step prelinks the host with LLD, files it,
 //! and writes it into the output.
 const std = @import("std");
+const base = @import("base");
 const compile = @import("compile");
 const linker = @import("linker.zig");
 const host_prelink = @import("host_prelink.zig");
@@ -213,21 +214,29 @@ pub const HostJob = struct {
             self.outcome = .miss;
             return;
         };
-        // A record this compiler did not write is a miss. The host's bytes
-        // the output begins with: an ELF record holds the host after its
-        // header page, a Mach-O record's host leads up to its signature, a
-        // COFF record's up to its symbol table.
-        const host_start: ?HostStart = switch (self.spec.format) {
-            .elf => if (host_prelink.View.init(mapping)) |view| .{ .offset = host_prelink.host_offset, .bytes = view.host() } else |_| null,
-            .macho => if (HostPrelink.View.init(mapping)) |view| .{ .offset = 0, .bytes = view.segments() } else |_| null,
-            .coff => if (CoffHostPrelink.View.init(mapping)) |view| .{ .offset = 0, .bytes = view.sections() } else |_| null,
+        // A record that is not the length it records is a miss. The key
+        // names the target and the record format, so the entry is a record
+        // of this format; only Debug builds check that (design.md "Cache
+        // storage"). The host's bytes the output begins with: an ELF
+        // record holds the host after its header page, a Mach-O record's
+        // host leads up to its signature, a COFF record's up to its symbol
+        // table.
+        const length_matches = switch (self.spec.format) {
+            .elf => host_prelink.View.lengthMatches(mapping),
+            .macho => HostPrelink.View.lengthMatches(mapping),
+            .coff => CoffHostPrelink.View.lengthMatches(mapping),
         };
-        const host_bytes = host_start orelse {
+        if (!length_matches) {
             link_output.unmapReadOnly(mapping);
-            manager.rejectEntry(.checked, .prelinked_host, self.key, host_scope, artifact.stamp(), "it is not a prelinked host record", .{});
+            manager.rejectEntry(.checked, .prelinked_host, self.key, host_scope, artifact.stamp(), "the length it records is not its length of {d} bytes", .{mapping.len});
             artifact.deinit();
             self.outcome = .miss;
             return;
+        }
+        const host_bytes: HostStart = switch (self.spec.format) {
+            .elf => .{ .offset = host_prelink.host_offset, .bytes = (host_prelink.View.init(mapping) catch notRecord()).host() },
+            .macho => .{ .offset = 0, .bytes = (HostPrelink.View.init(mapping) catch notRecord()).segments() },
+            .coff => .{ .offset = 0, .bytes = (CoffHostPrelink.View.init(mapping) catch notRecord()).sections() },
         };
         self.lookup_ns = elapsed(self.std_io, lookup_started);
         const copy_started = now(self.std_io);
@@ -241,6 +250,10 @@ pub const HostJob = struct {
         self.outcome = .{ .hit = .{ .artifact = artifact, .mapping = mapping } };
     }
 };
+
+fn notRecord() noreturn {
+    base.invariant("a prelinked host cache entry is not a record this compiler wrote", .{});
+}
 
 /// The host's bytes a record holds, where the output begins.
 const HostStart = struct { offset: u64, bytes: []const u8 };

@@ -1183,9 +1183,13 @@ const BodyWorkTimingScope = struct {
     previous: ?BodyWorkTimingPhase = null,
     changed: bool = false,
 
-    fn begin(timing: ?*Timing, phase: BodyWorkTimingPhase) BodyWorkTimingScope {
+    inline fn begin(timing: ?*Timing, phase: BodyWorkTimingPhase) BodyWorkTimingScope {
         const active = timing orelse return .{};
         if (!active.body_work_timing_enabled) return .{};
+        return beginEnabled(active, phase);
+    }
+
+    fn beginEnabled(active: *Timing, phase: BodyWorkTimingPhase) BodyWorkTimingScope {
         if (active.active_procedure_phase != .body_lowering) return .{};
         const previous = active.active_body_work_phase;
         if (previous == phase) return .{};
@@ -1193,8 +1197,12 @@ const BodyWorkTimingScope = struct {
         return .{ .timing = active, .previous = previous, .changed = true };
     }
 
-    fn end(self: *BodyWorkTimingScope) void {
+    inline fn end(self: *BodyWorkTimingScope) void {
         if (!self.changed) return;
+        self.endEnabled();
+    }
+
+    fn endEnabled(self: *BodyWorkTimingScope) void {
         const timing = self.timing.?;
         timing.switchBodyWorkPhase(self.previous);
         self.timing = null;
@@ -1475,6 +1483,316 @@ const ModuleViewData = struct {
     /// This module's dense id among the lowering input's modules, seeded
     /// once with the program's module tables.
     lowering_module: ?Common.LoweringModuleId = null,
+    /// Pre-indexed `.local_proc` entries from `method_registry`, built once per
+    /// module in `seedProgramModuleTables` and shared read-only across workers.
+    local_proc_methods: LocalProcMethodIndex = .empty,
+    /// Direct-indexed lookup tables for `resolved_refs` (expression -> ref id
+    /// and call expression -> direct target index), built once per module in
+    /// `seedProgramModuleTables` and shared read-only across workers.
+    resolved_ref_index: ModuleExprTable = .empty,
+};
+
+/// O(1) per-module direct-indexed lookup tables over `ResolvedValueTable`,
+/// `StaticDispatchPlanTable`, and `row_coerced_results`, replacing repeated
+/// binary searches on every expression, lookup, call, and dispatch site.
+const ModuleExprTable = struct {
+    const none_sentinel: u32 = std.math.maxInt(u32);
+
+    ref_by_expr: []const u32 = &.{},
+    call_target_by_expr: []const u32 = &.{},
+    site_evidence_by_expr: []const u32 = &.{},
+    dispatch_plan_by_node: []const u32 = &.{},
+    row_coercion_by_expr: []const u32 = &.{},
+
+    const empty: ModuleExprTable = .{};
+
+    fn build(
+        allocator: Allocator,
+        resolved_refs: *const checked.ResolvedValueTable,
+        static_dispatch_plans: *const static_dispatch.StaticDispatchPlanTable,
+        module_env: *const can.ModuleEnv,
+        bodies: checked.CheckedBodies,
+    ) Allocator.Error!ModuleExprTable {
+        const records = resolved_refs.records.items();
+        const ref_buf: []u32 = if (records.len != 0) blk: {
+            const max_expr = @backingInt(records[records.len - 1].expr);
+            const buf = try allocator.alloc(u32, max_expr + 1);
+            @memset(buf, none_sentinel);
+            for (records, 0..) |record, i| {
+                const raw = @backingInt(record.expr);
+                if (i > 0) std.debug.assert(@backingInt(records[i - 1].expr) < raw);
+                buf[raw] = @intCast(i);
+            }
+            break :blk buf;
+        } else &.{};
+        errdefer if (ref_buf.len != 0) allocator.free(ref_buf);
+
+        const targets = resolved_refs.call_direct_targets.items();
+        const target_buf: []u32 = if (targets.len != 0) blk: {
+            const max_call = @backingInt(targets[targets.len - 1].call);
+            const buf = try allocator.alloc(u32, max_call + 1);
+            @memset(buf, none_sentinel);
+            for (targets, 0..) |entry, i| {
+                const raw = @backingInt(entry.call);
+                if (i > 0) std.debug.assert(@backingInt(targets[i - 1].call) < raw);
+                buf[raw] = @intCast(i);
+            }
+            break :blk buf;
+        } else &.{};
+        errdefer if (target_buf.len != 0) allocator.free(target_buf);
+
+        const site_entries = static_dispatch_plans.site_evidence.items();
+        const site_buf: []u32 = if (site_entries.len != 0) blk: {
+            const max_site = site_entries[site_entries.len - 1].key;
+            const buf = try allocator.alloc(u32, max_site + 1);
+            @memset(buf, none_sentinel);
+            for (site_entries, 0..) |entry, i| {
+                const raw = entry.key;
+                if (i > 0) std.debug.assert(site_entries[i - 1].key < raw);
+                buf[raw] = @intCast(i);
+            }
+            break :blk buf;
+        } else &.{};
+        errdefer if (site_buf.len != 0) allocator.free(site_buf);
+
+        const plan_nodes = static_dispatch_plans.by_node.items();
+        const plan_buf: []u32 = if (plan_nodes.len != 0) blk: {
+            const max_node = plan_nodes[plan_nodes.len - 1].key;
+            const buf = try allocator.alloc(u32, max_node + 1);
+            @memset(buf, none_sentinel);
+            for (plan_nodes, 0..) |entry, i| {
+                const raw = entry.key;
+                if (i > 0) std.debug.assert(plan_nodes[i - 1].key < raw);
+                buf[raw] = entry.val;
+            }
+            break :blk buf;
+        } else &.{};
+        errdefer if (plan_buf.len != 0) allocator.free(plan_buf);
+
+        const coercions = module_env.row_coerced_results.items();
+        const coercion_buf: []u32 = if (coercions.len != 0) blk: {
+            const max_node = coercions[coercions.len - 1].node_idx;
+            const buf = try allocator.alloc(u32, max_node + 1);
+            @memset(buf, none_sentinel);
+            for (coercions, 0..) |entry, i| {
+                const raw = entry.node_idx;
+                if (i > 0) std.debug.assert(coercions[i - 1].node_idx < raw);
+                const wide = bodies.rowCoercion(@fromBackingInt(raw)).?;
+                std.debug.assert(@backingInt(wide) != none_sentinel);
+                buf[raw] = @backingInt(wide);
+            }
+            break :blk buf;
+        } else &.{};
+
+        return .{
+            .ref_by_expr = ref_buf,
+            .call_target_by_expr = target_buf,
+            .site_evidence_by_expr = site_buf,
+            .dispatch_plan_by_node = plan_buf,
+            .row_coercion_by_expr = coercion_buf,
+        };
+    }
+
+    fn deinit(self: *ModuleExprTable, allocator: Allocator) void {
+        if (self.ref_by_expr.len != 0) allocator.free(self.ref_by_expr);
+        if (self.call_target_by_expr.len != 0) allocator.free(self.call_target_by_expr);
+        if (self.site_evidence_by_expr.len != 0) allocator.free(self.site_evidence_by_expr);
+        if (self.dispatch_plan_by_node.len != 0) allocator.free(self.dispatch_plan_by_node);
+        if (self.row_coercion_by_expr.len != 0) allocator.free(self.row_coercion_by_expr);
+        self.* = .empty;
+    }
+
+    inline fn resolvedRef(self: ModuleExprTable, expr: CIR.Expr.Idx) ?checked.ResolvedValueRefId {
+        const raw = @backingInt(expr);
+        if (raw >= self.ref_by_expr.len) return null;
+        const idx = self.ref_by_expr[raw];
+        if (idx == none_sentinel) return null;
+        return @fromBackingInt(@intCast(idx));
+    }
+
+    inline fn callDirectTarget(
+        self: ModuleExprTable,
+        table: *const checked.ResolvedValueTable,
+        call: CIR.Expr.Idx,
+    ) ?checked.ResolvedValueId {
+        const raw = @backingInt(call);
+        if (raw >= self.call_target_by_expr.len) return null;
+        const idx = self.call_target_by_expr[raw];
+        if (idx == none_sentinel) return null;
+        return table.call_direct_targets.items()[idx].target;
+    }
+
+    inline fn siteEvidenceEntry(
+        self: ModuleExprTable,
+        table: *const static_dispatch.StaticDispatchPlanTable,
+        expr: CIR.Expr.Idx,
+    ) ?static_dispatch.SiteEvidenceEntry {
+        const raw = @backingInt(expr);
+        if (raw >= self.site_evidence_by_expr.len) return null;
+        const idx = self.site_evidence_by_expr[raw];
+        if (idx == none_sentinel) return null;
+        return table.site_evidence.items()[idx];
+    }
+
+    inline fn siteSubstitution(
+        self: ModuleExprTable,
+        table: *const static_dispatch.StaticDispatchPlanTable,
+        expr: CIR.Expr.Idx,
+    ) ?[]const checked.CheckedTypeId {
+        const found = self.siteEvidenceEntry(table, expr) orelse return null;
+        return table.site_substitutions.items()[found.subst_start .. found.subst_start + found.subst_len];
+    }
+
+    inline fn dispatchPlan(self: ModuleExprTable, raw_node: u32) ?static_dispatch.StaticDispatchPlanId {
+        if (raw_node >= self.dispatch_plan_by_node.len) return null;
+        const val = self.dispatch_plan_by_node[raw_node];
+        if (val == none_sentinel) return null;
+        return @fromBackingInt(@intCast(val));
+    }
+
+    inline fn rowCoercion(self: ModuleExprTable, expr: CIR.Expr.Idx) ?checked.CheckedTypeId {
+        const raw = @backingInt(expr);
+        if (raw >= self.row_coercion_by_expr.len) return null;
+        const val = self.row_coercion_by_expr[raw];
+        if (val == none_sentinel) return null;
+        return @fromBackingInt(val);
+    }
+};
+
+/// Compact per-module index of `.local_proc` method targets from
+/// `method_registry`, avoiding linear scans of the full method registry on
+/// every block statement and closure capture.
+const LocalProcMethodIndex = struct {
+    /// All `.local_proc` entries from `method_registry`, sorted by
+    /// `(context_anchor, order)` so anchor lookups are O(log K) and preserve
+    /// original registry order.
+    by_anchor: []const AnchorEntry = &.{},
+    /// Sorted, deduplicated binders of `.local_proc` entries whose
+    /// `target.module_idx` matches this module's `module_idx`.
+    own_binders: []const BinderId = &.{},
+
+    const empty: LocalProcMethodIndex = .{};
+
+    const AnchorEntry = struct {
+        context_anchor: CIR.Statement.Idx,
+        order: u32,
+        binder: BinderId,
+        expr: CIR.Expr.Idx,
+
+        fn lessThan(_: void, a: AnchorEntry, b: AnchorEntry) bool {
+            const a_anchor = @backingInt(a.context_anchor);
+            const b_anchor = @backingInt(b.context_anchor);
+            if (a_anchor != b_anchor) return a_anchor < b_anchor;
+            return a.order < b.order;
+        }
+    };
+
+    fn build(
+        allocator: Allocator,
+        method_registry: *const static_dispatch.MethodRegistry,
+        own_module_idx: u32,
+    ) Allocator.Error!LocalProcMethodIndex {
+        var anchor_count: usize = 0;
+        var own_count: usize = 0;
+        for (method_registry.entries.items()) |entry| {
+            const target = entry.target orelse continue;
+            switch (target.kind) {
+                .local_proc => {
+                    anchor_count += 1;
+                    if (target.module_idx == own_module_idx) own_count += 1;
+                },
+                .procedure, .structural, .callable_binding => {},
+            }
+        }
+        if (anchor_count == 0) return .empty;
+
+        const by_anchor = try allocator.alloc(AnchorEntry, anchor_count);
+        errdefer allocator.free(by_anchor);
+        const own_binders_buf: []BinderId = if (own_count != 0) try allocator.alloc(BinderId, own_count) else &.{};
+        errdefer if (own_binders_buf.len != 0) allocator.free(own_binders_buf);
+
+        var ai: usize = 0;
+        var oi: usize = 0;
+        for (method_registry.entries.items(), 0..) |entry, order| {
+            const target = entry.target orelse continue;
+            switch (target.kind) {
+                .local_proc => |local| {
+                    by_anchor[ai] = .{
+                        .context_anchor = local.context_anchor,
+                        .order = @intCast(order),
+                        .binder = local.binder,
+                        .expr = local.expr,
+                    };
+                    ai += 1;
+                    if (target.module_idx == own_module_idx) {
+                        own_binders_buf[oi] = local.binder;
+                        oi += 1;
+                    }
+                },
+                .procedure, .structural, .callable_binding => {},
+            }
+        }
+
+        std.sort.pdq(AnchorEntry, by_anchor, {}, AnchorEntry.lessThan);
+        if (own_binders_buf.len > 1) {
+            const BinderOrder = struct {
+                fn lessThan(_: void, a: BinderId, b: BinderId) bool {
+                    return @backingInt(a) < @backingInt(b);
+                }
+            };
+            std.sort.pdq(BinderId, own_binders_buf, {}, BinderOrder.lessThan);
+        }
+        return .{
+            .by_anchor = by_anchor,
+            .own_binders = own_binders_buf,
+        };
+    }
+
+    fn deinit(self: *LocalProcMethodIndex, allocator: Allocator) void {
+        if (self.by_anchor.len != 0) allocator.free(self.by_anchor);
+        if (self.own_binders.len != 0) allocator.free(self.own_binders);
+        self.* = .empty;
+    }
+
+    fn forAnchor(self: *const LocalProcMethodIndex, anchor: CIR.Statement.Idx) []const AnchorEntry {
+        const items = self.by_anchor;
+        if (items.len == 0) return &.{};
+        const target = @backingInt(anchor);
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (@backingInt(items[mid].context_anchor) < target) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo >= items.len or items[lo].context_anchor != anchor) return &.{};
+        var end = lo + 1;
+        while (end < items.len and items[end].context_anchor == anchor) : (end += 1) {}
+        return items[lo..end];
+    }
+
+    fn hasOwnBinder(self: *const LocalProcMethodIndex, binder: BinderId) bool {
+        const items = self.own_binders;
+        if (items.len == 0) return false;
+        const target = @backingInt(binder);
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const cur = @backingInt(items[mid]);
+            if (cur < target) {
+                lo = mid + 1;
+            } else if (cur > target) {
+                hi = mid;
+            } else {
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 /// The reader over a checked module's bodies (`check.CheckedBodies`).
@@ -1525,7 +1843,7 @@ const ExprSite = enum(u32) {
     /// names (a dispatch plan's expression, a compile-time root's
     /// expression), as opposed to a parent's read of it.
     fn own(view: ModuleView, source: CIR.Expr.Idx) ExprSite {
-        return if (view.bodies.rowCoercion(source) != null) coercedValue(source) else read(source);
+        return if (view.resolved_ref_index.rowCoercion(source) != null) coercedValue(source) else read(source);
     }
 
     fn hoistedRoot(root_id: checked.ComptimeRootId) ExprSite {
@@ -1749,7 +2067,7 @@ const Call = struct {
 
     /// The call's direct procedure target, when it has one.
     fn directTarget(self: Call, view: ModuleView) ?checked.ResolvedValueId {
-        return view.bodies.callDirectTarget(self.node);
+        return view.resolved_ref_index.callDirectTarget(view.resolved_refs, self.node);
     }
 
     /// The call's function constraint type.
@@ -1890,7 +2208,7 @@ const ResolvedRecord = struct {
 
 fn resolvedRecord(view: ModuleView, resolved: ResolvedUse) ResolvedRecord {
     switch (resolved) {
-        .lookup => |expr| return resolvedRecord(view, .{ .source = view.bodies.resolvedRef(expr) orelse Common.invariant("checked lookup had no resolved value ref") }),
+        .lookup => |expr| return resolvedRecord(view, .{ .source = view.resolved_ref_index.resolvedRef(expr) orelse Common.invariant("checked lookup had no resolved value ref") }),
         .source => |id| {
             const raw = @backingInt(id);
             if (raw >= view.resolved_refs.len()) Common.invariant("checked lookup referenced a missing resolved value ref");
@@ -1948,7 +2266,7 @@ fn resolvedRecord(view: ModuleView, resolved: ResolvedUse) ResolvedRecord {
 /// for a hoisted root construct.
 fn exprSourceNode(view: ModuleView, ref: ExprSite) ?CIR.Expr.Idx {
     return switch (ref.kind()) {
-        .read => if (view.bodies.rowCoercion(ref.node()) != null) null else ref.node(),
+        .read => if (view.resolved_ref_index.rowCoercion(ref.node()) != null) null else ref.node(),
         .coerced_value => ref.node(),
         .hoisted_root, .hoisted_result, .literal_guard, .literal_value, .literal_conversion => null,
     };
@@ -1963,7 +2281,7 @@ fn checkedExpr(view: ModuleView, ref: ExprSite) CheckedExpr {
     switch (ref.kind()) {
         .read => {
             const source = ref.node();
-            if (view.bodies.rowCoercion(source)) |wide| {
+            if (view.resolved_ref_index.rowCoercion(source)) |wide| {
                 return .{
                     .id = ref,
                     .ty = wide,
@@ -2182,9 +2500,35 @@ const LookupSubstitution = union(enum) {
     /// that body's context, sharing the cells that body's scope binds.
     own_body: CheckedTargetSubstitution,
     /// Carried as evidence from the edge that selected the target in another
-    /// body: its checked types instantiate together in a fresh context of the
-    /// recording module, so no cell of the body being lowered is shared.
-    carried: CheckedTargetSubstitution,
+    /// body.
+    carried: EvidenceTargetSubstitution,
+};
+
+/// The substitution an evidence target carries out of the body that selected
+/// it.
+const EvidenceTargetSubstitution = union(enum) {
+    /// Checked types materialized outside the lowering of the body whose
+    /// module recorded them: they instantiate together in a fresh context of
+    /// the recording module.
+    checked: CheckedTargetSubstitution,
+    /// Checked types the recording body instantiated in its own context
+    /// while it lowered, sealed and committed with that body.
+    recorded: *RecordedTargetSubstitution,
+};
+
+/// A target substitution instantiated in the context of the body that
+/// recorded it, which binds the variables its checked types mention, so it
+/// carries that body's instantiation to whichever body consumes the evidence.
+/// It follows the recording body's own lifecycle: live cells while the body
+/// lowers, sealed with the body's graph, and relocated into the coordinator's
+/// store when the body commits, before any other body can consume it.
+const RecordedTargetSubstitution = union(enum) {
+    live: struct {
+        graph: *const InstGraph,
+        subst: SpecSubstitution,
+    },
+    sealed: SealedSubstitution,
+    committed: SealedSubstitution,
 };
 
 const DraftLocalProcContextId = enum(u32) { _ };
@@ -2328,7 +2672,7 @@ const SpecEvidenceTarget = struct {
     /// when the target specializes and is not part of the evidence's
     /// identity: those variables are determined by the selected targets, and
     /// the specialization is keyed by its completed substitution.
-    substitution: ?CheckedTargetSubstitution = null,
+    substitution: ?EvidenceTargetSubstitution = null,
     callable_contracts: []const SpecEvidence = &.{},
 };
 
@@ -2730,7 +3074,7 @@ const TargetEvidenceSource = union(enum) {
 fn dependentCallableSubstitution(
     dependent: anytype,
     entry: SpecEvidence,
-    substitution: ?CheckedTargetSubstitution,
+    substitution: ?EvidenceTargetSubstitution,
 ) ?LookupSubstitution {
     if (dependent.independent_callable and
         !dependent.reuse_slot_nested_evidence and
@@ -4754,6 +5098,7 @@ fn ScratchSlot(comptime T: type) type {
 /// the builder's allocator, so any context may release what another took.
 const TaskStorage = struct {
     inst_frames: std.ArrayList(std.ArrayList(BodyContext.InstFrame)) = .empty,
+    evidence_frames: std.ArrayList(std.ArrayList(BodyContext.EvidenceFrame)) = .empty,
     contexts: BoxPool(BodyContext) = .{},
     blocks: BoxPool(BodyContext.BlockTask) = .{},
     nested_fns: BoxPool(BodyContext.NestedFnTask) = .{},
@@ -4763,6 +5108,21 @@ const TaskStorage = struct {
     nominals: BoxPool(BodyContext.InstNominalTask) = .{},
     declared_orders: BoxPool(BodyContext.InstDeclaredOrderTask) = .{},
     decl_backings: BoxPool(BodyContext.InstDeclBackingTask) = .{},
+    produced_values: BoxPool(BodyContext.ProducedValueTask) = .{},
+    relates: BoxPool(BodyContext.RelateTask) = .{},
+    dispatch_results: BoxPool(BodyContext.DispatchResultTask) = .{},
+    instantiate_calls: BoxPool(BodyContext.InstantiateCallTask) = .{},
+    instantiate_dispatches: BoxPool(BodyContext.InstantiateDispatchTask) = .{},
+    interpolations: BoxPool(BodyContext.InterpolationLowerTask) = .{},
+    matches: BoxPool(BodyContext.MatchTask) = .{},
+    closed_procedures: BoxPool(BodyContext.ClosedProcedureTask) = .{},
+    calls: BoxPool(BodyContext.CallLowerTask) = .{},
+    ifs: BoxPool(BodyContext.IfTask) = .{},
+    constructors: BoxPool(BodyContext.ConstructorTask) = .{},
+    materializes: BoxPool(BodyContext.MaterializeTask) = .{},
+    dispatches: BoxPool(BodyContext.DispatchLowerTask) = .{},
+    draft_callables: BoxPool(BodyContext.DraftCallablesTask) = .{},
+    callsite_intrinsics: BoxPool(BodyContext.CallsiteIntrinsicTask) = .{},
 
     const info = @typeInfo(TaskStorage).@"struct";
 
@@ -4776,8 +5136,12 @@ const TaskStorage = struct {
     fn deinit(self: *TaskStorage, allocator: Allocator) void {
         for (self.inst_frames.items) |*frames| frames.deinit(allocator);
         self.inst_frames.deinit(allocator);
+        for (self.evidence_frames.items) |*frames| frames.deinit(allocator);
+        self.evidence_frames.deinit(allocator);
         inline for (info.field_names, info.field_types) |name, FieldType| {
-            if (FieldType != @TypeOf(self.inst_frames)) @field(self, name).deinit(allocator);
+            if (FieldType != @TypeOf(self.inst_frames) and FieldType != @TypeOf(self.evidence_frames)) {
+                @field(self, name).deinit(allocator);
+            }
         }
     }
 };
@@ -5661,6 +6025,21 @@ const CompletedSpecJobShard = struct {
     }
 };
 
+/// A specialization shard the coordinator has committed except for its rows
+/// (`BodyRowCopy`), which it copies once the lanes have the work the shard's
+/// acceptance discovered, before it waits or accepts another body.
+const DeferredBodyCopy = struct {
+    shard: CompletedSpecJobShard,
+    commit_map: ?Builder.DraftCommitMap = null,
+    copy: ?BodyRowCopy = null,
+
+    fn deinit(self: *DeferredBodyCopy, allocator: Allocator) void {
+        if (self.copy) |*copy| copy.deinit(allocator);
+        if (self.commit_map) |map| map.deinit(allocator);
+        self.shard.deinit();
+    }
+};
+
 /// Graph-free procedure-use root result. Keeping this shape separate prevents
 /// root commit concerns from leaking into ordinary specialization shards.
 const CompletedProcedureRootShard = struct {
@@ -5928,6 +6307,22 @@ fn inlineLiteralUsesStaticData(view: ModuleView, expr: CIR.Expr.Idx) bool {
         .numeral, .str, .str_segment, .zero_argument_tag, .empty_record => return false,
         .list, .empty_list, .tuple, .record, .tag => return true,
         .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .match_, .if_, .call, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => Common.invariant("a value-form expression a body keeps is not a literal or construction"),
+    };
+}
+
+/// Whether `expr` is a value-form expression its body keeps whose lists are
+/// parts of it (`inline_literal_parts`): one with a constructor spine, as a
+/// restored constant has one (`staticDataPartRootFor`). A list's items are
+/// no spine, since SpecConstr has no symbolic list shape to read a part
+/// through, and a part has no parts of its own.
+fn inlineLiteralHasParts(view: ModuleView, expr: CIR.Expr.Idx) bool {
+    if (!view.compile_time_roots.isInlineLiteral(expr)) return false;
+    var current = expr;
+    while (true) switch (view.bodies.exprDataKind(current)) {
+        .block => current = view.bodies.exprDataOf(current, .block).final_expr,
+        .list, .empty_list => return false,
+        .nominal, .tuple, .record, .tag => return true,
+        .numeral, .str, .str_segment, .zero_argument_tag, .empty_record, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .match_, .if_, .call, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => Common.invariant("a value-form expression read from static data is not a list or construction"),
     };
 }
 
@@ -6297,10 +6692,18 @@ const Builder = struct {
     /// Live contexts that will return a node map to `node_map_pool`; the pool
     /// keeps capacity for each, so returning one never allocates.
     node_map_pool_outstanding: usize = 0,
+    /// Reusable non-forking maps and stacks of finished instantiation contexts.
+    inst_maps_pool: std.ArrayList(TypeInstantiationContext.PooledMaps) = .empty,
+    /// Live contexts that will return maps to `inst_maps_pool`; the pool keeps
+    /// capacity for each, so returning them in `deinit` never allocates.
+    inst_maps_pool_outstanding: usize = 0,
     /// The per-body memo maps of finished body contexts, emptied with their
     /// pages kept: a body's keys are scattered over a large graph, so a fresh
     /// map would open new pages for nearly every entry.
-    body_memo_pool: std.ArrayList(BodyContext.Memos) = .empty,
+    body_memo_pool: std.ArrayList(*BodyContext.Memos) = .empty,
+    /// Live bodies holding a `*BodyContext.Memos` that will return to
+    /// `body_memo_pool`; the pool keeps capacity for each so `deinit` never allocates.
+    body_memo_pool_outstanding: usize = 0,
     /// Instantiation frame stacks, boxed tasks, and boxed child contexts that
     /// body contexts released, kept for the next context to take.
     task_storage: TaskStorage = .{},
@@ -6501,6 +6904,9 @@ const Builder = struct {
     /// The stored form `constFnEvidence` last produced for each innermost
     /// evidence vector, which callers lowering one request pass repeatedly.
     const_evidence_memo: std.AutoHashMap(ConstEvidenceMemoKey, StoredConstFnEvidence),
+    /// Cached stored form of the common empty root evidence chain (no parent,
+    /// empty vector, `.root` lexical scope), avoiding per-call scratch work.
+    empty_root_const_fn_evidence: ?StoredConstFnEvidence = null,
     /// Stored conversions by `Ast.fnEvidenceBucket`, each checked for exact
     /// equality before reuse.
     const_evidence_by_content: std.AutoHashMap(u64, StoredConstFnEvidence),
@@ -6714,7 +7120,11 @@ const Builder = struct {
             const module_id = try self.program.addLoweringModule(seed.key);
             self.lowering_module_ids.putAssumeCapacity(seed.key.bytes, module_id);
         }
-        for (self.module_views) |*view| view.lowering_module = self.loweringModuleId(view.key);
+        for (self.module_views) |*view| {
+            view.lowering_module = self.loweringModuleId(view.key);
+            view.local_proc_methods = try LocalProcMethodIndex.build(self.allocator, view.method_registry, view.module_identity.module_idx);
+            view.resolved_ref_index = try ModuleExprTable.build(self.allocator, view.resolved_refs, view.static_dispatch_plans, view.module_env, view.bodies);
+        }
     }
 
     fn sourceFileIds(self: *const Builder) *const SourceFileIds {
@@ -6832,7 +7242,12 @@ const Builder = struct {
         self.decl_scope_pool.deinit(self.allocator);
         for (self.node_map_pool.items) |*node_map| node_map.deinit();
         self.node_map_pool.deinit(self.allocator);
-        for (self.body_memo_pool.items) |*memos| memos.deinit(self.allocator);
+        for (self.inst_maps_pool.items) |*maps| maps.deinit(self.allocator);
+        self.inst_maps_pool.deinit(self.allocator);
+        for (self.body_memo_pool.items) |memos| {
+            memos.deinit(self.allocator);
+            self.allocator.destroy(memos);
+        }
         self.body_memo_pool.deinit(self.allocator);
         self.task_storage.deinit(self.allocator);
         self.local_proc_context_scratch.deinit(self.allocator);
@@ -6908,6 +7323,10 @@ const Builder = struct {
         self.checked_span_ground.deinit();
         self.evidence_arena.deinit();
         // Workers borrow these views, so they go last.
+        for (self.module_views) |*view| {
+            view.local_proc_methods.deinit(self.allocator);
+            view.resolved_ref_index.deinit(self.allocator);
+        }
         self.allocator.free(self.module_views);
     }
 
@@ -9041,58 +9460,102 @@ const Builder = struct {
     /// compile-time function value can restore that vector without resolving
     /// its requirements again.
     fn constFnEvidence(self: *Builder, evidence: EvidenceChain) Allocator.Error!StoredConstFnEvidence {
+        if (evidence.parent == null and evidence.vector.len == 0 and evidence.scope.lexical == .root) {
+            if (self.empty_root_const_fn_evidence) |cached| return cached;
+            const single_frame = [_]check.ConstStore.ConstFnEvidenceFrame{
+                check.ConstStore.ConstFnEvidenceFrame.init(.root, null, 0, 0),
+            };
+            const stored = StoredConstFnEvidence.init(
+                .{ .nodes = &.{}, .targets = &.{}, .structurals = &.{} },
+                try self.evidence_arena.allocator().dupe(check.ConstStore.ConstFnEvidenceFrame, &single_frame),
+                0,
+            );
+            self.empty_root_const_fn_evidence = stored;
+            return stored;
+        }
         var nodes: check.ConstStore.ConstFnEvidenceBuilder = .{};
         defer nodes.deinit(self.allocator);
-        var chain = std.ArrayList(*const EvidenceChain).empty;
-        defer chain.deinit(self.allocator);
+        var inline_chain: [8]*const EvidenceChain = undefined;
+        var chain_overflow = std.ArrayList(*const EvidenceChain).empty;
+        defer chain_overflow.deinit(self.allocator);
+        var chain_len: usize = 0;
         var current: ?*const EvidenceChain = &evidence;
         while (current) |frame| : (current = frame.parent) {
-            try chain.append(self.allocator, frame);
+            if (chain_overflow.items.len != 0) {
+                try chain_overflow.append(self.allocator, frame);
+            } else if (chain_len < inline_chain.len) {
+                inline_chain[chain_len] = frame;
+            } else {
+                try chain_overflow.ensureTotalCapacity(self.allocator, inline_chain.len + 1);
+                chain_overflow.appendSliceAssumeCapacity(&inline_chain);
+                chain_overflow.appendAssumeCapacity(frame);
+            }
+            chain_len += 1;
         }
-        var frames = std.ArrayList(check.ConstStore.ConstFnEvidenceFrame).empty;
-        defer frames.deinit(self.allocator);
-        var index = chain.items.len;
+        const chain_slice: []const *const EvidenceChain = if (chain_overflow.items.len != 0)
+            chain_overflow.items
+        else
+            inline_chain[0..chain_len];
+
+        var inline_frames: [8]check.ConstStore.ConstFnEvidenceFrame = undefined;
+        var frames_overflow = std.ArrayList(check.ConstStore.ConstFnEvidenceFrame).empty;
+        defer frames_overflow.deinit(self.allocator);
+        if (chain_len > inline_frames.len) {
+            try frames_overflow.ensureTotalCapacity(self.allocator, chain_len);
+        }
+        var frames_len: usize = 0;
+        var index = chain_slice.len;
         var parent: ?u32 = null;
         while (index > 0) {
             index -= 1;
-            const frame = chain.items[index];
+            const frame = chain_slice[index];
             const roots_start: u32 = @intCast(nodes.nodes.items.len);
             try self.appendConstFnEvidence(&nodes, frame.vector);
             const scope: check.ConstStore.ConstFnEvidenceScope = switch (frame.scope.lexical) {
                 .root => .root,
                 .generalized => |scope_id| .{ .generalized = @backingInt(scope_id) },
             };
-            try frames.append(self.allocator, check.ConstStore.ConstFnEvidenceFrame.init(
+            const built_frame = check.ConstStore.ConstFnEvidenceFrame.init(
                 scope,
                 parent,
                 roots_start,
                 @intCast(frame.vector.len),
-            ));
-            parent = @intCast(frames.items.len - 1);
+            );
+            if (chain_len > inline_frames.len) {
+                frames_overflow.appendAssumeCapacity(built_frame);
+            } else {
+                inline_frames[frames_len] = built_frame;
+            }
+            frames_len += 1;
+            parent = @intCast(frames_len - 1);
         }
+        const frames_slice: []const check.ConstStore.ConstFnEvidenceFrame = if (chain_len > inline_frames.len)
+            frames_overflow.items
+        else
+            inline_frames[0..frames_len];
         // The same request's lowering converts one chain several times. A
         // repeated conversion equal to the last stored form for its innermost
         // vector is that stored form, with its digest already computed.
         const key: ConstEvidenceMemoKey = .{
             .vector = @intFromPtr(evidence.vector.ptr),
             .len = evidence.vector.len,
-            .frames = frames.items.len,
+            .frames = frames_slice.len,
         };
         if (self.const_evidence_memo.get(key)) |stored| {
-            if (Ast.fnEvidenceEql(stored.entries, stored.frames, stored.head, nodes.vector(), frames.items, parent)) return stored;
+            if (Ast.fnEvidenceEql(stored.entries, stored.frames, stored.head, nodes.vector(), frames_slice, parent)) return stored;
         }
         // Another request with equal evidence (uses checking replayed from
         // one source) already stored this conversion and its digest.
-        const bucket = Ast.fnEvidenceBucket(nodes.vector(), frames.items, parent);
+        const bucket = Ast.fnEvidenceBucket(nodes.vector(), frames_slice, parent);
         if (self.const_evidence_by_content.get(bucket)) |stored| {
-            if (Ast.fnEvidenceEql(stored.entries, stored.frames, stored.head, nodes.vector(), frames.items, parent)) {
+            if (Ast.fnEvidenceEql(stored.entries, stored.frames, stored.head, nodes.vector(), frames_slice, parent)) {
                 try self.const_evidence_memo.put(key, stored);
                 return stored;
             }
         }
         const stored = StoredConstFnEvidence.init(
             try nodes.dupe(self.evidence_arena.allocator()),
-            try self.evidence_arena.allocator().dupe(check.ConstStore.ConstFnEvidenceFrame, frames.items),
+            try self.evidence_arena.allocator().dupe(check.ConstStore.ConstFnEvidenceFrame, frames_slice),
             parent,
         );
         try self.const_evidence_memo.put(key, stored);
@@ -10336,9 +10799,18 @@ const Builder = struct {
         var submitted: usize = 0;
         var accepted: usize = 0;
         var running: usize = 0;
+        // The accepted body whose rows are still to be copied. Its copy runs
+        // once the lanes have the work its acceptance discovered, before the
+        // coordinator waits or touches the program's rows again.
+        var deferred_copy: ?*DeferredBodyCopy = null;
         // Slots and snapshots outlive every accepted task even on OOM. Completed
         // shards own their epochs independently of the reusable worker workspace.
         defer {
+            if (deferred_copy) |pending| {
+                self.program.setRowsCopying(false);
+                pending.deinit(self.allocator);
+                self.allocator.destroy(pending);
+            }
             while (running > 0) : (running -= 1) {
                 const completion = session.receive();
                 self.receiveSpecJobCompletion(contexts, completion, accepted, submitted);
@@ -10369,6 +10841,7 @@ const Builder = struct {
                     // turn, but need not wait for any later worker task.
                     _ = self.pending_spec_jobs.pop();
                     if (accepted == submitted) {
+                        try self.runDeferredBodyCopy(&deferred_copy);
                         try self.executePendingSpecJob(job);
                         continue;
                     }
@@ -10402,17 +10875,19 @@ const Builder = struct {
             // discovered work before accepting another buffered successor.
             if (accepted < submitted and contexts[accepted % capacity].completed) {
                 const context = &contexts[accepted % capacity];
+                try self.runDeferredBodyCopy(&deferred_copy);
                 var commit_scope = ParallelCoordinatorTimingScope.begin(self.timing);
                 defer commit_scope.end();
                 if (context.coordinator_only) {
                     context.coordinator_only = false;
                     try self.executePendingSpecJob(context.prepared.job);
                 } else {
-                    try self.acceptCompletedSpecJob(context);
+                    deferred_copy = try self.acceptCompletedSpecJob(context);
                 }
                 accepted += 1;
                 continue;
             }
+            try self.runDeferredBodyCopy(&deferred_copy);
             if (running == 0) Common.compilerBug("Monotype streaming drain made no progress");
             const completion = blk: {
                 var wait_scope = ProcedureTimingScope.begin(self.timing, .parallel_wait);
@@ -10422,8 +10897,29 @@ const Builder = struct {
             running -= 1;
             self.receiveSpecJobCompletion(contexts, completion, accepted, submitted);
         }
+        try self.runDeferredBodyCopy(&deferred_copy);
         self.pending_spec_jobs.clearRetainingCapacity();
         self.requirePendingSpecJobsDrained();
+    }
+
+    /// Copy an accepted body's deferred rows into the program.
+    fn runDeferredBodyCopy(self: *Builder, deferred_copy: *?*DeferredBodyCopy) Allocator.Error!void {
+        const pending = deferred_copy.* orelse return;
+        deferred_copy.* = null;
+        var timing_scope = ProcedureTimingScope.begin(self.timing, .body_finalization);
+        defer timing_scope.end();
+        pending.copy.?.run();
+        try self.releaseBodyCopy(pending);
+    }
+
+    /// Record a body copy's join edges once its rows are written, and free it.
+    fn releaseBodyCopy(self: *Builder, pending: *DeferredBodyCopy) Allocator.Error!void {
+        self.program.setRowsCopying(false);
+        defer {
+            pending.deinit(self.allocator);
+            self.allocator.destroy(pending);
+        }
+        try pending.copy.?.finish(self.program);
     }
 
     fn receiveSpecJobCompletion(self: *Builder, contexts: []SpecJobTaskContext, completion: base.post_check_task_executor.Completion, accepted: usize, submitted: usize) void {
@@ -10444,7 +10940,9 @@ const Builder = struct {
         self.recordRetainedSpecShardPeak(contexts, accepted, submitted);
     }
 
-    fn acceptCompletedSpecJob(self: *Builder, context: *SpecJobTaskContext) Allocator.Error!void {
+    /// Accept one completed shard. Returns the copy of its rows still to
+    /// run, unless the coordinator executed the job itself.
+    fn acceptCompletedSpecJob(self: *Builder, context: *SpecJobTaskContext) Allocator.Error!?*DeferredBodyCopy {
         if (context.failed) return error.OutOfMemory;
         switch (self.spec_store.recordStatus(context.prepared.job.spec)) {
             .ready => {
@@ -10470,18 +10968,24 @@ const Builder = struct {
                 }
                 context.shard = null;
                 try self.executePendingSpecJob(context.prepared.job);
-                return;
+                return null;
             },
             .reserved => {},
             .lowering => Common.invariant("parallel Monotype specialization was already lowering at commit"),
         }
         self.countCoordinatorBodyDiagnostic("spec_jobs_executed");
         self.spec_store.markLowering(context.prepared.job.spec);
-        const shard = &context.shard.?;
-        try self.commitCompletedSpecJobShard(shard);
-        if (self.timing) |timing| timing.parallel.specialization_tasks_committed +%= 1;
-        shard.deinit();
+        const pending = try self.allocator.create(DeferredBodyCopy);
+        pending.* = .{ .shard = context.shard.? };
         context.shard = null;
+        errdefer {
+            self.program.setRowsCopying(false);
+            pending.deinit(self.allocator);
+            self.allocator.destroy(pending);
+        }
+        try self.commitCompletedSpecJobShard(&pending.shard, pending);
+        if (self.timing) |timing| timing.parallel.specialization_tasks_committed +%= 1;
+        return pending;
     }
 
     fn drainPendingSpecJobsSerial(self: *Builder) Allocator.Error!void {
@@ -10662,7 +11166,7 @@ const Builder = struct {
             template,
         );
         defer shard.deinit();
-        try self.commitCompletedSpecJobShard(&shard);
+        try self.commitCompletedSpecJobShard(&shard, null);
     }
 
     fn requireNextSpecAcceptance(self: *Builder, dispatch_index: u64) void {
@@ -10861,9 +11365,12 @@ const Builder = struct {
 
     /// Accept one frozen shard in logical dispatch order and reuse the existing
     /// exhaustive draft-to-program relocation commit.
+    /// When `deferred` is given, `shard` is its shard, and the shard's rows
+    /// are left for `deferred` to copy.
     fn commitCompletedSpecJobShard(
         self: *Builder,
         shard: *CompletedSpecJobShard,
+        deferred: ?*DeferredBodyCopy,
     ) Allocator.Error!void {
         self.requireNextSpecAcceptance(shard.dispatch_index);
         if (shard.diagnostics_committed) {
@@ -10903,6 +11410,7 @@ const Builder = struct {
             shard.pending.root_ty,
             &committed_types,
             null,
+            deferred,
         );
         defer sealed.deinit(self.allocator);
         var completion_timing_scope = ProcedureTimingScope.begin(self.timing, .completion);
@@ -10953,6 +11461,7 @@ const Builder = struct {
             shard.root_ty,
             &committed_types,
             shard.root_def,
+            null,
         );
         defer sealed.deinit(self.allocator);
         const def = sealed.root_def orelse
@@ -11209,107 +11718,123 @@ const Builder = struct {
         // relation-production phase. Even a currently resolved request can
         // still be joined by later body/evidence relations, so it must not be
         // promoted to a durable TypeId before the single final seal.
+        //
+        // When this body draft has never seen `template_ref` before, no prior
+        // candidate can match; defer sealing/digesting the request type and
+        // populating `template_spec_lookup` until a second request for the same
+        // template arrives in this draft.
         var selection = DraftOpenCandidateSelection{};
-        const resolved_request_ty: ?Type.TypeId = try source_ctx.specializationLookupTypeForNode(request_fn_node);
-        // Closed requests—and requests whose only open cells have the explicit
-        // required field-kind default—key on an immutable structural view, so
-        // a repeat skips the graph-native recursive lookup below. The latter
-        // view does not mutate the live request; a hit joins the live
-        // interfaces below.
-        const lookup_prefix = try source_ctx.draft.template_spec_lookup.internPrefix(family, evidence_digest.bytes);
-        const resolved_lookup_address: ?DraftTemplateLookupAddress = if (resolved_request_ty) |request_fn_ty| .{
-            .digest = .{
-                .prefix = lookup_prefix,
-                .kind = .closed,
-                .digest = source_ctx.builder.specializationTypeDigestIn(source_ctx.typeStore(), source_ctx.nameStore(), request_fn_ty).bytes,
-            },
-        } else null;
-        if (resolved_lookup_address) |address| {
-            if (source_ctx.draft.template_spec_lookup.get(address)) |candidate_iterator| {
-                var candidates = candidate_iterator;
-                while (candidates.next()) |raw_spec| {
-                    const spec = &source_ctx.draft.template_specs.items[raw_spec];
-                    // Cheapest comparisons first; all four are pure.
-                    if (!optionalTypeDigestEql(spec.lexical_context_key, lexical_context_key)) continue;
-                    if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
-                    if (!draftTemplateSpecVisibleFrom(source_ctx.draft, spec, source_ctx.draft.current_owner)) continue;
-                    if (!try specEvidenceVectorEql(self.allocator, spec.evidence, evidence)) continue;
-                    const spec_fn_ty = (try source_ctx.specializationLookupTypeForNode(draftTemplateSpecLookupRequestNode(spec))) orelse continue;
-                    if (!try source_ctx.typeStore().typeEql(source_ctx.nameStore(), spec_fn_ty, resolved_request_ty.?)) continue;
-                    selection.addExact(raw_spec);
-                }
+        var lookup_prefix: ?DraftTemplateSpecLookup.PrefixId = null;
+        var resolved_request_ty: ?Type.TypeId = null;
+        var resolved_lookup_address: ?DraftTemplateLookupAddress = null;
+        const existing_template_chain = source_ctx.draft.template_specs_by_template.getPtr(template_ref);
+        if (existing_template_chain) |chain| {
+            if (!chain.indexed) {
+                try self.indexDraftTemplateSpecLookup(source_ctx, chain.head);
+                chain.indexed = true;
             }
-        }
-        if (selection.selected() == null) {
-            const open_pairs = source_ctx.draft.template_spec_lookup.openPairs(lookup_prefix);
-            // A fresh prefix has no registrations. Avoid even collecting its
-            // interface: no open candidate can exist for this exact family.
-            if (open_pairs.len != 0) {
-                var seen_specs = std.AutoHashMap(u32, void).init(self.allocator);
-                defer seen_specs.deinit();
-                var interface_roots: std.ArrayList(NodeId) = .empty;
-                defer interface_roots.deinit(self.allocator);
-                var interface = try source_ctx.graph.functionInterfaceClassIterator(request_fn_node);
-                defer interface.deinit();
-                while (try interface.next()) |root| try interface_roots.append(self.allocator, root);
-                var candidates = DraftTemplateSpecLookup.OpenIterator{
-                    .pairs = open_pairs,
-                    .graph = source_ctx.graph,
-                    .interface_roots = interface_roots.items,
-                };
-                while (candidates.next()) |raw_spec| {
-                    const seen = try seen_specs.getOrPut(raw_spec);
-                    if (seen.found_existing) continue;
-                    const spec = &source_ctx.draft.template_specs.items[raw_spec];
-                    if (!optionalTypeDigestEql(spec.lexical_context_key, lexical_context_key)) continue;
-                    if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
-                    if (!draftTemplateSpecVisibleFrom(source_ctx.draft, spec, source_ctx.draft.current_owner)) continue;
-                    if (!try specEvidenceVectorEql(self.allocator, spec.evidence, evidence)) continue;
-                    const exact_interface = (try source_ctx.graph.sameFunctionInterface(
-                        draftTemplateSpecLookupRequestNode(spec),
-                        request_fn_node,
-                    ));
-                    const active_recursive_edge = source_ctx.draft.ownerDescendsFromDraftFn(
-                        source_ctx.draft.current_owner,
-                        spec.fn_id,
-                    );
-                    const partial_recursive_allowed = active_recursive_edge and
-                        request_edge == .recursive_reference and
-                        substitutionsShareClasses(source_ctx.graph, spec.subst, edge.subst);
-                    if (!draftOpenCandidateQualifies(
-                        spec.state,
-                        exact_interface,
-                        active_recursive_edge,
-                        partial_recursive_allowed,
-                    )) continue;
-                    if (!selection.add(raw_spec, exact_interface)) {
-                        Common.invariant("draft template request matched more than one partial active recursive specialization");
+            resolved_request_ty = try source_ctx.specializationLookupTypeForNode(request_fn_node);
+            // Closed requests—and requests whose only open cells have the explicit
+            // required field-kind default—key on an immutable structural view, so
+            // a repeat skips the graph-native recursive lookup below. The latter
+            // view does not mutate the live request; a hit joins the live
+            // interfaces below.
+            const prefix = try source_ctx.draft.template_spec_lookup.internPrefix(family, evidence_digest.bytes);
+            lookup_prefix = prefix;
+            resolved_lookup_address = if (resolved_request_ty) |request_fn_ty| .{
+                .digest = .{
+                    .prefix = prefix,
+                    .kind = .closed,
+                    .digest = source_ctx.builder.specializationTypeDigestIn(source_ctx.typeStore(), source_ctx.nameStore(), request_fn_ty).bytes,
+                },
+            } else null;
+            if (resolved_lookup_address) |address| {
+                if (source_ctx.draft.template_spec_lookup.get(address)) |candidate_iterator| {
+                    var candidates = candidate_iterator;
+                    while (candidates.next()) |raw_spec| {
+                        const spec = &source_ctx.draft.template_specs.items[raw_spec];
+                        // Cheapest comparisons first; all four are pure.
+                        if (!optionalTypeDigestEql(spec.lexical_context_key, lexical_context_key)) continue;
+                        if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
+                        if (!draftTemplateSpecVisibleFrom(source_ctx.draft, spec, source_ctx.draft.current_owner)) continue;
+                        if (!try specEvidenceVectorEql(self.allocator, spec.evidence, evidence)) continue;
+                        const spec_fn_ty = (try source_ctx.specializationLookupTypeForNode(draftTemplateSpecLookupRequestNode(spec))) orelse continue;
+                        if (!try source_ctx.typeStore().typeEql(source_ctx.nameStore(), spec_fn_ty, resolved_request_ty.?)) continue;
+                        selection.addExact(raw_spec);
                     }
                 }
             }
-            // Independently instantiated calls do not necessarily share graph
-            // cells with the specialization currently being lowered. Once both
-            // requests are closed or defaultable only by the declared required
-            // field-kind rule, exact structural type equality proves that they
-            // are the same specialization request. This scan retains graph-
-            // interface identity for active recursive and partially overlapping
-            // requests.
-            if (resolved_request_ty) |request_fn_ty| {
-                var spec_link: collections.OptionalU32 = if (source_ctx.draft.template_specs_by_template.get(template_ref)) |chain| .some(chain.head) else .none;
-                while (spec_link.get()) |raw_spec| : (spec_link = source_ctx.draft.template_specs.items[raw_spec].next_in_template) {
-                    const spec = &source_ctx.draft.template_specs.items[raw_spec];
-                    // The checked source root selects the template body, but it is
-                    // not part of a resolved specialization's identity. Recursive
-                    // calls can reach the same template through a different checked
-                    // root; exact interface, evidence, and lexical context prove
-                    // that they refer to the same active specialization.
-                    if (!optionalTypeDigestEql(spec.lexical_context_key, lexical_context_key)) continue;
-                    if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
-                    if (!draftTemplateSpecVisibleFrom(source_ctx.draft, spec, source_ctx.draft.current_owner)) continue;
-                    if (!try specEvidenceVectorEql(self.allocator, spec.evidence, evidence)) continue;
-                    const spec_fn_ty = (try source_ctx.specializationLookupTypeForNode(draftTemplateSpecLookupRequestNode(spec))) orelse continue;
-                    if (!try source_ctx.typeStore().typeEql(source_ctx.nameStore(), spec_fn_ty, request_fn_ty)) continue;
-                    selection.addExact(raw_spec);
+            if (selection.selected() == null) {
+                const open_pairs = source_ctx.draft.template_spec_lookup.openPairs(prefix);
+                // A fresh prefix has no registrations. Avoid even collecting its
+                // interface: no open candidate can exist for this exact family.
+                if (open_pairs.len != 0) {
+                    var seen_specs = std.AutoHashMap(u32, void).init(self.allocator);
+                    defer seen_specs.deinit();
+                    var interface_roots: std.ArrayList(NodeId) = .empty;
+                    defer interface_roots.deinit(self.allocator);
+                    var interface = try source_ctx.graph.functionInterfaceClassIterator(request_fn_node);
+                    defer interface.deinit();
+                    while (try interface.next()) |root| try interface_roots.append(self.allocator, root);
+                    var candidates = DraftTemplateSpecLookup.OpenIterator{
+                        .pairs = open_pairs,
+                        .graph = source_ctx.graph,
+                        .interface_roots = interface_roots.items,
+                    };
+                    while (candidates.next()) |raw_spec| {
+                        const seen = try seen_specs.getOrPut(raw_spec);
+                        if (seen.found_existing) continue;
+                        const spec = &source_ctx.draft.template_specs.items[raw_spec];
+                        if (!optionalTypeDigestEql(spec.lexical_context_key, lexical_context_key)) continue;
+                        if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
+                        if (!draftTemplateSpecVisibleFrom(source_ctx.draft, spec, source_ctx.draft.current_owner)) continue;
+                        if (!try specEvidenceVectorEql(self.allocator, spec.evidence, evidence)) continue;
+                        const exact_interface = (try source_ctx.graph.sameFunctionInterface(
+                            draftTemplateSpecLookupRequestNode(spec),
+                            request_fn_node,
+                        ));
+                        const active_recursive_edge = source_ctx.draft.ownerDescendsFromDraftFn(
+                            source_ctx.draft.current_owner,
+                            spec.fn_id,
+                        );
+                        const partial_recursive_allowed = active_recursive_edge and
+                            request_edge == .recursive_reference and
+                            substitutionsShareClasses(source_ctx.graph, spec.subst, edge.subst);
+                        if (!draftOpenCandidateQualifies(
+                            spec.state,
+                            exact_interface,
+                            active_recursive_edge,
+                            partial_recursive_allowed,
+                        )) continue;
+                        if (!selection.add(raw_spec, exact_interface)) {
+                            Common.invariant("draft template request matched more than one partial active recursive specialization");
+                        }
+                    }
+                }
+                // Independently instantiated calls do not necessarily share graph
+                // cells with the specialization currently being lowered. Once both
+                // requests are closed or defaultable only by the declared required
+                // field-kind rule, exact structural type equality proves that they
+                // are the same specialization request. This scan retains graph-
+                // interface identity for active recursive and partially overlapping
+                // requests.
+                if (resolved_request_ty) |request_fn_ty| {
+                    var spec_link: collections.OptionalU32 = .some(chain.head);
+                    while (spec_link.get()) |raw_spec| : (spec_link = source_ctx.draft.template_specs.items[raw_spec].next_in_template) {
+                        const spec = &source_ctx.draft.template_specs.items[raw_spec];
+                        // The checked source root selects the template body, but it is
+                        // not part of a resolved specialization's identity. Recursive
+                        // calls can reach the same template through a different checked
+                        // root; exact interface, evidence, and lexical context prove
+                        // that they refer to the same active specialization.
+                        if (!optionalTypeDigestEql(spec.lexical_context_key, lexical_context_key)) continue;
+                        if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
+                        if (!draftTemplateSpecVisibleFrom(source_ctx.draft, spec, source_ctx.draft.current_owner)) continue;
+                        if (!try specEvidenceVectorEql(self.allocator, spec.evidence, evidence)) continue;
+                        const spec_fn_ty = (try source_ctx.specializationLookupTypeForNode(draftTemplateSpecLookupRequestNode(spec))) orelse continue;
+                        if (!try source_ctx.typeStore().typeEql(source_ctx.nameStore(), spec_fn_ty, request_fn_ty)) continue;
+                        selection.addExact(raw_spec);
+                    }
                 }
             }
         }
@@ -11437,19 +11962,21 @@ const Builder = struct {
             source_ctx.draft.template_specs.items[template_chain.value_ptr.tail].next_in_template = .some(@intCast(spec_index));
             template_chain.value_ptr.tail = @intCast(spec_index);
         } else {
-            template_chain.value_ptr.* = .{ .head = @intCast(spec_index), .tail = @intCast(spec_index) };
+            template_chain.value_ptr.* = .{ .head = @intCast(spec_index), .tail = @intCast(spec_index), .indexed = false };
         }
         try source_ctx.draft.template_spec_by_fn.put(fn_id, @intCast(spec_index));
-        try updateTemplateSpecInterfaceLookups(
-            source_ctx.draft,
-            self.allocator,
-            source_ctx.graph,
-            lookup_prefix,
-            request_fn_node,
-            @intCast(spec_index),
-        );
-        if (resolved_lookup_address) |address| {
-            try registerTemplateSpecLookup(source_ctx.draft, address, @intCast(spec_index));
+        if (lookup_prefix) |prefix| {
+            try updateTemplateSpecInterfaceLookups(
+                source_ctx.draft,
+                self.allocator,
+                source_ctx.graph,
+                prefix,
+                request_fn_node,
+                @intCast(spec_index),
+            );
+            if (resolved_lookup_address) |address| {
+                try registerTemplateSpecLookup(source_ctx.draft, address, @intCast(spec_index));
+            }
         }
         const owner_scope = try source_ctx.draft.enterOwner(.{ .draft_fn = fn_id });
         defer owner_scope.leave();
@@ -11563,18 +12090,79 @@ const Builder = struct {
         });
         source_ctx.draft.fns.items[@backingInt(fn_id)].source = completed_template;
         source_ctx.draft.template_specs.items[spec_index].request_fn_node = completed_fn_node;
-        try updateTemplateSpecInterfaceLookups(
-            source_ctx.draft,
-            self.allocator,
-            source_ctx.graph,
-            lookup_prefix,
-            completed_fn_node,
-            @intCast(spec_index),
-        );
+        if (source_ctx.draft.template_specs_by_template.get(template_ref)) |chain| {
+            if (chain.indexed) {
+                const prefix = lookup_prefix orelse try source_ctx.draft.template_spec_lookup.internPrefix(family, evidence_digest.bytes);
+                try updateTemplateSpecInterfaceLookups(
+                    source_ctx.draft,
+                    self.allocator,
+                    source_ctx.graph,
+                    prefix,
+                    completed_fn_node,
+                    @intCast(spec_index),
+                );
+            }
+        }
         source_ctx.draft.template_specs.items[spec_index].state = .lowered;
         source_ctx.draft.template_specs.items[spec_index].demand_end =
             @intCast(source_ctx.draft.runtime_value_demands.items.len);
         return .{ .local = .{ .draft = fn_id } };
+    }
+
+    /// Lazily populate `template_spec_lookup` for a draft template's initial
+    /// specialization when a second request for the same template arrives.
+    fn indexDraftTemplateSpecLookup(
+        self: *Builder,
+        source_ctx: *BodyContext,
+        raw_spec: u32,
+    ) Allocator.Error!void {
+        const spec = source_ctx.draft.template_specs.items[raw_spec];
+        const source = source_ctx.draft.fns.items[@backingInt(spec.fn_id)].source;
+        const prefix = try source_ctx.draft.template_spec_lookup.internPrefix(
+            DraftTemplateFamilyAddress.init(spec.template_ref, spec.source_fn_key),
+            source.evidence_digest.bytes,
+        );
+        try updateTemplateSpecInterfaceLookups(
+            source_ctx.draft,
+            self.allocator,
+            source_ctx.graph,
+            prefix,
+            spec.request_fn_node,
+            raw_spec,
+        );
+        if (spec.lookup_request_fn_node.get()) |lookup_node| {
+            if (lookup_node != spec.request_fn_node) {
+                try updateTemplateSpecInterfaceLookups(
+                    source_ctx.draft,
+                    self.allocator,
+                    source_ctx.graph,
+                    prefix,
+                    lookup_node,
+                    raw_spec,
+                );
+            }
+        }
+        const lookup_node = draftTemplateSpecLookupRequestNode(&spec);
+        if (try source_ctx.specializationLookupTypeForNode(lookup_node)) |spec_fn_ty| {
+            try registerTemplateSpecLookup(source_ctx.draft, .{
+                .digest = .{
+                    .prefix = prefix,
+                    .kind = .closed,
+                    .digest = source_ctx.builder.specializationTypeDigestIn(source_ctx.typeStore(), source_ctx.nameStore(), spec_fn_ty).bytes,
+                },
+            }, raw_spec);
+        }
+        if (spec.lookup_request_fn_node.get() != null and spec.request_fn_node != lookup_node) {
+            if (try source_ctx.specializationLookupTypeForNode(spec.request_fn_node)) |completed_ty| {
+                try registerTemplateSpecLookup(source_ctx.draft, .{
+                    .digest = .{
+                        .prefix = prefix,
+                        .kind = .closed,
+                        .digest = source_ctx.builder.specializationTypeDigestIn(source_ctx.typeStore(), source_ctx.nameStore(), completed_ty).bytes,
+                    },
+                }, raw_spec);
+            }
+        }
     }
 
     /// Lower one already-registered context-free specialization into the
@@ -11688,21 +12276,25 @@ const Builder = struct {
         });
         source_ctx.draft.fns.items[@backingInt(fn_id)].source = completed_template;
         source_ctx.draft.template_specs.items[spec_index].request_fn_node = completed_fn_node;
-        const lookup_prefix = try source_ctx.draft.template_spec_lookup.internPrefix(
-            DraftTemplateFamilyAddress.init(
-                spec.template_ref,
-                spec.source_fn_key,
-            ),
-            completed_template.evidence_digest.bytes,
-        );
-        try updateTemplateSpecInterfaceLookups(
-            source_ctx.draft,
-            self.allocator,
-            source_ctx.graph,
-            lookup_prefix,
-            completed_fn_node,
-            @intCast(spec_index),
-        );
+        if (source_ctx.draft.template_specs_by_template.get(spec.template_ref)) |chain| {
+            if (chain.indexed) {
+                const lookup_prefix = try source_ctx.draft.template_spec_lookup.internPrefix(
+                    DraftTemplateFamilyAddress.init(
+                        spec.template_ref,
+                        spec.source_fn_key,
+                    ),
+                    completed_template.evidence_digest.bytes,
+                );
+                try updateTemplateSpecInterfaceLookups(
+                    source_ctx.draft,
+                    self.allocator,
+                    source_ctx.graph,
+                    lookup_prefix,
+                    completed_fn_node,
+                    @intCast(spec_index),
+                );
+            }
+        }
         source_ctx.draft.template_specs.items[spec_index].state = .lowered;
         source_ctx.draft.template_specs.items[spec_index].demand_end =
             @intCast(source_ctx.draft.runtime_value_demands.items.len);
@@ -11984,6 +12576,7 @@ const Builder = struct {
     /// Lower a checked type. Each composite type is an explicit frame whose
     /// children lower in order, so type depth never becomes native call depth.
     fn lowerType(self: *Builder, view: ModuleView, checked_ty: checked.CheckedTypeId) Allocator.Error!Type.TypeId {
+        if (self.activeCheckedTypeCache().get(checkedTypeAddress(view, checked_ty))) |cached| return cached;
         var type_run = TypeLowerRun{};
         defer type_run.deinit(self.allocator);
         errdefer for (type_run.frames.items) |frame| {
@@ -12106,17 +12699,16 @@ const Builder = struct {
             => {},
             .alias => |alias| try type_run.ops.append(gpa, .{ .child = alias.backing }),
             .record => |record| {
-                var current_fields = record.fields;
+                for (0..record.fields.len()) |field_index| {
+                    const field = record.fields.get(field_index);
+                    try type_run.ops.append(gpa, .{ .child = field.ty });
+                    try type_run.ops.append(gpa, .{ .field = field });
+                }
+                if (view.types.payloadTag(record.ext) == .empty_record) return;
                 var current = record.ext;
                 var seen = collections.DenseMap(checked.CheckedTypeId, void).init(gpa);
                 defer seen.deinit();
                 while (true) {
-                    for (0..current_fields.len()) |field_index| {
-                        const field = current_fields.get(field_index);
-                        try type_run.ops.append(gpa, .{ .child = field.ty });
-                        try type_run.ops.append(gpa, .{ .field = field });
-                    }
-                    current_fields = .empty;
                     if (seen.contains(current)) break;
                     try seen.put(current, {});
                     switch (checkedPayload(view, current)) {
@@ -12127,7 +12719,11 @@ const Builder = struct {
                             Common.invariant("open non-record checked row reached Monotype record lowering");
                         },
                         .record => |ext_record| {
-                            current_fields = ext_record.fields;
+                            for (0..ext_record.fields.len()) |field_index| {
+                                const field = ext_record.fields.get(field_index);
+                                try type_run.ops.append(gpa, .{ .child = field.ty });
+                                try type_run.ops.append(gpa, .{ .field = field });
+                            }
                             current = ext_record.ext;
                         },
                         .pending, .field_kind, .err, .tuple, .nominal, .function, .tag_union, .empty_tag_union => Common.invariant("open or non-record checked row reached Monotype record lowering"),
@@ -12136,17 +12732,16 @@ const Builder = struct {
             },
             .tuple => |items| for (items) |item| try type_run.ops.append(gpa, .{ .child = item }),
             .tag_union => |tag_union| {
-                var current_tags = tag_union.tags;
+                for (0..tag_union.tags.len()) |tag_index| {
+                    const tag = tag_union.tags.get(tag_index);
+                    for (tag.args) |arg| try type_run.ops.append(gpa, .{ .child = arg });
+                    try type_run.ops.append(gpa, .{ .tag = tag });
+                }
+                if (view.types.payloadTag(tag_union.ext) == .empty_tag_union) return;
                 var current = tag_union.ext;
                 var seen = collections.DenseMap(checked.CheckedTypeId, void).init(gpa);
                 defer seen.deinit();
                 while (true) {
-                    for (0..current_tags.len()) |tag_index| {
-                        const tag = current_tags.get(tag_index);
-                        for (tag.args) |arg| try type_run.ops.append(gpa, .{ .child = arg });
-                        try type_run.ops.append(gpa, .{ .tag = tag });
-                    }
-                    current_tags = .empty;
                     if (seen.contains(current)) break;
                     try seen.put(current, {});
                     switch (checkedPayload(view, current)) {
@@ -12157,7 +12752,11 @@ const Builder = struct {
                             Common.invariant("open non-tag checked row reached Monotype tag-union lowering");
                         },
                         .tag_union => |ext_union| {
-                            current_tags = ext_union.tags;
+                            for (0..ext_union.tags.len()) |tag_index| {
+                                const tag = ext_union.tags.get(tag_index);
+                                for (tag.args) |arg| try type_run.ops.append(gpa, .{ .child = arg });
+                                try type_run.ops.append(gpa, .{ .tag = tag });
+                            }
                             current = ext_union.ext;
                         },
                         .pending, .field_kind, .err, .record, .tuple, .nominal, .function, .empty_record => Common.invariant("open or non-tag checked row reached Monotype tag-union lowering"),
@@ -14227,12 +14826,15 @@ const Builder = struct {
         extra_ty: ?Type.TypeId,
         root_def: ?Ast.DefId,
         root_fn: ?Ast.FnId,
-        core_maps: *DraftCoreMaps,
+        /// Owned here unless a `DeferredBodyCopy` owns the commit map.
+        core_maps: ?*DraftCoreMaps,
 
         fn deinit(self: ActiveBodyDraftSeal, allocator: Allocator) void {
             allocator.free(self.root_tys);
-            self.core_maps.deinit(allocator);
-            allocator.destroy(self.core_maps);
+            if (self.core_maps) |maps| {
+                maps.deinit(allocator);
+                allocator.destroy(maps);
+            }
         }
     };
 
@@ -15030,14 +15632,14 @@ const Builder = struct {
             defer frozen_field_defaults.deinit(self.allocator);
             ctx.frozen_field_defaults = &frozen_field_defaults;
 
-            const lowered = (try ctx.runLower(.{ .callsite_intrinsic = .{
+            const lowered = (try ctx.runLower(.{ .callsite_intrinsic = try ctx.boxLowerTask(BodyContext.CallsiteIntrinsicTask, .{
                 .intrinsic = boundary.intrinsic,
                 .checked_expr_id = boundary.checked_expr_id,
                 .source_fn_ty = boundary.source_fn_ty,
                 .operands = boundary.operands,
                 .callable_node = boundary.callable_node,
                 .deferred_body = .{ .pre_lowered_args = boundary.pre_lowered_args },
-            } })).exprValue();
+            }) })).exprValue();
             var lowered_expr = body_draft.exprs.items[@backingInt(lowered)];
             const reserved_cell = body_draft.exprs.items[@backingInt(boundary.expr)].ty;
             const reserved_ty = try reserved_cell.seal(graph, sealer);
@@ -15458,6 +16060,7 @@ const Builder = struct {
         if (body_draft.upgrade_owner) {
             if (body_draft.demand_owner) |owner| try self.upgradeDiscoverySpec(owner);
         }
+        try self.commitRecordedTargetSubstitutions(body_draft, committed_types);
         const draft_evaluates = self.draftEvaluates(body_draft);
         try markValueUsedTemplateSpecs(self.allocator, body_draft);
         var spec_index: usize = 0;
@@ -15499,6 +16102,26 @@ const Builder = struct {
                 try self.recordDiscoveryCallee(body_draft, callee);
             }
         }
+    }
+
+    /// Relocate the target substitutions a draft's evidence recorded into the
+    /// coordinator's store with the draft's requests, before any body that
+    /// consumes that evidence lowers.
+    fn commitRecordedTargetSubstitutions(
+        self: *Builder,
+        body_draft: *BodyDraftStore,
+        committed_types: *CommittedGraphTypes,
+    ) Allocator.Error!void {
+        for (body_draft.recorded_target_substitutions.items) |recorded| {
+            const sealed = switch (recorded.*) {
+                .sealed => |sealed| sealed,
+                .live, .committed => Common.invariant("a recorded target substitution committed outside its sealed state"),
+            };
+            const committed = try self.commitSealedSubstitution(committed_types, sealed);
+            if (sealed.len != 0) body_draft.allocator.free(sealed);
+            recorded.* = .{ .committed = committed };
+        }
+        body_draft.recorded_target_substitutions.clearRetainingCapacity();
     }
 
     /// Relocate a shard-sealed substitution into the coordinator's store,
@@ -15966,6 +16589,16 @@ const Builder = struct {
         body_draft.template_specs = .empty;
         body_draft.nested_specs.deinit(body_draft.allocator);
         body_draft.nested_specs = .empty;
+        for (body_draft.recorded_target_substitutions.items) |recorded| {
+            const live = switch (recorded.*) {
+                .live => |live| live,
+                .sealed, .committed => Common.invariant("a recorded target substitution sealed twice"),
+            };
+            if (std.debug.runtime_safety and live.graph != graph) {
+                Common.invariant("a recorded target substitution sealed with another body's graph");
+            }
+            recorded.* = .{ .sealed = try sealSubstitutionWithSealer(body_draft.allocator, sealer, live.subst) };
+        }
     }
 
     /// Consume every remaining frozen-graph query and convert the retained body
@@ -16108,12 +16741,15 @@ const Builder = struct {
     /// Ordered coordinator suffix for a graph-free specialization result.
     /// Type/name IDs are read only from the absorbed epoch's immutable views;
     /// all final Ast IDs and specialization decisions remain coordinator-owned.
+    /// When `deferred` is given, the body's rows are only reserved, and
+    /// `deferred` takes the commit map and the `BodyRowCopy` that writes them.
     fn commitSealedBodyDraft(
         self: *Builder,
         body_draft: *BodyDraftStore,
         root_ty: Type.TypeId,
         committed_types: *CommittedGraphTypes,
         root_def: ?DraftDefId,
+        deferred: ?*DeferredBodyCopy,
     ) Allocator.Error!ActiveBodyDraftSeal {
         var timing_scope = ProcedureTimingScope.begin(self.timing, .body_finalization);
         defer timing_scope.end();
@@ -16129,19 +16765,35 @@ const Builder = struct {
             committed_types,
             BodyDraftStore.finalIdOffsets(self.program),
         );
-        defer commit_map.deinit(self.allocator);
+        var commit_map_owned = true;
+        defer if (commit_map_owned) commit_map.deinit(self.allocator);
         const body_ids = commit_map.ids;
         const output_before = FinalBodyOutputCounts.fromProgram(self.program);
         const commit_extent = self.commitExtent();
-        try body_draft.sealCoreIntoProgramWithMap(
-            self.program,
-            committed_types,
-            commit_map.static_data_ids,
-            body_ids,
-            commit_map.emit_fns,
-            commit_map.emit_defs,
-            commit_map.emit_nested_defs,
-        );
+        if (deferred) |pending| {
+            pending.copy = try body_draft.prepareRowCopy(
+                self.program,
+                committed_types,
+                commit_map.static_data_ids,
+                body_ids,
+                commit_map.emit_fns,
+                commit_map.emit_defs,
+                commit_map.emit_nested_defs,
+            );
+            pending.commit_map = commit_map;
+            commit_map_owned = false;
+            self.program.setRowsCopying(true);
+        } else {
+            try body_draft.sealCoreIntoProgramWithMap(
+                self.program,
+                committed_types,
+                commit_map.static_data_ids,
+                body_ids,
+                commit_map.emit_fns,
+                commit_map.emit_defs,
+                commit_map.emit_nested_defs,
+            );
+        }
         self.final_body_output_allowance.addDelta(output_before, FinalBodyOutputCounts.fromProgram(self.program));
         try self.commitDraftRootValueReads(body_draft, body_ids);
         try self.markDraftNestedReady(body_draft, body_ids);
@@ -16153,9 +16805,12 @@ const Builder = struct {
         returned_ids.fn_slots = &.{};
         returned_ids.fn_demand_shaped = &.{};
         returned_ids.def_ids = &.{};
-        const retained_core_maps = commit_map.core_maps orelse
-            Common.invariant("sealed body draft commit map lost its core remapping before handoff");
-        commit_map.core_maps = null;
+        const retained_core_maps: ?*DraftCoreMaps = if (commit_map_owned) blk: {
+            const maps = commit_map.core_maps orelse
+                Common.invariant("sealed body draft commit map lost its core remapping before handoff");
+            commit_map.core_maps = null;
+            break :blk maps;
+        } else null;
         return .{
             .ids = returned_ids,
             .root_ty = sealed_root,
@@ -17132,12 +17787,6 @@ const DraftExpr = struct {
     data: DraftExprData,
 };
 
-const PendingSealedExpr = struct {
-    expr: Ast.Expr,
-    loc: base.SourceLoc,
-    region: base.Region,
-};
-
 const BodyExpr = struct {
     ty: Type.TypeId,
     data: DraftExprData,
@@ -17365,7 +18014,7 @@ fn sealedDefIdentity(
     program: *Ast.Program,
     committed_types: *CommittedGraphTypes,
     seed: IdentitySeed,
-    args: Ast.Span(Ast.TypedLocal),
+    arg_tys: []const Type.TypeId,
     ret: Type.TypeId,
 ) Allocator.Error!names.TypeDigest {
     var hasher = TypeDigestHasher.init();
@@ -17379,10 +18028,9 @@ fn sealedDefIdentity(
         const ty = try cell.sealCommitted(committed_types);
         hasher.update(&program.types.specializationDigest(&program.names, ty).bytes);
     }
-    const locals = program.typedLocalSpan(args);
-    hashU32(&hasher, @intCast(GuardedList.borrowLen(locals)));
-    for (0..GuardedList.borrowLen(locals)) |index| {
-        hasher.update(&program.types.specializationDigest(&program.names, GuardedList.at(locals, index).ty).bytes);
+    hashU32(&hasher, @intCast(arg_tys.len));
+    for (arg_tys) |ty| {
+        hasher.update(&program.types.specializationDigest(&program.names, ty).bytes);
     }
     hasher.update(&program.types.specializationDigest(&program.names, ret).bytes);
     return .{ .bytes = hasher.finalResult() };
@@ -17900,6 +18548,10 @@ const OptionalEagerTemplateResolution = collections.OptionalStruct(EagerTemplate
 const TemplateSpecChain = struct {
     head: u32,
     tail: u32,
+    /// True once specs in this chain have been registered in `template_spec_lookup`.
+    /// Single-call templates defer indexing (and sealing/digesting their request
+    /// type) until a second request for the same template arrives in the draft.
+    indexed: bool = false,
 };
 
 const DraftTemplateSpec = struct {
@@ -19343,6 +19995,9 @@ const BodyDraftStore = struct {
     /// Generated-codec contracts this draft's graph instantiated without
     /// consulting enclosing evidence.
     codec_contract_instances: std.ArrayListUnmanaged(CachedCodecContractInstance) = .empty,
+    /// The target substitutions this draft's evidence recorded in its own
+    /// graph, which seal with the graph and commit with the draft.
+    recorded_target_substitutions: std.ArrayListUnmanaged(*RecordedTargetSubstitution) = .empty,
     symbol_domain: SymbolDomain,
     worker_local_symbol_count: u32,
     fns: std.ArrayList(DraftFn),
@@ -19767,6 +20422,11 @@ const BodyDraftStore = struct {
         self.leading.deinit(self.allocator);
         self.scope_roots.deinit(self.allocator);
         self.codec_contract_instances.deinit(self.allocator);
+        for (self.recorded_target_substitutions.items) |recorded| switch (recorded.*) {
+            .sealed => |sealed| if (sealed.len != 0) self.allocator.free(sealed),
+            .live, .committed => {},
+        };
+        self.recorded_target_substitutions.deinit(self.allocator);
         self.interface_replay.deinit(self.allocator);
         self.demand_overrides.deinit(self.allocator);
         for (self.template_specs.items) |*spec| {
@@ -20846,10 +21506,29 @@ const BodyDraftStore = struct {
         emit_defs: ?[]const bool,
         emit_nested_defs: ?[]const bool,
     ) Allocator.Error!void {
-        var shared_literal_root_defs = collections.DenseMap(DraftDefId, Ast.DefId).init(program.allocator);
-        defer shared_literal_root_defs.deinit();
-        var ids = draft_ids;
-        ids.shared_literal_root_defs = &shared_literal_root_defs;
+        var copy = try self.prepareRowCopy(program, committed_types, static_data_ids, draft_ids, emit_fns, emit_defs, emit_nested_defs);
+        defer copy.deinit(program.allocator);
+        copy.run();
+        try copy.finish(program);
+    }
+
+    /// Commit this draft into the program except for the rows `BodyRowCopy`
+    /// writes, which it reserves, and return that copy for the caller to run
+    /// now or once it has handed out the work this body discovered.
+    fn prepareRowCopy(
+        self: *const BodyDraftStore,
+        program: *Ast.Program,
+        committed_types: *CommittedGraphTypes,
+        static_data_ids: []const Common.StaticDataId,
+        draft_ids: FinalIdOffsets,
+        emit_fns: ?[]const bool,
+        emit_defs: ?[]const bool,
+        emit_nested_defs: ?[]const bool,
+    ) Allocator.Error!BodyRowCopy {
+        var copy = BodyRowCopy.init(self, program.allocator, draft_ids, static_data_ids);
+        errdefer copy.deinit(program.allocator);
+        const ids = copy.finalIds();
+        const shared_literal_root_defs = &copy.shared_literal_root_defs;
         const evidence_span = try program.addConstFnEvidence(.{
             .nodes = self.const_fn_evidence.items,
             .targets = self.const_fn_evidence_targets.items,
@@ -20905,67 +21584,45 @@ const BodyDraftStore = struct {
             }
         }
 
-        try program.expr_ids.ensureUnusedCapacity(program.allocator, self.expr_ids.items.len);
-        for (self.expr_ids.items, 0..) |id, index| if (ids.retained(.expr_ids, index)) program.expr_ids.appendAssumeCapacity(ids.expr(id));
+        // Every value a copied row takes from a shared store (a type, a
+        // label, a compile-time root, a capture operand span, a nominal
+        // layer) commits here, in the order the rows commit, so `BodyRowCopy`
+        // writes the rows reading only this draft and what it records.
+        for (self.expr_ids.items, 0..) |_, index| {
+            if (ids.retained(.expr_ids, index)) copy.counts.expr_ids += 1;
+        }
+        for (self.pat_ids.items, 0..) |_, index| {
+            if (ids.retained(.pat_ids, index)) copy.counts.pat_ids += 1;
+        }
+        for (self.stmt_ids.items, 0..) |_, index| {
+            if (ids.retained(.stmt_ids, index)) copy.counts.stmt_ids += 1;
+        }
 
-        try program.pat_ids.ensureUnusedCapacity(program.allocator, self.pat_ids.items.len);
-        for (self.pat_ids.items, 0..) |id, index| if (ids.retained(.pat_ids, index)) program.pat_ids.appendAssumeCapacity(ids.pat(id));
-
-        try program.stmt_ids.ensureUnusedCapacity(program.allocator, self.stmt_ids.items.len);
-        for (self.stmt_ids.items, 0..) |id, index| if (ids.retained(.stmt_ids, index)) program.stmt_ids.appendAssumeCapacity(ids.stmt(id));
-
-        try program.field_exprs.ensureUnusedCapacity(program.allocator, self.field_exprs.items.len);
+        try copy.field_expr_names.ensureTotalCapacity(program.allocator, self.field_exprs.items.len);
         for (self.field_exprs.items, 0..) |field, index| {
             if (!ids.retained(.field_exprs, index)) continue;
-            program.field_exprs.appendAssumeCapacity(.{
-                .name = try committed_types.commitRecordFieldName(field.name),
-                .value = ids.expr(field.value),
-            });
+            copy.field_expr_names.appendAssumeCapacity(try committed_types.commitRecordFieldName(field.name));
         }
 
-        try program.field_access_segments.ensureUnusedCapacity(program.allocator, self.field_access_segments.items.len);
+        try copy.field_access_segment_names.ensureTotalCapacity(program.allocator, self.field_access_segments.items.len);
         for (self.field_access_segments.items) |segment| {
-            program.field_access_segments.appendAssumeCapacity(.{
-                .field = try committed_types.commitRecordFieldName(segment.field),
-            });
+            copy.field_access_segment_names.appendAssumeCapacity(try committed_types.commitRecordFieldName(segment.field));
         }
 
-        try program.record_destructs.ensureUnusedCapacity(program.allocator, self.record_destructs.items.len);
+        try copy.record_destruct_names.ensureTotalCapacity(program.allocator, self.record_destructs.items.len);
         for (self.record_destructs.items, 0..) |field, index| {
             if (!ids.retained(.record_destructs, index)) continue;
-            program.record_destructs.appendAssumeCapacity(.{
-                .name = try committed_types.commitRecordFieldName(field.name),
-                .pattern = ids.pat(field.pattern),
-            });
+            copy.record_destruct_names.appendAssumeCapacity(try committed_types.commitRecordFieldName(field.name));
         }
 
-        try program.str_pattern_steps.ensureUnusedCapacity(program.allocator, self.str_pattern_steps.items.len);
-        for (self.str_pattern_steps.items, 0..) |step, index| {
-            if (!ids.retained(.str_pattern_steps, index)) continue;
-            program.str_pattern_steps.appendAssumeCapacity(.{
-                .capture = .of(if (step.capture.get()) |capture| ids.pat(capture) else null),
-                .delimiter = ids.stringLiteral(step.delimiter),
-            });
+        for (self.str_pattern_steps.items, 0..) |_, index| {
+            if (ids.retained(.str_pattern_steps, index)) copy.counts.str_pattern_steps += 1;
         }
-
-        try program.branches.ensureUnusedCapacity(program.allocator, self.branches.items.len);
-        for (self.branches.items, 0..) |branch, index| {
-            if (!ids.retained(.branches, index)) continue;
-            program.branches.appendAssumeCapacity(.{
-                .pat = ids.pat(branch.pat),
-                .bindings = ids.stmtSpan(branch.bindings),
-                .guard = .of(if (branch.guard.get()) |guard| ids.expr(guard) else null),
-                .body = ids.expr(branch.body),
-            });
+        for (self.branches.items, 0..) |_, index| {
+            if (ids.retained(.branches, index)) copy.counts.branches += 1;
         }
-
-        try program.if_branches.ensureUnusedCapacity(program.allocator, self.if_branches.items.len);
-        for (self.if_branches.items, 0..) |branch, index| {
-            if (!ids.retained(.if_branches, index)) continue;
-            program.if_branches.appendAssumeCapacity(.{
-                .cond = ids.expr(branch.cond),
-                .body = ids.expr(branch.body),
-            });
+        for (self.if_branches.items, 0..) |_, index| {
+            if (ids.retained(.if_branches, index)) copy.counts.if_branches += 1;
         }
 
         try program.locals.ensureUnusedCapacity(program.allocator, self.locals.items.len);
@@ -21012,22 +21669,22 @@ const BodyDraftStore = struct {
             });
         }
 
-        try program.typed_locals.ensureUnusedCapacity(program.allocator, self.typed_locals.items.len);
+        try copy.typed_local_tys.ensureTotalCapacity(program.allocator, self.typed_locals.items.len);
         for (self.typed_locals.items, 0..) |typed, index| {
             if (!ids.retained(.typed_locals, index)) continue;
-            program.typed_locals.appendAssumeCapacity(.{
-                .local = ids.local(typed.local),
-                .ty = try typed.ty.sealCommitted(committed_types),
-            });
+            copy.typed_local_tys.appendAssumeCapacity(try typed.ty.sealCommitted(committed_types));
         }
 
-        try program.pats.ensureUnusedCapacity(program.allocator, self.pats.items.len);
         for (self.pats.items, 0..) |pat, index| {
             if (!ids.retained(.pats, index)) continue;
-            program.pats.appendAssumeCapacity(.{
-                .ty = try pat.ty.sealCommitted(committed_types),
-                .data = try BodyDraftStore.sealCorePatData(committed_types, ids, pat.data),
-            });
+            copy.counts.pats += 1;
+            const ty = try pat.ty.sealCommitted(committed_types);
+            try copy.pat_tape.append(program.allocator, @backingInt(ty));
+            switch (pat.data) {
+                .tag => |tag| try copy.pat_tape.append(program.allocator, @backingInt(try committed_types.commitTagName(tag.name))),
+                .nominal => try BodyRowCopy.recordJoinDestination(&copy.pat_tape, program.allocator, Ast.nominalPatJoinDestination(&program.types, ty)),
+                .bind, .wildcard, .as, .record, .tuple, .list, .int_lit, .dec_lit, .frac_f32_lit, .frac_f64_lit, .str_lit, .str_pattern => {},
+            }
         }
 
         // A literal root commits with its definition, which commits exactly
@@ -21041,7 +21698,7 @@ const BodyDraftStore = struct {
             if (emit_defs) |emit| if (!emit[@backingInt(root.def)]) continue;
             const def = self.defs.items[@backingInt(root.def)];
             const seed = def.identity_seed orelse Common.invariant("literal root definition had no identity seed");
-            const identity = try sealedDefIdentity(program, committed_types, seed, ids.typedLocalSpan(def.args), try def.ret.sealCommitted(committed_types));
+            const identity = try sealedDefIdentity(program, committed_types, seed, copy.typedLocalTypes(ids.typedLocalSpan(def.args)), try def.ret.sealCommitted(committed_types));
             const entry = try program.literal_root_by_identity.getOrPut(program.allocator, identity);
             if (entry.found_existing) {
                 try shared_literal_root_defs.put(root.def, program.literal_roots.get(@backingInt(entry.value_ptr.*)).def);
@@ -21053,61 +21710,77 @@ const BodyDraftStore = struct {
             try comptime_roots.put(root.read, try program.addComptimeValueRoot(descriptor));
         }
 
-        var retained_expr_count: usize = 0;
-        for (self.exprs.items, 0..) |_, index| {
-            if (ids.retained(.exprs, index)) retained_expr_count += 1;
-        }
-        const nominal_backing_expr_start: u32 = @intCast(program.exprCount() + retained_expr_count);
-        var nominal_backing_exprs = std.ArrayList(PendingSealedExpr).empty;
-        defer nominal_backing_exprs.deinit(program.allocator);
-
-        try program.exprs.ensureUnusedCapacity(program.allocator, retained_expr_count);
-        try program.expr_locs.ensureUnusedCapacity(program.allocator, retained_expr_count);
-        try program.expr_regions.ensureUnusedCapacity(program.allocator, retained_expr_count);
         for (self.exprs.items, 0..) |expr, index| {
             if (!ids.retained(.exprs, index)) continue;
-            const sealed_ty = try expr.ty.sealCommitted(committed_types);
-            const sealed_data = try self.sealCoreExprData(
-                program,
-                ids,
-                committed_types,
-                static_data_ids,
-                &comptime_roots,
-                expr.data,
-            );
-            const loc = ids.sourceLoc(self.expr_locs.items[index]);
-            const region = self.expr_regions.items[index];
-            const sealed_expr = try BodyDraftStore.sealConstructorExprWithNominalBackings(
-                program,
-                &nominal_backing_exprs,
-                nominal_backing_expr_start,
-                sealed_ty,
-                sealed_data,
-                loc,
-                region,
-            );
-            program.exprs.appendAssumeCapacity(.{
-                .ty = sealed_expr.ty,
-                .data = sealed_expr.data,
-            });
-            program.expr_locs.appendAssumeCapacity(loc);
-            program.expr_regions.appendAssumeCapacity(region);
-        }
-        for (nominal_backing_exprs.items) |pending| {
-            try program.exprs.append(program.allocator, pending.expr);
-            try program.expr_locs.append(program.allocator, pending.loc);
-            try program.expr_regions.append(program.allocator, pending.region);
+            copy.counts.exprs += 1;
+            const ty = try expr.ty.sealCommitted(committed_types);
+            try copy.expr_tape.append(program.allocator, @backingInt(ty));
+            try self.recordCopiedExprData(program, &ids, committed_types, &comptime_roots, &copy.expr_tape, expr.data);
+            switch (expr.data) {
+                .tag, .record, .tuple => copy.nominal_backing_exprs += try BodyRowCopy.recordConstructionLayers(&copy.expr_tape, program.allocator, &program.types, ty),
+                .nominal => try BodyRowCopy.recordJoinDestination(&copy.expr_tape, program.allocator, Ast.nominalExprJoinDestination(&program.types, ty)),
+                .local,
+                .unit,
+                .pending_deferred,
+                .row_widen,
+                .@"unreachable",
+                .int_lit,
+                .frac_f32_lit,
+                .frac_f64_lit,
+                .dec_lit,
+                .str_lit,
+                .bytes_lit,
+                .static_data_candidate,
+                .comptime_value,
+                .list,
+                .record_update,
+                .let_,
+                .lambda,
+                .def_ref,
+                .fn_def,
+                .fn_ref,
+                .call_value,
+                .call_proc,
+                .low_level,
+                .field_access,
+                .tuple_access,
+                .structural_eq,
+                .structural_hash,
+                .match_,
+                .if_,
+                .uninitialized,
+                .uninitialized_payload,
+                .if_initialized_payload,
+                .try_sequence,
+                .try_record_sequence,
+                .block,
+                .loop_,
+                .break_,
+                .continue_,
+                .join_point,
+                .jump,
+                .return_,
+                .crash,
+                .checked_error,
+                .comptime_exhaustiveness_failed,
+                .dbg,
+                .expect_err,
+                .literal_rejected,
+                .expect,
+                => {},
+            }
         }
 
-        try program.stmts.ensureUnusedCapacity(program.allocator, self.stmts.items.len);
-        try program.stmt_locs.ensureUnusedCapacity(program.allocator, self.stmts.items.len);
-        try program.stmt_regions.ensureUnusedCapacity(program.allocator, self.stmts.items.len);
         for (self.stmts.items, 0..) |stmt, index| {
             if (!ids.retained(.stmts, index)) continue;
-            program.stmts.appendAssumeCapacity(try self.sealCoreStmt(ids, committed_types, stmt));
-            program.stmt_locs.appendAssumeCapacity(ids.sourceLoc(self.stmt_locs.items[index]));
-            program.stmt_regions.appendAssumeCapacity(self.stmt_regions.items[index]);
+            copy.counts.stmts += 1;
+            switch (stmt) {
+                .return_ => |ret| try copy.return_tys.append(program.allocator, try self.return_targets.items[@backingInt(ret.target)].sealCommitted(committed_types)),
+                .uninitialized, .let_, .expr, .expect, .dbg, .crash, .checked_error => {},
+            }
         }
+
+        try copy.reserve(program, ids);
 
         try program.fns.ensureUnusedCapacity(program.allocator, self.fns.items.len);
         for (self.fns.items, 0..) |fn_, index| {
@@ -21130,7 +21803,7 @@ const BodyDraftStore = struct {
             const sealed_args = ids.typedLocalSpan(def.args);
             const sealed_ret = try def.ret.sealCommitted(committed_types);
             const root_identity: ?names.TypeDigest = if (def.identity_seed) |seed|
-                try sealedDefIdentity(program, committed_types, seed, sealed_args, sealed_ret)
+                try sealedDefIdentity(program, committed_types, seed, copy.typedLocalTypes(sealed_args), sealed_ret)
             else
                 null;
             program.defs.appendAssumeCapacity(.{
@@ -21194,6 +21867,7 @@ const BodyDraftStore = struct {
                 .ty = try request.ty.sealCommitted(committed_types),
             });
         }
+        return copy;
     }
 
     fn sourceText(self: *const BodyDraftStore, span: DraftSpan(u8)) []const u8 {
@@ -21231,153 +21905,6 @@ const BodyDraftStore = struct {
             .const_evidence_frames = .{ .start = evidence_frames_start + template.const_evidence_frames.start, .len = template.const_evidence_frames.len },
             .const_evidence_frame_head = template.const_evidence_frame_head,
         };
-    }
-
-    fn sealCorePatData(
-        committed_types: *CommittedGraphTypes,
-        ids: FinalIdOffsets,
-        data: DraftPatData,
-    ) Allocator.Error!Ast.PatData {
-        return switch (data) {
-            .bind => |local| .{ .bind = ids.local(local) },
-            .wildcard => .wildcard,
-            .as => |as| .{ .as = .{
-                .pattern = ids.pat(as.pattern),
-                .local = ids.local(as.local),
-            } },
-            .record => |span| .{ .record = ids.recordDestructSpan(span) },
-            .tuple => |span| .{ .tuple = ids.patSpan(span) },
-            .list => |list| .{ .list = .{
-                .patterns = ids.patSpan(list.patterns),
-                .rest = .of(if (list.rest.get()) |rest| .{
-                    .index = rest.index,
-                    .pattern = .of(if (rest.pattern.get()) |pattern| ids.pat(pattern) else null),
-                } else null),
-            } },
-            .tag => |tag| .{ .tag = .{
-                .name = try committed_types.commitTagName(tag.name),
-                .payloads = ids.patSpan(tag.payloads),
-            } },
-            .nominal => |pat| .{ .nominal = ids.pat(pat) },
-            .int_lit => |value| .{ .int_lit = value },
-            .dec_lit => |value| .{ .dec_lit = value },
-            .frac_f32_lit => |value| .{ .frac_f32_lit = value },
-            .frac_f64_lit => |value| .{ .frac_f64_lit = value },
-            .str_lit => |literal| .{ .str_lit = ids.stringLiteral(literal) },
-            .str_pattern => |pattern| .{ .str_pattern = .{
-                .prefix = ids.stringLiteral(pattern.prefix),
-                .steps = ids.strPatternStepSpan(pattern.steps),
-                .end = pattern.end,
-            } },
-        };
-    }
-
-    fn sealCoreReturn(self: *const BodyDraftStore, ids: FinalIdOffsets, committed_types: *CommittedGraphTypes, ret: DraftReturn) Allocator.Error!Ast.Return {
-        return .{
-            .value = ids.expr(ret.value),
-            .target = try self.return_targets.items[@backingInt(ret.target)].sealCommitted(committed_types),
-        };
-    }
-
-    fn sealConstructorExprWithNominalBackings(
-        program: *Ast.Program,
-        pending: *std.ArrayList(PendingSealedExpr),
-        pending_start: u32,
-        ty: Type.TypeId,
-        data: Ast.ExprData,
-        loc: base.SourceLoc,
-        region: base.Region,
-    ) Allocator.Error!Ast.Expr {
-        return switch (data) {
-            .tag, .record, .tuple => try BodyDraftStore.sealConstructorExprWithNominalBackingsInner(
-                program,
-                pending,
-                pending_start,
-                ty,
-                data,
-                loc,
-                region,
-            ),
-            .local,
-            .unit,
-            .@"unreachable",
-            .int_lit,
-            .frac_f32_lit,
-            .frac_f64_lit,
-            .dec_lit,
-            .str_lit,
-            .bytes_lit,
-            .static_data_candidate,
-            .comptime_value,
-            .typed_boundary,
-            .row_widen,
-            .list,
-            .record_update,
-            .nominal,
-            .let_,
-            .lambda,
-            .def_ref,
-            .fn_def,
-            .fn_ref,
-            .call_value,
-            .call_proc,
-            .low_level,
-            .field_access,
-            .tuple_access,
-            .structural_eq,
-            .structural_hash,
-            .match_,
-            .if_,
-            .uninitialized,
-            .uninitialized_payload,
-            .if_initialized_payload,
-            .try_sequence,
-            .try_record_sequence,
-            .block,
-            .loop_,
-            .break_,
-            .continue_,
-            .join_point,
-            .jump,
-            .return_,
-            .crash,
-            .checked_error,
-            .comptime_exhaustiveness_failed,
-            .dbg,
-            .expect_err,
-            .literal_rejected,
-            .expect,
-            => .{ .ty = ty, .data = data },
-        };
-    }
-
-    fn sealConstructorExprWithNominalBackingsInner(
-        program: *Ast.Program,
-        pending: *std.ArrayList(PendingSealedExpr),
-        pending_start: u32,
-        ty: Type.TypeId,
-        data: Ast.ExprData,
-        loc: base.SourceLoc,
-        region: base.Region,
-    ) Allocator.Error!Ast.Expr {
-        const layer = nominalConstructionLayer(&program.types, ty) orelse
-            return .{ .ty = ty, .data = data };
-        const backing_expr = try BodyDraftStore.sealConstructorExprWithNominalBackingsInner(
-            program,
-            pending,
-            pending_start,
-            layer.backing,
-            data,
-            loc,
-            region,
-        );
-        const backing_id: Ast.ExprId = @fromBackingInt(@intCast(pending_start + @as(u32, @intCast(pending.items.len))));
-        try pending.append(program.allocator, .{
-            .expr = backing_expr,
-            .loc = loc,
-            .region = region,
-        });
-        return .{ .ty = layer.named, .data = .{ .nominal = backing_id } };
     }
 
     fn sealCallCaptureOperandSpan(
@@ -21466,15 +21993,14 @@ const BodyDraftStore = struct {
         return try program.addCaptureOperandSpan(operands);
     }
 
-    fn sealCoreExprData(
-        self: *const BodyDraftStore,
-        program: *Ast.Program,
-        ids: FinalIdOffsets,
-        committed_types: *CommittedGraphTypes,
+    /// An expression's copied data, taking what it reads from a shared store
+    /// from `tape` (`recordCopiedExprData`).
+    fn copyExprData(
+        ids: *const FinalIdOffsets,
         static_data_ids: []const Common.StaticDataId,
-        comptime_roots: *collections.DenseMap(DraftComptimeValueRootId, Common.ComptimeValueRootId),
         data: DraftExprData,
-    ) Allocator.Error!Ast.ExprData {
+        tape: *BodyRowCopy.Tape,
+    ) Ast.ExprData {
         return switch (data) {
             .local => |local| .{ .local = ids.local(local) },
             .unit => .unit,
@@ -21490,7 +22016,7 @@ const BodyDraftStore = struct {
                 .product_width = literal.product_width,
             } },
             .comptime_value => |value| .{ .comptime_value = .{
-                .root = try self.commitComptimeValueRoot(program, comptime_roots, value.root),
+                .root = @fromBackingInt(tape.next()),
                 .initializer = ids.expr(value.initializer),
             } },
             .static_data_candidate => |candidate| blk: {
@@ -21517,7 +22043,7 @@ const BodyDraftStore = struct {
                 .fields = ids.fieldExprSpan(update.fields),
             } },
             .tag => |tag| .{ .tag = .{
-                .name = try committed_types.commitTagName(tag.name),
+                .name = @fromBackingInt(tape.next()),
                 .payloads = ids.exprSpan(tag.payloads),
             } },
             .nominal => |expr| .{ .nominal = ids.expr(expr) },
@@ -21554,7 +22080,7 @@ const BodyDraftStore = struct {
                 .func, .lifted, .declared_root => .{ .call_proc = .{
                     .callee = ids.procCallee(call.callee),
                     .args = ids.exprSpan(call.args),
-                    .captures = try self.sealCallCaptureOperandSpan(program, ids, call.captures),
+                    .captures = .{ .start = tape.next(), .len = tape.next() },
                     .is_cold = call.is_cold,
                     .demand_shaped = ids.callDemandShaped(call.callee),
                 } },
@@ -21614,15 +22140,15 @@ const BodyDraftStore = struct {
             .try_record_sequence => |try_| .{ .try_record_sequence = .{
                 .try_expr = ids.expr(try_.try_expr),
                 .value_local = ids.local(try_.value_local),
-                .value_field = try committed_types.commitRecordFieldName(try_.value_field),
+                .value_field = @fromBackingInt(tape.next()),
                 .rest_local = ids.local(try_.rest_local),
-                .rest_field = try committed_types.commitRecordFieldName(try_.rest_field),
+                .rest_field = @fromBackingInt(tape.next()),
                 .err_is_cold = try_.err_is_cold,
                 .err_target = if (try_.err_target) |target| @fromBackingInt(@intCast(@backingInt(ids.expr(target)))) else null,
                 .ok_body = ids.expr(try_.ok_body),
             } },
             .block => |block| .{ .block = .{
-                .statements = self.stmtSpan(ids, block.statements),
+                .statements = ids.stmtSpan(block.statements),
                 .final_expr = ids.expr(block.final_expr),
             } },
             .loop_ => |loop| .{ .loop_ = .{
@@ -21647,7 +22173,7 @@ const BodyDraftStore = struct {
                 .loop_params = ids.typedLocalSpan(jump.loop_params),
                 .loop_values = ids.exprSpan(jump.loop_values),
             } },
-            .return_ => |ret| .{ .return_ = try self.sealCoreReturn(ids, committed_types, ret) },
+            .return_ => |ret| .{ .return_ = .{ .value = ids.expr(ret.value), .target = tape.nextType() } },
             .row_widen => |widen| .{ .row_widen = .{ .value = ids.expr(widen.value) } },
             .crash => |literal| .{ .crash = ids.stringLiteral(literal) },
             .checked_error => |literal| .{ .checked_error = ids.stringLiteral(literal) },
@@ -21665,26 +22191,82 @@ const BodyDraftStore = struct {
         };
     }
 
-    fn sealCoreStmt(self: *const BodyDraftStore, ids: FinalIdOffsets, committed_types: *CommittedGraphTypes, stmt: DraftStmt) Allocator.Error!Ast.Stmt {
-        return switch (stmt) {
-            .uninitialized => |pat| .{ .uninitialized = ids.pat(pat) },
-            .let_ => |let_| .{ .let_ = .{
-                .pat = ids.pat(let_.pat),
-                .value = ids.expr(let_.value),
-                .recursive = let_.recursive,
-                .comptime_site = .of(if (let_.comptime_site.get()) |site| ids.comptimeSite(site) else null),
-            } },
-            .expr => |expr| .{ .expr = ids.expr(expr) },
-            .expect => |expr| .{ .expect = ids.expr(expr) },
-            .dbg => |expr| .{ .dbg = ids.expr(expr) },
-            .return_ => |ret| .{ .return_ = try self.sealCoreReturn(ids, committed_types, ret) },
-            .crash => |literal| .{ .crash = ids.stringLiteral(literal) },
-            .checked_error => |literal| .{ .checked_error = ids.stringLiteral(literal) },
-        };
-    }
-
-    fn stmtSpan(_: *const BodyDraftStore, ids: FinalIdOffsets, span: DraftSpan(DraftStmtId)) Ast.Span(Ast.StmtId) {
-        return ids.stmtSpan(span);
+    /// Commit, in order, what an expression's data reads from a store other
+    /// bodies share, recording it for `copyExprData`.
+    fn recordCopiedExprData(
+        self: *const BodyDraftStore,
+        program: *Ast.Program,
+        ids: *const FinalIdOffsets,
+        committed_types: *CommittedGraphTypes,
+        comptime_roots: *collections.DenseMap(DraftComptimeValueRootId, Common.ComptimeValueRootId),
+        tape: *std.ArrayList(u32),
+        data: DraftExprData,
+    ) Allocator.Error!void {
+        const allocator = program.allocator;
+        switch (data) {
+            .comptime_value => |value| try tape.append(allocator, @backingInt(try self.commitComptimeValueRoot(program, comptime_roots, value.root))),
+            .tag => |tag| try tape.append(allocator, @backingInt(try committed_types.commitTagName(tag.name))),
+            .call_proc => |call| switch (call.callee) {
+                .value => {},
+                .func, .lifted, .declared_root => {
+                    const captures = try self.sealCallCaptureOperandSpan(program, ids.*, call.captures);
+                    try tape.appendSlice(allocator, &.{ captures.start, captures.len });
+                },
+            },
+            .try_record_sequence => |try_| try tape.appendSlice(allocator, &.{
+                @backingInt(try committed_types.commitRecordFieldName(try_.value_field)),
+                @backingInt(try committed_types.commitRecordFieldName(try_.rest_field)),
+            }),
+            .return_ => |ret| try tape.append(allocator, @backingInt(try self.return_targets.items[@backingInt(ret.target)].sealCommitted(committed_types))),
+            .local,
+            .unit,
+            .pending_deferred,
+            .row_widen,
+            .@"unreachable",
+            .int_lit,
+            .frac_f32_lit,
+            .frac_f64_lit,
+            .dec_lit,
+            .str_lit,
+            .bytes_lit,
+            .static_data_candidate,
+            .list,
+            .tuple,
+            .record,
+            .record_update,
+            .nominal,
+            .let_,
+            .lambda,
+            .def_ref,
+            .fn_def,
+            .fn_ref,
+            .call_value,
+            .low_level,
+            .field_access,
+            .tuple_access,
+            .structural_eq,
+            .structural_hash,
+            .match_,
+            .if_,
+            .uninitialized,
+            .uninitialized_payload,
+            .if_initialized_payload,
+            .try_sequence,
+            .block,
+            .loop_,
+            .break_,
+            .continue_,
+            .join_point,
+            .jump,
+            .crash,
+            .checked_error,
+            .comptime_exhaustiveness_failed,
+            .dbg,
+            .expect_err,
+            .literal_rejected,
+            .expect,
+            => {},
+        }
     }
 };
 
@@ -21720,6 +22302,625 @@ test "ordered worker-local symbol relocation reserves distinct deterministic dom
     try std.testing.expectEqual(SymbolDomain.coordinator, first.symbol_domain);
     try std.testing.expectEqual(SymbolDomain.coordinator, second.symbol_domain);
 }
+
+/// One body draft's rows on their way into the program. The coordinator
+/// commits, in the order the rows commit, every value the rows read from a
+/// store other bodies share (types, labels, compile-time roots, capture
+/// operand spans, nominal construction layers), records them here, and
+/// reserves the rows' final ranges (`BodyDraftStore.prepareRowCopy`). `run`
+/// then builds and writes the rows and their join edges reading only the
+/// draft and what this records, so the coordinator may run it after moving
+/// on to other work. Nothing may grow or read the reserved lists until
+/// `finish`.
+const BodyRowCopy = struct {
+    draft: *const BodyDraftStore,
+    ids: FinalIdOffsets,
+    static_data_ids: []const Common.StaticDataId,
+    /// Literal root definitions this draft converts at a type an earlier
+    /// commit already owns a root for (`FinalIdOffsets.shared_literal_root_defs`).
+    shared_literal_root_defs: collections.DenseMap(DraftDefId, Ast.DefId),
+    /// Per retained expression, in order: its type, then what its data reads
+    /// (`recordCopiedExprData`), then its nominal construction layers or join
+    /// destination.
+    expr_tape: std.ArrayList(u32) = .empty,
+    /// Per retained pattern, in order: its type, then its tag label or join
+    /// destination.
+    pat_tape: std.ArrayList(u32) = .empty,
+    /// The target type of each retained `return` statement, in order.
+    return_tys: std.ArrayList(Type.TypeId) = .empty,
+    typed_local_tys: std.ArrayList(Type.TypeId) = .empty,
+    field_expr_names: std.ArrayList(names.RecordFieldNameId) = .empty,
+    field_access_segment_names: std.ArrayList(names.RecordFieldNameId) = .empty,
+    record_destruct_names: std.ArrayList(names.RecordFieldNameId) = .empty,
+    counts: Counts = .{},
+    /// Backing expressions the construction layers add after the retained
+    /// expressions.
+    nominal_backing_exprs: u32 = 0,
+    rows: Rows = undefined,
+    /// The join edges of the copied rows, which `finish` records.
+    row_join_edges: std.ArrayList(Ast.RowJoinEdge) = .empty,
+    failed: bool = false,
+
+    const Counts = struct {
+        expr_ids: u32 = 0,
+        pat_ids: u32 = 0,
+        stmt_ids: u32 = 0,
+        str_pattern_steps: u32 = 0,
+        branches: u32 = 0,
+        if_branches: u32 = 0,
+        pats: u32 = 0,
+        exprs: u32 = 0,
+        stmts: u32 = 0,
+    };
+
+    fn RowSpan(comptime T: type, comptime list_name: []const u8) type {
+        return collections.GuardedList.BorrowSpanMut(T, "monotype.Program." ++ list_name);
+    }
+
+    const Rows = struct {
+        expr_ids: RowSpan(Ast.ExprId, "expr_ids"),
+        pat_ids: RowSpan(Ast.PatId, "pat_ids"),
+        stmt_ids: RowSpan(Ast.StmtId, "stmt_ids"),
+        field_exprs: RowSpan(Ast.FieldExpr, "field_exprs"),
+        field_access_segments: RowSpan(Ast.FieldAccessSegment, "field_access_segments"),
+        record_destructs: RowSpan(Ast.RecordDestruct, "record_destructs"),
+        str_pattern_steps: RowSpan(Ast.StrPatternStep, "str_pattern_steps"),
+        branches: RowSpan(Ast.Branch, "branches"),
+        if_branches: RowSpan(Ast.IfBranch, "if_branches"),
+        typed_locals: RowSpan(Ast.TypedLocal, "typed_locals"),
+        pats: RowSpan(Ast.Pat, "pats"),
+        exprs: RowSpan(Ast.Expr, "exprs"),
+        expr_locs: RowSpan(base.SourceLoc, "expr_locs"),
+        expr_regions: RowSpan(base.Region, "expr_regions"),
+        stmts: RowSpan(Ast.Stmt, "stmts"),
+        stmt_locs: RowSpan(base.SourceLoc, "stmt_locs"),
+        stmt_regions: RowSpan(base.Region, "stmt_regions"),
+    };
+
+    /// A nominal row whose join edge the second pass of `run` records once
+    /// every row of the copy is in place.
+    const NominalJoin = struct {
+        row: u32,
+        destination: Type.TypeId,
+    };
+
+    fn init(
+        draft: *const BodyDraftStore,
+        allocator: Allocator,
+        ids: FinalIdOffsets,
+        static_data_ids: []const Common.StaticDataId,
+    ) BodyRowCopy {
+        var copy_ids = ids;
+        copy_ids.shared_literal_root_defs = null;
+        return .{
+            .draft = draft,
+            .ids = copy_ids,
+            .static_data_ids = static_data_ids,
+            .shared_literal_root_defs = collections.DenseMap(DraftDefId, Ast.DefId).init(allocator),
+        };
+    }
+
+    fn deinit(self: *BodyRowCopy, allocator: Allocator) void {
+        self.shared_literal_root_defs.deinit();
+        self.expr_tape.deinit(allocator);
+        self.pat_tape.deinit(allocator);
+        self.return_tys.deinit(allocator);
+        self.typed_local_tys.deinit(allocator);
+        self.field_expr_names.deinit(allocator);
+        self.field_access_segment_names.deinit(allocator);
+        self.record_destruct_names.deinit(allocator);
+        self.row_join_edges.deinit(self.draft.allocator);
+    }
+
+    /// The committed types of a span of this copy's typed locals, before
+    /// `run` writes them.
+    fn typedLocalTypes(self: *const BodyRowCopy, span: Ast.Span(Ast.TypedLocal)) []const Type.TypeId {
+        if (span.len == 0) return &.{};
+        const start = span.start -% self.ids.typed_locals_start;
+        if (start > self.typed_local_tys.items.len or span.len > self.typed_local_tys.items.len - start) {
+            Common.invariant("Monotype definition identity read typed locals outside its body");
+        }
+        return self.typed_local_tys.items[start..][0..span.len];
+    }
+
+    /// The draft ids this copy maps, with its literal root sharing.
+    fn finalIds(self: *const BodyRowCopy) FinalIdOffsets {
+        var ids = self.ids;
+        ids.shared_literal_root_defs = &self.shared_literal_root_defs;
+        return ids;
+    }
+
+    fn recordJoinDestination(tape: *std.ArrayList(u32), allocator: Allocator, destination: ?Type.TypeId) Allocator.Error!void {
+        if (destination) |ty| {
+            try tape.appendSlice(allocator, &.{ 1, @backingInt(ty) });
+        } else {
+            try tape.append(allocator, 0);
+        }
+    }
+
+    /// Record the nominal layers a constructor of type `ty` is built
+    /// through, outermost first, each as its named type, its backing and the
+    /// join destination of the nominal row it becomes. Returns how many
+    /// backing expressions they add.
+    fn recordConstructionLayers(tape: *std.ArrayList(u32), allocator: Allocator, types: *const Type.Store, ty: Type.TypeId) Allocator.Error!u32 {
+        const count_at = tape.items.len;
+        try tape.append(allocator, 0);
+        var count: u32 = 0;
+        var current = ty;
+        while (nominalConstructionLayer(types, current)) |layer| {
+            try tape.appendSlice(allocator, &.{ @backingInt(layer.named), @backingInt(layer.backing) });
+            try recordJoinDestination(tape, allocator, Ast.nominalExprJoinDestination(types, layer.named));
+            count += 1;
+            current = layer.backing;
+        }
+        tape.items[count_at] = count;
+        return count;
+    }
+
+    /// Reserve every row range this copy writes, at exactly the final ids
+    /// the draft's rows were mapped to.
+    fn reserve(self: *BodyRowCopy, program: *Ast.Program, ids: FinalIdOffsets) Allocator.Error!void {
+        const allocator = program.allocator;
+        const expr_count = self.counts.exprs + self.nominal_backing_exprs;
+        const segment_count = self.field_access_segment_names.items.len;
+        try program.expr_ids.ensureUnusedCapacity(allocator, self.counts.expr_ids);
+        try program.pat_ids.ensureUnusedCapacity(allocator, self.counts.pat_ids);
+        try program.stmt_ids.ensureUnusedCapacity(allocator, self.counts.stmt_ids);
+        try program.field_exprs.ensureUnusedCapacity(allocator, self.field_expr_names.items.len);
+        try program.field_access_segments.ensureUnusedCapacity(allocator, segment_count);
+        try program.record_destructs.ensureUnusedCapacity(allocator, self.record_destruct_names.items.len);
+        try program.str_pattern_steps.ensureUnusedCapacity(allocator, self.counts.str_pattern_steps);
+        try program.branches.ensureUnusedCapacity(allocator, self.counts.branches);
+        try program.if_branches.ensureUnusedCapacity(allocator, self.counts.if_branches);
+        try program.typed_locals.ensureUnusedCapacity(allocator, self.typed_local_tys.items.len);
+        try program.pats.ensureUnusedCapacity(allocator, self.counts.pats);
+        try program.exprs.ensureUnusedCapacity(allocator, expr_count);
+        try program.expr_locs.ensureUnusedCapacity(allocator, expr_count);
+        try program.expr_regions.ensureUnusedCapacity(allocator, expr_count);
+        try program.stmts.ensureUnusedCapacity(allocator, self.counts.stmts);
+        try program.stmt_locs.ensureUnusedCapacity(allocator, self.counts.stmts);
+        try program.stmt_regions.ensureUnusedCapacity(allocator, self.counts.stmts);
+        self.rows = .{
+            .expr_ids = reserveRows(&program.expr_ids, ids.expr_ids_start, self.counts.expr_ids),
+            .pat_ids = reserveRows(&program.pat_ids, ids.pat_ids_start, self.counts.pat_ids),
+            .stmt_ids = reserveRows(&program.stmt_ids, ids.stmt_ids_start, self.counts.stmt_ids),
+            .field_exprs = reserveRows(&program.field_exprs, ids.field_expr_start, self.field_expr_names.items.len),
+            .field_access_segments = reserveRows(&program.field_access_segments, ids.field_access_segment_start, segment_count),
+            .record_destructs = reserveRows(&program.record_destructs, ids.record_destruct_start, self.record_destruct_names.items.len),
+            .str_pattern_steps = reserveRows(&program.str_pattern_steps, ids.str_pattern_step_start, self.counts.str_pattern_steps),
+            .branches = reserveRows(&program.branches, ids.branch_start, self.counts.branches),
+            .if_branches = reserveRows(&program.if_branches, ids.if_branch_start, self.counts.if_branches),
+            .typed_locals = reserveRows(&program.typed_locals, ids.typed_locals_start, self.typed_local_tys.items.len),
+            .pats = reserveRows(&program.pats, ids.pat_start, self.counts.pats),
+            .exprs = reserveRows(&program.exprs, ids.expr_start, expr_count),
+            .expr_locs = reserveRows(&program.expr_locs, ids.expr_start, expr_count),
+            .expr_regions = reserveRows(&program.expr_regions, ids.expr_start, expr_count),
+            .stmts = reserveRows(&program.stmts, ids.stmt_start, self.counts.stmts),
+            .stmt_locs = reserveRows(&program.stmt_locs, ids.stmt_start, self.counts.stmts),
+            .stmt_regions = reserveRows(&program.stmt_regions, ids.stmt_start, self.counts.stmts),
+        };
+    }
+
+    fn reserveRows(list: anytype, start: u32, count: usize) @TypeOf(list.borrowSpanMut(0, 0)) {
+        if (list.len() != start) Common.invariant("Monotype body copy reserved rows away from their final ids");
+        list.addManyUninitializedAssumeCapacity(count);
+        return list.borrowSpanMut(start, count);
+    }
+
+    /// Build and write the reserved rows and collect their join edges. Reads
+    /// only the draft and what the coordinator recorded, and writes only the
+    /// reserved rows and this copy, so it may run on any thread.
+    fn run(self: *BodyRowCopy) void {
+        self.write() catch {
+            self.failed = true;
+        };
+    }
+
+    /// Record the copied rows' join edges in the program. Called on the
+    /// coordinator once `run` has returned.
+    fn finish(self: *BodyRowCopy, program: *Ast.Program) Allocator.Error!void {
+        if (self.failed) return error.OutOfMemory;
+        try program.row_join_edges.appendSlice(program.allocator, self.row_join_edges.items);
+    }
+
+    const Tape = struct {
+        items: []const u32,
+        at: usize = 0,
+
+        fn next(self: *Tape) u32 {
+            const value = self.items[self.at];
+            self.at += 1;
+            return value;
+        }
+
+        fn nextType(self: *Tape) Type.TypeId {
+            return @fromBackingInt(self.next());
+        }
+
+        fn joinDestination(self: *Tape) ?Type.TypeId {
+            return if (self.next() == 0) null else self.nextType();
+        }
+
+        fn take(self: *Tape, len: usize) []const u32 {
+            const values = self.items[self.at..][0..len];
+            self.at += len;
+            return values;
+        }
+
+        fn finish(self: *const Tape) void {
+            if (self.at != self.items.len) Common.invariant("Monotype body copy left committed row values unread");
+        }
+    };
+
+    fn put(span: anytype, index: usize, value: anytype) void {
+        collections.GuardedList.atPtr(span, index).* = value;
+    }
+
+    fn rowAt(span: anytype, index: usize) @TypeOf(collections.GuardedList.at(span, 0)) {
+        return collections.GuardedList.at(span, index);
+    }
+
+    fn write(self: *BodyRowCopy) Allocator.Error!void {
+        const draft = self.draft;
+        const ids = self.finalIds();
+        const rows = self.rows;
+
+        var cursor: usize = 0;
+        for (draft.expr_ids.items, 0..) |id, index| {
+            if (!ids.retained(.expr_ids, index)) continue;
+            put(rows.expr_ids, cursor, ids.expr(id));
+            cursor += 1;
+        }
+        cursor = 0;
+        for (draft.pat_ids.items, 0..) |id, index| {
+            if (!ids.retained(.pat_ids, index)) continue;
+            put(rows.pat_ids, cursor, ids.pat(id));
+            cursor += 1;
+        }
+        cursor = 0;
+        for (draft.stmt_ids.items, 0..) |id, index| {
+            if (!ids.retained(.stmt_ids, index)) continue;
+            put(rows.stmt_ids, cursor, ids.stmt(id));
+            cursor += 1;
+        }
+        cursor = 0;
+        for (draft.field_exprs.items, 0..) |field, index| {
+            if (!ids.retained(.field_exprs, index)) continue;
+            put(rows.field_exprs, cursor, Ast.FieldExpr{
+                .name = self.field_expr_names.items[cursor],
+                .value = ids.expr(field.value),
+            });
+            cursor += 1;
+        }
+        for (self.field_access_segment_names.items, 0..) |name, index| {
+            put(rows.field_access_segments, index, Ast.FieldAccessSegment{ .field = name });
+        }
+        cursor = 0;
+        for (draft.record_destructs.items, 0..) |field, index| {
+            if (!ids.retained(.record_destructs, index)) continue;
+            put(rows.record_destructs, cursor, Ast.RecordDestruct{
+                .name = self.record_destruct_names.items[cursor],
+                .pattern = ids.pat(field.pattern),
+            });
+            cursor += 1;
+        }
+        cursor = 0;
+        for (draft.str_pattern_steps.items, 0..) |step, index| {
+            if (!ids.retained(.str_pattern_steps, index)) continue;
+            put(rows.str_pattern_steps, cursor, Ast.StrPatternStep{
+                .capture = .of(if (step.capture.get()) |capture| ids.pat(capture) else null),
+                .delimiter = ids.stringLiteral(step.delimiter),
+            });
+            cursor += 1;
+        }
+        cursor = 0;
+        for (draft.branches.items, 0..) |branch, index| {
+            if (!ids.retained(.branches, index)) continue;
+            put(rows.branches, cursor, Ast.Branch{
+                .pat = ids.pat(branch.pat),
+                .bindings = ids.stmtSpan(branch.bindings),
+                .guard = .of(if (branch.guard.get()) |guard| ids.expr(guard) else null),
+                .body = ids.expr(branch.body),
+            });
+            cursor += 1;
+        }
+        cursor = 0;
+        for (draft.if_branches.items, 0..) |branch, index| {
+            if (!ids.retained(.if_branches, index)) continue;
+            put(rows.if_branches, cursor, Ast.IfBranch{
+                .cond = ids.expr(branch.cond),
+                .body = ids.expr(branch.body),
+            });
+            cursor += 1;
+        }
+        cursor = 0;
+        for (draft.typed_locals.items, 0..) |typed, index| {
+            if (!ids.retained(.typed_locals, index)) continue;
+            put(rows.typed_locals, cursor, Ast.TypedLocal{
+                .local = ids.local(typed.local),
+                .ty = self.typed_local_tys.items[cursor],
+            });
+            cursor += 1;
+        }
+
+        const allocator = draft.allocator;
+        var pat_joins = std.ArrayList(NominalJoin).empty;
+        defer pat_joins.deinit(allocator);
+        var pat_tape = Tape{ .items = self.pat_tape.items };
+        cursor = 0;
+        for (draft.pats.items, 0..) |pat, index| {
+            if (!ids.retained(.pats, index)) continue;
+            const ty = pat_tape.nextType();
+            const data = copyPatData(&ids, pat.data, &pat_tape);
+            if (data == .nominal) if (pat_tape.joinDestination()) |destination| {
+                try pat_joins.append(allocator, .{ .row = @intCast(cursor), .destination = destination });
+            };
+            put(rows.pats, cursor, Ast.Pat{ .ty = ty, .data = data });
+            cursor += 1;
+        }
+        pat_tape.finish();
+
+        var expr_joins = std.ArrayList(NominalJoin).empty;
+        defer expr_joins.deinit(allocator);
+        var expr_tape = Tape{ .items = self.expr_tape.items };
+        cursor = 0;
+        var backing_row: usize = self.counts.exprs;
+        for (draft.exprs.items, 0..) |expr, index| {
+            if (!ids.retained(.exprs, index)) continue;
+            const ty = expr_tape.nextType();
+            const data = BodyDraftStore.copyExprData(&ids, self.static_data_ids, expr.data, &expr_tape);
+            const loc = ids.sourceLoc(draft.expr_locs.items[index]);
+            const region = draft.expr_regions.items[index];
+            var row = Ast.Expr{ .ty = ty, .data = data };
+            var join: ?Type.TypeId = null;
+            switch (expr.data) {
+                .tag, .record, .tuple => {
+                    // A constructor of a nominal type is built as its
+                    // backing's constructor wrapped in one nominal row per
+                    // layer, innermost first, after the retained rows.
+                    const layer_count = expr_tape.next();
+                    if (layer_count != 0) {
+                        const layers = expr_tape.take(layer_count * 4);
+                        row.ty = @fromBackingInt(layers[(layer_count - 1) * 4 + 1]);
+                        var layer = layer_count;
+                        while (layer > 0) : (layer -= 1) {
+                            const backing_id: Ast.ExprId = @fromBackingInt(@intCast(self.ids.expr_start + backing_row));
+                            put(rows.exprs, backing_row, row);
+                            put(rows.expr_locs, backing_row, loc);
+                            put(rows.expr_regions, backing_row, region);
+                            if (join) |destination| try expr_joins.append(allocator, .{ .row = @intCast(backing_row), .destination = destination });
+                            backing_row += 1;
+                            const values = layers[(layer - 1) * 4 ..][0..4];
+                            row = .{ .ty = @fromBackingInt(values[0]), .data = .{ .nominal = backing_id } };
+                            join = if (values[2] == 0) null else @fromBackingInt(values[3]);
+                        }
+                    }
+                },
+                .nominal => join = expr_tape.joinDestination(),
+                .local,
+                .unit,
+                .pending_deferred,
+                .row_widen,
+                .@"unreachable",
+                .int_lit,
+                .frac_f32_lit,
+                .frac_f64_lit,
+                .dec_lit,
+                .str_lit,
+                .bytes_lit,
+                .static_data_candidate,
+                .comptime_value,
+                .list,
+                .record_update,
+                .let_,
+                .lambda,
+                .def_ref,
+                .fn_def,
+                .fn_ref,
+                .call_value,
+                .call_proc,
+                .low_level,
+                .field_access,
+                .tuple_access,
+                .structural_eq,
+                .structural_hash,
+                .match_,
+                .if_,
+                .uninitialized,
+                .uninitialized_payload,
+                .if_initialized_payload,
+                .try_sequence,
+                .try_record_sequence,
+                .block,
+                .loop_,
+                .break_,
+                .continue_,
+                .join_point,
+                .jump,
+                .return_,
+                .crash,
+                .checked_error,
+                .comptime_exhaustiveness_failed,
+                .dbg,
+                .expect_err,
+                .literal_rejected,
+                .expect,
+                => {},
+            }
+            if (join) |destination| try expr_joins.append(allocator, .{ .row = @intCast(cursor), .destination = destination });
+            put(rows.exprs, cursor, row);
+            put(rows.expr_locs, cursor, loc);
+            put(rows.expr_regions, cursor, region);
+            cursor += 1;
+        }
+        expr_tape.finish();
+        if (cursor != self.counts.exprs or backing_row != self.counts.exprs + self.nominal_backing_exprs) {
+            Common.invariant("Monotype body copy wrote a different number of expressions than it reserved");
+        }
+
+        cursor = 0;
+        var return_index: usize = 0;
+        for (draft.stmts.items, 0..) |stmt, index| {
+            if (!ids.retained(.stmts, index)) continue;
+            const copied: Ast.Stmt = switch (stmt) {
+                .uninitialized => |pat| .{ .uninitialized = ids.pat(pat) },
+                .let_ => |let_| .{ .let_ = .{
+                    .pat = ids.pat(let_.pat),
+                    .value = ids.expr(let_.value),
+                    .recursive = let_.recursive,
+                    .comptime_site = .of(if (let_.comptime_site.get()) |site| ids.comptimeSite(site) else null),
+                } },
+                .expr => |value| .{ .expr = ids.expr(value) },
+                .expect => |value| .{ .expect = ids.expr(value) },
+                .dbg => |value| .{ .dbg = ids.expr(value) },
+                .return_ => |ret| blk: {
+                    const target = self.return_tys.items[return_index];
+                    return_index += 1;
+                    break :blk .{ .return_ = .{ .value = ids.expr(ret.value), .target = target } };
+                },
+                .crash => |literal| .{ .crash = ids.stringLiteral(literal) },
+                .checked_error => |literal| .{ .checked_error = ids.stringLiteral(literal) },
+            };
+            put(rows.stmts, cursor, copied);
+            put(rows.stmt_locs, cursor, ids.sourceLoc(draft.stmt_locs.items[index]));
+            put(rows.stmt_regions, cursor, draft.stmt_regions.items[index]);
+            cursor += 1;
+        }
+        if (return_index != self.return_tys.items.len) Common.invariant("Monotype body copy left return targets unread");
+
+        // The join edges each copied row makes (`Ast.exprRowJoinEdge`,
+        // `Ast.patRowJoinEdge`, `Ast.stmtRowJoinEdge`), read once every row
+        // is in place.
+        const expr_count = self.counts.exprs + self.nominal_backing_exprs;
+        for (0..expr_count) |index| {
+            const expr = rowAt(rows.exprs, index);
+            const value = switch (expr.data) {
+                .row_widen => |widen| widen.value,
+                .typed_boundary => |boundary| boundary.value,
+                .return_ => |ret| ret.value,
+                .local,
+                .unit,
+                .@"unreachable",
+                .int_lit,
+                .frac_f32_lit,
+                .frac_f64_lit,
+                .dec_lit,
+                .str_lit,
+                .bytes_lit,
+                .static_data_candidate,
+                .comptime_value,
+                .list,
+                .tuple,
+                .record,
+                .record_update,
+                .tag,
+                .nominal,
+                .let_,
+                .lambda,
+                .def_ref,
+                .fn_def,
+                .fn_ref,
+                .call_value,
+                .call_proc,
+                .low_level,
+                .field_access,
+                .tuple_access,
+                .structural_eq,
+                .structural_hash,
+                .match_,
+                .if_,
+                .uninitialized,
+                .uninitialized_payload,
+                .if_initialized_payload,
+                .try_sequence,
+                .try_record_sequence,
+                .block,
+                .loop_,
+                .break_,
+                .continue_,
+                .join_point,
+                .jump,
+                .crash,
+                .checked_error,
+                .comptime_exhaustiveness_failed,
+                .dbg,
+                .expect_err,
+                .literal_rejected,
+                .expect,
+                => continue,
+            };
+            const destination = if (expr.data == .return_) expr.data.return_.target else expr.ty;
+            try self.row_join_edges.append(allocator, .{ .value = self.copiedExprType(value), .destination = destination });
+        }
+        for (expr_joins.items) |join| {
+            const backing = rowAt(rows.exprs, join.row).data.nominal;
+            try self.row_join_edges.append(allocator, .{ .value = self.copiedExprType(backing), .destination = join.destination });
+        }
+        for (pat_joins.items) |join| {
+            const backing = rowAt(rows.pats, join.row).data.nominal;
+            const backing_index = @backingInt(backing) - self.ids.pat_start;
+            if (backing_index >= self.counts.pats) Common.invariant("Monotype body copy nominal pattern backing was outside its body");
+            try self.row_join_edges.append(allocator, .{ .value = rowAt(rows.pats, backing_index).ty, .destination = join.destination });
+        }
+        for (0..self.counts.stmts) |index| {
+            switch (rowAt(rows.stmts, index)) {
+                .return_ => |ret| try self.row_join_edges.append(allocator, .{ .value = self.copiedExprType(ret.value), .destination = ret.target }),
+                .uninitialized,
+                .let_,
+                .expr,
+                .expect,
+                .dbg,
+                .crash,
+                .checked_error,
+                => {},
+            }
+        }
+    }
+
+    /// The type of one of this copy's expressions.
+    fn copiedExprType(self: *const BodyRowCopy, id: Ast.ExprId) Type.TypeId {
+        const index = @backingInt(id) -% self.ids.expr_start;
+        if (index >= self.counts.exprs + self.nominal_backing_exprs) {
+            Common.invariant("Monotype body copy join edge read an expression outside its body");
+        }
+        return rowAt(self.rows.exprs, index).ty;
+    }
+
+    fn copyPatData(ids: *const FinalIdOffsets, data: DraftPatData, tape: *Tape) Ast.PatData {
+        return switch (data) {
+            .bind => |local| .{ .bind = ids.local(local) },
+            .wildcard => .wildcard,
+            .as => |as| .{ .as = .{
+                .pattern = ids.pat(as.pattern),
+                .local = ids.local(as.local),
+            } },
+            .record => |span| .{ .record = ids.recordDestructSpan(span) },
+            .tuple => |span| .{ .tuple = ids.patSpan(span) },
+            .list => |list| .{ .list = .{
+                .patterns = ids.patSpan(list.patterns),
+                .rest = .of(if (list.rest.get()) |rest| .{
+                    .index = rest.index,
+                    .pattern = .of(if (rest.pattern.get()) |pattern| ids.pat(pattern) else null),
+                } else null),
+            } },
+            .tag => |tag| .{ .tag = .{
+                .name = @fromBackingInt(tape.next()),
+                .payloads = ids.patSpan(tag.payloads),
+            } },
+            .nominal => |pat| .{ .nominal = ids.pat(pat) },
+            .int_lit => |value| .{ .int_lit = value },
+            .dec_lit => |value| .{ .dec_lit = value },
+            .frac_f32_lit => |value| .{ .frac_f32_lit = value },
+            .frac_f64_lit => |value| .{ .frac_f64_lit = value },
+            .str_lit => |literal| .{ .str_lit = ids.stringLiteral(literal) },
+            .str_pattern => |pattern| .{ .str_pattern = .{
+                .prefix = ids.stringLiteral(pattern.prefix),
+                .steps = ids.strPatternStepSpan(pattern.steps),
+                .end = pattern.end,
+            } },
+        };
+    }
+};
 
 const FinalIdOffsets = struct {
     const CoreIdMode = union(enum) {
@@ -22477,18 +23678,25 @@ const InstantiatingNode = union(enum) {
 /// placeholders belong only to the exact instantiation scope that created them.
 const InstantiatingNodeMap = struct {
     const Completed = collections.VersionedDenseMap(checked.CheckedTypeId, NodeId);
+    const BuildingEntry = struct {
+        key: checked.CheckedTypeId,
+        value: ?NodeId,
+    };
+    const inline_building_cap = 8;
+
     completed: Completed,
-    building: collections.DenseMap(checked.CheckedTypeId, ?NodeId),
+    building_inline: [inline_building_cap]BuildingEntry = undefined,
+    building_len: u32 = 0,
+    building_overflow: std.ArrayListUnmanaged(BuildingEntry) = .empty,
 
     fn init(allocator: Allocator) InstantiatingNodeMap {
         return .{
             .completed = Completed.init(allocator),
-            .building = collections.DenseMap(checked.CheckedTypeId, ?NodeId).init(allocator),
         };
     }
 
     fn deinit(self: *InstantiatingNodeMap) void {
-        self.building.deinit();
+        self.building_overflow.deinit(self.completed.allocator);
         self.completed.deinit();
     }
 
@@ -22499,19 +23707,40 @@ const InstantiatingNodeMap = struct {
 
     /// Empty an unforked map, keeping its storage.
     fn clearRetainingCapacity(self: *InstantiatingNodeMap) void {
-        self.building.clearRetainingCapacity();
+        self.building_len = 0;
+        self.building_overflow.clearRetainingCapacity();
         self.completed.clearRetainingCapacity();
     }
 
     fn forkCompleted(self: *const InstantiatingNodeMap) InstantiatingNodeMap {
         return .{
             .completed = self.completed.fork(),
-            .building = collections.DenseMap(checked.CheckedTypeId, ?NodeId).init(self.completed.allocator),
         };
     }
 
+    inline fn usingOverflow(self: *const InstantiatingNodeMap) bool {
+        return self.building_overflow.items.len != 0;
+    }
+
+    inline fn buildingSlice(self: *const InstantiatingNodeMap) []const BuildingEntry {
+        if (self.usingOverflow()) return self.building_overflow.items;
+        return self.building_inline[0..self.building_len];
+    }
+
+    inline fn buildingSliceMut(self: *InstantiatingNodeMap) []BuildingEntry {
+        if (self.usingOverflow()) return self.building_overflow.items;
+        return self.building_inline[0..self.building_len];
+    }
+
     fn get(self: *const InstantiatingNodeMap, key: checked.CheckedTypeId) ?InstantiatingNode {
-        if (self.building.get(key)) |reserved| return .{ .building = reserved };
+        if (self.building_len != 0) {
+            const slice = self.buildingSlice();
+            var i = slice.len;
+            while (i > 0) {
+                i -= 1;
+                if (slice[i].key == key) return .{ .building = slice[i].value };
+            }
+        }
         return .{ .node = self.completed.get(key) orelse return null };
     }
 
@@ -22519,41 +23748,106 @@ const InstantiatingNodeMap = struct {
         return self.get(key) != null;
     }
 
+    fn putBuilding(self: *InstantiatingNodeMap, key: checked.CheckedTypeId, reserved: ?NodeId) Allocator.Error!void {
+        const slice = self.buildingSliceMut();
+        var i = slice.len;
+        while (i > 0) {
+            i -= 1;
+            if (slice[i].key == key) {
+                slice[i].value = reserved;
+                return;
+            }
+        }
+        if (self.usingOverflow()) {
+            try self.building_overflow.append(self.completed.allocator, .{ .key = key, .value = reserved });
+            self.building_len += 1;
+            return;
+        }
+        if (self.building_len < inline_building_cap) {
+            self.building_inline[self.building_len] = .{ .key = key, .value = reserved };
+            self.building_len += 1;
+            return;
+        }
+        try self.building_overflow.ensureTotalCapacity(self.completed.allocator, inline_building_cap + 1);
+        self.building_overflow.appendSliceAssumeCapacity(self.building_inline[0..inline_building_cap]);
+        self.building_overflow.appendAssumeCapacity(.{ .key = key, .value = reserved });
+        self.building_len += 1;
+    }
+
+    fn removeBuilding(self: *InstantiatingNodeMap, key: checked.CheckedTypeId) bool {
+        if (self.building_len == 0) return false;
+        if (self.usingOverflow()) {
+            const items = self.building_overflow.items;
+            var i = items.len;
+            while (i > 0) {
+                i -= 1;
+                if (items[i].key == key) {
+                    _ = self.building_overflow.swapRemove(i);
+                    self.building_len -= 1;
+                    return true;
+                }
+            }
+            return false;
+        }
+        var i: usize = self.building_len;
+        while (i > 0) {
+            i -= 1;
+            if (self.building_inline[i].key == key) {
+                self.building_len -= 1;
+                if (i != self.building_len) {
+                    self.building_inline[i] = self.building_inline[self.building_len];
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
     fn put(self: *InstantiatingNodeMap, key: checked.CheckedTypeId, value: InstantiatingNode) Allocator.Error!void {
         switch (value) {
             .building => |reserved| {
                 std.debug.assert(!self.completed.contains(key));
-                try self.building.put(key, reserved);
+                try self.putBuilding(key, reserved);
             },
             .node => |node| {
                 try self.completed.putPermanent(key, node);
-                _ = self.building.remove(key);
+                _ = self.removeBuilding(key);
             },
         }
     }
 
+    /// Record a completed node that was never registered as `.building`.
+    fn putCompletedOnly(self: *InstantiatingNodeMap, key: checked.CheckedTypeId, node: NodeId) Allocator.Error!void {
+        if (std.debug.runtime_safety) {
+            for (self.buildingSlice()) |entry| std.debug.assert(entry.key != key);
+        }
+        try self.completed.putPermanent(key, node);
+    }
+
     fn remove(self: *InstantiatingNodeMap, key: checked.CheckedTypeId) bool {
         std.debug.assert(!self.completed.contains(key));
-        return self.building.remove(key);
+        return self.removeBuilding(key);
     }
 
     const ValueIterator = struct {
         completed: Completed.Iterator,
-        building: collections.DenseMap(checked.CheckedTypeId, ?NodeId).ValueIterator,
+        building: []const BuildingEntry,
+        building_index: usize = 0,
         value: InstantiatingNode = undefined,
 
         fn next(self: *ValueIterator) ?*const InstantiatingNode {
             if (self.completed.next()) |entry| {
                 self.value = .{ .node = entry.value_ptr.* };
-            } else if (self.building.next()) |entry| {
-                self.value = .{ .building = entry.* };
+            } else if (self.building_index < self.building.len) {
+                self.value = .{ .building = self.building[self.building_index].value };
+                self.building_index += 1;
             } else return null;
             return &self.value;
         }
     };
 
     fn valueIterator(self: *InstantiatingNodeMap) ValueIterator {
-        return .{ .completed = self.completed.iterator(), .building = self.building.valueIterator() };
+        return .{ .completed = self.completed.iterator(), .building = self.buildingSlice() };
     }
 };
 
@@ -22578,31 +23872,63 @@ const ClosedTypeInstantiation = union(enum) {
 };
 
 const TypeInstantiationContext = struct {
+    const PooledMaps = struct {
+        field_kind_map: collections.DenseMapUnmanaged(checked.CheckedTypeId, InstantiatedFieldKind) = .empty,
+        direct_call_requests: std.AutoHashMapUnmanaged(ExprSite, DirectCallRequest) = .empty,
+        expr_type_reads: std.AutoHashMapUnmanaged(ExprSite, NodeId) = .empty,
+        pure_nodes: collections.DenseMapUnmanaged(NodeId, void) = .empty,
+        decl_scopes: std.ArrayList(*InstantiatingNodeMap) = .empty,
+        field_kind_decl_scopes: std.ArrayList(*collections.DenseMap(checked.CheckedTypeId, InstantiatedFieldKind)) = .empty,
+        measured: std.ArrayList(solve.ClosedTypeBuild) = .empty,
+
+        fn clearRetainingCapacity(self: *PooledMaps) void {
+            self.field_kind_map.clearRetainingCapacity();
+            self.direct_call_requests.clearRetainingCapacity();
+            self.expr_type_reads.clearRetainingCapacity();
+            self.pure_nodes.clearRetainingCapacity();
+            self.decl_scopes.clearRetainingCapacity();
+            self.field_kind_decl_scopes.clearRetainingCapacity();
+            self.measured.clearRetainingCapacity();
+        }
+
+        fn deinit(self: *PooledMaps, allocator: Allocator) void {
+            self.pure_nodes.deinit(allocator);
+            self.measured.deinit(allocator);
+            self.decl_scopes.deinit(allocator);
+            self.field_kind_decl_scopes.deinit(allocator);
+            self.field_kind_map.deinit(allocator);
+            self.direct_call_requests.deinit(allocator);
+            self.expr_type_reads.deinit(allocator);
+        }
+    };
+
     allocator: Allocator,
     id: InstantiationScopeId,
     module_bytes: [32]u8,
     node_map: InstantiatingNodeMap,
-    field_kind_map: collections.DenseMap(checked.CheckedTypeId, InstantiatedFieldKind),
+    field_kind_map: collections.DenseMapUnmanaged(checked.CheckedTypeId, InstantiatedFieldKind) = .empty,
     /// A direct call's request belongs to the same instantiation as its checked
     /// argument cells. Default materializations must not reuse a caller's or
     /// another materialization's request, even for the same checked expression.
-    direct_call_requests: collections.DenseMap(ExprSite, DirectCallRequest),
+    direct_call_requests: std.AutoHashMapUnmanaged(ExprSite, DirectCallRequest) = .empty,
     /// Result-type reads belong to this checked-type instantiation. Imported
     /// defaults and other instantiations use independent expression-read maps.
-    expr_type_reads: collections.DenseMap(ExprSite, NodeId),
+    expr_type_reads: std.AutoHashMapUnmanaged(ExprSite, NodeId) = .empty,
     /// Innermost-last stack of nominal-instance instantiation scopes; see
     /// instNominalBackingNode.
     decl_scopes: std.ArrayList(*InstantiatingNodeMap) = .empty,
     field_kind_decl_scopes: std.ArrayList(*collections.DenseMap(checked.CheckedTypeId, InstantiatedFieldKind)) = .empty,
     /// Nodes this scope instantiated as pure instances under its evidence
     /// (see `BodyContext.recordPureInstance`).
-    pure_nodes: collections.DenseMap(NodeId, void),
+    pure_nodes: collections.DenseMapUnmanaged(NodeId, void) = .empty,
     closed_types: ClosedTypeInstantiation = .structure,
     /// Closed checked types a `.measuring` context built, each with its node,
     /// in the order their builds finished.
     measured: std.ArrayList(solve.ClosedTypeBuild) = .empty,
     /// The builder whose pool `node_map` returns to, when it is one.
     node_map_pool_owner: ?*Builder = null,
+    /// The builder whose `inst_maps_pool` the non-forking maps return to.
+    maps_pool_owner: ?*Builder = null,
 
     fn init(
         allocator: Allocator,
@@ -22614,24 +23940,70 @@ const TypeInstantiationContext = struct {
             .id = id,
             .module_bytes = module_bytes,
             .node_map = InstantiatingNodeMap.init(allocator),
-            .field_kind_map = collections.DenseMap(checked.CheckedTypeId, InstantiatedFieldKind).init(allocator),
-            .direct_call_requests = collections.DenseMap(ExprSite, DirectCallRequest).init(allocator),
-            .expr_type_reads = collections.DenseMap(ExprSite, NodeId).init(allocator),
-            .pure_nodes = collections.DenseMap(NodeId, void).init(allocator),
         };
     }
 
-    /// A context whose node map comes from, and returns to, `builder`'s pool.
+    /// A context whose node map and auxiliary maps come from, and return to,
+    /// `builder`'s pools.
     fn initPooled(builder: *Builder, id: InstantiationScopeId, module_bytes: [32]u8) Allocator.Error!TypeInstantiationContext {
-        var context = init(builder.allocator, id, module_bytes);
-        if (builder.node_map_pool.pop()) |node_map| {
-            context.node_map.deinit();
-            context.node_map = node_map;
-        } else {
+        if (builder.node_map_pool.items.len == 0) {
             try builder.node_map_pool.ensureTotalCapacity(builder.allocator, builder.node_map_pool_outstanding + 1);
         }
+        if (builder.inst_maps_pool.items.len == 0) {
+            try builder.inst_maps_pool.ensureTotalCapacity(builder.allocator, builder.inst_maps_pool_outstanding + 1);
+        }
+        const node_map = builder.node_map_pool.pop() orelse InstantiatingNodeMap.init(builder.allocator);
         builder.node_map_pool_outstanding += 1;
-        context.node_map_pool_owner = builder;
+        builder.inst_maps_pool_outstanding += 1;
+        var context: TypeInstantiationContext = .{
+            .allocator = builder.allocator,
+            .id = id,
+            .module_bytes = module_bytes,
+            .node_map = node_map,
+            .node_map_pool_owner = builder,
+            .maps_pool_owner = builder,
+        };
+        if (builder.inst_maps_pool.pop()) |maps| {
+            context.field_kind_map = maps.field_kind_map;
+            context.direct_call_requests = maps.direct_call_requests;
+            context.expr_type_reads = maps.expr_type_reads;
+            context.pure_nodes = maps.pure_nodes;
+            context.decl_scopes = maps.decl_scopes;
+            context.field_kind_decl_scopes = maps.field_kind_decl_scopes;
+            context.measured = maps.measured;
+        }
+        return context;
+    }
+
+    /// A context using an already-constructed (e.g. forked) `node_map`, while
+    /// pooling its non-forking auxiliary maps from `builder`.
+    fn initPooledWithNodeMap(
+        builder: *Builder,
+        id: InstantiationScopeId,
+        module_bytes: [32]u8,
+        node_map: InstantiatingNodeMap,
+    ) Allocator.Error!TypeInstantiationContext {
+        if (builder.inst_maps_pool.items.len == 0) {
+            try builder.inst_maps_pool.ensureTotalCapacity(builder.allocator, builder.inst_maps_pool_outstanding + 1);
+        }
+        builder.inst_maps_pool_outstanding += 1;
+        var context: TypeInstantiationContext = .{
+            .allocator = builder.allocator,
+            .id = id,
+            .module_bytes = module_bytes,
+            .node_map = node_map,
+            .node_map_pool_owner = null,
+            .maps_pool_owner = builder,
+        };
+        if (builder.inst_maps_pool.pop()) |maps| {
+            context.field_kind_map = maps.field_kind_map;
+            context.direct_call_requests = maps.direct_call_requests;
+            context.expr_type_reads = maps.expr_type_reads;
+            context.pure_nodes = maps.pure_nodes;
+            context.decl_scopes = maps.decl_scopes;
+            context.field_kind_decl_scopes = maps.field_kind_decl_scopes;
+            context.measured = maps.measured;
+        }
         return context;
     }
 
@@ -22654,14 +24026,24 @@ const TypeInstantiationContext = struct {
     }
 
     fn deinit(self: *TypeInstantiationContext) void {
-        self.pure_nodes.deinit();
-        self.measured.deinit(self.allocator);
-        self.decl_scopes.deinit(self.allocator);
-        self.field_kind_decl_scopes.deinit(self.allocator);
         self.releaseNodeMap();
-        self.field_kind_map.deinit();
-        self.direct_call_requests.deinit();
-        self.expr_type_reads.deinit();
+        var maps: PooledMaps = .{
+            .field_kind_map = self.field_kind_map,
+            .direct_call_requests = self.direct_call_requests,
+            .expr_type_reads = self.expr_type_reads,
+            .pure_nodes = self.pure_nodes,
+            .decl_scopes = self.decl_scopes,
+            .field_kind_decl_scopes = self.field_kind_decl_scopes,
+            .measured = self.measured,
+        };
+        if (self.maps_pool_owner) |builder| {
+            self.maps_pool_owner = null;
+            builder.inst_maps_pool_outstanding -= 1;
+            maps.clearRetainingCapacity();
+            builder.inst_maps_pool.appendAssumeCapacity(maps);
+            return;
+        }
+        maps.deinit(self.allocator);
     }
 };
 
@@ -22717,11 +24099,9 @@ const BodyContext = struct {
     /// This specialization's type solver, shared by every instantiation
     /// context created while lowering the same specialization.
     graph: *InstGraph,
-    analysis_memo: AnalysisMemo = .{},
-    completion_scratch: CompletionScratch = .{},
-    /// The stacks the uninhabitedness scans run on, kept between scans.
-    node_uninhabited_scratch: NodeUninhabitedScan.Evaluation.Scratch = .{},
-    pattern_uninhabited_scratch: PatternUninhabitedScan.Evaluation.Scratch = .{},
+    /// Lazily-acquired pooled memo maps and uninhabitedness/completion scratch
+    /// buffers, returned to `builder.body_memo_pool` on `deinit`.
+    memos: ?*Memos = null,
     /// Draft body output owned by this specialization graph.
     draft: *BodyDraftStore,
     /// Checked-type cache and declaration-scope stack for this exact
@@ -22779,32 +24159,12 @@ const BodyContext = struct {
     /// The subsequent pattern pass must attach those exact locals to the
     /// emitted patterns instead of allocating replacements.
     reuse_pre_registered_pattern_binders: bool = false,
-    /// `patternNeedsExplicitBinding` answers, memoized per pattern: pattern
-    /// lowering asks it at every level of a pattern tree.
-    explicit_binding_memo: collections.DenseMapUnmanaged(CIR.Pattern.Idx, bool) = .empty,
     /// Match branches have their own complete pattern engine. Other callers
     /// must route recursive materialization through the shell/plan lowering.
     allow_recursive_pattern_lowering_for_match: bool = false,
-    /// Structural equality types currently being expanded in this context.
-    /// Seeing the same type again is a real recursive edge, which lowers to a
-    /// reserved generated equality helper instead of recursively expanding AST.
-    equality_expansion_stack: collections.DenseMap(Type.TypeId, void),
-    /// Structural hash types currently being expanded in this context.
-    /// Seeing the same type again is a real recursive edge, which lowers to a
-    /// reserved generated hash helper instead of recursively expanding AST.
-    hash_expansion_stack: collections.DenseMap(Type.TypeId, void),
-    /// Types on the current path of a structural codec support check. A
-    /// recursive nominal reaches its own type again inside its backing; that
-    /// occurrence is the recursive reference, so the check answers for it
-    /// from the rest of the cycle rather than walking the backing again.
-    codec_support_path: collections.DenseMap(Type.TypeId, void),
-    /// Frame stacks of finished instantiation runs, reused by later runs so
-    /// a deep type does not regrow a stack for every instantiation.
-    inspect_defs: std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry),
-    equality_defs: std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry),
-    hash_defs: std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry),
-    encoder_defs: std.AutoHashMap(GeneratedEncoderDefAddress, DraftGeneratedHelperDefEntry),
-    parser_defs: std.AutoHashMap(GeneratedParserDefAddress, DraftGeneratedHelperDefEntry),
+    /// Lazily-allocated expansion stacks and helper-def caches for structural
+    /// inspect, equality, hash, encoder, and parser derivation.
+    generated_helpers: ?*GeneratedHelperState = null,
     /// Frozen Phase-B lookup from each sealed equality component with an exact
     /// method to the procedure slot reserved while relations were still being
     /// produced.
@@ -22857,10 +24217,19 @@ const BodyContext = struct {
     /// value is discarded, so the root has nothing to restore there; the
     /// statement lowers its original expression, keeping its failure in place.
     in_place_statement_expr: ?ExprSite = null,
-    /// A value-form expression its body keeps whose own value is being
-    /// lowered as its static data candidate's initializer
+    /// A value-form expression its body keeps, or a part of one, whose own
+    /// value is being lowered as its static data candidate's initializer
     /// (`InlineLiteralTask`). The step that lowers the value consumes it.
     inline_literal_inner: ?ExprSite = null,
+    /// Whether a value-form expression its body keeps with a constructor
+    /// spine (`inlineLiteralHasParts`) is having its initializer lowered,
+    /// outside any part of it. Each non-empty list in that initializer is a
+    /// part of the expression and lowers as its own nested candidate
+    /// (`inlineLiteralSite`), so a constructor-specialization read of that
+    /// part names its static data instead of rebuilding it on the heap, as a
+    /// restored constant's parts do (`static_data_part_root`). A part's own
+    /// initializer has no parts.
+    inline_literal_parts: bool = false,
     /// Generated local for the top-level constant root currently being
     /// restored. Recursive references to that exact checked const identity
     /// consume this local so the restored value becomes an explicit recursive
@@ -23562,6 +24931,52 @@ const BodyContext = struct {
         }
     }
 
+    const GeneratedHelperState = struct {
+        /// Structural equality types currently being expanded in this context.
+        equality_expansion_stack: collections.DenseMap(Type.TypeId, void),
+        /// Structural hash types currently being expanded in this context.
+        hash_expansion_stack: collections.DenseMap(Type.TypeId, void),
+        /// Types on the current path of a structural codec support check.
+        codec_support_path: collections.DenseMap(Type.TypeId, void),
+        inspect_defs: std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry),
+        equality_defs: std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry),
+        hash_defs: std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry),
+        encoder_defs: std.AutoHashMap(GeneratedEncoderDefAddress, DraftGeneratedHelperDefEntry),
+        parser_defs: std.AutoHashMap(GeneratedParserDefAddress, DraftGeneratedHelperDefEntry),
+
+        fn init(allocator: Allocator) GeneratedHelperState {
+            return .{
+                .equality_expansion_stack = collections.DenseMap(Type.TypeId, void).init(allocator),
+                .hash_expansion_stack = collections.DenseMap(Type.TypeId, void).init(allocator),
+                .codec_support_path = collections.DenseMap(Type.TypeId, void).init(allocator),
+                .inspect_defs = std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
+                .equality_defs = std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
+                .hash_defs = std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
+                .encoder_defs = std.AutoHashMap(GeneratedEncoderDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
+                .parser_defs = std.AutoHashMap(GeneratedParserDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
+            };
+        }
+
+        fn deinit(self: *GeneratedHelperState) void {
+            self.parser_defs.deinit();
+            self.encoder_defs.deinit();
+            self.hash_defs.deinit();
+            self.equality_defs.deinit();
+            self.inspect_defs.deinit();
+            self.hash_expansion_stack.deinit();
+            self.equality_expansion_stack.deinit();
+            self.codec_support_path.deinit();
+        }
+    };
+
+    fn ensureGeneratedHelpers(self: *BodyContext) Allocator.Error!*GeneratedHelperState {
+        if (self.generated_helpers) |helpers| return helpers;
+        const helpers = try self.allocator.create(GeneratedHelperState);
+        helpers.* = GeneratedHelperState.init(self.allocator);
+        self.generated_helpers = helpers;
+        return helpers;
+    }
+
     fn init(
         allocator: Allocator,
         builder: *Builder,
@@ -23570,32 +24985,46 @@ const BodyContext = struct {
         graph: *InstGraph,
         draft: *BodyDraftStore,
     ) Allocator.Error!BodyContext {
-        var ctx = try initBodyState(allocator, builder, view, owner_template, graph, draft);
-        errdefer ctx.deinit();
-        std.debug.assert(allocator.ptr == builder.allocator.ptr);
-        if (builder.body_memo_pool.pop()) |memos| ctx.installMemos(memos);
-        ctx.source_file_id = builder.sourceFileId(view);
+        var ctx: BodyContext = undefined;
+        try initInto(&ctx, allocator, builder, view, owner_template, graph, draft);
         return ctx;
     }
 
-    /// Construct the operational state for a body-lowering context. Dense
-    /// binder state remains lazy, and fresh type-only work uses
-    /// `TypeInstantiationContext` directly.
-    fn initBodyState(
+    fn initInto(
+        out: *BodyContext,
         allocator: Allocator,
         builder: *Builder,
         view: ModuleView,
         owner_template: names.ProcTemplate,
         graph: *InstGraph,
         draft: *BodyDraftStore,
-    ) Allocator.Error!BodyContext {
+    ) Allocator.Error!void {
+        try initBodyStateInto(out, allocator, builder, view, owner_template, graph, draft, builder.sourceFileId(view));
+    }
+
+    /// Construct the operational state for a body-lowering context directly in
+    /// `out` so pooled call contexts avoid returning `BodyContext` by value.
+    fn initBodyStateInto(
+        out: *BodyContext,
+        allocator: Allocator,
+        builder: *Builder,
+        view: ModuleView,
+        owner_template: names.ProcTemplate,
+        graph: *InstGraph,
+        draft: *BodyDraftStore,
+        source_file_id: ?u32,
+    ) Allocator.Error!void {
+        std.debug.assert(allocator.ptr == builder.allocator.ptr);
         builder.countBodyDiagnostic("body_contexts_created");
         if (draft.sequencing_origin == null) draft.sequencing_origin = .{ .view = view, .owner_template = owner_template };
-        return .{
+        var binders = try BinderMap.init(allocator, view.bodies.nodeCount());
+        errdefer binders.deinit();
+        const instantiation = try TypeInstantiationContext.initPooled(builder, builder.allocateInstantiationScope(), view.key.bytes);
+        out.* = .{
             .allocator = allocator,
             .builder = builder,
             .view = view,
-            .source_file_id = null,
+            .source_file_id = source_file_id,
             .owner_template = owner_template,
             .owner_context_fn_key = .{},
             .current_fn_key = .{},
@@ -23603,23 +25032,15 @@ const BodyContext = struct {
             .generated_encoder_source_fn_ty = null,
             .generated_encoder_source_expr = null,
             .generated_encoder_lambda_index = 0,
-            .binders = try BinderMap.init(allocator, view.bodies.nodeCount()),
+            .binders = binders,
             .typed_binders = TypedBinders.init(allocator),
             .local_proc_contexts = LocalProcContexts.init(allocator),
             .graph = graph,
             .draft = draft,
             .evidence = rootEvidence(owner_template, &.{}),
-            .instantiation = try TypeInstantiationContext.initPooled(builder, builder.allocateInstantiationScope(), view.key.bytes),
+            .instantiation = instantiation,
             .loop_contexts = .empty,
             .pattern_literal_guards = .empty,
-            .equality_expansion_stack = collections.DenseMap(Type.TypeId, void).init(allocator),
-            .codec_support_path = collections.DenseMap(Type.TypeId, void).init(allocator),
-            .hash_expansion_stack = collections.DenseMap(Type.TypeId, void).init(allocator),
-            .inspect_defs = std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
-            .equality_defs = std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
-            .hash_defs = std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
-            .encoder_defs = std.AutoHashMap(GeneratedEncoderDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
-            .parser_defs = std.AutoHashMap(GeneratedParserDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
             .frozen_equality_method_calls = null,
             .frozen_codec_calls = null,
             .instantiated_codec_calls = .empty,
@@ -23636,25 +25057,18 @@ const BodyContext = struct {
         if (self.owns_specialization_pattern_plan_crashes) {
             self.allocator.free(self.specialization_pattern_plan_crashes.?);
         }
-        self.parser_defs.deinit();
-        self.encoder_defs.deinit();
-        self.hash_defs.deinit();
-        self.equality_defs.deinit();
-        self.inspect_defs.deinit();
-        self.hash_expansion_stack.deinit();
-        self.equality_expansion_stack.deinit();
-        self.codec_support_path.deinit();
+        if (self.generated_helpers) |helpers| {
+            helpers.deinit();
+            self.allocator.destroy(helpers);
+            self.generated_helpers = null;
+        }
         self.codec_contract_expansion_stack.deinit(self.allocator);
         self.instantiated_codec_calls.deinit(self.allocator);
         self.related_constructors.deinit(self.allocator);
         self.pattern_literal_guards.deinit(self.allocator);
         self.optional_destruct_binds.deinit(self.allocator);
         self.loop_contexts.deinit(self.allocator);
-        self.analysis_memo.deinit(self.allocator);
-        self.completion_scratch.deinit(self.allocator);
         self.releaseMemos();
-        self.node_uninhabited_scratch.deinit(self.allocator);
-        self.pattern_uninhabited_scratch.deinit(self.allocator);
         self.instantiation.deinit();
         self.local_proc_contexts.deinit();
         self.typed_binders.deinit();
@@ -23727,13 +25141,25 @@ const BodyContext = struct {
         return try allRuntimeImpossibilityProof(self.draft, self.allocator, candidates);
     }
 
+    inline fn anyTwoImpossibilityProofs(
+        self: *BodyContext,
+        left: ?RuntimeImpossibilityProofId,
+        right: ?RuntimeImpossibilityProofId,
+    ) Allocator.Error!?RuntimeImpossibilityProofId {
+        if (left == null) return right;
+        if (right == null) return left;
+        if (left.? == right.?) return left;
+        return try self.anyImpossibilityProof(&.{ left, right });
+    }
+
     fn maybeNodesImpossibilityProof(
         self: *BodyContext,
         nodes: []const NodeId,
     ) Allocator.Error!?RuntimeImpossibilityProofId {
         var combined: ?RuntimeImpossibilityProofId = null;
         for (nodes) |node| {
-            combined = try self.anyImpossibilityProof(&.{ combined, try self.maybeNodeImpossibilityProof(node) });
+            const next = try self.maybeNodeImpossibilityProof(node) orelse continue;
+            combined = try self.anyTwoImpossibilityProofs(combined, next);
         }
         return combined;
     }
@@ -23749,10 +25175,10 @@ const BodyContext = struct {
         var frame_id = self.runtime_demand_guard_frames.head;
         while (frame_id.get()) |id| {
             const frame = runtimeDemandGuardFrame(self.draft, id);
-            combined = try self.anyImpossibilityProof(&.{ combined, frame.proof });
+            combined = try self.anyTwoImpossibilityProofs(combined, frame.proof);
             frame_id = frame.parent;
         }
-        return try self.anyImpossibilityProof(&.{ combined, expression_proof });
+        return try self.anyTwoImpossibilityProofs(combined, expression_proof);
     }
 
     fn exprImpossibilityProof(self: *BodyContext, expr: DraftExprId) ?RuntimeImpossibilityProofId {
@@ -23769,7 +25195,7 @@ const BodyContext = struct {
     ) Allocator.Error!?RuntimeImpossibilityProofId {
         var combined: ?RuntimeImpossibilityProofId = null;
         for (self.exprSpan(span)) |expr| {
-            combined = try self.anyImpossibilityProof(&.{ combined, self.exprImpossibilityProof(expr) });
+            combined = try self.anyTwoImpossibilityProofs(combined, self.exprImpossibilityProof(expr));
         }
         return combined;
     }
@@ -26294,10 +27720,11 @@ const BodyContext = struct {
                         .value_ty = @backingInt(def.value_ty),
                         .result_ty = @backingInt(str_ty),
                     };
-                    if (self.inspect_defs.get(address)) |entry| return .{ .done = .{ .def = entry.id() } };
+                    const helpers = try self.ensureGeneratedHelpers();
+                    if (helpers.inspect_defs.get(address)) |entry| return .{ .done = .{ .def = entry.id() } };
 
                     def.def_id = try self.draft.reserveDef(self.draft.current_owner);
-                    try self.inspect_defs.put(address, .{ .reserved = def.def_id });
+                    try helpers.inspect_defs.put(address, .{ .reserved = def.def_id });
 
                     def.acc_local = try self.addLocal(self.builder.symbols.fresh(), str_ty);
                     def.arg_local = try self.addLocal(self.builder.symbols.fresh(), def.value_ty);
@@ -26317,7 +27744,8 @@ const BodyContext = struct {
                     .body = .{ .roc = input.?.expr },
                     .ret = try self.draftTypeCell(str_ty),
                 });
-                try self.inspect_defs.put(.{
+                const helpers = try self.ensureGeneratedHelpers();
+                try helpers.inspect_defs.put(.{
                     .value_ty = @backingInt(def.value_ty),
                     .result_ty = @backingInt(str_ty),
                 }, .{ .ready = def.def_id });
@@ -26804,10 +28232,9 @@ const BodyContext = struct {
         return true;
     }
 
-    fn childContext(self: *BodyContext, current_fn_key: names.TypeDigest) Allocator.Error!BodyContext {
-        var child = try self.childContextWithTypeCells(current_fn_key, true);
-        child.current_return_target = self.current_return_target;
-        return child;
+    fn childContextInto(self: *BodyContext, out: *BodyContext, current_fn_key: names.TypeDigest) Allocator.Error!void {
+        try self.childContextWithTypeCellsInto(out, current_fn_key, true);
+        out.current_return_target = self.current_return_target;
     }
 
     fn inheritFrozenEmissionContext(self: *BodyContext, parent: *const BodyContext) void {
@@ -26907,7 +28334,7 @@ const BodyContext = struct {
         } else try self.nestedRelationBase();
         child.instantiation.replaceNodeMap(relation_base.ctx.instantiation.node_map.forkCompleted());
         var kinds = relation_base.ctx.instantiation.field_kind_map.iterator();
-        while (kinds.next()) |entry| try child.instantiation.field_kind_map.put(entry.key_ptr.*, entry.value_ptr.*);
+        while (kinds.next()) |entry| try child.instantiation.field_kind_map.put(child.allocator, entry.key_ptr.*, entry.value_ptr.*);
         child.evidence = switch (evidence.origin) {
             .specialization => evidence,
             .stored_function => try child.instantiateStoredEvidence(evidence),
@@ -27135,51 +28562,84 @@ const BodyContext = struct {
         current_fn_key: names.TypeDigest,
         copy_type_cells: bool,
     ) Allocator.Error!BodyContext {
-        var child = try BodyContext.init(self.allocator, self.builder, self.view, self.owner_template, self.graph, self.draft);
-        child.evidence = self.evidence;
-        errdefer child.deinit();
-        child.owner_context_fn_key = self.owner_context_fn_key;
-        child.owner_fn_node = self.owner_fn_node;
-        child.current_fn_key = current_fn_key;
-        child.comptime_exhaustiveness_context = self.comptime_exhaustiveness_context;
-        child.generated_encoder_source_fn_ty = self.generated_encoder_source_fn_ty;
-        child.generated_encoder_source_expr = self.generated_encoder_source_expr;
-        child.generated_encoder_lambda_index = self.generated_encoder_lambda_index;
-        child.inheritFrozenEmissionContext(self);
-        try child.inheritActiveCodecContract(self);
-        child.source_region_override = self.source_region_override;
-        child.current_entry_root = self.current_entry_root;
-        child.in_deferred_body = self.in_deferred_body;
-        child.active_const_binding = self.active_const_binding;
-        child.runtime_demand_guard_frames = self.runtime_demand_guard_frames;
-        child.function_entry_demand_guards = self.function_entry_demand_guards;
-        child.propagate_constructor_value_evidence = self.propagate_constructor_value_evidence;
-        child.restored_local_proc_scope = self.restored_local_proc_scope;
-        child.restored_const_fn = self.restored_const_fn;
-        child.restored_declaring_evidence = self.restored_declaring_evidence;
-        child.may_see_other_template_local_procs = self.may_see_other_template_local_procs;
-        child.visible_local_method_contexts = self.visible_local_method_contexts;
-        child.in_default_expr = self.in_default_expr;
-        child.specialization_dispatch_crashes = self.specialization_dispatch_crashes;
-        child.owns_specialization_dispatch_crashes = false;
-        child.specialization_pattern_plan_crashes = self.specialization_pattern_plan_crashes;
-        child.owns_specialization_pattern_plan_crashes = false;
-        child.borrowed_specialization_dispatch_divergence = self.specializationDispatchDivergence();
-
-        child.binders.deinit();
-        child.binders = self.binders.fork();
-        child.typed_binders.deinit();
-        child.typed_binders = self.typed_binders.fork();
-        child.local_proc_contexts.deinit();
-        child.local_proc_contexts = self.local_proc_contexts.fork();
-
-        if (copy_type_cells) {
-            child.instantiation.replaceNodeMap(self.instantiation.node_map.forkCompleted());
-        }
-
-        try child.loop_contexts.appendSlice(child.allocator, self.loop_contexts.items);
-
+        var child: BodyContext = undefined;
+        try self.childContextWithTypeCellsInto(&child, current_fn_key, copy_type_cells);
         return child;
+    }
+
+    fn childContextWithTypeCellsInto(
+        self: *BodyContext,
+        out: *BodyContext,
+        current_fn_key: names.TypeDigest,
+        copy_type_cells: bool,
+    ) Allocator.Error!void {
+        std.debug.assert(self.allocator.ptr == self.builder.allocator.ptr);
+        self.builder.countBodyDiagnostic("body_contexts_created");
+        if (self.draft.sequencing_origin == null) self.draft.sequencing_origin = .{ .view = self.view, .owner_template = self.owner_template };
+        const instantiation = if (copy_type_cells)
+            try TypeInstantiationContext.initPooledWithNodeMap(
+                self.builder,
+                self.builder.allocateInstantiationScope(),
+                self.view.key.bytes,
+                self.instantiation.node_map.forkCompleted(),
+            )
+        else
+            try TypeInstantiationContext.initPooled(
+                self.builder,
+                self.builder.allocateInstantiationScope(),
+                self.view.key.bytes,
+            );
+        out.* = .{
+            .allocator = self.allocator,
+            .builder = self.builder,
+            .view = self.view,
+            .source_file_id = self.source_file_id,
+            .owner_template = self.owner_template,
+            .owner_context_fn_key = self.owner_context_fn_key,
+            .owner_fn_node = self.owner_fn_node,
+            .current_fn_key = current_fn_key,
+            .comptime_exhaustiveness_context = self.comptime_exhaustiveness_context,
+            .generated_encoder_source_fn_ty = self.generated_encoder_source_fn_ty,
+            .generated_encoder_source_expr = self.generated_encoder_source_expr,
+            .generated_encoder_lambda_index = self.generated_encoder_lambda_index,
+            .binders = self.binders.fork(),
+            .typed_binders = self.typed_binders.fork(),
+            .local_proc_contexts = self.local_proc_contexts.fork(),
+            .restored_local_proc_scope = self.restored_local_proc_scope,
+            .restored_const_fn = self.restored_const_fn,
+            .restored_declaring_evidence = self.restored_declaring_evidence,
+            .may_see_other_template_local_procs = self.may_see_other_template_local_procs,
+            .visible_local_method_contexts = self.visible_local_method_contexts,
+            .in_default_expr = self.in_default_expr,
+            .graph = self.graph,
+            .draft = self.draft,
+            .instantiation = instantiation,
+            .loop_contexts = .empty,
+            .pattern_literal_guards = .empty,
+            .runtime_demand_guard_frames = self.runtime_demand_guard_frames,
+            .function_entry_demand_guards = self.function_entry_demand_guards,
+            .propagate_constructor_value_evidence = self.propagate_constructor_value_evidence,
+            .frozen_equality_method_calls = null,
+            .frozen_codec_calls = null,
+            .instantiated_codec_calls = .empty,
+            .codec_contract_expansion_stack = .empty,
+            .source_region_override = self.source_region_override,
+            .current_entry_root = self.current_entry_root,
+            .in_deferred_body = self.in_deferred_body,
+            .active_const_binding = self.active_const_binding,
+            .evidence = self.evidence,
+            .specialization_dispatch_crashes = self.specialization_dispatch_crashes,
+            .owns_specialization_dispatch_crashes = false,
+            .specialization_pattern_plan_crashes = self.specialization_pattern_plan_crashes,
+            .owns_specialization_pattern_plan_crashes = false,
+            .borrowed_specialization_dispatch_divergence = self.specializationDispatchDivergence(),
+        };
+        errdefer out.deinit();
+        out.inheritFrozenEmissionContext(self);
+        try out.inheritActiveCodecContract(self);
+        if (self.loop_contexts.items.len != 0) {
+            try out.loop_contexts.appendSlice(out.allocator, self.loop_contexts.items);
+        }
     }
 
     fn enterRestoredLocalProcScope(
@@ -28471,17 +29931,28 @@ const BodyContext = struct {
         return try self.graphFunctionNode(args, try self.graph.importMono(ret_ty));
     }
 
-    fn graphFunctionTypeCellFromMono(
+    /// The type cell of a function over `arg_tys` and `ret_ty`, for the phase
+    /// the graph is in. While the graph produces relations, its inputs may be
+    /// active snapshots, so the function is a graph node that seals with their
+    /// final types. Once relations are frozen, every type the body still
+    /// lowers at came from the final sealer, so the function is already a
+    /// final store type and the frozen graph gains no node.
+    fn functionTypeCellFromMono(
         self: *BodyContext,
         arg_tys: []const Type.TypeId,
         ret_ty: Type.TypeId,
     ) Allocator.Error!DraftTypeCell {
-        return DraftTypeCell.fromGraphNode(try self.graphFunctionNodeFromMono(arg_tys, ret_ty));
+        if (self.graph.acceptsRelationMutation()) {
+            return DraftTypeCell.fromGraphNode(try self.graphFunctionNodeFromMono(arg_tys, ret_ty));
+        }
+        const fn_ty = try self.functionType(arg_tys, ret_ty);
+        if (std.debug.runtime_safety) try self.graph.assertTypeHasNoActiveSnapshots(fn_ty);
+        return DraftTypeCell.fromSealed(fn_ty);
     }
 
     fn hashFnTypeCell(self: *BodyContext, value_ty: Type.TypeId, hasher_ty: Type.TypeId) Allocator.Error!DraftTypeCell {
         const args = [_]Type.TypeId{ value_ty, hasher_ty };
-        return try self.graphFunctionTypeCellFromMono(&args, hasher_ty);
+        return try self.functionTypeCellFromMono(&args, hasher_ty);
     }
 
     /// Instantiate a checked type into this specialization's graph, caching by
@@ -28552,9 +30023,13 @@ const BodyContext = struct {
         ret: InstResult,
     };
 
-    /// The per-body memo maps the builder pools across body contexts.
+    /// The per-body memo maps and scratch buffers the builder pools across body contexts.
     const Memos = struct {
         explicit_binding_memo: collections.DenseMapUnmanaged(CIR.Pattern.Idx, bool) = .empty,
+        analysis_memo: AnalysisMemo = .{},
+        completion_scratch: CompletionScratch = .{},
+        node_uninhabited_scratch: NodeUninhabitedScan.Evaluation.Scratch = .{},
+        pattern_uninhabited_scratch: PatternUninhabitedScan.Evaluation.Scratch = .{},
 
         /// The chunk-directory span past which a released map gives up its
         /// pages instead of keeping them for the next body.
@@ -28562,23 +30037,44 @@ const BodyContext = struct {
 
         fn deinit(self: *Memos, allocator: Allocator) void {
             self.explicit_binding_memo.deinit(allocator);
+            self.analysis_memo.deinit(allocator);
+            self.completion_scratch.deinit(allocator);
+            self.node_uninhabited_scratch.deinit(allocator);
+            self.pattern_uninhabited_scratch.deinit(allocator);
         }
     };
 
-    fn installMemos(self: *BodyContext, memos: Memos) void {
-        self.explicit_binding_memo = memos.explicit_binding_memo;
+    fn ensureMemos(self: *BodyContext) Allocator.Error!*Memos {
+        if (self.memos) |memos| return memos;
+        const builder = self.builder;
+        if (builder.body_memo_pool.items.len == 0) {
+            try builder.body_memo_pool.ensureTotalCapacity(builder.allocator, builder.body_memo_pool_outstanding + 1);
+        }
+        const memos = builder.body_memo_pool.pop() orelse blk: {
+            const created = try builder.allocator.create(Memos);
+            created.* = .{};
+            break :blk created;
+        };
+        builder.body_memo_pool_outstanding += 1;
+        self.memos = memos;
+        return memos;
     }
 
-    /// Empty this body's memo maps and return them to the builder's pool.
+    /// Empty this body's memo maps and scratch buffers and return them to the builder's pool.
     fn releaseMemos(self: *BodyContext) void {
-        var memos: Memos = .{
-            .explicit_binding_memo = self.explicit_binding_memo,
-        };
+        const memos = self.memos orelse return;
+        self.memos = null;
+        const builder = self.builder;
+        const allocator = builder.allocator;
         // A pooled map keeps the pages of a body-sized key range, not every
         // page any body ever touched.
-        const allocator = self.builder.allocator;
         memos.explicit_binding_memo.clearRetainingAtMost(allocator, Memos.retained_chunks);
-        self.builder.body_memo_pool.append(self.builder.allocator, memos) catch memos.deinit(self.builder.allocator);
+        memos.analysis_memo.proofs.resetForReuse(allocator);
+        memos.analysis_memo.dependencies.clearRetainingCapacity();
+        memos.analysis_memo.entries.clearRetainingCapacity();
+        memos.analysis_memo.depth = 0;
+        builder.body_memo_pool_outstanding -= 1;
+        builder.body_memo_pool.appendAssumeCapacity(memos);
     }
 
     fn runInst(self: *BodyContext, root: InstTask) Allocator.Error!InstResult {
@@ -28735,15 +30231,30 @@ const BodyContext = struct {
     };
 
     /// The node `task`'s checked type already has in its scope; null, with
-    /// the task marked probed, when it must be instantiated.
+    /// the task marked probed and `task.scoped_ty`/`task.scoped_map` populated,
+    /// when it must be instantiated.
     fn probeInstNode(self: *BodyContext, task: *InstNodeTask) Allocator.Error!?NodeId {
         self.builder.countBodyDiagnostic("checked_node_requests");
-        task.scoped_ty = try self.nodeMapType(self.scopedCheckedType(task.checked_ty));
-        if (try self.scopedNode(task.scoped_ty)) |existing| {
+        const scoped_ty = try self.nodeMapType(self.scopedCheckedType(task.checked_ty));
+        task.scoped_ty = scoped_ty;
+        const map = try self.scopedNodeMap(scoped_ty);
+        task.scoped_map = map;
+        if (map.get(scoped_ty)) |existing| {
+            var entry = existing;
+            const node = switch (entry) {
+                .node => |n| n,
+                .building => blk: {
+                    const n = try entry.get(self.graph);
+                    try map.put(scoped_ty, entry);
+                    break :blk n;
+                },
+            };
             self.builder.countBodyDiagnostic("checked_node_cache_hits");
-            return existing;
+            return node;
         }
-        if (try self.closedTypeLeaf(task.scoped_ty, .shared)) |leaf| return leaf;
+        if (self.instantiation.closed_types != .structure) {
+            if (try self.closedTypeLeaf(scoped_ty, .shared)) |leaf| return leaf;
+        }
         task.probed = true;
         return null;
     }
@@ -28801,16 +30312,15 @@ const BodyContext = struct {
                 // An owned closed occurrence neither reads nor registers
                 // the scope's cell for its type.
                 task.scoped_ty = try self.nodeMapType(self.scopedCheckedType(task.checked_ty));
-                if (try self.closedTypeLeaf(task.scoped_ty, .owned)) |leaf| return .{ .ret = .{ .node = leaf } };
+                if (self.instantiation.closed_types != .structure) {
+                    if (try self.closedTypeLeaf(task.scoped_ty, .owned)) |leaf| return .{ .ret = .{ .node = leaf } };
+                }
             } else {
                 task.occurrence = .shared;
                 if (!task.probed) {
                     if (try self.probeInstNode(task)) |existing| return .{ .ret = .{ .node = existing } };
                 }
                 self.builder.countBodyDiagnostic("checked_node_cache_misses");
-                task.scoped_map = try self.scopedNodeMap(task.scoped_ty);
-                try task.scoped_map.put(task.scoped_ty, .{ .building = null });
-                task.reserved = true;
             }
             frame.cursor = 1;
         }
@@ -28863,7 +30373,8 @@ const BodyContext = struct {
                 .list_elem => break :built try self.graph.newNode(.{ .list = result.get(.node) }),
                 .box_elem => break :built try self.graph.newNode(.{ .box = result.get(.node) }),
             };
-            switch (checkedPayload(self.view, task.checked_ty)) {
+            const payload = checkedPayload(self.view, task.checked_ty);
+            switch (payload) {
                 .pending => Common.invariant("pending checked type reached Monotype instantiation"),
                 .field_kind, .err => Common.invariant("erroneous checked type reached Monotype instantiation"),
                 .flex, .rigid => |variable| {
@@ -28883,6 +30394,21 @@ const BodyContext = struct {
                 },
                 .empty_record => break :built try self.graph.newNode(.empty_record),
                 .empty_tag_union => break :built try self.graph.newNode(.empty_tag_union),
+                .nominal => |nominal| {
+                    if (nominal.representation == .builtin and checked.builtinRuntimeEncoding(nominal.representation.builtin) == .primitive) {
+                        break :built try self.graph.newNode(.{ .primitive = checked.builtinRuntimeEncoding(nominal.representation.builtin).primitive });
+                    }
+                },
+                .alias, .record, .tuple, .function, .tag_union => {},
+            }
+            // Only compound types that descend into children can re-enter
+            // `task.scoped_ty`; reserve `.building` lazily before pushing.
+            if (task.occurrence == .shared) {
+                try task.scoped_map.put(task.scoped_ty, .{ .building = null });
+                task.reserved = true;
+            }
+            switch (payload) {
+                .pending, .field_kind, .err, .flex, .rigid, .empty_record, .empty_tag_union => unreachable, // leaf payloads broke out above
                 // Aliases are checked views, not value identities. Instantiate
                 // their parameter cells in this scope, then use the explicit
                 // backing cell, just as alias-transparent unification does.
@@ -28909,7 +30435,7 @@ const BodyContext = struct {
                 },
                 .nominal => |nominal| {
                     if (nominal.representation == .builtin) switch (checked.builtinRuntimeEncoding(nominal.representation.builtin)) {
-                        .primitive => |primitive| break :built try self.graph.newNode(.{ .primitive = primitive }),
+                        .primitive => unreachable, // primitive nominal broke out above
                         .list, .box => {
                             if (nominal.args.len != 1) Common.invariant("checked builtin container must have exactly one type argument");
                             task.next = if (checked.builtinRuntimeEncoding(nominal.representation.builtin) == .list) .list_elem else .box_elem;
@@ -28923,11 +30449,17 @@ const BodyContext = struct {
             }
         };
         if (task.occurrence == .owned) return .{ .ret = .{ .node = built } };
-        const map = try self.scopedNodeMap(task.scoped_ty);
-        var entry = map.get(task.scoped_ty).?;
-        const node = try entry.finish(self.graph, built);
-        try map.put(task.scoped_ty, entry);
-        task.reserved = false;
+        const map = task.scoped_map;
+        const node = if (task.reserved) blk: {
+            var entry = map.get(task.scoped_ty).?;
+            const resolved = try entry.finish(self.graph, built);
+            try map.put(task.scoped_ty, entry);
+            task.reserved = false;
+            break :blk resolved;
+        } else blk: {
+            try map.putCompletedOnly(task.scoped_ty, built);
+            break :blk built;
+        };
         if (self.instantiation.decl_scopes.items.len == 0 and try self.instantiatedNodeIsPure(task.scoped_ty)) {
             try self.recordPureInstance(task.scoped_ty, node);
         }
@@ -28953,33 +30485,32 @@ const BodyContext = struct {
     // class that already holds one adds nothing to that class.
 
     fn instantiatedNodeIsPure(self: *BodyContext, checked_ty: checked.CheckedTypeId) Allocator.Error!bool {
-        return switch (checkedPayload(self.view, checked_ty)) {
-            .function => |function| {
+        return switch (self.view.types.payloadTag(checked_ty)) {
+            .empty_record, .empty_tag_union => true,
+            .flex, .rigid, .alias, .record, .tag_union, .pending, .field_kind, .err => false,
+            .function => {
+                const function = checkedPayload(self.view, checked_ty).function;
                 for (function.args) |arg| {
                     if (!try self.instantiatedChildIsPure(arg)) return false;
                 }
                 return try self.instantiatedChildIsPure(function.ret);
             },
-            .tuple => |items| {
-                for (items) |item| {
+            .tuple => {
+                for (checkedPayload(self.view, checked_ty).tuple) |item| {
                     if (!try self.instantiatedChildIsPure(item)) return false;
                 }
                 return true;
             },
-            .empty_record, .empty_tag_union => true,
-            .nominal => |nominal| switch (nominal.representation) {
+            .nominal => switch (checkedPayload(self.view, checked_ty).nominal.representation) {
                 .builtin => |builtin| checked.builtinRuntimeEncoding(builtin) == .primitive,
                 .local_declaration, .imported_declaration, .local_box_payload_capability, .imported_box_payload_capability, .opaque_without_backing => false,
             },
-            // A variable is pure exactly when it is its evidence binding,
-            // which `instantiatedChildIsPure` reads directly.
-            .flex, .rigid, .alias, .record, .tag_union, .pending, .field_kind, .err => false,
         };
     }
 
     fn instantiatedChildIsPure(self: *BodyContext, checked_ty: checked.CheckedTypeId) Allocator.Error!bool {
         const node = (try self.scopedNode(checked_ty)) orelse return false;
-        return switch (checkedPayload(self.view, checked_ty)) {
+        return switch (self.view.types.payloadTag(checked_ty)) {
             .flex, .rigid => {
                 const bound = (try self.evidenceBinding(checked_ty)) orelse return false;
                 return self.graph.sameClass(bound, node);
@@ -29004,7 +30535,7 @@ const BodyContext = struct {
     }
 
     fn recordPureInstance(self: *BodyContext, checked_ty: checked.CheckedTypeId, node: NodeId) Allocator.Error!void {
-        try self.instantiation.pure_nodes.put(node, {});
+        try self.instantiation.pure_nodes.put(self.allocator, node, {});
         try self.graph.recordPureInstance(self.pureInstanceKey(checked_ty), node);
     }
 
@@ -29021,7 +30552,7 @@ const BodyContext = struct {
     /// this context's evidence, as this context's instance of that type.
     fn adoptPureInstance(self: *BodyContext, checked_ty: checked.CheckedTypeId, node: NodeId) Allocator.Error!void {
         try self.putScopedNode(self.scopedCheckedType(checked_ty), node);
-        try self.instantiation.pure_nodes.put(node, {});
+        try self.instantiation.pure_nodes.put(self.allocator, node, {});
     }
 
     const InstSliceTask = struct {
@@ -29459,7 +30990,6 @@ const BodyContext = struct {
     /// holds for it and instantiates once per scope (design.md "Synthesized
     /// Types").
     fn nodeMapType(self: *BodyContext, checked_ty: checked.CheckedTypeId) Allocator.Error!checked.CheckedTypeId {
-        if (!try self.checkedTypeIsClosed(checked_ty)) return checked_ty;
         return try self.view.types.canonicalId(checked_ty);
     }
 
@@ -29506,7 +31036,7 @@ const BodyContext = struct {
     ) Allocator.Error!void {
         const scopes = self.instantiation.field_kind_decl_scopes.items;
         if (scopes.len == 0 or try self.checkedTypeIsClosed(checked_ty)) {
-            try self.instantiation.field_kind_map.put(checked_ty, field_kind);
+            try self.instantiation.field_kind_map.put(self.allocator, checked_ty, field_kind);
             return;
         }
         try scopes[scopes.len - 1].put(checked_ty, field_kind);
@@ -29873,7 +31403,8 @@ const BodyContext = struct {
                     // variables is the same at every instantiation.
                     const recursive_use = frame.active_local_scopes.contains(local_scope);
                     const local_ctx = try self.allocator.create(BodyContext);
-                    local_ctx.* = BodyContext.init(
+                    BodyContext.initInto(
+                        local_ctx,
                         self.allocator,
                         self.builder,
                         self.view,
@@ -30331,23 +31862,23 @@ const BodyContext = struct {
     ) Allocator.Error!?*DirectCalleeExpansion {
         var edge = request_edge;
         const evidence_digest = stored_evidence.digest;
-        const expansion = try self.allocator.create(DirectCalleeExpansion);
-        expansion.* = .{
-            .caller = self,
-            .replay_state = replay_state,
-            .input_arena = self.graph.acquireArena(),
-        };
-        var expanding = false;
-        defer if (!expanding) expansion.destroy();
-        const request_roots = &expansion.request_roots;
-        try request_roots.append(self.allocator, request_fn_node);
+        var input_arena = self.graph.acquireArena();
+        var arena_transferred = false;
+        defer if (!arena_transferred) self.graph.releaseArena(input_arena);
+        var root_count: usize = 1;
+        for (edge.subst) |slot| {
+            if (slot == .node) root_count += 1;
+        }
+        const request_roots = try input_arena.allocator().alloc(NodeId, root_count);
+        request_roots[0] = request_fn_node;
+        var root_index_out: usize = 1;
         for (edge.subst) |slot| if (slot == .node) {
-            try request_roots.append(self.allocator, slot.node);
+            request_roots[root_index_out] = slot.node;
+            root_index_out += 1;
         };
-        const input_arena = &expansion.input_arena;
         const holes = try self.parametricRequestHoles(input_arena.allocator(), template_ref, callee_view, &template, edge.subst);
         const hole_classes = try input_arena.allocator().alloc(solve.MaybeNodeId, holes.nodes.len);
-        const input = try InterfaceConstraints.captureRequestWithHoles(self.graph, input_arena.allocator(), request_roots.items, holes.nodes, hole_classes);
+        const input = try InterfaceConstraints.captureRequestWithHoles(self.graph, input_arena.allocator(), request_roots, holes.nodes, hole_classes);
         for (hole_classes) |hole_class| if (hole_class != .none) {
             self.builder.count("interface_parametric_requests");
             break;
@@ -30380,7 +31911,7 @@ const BodyContext = struct {
                     if (replay_state.current) |current| {
                         replay_state.entries.items[current].lowlink = @min(replay_state.entries.items[current].lowlink, raw_entry);
                     }
-                    try self.relateInterfaceRoots(entry.roots, request_roots.items);
+                    try self.relateInterfaceRoots(entry.roots, request_roots);
                     return null;
                 },
                 .ready => {
@@ -30402,12 +31933,22 @@ const BodyContext = struct {
                     return null;
                 },
                 .constraints => |constraints| {
-                    try self.relateInterfaceRoots(try self.instantiateFoundConstraints(found.domain, constraints), request_roots.items);
+                    try self.relateInterfaceRoots(try self.instantiateFoundConstraints(found.domain, constraints), request_roots);
                     return null;
                 },
             }
         }
         self.builder.count("interface_summary_expansions");
+        const expansion = try self.allocator.create(DirectCalleeExpansion);
+        arena_transferred = true;
+        expansion.* = .{
+            .caller = self,
+            .replay_state = replay_state,
+            .input_arena = input_arena,
+            .request_roots = request_roots,
+        };
+        var expanding = false;
+        defer if (!expanding) expansion.destroy();
         // Expand on independent input cells. No unrelated caller refinement can
         // become a cached callee constraint while its dependencies are replayed.
         const roots = try input.instantiate(self.graph);
@@ -30444,7 +31985,8 @@ const BodyContext = struct {
         expansion.restores_current = true;
         try replay_state.buckets.append(self.allocator, address, @intCast(replay_index));
 
-        expansion.callee_ctx = try BodyContext.init(
+        try BodyContext.initInto(
+            &expansion.callee_ctx,
             self.allocator,
             self.builder,
             callee_view,
@@ -30487,7 +32029,7 @@ const BodyContext = struct {
         caller: *BodyContext,
         replay_state: *InterfaceReplayState,
         input_arena: base.SingleThreadArena,
-        request_roots: std.ArrayList(NodeId) = .empty,
+        request_roots: []const NodeId,
         callee_ctx: BodyContext = undefined,
         callee_ctx_live: bool = false,
         /// The callee's open checked relations, applied as a child scope
@@ -30525,7 +32067,6 @@ const BodyContext = struct {
             if (expansion.callee_ctx_live) expansion.callee_ctx.deinit();
             if (expansion.restores_current) expansion.replay_state.current = expansion.parent;
             expansion.caller.graph.releaseArena(expansion.input_arena);
-            expansion.request_roots.deinit(allocator);
             allocator.destroy(expansion);
         }
 
@@ -30538,23 +32079,24 @@ const BodyContext = struct {
             const replay_index = expansion.replay_index;
             const hole_classes = expansion.hole_classes;
             const roots = expansion.roots;
-            const request_roots = &expansion.request_roots;
+            const request_roots = expansion.request_roots;
             const parent = expansion.parent;
-            // A component of one request is complete before it relates back to
-            // that request. A parametric request's summary is therefore taken
-            // from its expansion alone, so relating back cannot fill its holes.
-            const single_request_component = replay_state.entries.items[replay_index].lowlink == replay_index and
-                replay_state.stack.items[replay_state.stack.items.len - 1] == replay_index;
+            // A component is complete when its root finishes, before the root
+            // relates back to its request: every other member has related back
+            // to a request made inside the component. A parametric root's
+            // summary is therefore taken from the component alone, so relating
+            // back cannot fill its holes.
+            const component_root = replay_state.entries.items[replay_index].lowlink == replay_index;
             const parametric_request = for (hole_classes) |hole_class| {
                 if (hole_class != .none) break true;
             } else false;
             var component_scratch = self.graph.acquireArena();
             defer self.graph.releaseArena(component_scratch);
-            const single_request_constraints: ?InterfaceConstraints = if (single_request_component and parametric_request)
+            const root_constraints: ?InterfaceConstraints = if (component_root and parametric_request)
                 try InterfaceConstraints.capture(self.graph, component_scratch.allocator(), roots)
             else
                 null;
-            try self.relateInterfaceRoots(roots, request_roots.items);
+            try self.relateInterfaceRoots(roots, request_roots);
             replay_state.entries.items[replay_index].status = .expanded;
             const lowlink = replay_state.entries.items[replay_index].lowlink;
             if (parent) |parent_index| {
@@ -30567,21 +32109,23 @@ const BodyContext = struct {
                     const entry = &replay_state.entries.items[index];
                     var scratch = self.graph.acquireArena();
                     defer self.graph.releaseArena(scratch);
-                    // Members of a larger component are captured after relating
-                    // back to each other's requests, so their interfaces hold the
-                    // settled types their holes stood for; only exact requests
-                    // may reuse them. A slot holding another member's hole cell
-                    // was settled by that member's request, which this
-                    // member's request identity does not record.
+                    // The other members are captured after relating back to
+                    // requests made inside the component, so their interfaces
+                    // hold the types their holes stood for there; only exact
+                    // requests may reuse them. A slot holding another member's
+                    // hole cell was settled by that member's request, which
+                    // this member's request identity does not record.
+                    const is_root = index == replay_index;
                     const parametric = for (entry.hole_classes) |hole_class| {
                         if (hole_class != .none) break true;
                     } else false;
-                    if (entry.joined_beyond_own_cells or ((parametric or entry.hole_reaches_unfinished_cell) and !single_request_component)) {
+                    if (entry.joined_beyond_own_cells or ((parametric or entry.hole_reaches_unfinished_cell) and !is_root)) {
                         entry.status = .ready;
-                        if (index == replay_index) break;
+                        if (is_root) break;
                         continue;
                     }
-                    const constraints = single_request_constraints orelse try InterfaceConstraints.capture(self.graph, scratch.allocator(), entry.roots);
+                    const constraints = (if (is_root) root_constraints else null) orelse
+                        try InterfaceConstraints.capture(self.graph, scratch.allocator(), entry.roots);
                     const entry_input: InterfaceConstraints.Identity = .{ .bytes = entry.request.bytes[0..entry.input_len], .leaves = entry.request.leaves };
                     const summary: InterfaceSummary = if (try constraints.identityEql(self.graph, entry_input))
                         .unchanged
@@ -30595,7 +32139,7 @@ const BodyContext = struct {
                         .request = entry.request,
                         .summary = summary,
                     });
-                    if (index == replay_index) break;
+                    if (is_root) break;
                 }
             }
         }
@@ -31027,9 +32571,13 @@ const BodyContext = struct {
             try self.dependencies.append(ctx.allocator, .{ .node = ctx.graph.rootNode(node) });
         }
 
-        fn lookup(self: *AnalysisMemo, ctx: *BodyContext, key: AnalysisKey) Allocator.Error!?u2 {
+        fn lookupFact(self: *AnalysisMemo, ctx: *BodyContext, key: AnalysisKey) ?AnalysisProofs.Proven {
             if (self.proofs.epoch != ctx.graph.analysis_changes.epoch) return null;
-            const fact = self.proofs.get(key) orelse return null;
+            return self.proofs.get(key);
+        }
+
+        fn lookup(self: *AnalysisMemo, ctx: *BodyContext, key: AnalysisKey) Allocator.Error!?u2 {
+            const fact = self.lookupFact(ctx, key) orelse return null;
             if (self.depth > 0) try self.dependencies.append(ctx.allocator, .{ .proof = fact.proof });
             return fact.value;
         }
@@ -31074,7 +32622,14 @@ const BodyContext = struct {
     ) Allocator.Error!bool {
         var timing_scope = BodyWorkTimingScope.begin(self.builder.timing, .type_graph);
         defer timing_scope.end();
-        return (try self.requestCompletionRelation(request_ret_node, produced_ret_node, &self.analysis_memo)) == .completed;
+        const request_root = self.graph.rootNode(request_ret_node);
+        const produced_root = self.graph.rootNode(produced_ret_node);
+        if (request_root == produced_root) {
+            self.graph.countDiagnostic("completion_queries");
+            return false;
+        }
+        const memos = try self.ensureMemos();
+        return (try self.requestCompletionRelation(request_root, produced_root, &memos.analysis_memo)) == .completed;
     }
 
     fn relateCheckedNodeToProducedValue(
@@ -31682,9 +33237,13 @@ const BodyContext = struct {
         memo: ?*AnalysisMemo,
     ) Allocator.Error!RequestCompletion {
         self.graph.countDiagnostic("completion_queries");
-        const recording = self.analysis_memo.begin(self);
-        defer self.analysis_memo.end(recording);
-        const scratch = &self.completion_scratch;
+        const request_root = self.graph.rootNode(request_node);
+        const produced_root = self.graph.rootNode(produced_node);
+        if (request_root == produced_root) return .unchanged;
+        const memos = try self.ensureMemos();
+        const recording = memos.analysis_memo.begin(self);
+        defer memos.analysis_memo.end(recording);
+        const scratch = &memos.completion_scratch;
         std.debug.assert(scratch.pairs.items.len == 0);
         defer {
             scratch.pairs.clearRetainingCapacity();
@@ -31693,7 +33252,7 @@ const BodyContext = struct {
             scratch.ops.clearRetainingCapacity();
         }
         const epoch = self.graph.analysis_changes.epoch;
-        const root_pair: RequestCompletionPair = .{ .request = self.graph.rootNode(request_node), .produced = self.graph.rootNode(produced_node) };
+        const root_pair: RequestCompletionPair = .{ .request = request_root, .produced = produced_root };
         if (memo) |m| if (try m.get(self, root_pair)) |answer| {
             self.graph.countDiagnostic("completion_memo_hits");
             return answer;
@@ -31747,8 +33306,9 @@ const BodyContext = struct {
             self.graph.countDiagnostic("completion_memo_hits");
             return relation;
         };
-        try self.analysis_memo.read(self, request_root);
-        try self.analysis_memo.read(self, produced_root);
+        const analysis_memo = &self.memos.?.analysis_memo;
+        try analysis_memo.read(self, request_root);
+        try analysis_memo.read(self, produced_root);
         if (request_root == produced_root) return .unchanged;
         if (try self.nodeIsProvenUninhabited(request_root) and
             !try self.nodeIsProvenUninhabited(produced_root))
@@ -31800,8 +33360,8 @@ const BodyContext = struct {
                     .func => |produced_fn| blk: {
                         if (request_fn.args.len != produced_fn.args.len) break :blk .mismatch;
                         for (request_fn.args, produced_fn.args) |request_arg, produced_arg| {
-                            try self.analysis_memo.read(self, request_arg);
-                            try self.analysis_memo.read(self, produced_arg);
+                            try analysis_memo.read(self, request_arg);
+                            try analysis_memo.read(self, produced_arg);
                             if (!self.graph.sameClass(request_arg, produced_arg)) break :blk .mismatch;
                         }
                         try ops.append(gpa, .{ .request = request_fn.ret, .produced = produced_fn.ret, .combine = .fold });
@@ -32324,13 +33884,19 @@ const BodyContext = struct {
     };
 
     fn hostedEvidenceTask(self: *BodyContext, root: EvidenceTask) Allocator.Error!LowerTask {
+        errdefer {
+            var unstarted: EvidenceFrame = .{ .ctx = self, .task = root };
+            self.releaseEvidenceFrame(&unstarted);
+        }
         return .{ .hosted_evidence = try self.boxLowerTask(HostedEvidenceTask, .{ .root = root }) };
     }
 
     fn stepHostedEvidence(self: *BodyContext, task: *HostedEvidenceTask) Allocator.Error!LowerStep {
         if (!task.started) {
-            task.started = true;
+            const spare = &self.builder.task_storage.evidence_frames;
+            task.frames = spare.pop() orelse .empty;
             try task.frames.append(self.allocator, .{ .ctx = self, .task = task.root });
+            task.started = true;
         }
         return switch (try self.driveEvidence(&task.frames)) {
             .done => |result| .{ .ret = .{ .evidence = result } },
@@ -32357,7 +33923,7 @@ const BodyContext = struct {
 
     /// Draft the listed callables, then run `then`. Takes ownership of
     /// `drafts`.
-    fn draftCallablesThen(self: *BodyContext, drafts: []DraftNestedCallable, then: @FieldType(DraftCallablesTask, "then")) LowerStep {
+    fn draftCallablesThen(self: *BodyContext, drafts: []DraftNestedCallable, then: @FieldType(DraftCallablesTask, "then")) Allocator.Error!LowerStep {
         if (drafts.len == 0) {
             self.allocator.free(drafts);
             if (then) |task| return requestLowerTask(self, switch (task) {
@@ -32365,7 +33931,8 @@ const BodyContext = struct {
                 .uninhabited_dispatch => |uninhabited| .{ .uninhabited_dispatch = uninhabited },
             });
         }
-        return requestLowerTask(self, .{ .draft_callables = .{ .drafts = drafts, .then = then } });
+        errdefer self.allocator.free(drafts);
+        return try requestLowerBoxed(self, .draft_callables, DraftCallablesTask{ .drafts = drafts, .then = then });
     }
 
     fn stepDraftCallables(self: *BodyContext, frame: *LowerFrame, task: *DraftCallablesTask) Allocator.Error!LowerStep {
@@ -32382,6 +33949,7 @@ const BodyContext = struct {
         self.allocator.free(task.drafts);
         task.drafts = &.{};
         const next = then orelse return .{ .ret = .{ .evidence = .none } };
+        self.destroyLowerTaskBox(task);
         frame.cursor = 0;
         frame.task = switch (next) {
             .prepared_operands => |prepared| .{ .prepared_operands = prepared },
@@ -32475,7 +34043,7 @@ const BodyContext = struct {
                     .immediate_result => break :blk null,
                     .materialized => |request| {
                         task.stage = .body;
-                        return requestLowerTask(draft.nested_ctx, .{ .materialize = .{ .root = request } });
+                        return try requestLowerBoxed(draft.nested_ctx, .materialize, MaterializeTask{ .root = request });
                     },
                     .child => |child| {
                         task.stage = .body;
@@ -32552,11 +34120,15 @@ const BodyContext = struct {
         /// `exprCallArgumentEvidenceNode`
         argument_evidence: struct { expr: ExprSite, argument_node: NodeId = undefined },
         /// `exprProducedValueEvidenceNode`
-        produced_value: ProducedValueTask,
+        /// Stored by pointer: frames copy their task, and this variant is far
+        /// larger than every other evidence task.
+        produced_value: *ProducedValueTask,
         /// `dispatchResultTypeNodeInPhase`, including its callable relation.
-        dispatch_result: DispatchResultTask,
+        /// Stored by pointer.
+        dispatch_result: *DispatchResultTask,
         /// `callableDispatchResultTypeNodeInPhase`
-        callable_dispatch_result: DispatchResultTask,
+        /// Stored by pointer.
+        callable_dispatch_result: *DispatchResultTask,
         /// An interpolation's value: the result of the assembler its
         /// conversion's dispatch returns.
         interpolation_result: InterpolationResultTask,
@@ -32567,9 +34139,11 @@ const BodyContext = struct {
         /// `directCallTypeNode`
         direct_call_type: DirectCallTask,
         /// `instantiateCallNodeFromCallerAtNode`, run on the callee context.
-        instantiate_call: InstantiateCallTask,
+        /// Stored by pointer.
+        instantiate_call: *InstantiateCallTask,
         /// `instantiateCallableDispatchPlanCallNodeFromCallerAtNode`, run on the callee context.
-        instantiate_dispatch: InstantiateDispatchTask,
+        /// Stored by pointer.
+        instantiate_dispatch: *InstantiateDispatchTask,
         /// `fieldAccessTypeNode`
         field_access: struct { checked_ty: checked.CheckedTypeId, access: CheckedFieldAccess, expected_ty: ?Type.TypeId },
         /// `tupleAccessTypeNode`
@@ -32581,7 +34155,8 @@ const BodyContext = struct {
         /// Expressions related to their request nodes.
         prepare_span: PrepareArgsTask,
         /// `relateExprAtNode`
-        relate: RelateTask,
+        /// Stored by pointer.
+        relate: *RelateTask,
     };
 
     const ProducedValueTask = struct {
@@ -32723,17 +34298,44 @@ const BodyContext = struct {
         draft_nested: DraftNestedCallable,
     };
 
+    fn boxEvidenceTask(ctx: *BodyContext, comptime T: type, task: T) Allocator.Error!*T {
+        const boxed = try ctx.builder.task_storage.pool(T).create(ctx.allocator);
+        boxed.* = task;
+        return boxed;
+    }
+
+    fn destroyEvidenceTaskBox(ctx: *BodyContext, task: anytype) void {
+        ctx.builder.task_storage.pool(@TypeOf(task.*)).destroy(ctx.allocator, task);
+    }
+
     fn evidenceCall(ctx: *BodyContext, task: EvidenceTask) EvidenceStep {
         return .{ .call = .{ .ctx = ctx, .task = task } };
+    }
+
+    fn evidenceCallBoxed(ctx: *BodyContext, comptime tag: std.meta.Tag(EvidenceTask), task: anytype) Allocator.Error!EvidenceStep {
+        return evidenceCall(ctx, @unionInit(EvidenceTask, @tagName(tag), try ctx.boxEvidenceTask(@TypeOf(task), task)));
     }
 
     /// Run an evidence computation to completion on an explicit frame stack,
     /// drafting each nested callable it needs in place.
     fn runEvidence(self: *BodyContext, root: EvidenceTask) Allocator.Error!EvidenceResult {
-        var frames: std.ArrayList(EvidenceFrame) = .empty;
-        defer frames.deinit(self.allocator);
+        const spare = &self.builder.task_storage.evidence_frames;
+        spare.ensureUnusedCapacity(self.allocator, 1) catch |err| {
+            var unstarted: EvidenceFrame = .{ .ctx = self, .task = root };
+            self.releaseEvidenceFrame(&unstarted);
+            return err;
+        };
+        var frames: std.ArrayList(EvidenceFrame) = spare.pop() orelse .empty;
+        defer {
+            frames.clearRetainingCapacity();
+            spare.appendAssumeCapacity(frames);
+        }
         errdefer releaseEvidenceFrames(&frames);
-        try frames.append(self.allocator, .{ .ctx = self, .task = root });
+        frames.append(self.allocator, .{ .ctx = self, .task = root }) catch |err| {
+            var unstarted: EvidenceFrame = .{ .ctx = self, .task = root };
+            self.releaseEvidenceFrame(&unstarted);
+            return err;
+        };
         while (true) switch (try self.driveEvidence(&frames)) {
             .done => |result| return result,
             .draft_nested => |request| try request.ctx.ensureNestedCallableAtNode(request.expr, request.request_fn_node),
@@ -32782,16 +34384,18 @@ const BodyContext = struct {
     fn releaseEvidenceFrame(self: *BodyContext, frame: *EvidenceFrame) void {
         switch (frame.task) {
             .type_node => |*task| task.timing.end(),
-            .relate => |*task| {
+            .relate => |task| {
                 if (task.call_ctx) |call_ctx| self.destroyCallContext(call_ctx);
                 task.call_ctx = null;
                 if (task.construction) |*construction| construction.deinit(self.allocator);
                 task.construction = null;
                 task.timing.end();
+                self.destroyEvidenceTaskBox(task);
             },
-            .dispatch_result, .callable_dispatch_result => |*task| {
+            .dispatch_result, .callable_dispatch_result => |task| {
                 if (task.call_ctx) |call_ctx| self.destroyCallContext(call_ctx);
                 task.call_ctx = null;
+                self.destroyEvidenceTaskBox(task);
             },
             .call_result => |*task| {
                 if (task.call_ctx) |call_ctx| self.destroyCallContext(call_ctx);
@@ -32801,7 +34405,7 @@ const BodyContext = struct {
                 if (task.call_ctx) |call_ctx| self.destroyCallContext(call_ctx);
                 task.call_ctx = null;
             },
-            .produced_value => |*task| {
+            .produced_value => |task| {
                 self.allocator.free(task.produced_nodes);
                 task.produced_nodes = &.{};
                 self.allocator.free(task.produced_fields);
@@ -32810,11 +34414,12 @@ const BodyContext = struct {
                 task.record_labels = null;
                 if (task.base_construction) |*base_fields| base_fields.deinit(self.allocator);
                 task.base_construction = null;
+                self.destroyEvidenceTaskBox(task);
             },
+            .instantiate_call => |task| self.destroyEvidenceTaskBox(task),
+            .instantiate_dispatch => |task| self.destroyEvidenceTaskBox(task),
             .call_evidence,
             .argument_evidence,
-            .instantiate_call,
-            .instantiate_dispatch,
             .field_access,
             .tuple_access,
             .completed_result,
@@ -32831,7 +34436,7 @@ const BodyContext = struct {
         const contexts = &self.builder.task_storage.contexts;
         const call_ctx = try contexts.create(self.allocator);
         errdefer contexts.destroy(self.allocator, call_ctx);
-        call_ctx.* = try BodyContext.init(self.allocator, self.builder, self.view, self.owner_template, self.graph, self.draft);
+        try BodyContext.initBodyStateInto(call_ctx, self.allocator, self.builder, self.view, self.owner_template, self.graph, self.draft, self.source_file_id);
         call_ctx.evidence = self.evidence;
         call_ctx.owner_context_fn_key = self.owner_context_fn_key;
         call_ctx.current_fn_key = self.current_fn_key;
@@ -32851,21 +34456,21 @@ const BodyContext = struct {
             .type_node => |*task| return self.stepTypeNode(frame, task, input),
             .call_evidence => |*task| return self.stepCallEvidence(frame, task.expr, task.expected_ty, input),
             .argument_evidence => |*task| return self.stepArgumentEvidence(frame, task, input),
-            .produced_value => |*task| return self.stepProducedValue(frame, task, input),
-            .dispatch_result => |*task| return self.stepDispatchResult(frame, task, input, true),
-            .callable_dispatch_result => |*task| return self.stepDispatchResult(frame, task, input, false),
+            .produced_value => |task| return self.stepProducedValue(frame, task, input),
+            .dispatch_result => |task| return self.stepDispatchResult(frame, task, input, true),
+            .callable_dispatch_result => |task| return self.stepDispatchResult(frame, task, input, false),
             .interpolation_result => |*task| return self.stepInterpolationResult(frame, task, input),
             .call_result => |*task| return self.stepCallResult(frame, task, input),
             .direct_call_request => |*task| return self.stepDirectCallRequest(frame, task, input),
             .direct_call_type => |*task| return self.stepDirectCallType(frame, task, input),
-            .instantiate_call => |*task| return self.stepInstantiateCall(frame, task, input),
-            .instantiate_dispatch => |*task| return self.stepInstantiateDispatch(frame, task, input),
+            .instantiate_call => |task| return self.stepInstantiateCall(frame, task, input),
+            .instantiate_dispatch => |task| return self.stepInstantiateDispatch(frame, task, input),
             .field_access => |task| return self.stepFieldAccess(frame, task.checked_ty, task.access, task.expected_ty, input),
             .tuple_access => |task| return self.stepTupleAccess(frame, task.checked_ty, task.tuple, task.elem_index, task.expected_ty, input),
             .completed_result => |task| return self.stepCompletedResult(frame, task),
             .prepare_direct_args => |*task| return self.stepPrepareArgs(frame, task, true),
             .prepare_span => |*task| return self.stepPrepareArgs(frame, task, false),
-            .relate => |*task| return self.stepRelate(frame, task, input),
+            .relate => |task| return self.stepRelate(frame, task, input),
         }
     }
 
@@ -32881,7 +34486,7 @@ const BodyContext = struct {
 
     fn recordExprTypeRead(self: *BodyContext, expr_id: ExprSite, node: NodeId) Allocator.Error!void {
         if (try self.graph.containsGeneratedPrivate(node)) return;
-        try self.instantiation.expr_type_reads.put(expr_id, node);
+        try self.instantiation.expr_type_reads.put(self.allocator, expr_id, node);
     }
 
     fn isDispatchExpr(expr: CheckedExpr) bool {
@@ -32913,9 +34518,9 @@ const BodyContext = struct {
         }
         const next: EvidenceTask = switch (expr.data) {
             .call => |call| .{ .call_result = .{ .expr = expr_id, .checked_ret_ty = expr.ty, .call = call, .expected_ret_ty = null } },
-            .dispatch_call => |plan_node| .{ .dispatch_result = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = null, .phase = .expression_lowering } },
-            .interpolation => |interpolation| .{ .interpolation_result = .{ .maybe_plan = self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), .expected_ret_node = null } },
-            .type_dispatch_call, .method_eq => |plan_node| .{ .dispatch_result = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = null, .phase = .expression_lowering } },
+            .dispatch_call => |plan_node| .{ .dispatch_result = try self.boxEvidenceTask(DispatchResultTask, .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_node = null, .phase = .expression_lowering }) },
+            .interpolation => |interpolation| .{ .interpolation_result = .{ .maybe_plan = self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node)), .expected_ret_node = null } },
+            .type_dispatch_call, .method_eq => |plan_node| .{ .dispatch_result = try self.boxEvidenceTask(DispatchResultTask, .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_node = null, .phase = .expression_lowering }) },
             .field_access => |field| .{ .field_access = .{ .checked_ty = expr.ty, .access = field, .expected_ty = null } },
             .tuple_access => |access| .{ .tuple_access = .{ .checked_ty = expr.ty, .tuple = ExprSite.read(access.tuple), .elem_index = access.elem_index, .expected_ty = null } },
             .lookup_local => |lookup| return try self.finishTypeNodeLeaf(task, try self.lookupExprTypeNode(expr.ty, lookup.resolved)),
@@ -32984,19 +34589,19 @@ const BodyContext = struct {
             },
             .dispatch_call => |plan_node| {
                 frame.cursor = if (expected_ty == null) 4 else 2;
-                return evidenceCall(self, .{ .dispatch_result = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering } });
+                return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering });
             },
             .interpolation => |interpolation| {
                 frame.cursor = if (expected_ty == null) 4 else 2;
-                return evidenceCall(self, .{ .interpolation_result = .{ .maybe_plan = self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), .expected_ret_node = expected_node } });
+                return evidenceCall(self, .{ .interpolation_result = .{ .maybe_plan = self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node)), .expected_ret_node = expected_node } });
             },
             .type_dispatch_call => |plan_node| {
                 frame.cursor = if (expected_ty == null) 4 else 2;
-                return evidenceCall(self, .{ .dispatch_result = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering } });
+                return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering });
             },
             .method_eq => |plan_node| {
                 frame.cursor = if (expected_ty == null) 4 else 2;
-                return evidenceCall(self, .{ .dispatch_result = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering } });
+                return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering });
             },
             .field_access => |field| {
                 frame.cursor = 2;
@@ -33034,7 +34639,7 @@ const BodyContext = struct {
                 }
                 task.argument_node = try self.freshInstNode(expr.ty);
                 frame.cursor = 2;
-                return evidenceCall(self, .{ .produced_value = .{ .expr = task.expr, .request_node = task.argument_node } });
+                return try evidenceCallBoxed(self, .produced_value, ProducedValueTask{ .expr = task.expr, .request_node = task.argument_node });
             },
             else => {
                 const produced = input.?.maybeNodeValue() orelse return .{ .ret = .{ .maybe_node = null } };
@@ -33077,10 +34682,10 @@ const BodyContext = struct {
                         if (record.ext) |base_expr| {
                             // The base evidence is requested before any field.
                             frame.cursor = 3;
-                            return evidenceCall(self, .{ .produced_value = .{
+                            return try evidenceCallBoxed(self, .produced_value, ProducedValueTask{
                                 .expr = ExprSite.read(base_expr),
                                 .request_node = try self.freshInstNode(checkedExpr(self.view, ExprSite.read(base_expr)).ty),
-                            } });
+                            });
                         }
                     },
                     .list => task.current_child_node = try self.graph.listElementNode(request_node),
@@ -33093,7 +34698,7 @@ const BodyContext = struct {
                         const backing = named.backing.get() orelse
                             Common.invariant("nominal value evidence graph node had no backing");
                         task.current_child_node = backing.node;
-                        return evidenceCall(self, .{ .produced_value = .{ .expr = ExprSite.read(nominal.backing_expr), .request_node = backing.node } });
+                        return try evidenceCallBoxed(self, .produced_value, ProducedValueTask{ .expr = ExprSite.read(nominal.backing_expr), .request_node = backing.node });
                     },
                     .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .empty_list, .match_, .if_, .empty_record, .block, .zero_argument_tag, .call, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => return .{ .ret = .{ .maybe_node = null } },
                 }
@@ -33187,7 +34792,7 @@ const BodyContext = struct {
             .tuple => |items| {
                 if (task.index < items.len) {
                     task.current_child_node = task.child_nodes[task.index];
-                    return evidenceCall(self, .{ .produced_value = .{ .expr = ExprSite.read(items[task.index]), .request_node = task.current_child_node } });
+                    return try evidenceCallBoxed(self, .produced_value, ProducedValueTask{ .expr = ExprSite.read(items[task.index]), .request_node = task.current_child_node });
                 }
                 if (!task.requires_distinct_witness) return .{ .ret = .{ .maybe_node = null } };
                 const structural_node = try self.graph.newNode(.{
@@ -33199,7 +34804,7 @@ const BodyContext = struct {
             .tag => |tag| {
                 if (task.index < tag.args.len) {
                     task.current_child_node = try self.graph.tagConstructionPayloadNode(request_node, task.name, task.index);
-                    return evidenceCall(self, .{ .produced_value = .{ .expr = ExprSite.read(tag.args[task.index]), .request_node = task.current_child_node } });
+                    return try evidenceCallBoxed(self, .produced_value, ProducedValueTask{ .expr = ExprSite.read(tag.args[task.index]), .request_node = task.current_child_node });
                 }
                 if (!task.requires_distinct_witness) return .{ .ret = .{ .maybe_node = null } };
                 const structural_node = try self.graph.tagValueNodeWithPayloads(request_node, task.name, task.produced_nodes);
@@ -33225,7 +34830,7 @@ const BodyContext = struct {
                         continue;
                     };
                     task.current_child_node = self.graph.rootNode(field.value_ty.get() orelse field.ty);
-                    return evidenceCall(self, .{ .produced_value = .{ .expr = field_value, .request_node = task.current_child_node } });
+                    return try evidenceCallBoxed(self, .produced_value, ProducedValueTask{ .expr = field_value, .request_node = task.current_child_node });
                 }
                 if (!task.requires_distinct_witness) return .{ .ret = .{ .maybe_node = null } };
                 const structural_node = try self.graph.newNode(.{ .record = .{
@@ -33237,7 +34842,7 @@ const BodyContext = struct {
             },
             .list => |items| {
                 if (task.index < items.len) {
-                    return evidenceCall(self, .{ .produced_value = .{ .expr = ExprSite.read(items[task.index]), .request_node = task.current_child_node } });
+                    return try evidenceCallBoxed(self, .produced_value, ProducedValueTask{ .expr = ExprSite.read(items[task.index]), .request_node = task.current_child_node });
                 }
                 const element_witness = task.produced_element orelse return .{ .ret = .{ .maybe_node = null } };
                 const structural_node = try self.graph.newNode(.{ .list = element_witness });
@@ -33298,13 +34903,13 @@ const BodyContext = struct {
         const call_ctx = try self.createCallContext();
         task.call_ctx = call_ctx;
         frame.cursor = 1;
-        return evidenceCall(call_ctx, .{ .instantiate_dispatch = .{
+        return try evidenceCallBoxed(call_ctx, .instantiate_dispatch, InstantiateDispatchTask{
             .callable_plan = task.callable_plan,
             .caller = self,
             .checked_ret_ty = task.checked_ret_ty,
             .expected_ret_node = task.expected_ret_node,
             .phase = task.phase,
-        } });
+        });
     }
 
     /// An interpolation's conversion returns `Try(assembler, err)`; the
@@ -33322,7 +34927,7 @@ const BodyContext = struct {
             break :blk try_node;
         } else null;
         frame.cursor = 1;
-        return evidenceCall(self, .{ .dispatch_result = .{ .checked_ret_ty = try_ty, .maybe_plan = task.maybe_plan, .expected_ret_node = expected_try_node, .phase = .expression_lowering } });
+        return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = try_ty, .maybe_plan = task.maybe_plan, .expected_ret_node = expected_try_node, .phase = .expression_lowering });
     }
 
     fn stepCallResult(self: *BodyContext, frame: *EvidenceFrame, task: *CallResultTask, input: ?EvidenceResult) Allocator.Error!EvidenceStep {
@@ -33370,14 +34975,14 @@ const BodyContext = struct {
             const call_ctx = try self.createCallContext();
             task.call_ctx = call_ctx;
             frame.cursor = 1;
-            return evidenceCall(call_ctx, .{ .instantiate_call = .{
+            return try evidenceCallBoxed(call_ctx, .instantiate_call, InstantiateCallTask{
                 .source_fn_ty = call.sourceFnTy(self.view),
                 .caller = self,
                 .checked_ret_ty = checked_ret_ty,
                 .checked_args = call.args,
                 .expected_ret_node = if (expected_ret_ty) |expected| try self.activeNodeFromType(expected) else null,
                 .capture_constructor_argument_evidence = false,
-            } });
+            });
         }
 
         const target = call.directTarget(self.view).?;
@@ -33402,7 +35007,7 @@ const BodyContext = struct {
             1 => return .{ .ret = input.? },
             else => {
                 const fn_node = input.?.nodeValue();
-                try self.instantiation.direct_call_requests.put(task.expr, .{ .fn_node = fn_node });
+                try self.instantiation.direct_call_requests.put(self.allocator, task.expr, .{ .fn_node = fn_node });
                 return .{ .ret = .{ .node = fn_node } };
             },
         }
@@ -33447,14 +35052,14 @@ const BodyContext = struct {
         const call_ctx = try self.createCallContext();
         task.call_ctx = call_ctx;
         frame.cursor = 1;
-        return evidenceCall(call_ctx, .{ .instantiate_call = .{
+        return try evidenceCallBoxed(call_ctx, .instantiate_call, InstantiateCallTask{
             .source_fn_ty = task.source_fn_ty,
             .caller = self,
             .checked_ret_ty = task.checked_ret_ty,
             .checked_args = call.args,
             .expected_ret_node = task.expected_ret_node,
             .capture_constructor_argument_evidence = false,
-        } });
+        });
     }
 
     /// Instantiate a callee's checked function type from the caller's
@@ -33815,7 +35420,7 @@ const BodyContext = struct {
         }
         if (frame.cursor == 1) {
             if (task.index < task.checked_exprs.len) {
-                return evidenceCall(self, .{ .relate = .{ .expr = ExprSite.read(task.checked_exprs[task.index]), .expected_node = task.nodes[task.index] } });
+                return try evidenceCallBoxed(self, .relate, RelateTask{ .expr = ExprSite.read(task.checked_exprs[task.index]), .expected_node = task.nodes[task.index] });
             }
             frame.cursor = 2;
             task.index = 0;
@@ -33867,9 +35472,9 @@ const BodyContext = struct {
                 .lookup_local => |lookup| try self.relateLookupExprAtNode(checked_expr, lookup.resolved, expected_node),
                 .lookup_external, .lookup_required => |resolved| try self.relateLookupExprAtNode(checked_expr, resolved, expected_node),
                 .call => |call| return try self.beginRelateCall(frame, task, expr.ty, call),
-                .dispatch_call => |plan_node| return evidenceCall(self, .{ .dispatch_result = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering } }),
-                .interpolation => |interpolation| return evidenceCall(self, .{ .interpolation_result = .{ .maybe_plan = self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), .expected_ret_node = expected_node } }),
-                .type_dispatch_call, .method_eq => |plan_node| return evidenceCall(self, .{ .dispatch_result = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering } }),
+                .dispatch_call => |plan_node| return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering }),
+                .interpolation => |interpolation| return evidenceCall(self, .{ .interpolation_result = .{ .maybe_plan = self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node)), .expected_ret_node = expected_node } }),
+                .type_dispatch_call, .method_eq => |plan_node| return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering }),
                 .field_access => |field| return evidenceCall(self, .{ .field_access = .{ .checked_ty = expr.ty, .access = field, .expected_ty = null } }),
                 .tag => |tag| {
                     task.name = try bodyTagName(self.nameStoreMut(), self.view, tag.name);
@@ -33885,7 +35490,7 @@ const BodyContext = struct {
                     const backing_node = (named.backing orelse
                         Common.invariant("nominal constructor graph node had no backing")).node;
                     task.index = 1;
-                    return evidenceCall(self, .{ .relate = .{ .expr = ExprSite.read(nominal.backing_expr), .expected_node = backing_node } });
+                    return try evidenceCallBoxed(self, .relate, RelateTask{ .expr = ExprSite.read(nominal.backing_expr), .expected_node = backing_node });
                 },
                 .tuple => |items| {
                     const item_nodes = try self.graph.tupleItemNodes(expected_node);
@@ -33945,30 +35550,30 @@ const BodyContext = struct {
         switch (expr.data) {
             .tag => |tag| {
                 if (task.index < tag.args.len) {
-                    return evidenceCall(self, .{ .relate = .{
+                    return try evidenceCallBoxed(self, .relate, RelateTask{
                         .expr = ExprSite.read(tag.args[task.index]),
                         .expected_node = try self.graph.tagConstructionPayloadNode(expected_node, task.name, task.index),
-                    } });
+                    });
                 }
             },
             .tuple => |items| {
                 if (task.index < items.len) {
-                    return evidenceCall(self, .{ .relate = .{ .expr = ExprSite.read(items[task.index]), .expected_node = task.child_nodes[task.index] } });
+                    return try evidenceCallBoxed(self, .relate, RelateTask{ .expr = ExprSite.read(items[task.index]), .expected_node = task.child_nodes[task.index] });
                 }
             },
             .list => |items| {
                 if (task.index < items.len) {
-                    return evidenceCall(self, .{ .relate = .{ .expr = ExprSite.read(items[task.index]), .expected_node = task.fn_node } });
+                    return try evidenceCallBoxed(self, .relate, RelateTask{ .expr = ExprSite.read(items[task.index]), .expected_node = task.fn_node });
                 }
             },
             .record => |record| {
                 if (task.index < record.fields.len) {
                     const field = self.view.bodies.recordField(record.fields[task.index]);
                     const construction_field = task.construction.?.get(try recordFieldName(self.nameStoreMut(), self.view, field.label));
-                    return evidenceCall(self, .{ .relate = .{
+                    return try evidenceCallBoxed(self, .relate, RelateTask{
                         .expr = ExprSite.read(field.value),
                         .expected_node = self.graph.rootNode(construction_field.value_ty.get() orelse construction_field.ty),
-                    } });
+                    });
                 }
             },
             .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .empty_list, .match_, .if_, .empty_record, .block, .zero_argument_tag, .call, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level, .nominal => unreachable, // nextRelateChild is called only for tag, tuple, list, and record expressions
@@ -34000,14 +35605,14 @@ const BodyContext = struct {
         else
             call.sourceFnTy(self.view);
         frame.cursor = 3;
-        return evidenceCall(call_ctx, .{ .instantiate_call = .{
+        return try evidenceCallBoxed(call_ctx, .instantiate_call, InstantiateCallTask{
             .source_fn_ty = source_fn_ty,
             .caller = self,
             .checked_ret_ty = checked_ret_ty,
             .checked_args = call.args,
             .expected_ret_node = null,
             .capture_constructor_argument_evidence = false,
-        } });
+        });
     }
 
     /// Continue relating a call: after its request node, relate each
@@ -34035,7 +35640,7 @@ const BodyContext = struct {
             },
         }
         if (task.index < call.args.len) {
-            return evidenceCall(self, .{ .relate = .{ .expr = ExprSite.read(call.args[task.index]), .expected_node = task.child_nodes[task.index] } });
+            return try evidenceCallBoxed(self, .relate, RelateTask{ .expr = ExprSite.read(call.args[task.index]), .expected_node = task.child_nodes[task.index] });
         }
         if (frame.cursor == 4) {
             if (self.instantiation.direct_call_requests.getPtr(task.expr)) |request| {
@@ -34044,7 +35649,7 @@ const BodyContext = struct {
         }
         if (frame.cursor == 5 and call.directTarget(self.view) == null) {
             frame.cursor = 6;
-            return evidenceCall(self, .{ .relate = .{ .expr = ExprSite.read(call.func), .expected_node = task.fn_node } });
+            return try evidenceCallBoxed(self, .relate, RelateTask{ .expr = ExprSite.read(call.func), .expected_node = task.fn_node });
         }
         if (task.call_ctx) |call_ctx| self.destroyCallContext(call_ctx);
         task.call_ctx = null;
@@ -34063,9 +35668,9 @@ const BodyContext = struct {
             // supplies the exact expected type through lowerExprAtType.
             .runtime_error => try self.unitType(),
             .call => |call| (try self.callResultMonoType(expr_id, expr.ty, call, null)) orelse try self.lowerTypeView(expr.ty),
-            .dispatch_call => |plan_node| (try self.dispatchResultMonoType(expr.ty, self.view.bodies.dispatchPlan(plan_node), null)) orelse try self.lowerTypeView(expr.ty),
-            .interpolation => |interpolation| try self.activeTypeFromNode(try self.interpolationResultTypeNode(self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), null)),
-            .type_dispatch_call, .method_eq => |plan_node| (try self.dispatchResultMonoType(expr.ty, self.view.bodies.dispatchPlan(plan_node), null)) orelse try self.lowerTypeView(expr.ty),
+            .dispatch_call => |plan_node| (try self.dispatchResultMonoType(expr.ty, self.view.resolved_ref_index.dispatchPlan(plan_node), null)) orelse try self.lowerTypeView(expr.ty),
+            .interpolation => |interpolation| try self.activeTypeFromNode(try self.interpolationResultTypeNode(self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node)), null)),
+            .type_dispatch_call, .method_eq => |plan_node| (try self.dispatchResultMonoType(expr.ty, self.view.resolved_ref_index.dispatchPlan(plan_node), null)) orelse try self.lowerTypeView(expr.ty),
             .lookup_local => |lookup| try self.lookupExprMonoType(expr.ty, lookup.resolved),
             .lookup_external, .lookup_required => |resolved| try self.lookupExprMonoType(expr.ty, resolved),
             .lambda => |lambda| try self.lambdaFunctionType(expr.ty, lambda),
@@ -34251,7 +35856,7 @@ const BodyContext = struct {
         /// `lowerRecordExpr` at a sealed record type.
         record_at_type: RecordAtTypeTask,
         /// `lowerDispatchExprAtType`
-        dispatch: DispatchLowerTask,
+        dispatch: *DispatchLowerTask,
         /// `lowerClosedDirectLowLevelDispatch`
         closed_low_level: struct {
             plan: static_dispatch.StaticDispatchCallPlan,
@@ -34259,7 +35864,7 @@ const BodyContext = struct {
             expected_ret_cell: DraftTypeCell,
         },
         /// `lowerClosedDirectProcedureDispatch`
-        closed_procedure: ClosedProcedureTask,
+        closed_procedure: *ClosedProcedureTask,
         /// `lowerClosedDispatchOperandsAtTypes`
         closed_operands_at_types: ClosedOperandsAtTypesTask,
         /// `lowerClosedDispatchOperandsAtNode`
@@ -34286,19 +35891,19 @@ const BodyContext = struct {
         /// `lowerListExpr`
         list_span: SpanTask,
         /// `lowerCallAtExpectedNode`
-        call: CallLowerTask,
+        call: *CallLowerTask,
         /// `lowerCallExprAtNode`
         call_expr_at_node: struct { expr: ExprSite, expected_node: NodeId, producer_request: ?NodeId = null },
         /// `lowerCallExpr`
         call_expr: struct { expr: ExprSite, checked_ret_ty: checked.CheckedTypeId, call: CheckedCall },
-        constructor: ConstructorTask,
+        constructor: *ConstructorTask,
         /// A block.
         /// Stored by pointer, like `loop`.
         block: *BlockTask,
         /// An `if`.
-        if_task: IfTask,
+        if_task: *IfTask,
         /// A `match`.
-        match_task: MatchTask,
+        match_task: *MatchTask,
         /// `lowerLambdaExprAtNode` and `lowerClosureAtNode`
         /// Stored by pointer, like `loop`: frames copy their task, and these
         /// two are far larger than every other task.
@@ -34309,7 +35914,7 @@ const BodyContext = struct {
         hosted_evidence: *HostedEvidenceTask,
         /// Lambda and closure operands drafted at their slots, each as a
         /// child task.
-        draft_callables: DraftCallablesTask,
+        draft_callables: *DraftCallablesTask,
         /// A control-flow branch body lowered for its output.
         branch_body: BranchBodyTask,
         /// A branch value composed into the enclosing branch state.
@@ -34332,7 +35937,7 @@ const BodyContext = struct {
         /// than every other task.
         iterator_dispatch: *IteratorDispatchTask,
         /// A pattern binding before its continuation.
-        materialize: MaterializeTask,
+        materialize: *MaterializeTask,
         /// A field access whose receiver lowers as a child.
         field_access: FieldAccessTask,
         /// A string's segments concatenated in order.
@@ -34346,10 +35951,10 @@ const BodyContext = struct {
         /// A use of a name a destructuring scheme alias binds.
         destructured_alias: DestructuredAliasTask,
         /// A call-site intrinsic's arguments, then its generated body.
-        callsite_intrinsic: CallsiteIntrinsicTask,
+        callsite_intrinsic: *CallsiteIntrinsicTask,
         /// An interpolation: its compile-time conversion, then its assembler
         /// called with the parts' values.
-        interpolation: InterpolationLowerTask,
+        interpolation: *InterpolationLowerTask,
         /// A value-form expression its body keeps, read as static data.
         inline_literal: InlineLiteralTask,
     };
@@ -34630,7 +36235,7 @@ const BodyContext = struct {
         const contexts = &self.builder.task_storage.contexts;
         const branch_ctx = try contexts.create(self.allocator);
         errdefer contexts.destroy(self.allocator, branch_ctx);
-        branch_ctx.* = try self.childContext(self.current_fn_key);
+        try self.childContextInto(branch_ctx, self.current_fn_key);
         return branch_ctx;
     }
 
@@ -34802,6 +36407,19 @@ const BodyContext = struct {
         merge_binders: []MergeBinder = &.{},
         /// The state tuple cell unwrapped into the value once the `match` is built.
         unwrap_state: ?DraftTypeCell = null,
+        /// For each binder the match merges, the local its guards, branch
+        /// bodies, and shared arms read: the version its scrutinee leaves.
+        /// Owned.
+        scrutinee_versions: []ScrutineeVersion = &.{},
+    };
+
+    /// A local reserved for the version of a merged binder that a match's
+    /// scrutinee leaves. The branches lower before the scrutinee, so they
+    /// read this local, which the match binds once its scrutinee is lowered.
+    const ScrutineeVersion = struct {
+        binder: BinderId,
+        local: DraftLocalId,
+        ty: DraftTypeCell,
     };
 
     const MatchPendingBranch = struct {
@@ -34847,6 +36465,72 @@ const BodyContext = struct {
         task.branches = &.{};
         self.allocator.free(task.merge_binders);
         task.merge_binders = &.{};
+        self.allocator.free(task.scrutinee_versions);
+        task.scrutinee_versions = &.{};
+    }
+
+    /// Reserve a local for the version after the scrutinee of each merged
+    /// binder the scrutinee reassigns (its checked state merge plan). The
+    /// scrutinee runs before every guard and branch; the branches lower
+    /// before it, so they read these reserved locals rather than the versions
+    /// bound before it. A match whose scrutinee reassigns no merged binder
+    /// reserves none.
+    fn reserveScrutineeVersions(self: *BodyContext, task: *MatchTask) Allocator.Error!void {
+        const merge_binders: []const MergeBinder = switch (task.output.?) {
+            .value => &.{},
+            inline .state_result, .state_only => |state| state.merge_binders,
+        };
+        if (merge_binders.len == 0) return;
+        const reassigned = try self.exprStateMergeBinders(task.match.cond);
+        var versions = std.ArrayList(ScrutineeVersion).empty;
+        errdefer versions.deinit(self.allocator);
+        for (merge_binders) |merge| {
+            if (std.mem.findScalar(BinderId, reassigned, merge.binder) == null) continue;
+            const local = try self.addLocalWithBinderCell(self.builder.symbols.fresh(), merge.ty, merge.binder);
+            try self.bindLocalName(local, merge.binder);
+            try versions.append(self.allocator, .{ .binder = merge.binder, .local = local, .ty = merge.ty });
+        }
+        task.scrutinee_versions = try versions.toOwnedSlice(self.allocator);
+    }
+
+    /// A context for one of a match's branches or shared arms, reading each
+    /// merged binder at the version the scrutinee leaves.
+    fn createMatchBranchContext(self: *BodyContext, task: *const MatchTask) Allocator.Error!*BodyContext {
+        const branch_ctx = try self.createBranchContext();
+        errdefer {
+            branch_ctx.deinit();
+            self.builder.task_storage.contexts.destroy(self.allocator, branch_ctx);
+        }
+        for (task.scrutinee_versions) |version| try branch_ctx.binders.put(version.binder, version.local);
+        return branch_ctx;
+    }
+
+    /// The statements that bind the lowered scrutinee to `scrutinee_local`
+    /// and then each reserved version to the binder's version the scrutinee
+    /// left. They precede the match and its shared arms' joins, so every
+    /// branch and arm reads those versions in scope.
+    fn bindScrutineeVersions(
+        self: *BodyContext,
+        task: *const MatchTask,
+        scrutinee: DraftExprId,
+        scrutinee_local: DraftLocalId,
+    ) Allocator.Error!DraftSpan(DraftStmtId) {
+        const stmts = try self.allocator.alloc(DraftStmtId, task.scrutinee_versions.len + 1);
+        defer self.allocator.free(stmts);
+        const scrutinee_cell = self.localTypeCell(scrutinee_local);
+        stmts[0] = try self.addStmt(.{ .let_ = .{
+            .pat = try self.addPatWithTypeCell(scrutinee_cell, .{ .bind = scrutinee_local }),
+            .value = scrutinee,
+        } });
+        for (task.scrutinee_versions, stmts[1..]) |version, *stmt| {
+            const current = self.binders.get(version.binder) orelse
+                Common.invariant("a binder a match merges was unbound after its scrutinee");
+            stmt.* = try self.addStmt(.{ .let_ = .{
+                .pat = try self.addPatWithTypeCell(version.ty, .{ .bind = version.local }),
+                .value = try self.addExprWithTypeCell(version.ty, .{ .local = current }),
+            } });
+        }
+        return try self.addStmtSpan(stmts);
     }
 
     fn stepMatch(self: *BodyContext, task: *MatchTask, input: ?LowerResult) Allocator.Error!LowerStep {
@@ -34879,6 +36563,7 @@ const BodyContext = struct {
                         .selected = task.result_cell,
                     };
                 }
+                try self.reserveScrutineeVersions(task);
                 try self.beginMatchBranches(task);
             },
             .guard => {
@@ -34952,7 +36637,7 @@ const BodyContext = struct {
                 const pattern = branch.patterns.at(self.view, pattern_index);
                 if (try self.checkedPatternIsProvenUninhabited(pattern.pattern)) continue;
                 try task.pending.ensureUnusedCapacity(self.allocator, 1);
-                const branch_ctx = try self.createBranchContext();
+                const branch_ctx = try self.createMatchBranchContext(task);
                 task.pending.appendAssumeCapacity(.{
                     .ctx = branch_ctx,
                     .pattern = pattern,
@@ -35020,7 +36705,7 @@ const BodyContext = struct {
             if (valid_count < 2) continue;
 
             try task.shared_arms.ensureUnusedCapacity(self.allocator, 1);
-            const ctx = try self.createBranchContext();
+            const ctx = try self.createMatchBranchContext(task);
             errdefer {
                 ctx.deinit();
                 self.builder.task_storage.contexts.destroy(self.allocator, ctx);
@@ -35183,8 +36868,16 @@ const BodyContext = struct {
             };
             index += 1;
         }
+        var scrutinee_read = scrutinee;
+        var scrutinee_bindings: ?DraftSpan(DraftStmtId) = null;
+        if (task.scrutinee_versions.len != 0) {
+            const scrutinee_cell = self.exprTypeCell(scrutinee);
+            const scrutinee_local = try self.addLocalWithBinderCell(self.builder.symbols.fresh(), scrutinee_cell, null);
+            scrutinee_bindings = try self.bindScrutineeVersions(task, scrutinee, scrutinee_local);
+            scrutinee_read = try self.addExprWithTypeCell(scrutinee_cell, .{ .local = scrutinee_local });
+        }
         const data: BodyExprData = .{ .match_ = .{
-            .scrutinee = scrutinee,
+            .scrutinee = scrutinee_read,
             .branches = try self.addBranchSpan(task.branches[0..index]),
             .comptime_site = task.comptime_site,
         } };
@@ -35200,6 +36893,12 @@ const BodyContext = struct {
             self.draft.exprs.items[@backingInt(arm.join)].ty = cell;
             try self.completeDraftJoinPoint(arm.join, arm.params, .empty(), arm.body.?, expr);
             expr = arm.join;
+        }
+        if (scrutinee_bindings) |statements| {
+            expr = try self.addExprWithTypeCell(cell, .{ .block = .{
+                .statements = statements,
+                .final_expr = expr,
+            } });
         }
         if (task.unwrap_state) |state_cell| {
             expr = try self.unwrapStateResultAtTypeCells(expr, state_cell, task.result_cell, task.merge_binders);
@@ -35373,7 +37072,7 @@ const BodyContext = struct {
                         .merge_binders = task.nested_merge_binders,
                     } };
                 };
-                return self.controlFlowOutputStep(body, task.result_cell, output);
+                return try self.controlFlowOutputStep(body, task.result_cell, output);
             },
             .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .hosted_lambda, .run_low_level => {
                 task.stage = .value;
@@ -35384,22 +37083,22 @@ const BodyContext = struct {
 
     /// Lower a checked `if` or `match` for an explicit output, without
     /// selecting a shared value representation.
-    fn controlFlowOutputStep(self: *BodyContext, expr_id: ExprSite, result_cell: DraftTypeCell, output: BranchOutput) LowerStep {
+    fn controlFlowOutputStep(self: *BodyContext, expr_id: ExprSite, result_cell: DraftTypeCell, output: BranchOutput) Allocator.Error!LowerStep {
         return switch (checkedExpr(self.view, expr_id).data) {
-            .if_ => |if_| requestLowerTask(self, .{ .if_task = .{
+            .if_ => |if_| try requestLowerBoxed(self, .if_task, IfTask{
                 .expr_id = expr_id,
                 .if_ = if_,
                 .result_cell = result_cell,
                 .output = output,
                 .select = false,
-            } }),
-            .match_ => |match| requestLowerTask(self, .{ .match_task = .{
+            }),
+            .match_ => |match| try requestLowerBoxed(self, .match_task, MatchTask{
                 .expr_id = expr_id,
                 .match = match,
                 .result_cell = result_cell,
                 .output = output,
                 .select = false,
-            } }),
+            }),
             .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => unreachable, // every caller passes an if or match expression
         };
     }
@@ -35454,7 +37153,7 @@ const BodyContext = struct {
                 if (task.merge_binders.len != 0) {
                     task.state_cell = try self.stateOnlyTypeCell(task.merge_binders);
                     task.stage = .state_only;
-                    return self.controlFlowOutputStep(expr_id, task.state_cell, .{ .state_only = .{
+                    return try self.controlFlowOutputStep(expr_id, task.state_cell, .{ .state_only = .{
                         .state_cell = task.state_cell,
                         .merge_binders = task.merge_binders,
                     } });
@@ -35588,7 +37287,7 @@ const BodyContext = struct {
                     .merge_binders = task.merge_binders,
                 } };
                 return switch (checkedExpr(self.view, ExprSite.read(child)).data) {
-                    .if_, .match_ => self.controlFlowOutputStep(ExprSite.read(child), task.state_cell, output),
+                    .if_, .match_ => try self.controlFlowOutputStep(ExprSite.read(child), task.state_cell, output),
                     .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => branchBodyStep(self, ExprSite.read(child), output),
                 };
             },
@@ -35838,14 +37537,14 @@ const BodyContext = struct {
                         task.finish = .{ .effect_at_cell = cell };
                         return divergentStep(self, match.cond, .{ .at_type = try self.unitType() });
                     }
-                    return requestLowerTask(self, .{ .match_task = .{ .expr_id = expr_id, .match = match, .result_cell = cell } });
+                    return try requestLowerBoxed(self, .match_task, MatchTask{ .expr_id = expr_id, .match = match, .result_cell = cell });
                 },
                 .if_ => |if_| {
                     if (if_.branches.len > 0 and try self.checkedExprDivergesInLoweredRuntime(ExprSite.read(self.view.bodies.ifBranch(if_.branches[0]).cond))) {
                         task.finish = .{ .effect_at_cell = cell };
                         return divergentStep(self, ExprSite.read(self.view.bodies.ifBranch(if_.branches[0]).cond), .{ .at_type = try self.unitType() });
                     }
-                    return requestLowerTask(self, .{ .if_task = .{ .expr_id = expr_id, .if_ = if_, .result_cell = cell } });
+                    return try requestLowerBoxed(self, .if_task, IfTask{ .expr_id = expr_id, .if_ = if_, .result_cell = cell });
                 },
                 .block => |block| return requestLowerTask(self, .{ .block = try self.boxLowerTask(BlockTask, .{
                     .statements = block.statements,
@@ -35864,14 +37563,14 @@ const BodyContext = struct {
                             task.finish = .{ .add_expr = ty };
                             return divergentStep(self, match.cond, .{ .effect_data = ty });
                         }
-                        return requestLowerTask(self, .{ .match_task = .{ .expr_id = expr_id, .match = match, .result_cell = .{ .sealed = ty } } });
+                        return try requestLowerBoxed(self, .match_task, MatchTask{ .expr_id = expr_id, .match = match, .result_cell = .{ .sealed = ty } });
                     },
                     .if_ => |if_| {
                         if (if_.branches.len > 0 and try self.checkedExprDivergesInLoweredRuntime(ExprSite.read(self.view.bodies.ifBranch(if_.branches[0]).cond))) {
                             task.finish = .{ .add_expr = ty };
                             return divergentStep(self, ExprSite.read(self.view.bodies.ifBranch(if_.branches[0]).cond), .{ .effect_data = ty });
                         }
-                        return requestLowerTask(self, .{ .if_task = .{ .expr_id = expr_id, .if_ = if_, .result_cell = .{ .sealed = ty } } });
+                        return try requestLowerBoxed(self, .if_task, IfTask{ .expr_id = expr_id, .if_ = if_, .result_cell = .{ .sealed = ty } });
                     },
                     .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => {},
                 }
@@ -36078,11 +37777,11 @@ const BodyContext = struct {
             }) }),
             .match_ => |match| {
                 task.finish = .expr_as_data;
-                return requestLowerTask(self, .{ .match_task = .{ .expr_id = expr_id, .match = match, .result_cell = .{ .sealed = ty } } });
+                return try requestLowerBoxed(self, .match_task, MatchTask{ .expr_id = expr_id, .match = match, .result_cell = .{ .sealed = ty } });
             },
             .if_ => |if_| {
                 task.finish = .expr_as_data;
-                return requestLowerTask(self, .{ .if_task = .{ .expr_id = expr_id, .if_ = if_, .result_cell = .{ .sealed = ty } } });
+                return try requestLowerBoxed(self, .if_task, IfTask{ .expr_id = expr_id, .if_ = if_, .result_cell = .{ .sealed = ty } });
             },
             .call => |call| return try self.divergentOperandsStep(call.func, call.args, ty),
             .record => |record| {
@@ -36118,18 +37817,18 @@ const BodyContext = struct {
                 task.finish = .{ .low_level = low_level.op };
                 return requestLowerTask(self, .{ .span = .{ .exprs = low_level.args } });
             },
-            .dispatch_call => |plan_node| return try self.divergentDispatchStep(self.view.bodies.dispatchPlan(plan_node), ty),
+            .dispatch_call => |plan_node| return try self.divergentDispatchStep(self.view.resolved_ref_index.dispatchPlan(plan_node), ty),
             .interpolation => |interpolation| {
                 // A custom interpolation's conversion is a dispatch, which
                 // can crash once its operands, the segments and values, have
                 // evaluated.
-                if (self.view.bodies.dispatchPlan(@backingInt(interpolation.node))) |plan| return try self.divergentDispatchStep(plan, ty);
+                if (self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node))) |plan| return try self.divergentDispatchStep(plan, ty);
                 var operands: std.ArrayList(ExprSite) = .empty;
                 defer operands.deinit(self.allocator);
                 try appendInterpolationOperands(self.allocator, &operands, interpolation);
                 return try self.divergentOperandRefsStep(operands.items, ty);
             },
-            .method_eq, .type_dispatch_call => |plan_node| return try self.divergentDispatchStep(self.view.bodies.dispatchPlan(plan_node), ty),
+            .method_eq, .type_dispatch_call => |plan_node| return try self.divergentDispatchStep(self.view.resolved_ref_index.dispatchPlan(plan_node), ty),
             .numeral => |node| return try self.divergentDispatchStep(self.view.bodies.numeralPlan(node), ty),
             .str_from_quote => |node| return try self.divergentDispatchStep(self.view.bodies.quotePlan(node), ty),
             inline .str_segment,
@@ -36421,7 +38120,7 @@ const BodyContext = struct {
         const local = item_local orelse return try self.loopBodyStep(for_.body, task.loop_cell, rest_expr, task.carries);
         const item_expr = try self.addExprWithTypeCell(item_cell, .{ .local = local });
         const miss = try self.addExprWithTypeCell(task.loop_cell, .{ .crash = try self.addStringLiteral("pattern match failed") });
-        return requestLowerTask(self, .{ .materialize = .{ .root = .{
+        return try requestLowerBoxed(self, .materialize, MaterializeTask{ .root = .{
             .pattern = for_.pattern,
             .value = item_expr,
             .value_cell = item_cell,
@@ -36435,7 +38134,7 @@ const BodyContext = struct {
             .miss = miss,
             .success_guard = null,
             .mode = .then_root,
-        } } });
+        } });
     }
 
     fn finishIteratorLoop(self: *BodyContext, task: *LoopTask) Allocator.Error!LowerStep {
@@ -36814,6 +38513,10 @@ const BodyContext = struct {
         return .{ .call = .{ .ctx = ctx, .task = task } };
     }
 
+    fn requestLowerBoxed(ctx: *BodyContext, comptime tag: std.meta.Tag(LowerTask), task: anytype) Allocator.Error!LowerStep {
+        return requestLowerTask(ctx, @unionInit(LowerTask, @tagName(tag), try ctx.boxLowerTask(@TypeOf(task), task)));
+    }
+
     /// Run a lowering computation to completion on an explicit frame stack.
     fn runLower(self: *BodyContext, root: LowerTask) Allocator.Error!LowerResult {
         const frames_allocator = self.builder.allocator;
@@ -36828,7 +38531,11 @@ const BodyContext = struct {
                 owned.ctx.releaseLowerFrame(&owned);
             }
         }
-        try frames.append(frames_allocator, .{ .ctx = self, .task = root });
+        frames.append(frames_allocator, .{ .ctx = self, .task = root }) catch |err| {
+            var unstarted: LowerFrame = .{ .ctx = self, .task = root };
+            self.releaseLowerFrame(&unstarted);
+            return err;
+        };
         var input: ?LowerResult = null;
         while (true) {
             const frame = &frames.items[frames.items.len - 1];
@@ -36921,8 +38628,8 @@ const BodyContext = struct {
         task.produced = &.{};
     }
 
-    fn constructorStep(ctx: *BodyContext, task: ConstructorTask) LowerStep {
-        return requestLowerTask(ctx, .{ .constructor = task });
+    fn constructorStep(ctx: *BodyContext, task: ConstructorTask) Allocator.Error!LowerStep {
+        return try requestLowerBoxed(ctx, .constructor, task);
     }
 
     fn recordConstructorStep(
@@ -36930,8 +38637,8 @@ const BodyContext = struct {
         checked_expr: ExprSite,
         record: CheckedRecordConstruction,
         record_node: NodeId,
-    ) LowerStep {
-        return constructorStep(ctx, .{
+    ) Allocator.Error!LowerStep {
+        return try constructorStep(ctx, .{
             .kind = .{ .record = .{ .expr = checked_expr, .record = record } },
             .node = record_node,
             .children = &.{},
@@ -36952,7 +38659,7 @@ const BodyContext = struct {
             const drafts = try self.beginConstructor(task);
             if (drafts.len != 0) {
                 frame.cursor = constructor_drafts_cursor;
-                return self.draftCallablesThen(drafts, null);
+                return try self.draftCallablesThen(drafts, null);
             }
             self.allocator.free(drafts);
             frame.cursor = 1;
@@ -37208,18 +38915,21 @@ const BodyContext = struct {
         switch (frame.task) {
             inline .at_type_cell, .expr_inner, .with_type => |*task| self.restoreSourceLocation(&task.saved),
             .record_at_type => |*task| task.deinit(self.allocator),
-            .dispatch => |*task| {
+            .dispatch => |task| {
                 task.pre_lowered.deinit(self.allocator);
                 task.pre_lowered = .empty;
                 if (task.call_ctx) |call_ctx| self.destroyCallContext(call_ctx);
                 task.call_ctx = null;
                 task.timing.end();
+                self.destroyLowerTaskBox(task);
             },
-            .call => |*task| {
+            .call => |task| {
                 if (task.call_ctx) |call_ctx| self.destroyCallContext(call_ctx);
                 task.call_ctx = null;
                 task.timing.end();
+                self.destroyLowerTaskBox(task);
             },
+            .closed_procedure => |task| self.destroyLowerTaskBox(task),
             .closed_operands_at_types => |*task| {
                 if (task.reserving) self.draft.expr_ids.shrinkRetainingCapacity(task.reserved.span.start);
                 task.reserving = false;
@@ -37232,26 +38942,46 @@ const BodyContext = struct {
             },
             .span, .prepared_span, .span_at_types, .list_span => |*task| self.releaseSpanTask(task),
             .str => |*task| self.releaseStrTask(task),
-            .interpolation => |*task| self.releaseInterpolationTask(task),
-            .constructor => |*task| self.releaseConstructorTask(task),
+            .interpolation => |task| {
+                self.releaseInterpolationTask(task);
+                self.destroyLowerTaskBox(task);
+            },
+            .constructor => |task| {
+                self.releaseConstructorTask(task);
+                self.destroyLowerTaskBox(task);
+            },
             .block => |task| {
                 self.releaseBlockTask(task);
                 self.destroyLowerTaskBox(task);
             },
-            .if_task => |*task| self.releaseIfTask(task),
-            .match_task => |*task| self.releaseMatchTask(task),
+            .if_task => |task| {
+                self.releaseIfTask(task);
+                self.destroyLowerTaskBox(task);
+            },
+            .match_task => |task| {
+                self.releaseMatchTask(task);
+                self.destroyLowerTaskBox(task);
+            },
             .nested_fn => |task| {
                 self.releaseNestedFnTask(task);
                 self.destroyLowerTaskBox(task);
             },
             .hosted_evidence => |task| {
+                if (!task.started) {
+                    var unstarted: EvidenceFrame = .{ .ctx = self, .task = task.root };
+                    self.releaseEvidenceFrame(&unstarted);
+                }
                 releaseEvidenceFrames(&task.frames);
-                task.frames.deinit(self.allocator);
+                const spare = &self.builder.task_storage.evidence_frames;
+                task.frames.clearRetainingCapacity();
+                spare.append(self.allocator, task.frames) catch task.frames.deinit(self.allocator);
+                task.frames = .empty;
                 self.destroyLowerTaskBox(task);
             },
-            .draft_callables => |*task| {
+            .draft_callables => |task| {
                 self.allocator.free(task.drafts);
                 task.drafts = &.{};
+                self.destroyLowerTaskBox(task);
             },
             .value_then_state => |*task| self.releaseValueThenStateTask(task),
             .discarded => |*task| self.releaseDiscardedTask(task),
@@ -37265,13 +38995,17 @@ const BodyContext = struct {
                 self.releaseIteratorDispatchTask(task);
                 self.destroyLowerTaskBox(task);
             },
-            .materialize => |*task| self.releaseMaterializeTask(task),
+            .materialize => |task| {
+                self.releaseMaterializeTask(task);
+                self.destroyLowerTaskBox(task);
+            },
             .branch_body, .return_value, .inspected, .divergent, .field_access, .direct_structural, .inspect_only => {},
             .scheme_alias => |*task| self.restoreSchemeAliasScope(task),
             .destructured_alias => |*task| self.restoreDestructuredAliasScope(task),
-            .callsite_intrinsic => |*task| {
+            .callsite_intrinsic => |task| {
                 self.allocator.free(task.args);
                 task.args = &.{};
+                self.destroyLowerTaskBox(task);
             },
             .prepared_operands => |*task| {
                 if (task.reserving) self.draft.expr_ids.shrinkRetainingCapacity(task.reserved.span.start);
@@ -37282,7 +39016,6 @@ const BodyContext = struct {
             .expr,
             .inline_literal,
             .closed_low_level,
-            .closed_procedure,
             .closed_operands_at_node,
             .operand_at_type,
             .call_expr_at_node,
@@ -37300,9 +39033,9 @@ const BodyContext = struct {
             .expr_inner => |*task| return self.stepExprInner(frame, task, input),
             .with_type => |*task| return self.stepWithType(frame, task, input),
             .record_at_type => |*task| return self.stepRecordAtType(task, input),
-            .dispatch => |*task| return self.stepDispatchLower(frame, task, input),
+            .dispatch => |task| return self.stepDispatchLower(frame, task, input),
             .closed_low_level => |*task| return self.stepClosedLowLevel(frame, task, input),
-            .closed_procedure => |*task| return self.stepClosedProcedure(frame, task, input),
+            .closed_procedure => |task| return self.stepClosedProcedure(frame, task, input),
             .closed_operands_at_types => |*task| return self.stepClosedOperandsAtTypes(frame, task, input),
             .closed_operands_at_node => |*task| return self.stepClosedOperandsAtNode(frame, task, input),
             .prepared_operands => |*task| return self.stepPreparedOperands(frame, task, input),
@@ -37313,16 +39046,16 @@ const BodyContext = struct {
             .prepared_span => |*task| return self.stepSpan(frame, task, input, .at_nodes),
             .span_at_types => |*task| return self.stepSpan(frame, task, input, .at_types),
             .list_span => |*task| return self.stepSpan(frame, task, input, .list_elements),
-            .call => |*task| return self.stepCallLower(frame, task, input),
+            .call => |task| return self.stepCallLower(frame, task, input),
             .call_expr_at_node => |*task| return self.stepCallExprAtNode(frame, task, input),
             .call_expr => |*task| return self.stepCallExpr(frame, task, input),
-            .constructor => |*task| return self.stepConstructor(frame, task, input),
+            .constructor => |task| return self.stepConstructor(frame, task, input),
             .block => |task| return self.stepBlock(task, input),
-            .if_task => |*task| return self.stepIf(task, input),
-            .match_task => |*task| return self.stepMatch(task, input),
+            .if_task => |task| return self.stepIf(task, input),
+            .match_task => |task| return self.stepMatch(task, input),
             .nested_fn => |task| return self.stepNestedFn(task, input),
             .hosted_evidence => |task| return self.stepHostedEvidence(task),
-            .draft_callables => |*task| return self.stepDraftCallables(frame, task),
+            .draft_callables => |task| return self.stepDraftCallables(frame, task),
             .branch_body => |*task| return self.stepBranchBody(frame, task, input),
             .value_then_state => |*task| return self.stepValueThenState(task, input),
             .discarded => |*task| return self.stepDiscarded(task, input),
@@ -37333,15 +39066,15 @@ const BodyContext = struct {
             .operand_sequence => |*task| return self.stepOperandSequence(task, input),
             .loop => |task| return self.stepLoop(task, input),
             .iterator_dispatch => |task| return self.stepIteratorDispatch(frame, task, input),
-            .materialize => |*task| return self.stepMaterialize(task, input),
+            .materialize => |task| return self.stepMaterialize(task, input),
             .field_access => |*task| return self.stepFieldAccessLower(task, input),
             .str => |*task| return self.stepStr(task, input),
             .direct_structural => |*task| return self.stepDirectStructural(task, input),
             .inspect_only => |*task| return self.stepInspectOnly(task, input),
             .scheme_alias => |*task| return self.stepSchemeAlias(task, input),
             .destructured_alias => |*task| return self.stepDestructuredAlias(task, input),
-            .callsite_intrinsic => |*task| return self.stepCallsiteIntrinsic(task, input),
-            .interpolation => |*task| return self.stepInterpolationLower(task, input),
+            .callsite_intrinsic => |task| return self.stepCallsiteIntrinsic(task, input),
+            .interpolation => |task| return self.stepInterpolationLower(task, input),
             .inline_literal => |*task| return self.stepInlineLiteral(frame, task, input),
         }
     }
@@ -37356,19 +39089,23 @@ const BodyContext = struct {
             ty: Type.TypeId,
             own,
         },
+        /// The enclosing initializer's `inline_literal_inner` and
+        /// `inline_literal_parts`, restored once this value is lowered.
+        enclosing_inner: ?ExprSite = null,
+        enclosing_parts: bool = false,
     };
 
-    /// Whether `expr_id` is a value-form expression its body keeps that is
-    /// read as a static data candidate here, rather than built in place: its
-    /// value has a part a restored constant reads from static data
-    /// (`inlineLiteralUsesStaticData`), and it is not the value its own
-    /// candidate's initializer is lowering.
+    /// Whether `expr_id` is read as a static data candidate here, rather
+    /// than built in place, and is not the value its own candidate's
+    /// initializer is lowering: a value-form expression its body keeps
+    /// whose value has a part a restored constant reads from static data
+    /// (`inlineLiteralUsesStaticData`), or a non-empty list that is a part
+    /// of one (`inline_literal_parts`).
     fn inlineLiteralSite(self: *BodyContext, expr_id: ExprSite) bool {
         const node = exprSourceNode(self.view, expr_id) orelse return false;
-        if (!self.view.compile_time_roots.isInlineLiteral(node)) return false;
-        if (!inlineLiteralUsesStaticData(self.view, node)) return false;
         if (self.inline_literal_inner) |inner| if (inner == expr_id) return false;
-        return true;
+        if (self.view.compile_time_roots.isInlineLiteral(node)) return inlineLiteralUsesStaticData(self.view, node);
+        return self.inline_literal_parts and self.view.bodies.exprDataKind(node) == .list;
     }
 
     /// The static data candidate of a value-form expression its body keeps
@@ -37380,14 +39117,18 @@ const BodyContext = struct {
     fn stepInlineLiteral(self: *BodyContext, frame: *LowerFrame, task: *InlineLiteralTask, input: ?LowerResult) Allocator.Error!LowerStep {
         if (frame.cursor == 0) {
             frame.cursor = 1;
+            task.enclosing_inner = self.inline_literal_inner;
+            task.enclosing_parts = self.inline_literal_parts;
             self.inline_literal_inner = task.expr;
+            self.inline_literal_parts = inlineLiteralHasParts(self.view, exprSourceNode(self.view, task.expr).?);
             return switch (task.inner) {
                 .cell => |cell| requestLowerTask(self, .{ .cell_inner = .{ .expr = task.expr, .cell = cell.cell, .expected_node = cell.expected_node } }),
                 .ty => |ty| requestLowerTask(self, .{ .type_inner = .{ .expr = task.expr, .ty = ty } }),
                 .own => requestLowerTask(self, .{ .expr_inner = .{ .expr = task.expr } }),
             };
         }
-        self.inline_literal_inner = null;
+        self.inline_literal_inner = task.enclosing_inner;
+        self.inline_literal_parts = task.enclosing_parts;
         const lowered = input.?.exprValue();
         const node = exprSourceNode(self.view, task.expr).?;
         const cell = self.exprTypeCell(lowered);
@@ -37439,7 +39180,7 @@ const BodyContext = struct {
                 };
                 if (result_is_str) {
                     task.stage = .str_conversion;
-                    return self.interpolationConversionStep(task);
+                    return try self.interpolationConversionStep(task);
                 }
                 const plan_id = self.view.bodies.iteratorForPlan(@backingInt(interpolation.node)) orelse
                     Common.invariant("checked interpolation reached Monotype without an iterator plan");
@@ -37536,7 +39277,7 @@ const BodyContext = struct {
             const callee = try self.addExprWithTypeCell(DraftTypeCell.fromGraphNode(task.request_fn), .{ .checked_error = try self.addStringLiteral(message) });
             return loweredExprStep(try self.callInterpolationAssembler(task, callee));
         }
-        return self.interpolationConversionStep(task);
+        return try self.interpolationConversionStep(task);
     }
 
     /// The interpolation's value: the assembler `callee` called with the
@@ -37597,13 +39338,13 @@ const BodyContext = struct {
     /// Lower the interpolation's literal conversion. It runs during
     /// compile-time evaluation; its operands are the literal segments, so
     /// nothing else lowers until it returns.
-    fn interpolationConversionStep(self: *BodyContext, task: *InterpolationLowerTask) LowerStep {
+    fn interpolationConversionStep(self: *BodyContext, task: *InterpolationLowerTask) Allocator.Error!LowerStep {
         self.draft.evaluation_depth += 1;
-        return requestLowerTask(self, .{ .dispatch = .{
+        return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{
             .checked_ret_ty = task.try_ty,
             .maybe_plan = task.maybe_plan,
             .expected_ret_cell = DraftTypeCell.fromGraphNode(task.try_node),
-        } });
+        });
     }
 
     /// Bind `value` to a fresh local the interpolation's expression nests a
@@ -37739,18 +39480,18 @@ const BodyContext = struct {
             .lambda => return requestLowerTask(self, .{ .nested_fn = try self.boxLowerTask(NestedFnTask, .{ .expr_id = checked_expr, .request_fn_node = expected_node }) }),
             .closure => |closure| return requestLowerTask(self, .{ .nested_fn = try self.boxLowerTask(NestedFnTask, .{ .expr_id = checked_expr, .request_fn_node = expected_node, .closure = closure }) }),
             .field_access => return requestLowerTask(self, .{ .field_access = .{ .expr = checked_expr, .target = .{ .node = expected_node } } }),
-            .tag => |tag| return constructorStep(self, .{ .kind = .{ .tag = tag.name }, .node = expected_node, .children = tag.args }),
+            .tag => |tag| return try constructorStep(self, .{ .kind = .{ .tag = tag.name }, .node = expected_node, .children = tag.args }),
             .zero_argument_tag => |tag| return loweredExprStep(try self.addConstructorExprAtNode(expected_node, .{ .tag = .{
                 .name = try bodyTagName(self.nameStoreMut(), self.view, tag.name),
                 .payloads = .empty(),
             } })),
-            .nominal => |nominal| return constructorStep(self, .{
+            .nominal => |nominal| return try constructorStep(self, .{
                 .kind = .{ .nominal = nominal.backing_expr },
                 .node = (try self.constructorRepresentationNode(expected_node)),
                 .children = &.{},
             }),
-            .tuple => |items| return constructorStep(self, .{ .kind = .tuple, .node = expected_node, .children = items }),
-            .list => |items| return constructorStep(self, .{ .kind = .list, .node = expected_node, .children = items }),
+            .tuple => |items| return try constructorStep(self, .{ .kind = .tuple, .node = expected_node, .children = items }),
+            .list => |items| return try constructorStep(self, .{ .kind = .list, .node = expected_node, .children = items }),
             .empty_list => return loweredExprStep(try self.addExprWithTypeCell(
                 DraftTypeCell.fromGraphNode(expected_node),
                 .{ .list = .empty() },
@@ -37759,39 +39500,39 @@ const BodyContext = struct {
             // through the record path so the demanded row's DEFAULTED fields
             // materialize their defaults into the inline slots (design.md
             // "Defaulted Fields").
-            .empty_record => return recordConstructorStep(self, checked_expr, .{
+            .empty_record => return try recordConstructorStep(self, checked_expr, .{
                 .fields = &.{},
                 .unsets = &.{},
                 .ext = null,
             }, expected_node),
-            .record => |record| return recordConstructorStep(self, checked_expr, record, expected_node),
+            .record => |record| return try recordConstructorStep(self, checked_expr, record, expected_node),
             .call => return requestLowerTask(self, .{ .call_expr_at_node = .{ .expr = checked_expr, .expected_node = expected_node } }),
             .numeral, .str_from_quote => |node| if (self.view.bodies.literalConversionRoot(node)) |root_id| {
                 return loweredExprStep(try self.lowerLiteralConversionAtNode(checked_expr, root_id, expected_node));
             },
             .dispatch_call => |plan_node| {
                 try self.selectExprRepresentationAtNode(checked_expr, expected_node);
-                return requestLowerTask(self, .{ .dispatch = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = cell } });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_cell = cell });
             },
             .interpolation => |interpolation| {
                 try self.selectExprRepresentationAtNode(checked_expr, expected_node);
-                return requestLowerTask(self, .{ .interpolation = .{ .expr = checked_expr, .maybe_plan = self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), .value_node = expected_node } });
+                return try requestLowerBoxed(self, .interpolation, InterpolationLowerTask{ .expr = checked_expr, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node)), .value_node = expected_node });
             },
             .type_dispatch_call => |plan_node| {
                 try self.selectExprRepresentationAtNode(checked_expr, expected_node);
-                return requestLowerTask(self, .{ .dispatch = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = cell } });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_cell = cell });
             },
             .method_eq => |plan_node| {
                 try self.selectExprRepresentationAtNode(checked_expr, expected_node);
-                return requestLowerTask(self, .{ .dispatch = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = cell } });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_cell = cell });
             },
             .block => |block| return requestLowerTask(self, .{ .block = try self.boxLowerTask(BlockTask, .{
                 .statements = block.statements,
                 .final_expr = ExprSite.read(block.final_expr),
                 .result_cell = cell,
             }) }),
-            .match_ => |match| return requestLowerTask(self, .{ .match_task = .{ .expr_id = checked_expr, .match = match, .result_cell = cell } }),
-            .if_ => |if_| return requestLowerTask(self, .{ .if_task = .{ .expr_id = checked_expr, .if_ = if_, .result_cell = cell } }),
+            .match_ => |match| return try requestLowerBoxed(self, .match_task, MatchTask{ .expr_id = checked_expr, .match = match, .result_cell = cell }),
+            .if_ => |if_| return try requestLowerBoxed(self, .if_task, IfTask{ .expr_id = checked_expr, .if_ = if_, .result_cell = cell }),
             .runtime_error => |runtime_error| {
                 if (runtime_error.evaluated.len != 0) return divergentStep(self, checked_expr, .{ .at_cell = cell });
                 return loweredExprStep(try self.addExprWithTypeCell(cell, .{ .checked_error = try self.addStringLiteral("runtime error") }));
@@ -37920,29 +39661,29 @@ const BodyContext = struct {
                 }
                 try self.constrainKnownType(expr.ty, ty);
                 frame.cursor = 2;
-                return requestLowerTask(self, .{ .call = .{
+                return try requestLowerBoxed(self, .call, CallLowerTask{
                     .expr = checked_expr,
                     .checked_ret_ty = expr.ty,
                     .call = call,
                     .expected_ret_node = try self.activeNodeFromType(ty),
                     .expected_ret_ty = ty,
-                } });
+                });
             },
             .dispatch_call => |plan_node| {
                 frame.cursor = 3;
-                return requestLowerTask(self, .{ .dispatch = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = .{ .sealed = ty } } });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_cell = .{ .sealed = ty } });
             },
             .interpolation => |interpolation| {
                 frame.cursor = 3;
-                return requestLowerTask(self, .{ .interpolation = .{ .expr = checked_expr, .maybe_plan = self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), .value_node = try self.activeNodeFromType(ty) } });
+                return try requestLowerBoxed(self, .interpolation, InterpolationLowerTask{ .expr = checked_expr, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node)), .value_node = try self.activeNodeFromType(ty) });
             },
             .type_dispatch_call => |plan_node| {
                 frame.cursor = 3;
-                return requestLowerTask(self, .{ .dispatch = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = .{ .sealed = ty } } });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_cell = .{ .sealed = ty } });
             },
             .method_eq => |plan_node| {
                 frame.cursor = 3;
-                return requestLowerTask(self, .{ .dispatch = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = .{ .sealed = ty } } });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_cell = .{ .sealed = ty } });
             },
             .lookup_local => |lookup| {
                 frame.cursor = 3;
@@ -38085,7 +39826,7 @@ const BodyContext = struct {
             .tag => |tag| {
                 const expr_node = try self.lowerExprTypeNode(expr_id);
                 frame.cursor = 1;
-                return constructorStep(self, .{ .kind = .{ .tag = tag.name }, .node = expr_node, .children = tag.args });
+                return try constructorStep(self, .{ .kind = .{ .tag = tag.name }, .node = expr_node, .children = tag.args });
             },
             .zero_argument_tag => |tag| {
                 const expr_node = try self.lowerExprTypeNode(expr_id);
@@ -38097,7 +39838,7 @@ const BodyContext = struct {
             .nominal => |nominal| {
                 const expr_node = try self.lowerExprTypeNode(expr_id);
                 frame.cursor = 1;
-                return constructorStep(self, .{
+                return try constructorStep(self, .{
                     .kind = .{ .nominal = nominal.backing_expr },
                     .node = (try self.constructorRepresentationNode(expr_node)),
                     .children = &.{},
@@ -38106,17 +39847,17 @@ const BodyContext = struct {
             .tuple => |items| {
                 const expr_node = try self.lowerExprTypeNode(expr_id);
                 frame.cursor = 1;
-                return constructorStep(self, .{ .kind = .tuple, .node = expr_node, .children = items });
+                return try constructorStep(self, .{ .kind = .tuple, .node = expr_node, .children = items });
             },
             .list => |items| {
                 const expr_node = try self.lowerExprTypeNode(expr_id);
                 frame.cursor = 1;
-                return constructorStep(self, .{ .kind = .list, .node = expr_node, .children = items });
+                return try constructorStep(self, .{ .kind = .list, .node = expr_node, .children = items });
             },
             .record => |record| {
                 const expr_node = try self.lowerExprTypeNode(expr_id);
                 frame.cursor = 1;
-                return recordConstructorStep(self, expr_id, record, expr_node);
+                return try recordConstructorStep(self, expr_id, record, expr_node);
             },
             .empty_list, .empty_record => {
                 const expr_node = try self.lowerExprTypeNode(expr_id);
@@ -38145,22 +39886,22 @@ const BodyContext = struct {
             .dispatch_call => |plan_node| {
                 if (try self.restoredHoistedExprAtNode(expr_id, expr_node)) |restored| return self.exprInnerDone(task, restored);
                 frame.cursor = 1;
-                return requestLowerTask(self, .{ .dispatch = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = DraftTypeCell.fromGraphNode(expr_node) } });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_cell = DraftTypeCell.fromGraphNode(expr_node) });
             },
             .interpolation => |interpolation| {
                 if (try self.restoredHoistedExprAtNode(expr_id, expr_node)) |restored| return self.exprInnerDone(task, restored);
                 frame.cursor = 1;
-                return requestLowerTask(self, .{ .interpolation = .{ .expr = expr_id, .maybe_plan = self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), .value_node = expr_node } });
+                return try requestLowerBoxed(self, .interpolation, InterpolationLowerTask{ .expr = expr_id, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node)), .value_node = expr_node });
             },
             .type_dispatch_call => |plan_node| {
                 if (try self.restoredHoistedExprAtNode(expr_id, expr_node)) |restored| return self.exprInnerDone(task, restored);
                 frame.cursor = 1;
-                return requestLowerTask(self, .{ .dispatch = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = DraftTypeCell.fromGraphNode(expr_node) } });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_cell = DraftTypeCell.fromGraphNode(expr_node) });
             },
             .method_eq => |plan_node| {
                 if (try self.restoredHoistedExprAtNode(expr_id, expr_node)) |restored| return self.exprInnerDone(task, restored);
                 frame.cursor = 1;
-                return requestLowerTask(self, .{ .dispatch = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = DraftTypeCell.fromGraphNode(expr_node) } });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_cell = DraftTypeCell.fromGraphNode(expr_node) });
             },
             // A coercion's row can be open with nothing in this body to
             // close it, as when every use matches its error with `Err(_)`. It
@@ -38324,7 +40065,7 @@ const BodyContext = struct {
                     // The nominal edge owns the complete representation even
                     // when its checked tag child retains only a selected row.
                     frame.cursor = 2;
-                    return constructorStep(self, .{
+                    return try constructorStep(self, .{
                         .kind = .{ .nominal = nominal.backing_expr },
                         .node = try self.activeNodeFromType(layer.named),
                         .children = &.{},
@@ -38379,8 +40120,8 @@ const BodyContext = struct {
                 try relateRequestComponent(self.graph, try self.graph.importMono(ty), item_nodes[access.elem_index]);
                 return requestLowerChild(self, ExprSite.read(access.tuple), DraftTypeCell.fromGraphNode(tuple_node));
             },
-            .match_ => |match| return requestLowerTask(self, .{ .match_task = .{ .expr_id = expr_id, .match = match, .result_cell = .{ .sealed = ty } } }),
-            .if_ => |if_| return requestLowerTask(self, .{ .if_task = .{ .expr_id = expr_id, .if_ = if_, .result_cell = .{ .sealed = ty } } }),
+            .match_ => |match| return try requestLowerBoxed(self, .match_task, MatchTask{ .expr_id = expr_id, .match = match, .result_cell = .{ .sealed = ty } }),
+            .if_ => |if_| return try requestLowerBoxed(self, .if_task, IfTask{ .expr_id = expr_id, .if_ = if_, .result_cell = .{ .sealed = ty } }),
             .block => |block| return requestLowerTask(self, .{ .block = try self.boxLowerTask(BlockTask, .{
                 .statements = block.statements,
                 .final_expr = ExprSite.read(block.final_expr),
@@ -38526,13 +40267,13 @@ const BodyContext = struct {
                             const representation = try self.closedCallRepresentation(plan.callable_ty, true);
                             if (!representation.result_depends and !representation.arguments_depend.?) {
                                 frame.cursor = 4;
-                                return requestLowerTask(self, .{ .closed_procedure = .{
+                                return try requestLowerBoxed(self, .closed_procedure, ClosedProcedureTask{
                                     .checked_ret_ty = checked_ret_ty,
                                     .plan = plan,
                                     .evidence_id = direct.evidence,
                                     .procedure = procedure,
                                     .expected_ret_cell = expected_ret_cell,
-                                } });
+                                });
                             }
                         },
                         .intrinsic => {},
@@ -38602,14 +40343,14 @@ const BodyContext = struct {
                 Common.invariant("call-site intrinsic dispatch had a non-value result mode");
             }
             frame.cursor = 4;
-            return requestLowerTask(self, .{ .callsite_intrinsic = .{
+            return try requestLowerBoxed(self, .callsite_intrinsic, CallsiteIntrinsicTask{
                 .intrinsic = intrinsic,
                 .checked_expr_id = dispatchPlanSite(self.view, plan_id),
                 .source_fn_ty = plan.callable_ty,
                 .operands = .{ .dispatch = plan_args },
                 .callable_node = callable_node,
                 .expected_ret_ty = expected_ret_ty,
-            } });
+            });
         }
         const callable_graph = switch ((try self.graph.content(callable_node))) {
             .func => |function| function,
@@ -38735,7 +40476,7 @@ const BodyContext = struct {
         if (task.direct_parametric_low_level != null) {
             const drafts = try self.relateDispatchOperandsAtNodes(plan_args, task.callable_args, pre_lowered);
             frame.cursor = 3;
-            return self.draftCallablesThen(drafts, .{ .prepared_operands = .{
+            return try self.draftCallablesThen(drafts, .{ .prepared_operands = .{
                 .operands = plan_args,
                 .nodes = task.callable_args,
                 .pre_lowered = pre_lowered,
@@ -38756,7 +40497,7 @@ const BodyContext = struct {
         const fn_nodes = try self.graph.functionNodes(callable_node);
         const operands = plan.argsSlice(self.view.static_dispatch_plans);
         const drafts = try self.relateDispatchOperandsAtNodes(operands, fn_nodes.args, pre_lowered);
-        return self.draftCallablesThen(drafts, .{ .prepared_operands = .{
+        return try self.draftCallablesThen(drafts, .{ .prepared_operands = .{
             .operands = operands,
             .nodes = fn_nodes.args,
             .pre_lowered = pre_lowered,
@@ -39041,7 +40782,7 @@ const BodyContext = struct {
                 task.arg_nodes = function.args;
                 const drafts = try self.relateDispatchOperandsAtNodes(task.operands, function.args, &.{});
                 frame.cursor = 1;
-                return self.draftCallablesThen(drafts, .{ .uninhabited_dispatch = .{
+                return try self.draftCallablesThen(drafts, .{ .uninhabited_dispatch = .{
                     .operands = task.operands,
                     .arg_nodes = function.args,
                     .ret_cell = task.expected_ret_cell,
@@ -39533,13 +41274,13 @@ const BodyContext = struct {
         // flows into (design.md "Closed Result Rows At Template Boundaries").
         const widens_closed_result = try self.directCallWidensClosedResult(checked_expr, call, expected_node);
         frame.cursor = 1;
-        return requestLowerTask(self, .{ .call = .{
+        return try requestLowerBoxed(self, .call, CallLowerTask{
             .expr = checked_expr,
             .checked_ret_ty = expr.ty,
             .call = call,
             .expected_ret_node = if (widens_closed_result) expected_node else producer_request,
             .expected_ret_ty = null,
-        } });
+        });
     }
 
     /// Whether a direct call's callee has a closed result row that
@@ -39644,13 +41385,13 @@ const BodyContext = struct {
                 return requestLowerTask(self, intrinsic);
             }
             frame.cursor = 1;
-            return requestLowerTask(self, .{ .call = .{
+            return try requestLowerBoxed(self, .call, CallLowerTask{
                 .expr = checked_expr_id,
                 .checked_ret_ty = checked_ret_ty,
                 .call = task.call,
                 .expected_ret_node = null,
                 .expected_ret_ty = null,
-            } });
+            });
         }
         // A call-site intrinsic lowered by its own frame.
         if (frame.cursor == 2) return .{ .ret = input.? };
@@ -39979,30 +41720,41 @@ const BodyContext = struct {
         backing_access: UninhabitedBackingAccess,
     ) Allocator.Error!bool {
         self.graph.countDiagnostic("inhabitation_queries");
-        const memo = &self.analysis_memo;
+        const root = self.graph.rootNode(node);
+        const memo_depth = if (self.memos) |m| m.analysis_memo.depth else 0;
+        if (memo_depth == 0) {
+            const policy: solve.UninhabitedPolicy = switch (backing_access) {
+                .inspectable_only => .inspectable_only,
+                .runtime_layout => .runtime_layout,
+            };
+            if (self.graph.peekTrivialUninhabited(root, policy)) |answer| return answer;
+        }
+        const memos = try self.ensureMemos();
+        const memo = &memos.analysis_memo;
         const recording = memo.begin(self);
         const epoch = self.graph.analysis_changes.epoch;
         var ended = false;
         defer if (!ended) memo.end(recording);
-        const key: AnalysisKey = .{ .inhabitation = .{ .node = self.graph.rootNode(node), .access = backing_access } };
-        if (try memo.lookup(self, key)) |answer| {
+        const key: AnalysisKey = .{ .inhabitation = .{ .node = root, .access = backing_access } };
+        if (memo.lookupFact(self, key)) |fact| {
             self.graph.countDiagnostic("inhabitation_memo_hits");
-            const fact = memo.proofs.get(key).?;
             memo.end(recording);
             ended = true;
             if (memo.depth > 0) try memo.dependencies.append(self.allocator, .{ .proof = fact.proof });
-            return answer != 0;
+            return fact.value != 0;
         }
         memo.entries.clearRetainingCapacity();
         var scan = NodeUninhabitedScan{ .body = self, .backing_access = backing_access };
-        const answer = try NodeUninhabitedScan.Evaluation.runWith(self.allocator, &self.node_uninhabited_scratch, &scan, node);
+        const answer = try NodeUninhabitedScan.Evaluation.runWith(self.allocator, &memos.node_uninhabited_scratch, &scan, node);
         if (epoch == self.graph.analysis_changes.epoch and memo.proofs.epoch == epoch) {
             try memo.proofs.commit(self.allocator, memo.entries.items, memo.dependencies.items[recording..]);
             memo.recordStats(self);
-            const fact = memo.proofs.get(key).?;
             memo.end(recording);
             ended = true;
-            if (memo.depth > 0) try memo.dependencies.append(self.allocator, .{ .proof = fact.proof });
+            if (memo.depth > 0) {
+                const fact = memo.proofs.get(key).?;
+                try memo.dependencies.append(self.allocator, .{ .proof = fact.proof });
+            }
         }
         return answer;
     }
@@ -40024,8 +41776,9 @@ const BodyContext = struct {
     }
 
     fn checkedPatternIsProvenUninhabited(self: *BodyContext, pattern_id: CIR.Pattern.Idx) Allocator.Error!bool {
+        const memos = try self.ensureMemos();
         var scan = PatternUninhabitedScan{ .body = self };
-        return try PatternUninhabitedScan.Evaluation.runWith(self.allocator, &self.pattern_uninhabited_scratch, &scan, pattern_id);
+        return try PatternUninhabitedScan.Evaluation.runWith(self.allocator, &memos.pattern_uninhabited_scratch, &scan, pattern_id);
     }
 
     fn stepStr(self: *BodyContext, task: *StrTask, input: ?LowerResult) Allocator.Error!LowerStep {
@@ -40103,14 +41856,14 @@ const BodyContext = struct {
         const target = call.directTarget(self.view) orelse return null;
         const intrinsic = self.callsiteIntrinsicForResolvedTarget(target) orelse return null;
         const source_fn_ty = self.directCallInstantiationSourceFnType(target, call.sourceFnTy(self.view));
-        return .{ .callsite_intrinsic = .{
+        return .{ .callsite_intrinsic = try self.boxLowerTask(CallsiteIntrinsicTask, .{
             .intrinsic = intrinsic,
             .checked_expr_id = checked_expr_id,
             .source_fn_ty = source_fn_ty,
             .operands = .{ .direct_call = call.args },
             .callable_node = try self.directCallTypeNode(checked_ret_ty, call, source_fn_ty, expected_ret_node),
             .expected_ret_ty = expected_ret_ty,
-        } };
+        }) };
     }
 
     /// Return checked expression operands for a call-site intrinsic without
@@ -44221,10 +45974,11 @@ const BodyContext = struct {
             .state_ty = @backingInt(state_ty),
             .result = self.typeStore().typeDigestCached(self.nameStore(), ret_ty, null),
         };
-        if (self.parser_defs.get(address)) |entry| return entry.id();
+        const helpers = try self.ensureGeneratedHelpers();
+        if (helpers.parser_defs.get(address)) |entry| return entry.id();
 
         const def_id = try self.draft.reserveDef(self.draft.current_owner);
-        try self.parser_defs.put(address, .{ .reserved = def_id });
+        try helpers.parser_defs.put(address, .{ .reserved = def_id });
 
         var plan_inputs = try self.serializationPlanInputs(.parser, shape_ty, precomputed_plan);
         defer plan_inputs.deinit(self.allocator);
@@ -44264,7 +46018,7 @@ const BodyContext = struct {
             .body = .{ .roc = body },
             .ret = try self.draftTypeCell(ret_ty),
         });
-        try self.parser_defs.put(address, .{ .ready = def_id });
+        try helpers.parser_defs.put(address, .{ .ready = def_id });
         return def_id;
     }
 
@@ -46670,7 +48424,7 @@ const BodyContext = struct {
         expected_ret_node: ?NodeId,
         capture_constructor_argument_evidence: bool,
     ) Allocator.Error!NodeId {
-        return (try self.runEvidence(.{ .instantiate_call = .{ .source_fn_ty = source_fn_ty, .caller = caller, .checked_ret_ty = checked_ret_ty, .checked_args = checked_args, .expected_ret_node = expected_ret_node, .capture_constructor_argument_evidence = capture_constructor_argument_evidence, .callee_value = true } })).nodeValue();
+        return (try self.runEvidence(.{ .instantiate_call = try self.boxEvidenceTask(InstantiateCallTask, .{ .source_fn_ty = source_fn_ty, .caller = caller, .checked_ret_ty = checked_ret_ty, .checked_args = checked_args, .expected_ret_node = expected_ret_node, .capture_constructor_argument_evidence = capture_constructor_argument_evidence, .callee_value = true }) })).nodeValue();
     }
 
     fn instantiateCallableDispatchPlanCallNodeFromCallerAtNode(
@@ -46681,7 +48435,7 @@ const BodyContext = struct {
         expected_ret_node: ?NodeId,
         phase: DispatchInstantiationPhase,
     ) Allocator.Error!NodeId {
-        return (try self.runEvidence(.{ .instantiate_dispatch = .{ .callable_plan = callable_plan, .caller = caller, .checked_ret_ty = checked_ret_ty, .expected_ret_node = expected_ret_node, .phase = phase } })).nodeValue();
+        return (try self.runEvidence(.{ .instantiate_dispatch = try self.boxEvidenceTask(InstantiateDispatchTask, .{ .callable_plan = callable_plan, .caller = caller, .checked_ret_ty = checked_ret_ty, .expected_ret_node = expected_ret_node, .phase = phase }) })).nodeValue();
     }
 
     fn instantiateTargetFromPlanNode(
@@ -46782,7 +48536,7 @@ const BodyContext = struct {
         checked_expr: ExprSite,
         request_node: NodeId,
     ) Allocator.Error!?NodeId {
-        return (try self.runEvidence(.{ .produced_value = .{ .expr = checked_expr, .request_node = request_node } })).maybeNodeValue();
+        return (try self.runEvidence(.{ .produced_value = try self.boxEvidenceTask(ProducedValueTask, .{ .expr = checked_expr, .request_node = request_node }) })).maybeNodeValue();
     }
 
     fn lookupCallArgumentEvidenceNode(
@@ -47252,7 +49006,7 @@ const BodyContext = struct {
         lookup: CIR.Expr.Idx,
         request_fn_node: NodeId,
     ) Allocator.Error!DraftFnSlot {
-        const target = self.view.resolved_refs.lookupIdByExpr(lookup) orelse
+        const target = self.view.resolved_ref_index.resolvedRef(lookup) orelse
             Common.invariant("forwarded procedure alias lookup had no resolved value");
         const lookup_ty = checkedExpr(self.view, ExprSite.read(lookup)).ty;
         try relateFunctionRequestInterface(self.graph, try self.instNode(lookup_ty), request_fn_node);
@@ -47295,7 +49049,7 @@ const BodyContext = struct {
                 => |proc| if (self.builder.forwardingCallableEvalForProcedureUse(proc)) |alias| {
                     view = alias.view;
                     const template = view.callable_eval_templates.templates[@backingInt(alias.template)];
-                    const lookup = view.resolved_refs.lookupIdByExpr(template.forwarded_lookup.get().?) orelse
+                    const lookup = view.resolved_ref_index.resolvedRef(template.forwarded_lookup.get().?) orelse
                         Common.invariant("forwarded procedure alias lookup had no resolved value");
                     record = view.resolved_refs.get(lookup);
                     continue;
@@ -47303,7 +49057,7 @@ const BodyContext = struct {
                 .platform_required_proc => |required| if (self.builder.forwardingCallableEvalForProcedureUse(required.procedure)) |alias| {
                     view = alias.view;
                     const template = view.callable_eval_templates.templates[@backingInt(alias.template)];
-                    const lookup = view.resolved_refs.lookupIdByExpr(template.forwarded_lookup.get().?) orelse
+                    const lookup = view.resolved_ref_index.resolvedRef(template.forwarded_lookup.get().?) orelse
                         Common.invariant("forwarded procedure alias lookup had no resolved value");
                     record = view.resolved_refs.get(lookup);
                     continue;
@@ -47519,15 +49273,7 @@ const BodyContext = struct {
     /// function bodies that is a local procedure: the checked method
     /// registry names it as a `.local_proc` target of this module.
     fn bindsLocalMethod(view: ModuleView, binder: BinderId) bool {
-        for (view.method_registry.entries.items()) |entry| {
-            const target = entry.target orelse continue;
-            if (target.module_idx != view.module_identity.module_idx) continue;
-            switch (target.kind) {
-                .local_proc => |local| if (local.binder == binder) return true,
-                .procedure, .structural, .callable_binding => {},
-            }
-        }
-        return false;
+        return view.local_proc_methods.hasOwnBinder(binder);
     }
 
     /// The untyped declaration-context entry for `binder`. Context entries
@@ -48783,29 +50529,33 @@ const BodyContext = struct {
         self.draft.fns.items[@backingInt(draft_fn)].source.mono_fn_ty = DraftTypeCell.fromGraphNode(completed_node);
         self.draft.template_specs.items[spec_index].request_fn_node = completed_node;
         const completed_spec = self.draft.template_specs.items[spec_index];
-        const completed_source = self.draft.fns.items[@backingInt(draft_fn)].source;
-        const lookup_prefix = try self.draft.template_spec_lookup.internPrefix(
-            DraftTemplateFamilyAddress.init(
-                completed_spec.template_ref,
-                completed_spec.source_fn_key,
-            ),
-            completed_source.evidence_digest.bytes,
-        );
-        try updateTemplateSpecInterfaceLookups(
-            self.draft,
-            self.allocator,
-            self.graph,
-            lookup_prefix,
-            completed_node,
-            @intCast(spec_index),
-        );
-        try registerTemplateSpecLookup(self.draft, .{
-            .digest = .{
-                .prefix = lookup_prefix,
-                .kind = .closed,
-                .digest = self.builder.specializationTypeDigestIn(self.typeStore(), self.nameStore(), completed_ty).bytes,
-            },
-        }, raw_spec);
+        if (self.draft.template_specs_by_template.get(completed_spec.template_ref)) |chain| {
+            if (chain.indexed) {
+                const completed_source = self.draft.fns.items[@backingInt(draft_fn)].source;
+                const lookup_prefix = try self.draft.template_spec_lookup.internPrefix(
+                    DraftTemplateFamilyAddress.init(
+                        completed_spec.template_ref,
+                        completed_spec.source_fn_key,
+                    ),
+                    completed_source.evidence_digest.bytes,
+                );
+                try updateTemplateSpecInterfaceLookups(
+                    self.draft,
+                    self.allocator,
+                    self.graph,
+                    lookup_prefix,
+                    completed_node,
+                    @intCast(spec_index),
+                );
+                try registerTemplateSpecLookup(self.draft, .{
+                    .digest = .{
+                        .prefix = lookup_prefix,
+                        .kind = .closed,
+                        .digest = self.builder.specializationTypeDigestIn(self.typeStore(), self.nameStore(), completed_ty).bytes,
+                    },
+                }, raw_spec);
+            }
+        }
         return completed_node;
     }
 
@@ -51116,7 +52866,7 @@ const BodyContext = struct {
         checked_expr: ExprSite,
         expected_node: NodeId,
     ) Allocator.Error!void {
-        _ = try self.runEvidence(.{ .relate = .{ .expr = checked_expr, .expected_node = expected_node } });
+        _ = try self.runEvidence(.{ .relate = try self.boxEvidenceTask(RelateTask, .{ .expr = checked_expr, .expected_node = expected_node }) });
     }
 
     /// Relate each constructor child to its slot, and list the lambda and
@@ -53255,7 +55005,7 @@ const BodyContext = struct {
         maybe_plan: ?static_dispatch.StaticDispatchPlanId,
         expected_ret_cell: DraftTypeCell,
     ) Allocator.Error!DraftExprId {
-        return (try self.runLower(.{ .dispatch = .{ .checked_ret_ty = checked_ret_ty, .maybe_plan = maybe_plan, .expected_ret_cell = expected_ret_cell } })).exprValue();
+        return (try self.runLower(.{ .dispatch = try self.boxLowerTask(DispatchLowerTask, .{ .checked_ret_ty = checked_ret_ty, .maybe_plan = maybe_plan, .expected_ret_cell = expected_ret_cell }) })).exprValue();
     }
 
     const ClosedDispatchOperands = union(enum) {
@@ -54389,7 +56139,7 @@ const BodyContext = struct {
         expected_ret_node: ?NodeId,
         phase: DispatchInstantiationPhase,
     ) Allocator.Error!NodeId {
-        return (try self.runEvidence(.{ .dispatch_result = .{ .checked_ret_ty = checked_ret_ty, .maybe_plan = maybe_plan, .expected_ret_node = expected_ret_node, .phase = phase } })).nodeValue();
+        return (try self.runEvidence(.{ .dispatch_result = try self.boxEvidenceTask(DispatchResultTask, .{ .checked_ret_ty = checked_ret_ty, .maybe_plan = maybe_plan, .expected_ret_node = expected_ret_node, .phase = phase }) })).nodeValue();
     }
 
     /// Consume a CheckedModule-proved closed direct call without constructing a
@@ -54400,11 +56150,11 @@ const BodyContext = struct {
     /// continue through the relation path below.
     fn closedDirectGraphFreeResultNode(
         self: *BodyContext,
-        checked_ret_ty: checked.CheckedTypeId,
+        _: checked.CheckedTypeId,
         plan: static_dispatch.StaticDispatchCallPlan,
         expected_ret_node: ?NodeId,
     ) Allocator.Error!?NodeId {
-        const ret_ty = (try self.closedDirectGraphFreeResultType(checked_ret_ty, plan)) orelse return null;
+        const ret_ty = (try self.closedDirectGraphFreeResultType(plan)) orelse return null;
         const ret_node = try self.activeNodeFromType(ret_ty);
         if (expected_ret_node) |expected| {
             try relateRequestComponent(self.graph, ret_node, expected);
@@ -54450,7 +56200,6 @@ const BodyContext = struct {
     /// created here.
     fn closedDirectGraphFreeResultType(
         self: *BodyContext,
-        _: checked.CheckedTypeId,
         plan: static_dispatch.StaticDispatchCallPlan,
     ) Allocator.Error!?Type.TypeId {
         const direct = switch (plan.resolution) {
@@ -54495,15 +56244,28 @@ const BodyContext = struct {
         // that dispatch's graph-free classification does not describe the
         // restored value's type cell.
         if (self.restoredHoistedConstEntry(expr_id) != null) return null;
-        const expr = checkedExpr(self.view, expr_id);
-        const plan_id = switch (expr.data) {
-            .dispatch_call => |plan_node| self.view.bodies.dispatchPlan(plan_node),
-            .type_dispatch_call, .method_eq => |plan_node| self.view.bodies.dispatchPlan(plan_node),
-            // An interpolation's value is its conversion result's `Ok` payload.
-            .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => return null,
-        } orelse return null;
+        const plan_node: u32 = switch (expr_id.kind()) {
+            .read => blk: {
+                const source = expr_id.node();
+                if (self.view.resolved_ref_index.rowCoercion(source) != null) return null;
+                switch (self.view.bodies.exprDataKind(source)) {
+                    .dispatch_call, .type_dispatch_call, .method_eq => break :blk @backingInt(source),
+                    .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
+                }
+            },
+            .coerced_value => blk: {
+                const source = expr_id.node();
+                switch (self.view.bodies.exprDataKind(source)) {
+                    .dispatch_call, .type_dispatch_call, .method_eq => break :blk @backingInt(source),
+                    .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
+                }
+            },
+            .literal_guard => @backingInt(expr_id.literalPattern()),
+            .hoisted_root, .hoisted_result, .literal_value, .literal_conversion => return null,
+        };
+        const plan_id = self.view.resolved_ref_index.dispatchPlan(plan_node) orelse return null;
         const plan = self.view.static_dispatch_plans.plans.items()[@backingInt(plan_id)];
-        return try self.closedDirectGraphFreeResultType(expr.ty, plan);
+        return try self.closedDirectGraphFreeResultType(plan);
     }
 
     fn callableDispatchResultTypeNodeInPhase(
@@ -54513,7 +56275,7 @@ const BodyContext = struct {
         expected_ret_node: ?NodeId,
         phase: DispatchInstantiationPhase,
     ) Allocator.Error!NodeId {
-        return (try self.runEvidence(.{ .callable_dispatch_result = .{ .checked_ret_ty = checked_ret_ty, .maybe_plan = null, .callable_plan = callable_plan, .expected_ret_node = expected_ret_node, .phase = phase } })).nodeValue();
+        return (try self.runEvidence(.{ .callable_dispatch_result = try self.boxEvidenceTask(DispatchResultTask, .{ .checked_ret_ty = checked_ret_ty, .maybe_plan = null, .callable_plan = callable_plan, .expected_ret_node = expected_ret_node, .phase = phase }) })).nodeValue();
     }
 
     /// Restore the evidence topology of `fn_value`, a function in
@@ -55225,7 +56987,7 @@ const BodyContext = struct {
     /// procedure's declaration scope's, or the const's evaluation entry
     /// template's.
     fn useSiteSchema(self: *BodyContext, expr: CIR.Expr.Idx) Allocator.Error!SchemeRequirements {
-        const ref_id = self.view.resolved_refs.lookupIdByExpr(expr) orelse return emptySchema(self.view);
+        const ref_id = self.view.resolved_ref_index.resolvedRef(expr) orelse return emptySchema(self.view);
         const record = resolvedRecord(self.view, .{ .source = ref_id });
         return switch (record.ref) {
             .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |proc| self.procedureUseSchema(proc),
@@ -55302,7 +57064,7 @@ const BodyContext = struct {
         expr: CIR.Expr.Idx,
         schema: SchemeRequirements,
     ) Allocator.Error!?SpecSubstitution {
-        const recorded = site_view.static_dispatch_plans.siteSubstitution(expr);
+        const recorded = site_view.resolved_ref_index.siteSubstitution(site_view.static_dispatch_plans, expr);
         if (recorded == null and schema.params.len != 0) return null;
         const tys = recorded orelse &.{};
         return if (tys.len == schema.scheme_vars.len)
@@ -55358,8 +57120,15 @@ const BodyContext = struct {
         subst: SpecSubstitution,
         purpose: EvidenceMaterializationPurpose,
     ) Allocator.Error![]const SpecEvidence {
-        const tys = site_view.static_dispatch_plans.siteSubstitution(expr) orelse &.{};
-        const refs = site_view.static_dispatch_plans.siteEvidence(expr);
+        const entry = site_view.resolved_ref_index.siteEvidenceEntry(site_view.static_dispatch_plans, expr);
+        const tys = if (entry) |found|
+            site_view.static_dispatch_plans.site_substitutions.items()[found.subst_start .. found.subst_start + found.subst_len]
+        else
+            &.{};
+        const refs: ?[]const static_dispatch.CheckedEvidence = if (entry) |found|
+            site_view.static_dispatch_plans.evidence_refs.items()[found.start .. found.start + found.len]
+        else
+            null;
         return if (refs) |site_refs|
             try self.deriveSiteEvidenceVector(schema, subst, site_view, site_refs, tys, purpose)
         else
@@ -55929,13 +57698,36 @@ const BodyContext = struct {
                 .callable, .alias, .derived_from_callable => |callable_ty| .{ .view = site_view, .callable_ty = callable_ty },
             } else null,
             .local_proc_context = frame.lookup.local_proc_context,
-            .substitution = substitution,
+            .substitution = if (substitution) |checked_subst| try self.evidenceTargetSubstitution(checked_subst, purpose) else null,
             .nested = if (nested.len != 0 and evidenceVectorCarriesCheckedContract(nested))
                 .{ .resolved = nested }
             else
                 .synthesize,
         };
         return frame.target;
+    }
+
+    /// The form in which a target substitution this context selected travels
+    /// with its evidence. Its checked types may mention this body's own
+    /// variables, so a body lowering in their module instantiates them here,
+    /// where its scope binds those variables, and the cells seal with it.
+    fn evidenceTargetSubstitution(
+        self: *BodyContext,
+        substitution: CheckedTargetSubstitution,
+        purpose: EvidenceMaterializationPurpose,
+    ) Allocator.Error!EvidenceTargetSubstitution {
+        switch (purpose) {
+            .body_lowering => {},
+            .specialization_interface, .interface_summary_input => return .{ .checked = substitution },
+        }
+        if (!moduleBytesEqual(substitution.view.key.bytes, self.view.key.bytes)) return .{ .checked = substitution };
+        const recorded = try self.builder.evidence_arena.allocator().create(RecordedTargetSubstitution);
+        recorded.* = .{ .live = .{
+            .graph = self.graph,
+            .subst = try self.targetSubstitutionNodes(substitution),
+        } };
+        try self.draft.recorded_target_substitutions.append(self.draft.allocator, recorded);
+        return .{ .recorded = recorded };
     }
 
     fn evidenceVectorCarriesCheckedContract(vector: []const SpecEvidence) bool {
@@ -56797,9 +58589,27 @@ const BodyContext = struct {
         return try self.substitutionThroughAlias(alias, recorded);
     }
 
-    /// Instantiate a substitution recorded in another body together in a
-    /// fresh context of its module.
-    fn carriedSubstitutionNodes(self: *BodyContext, substitution: CheckedTargetSubstitution) Allocator.Error!SpecSubstitution {
+    /// A substitution carried as evidence from the body that selected its
+    /// target, as live cells of this context.
+    fn carriedSubstitutionNodes(self: *BodyContext, substitution: EvidenceTargetSubstitution) Allocator.Error!SpecSubstitution {
+        return switch (substitution) {
+            .checked => |checked_subst| try self.freshSiteSubstitutionNodes(checked_subst),
+            .recorded => |recorded| switch (recorded.*) {
+                .live => |live| blk: {
+                    if (std.debug.runtime_safety and live.graph != self.graph) {
+                        Common.invariant("a recorded target substitution reached another graph before its body sealed");
+                    }
+                    break :blk live.subst;
+                },
+                .sealed => Common.invariant("a recorded target substitution was consumed before its body committed"),
+                .committed => |committed| try self.substitutionFromSealed(committed),
+            },
+        };
+    }
+
+    /// Instantiate checked types that need no binding of the body that
+    /// recorded them together in a fresh context of their module.
+    fn freshSiteSubstitutionNodes(self: *BodyContext, substitution: CheckedTargetSubstitution) Allocator.Error!SpecSubstitution {
         var site_ctx = try BodyContext.init(
             self.allocator,
             self.builder,
@@ -56908,7 +58718,7 @@ const BodyContext = struct {
                 try alias_ctx.siteEvidenceVector(view, lookup, lookup_schema, next, purpose)
             else
                 null;
-            const ref_id = view.resolved_refs.lookupIdByExpr(lookup) orelse
+            const ref_id = view.resolved_ref_index.resolvedRef(lookup) orelse
                 Common.invariant("forwarded procedure alias lookup had no resolved value");
             const done: AliasComposition = .{ .subst = next, .vector = next_vector };
             step = switch (view.resolved_refs.ref(ref_id)) {
@@ -59528,11 +61338,12 @@ const BodyContext = struct {
             .state_ty = @backingInt(task.state_ty),
             .result = self.typeStore().typeDigestCached(self.nameStore(), task.ret_ty, null),
         };
+        const helpers = try self.ensureGeneratedHelpers();
         if (stage == 0) {
-            if (self.encoder_defs.get(address)) |entry| return .{ .done = .{ .def = entry.id() } };
+            if (helpers.encoder_defs.get(address)) |entry| return .{ .done = .{ .def = entry.id() } };
 
             task.def_id = try self.draft.reserveDef(self.draft.current_owner);
-            try self.encoder_defs.put(address, .{ .reserved = task.def_id });
+            try helpers.encoder_defs.put(address, .{ .reserved = task.def_id });
 
             const plan_inputs = try self.allocator.create(SerializationPlanInputs);
             plan_inputs.* = self.serializationPlanInputs(.encoder, task.value_ty, task.inputs.precomputed_plan) catch |err| {
@@ -59592,7 +61403,7 @@ const BodyContext = struct {
             .body = .{ .roc = body },
             .ret = try self.draftTypeCell(task.ret_ty),
         });
-        try self.encoder_defs.put(address, .{ .ready = task.def_id });
+        try helpers.encoder_defs.put(address, .{ .ready = task.def_id });
         return .{ .done = .{ .def = task.def_id } };
     }
 
@@ -60697,8 +62508,9 @@ const BodyContext = struct {
 
     /// Take every type the unfinished steps hold back off the support path.
     fn abandonCodecSupportCheck(self: *BodyContext, pending: []const CodecSupportStep) void {
+        const helpers = self.generated_helpers orelse return;
         for (pending) |step| switch (step) {
-            .leave => |ty| _ = self.codec_support_path.remove(ty),
+            .leave => |ty| _ = helpers.codec_support_path.remove(ty),
             .check, .field => {},
         };
     }
@@ -60732,6 +62544,7 @@ const BodyContext = struct {
     /// Whether a structural codec of `kind` supports `root_ty`. A parser
     /// field may be missing exactly when `root_allow_missing` holds.
     fn codecFieldTypeIsSupported(self: *BodyContext, comptime kind: CodecKind, root_ty: Type.TypeId, root_allow_missing: bool) Allocator.Error!bool {
+        const helpers = try self.ensureGeneratedHelpers();
         var pending = std.ArrayList(CodecSupportStep).empty;
         defer pending.deinit(self.allocator);
         errdefer self.abandonCodecSupportCheck(pending.items);
@@ -60744,7 +62557,7 @@ const BodyContext = struct {
                     .encoder => .{ .ty = try self.encodeRecordFieldPayloadType(field_ty) },
                 },
                 .leave => |ty| {
-                    _ = self.codec_support_path.remove(ty);
+                    _ = helpers.codec_support_path.remove(ty);
                     continue;
                 },
             };
@@ -60763,10 +62576,11 @@ const BodyContext = struct {
             .parser => "parse_",
             .encoder => "encode_",
         };
-        if (self.codec_support_path.contains(ty)) return true;
-        try self.codec_support_path.put(ty, {});
+        const helpers = self.generated_helpers.?;
+        if (helpers.codec_support_path.contains(ty)) return true;
+        try helpers.codec_support_path.put(ty, {});
         pending.append(self.allocator, .{ .leave = ty }) catch |err| {
-            _ = self.codec_support_path.remove(ty);
+            _ = helpers.codec_support_path.remove(ty);
             return err;
         };
         // An encoder never runs on a value of a proven-uninhabited type: the
@@ -60970,18 +62784,7 @@ const BodyContext = struct {
         });
         defer self.codec_contract_expansion_stack.shrinkRetainingCapacity(ancestry_len);
 
-        var added_relation = if (kind == .encoder) try self.prepareEncoderContainerRoles(boundary_expr, boundary_callable_node) else false;
-        if (kind == .parser) {
-            var invalid_value_seen = collections.DenseMap(NodeId, void).init(self.allocator);
-            defer invalid_value_seen.deinit();
-            if (try self.graphParserShapeNeedsInvalidValue(shape_node, &invalid_value_seen)) {
-                added_relation = try self.prepareParserInvalidValueCodecCall(
-                    boundary_expr,
-                    shape_node,
-                    boundary_callable_node,
-                );
-            }
-        }
+        const added_relation = if (kind == .encoder) try self.prepareEncoderContainerRoles(boundary_expr, boundary_callable_node) else false;
         var seen = collections.DenseMap(NodeId, void).init(self.allocator);
         defer seen.deinit();
         const added = try self.prepareCustomCodecCallsAtNode(
@@ -61007,20 +62810,11 @@ const BodyContext = struct {
     ) Allocator.Error!bool {
         var added_relation = false;
 
-        var invalid_value_seen = collections.DenseMap(NodeId, void).init(self.allocator);
-        defer invalid_value_seen.deinit();
         var seen = collections.DenseMap(NodeId, void).init(self.allocator);
         defer seen.deinit();
 
         for ((try self.graph.tagRowNodes(union_node)).tags) |tag| {
             for (tag.payloads) |payload| {
-                if (try self.graphParserShapeNeedsInvalidValue(payload, &invalid_value_seen)) {
-                    added_relation = try self.prepareParserInvalidValueCodecCall(
-                        boundary_expr,
-                        payload,
-                        boundary_callable_node,
-                    ) or added_relation;
-                }
                 added_relation = try self.prepareCustomCodecCallsAtNode(
                     boundary_expr,
                     .parser,
@@ -61941,7 +63735,7 @@ const BodyContext = struct {
             // containing InvalidJson. Nested parser evidence distinguishes
             // them. Preserve the selection checked in the derivation rather
             // than solving those variables again from the callable root.
-            lookup.substitution = .{ .carried = substitution };
+            lookup.substitution = .{ .carried = .{ .checked = substitution } };
         }
         return try self.methodLookupForEvidencePurpose(
             lookup,
@@ -62772,12 +64566,6 @@ const BodyContext = struct {
         return Ident.textEql(self.nameStore().tagLabelText(tags[0].name), tag_text);
     }
 
-    fn graphMissingTryOkNode(self: *BodyContext, node: NodeId) Allocator.Error!?NodeId {
-        if (!(try self.graphNodeIsBuiltinTry(node))) return null;
-        const payloads = try self.graphTryPayloads(node);
-        return if (try self.graphErrorIsExactUnitTag(payloads.err, "Missing")) payloads.ok else null;
-    }
-
     /// The ok payload of a builtin `Try` whose error is the format's `[Null]`
     /// or the optional-field `[Missing]` marker. Codecs read and write only
     /// that payload; any other `Try` is an ordinary tag union whose declared
@@ -62788,10 +64576,6 @@ const BodyContext = struct {
         if (try self.graphErrorIsExactUnitTag(payloads.err, "Null")) return payloads.ok;
         if (try self.graphErrorIsExactUnitTag(payloads.err, "Missing")) return payloads.ok;
         return null;
-    }
-
-    fn graphNodeHasJsonScalarParser(self: *BodyContext, node: NodeId) Allocator.Error!bool {
-        return (try self.graphScalarCodecMethodName(node, "parse_")) != null;
     }
 
     /// The graph counterpart of `derivedCodecLayerBackingType`: the backing
@@ -63349,123 +65133,6 @@ const BodyContext = struct {
                 entries_node,
             ),
         };
-    }
-
-    /// A pending step of an invalid-value search: a node, or the remaining
-    /// fields of a record or payloads of a tag union, read in order as the
-    /// search reaches them.
-    const InvalidValueStep = union(enum) {
-        node: NodeId,
-        fields: struct { fields: []const InstField, next: usize },
-        payloads: struct { tags: []const InstTag, tag: usize, payload: usize },
-    };
-
-    /// Whether any shape reachable from `root` needs the format's invalid
-    /// value. Components are searched depth first in source order, each node
-    /// once.
-    fn graphParserShapeNeedsInvalidValue(
-        self: *BodyContext,
-        root: NodeId,
-        seen: *collections.DenseMap(NodeId, void),
-    ) Allocator.Error!bool {
-        var pending = std.ArrayList(InvalidValueStep).empty;
-        defer pending.deinit(self.allocator);
-        try pending.append(self.allocator, .{ .node = root });
-        while (pending.pop()) |step| {
-            const node = switch (step) {
-                .node => |node| node,
-                .fields => |fields| {
-                    if (fields.next == fields.fields.len) continue;
-                    try pending.append(self.allocator, .{ .fields = .{ .fields = fields.fields, .next = fields.next + 1 } });
-                    const value_node = self.graph.codecFieldValueNode(fields.fields[fields.next]);
-                    if (try self.graphMissingTryOkNode(value_node)) |payload| {
-                        try pending.append(self.allocator, .{ .node = payload });
-                        continue;
-                    }
-                    switch (self.graph.codecFieldKind(fields.fields[fields.next])) {
-                        .optional, .defaulted, .required => try pending.append(self.allocator, .{ .node = value_node }),
-                    }
-                    continue;
-                },
-                .payloads => |payloads| {
-                    if (payloads.tag == payloads.tags.len) continue;
-                    const tag = payloads.tags[payloads.tag];
-                    if (payloads.payload == tag.payloads.len) {
-                        try pending.append(self.allocator, .{ .payloads = .{ .tags = payloads.tags, .tag = payloads.tag + 1, .payload = 0 } });
-                        continue;
-                    }
-                    try pending.append(self.allocator, .{ .payloads = .{ .tags = payloads.tags, .tag = payloads.tag, .payload = payloads.payload + 1 } });
-                    try pending.append(self.allocator, .{ .node = tag.payloads[payloads.payload] });
-                    continue;
-                },
-            };
-            const entry = try seen.getOrPut(node);
-            if (entry.found_existing) continue;
-
-            if ((try self.graphNodeHasJsonScalarParser(node))) continue;
-            if ((try self.generatedCodecBoundaryCall(.parser, node)) != null) continue;
-            if ((try self.graphNodeIsBuiltinTry(node))) {
-                const payloads = try self.graphTryPayloads(node);
-                if (try self.graphErrorIsExactUnitTag(payloads.err, "Missing") or
-                    try self.graphErrorIsExactUnitTag(payloads.err, "Null"))
-                {
-                    try pending.append(self.allocator, .{ .node = payloads.ok });
-                }
-                continue;
-            }
-
-            switch ((try self.graph.content(node))) {
-                .list, .box => |payload| try pending.append(self.allocator, .{ .node = payload }),
-                .tuple => return true,
-                .record => try pending.append(self.allocator, .{ .fields = .{ .fields = (try self.graph.recordNodes(node)).fields, .next = 0 } }),
-                .tag_union => try pending.append(self.allocator, .{ .payloads = .{ .tags = (try self.graph.tagRowNodes(node)).tags, .tag = 0, .payload = 0 } }),
-                .named => |named| {
-                    if (named.builtin_owner.get() == .set and named.args.len == 1) {
-                        try pending.append(self.allocator, .{ .node = named.args[0] });
-                    } else if (named.builtin_owner.get() == .dict and named.args.len == 2) {
-                        if ((try self.graphScalarCodecMethodName(named.args[0], "parse_key_")) != null) {
-                            // A builtin scalar key is decoded directly by its
-                            // exact `parse_key_*` method.
-                            try pending.append(self.allocator, .{ .node = named.args[1] });
-                        } else if ((try self.graphNodeIsStringRenderedDictKey(named.args[0]))) {
-                            if (try self.graphNodeIsUnitTagUnion(named.args[0])) return true;
-                            try pending.append(self.allocator, .{ .node = named.args[1] });
-                        } else {
-                            try pending.append(self.allocator, .{ .node = named.args[1] });
-                            try pending.append(self.allocator, .{ .node = named.args[0] });
-                        }
-                    } else if (named.backing.get()) |backing| {
-                        try pending.append(self.allocator, .{ .node = backing.node });
-                    }
-                },
-                .redirect, .leaf => unreachable, // graph.content reads a class root and expands its leaf, so it never returns redirect or leaf content
-                .unresolved,
-                .primitive,
-                .empty_tag_union,
-                .empty_record,
-                .func,
-                .erased,
-                .zst,
-                .hole,
-                => {},
-            }
-        }
-        return false;
-    }
-
-    fn graphNodeIsUnitTagUnion(self: *BodyContext, raw_node: NodeId) Allocator.Error!bool {
-        const node = (try self.graphShapeNode(raw_node));
-        switch ((try self.graph.content(node))) {
-            .tag_union, .named => {},
-            .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .record, .empty_tag_union, .empty_record, .erased, .zst, .hole => return false,
-        }
-        if (!try self.graph.tagRowIsClosed(node)) return false;
-        const tags = (try self.graph.tagRowNodes(node)).tags;
-        if (tags.len == 0) return false;
-        for (tags) |tag| {
-            if (tag.payloads.len != 0) return false;
-        }
-        return true;
     }
 
     fn prepareCustomCodecCallsAtNode(
@@ -64212,9 +65879,9 @@ const BodyContext = struct {
         const expr = checkedExpr(self.view, expr_id);
         return switch (expr.data) {
             .call => |call| try self.callResultTypeNode(expr_id, expr.ty, call, null),
-            .dispatch_call => |plan_node| try self.dispatchResultTypeNode(expr.ty, self.view.bodies.dispatchPlan(plan_node), null),
-            .interpolation => |interpolation| try self.interpolationResultTypeNode(self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), null),
-            .type_dispatch_call, .method_eq => |plan_node| try self.dispatchResultTypeNode(expr.ty, self.view.bodies.dispatchPlan(plan_node), null),
+            .dispatch_call => |plan_node| try self.dispatchResultTypeNode(expr.ty, self.view.resolved_ref_index.dispatchPlan(plan_node), null),
+            .interpolation => |interpolation| try self.interpolationResultTypeNode(self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node)), null),
+            .type_dispatch_call, .method_eq => |plan_node| try self.dispatchResultTypeNode(expr.ty, self.view.resolved_ref_index.dispatchPlan(plan_node), null),
             .lookup_local => |lookup| try self.lookupExprTypeNode(expr.ty, lookup.resolved),
             .lookup_external, .lookup_required => |resolved| try self.lookupExprTypeNode(expr.ty, resolved),
             .field_access => |field| try self.fieldAccessTypeNode(expr.ty, field, null),
@@ -64581,6 +66248,7 @@ const BodyContext = struct {
         operand: D.Operand,
         ctx: DerivationCtx,
     ) Allocator.Error!DraftExprId {
+        _ = try self.ensureGeneratedHelpers();
         const Frame = struct { task: DerivationTask(D), stage: u8 = 0 };
         var frames = std.ArrayList(Frame).empty;
         defer {
@@ -64966,7 +66634,8 @@ const BodyContext = struct {
     const ExplicitBindingVisit = struct { pattern: CIR.Pattern.Idx, children_done: bool };
 
     fn patternNeedsExplicitBinding(self: *BodyContext, root: CIR.Pattern.Idx) Allocator.Error!bool {
-        if (self.explicit_binding_memo.get(root)) |known| return known;
+        const memo = &(try self.ensureMemos()).explicit_binding_memo;
+        if (memo.get(root)) |known| return known;
         const scratch = &self.builder.explicit_binding_scratch;
         var pending = scratch.visits.take();
         defer scratch.visits.give(self.allocator, &pending);
@@ -64974,13 +66643,13 @@ const BodyContext = struct {
         defer scratch.children.give(self.allocator, &children);
         try pending.append(self.allocator, .{ .pattern = root, .children_done = false });
         while (pending.pop()) |visit| {
-            if (self.explicit_binding_memo.contains(visit.pattern)) continue;
+            if (memo.contains(visit.pattern)) continue;
             children.clearRetainingCapacity();
             try self.appendExplicitBindingChildren(visit.pattern, &children);
             if (!visit.children_done) {
                 try pending.append(self.allocator, .{ .pattern = visit.pattern, .children_done = true });
                 for (children.items) |child| {
-                    if (!self.explicit_binding_memo.contains(child)) {
+                    if (!memo.contains(child)) {
                         try pending.append(self.allocator, .{ .pattern = child, .children_done = false });
                     }
                 }
@@ -64988,11 +66657,11 @@ const BodyContext = struct {
             }
             var needs = try self.patternRequiresOwnMaterialization(visit.pattern);
             for (children.items) |child| {
-                if (self.explicit_binding_memo.get(child).?) needs = true;
+                if (memo.get(child).?) needs = true;
             }
-            try self.explicit_binding_memo.put(self.allocator, visit.pattern, needs);
+            try memo.put(self.allocator, visit.pattern, needs);
         }
-        return self.explicit_binding_memo.get(root).?;
+        return memo.get(root).?;
     }
 
     /// The subpatterns whose explicit-binding need a pattern inherits.
@@ -65315,7 +66984,7 @@ const BodyContext = struct {
     }
 
     fn runMaterialize(self: *BodyContext, root: MaterializeRequest) Allocator.Error!DraftExprId {
-        return (try self.runLower(.{ .materialize = .{ .root = root } })).exprValue();
+        return (try self.runLower(.{ .materialize = try self.boxLowerTask(MaterializeTask, .{ .root = root }) })).exprValue();
     }
 
     /// Bind a pattern and every descendant plan it materializes. Each
@@ -66510,20 +68179,20 @@ const BodyContext = struct {
             },
             .dispatch_call => |plan_node| try self.dispatchResultTypeNodeInPhase(
                 expr.ty,
-                self.view.bodies.dispatchPlan(plan_node),
+                self.view.resolved_ref_index.dispatchPlan(plan_node),
                 expected_node,
                 .expression_lowering,
             ),
-            .interpolation => |interpolation| try self.interpolationResultTypeNode(self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), expected_node),
+            .interpolation => |interpolation| try self.interpolationResultTypeNode(self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node)), expected_node),
             .type_dispatch_call => |plan_node| try self.dispatchResultTypeNodeInPhase(
                 expr.ty,
-                self.view.bodies.dispatchPlan(plan_node),
+                self.view.resolved_ref_index.dispatchPlan(plan_node),
                 expected_node,
                 .expression_lowering,
             ),
             .method_eq => |plan_node| try self.dispatchResultTypeNodeInPhase(
                 expr.ty,
-                self.view.bodies.dispatchPlan(plan_node),
+                self.view.resolved_ref_index.dispatchPlan(plan_node),
                 expected_node,
                 .expression_lowering,
             ),
@@ -67355,7 +69024,7 @@ const BodyContext = struct {
                 .merge_binders = merge_binders,
             } });
         }
-        return self.controlFlowOutputStep(expr_id, value_cell, .{ .state_result = .{
+        return try self.controlFlowOutputStep(expr_id, value_cell, .{ .state_result = .{
             .result_cell = value_cell,
             .state_cell = state_cell,
             .merge_binders = merge_binders,
@@ -68384,22 +70053,19 @@ const BodyContext = struct {
         statement_id: CIR.Statement.Idx,
         snapshots: *std.ArrayList(DraftStmtId),
     ) Allocator.Error!void {
+        const entries = self.view.local_proc_methods.forAnchor(statement_id);
+        if (entries.len == 0) return;
         var timing_scope = BodyWorkTimingScope.begin(self.builder.timing, .local_proc_context);
         defer timing_scope.end();
-        for (self.view.method_registry.entries.items()) |entry| switch ((entry.target orelse continue).kind) {
-            .local_proc => |local| {
-                if (local.context_anchor == statement_id) {
-                    try self.registerLocalProcDeclaration(.{
-                        .module = self.view.key.bytes,
-                        .binder = local.binder,
-                        .expr = local.expr,
-                        .context_anchor = local.context_anchor,
-                        .method = true,
-                    }, snapshots);
-                }
-            },
-            .procedure, .structural, .callable_binding => {},
-        };
+        for (entries) |local| {
+            try self.registerLocalProcDeclaration(.{
+                .module = self.view.key.bytes,
+                .binder = local.binder,
+                .expr = local.expr,
+                .context_anchor = local.context_anchor,
+                .method = true,
+            }, snapshots);
+        }
     }
 
     /// Register a local procedure's declaration context. A closure's
@@ -68507,17 +70173,14 @@ const BodyContext = struct {
         const restored = self.restored_local_proc_scope orelse
             Common.invariant("local procedure use reached Monotype before its declaration context");
         var context_anchor: ?CIR.Statement.Idx = null;
-        for (view.method_registry.entries.items()) |entry| switch ((entry.target orelse continue).kind) {
-            .local_proc => |local| {
-                if (local.binder != binder or local.expr != expr) continue;
-                if (context_anchor) |existing| {
-                    if (existing != local.context_anchor) {
-                        Common.invariant("restored local procedure had conflicting checked declaration anchors");
-                    }
-                } else context_anchor = local.context_anchor;
-            },
-            .procedure, .structural, .callable_binding => {},
-        };
+        for (view.local_proc_methods.by_anchor) |local| {
+            if (local.binder != binder or local.expr != expr) continue;
+            if (context_anchor) |existing| {
+                if (existing != local.context_anchor) {
+                    Common.invariant("restored local procedure had conflicting checked declaration anchors");
+                }
+            } else context_anchor = local.context_anchor;
+        }
 
         const declaration = DraftLocalProcDeclaration{
             .module = view.key.bytes,
@@ -70004,25 +71667,27 @@ const CompletionAnalysisFixture = struct {
     }
 
     fn expectRelation(self: *@This(), expected: BodyContext.RequestCompletion, request: NodeId, produced: NodeId) (Allocator.Error || error{TestExpectedEqual})!void {
+        const memos = try self.ctx.ensureMemos();
         for (0..2) |_| {
-            try std.testing.expectEqual(expected, try self.ctx.requestCompletionRelation(request, produced, &self.ctx.analysis_memo));
+            try std.testing.expectEqual(expected, try self.ctx.requestCompletionRelation(request, produced, &memos.analysis_memo));
         }
         // Compare against a new dependency scope.
         var fresh: BodyContext.AnalysisMemo = .{};
-        std.mem.swap(BodyContext.AnalysisMemo, &fresh, &self.ctx.analysis_memo);
+        std.mem.swap(BodyContext.AnalysisMemo, &fresh, &memos.analysis_memo);
         defer {
-            std.mem.swap(BodyContext.AnalysisMemo, &fresh, &self.ctx.analysis_memo);
+            std.mem.swap(BodyContext.AnalysisMemo, &fresh, &memos.analysis_memo);
             fresh.deinit(self.allocator);
         }
         try std.testing.expectEqual(expected, try self.ctx.requestCompletionRelation(request, produced, null));
     }
 
     fn expectUninhabited(self: *@This(), node: NodeId, access: BodyContext.UninhabitedBackingAccess, expected: bool) (Allocator.Error || error{TestExpectedEqual})!void {
+        const memos = try self.ctx.ensureMemos();
         for (0..2) |_| try std.testing.expectEqual(expected, try self.ctx.nodeIsProvenUninhabitedInner(node, access));
         var fresh: BodyContext.AnalysisMemo = .{};
-        std.mem.swap(BodyContext.AnalysisMemo, &fresh, &self.ctx.analysis_memo);
+        std.mem.swap(BodyContext.AnalysisMemo, &fresh, &memos.analysis_memo);
         defer {
-            std.mem.swap(BodyContext.AnalysisMemo, &fresh, &self.ctx.analysis_memo);
+            std.mem.swap(BodyContext.AnalysisMemo, &fresh, &memos.analysis_memo);
             fresh.deinit(self.allocator);
         }
         try std.testing.expectEqual(expected, try self.ctx.nodeIsProvenUninhabitedInner(node, access));
@@ -70058,7 +71723,7 @@ test "completion analysis shared subgraph work" {
     }
     try std.testing.expectEqual(@as(u64, 17), diagnostics.completion_pair_expansions);
     try std.testing.expectEqual(@as(u64, 18), diagnostics.inhabitation_node_expansions);
-    try std.testing.expectEqual(@as(usize, 36), ctx.analysis_memo.proofs.proven.count());
+    try std.testing.expectEqual(@as(usize, 36), ctx.memos.?.analysis_memo.proofs.proven.count());
 
     try std.testing.expectEqual(@as(u64, 127), diagnostics.completion_memo_hits);
     try std.testing.expect(counting.allocations > allocations_before);
@@ -70108,8 +71773,8 @@ test "completion relation preserves recursive and shared DAG outcomes" {
         const produced = try graph.newNode(.{ .tuple = produced_siblings });
         try fixture.expectRelation(expected, request, produced);
         // Every recursive equation is settled together, including enclosing pairs.
-        try std.testing.expect(fixture.ctx.analysis_memo.proofs.proven.contains(.{ .completion = .{ .request = request, .produced = produced } }));
-        try std.testing.expect(fixture.ctx.analysis_memo.proofs.proven.contains(.{ .completion = .{ .request = request_tuple, .produced = produced_tuple } }));
+        try std.testing.expect(fixture.ctx.memos.?.analysis_memo.proofs.proven.contains(.{ .completion = .{ .request = request, .produced = produced } }));
+        try std.testing.expect(fixture.ctx.memos.?.analysis_memo.proofs.proven.contains(.{ .completion = .{ .request = request_tuple, .produced = produced_tuple } }));
         try std.testing.expect(fixture.diagnostics.completion_repeated_pairs > 0);
     }
 }
@@ -70153,13 +71818,14 @@ test "completion analysis retires facts across lazy expansion and tag reordering
     const request = try graph.importMonoIndependent(boxed);
     const produced = try graph.newNode(.{ .box = try graph.newNode(.{ .primitive = .i64 }) });
     const epoch = graph.structure_epoch;
-    try std.testing.expectEqual(.unchanged, try fixture.ctx.requestCompletionRelation(request, produced, &fixture.ctx.analysis_memo));
+    const memos = try fixture.ctx.ensureMemos();
+    try std.testing.expectEqual(.unchanged, try fixture.ctx.requestCompletionRelation(request, produced, &memos.analysis_memo));
     try std.testing.expect(graph.structure_epoch != epoch);
     // This traversal expanded leaves. Its outer answer cannot be published
     // as though the whole walk had observed the final epoch.
-    try std.testing.expect(!fixture.ctx.analysis_memo.proofs.proven.contains(.{ .completion = .{ .request = request, .produced = produced } }));
+    try std.testing.expect(!memos.analysis_memo.proofs.proven.contains(.{ .completion = .{ .request = request, .produced = produced } }));
     try fixture.expectRelation(.unchanged, request, produced);
-    try std.testing.expect(fixture.ctx.analysis_memo.proofs.proven.contains(.{ .completion = .{ .request = request, .produced = produced } }));
+    try std.testing.expect(memos.analysis_memo.proofs.proven.contains(.{ .completion = .{ .request = request, .produced = produced } }));
 
     const first = try fixture.name_store.internTagLabel("A");
     const last = try fixture.name_store.internTagLabel("Z");
@@ -70251,7 +71917,7 @@ test "completion analysis does not publish a recursive inhabitation assumption" 
     try std.testing.expect(try fixture.ctx.nodeIsProvenUninhabited(outer));
     // The empty sibling propagates through the back edge before either
     // recursive node becomes a reusable fact.
-    try std.testing.expectEqual(true, (fixture.ctx.analysis_memo.proofs.get(.{ .inhabitation = .{ .node = inner, .access = .inspectable_only } }).?.value != 0));
+    try std.testing.expectEqual(true, (fixture.ctx.memos.?.analysis_memo.proofs.get(.{ .inhabitation = .{ .node = inner, .access = .inspectable_only } }).?.value != 0));
     try fixture.expectUninhabited(inner, .inspectable_only, true);
 }
 
@@ -70283,8 +71949,10 @@ test "completion analysis scratch and partial memos survive every allocation fai
         failing.fail_index = failing.alloc_index + fail_offset;
         const result = Probe.run(&fixture.ctx, inhabited, request, produced) catch |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
-            try std.testing.expectEqual(@as(usize, 0), fixture.ctx.completion_scratch.pairs.items.len);
-            try std.testing.expectEqual(@as(usize, 0), fixture.ctx.completion_scratch.ops.items.len);
+            if (fixture.ctx.memos) |memos| {
+                try std.testing.expectEqual(@as(usize, 0), memos.completion_scratch.pairs.items.len);
+                try std.testing.expectEqual(@as(usize, 0), memos.completion_scratch.ops.items.len);
+            }
             failing.fail_index = std.math.maxInt(usize);
             try std.testing.expect(try Probe.run(&fixture.ctx, inhabited, request, produced));
             continue;
@@ -70453,8 +72121,9 @@ const TestLowering = struct {
     /// pool slot its memos return to is reserved here, so releasing it
     /// allocates nothing an allocation-failure sweep would see dropped.
     fn bodyContext(self: *TestLowering, graph: *InstGraph) Allocator.Error!BodyContext {
-        try self.builder.body_memo_pool.ensureUnusedCapacity(self.builder.allocator, 1);
-        return BodyContext.initBodyState(self.builder.allocator, &self.builder, &self.view_data, std.mem.zeroes(names.ProcTemplate), graph, &self.draft);
+        var ctx: BodyContext = undefined;
+        try BodyContext.initBodyStateInto(&ctx, self.builder.allocator, &self.builder, &self.view_data, std.mem.zeroes(names.ProcTemplate), graph, &self.draft, null);
+        return ctx;
     }
 };
 
@@ -71711,11 +73380,11 @@ const EqDeriver = struct {
     const forward = false;
 
     fn expansionStack(self: *BodyContext) *collections.DenseMap(Type.TypeId, void) {
-        return &self.equality_expansion_stack;
+        return &self.generated_helpers.?.equality_expansion_stack;
     }
 
     fn defCache(self: *BodyContext) *std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry) {
-        return &self.equality_defs;
+        return &self.generated_helpers.?.equality_defs;
     }
 
     fn defAddress(value_ty: Type.TypeId, result_ty: Type.TypeId) GeneratedHelperDefAddress {
@@ -71723,7 +73392,7 @@ const EqDeriver = struct {
     }
 
     fn fnType(self: *BodyContext, value_ty: Type.TypeId, result_ty: Type.TypeId) Allocator.Error!DraftTypeCell {
-        return try self.graphFunctionTypeCellFromMono(&.{ value_ty, value_ty }, result_ty);
+        return try self.functionTypeCellFromMono(&.{ value_ty, value_ty }, result_ty);
     }
 
     fn callArgs(operand: Operand) [2]DraftExprId {
@@ -71962,11 +73631,11 @@ const HashDeriver = struct {
     const forward = true;
 
     fn expansionStack(self: *BodyContext) *collections.DenseMap(Type.TypeId, void) {
-        return &self.hash_expansion_stack;
+        return &self.generated_helpers.?.hash_expansion_stack;
     }
 
     fn defCache(self: *BodyContext) *std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry) {
-        return &self.hash_defs;
+        return &self.generated_helpers.?.hash_defs;
     }
 
     fn defAddress(value_ty: Type.TypeId, result_ty: Type.TypeId) GeneratedHelperDefAddress {
@@ -72708,8 +74377,8 @@ fn dispatchPlanForRuntimeExpr(view: ModuleView, expr_id: CIR.Expr.Idx) static_di
 fn dispatchPlanIdForRuntimeExpr(view: ModuleView, expr_id: CIR.Expr.Idx) static_dispatch.StaticDispatchPlanId {
     const expr = checkedExpr(view, ExprSite.read(expr_id));
     const plan_id = switch (expr.data) {
-        .dispatch_call => |node| view.bodies.dispatchPlan(node) orelse Common.invariant("stored serialization dispatch expression had no dispatch plan"),
-        .type_dispatch_call => |node| view.bodies.dispatchPlan(node) orelse Common.invariant("stored serialization type dispatch expression had no dispatch plan"),
+        .dispatch_call => |node| view.resolved_ref_index.dispatchPlan(node) orelse Common.invariant("stored serialization dispatch expression had no dispatch plan"),
+        .type_dispatch_call => |node| view.resolved_ref_index.dispatchPlan(node) orelse Common.invariant("stored serialization type dispatch expression had no dispatch plan"),
         .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .method_eq, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => Common.invariant("stored serialization runtime function did not reference a dispatch expression"),
     };
     const plan_raw = @backingInt(plan_id);
@@ -72818,12 +74487,13 @@ const NodeUninhabitedScan = struct {
         const body = self.body;
         const root = body.graph.rootNode(node);
         body.graph.countDiagnostic("inhabitation_node_entries");
+        const analysis_memo = &body.memos.?.analysis_memo;
         const key: BodyContext.AnalysisKey = .{ .inhabitation = .{ .node = root, .access = self.backing_access } };
-        if (try body.analysis_memo.lookup(body, key)) |answer| {
+        if (try analysis_memo.lookup(body, key)) |answer| {
             body.graph.countDiagnostic("inhabitation_memo_hits");
             return .{ .value = answer != 0 };
         }
-        try body.analysis_memo.read(body, root);
+        try analysis_memo.read(body, root);
         body.graph.countDiagnostic("inhabitation_node_expansions");
         // An unread leaf is exactly its immutable finished type. This query
         // does not expand graph content or change the epoch.
@@ -72887,8 +74557,9 @@ const NodeUninhabitedScan = struct {
         const body = self.body;
         const root = body.graph.rootNode(node);
         const key: BodyContext.AnalysisKey = .{ .inhabitation = .{ .node = root, .access = self.backing_access } };
-        if (result) |answer| if (!body.analysis_memo.proofs.proven.contains(key)) {
-            try body.analysis_memo.entries.append(body.allocator, .{ .key = key, .value = @intFromBool(answer) });
+        const analysis_memo = &body.memos.?.analysis_memo;
+        if (result) |answer| if (!analysis_memo.proofs.proven.contains(key)) {
+            try analysis_memo.entries.append(body.allocator, .{ .key = key, .value = @intFromBool(answer) });
         };
     }
 };
@@ -74047,32 +75718,22 @@ test "body draft static data candidates use ordered commit ids" {
     const allocator = std.testing.allocator;
     var program = Ast.Program.init(allocator);
     defer program.deinit();
-    const graph = try InstGraph.create(allocator, &program.types, &program.names);
-    defer graph.destroy();
-    try graph.freezeRelations();
-    var sealer = GraphTypeFinals.init(graph);
-    defer sealer.deinit();
-    var committed_types = CommittedGraphTypes.shared(graph, &sealer);
-    var draft = BodyDraftStore.init(allocator);
-    defer draft.deinit();
-
     const draft_static: DraftStaticDataId = @fromBackingInt(@intCast(@as(u32, @intCast(0))));
     const draft_runtime: DraftExprId = @fromBackingInt(@intCast(@as(u32, @intCast(0))));
     const committed_static: Common.StaticDataId = @fromBackingInt(@intCast(@as(u32, @intCast(17))));
-    var comptime_roots = collections.DenseMap(DraftComptimeValueRootId, Common.ComptimeValueRootId).init(allocator);
-    defer comptime_roots.deinit();
-    const sealed = try draft.sealCoreExprData(
-        &program,
-        BodyDraftStore.finalIdOffsets(&program),
-        &committed_types,
+    const ids = BodyDraftStore.finalIdOffsets(&program);
+    var tape = BodyRowCopy.Tape{ .items = &.{} };
+    const sealed = BodyDraftStore.copyExprData(
+        &ids,
         &.{committed_static},
-        &comptime_roots,
         .{ .static_data_candidate = .{
             .storage = .{ .string_backing = 23 },
             .static_data = draft_static,
             .value = .{ .runtime = draft_runtime },
         } },
+        &tape,
     );
+    tape.finish();
     if (sealed != .static_data_candidate) return error.TestExpectedEqual;
     try std.testing.expectEqual(committed_static, sealed.static_data_candidate.static_data);
     try std.testing.expectEqual(@as(u64, 23), sealed.static_data_candidate.storage.string_backing);
@@ -74812,9 +76473,7 @@ test "body draft block statement spans use the retained compaction map" {
         .core_id_mode = .{ .remapped = &maps },
     };
 
-    var draft = BodyDraftStore.init(std.testing.allocator);
-    defer draft.deinit();
-    const sealed = draft.stmtSpan(ids, .{ .start = 1, .len = 2 });
+    const sealed = ids.stmtSpan(.{ .start = 1, .len = 2 });
     try std.testing.expectEqual(@as(u32, 40), sealed.start);
     try std.testing.expectEqual(@as(u32, 2), sealed.len);
 }
@@ -75829,13 +77488,14 @@ test "issue 12616 recursive completion and inhabitation survive interleaving and
     const other_b = try graph.newNode(.{ .box = scalar });
     const live_before = allocations.allocated_bytes - allocations.freed_bytes;
     const allocations_before = allocations.allocations;
-    try std.testing.expectEqual(.mismatch, try fixture.ctx.requestCompletionRelation(request, produced, &fixture.ctx.analysis_memo));
-    try std.testing.expectEqual(.unchanged, try fixture.ctx.requestCompletionRelation(other_a, other_b, &fixture.ctx.analysis_memo));
+    const memos = try fixture.ctx.ensureMemos();
+    try std.testing.expectEqual(.mismatch, try fixture.ctx.requestCompletionRelation(request, produced, &memos.analysis_memo));
+    try std.testing.expectEqual(.unchanged, try fixture.ctx.requestCompletionRelation(other_a, other_b, &memos.analysis_memo));
     const initial = fixture.diagnostics;
-    const bytes = fixture.ctx.analysis_memo.proofs.retainedPayloadBytes();
+    const bytes = memos.analysis_memo.proofs.retainedPayloadBytes();
     const allocated = allocations.allocations;
     const total_allocated_bytes = allocations.allocated_bytes;
-    std.debug.print("12616 monotype: pairs={d} inhabitation_nodes={d} facts={d} payload_bytes={d} query_owned_bytes={d} query_allocations={d}; 512 A/B repetitions allocate and expand nothing\n", .{ initial.completion_pair_expansions, initial.inhabitation_node_expansions, fixture.ctx.analysis_memo.proofs.proven.count(), bytes, allocations.allocated_bytes - allocations.freed_bytes - live_before, allocated - allocations_before });
+    std.debug.print("12616 monotype: pairs={d} inhabitation_nodes={d} facts={d} payload_bytes={d} query_owned_bytes={d} query_allocations={d}; 512 A/B repetitions allocate and expand nothing\n", .{ initial.completion_pair_expansions, initial.inhabitation_node_expansions, memos.analysis_memo.proofs.proven.count(), bytes, allocations.allocated_bytes - allocations.freed_bytes - live_before, allocated - allocations_before });
     for (0..512) |_| {
         try std.testing.expect(!try fixture.ctx.resultCompletesRequest(request, produced));
         try std.testing.expect(!try fixture.ctx.resultCompletesRequest(other_a, other_b));
@@ -75843,7 +77503,7 @@ test "issue 12616 recursive completion and inhabitation survive interleaving and
     }
     try std.testing.expectEqual(initial.completion_pair_expansions, fixture.diagnostics.completion_pair_expansions);
     try std.testing.expectEqual(initial.inhabitation_node_expansions, fixture.diagnostics.inhabitation_node_expansions);
-    try std.testing.expectEqual(bytes, fixture.ctx.analysis_memo.proofs.retainedPayloadBytes());
+    try std.testing.expectEqual(bytes, memos.analysis_memo.proofs.retainedPayloadBytes());
     try std.testing.expectEqual(allocated, allocations.allocations);
     try std.testing.expectEqual(total_allocated_bytes, allocations.allocated_bytes);
     const unrelated = try graph.newNode(.{ .unresolved = InstVariable.placeholder() });
@@ -75870,7 +77530,7 @@ test "issue 12616 deep completion and emptiness are iterative" {
     }
     try fixture.expectRelation(.unchanged, request, produced);
     try fixture.expectUninhabited(request, .inspectable_only, false);
-    try std.testing.expectEqual(@as(usize, 0), fixture.ctx.completion_scratch.pairs.items.len);
+    if (fixture.ctx.memos) |memos| try std.testing.expectEqual(@as(usize, 0), memos.completion_scratch.pairs.items.len);
 }
 
 test "issue 12616 aliased inhabitation children publish one canonical fact" {
@@ -75883,7 +77543,7 @@ test "issue 12616 aliased inhabitation children publish one canonical fact" {
     try graph.unify(alias, empty);
     const tuple = try graph.newNode(.{ .tuple = try graph.arena().dupe(NodeId, &.{ empty, alias }) });
     try std.testing.expect(try fixture.ctx.nodeIsProvenUninhabited(tuple));
-    try std.testing.expectEqual(@as(usize, 2), fixture.ctx.analysis_memo.proofs.proven.count());
+    try std.testing.expectEqual(@as(usize, 2), fixture.ctx.memos.?.analysis_memo.proofs.proven.count());
     try std.testing.expect(try fixture.ctx.nodeIsProvenUninhabited(alias));
 }
 
@@ -76017,4 +77677,71 @@ test "module identity index retains first current view and rejects absent owners
     try std.testing.expect(builder.moduleForIdentityHash(&@as([32]u8, @splat(2))).? == &views[1]);
     try std.testing.expect(builder.moduleForIdentityHash(&@as([32]u8, @splat(3))).? == &views[3]);
     try std.testing.expect(builder.moduleForIdentityHash(&@as([32]u8, @splat(4))) == null);
+}
+
+test "local proc method index filters own binders and preserves anchor order" {
+    const allocator = std.testing.allocator;
+    var registry: static_dispatch.MethodRegistry = .{};
+    defer registry.entries.deinit(allocator);
+
+    var empty_index = try LocalProcMethodIndex.build(allocator, &registry, 7);
+    defer empty_index.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), empty_index.by_anchor.len);
+    try std.testing.expectEqual(@as(usize, 0), empty_index.own_binders.len);
+    try std.testing.expectEqual(@as(usize, 0), empty_index.forAnchor(@fromBackingInt(@as(u32, 10))).len);
+    try std.testing.expect(!empty_index.hasOwnBinder(@fromBackingInt(@as(u32, 1))));
+
+    const anchor_a: CIR.Statement.Idx = @fromBackingInt(@as(u32, 20));
+    const anchor_b: CIR.Statement.Idx = @fromBackingInt(@as(u32, 5));
+    const binder_1: BinderId = @fromBackingInt(@as(u32, 30));
+    const binder_2: BinderId = @fromBackingInt(@as(u32, 10));
+    const binder_other_mod: BinderId = @fromBackingInt(@as(u32, 40));
+
+    const dummy_key: static_dispatch.MethodKey = undefined;
+    _ = try registry.entries.append(allocator, .{ .key = dummy_key, .target = null });
+    _ = try registry.entries.append(allocator, .{
+        .key = dummy_key,
+        .target = .{
+            .module_idx = 7,
+            .def_idx = @fromBackingInt(@as(u32, 0)),
+            .kind = .{ .local_proc = .{ .binder = binder_1, .expr = @fromBackingInt(@as(u32, 101)), .context_anchor = anchor_a } },
+            .callable_ty = @fromBackingInt(@as(u32, 0)),
+        },
+    });
+    _ = try registry.entries.append(allocator, .{
+        .key = dummy_key,
+        .target = .{
+            .module_idx = 9,
+            .def_idx = @fromBackingInt(@as(u32, 1)),
+            .kind = .{ .local_proc = .{ .binder = binder_other_mod, .expr = @fromBackingInt(@as(u32, 102)), .context_anchor = anchor_b } },
+            .callable_ty = @fromBackingInt(@as(u32, 0)),
+        },
+    });
+    _ = try registry.entries.append(allocator, .{
+        .key = dummy_key,
+        .target = .{
+            .module_idx = 7,
+            .def_idx = @fromBackingInt(@as(u32, 2)),
+            .kind = .{ .local_proc = .{ .binder = binder_2, .expr = @fromBackingInt(@as(u32, 103)), .context_anchor = anchor_a } },
+            .callable_ty = @fromBackingInt(@as(u32, 0)),
+        },
+    });
+
+    var index = try LocalProcMethodIndex.build(allocator, &registry, 7);
+    defer index.deinit(allocator);
+
+    const hits_a = index.forAnchor(anchor_a);
+    try std.testing.expectEqual(@as(usize, 2), hits_a.len);
+    try std.testing.expectEqual(binder_1, hits_a[0].binder);
+    try std.testing.expectEqual(binder_2, hits_a[1].binder);
+
+    const hits_b = index.forAnchor(anchor_b);
+    try std.testing.expectEqual(@as(usize, 1), hits_b.len);
+    try std.testing.expectEqual(binder_other_mod, hits_b[0].binder);
+    try std.testing.expectEqual(@as(usize, 0), index.forAnchor(@fromBackingInt(@as(u32, 99))).len);
+
+    try std.testing.expect(index.hasOwnBinder(binder_1));
+    try std.testing.expect(index.hasOwnBinder(binder_2));
+    try std.testing.expect(!index.hasOwnBinder(binder_other_mod));
+    try std.testing.expect(!index.hasOwnBinder(@fromBackingInt(@as(u32, 999))));
 }

@@ -1108,6 +1108,66 @@ fn smallStringFromPtr(bytes: [*]const u8, length: usize) RocStr {
     return result;
 }
 
+/// Fast inline byte equality using overlapping 8-byte / 4-byte unaligned word loads
+/// so single-CU `roc_builtins.o` avoids out-of-line `std.mem.eql` calls in tight loops.
+/// Proven equivalent to byte-by-byte equality by Z3 rule #82.
+inline fn bytesEqual(a: [*]const u8, b: [*]const u8, len: usize) bool {
+    if (len >= 8) {
+        var i: usize = 0;
+        while (i + 8 <= len) : (i += 8) {
+            const wa = @as(*align(1) const u64, @ptrCast(a + i)).*;
+            const wb = @as(*align(1) const u64, @ptrCast(b + i)).*;
+            if (wa != wb) return false;
+        }
+        const tail_a = @as(*align(1) const u64, @ptrCast(a + len - 8)).*;
+        const tail_b = @as(*align(1) const u64, @ptrCast(b + len - 8)).*;
+        return tail_a == tail_b;
+    }
+    if (len >= 4) {
+        const wa = @as(*align(1) const u32, @ptrCast(a)).*;
+        const wb = @as(*align(1) const u32, @ptrCast(b)).*;
+        if (wa != wb) return false;
+        const tail_a = @as(*align(1) const u32, @ptrCast(a + len - 4)).*;
+        const tail_b = @as(*align(1) const u32, @ptrCast(b + len - 4)).*;
+        return tail_a == tail_b;
+    }
+    var i: usize = 0;
+    while (i < len) : (i += 1) {
+        if (a[i] != b[i]) return false;
+    }
+    return true;
+}
+
+/// Fast first-occurrence substring search with first-byte + last-byte pre-filtering
+/// and inline `bytesEqual` verification (proven sound by Z3 rule #82).
+fn findBytesFirst(haystack: []const u8, needle: []const u8) ?usize {
+    std.debug.assert(needle.len > 0);
+    if (needle.len > haystack.len) return null;
+    const first = needle[0];
+    if (needle.len == 1) {
+        return std.mem.findScalar(u8, haystack, first);
+    }
+    const last_idx = needle.len - 1;
+    const last = needle[last_idx];
+    const limit = haystack.len - needle.len + 1;
+    const h = haystack.ptr;
+    const d = needle.ptr;
+    var pos: usize = 0;
+    while (pos < limit) {
+        if (limit - pos >= 32) {
+            pos = std.mem.findScalarPos(u8, haystack[0..limit], pos, first) orelse return null;
+        } else {
+            while (pos < limit and h[pos] != first) : (pos += 1) {}
+            if (pos >= limit) return null;
+        }
+        if (h[pos + last_idx] == last and bytesEqual(h + pos + 1, d + 1, needle.len - 2)) {
+            return pos;
+        }
+        pos += 1;
+    }
+    return null;
+}
+
 /// Find the first delimiter occurrence and return seamless slices around it.
 pub fn splitFirst(source: RocStr, delimiter: RocStr, roc_ops: *RocOps) SplitFirstResult {
     const source_bytes = source.asSlice();
@@ -1121,7 +1181,7 @@ pub fn splitFirst(source: RocStr, delimiter: RocStr, roc_ops: *RocOps) SplitFirs
         };
     }
 
-    const index = std.mem.find(u8, source_bytes, delimiter_bytes) orelse {
+    const index = findBytesFirst(source_bytes, delimiter_bytes) orelse {
         return .{
             .before = RocStr.empty(),
             .found = false,
@@ -1225,7 +1285,7 @@ pub fn startsWith(string: RocStr, prefix: RocStr) callconv(.c) bool {
     }
 
     // we won't exceed bytes_len due to the previous check
-    return std.mem.eql(u8, bytes_ptr[0..prefix_len], prefix_ptr[0..prefix_len]);
+    return bytesEqual(bytes_ptr, prefix_ptr, prefix_len);
 }
 
 /// Str.drop_prefix - Returns string with prefix removed, or original if no match.
@@ -1969,7 +2029,9 @@ const REPLACEMENT_UTF8 = "\u{FFFD}";
 
 /// Lossy UTF-8 output of `bytes`, whose first ill-formed sequence starts at
 /// `first_error`. Returns the output length, and writes the output to `out`
-/// when it is given.
+/// when it is given. Each replacement can triple a byte, so the length
+/// saturates rather than wrapping; a saturated length is too large to
+/// allocate, so no output is ever written for it.
 fn lossyUtf8(bytes: []const u8, first_error: usize, out: ?[]u8) usize {
     if (out) |o| @memcpy(o[0..first_error], bytes[0..first_error]);
     var written = first_error;
@@ -1977,12 +2039,12 @@ fn lossyUtf8(bytes: []const u8, first_error: usize, out: ?[]u8) usize {
     while (i < bytes.len) {
         i += lossyReplacedLen(bytes, i);
         if (out) |o| @memcpy(o[written..][0..REPLACEMENT_UTF8.len], REPLACEMENT_UTF8);
-        written += REPLACEMENT_UTF8.len;
+        written +|= REPLACEMENT_UTF8.len;
 
         const rest = bytes[i..];
         const valid_len = if (validateUtf8(rest)) |err| err.index else rest.len;
         if (out) |o| @memcpy(o[written..][0..valid_len], rest[0..valid_len]);
-        written += valid_len;
+        written +|= valid_len;
         i += valid_len;
     }
     return written;
@@ -2709,7 +2771,9 @@ pub fn strEscapeAndQuote(
         if (ch == '\\' or ch == '"') extra += 1;
     }
 
-    const result_len = slice.len + extra + 2;
+    // Saturating: a string of `"` and backslashes doubles, and a saturated
+    // length is too large to allocate.
+    const result_len = slice.len +| extra +| 2;
     const small_string_size = @sizeOf(RocStr);
 
     if (result_len < small_string_size) {

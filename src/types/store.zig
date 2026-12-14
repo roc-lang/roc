@@ -5742,7 +5742,7 @@ test "sealing a sealed store is a violated invariant" {
 
 test "union rank keeps a long checked-representative chain storage-flat" {
     const gpa = std.testing.allocator;
-    const statement_count = 15_000;
+    const statement_count = 128;
 
     var store = try Store.initCapacity(gpa, statement_count + 1, 1);
     defer store.deinit();

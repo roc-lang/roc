@@ -1,0 +1,1 @@
+fib = |n| if n <=!1 n else fib(n - d) + fib(n - 2)

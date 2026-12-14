@@ -27,6 +27,11 @@ pub const BoxReuse = @import("box_reuse.zig");
 pub const ReturnSlot = @import("return_slot.zig");
 /// Internal append-into-string variants before ARC.
 pub const StrAppend = @import("str_append.zig");
+/// 128-bit division by constants and Dec multiplication by literals lowered
+/// to multiplies and shifts before ARC.
+pub const ConstantOperands = @import("constant_operands.zig");
+/// The multiply-and-shift plan for dividing by a constant.
+pub const DivisionByConstant = @import("division_by_constant.zig");
 /// Shared proc-body cloning and rewrite-soundness helpers before ARC.
 pub const BodyClone = @import("body_clone.zig");
 /// Exact procedure-local stack lifetimes, shared by the native and LLVM
@@ -44,6 +49,8 @@ pub const RangeProve = @import("range_prove.zig");
 pub const BranchExpectation = @import("branch_expectation.zig");
 /// Switch branch pruning from explicit possible-tag analysis.
 pub const TagReachability = @import("tag_reachability.zig");
+/// Pre-ARC scoped GVN, beta-reduction, switch folding, and dead-code cleanup.
+pub const ScopedGvn = @import("scoped_gvn.zig");
 /// Exact bottom-up `PureTotal` procedure summary before ARC.
 pub const PureTotal = @import("pure_total.zig");
 /// Exact single-arm `PureTotal` sinking before ARC.
@@ -179,6 +186,8 @@ test "lir tests" {
     std.testing.refAllDecls(BoxReuse);
     std.testing.refAllDecls(ReturnSlot);
     std.testing.refAllDecls(StrAppend);
+    std.testing.refAllDecls(ConstantOperands);
+    std.testing.refAllDecls(DivisionByConstant);
     std.testing.refAllDecls(BodyClone);
     std.testing.refAllDecls(StackPlan);
     std.testing.refAllDecls(PruneJoinParams);
@@ -186,6 +195,7 @@ test "lir tests" {
     std.testing.refAllDecls(ComptimeValueGuards);
     std.testing.refAllDecls(RangeProve);
     std.testing.refAllDecls(TagReachability);
+    std.testing.refAllDecls(ScopedGvn);
     std.testing.refAllDecls(PureTotal);
     std.testing.refAllDecls(SinkPure);
     std.testing.refAllDecls(CheckedArithmetic);

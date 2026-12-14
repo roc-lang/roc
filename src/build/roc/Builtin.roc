@@ -329,8 +329,122 @@ Builtin :: [].{
 			invalid_json : {} -> [InvalidJson(Str)]
 			invalid_json = |{}| InvalidJson("Invalid JSON")
 
-			parse_json_bool : Str -> Try({ value : Bool, rest : JsonState }, [InvalidJson(Str)])
-			parse_json_bool = |raw| {
+			## The error for a value of the wrong kind at the start of raw, such as
+			## an object where a list was expected. Only the error path calls this.
+			## A malformed value at raw gets its syntax error instead, so a message
+			## never names the kind of a value that is not well-formed JSON.
+			wrong_kind : JsonEncoding, Str, Str -> [InvalidJson(Str)]
+			wrong_kind = |encoding, expected, raw|
+				match Json.json_value_kind(encoding, raw) {
+					Ok(found) => InvalidJson("Expected ${expected}, but found ${Json.json_kind_description(found)}")
+					Err(err) => err
+				}
+
+			## Like wrong_kind, for a numeric type. A well-formed number that the
+			## type cannot hold (out of range, or fractional for an integer type)
+			## is named along with the type.
+			wrong_number : JsonEncoding, Str, Str -> [InvalidJson(Str)]
+			wrong_number = |encoding, type_name, raw|
+				match Json.json_value_kind(encoding, raw) {
+					Ok(Number(token)) => InvalidJson("Expected ${type_name}, but found the number ${token}")
+					Ok(found) => InvalidJson("Expected a number, but found ${Json.json_kind_description(found)}")
+					Err(err) => err
+				}
+
+			## The kind of the well-formed JSON value at the start of raw, or the
+			## syntax error that makes it malformed.
+			json_value_kind : JsonEncoding, Str -> Try([String, Number(Str), Boolean, Null, List, Object], [InvalidJson(Str)])
+			json_value_kind = |encoding, raw| {
+				trimmed = json_trim_start(raw)
+				_ = Json.skip_json_value(encoding, JsonState.Input(trimmed))?
+
+				if Str.starts_with(trimmed, "\"") {
+					Ok(String)
+				} else if Str.starts_with(trimmed, "{") {
+					Ok(Object)
+				} else if Str.starts_with(trimmed, "[") {
+					Ok(List)
+				} else {
+					# skip_json_value accepted a scalar, so splitting it succeeds
+					scalar_parts = Json.split_json_scalar_tail(trimmed)?
+					scalar = scalar_parts.value
+
+					if Str.is_eq(scalar, "null") {
+						Ok(Null)
+					} else if Str.is_eq(scalar, "true") or Str.is_eq(scalar, "false") {
+						Ok(Boolean)
+					} else {
+						Ok(Number(scalar))
+					}
+				}
+			}
+
+			json_kind_description : [String, Number(Str), Boolean, Null, List, Object] -> Str
+			json_kind_description = |kind|
+				match kind {
+					String => "a string"
+					Number(_) => "a number"
+					Boolean => "a boolean"
+					Null => "null"
+					List => "a list"
+					Object => "an object"
+				}
+
+			## The error for a JSON array whose item count differs from a
+			## fixed arity. raw starts at the first item not read yet (or at the
+			## closing bracket), and read items have been read before it. Only the
+			## error path calls this; it counts the remaining items, so a
+			## malformed array gets its syntax error instead.
+			wrong_item_count : JsonEncoding, U64, U64, Str -> [InvalidJson(Str)]
+			wrong_item_count = |encoding, expected, read, raw| {
+				var $remaining = json_trim_start(raw)
+				var $count = read
+
+				if !Str.starts_with($remaining, "]") {
+					while True {
+						match Json.skip_json_value(encoding, JsonState.Input($remaining)) {
+							Ok(Input(after_item)) => {
+								$count = $count + 1
+								after_item_trimmed = json_trim_start(after_item)
+
+								if Str.starts_with(after_item_trimmed, "]") {
+									break
+								}
+
+								if !Str.starts_with(after_item_trimmed, ",") {
+									return Json.invalid_json({})
+								}
+
+								after_comma = json_trim_start(Str.drop_prefix(after_item_trimmed, ","))
+
+								if Str.starts_with(after_comma, "]") {
+									if JsonEncoding.allows_trailing_commas(encoding) {
+										break
+									} else {
+										return Json.invalid_json({})
+									}
+								}
+
+								$remaining = after_comma
+							}
+							Err(err) => return err
+						}
+					}
+				}
+
+				InvalidJson("Expected a list of ${Json.json_item_count(expected)}, but found a list of ${Json.json_item_count($count)}")
+			}
+
+			json_item_count : U64 -> Str
+			json_item_count = |count|
+				if count == 1 {
+					"1 item"
+				} else {
+					"${count.to_str()} items"
+				}
+
+			parse_json_bool : JsonEncoding, Str -> Try({ value : Bool, rest : JsonState }, [InvalidJson(Str)])
+			parse_json_bool = |encoding, raw| {
 				trimmed = json_trim_start(raw)
 				parts = Json.split_json_scalar_tail(trimmed)?
 
@@ -339,32 +453,32 @@ Builtin :: [].{
 				} else if Str.is_eq(parts.value, "false") {
 					Ok({ value: False, rest: JsonState.Input(json_trim_start(parts.after)) })
 				} else {
-					Err(Json.invalid_json({}))
+					Err(Json.wrong_kind(encoding, "a boolean", trimmed))
 				}
 			}
 
-			parse_json_null : Str -> Try(JsonState, [InvalidJson(Str)])
-			parse_json_null = |raw| {
+			parse_json_null : JsonEncoding, Str -> Try(JsonState, [InvalidJson(Str)])
+			parse_json_null = |encoding, raw| {
 				trimmed = json_trim_start(raw)
 				parts = Json.split_json_scalar_tail(trimmed)?
 
 				if Str.is_eq(parts.value, "null") {
 					Ok(JsonState.Input(json_trim_start(parts.after)))
 				} else {
-					Err(Json.invalid_json({}))
+					Err(Json.wrong_kind(encoding, "null", trimmed))
 				}
 			}
 
 			## A JSON array never declares its item count up front, so list
 			## parsing always runs in Uncounted mode.
-			parse_list_start_from_json : Str -> Try([Counted({ len : U64, rest : JsonState }), Uncounted(JsonState)], [InvalidJson(Str)])
-			parse_list_start_from_json = |raw| {
+			parse_list_start_from_json : JsonEncoding, Str -> Try([Counted({ len : U64, rest : JsonState }), Uncounted(JsonState)], [InvalidJson(Str)])
+			parse_list_start_from_json = |encoding, raw| {
 				trimmed = json_trim_start(raw)
 
 				if Str.starts_with(trimmed, "[") {
 					Ok(Uncounted(JsonState.Input(json_trim_start(Str.drop_prefix(trimmed, "[")))))
 				} else {
-					Err(Json.invalid_json({}))
+					Err(Json.wrong_kind(encoding, "a list", trimmed))
 				}
 			}
 
@@ -405,12 +519,12 @@ Builtin :: [].{
 			## JSON writes tuples as arrays. Because the arity is known, a
 			## mismatch is detected here rather than by the driver, so the error
 			## can point at the item position that actually disagreed.
-			parse_tuple_start_from_json : Str, U64 -> Try(JsonState, [InvalidJson(Str)])
-			parse_tuple_start_from_json = |raw, len| {
+			parse_tuple_start_from_json : JsonEncoding, Str, U64 -> Try(JsonState, [InvalidJson(Str)])
+			parse_tuple_start_from_json = |encoding, raw, len| {
 				trimmed = json_trim_start(raw)
 
 				if !Str.starts_with(trimmed, "[") {
-					return Err(Json.invalid_json({}))
+					return Err(Json.wrong_kind(encoding, "a list", trimmed))
 				}
 
 				after_open = json_trim_start(Str.drop_prefix(trimmed, "["))
@@ -419,20 +533,26 @@ Builtin :: [].{
 					if Str.starts_with(after_open, "]") {
 						Ok(JsonState.Input(json_trim_start(Str.drop_prefix(after_open, "]"))))
 					} else {
-						Err(Json.invalid_json({}))
+						Err(Json.wrong_item_count(encoding, 0, 0, after_open))
 					}
 				} else if Str.starts_with(after_open, "]") {
-					Err(Json.invalid_json({}))
+					Err(Json.wrong_item_count(encoding, len, 0, after_open))
 				} else {
 					Ok(JsonState.Input(after_open))
 				}
 			}
 
-			parse_tuple_next_from_json : Str -> Try(JsonState, [InvalidJson(Str)])
-			parse_tuple_next_from_json = |raw| {
+			## index is the zero-based index of the item about to be read, so
+			## index items have been read before raw.
+			parse_tuple_next_from_json : JsonEncoding, Str, U64, U64 -> Try(JsonState, [InvalidJson(Str)])
+			parse_tuple_next_from_json = |encoding, raw, index, len| {
 				trimmed = json_trim_start(raw)
 
 				if !Str.starts_with(trimmed, ",") {
+					if Str.starts_with(trimmed, "]") {
+						return Err(Json.wrong_item_count(encoding, len, index, trimmed))
+					}
+
 					return Err(Json.invalid_json({}))
 				}
 
@@ -451,12 +571,18 @@ Builtin :: [].{
 					return Ok(JsonState.Input(json_trim_start(Str.drop_prefix(trimmed, "]"))))
 				}
 
-				if Str.starts_with(trimmed, ",") and JsonEncoding.allows_trailing_commas(encoding) {
+				if Str.starts_with(trimmed, ",") {
 					after_comma = json_trim_start(Str.drop_prefix(trimmed, ","))
 
 					if Str.starts_with(after_comma, "]") {
-						return Ok(JsonState.Input(json_trim_start(Str.drop_prefix(after_comma, "]"))))
+						if JsonEncoding.allows_trailing_commas(encoding) {
+							return Ok(JsonState.Input(json_trim_start(Str.drop_prefix(after_comma, "]"))))
+						}
+
+						return Err(Json.invalid_json({}))
 					}
+
+					return Err(Json.wrong_item_count(encoding, len, len, after_comma))
 				}
 
 				Err(Json.invalid_json({}))
@@ -467,20 +593,20 @@ Builtin :: [].{
 			## JSON literal and must end at a JSON scalar delimiter or at the end of input.
 			## Every Roc-only continuation (`_`, radix prefixes, `+`, `inf`, int exponents)
 			## is therefore consumed into the token and rejected by `is_json_literal`.
-			parse_json_number_prefix : Str, (Str -> { err : U8, rest : Str, value : a }), (Str -> Bool) -> Try({ value : a, rest : JsonState }, [InvalidJson(Str)])
-			parse_json_number_prefix = |raw, parse_prefix, is_json_literal| {
+			parse_json_number_prefix : JsonEncoding, Str, Str, (Str -> { err : U8, rest : Str, value : a }), (Str -> Bool) -> Try({ value : a, rest : JsonState }, [InvalidJson(Str)])
+			parse_json_number_prefix = |encoding, type_name, raw, parse_prefix, is_json_literal| {
 				trimmed = json_trim_start(raw)
 				parsed = parse_prefix(trimmed)
 
 				if parsed.err != 0 {
-					return Err(Json.invalid_json({}))
+					return Err(Json.wrong_number(encoding, type_name, trimmed))
 				}
 
 				rest_len = Str.count_utf8_bytes(parsed.rest)
 				ends_scalar = rest_len == 0 or is_json_scalar_delimiter(str_get_utf8_byte_unsafe(parsed.rest, 0))
 
 				if !ends_scalar {
-					return Err(Json.invalid_json({}))
+					return Err(Json.wrong_number(encoding, type_name, trimmed))
 				}
 
 				token = match Str.drop_last_bytes(trimmed, rest_len) {
@@ -493,22 +619,22 @@ Builtin :: [].{
 				if is_json_literal(token) {
 					Ok({ value: parsed.value, rest: JsonState.Input(json_trim_start(parsed.rest)) })
 				} else {
-					Err(Json.invalid_json({}))
+					Err(Json.wrong_number(encoding, type_name, trimmed))
 				}
 			}
 
-			parse_json_number : Str, (Str -> Try(a, [BadNumStr])) -> Try({ value : a, rest : JsonState }, [InvalidJson(Str)])
-			parse_json_number = |raw, parse_num| {
+			parse_json_number : JsonEncoding, Str, Str, (Str -> Try(a, [BadNumStr])) -> Try({ value : a, rest : JsonState }, [InvalidJson(Str)])
+			parse_json_number = |encoding, type_name, raw, parse_num| {
 				trimmed = json_trim_start(raw)
 				parts = Json.split_json_scalar_tail(trimmed)?
 
 				if Json.is_json_number(parts.value) {
 					match parse_num(parts.value) {
 						Ok(value) => Ok({ value, rest: JsonState.Input(json_trim_start(parts.after)) })
-						Err(_) => Err(Json.invalid_json({}))
+						Err(_) => Err(Json.wrong_number(encoding, type_name, trimmed))
 					}
 				} else {
-					Err(Json.invalid_json({}))
+					Err(Json.wrong_number(encoding, type_name, trimmed))
 				}
 			}
 
@@ -836,14 +962,14 @@ Builtin :: [].{
 					value + 87
 				}
 
-			parse_record_start_from_json : Str -> Try([Counted({ len : U64, rest : JsonState }), Uncounted(JsonState)], [InvalidJson(Str)])
-			parse_record_start_from_json = |raw| {
+			parse_record_start_from_json : JsonEncoding, Str -> Try([Counted({ len : U64, rest : JsonState }), Uncounted(JsonState)], [InvalidJson(Str)])
+			parse_record_start_from_json = |encoding, raw| {
 				trimmed = json_trim_start(raw)
 
 				if Str.starts_with(trimmed, "{") {
 					Ok(Uncounted(JsonState.Input(json_trim_start(Str.drop_prefix(trimmed, "{")))))
 				} else {
-					Err(Json.invalid_json({}))
+					Err(Json.wrong_kind(encoding, "an object", trimmed))
 				}
 			}
 
@@ -1100,7 +1226,7 @@ Builtin :: [].{
 				}
 
 				if !Str.starts_with(remaining, "{") {
-					return Err(Json.invalid_json({}))
+					return Err(Json.wrong_kind(encoding, "a string or an object", remaining))
 				}
 
 				after_open = json_trim_start(Str.drop_prefix(remaining, "{"))
@@ -1510,7 +1636,7 @@ Builtin :: [].{
 				}
 
 			parse_str : JsonEncoding, JsonState -> Try({ value : Str, rest : JsonState }, [InvalidJson(Str)])
-			parse_str = |_, state|
+			parse_str = |encoding, state|
 				match state {
 					Input(raw) => {
 						trimmed = json_trim_start(raw)
@@ -1519,105 +1645,105 @@ Builtin :: [].{
 							rest = json_trim_start(string_parts.after)
 							Ok({ value: string_parts.value, rest: JsonState.Input(rest) })
 						} else {
-							Err(Json.invalid_json({}))
+							Err(Json.wrong_kind(encoding, "a string", trimmed))
 						}
 					}
 				}
 
 			parse_bool : JsonEncoding, JsonState -> Try({ value : Bool, rest : JsonState }, [InvalidJson(Str)])
-			parse_bool = |_, state|
+			parse_bool = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_bool(raw)
+					Input(raw) => Json.parse_json_bool(encoding, raw)
 				}
 
 			parse_u8 : JsonEncoding, JsonState -> Try({ value : U8, rest : JsonState }, [InvalidJson(Str)])
-			parse_u8 = |_, state|
+			parse_u8 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, u8_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "a U8", raw, u8_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
 				}
 
 			parse_i8 : JsonEncoding, JsonState -> Try({ value : I8, rest : JsonState }, [InvalidJson(Str)])
-			parse_i8 = |_, state|
+			parse_i8 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, i8_from_str_prefix_raw, Json.is_json_signed_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "an I8", raw, i8_from_str_prefix_raw, Json.is_json_signed_int_literal)
 				}
 
 			parse_u16 : JsonEncoding, JsonState -> Try({ value : U16, rest : JsonState }, [InvalidJson(Str)])
-			parse_u16 = |_, state|
+			parse_u16 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, u16_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "a U16", raw, u16_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
 				}
 
 			parse_i16 : JsonEncoding, JsonState -> Try({ value : I16, rest : JsonState }, [InvalidJson(Str)])
-			parse_i16 = |_, state|
+			parse_i16 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, i16_from_str_prefix_raw, Json.is_json_signed_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "an I16", raw, i16_from_str_prefix_raw, Json.is_json_signed_int_literal)
 				}
 
 			parse_u32 : JsonEncoding, JsonState -> Try({ value : U32, rest : JsonState }, [InvalidJson(Str)])
-			parse_u32 = |_, state|
+			parse_u32 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, u32_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "a U32", raw, u32_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
 				}
 
 			parse_i32 : JsonEncoding, JsonState -> Try({ value : I32, rest : JsonState }, [InvalidJson(Str)])
-			parse_i32 = |_, state|
+			parse_i32 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, i32_from_str_prefix_raw, Json.is_json_signed_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "an I32", raw, i32_from_str_prefix_raw, Json.is_json_signed_int_literal)
 				}
 
 			parse_u64 : JsonEncoding, JsonState -> Try({ value : U64, rest : JsonState }, [InvalidJson(Str)])
-			parse_u64 = |_, state|
+			parse_u64 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, u64_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "a U64", raw, u64_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
 				}
 
 			parse_i64 : JsonEncoding, JsonState -> Try({ value : I64, rest : JsonState }, [InvalidJson(Str)])
-			parse_i64 = |_, state|
+			parse_i64 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, i64_from_str_prefix_raw, Json.is_json_signed_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "an I64", raw, i64_from_str_prefix_raw, Json.is_json_signed_int_literal)
 				}
 
 			parse_u128 : JsonEncoding, JsonState -> Try({ value : U128, rest : JsonState }, [InvalidJson(Str)])
-			parse_u128 = |_, state|
+			parse_u128 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, u128_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "a U128", raw, u128_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
 				}
 
 			parse_i128 : JsonEncoding, JsonState -> Try({ value : I128, rest : JsonState }, [InvalidJson(Str)])
-			parse_i128 = |_, state|
+			parse_i128 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, i128_from_str_prefix_raw, Json.is_json_signed_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "an I128", raw, i128_from_str_prefix_raw, Json.is_json_signed_int_literal)
 				}
 
 			parse_dec : JsonEncoding, JsonState -> Try({ value : Dec, rest : JsonState }, [InvalidJson(Str)])
-			parse_dec = |_, state|
+			parse_dec = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number(raw, Json.dec_from_json_number)
+					Input(raw) => Json.parse_json_number(encoding, "a Dec", raw, Json.dec_from_json_number)
 				}
 
 			parse_f32 : JsonEncoding, JsonState -> Try({ value : F32, rest : JsonState }, [InvalidJson(Str)])
-			parse_f32 = |_, state|
+			parse_f32 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, f32_from_str_prefix_raw, Json.is_json_number)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "an F32", raw, f32_from_str_prefix_raw, Json.is_json_number)
 				}
 
 			parse_f64 : JsonEncoding, JsonState -> Try({ value : F64, rest : JsonState }, [InvalidJson(Str)])
-			parse_f64 = |_, state|
+			parse_f64 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, f64_from_str_prefix_raw, Json.is_json_number)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "an F64", raw, f64_from_str_prefix_raw, Json.is_json_number)
 				}
 
 			parse_null : JsonEncoding, JsonState -> Try(JsonState, [InvalidJson(Str)])
-			parse_null = |_, state|
+			parse_null = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_null(raw)
+					Input(raw) => Json.parse_json_null(encoding, raw)
 				}
 
 			parse_list_start : JsonEncoding, JsonState -> Try([Counted({ len : U64, rest : JsonState }), Uncounted(JsonState)], [InvalidJson(Str)])
-			parse_list_start = |_, state|
+			parse_list_start = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_list_start_from_json(raw)
+					Input(raw) => Json.parse_list_start_from_json(encoding, raw)
 				}
 
 			parse_list_next : JsonEncoding, JsonState -> Try([Item(JsonState), Done(JsonState)], [InvalidJson(Str)])
@@ -1633,15 +1759,15 @@ Builtin :: [].{
 				}
 
 			parse_tuple_start : JsonEncoding, JsonState, U64 -> Try(JsonState, [InvalidJson(Str)])
-			parse_tuple_start = |_, state, len|
+			parse_tuple_start = |encoding, state, len|
 				match state {
-					Input(raw) => Json.parse_tuple_start_from_json(raw, len)
+					Input(raw) => Json.parse_tuple_start_from_json(encoding, raw, len)
 				}
 
 			parse_tuple_next : JsonEncoding, JsonState, U64, U64 -> Try(JsonState, [InvalidJson(Str)])
-			parse_tuple_next = |_, state, _, _|
+			parse_tuple_next = |encoding, state, index, len|
 				match state {
-					Input(raw) => Json.parse_tuple_next_from_json(raw)
+					Input(raw) => Json.parse_tuple_next_from_json(encoding, raw, index, len)
 				}
 
 			parse_tuple_end : JsonEncoding, JsonState, U64 -> Try(JsonState, [InvalidJson(Str)])
@@ -1654,9 +1780,9 @@ Builtin :: [].{
 			## parsing always runs in Uncounted mode: the driver learns the end
 			## of the record from parse_record_field or parse_record_after_field.
 			parse_record_start : JsonEncoding, JsonState -> Try([Counted({ len : U64, rest : JsonState }), Uncounted(JsonState)], [InvalidJson(Str)])
-			parse_record_start = |_, state|
+			parse_record_start = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_record_start_from_json(raw)
+					Input(raw) => Json.parse_record_start_from_json(encoding, raw)
 				}
 
 			parse_record_field : JsonEncoding,
@@ -1685,9 +1811,9 @@ Builtin :: [].{
 			## A JSON object never declares its entry count up front, so dict
 			## parsing always runs in Uncounted mode.
 			parse_dict_start : JsonEncoding, JsonState -> Try([Counted({ len : U64, rest : JsonState }), Uncounted(JsonState)], [InvalidJson(Str)])
-			parse_dict_start = |_, state|
+			parse_dict_start = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_record_start_from_json(raw)
+					Input(raw) => Json.parse_record_start_from_json(encoding, raw)
 				}
 
 			parse_dict_next : JsonEncoding, JsonState -> Try([Entry(JsonState), Done(JsonState)], [InvalidJson(Str)])
@@ -3284,7 +3410,7 @@ Builtin :: [].{
 		## expect Iter.fold([1.I64, 2].iter().concat([3, 4].iter()), [], |acc, item| acc.append(item)) == [1, 2, 3, 4]
 		## ```
 		concat : Iter(item), Iter(item) -> Iter(item)
-		concat = |first, second| {
+		concat = |first_iterator, second_iterator| {
 			make = |remaining_first, remaining_second|
 				iter_from_step(
 					match remaining_first.len_if_known {
@@ -3316,7 +3442,7 @@ Builtin :: [].{
 						},
 				)
 
-			make(first, second)
+			make(first_iterator, second_iterator)
 		}
 
 		## Returns an iterator that yields everything from the given iterator,
@@ -3361,6 +3487,23 @@ Builtin :: [].{
 
 		next : Iter(item) -> [One({ item : item, rest : Iter(item) }), Skip({ rest : Iter(item) }), Done]
 		next = |iterator| (iterator.step)()
+
+		## Returns the first item of an iterator, or `Err(IterWasEmpty)` if the
+		## iterator is empty.
+		## ```roc
+		## expect [3.I64, 1, 2].iter().first() == Ok(3)
+		##
+		## expect [1.I64, 2, 3, 4].iter().keep_if(|n| n > 2).first() == Ok(3)
+		##
+		## expect [7.I64].iter().drop_first(1).first() == Err(IterWasEmpty)
+		## ```
+		first : Iter(item) -> Try(item, [IterWasEmpty])
+		first = |iterator|
+			match Iter.next(iterator) {
+				Done => Err(IterWasEmpty)
+				One({ item, .. }) => Ok(item)
+				Skip({ rest }) => Iter.first(rest)
+			}
 
 		map : Iter(a), (a -> b) -> Iter(b)
 		map = |iterator, transform|
@@ -3422,6 +3565,58 @@ Builtin :: [].{
 					},
 			)
 
+		## Run the given function on each item of an iterator, and return an
+		## iterator of the values it wrapped in `Ok`. Items the function maps
+		## to `Err` are dropped. Use [Iter.keep_errs] to keep the `Err`
+		## values instead.
+		## ```roc
+		## expect [1.I64, 2, 3, 4].iter()
+		## 	   .keep_oks(|n| if n.is_even() Ok(n) else Err(n))
+		## 	   .collect() == [2, 4]
+		## ```
+		keep_oks : Iter(before), (before -> Try(after, _err)) -> Iter(after)
+		keep_oks = |iterator, transform|
+			iter_from_step(
+				Err(Unknown),
+				|| match Iter.next(iterator) {
+					Done => Done
+					Skip({ rest }) => Skip({ rest: Iter.keep_oks(rest, transform) })
+					One({ item, rest }) => match transform(item) {
+						Ok(after) => One({
+							item: after,
+							rest: Iter.keep_oks(rest, transform),
+						})
+						Err(_) => Skip({ rest: Iter.keep_oks(rest, transform) })
+					}
+				},
+			)
+
+		## Run the given function on each item of an iterator, and return an
+		## iterator of the values it wrapped in `Err`. Items the function maps
+		## to `Ok` are dropped. Use [Iter.keep_oks] to keep the `Ok`
+		## values instead.
+		## ```roc
+		## expect [1.I64, 2, 3, 4].iter()
+		## 	   .keep_errs(|n| if n.is_even() Ok(n) else Err(n))
+		## 	   .collect() == [1, 3]
+		## ```
+		keep_errs : Iter(before), (before -> Try(_ok, after)) -> Iter(after)
+		keep_errs = |iterator, transform|
+			iter_from_step(
+				Err(Unknown),
+				|| match Iter.next(iterator) {
+					Done => Done
+					Skip({ rest }) => Skip({ rest: Iter.keep_errs(rest, transform) })
+					One({ item, rest }) => match transform(item) {
+						Err(after) => One({
+							item: after,
+							rest: Iter.keep_errs(rest, transform),
+						})
+						Ok(_) => Skip({ rest: Iter.keep_errs(rest, transform) })
+					}
+				},
+			)
+
 		fold : Iter(a), acc, (acc, a -> acc) -> acc
 		fold = |iterator, init, step| {
 			var $state = init
@@ -3455,7 +3650,7 @@ Builtin :: [].{
 			match Iter.next(iterator) {
 				Done => Item.default()
 				Skip({ rest }) => Iter.sum(rest)
-				One({ item: first, rest }) => Iter.fold(rest, first, |acc, item| acc + item)
+				One({ item: initial, rest }) => Iter.fold(rest, initial, |acc, item| acc + item)
 			}
 		}
 
@@ -3479,7 +3674,7 @@ Builtin :: [].{
 			match Iter.next(iterator) {
 				Done => Err(IterWasEmpty)
 				Skip({ rest }) => Iter.product(rest)
-				One({ item: first, rest }) => Ok(Iter.fold(rest, first, |acc, item| acc * item))
+				One({ item: initial, rest }) => Ok(Iter.fold(rest, initial, |acc, item| acc * item))
 			}
 
 		## Find the minimum item of an iterator, or `Err(IterWasEmpty)` if the
@@ -3495,7 +3690,7 @@ Builtin :: [].{
 			match Iter.next(iterator) {
 				Done => Err(IterWasEmpty)
 				Skip({ rest }) => Iter.min(rest)
-				One({ item: first, rest }) => Ok(Iter.fold(rest, first, |best_so_far, item| best_so_far.min(item)))
+				One({ item: initial, rest }) => Ok(Iter.fold(rest, initial, |best_so_far, item| best_so_far.min(item)))
 			}
 
 		## Find the maximum item of an iterator, or `Err(IterWasEmpty)` if the
@@ -3511,7 +3706,7 @@ Builtin :: [].{
 			match Iter.next(iterator) {
 				Done => Err(IterWasEmpty)
 				Skip({ rest }) => Iter.max(rest)
-				One({ item: first, rest }) => Ok(Iter.fold(rest, first, |best_so_far, item| best_so_far.max(item)))
+				One({ item: initial, rest }) => Ok(Iter.fold(rest, initial, |best_so_far, item| best_so_far.max(item)))
 			}
 
 		## Returns the iterator's length if it is known up front, so collections
@@ -4550,20 +4745,25 @@ Builtin :: [].{
 			if index > length {
 				Err(OutOfBounds)
 			} else {
-				# The two loops append exactly `index` then `length - index` items plus
-				# the inserted one, so every unchecked append stays within `length + 1`.
-				var $result = List.with_capacity(length + 1)
-				var $i = 0
-				while $i < index {
-					$result = list_append_unsafe($result, list_get_unsafe(list, $i))
-					$i = $i + 1
+				# The reserved list is uniquely owned and not a slice, so its items
+				# can be moved within the buffer without refcount work. Appending
+				# puts the item at the end; when it belongs earlier, it is taken back
+				# out, the items from `index` on shift one slot toward the end, and
+				# the item fills the vacated slot.
+				appended = list_append_unsafe(list_reserve_for_append(list, 1), item)
+				if index == length {
+					Ok(appended)
+				} else {
+					inserted = list_move_out_unsafe(appended, length)
+					var $out = appended
+					var $slot = length
+					while $slot > index {
+						previous = minus_infallible($slot, 1)
+						$out = list_move_in_unsafe($out, $slot, list_move_out_unsafe($out, previous))
+						$slot = previous
+					}
+					Ok(list_move_in_unsafe($out, index, inserted))
 				}
-				$result = list_append_unsafe($result, item)
-				while $i < length {
-					$result = list_append_unsafe($result, list_get_unsafe(list, $i))
-					$i = $i + 1
-				}
-				Ok($result)
 			}
 		}
 
@@ -4573,11 +4773,7 @@ Builtin :: [].{
 		## expect [].rev() == []
 		## ```
 		rev : List(item) -> List(item)
-		rev = |list| {
-			# TODO: Optimize with in-place update when list is unique
-			empty_list = List.with_capacity(list.len())
-			list.fold_rev(empty_list, |item, newlist| list_append_unsafe(newlist, item))
-		}
+		rev = |list| list_reverse(list)
 
 		for_each! : List(item), (item => {}) => {}
 		for_each! = |items, fun!| {
@@ -4599,10 +4795,13 @@ Builtin :: [].{
 		map : List(a), (a -> b) -> List(b)
 		map = |list, transform| {
 			prepared_list = list_map_prepare_reuse(list)
-			match list_map_can_reuse(prepared_list, transform) {
+			# Read only for its type, the returned list's, which the reuse check
+			# compares with the input's and the retyped buffer takes.
+			output = []
+			match list_map_can_reuse(prepared_list, output) {
 				1 => {
 					length = prepared_list.len()
-					var $out = list_map_cast_unsafe(prepared_list)
+					var $out = list_map_cast_unsafe(prepared_list, output)
 					var $index = 0
 					while $index < length {
 						item = list_map_extract_unsafe($out, $index, prepared_list)
@@ -4741,22 +4940,25 @@ Builtin :: [].{
 			length = prepared.len()
 			match list_owned_unique(prepared) {
 				1 => {
-					# Swap each kept item down to the end of the kept prefix, so the
-					# kept items stay in order and the dropped ones collect behind
-					# them for drop_last to release.
+					# A dropped item is released as soon as it is rejected, and each
+					# kept item moves down into the lowest emptied slot, so the kept
+					# items stay in order and the slots past them hold nothing to
+					# release when the length is cut.
 					var $out = prepared
 					var $kept = 0
 					var $index = 0
 					while $index < length {
 						if predicate(list_get_unsafe($out, $index)) {
 							if $kept != $index {
-								$out = list_swap_unsafe($out, $kept, $index)
+								$out = list_move_in_unsafe($out, $kept, list_move_out_unsafe($out, $index))
 							}
 							$kept = $kept + 1
+						} else {
+							_ = list_move_out_unsafe($out, $index)
 						}
 						$index = $index + 1
 					}
-					List.drop_last($out, length - $kept)
+					list_set_len_unsafe($out, $kept)
 				}
 				_ => {
 					# A shared list is returned as it is when every item is kept.
@@ -4849,26 +5051,53 @@ Builtin :: [].{
 		## ```
 		keep_oks : List(before), (before -> Try(after, _err)) -> List(after)
 		keep_oks = |list, transform| {
-			# Allocated when the first Ok value needs a place, so a list with no
-			# Ok value allocates nothing.
-			length = List.len(list)
-			var $out = []
-			var $index = 0
-			while $index < length {
-				$out = match transform(list_get_unsafe(list, $index)) {
-					Ok(after) => {
-						reserved = if $out.is_empty() {
-							List.with_capacity(length)
-						} else {
-							$out
+			prepared = list_map_prepare_reuse(list)
+			length = prepared.len()
+			# Read only for its type, the returned list's, which the reuse check
+			# compares with the input's and the retyped buffer takes.
+			output = []
+			match list_map_can_reuse(prepared, output) {
+				1 => {
+					# Each Ok value goes into the lowest emptied slot, so the kept
+					# values stay in order and the slots past them hold nothing to
+					# release when the length is cut.
+					var $out = list_map_cast_unsafe(prepared, output)
+					var $kept = 0
+					var $index = 0
+					while $index < length {
+						match transform(list_map_extract_unsafe($out, $index, prepared)) {
+							Ok(after) => {
+								$out = list_map_write_unsafe($out, $kept, after)
+								$kept = $kept + 1
+							}
+							Err(_) => {}
 						}
-						list_append_unsafe(reserved, after)
+						$index = $index + 1
 					}
-					Err(_) => $out
+					list_set_len_unsafe($out, $kept)
 				}
-				$index = $index + 1
+				_ => {
+					# Allocated when the first Ok value needs a place, so a list with
+					# no Ok value allocates nothing.
+					var $out = []
+					var $index = 0
+					while $index < length {
+						$out = match transform(list_get_unsafe(prepared, $index)) {
+							Ok(after) => {
+								reserved = if $out.is_empty() {
+									List.with_capacity(length)
+								} else {
+									$out
+								}
+								list_append_unsafe(reserved, after)
+							}
+							Err(_) => $out
+						}
+						$index = $index + 1
+					}
+					$out
+				}
 			}
-			$out
 		}
 
 		## Run the given function on each item of a list, and return a list of
@@ -4879,26 +5108,52 @@ Builtin :: [].{
 		## ```
 		keep_errs : List(before), (before -> Try(_ok, after)) -> List(after)
 		keep_errs = |list, transform| {
-			# Allocated when the first Err value needs a place, so a list with no
-			# Err value allocates nothing.
-			length = List.len(list)
-			var $out = []
-			var $index = 0
-			while $index < length {
-				$out = match transform(list_get_unsafe(list, $index)) {
-					Err(after) => {
-						reserved = if $out.is_empty() {
-							List.with_capacity(length)
-						} else {
-							$out
+			prepared = list_map_prepare_reuse(list)
+			length = prepared.len()
+			# Read only for its type, the returned list's, which the reuse check
+			# compares with the input's and the retyped buffer takes.
+			output = []
+			match list_map_can_reuse(prepared, output) {
+				1 => {
+					# Each Err value goes into the lowest emptied slot, as in
+					# List.keep_oks.
+					var $out = list_map_cast_unsafe(prepared, output)
+					var $kept = 0
+					var $index = 0
+					while $index < length {
+						match transform(list_map_extract_unsafe($out, $index, prepared)) {
+							Err(after) => {
+								$out = list_map_write_unsafe($out, $kept, after)
+								$kept = $kept + 1
+							}
+							Ok(_) => {}
 						}
-						list_append_unsafe(reserved, after)
+						$index = $index + 1
 					}
-					Ok(_) => $out
+					list_set_len_unsafe($out, $kept)
 				}
-				$index = $index + 1
+				_ => {
+					# Allocated when the first Err value needs a place, so a list
+					# with no Err value allocates nothing.
+					var $out = []
+					var $index = 0
+					while $index < length {
+						$out = match transform(list_get_unsafe(prepared, $index)) {
+							Err(after) => {
+								reserved = if $out.is_empty() {
+									List.with_capacity(length)
+								} else {
+									$out
+								}
+								list_append_unsafe(reserved, after)
+							}
+							Ok(_) => $out
+						}
+						$index = $index + 1
+					}
+					$out
+				}
 			}
-			$out
 		}
 
 		## Run the given function on each item of a list, and return the
@@ -6015,6 +6270,63 @@ Builtin :: [].{
 			(Err(err), _) => Err(err)
 			(_, Err(err)) => Err(err)
 			(Ok(a), Ok(b)) => Ok(transform!(a, b))
+		}
+
+		## If the result is `Ok`, runs a function on the value it holds. That function
+		## returns a new result, so the next step can itself fail. If the result is
+		## `Err`, the function is not run and the `Err` is returned unchanged. Use
+		## [Try.map_ok] when the transform cannot fail, and [Try.on_err] to continue
+		## from an `Err` instead.
+		## ```roc
+		## expect Try.Ok(4.I64).join_map(|n| if (n > 0) Ok(n * 2) else Err("not positive")) == Ok(8)
+		##
+		## expect Try.Ok(-4.I64).join_map(|n| if (n > 0) Ok(n * 2) else Err("not positive")) == Err("not positive")
+		##
+		## expect {
+		## 	err : Try(I64, Str)
+		## 	err = Err("uh oh")
+		## 	err.join_map(|n| Ok(n * 2)) == Err("uh oh")
+		## }
+		## ```
+		join_map : Try(a, err), (a -> Try(b, err)) -> Try(b, err)
+		join_map = |try, next| match try {
+			Err(err) => Err(err)
+			Ok(a) => next(a)
+		}
+
+		## Like [Try.join_map], but the function is effectful. It runs only when the
+		## result is an `Ok`.
+		## ```roc
+		## user_try.join_map!(|u| Http.get!("https://example.com/users/${u.id}/avatar"))
+		## ```
+		join_map! : Try(a, err), (a => Try(b, err)) => Try(b, err)
+		join_map! = |try, next!| match try {
+			Err(err) => Err(err)
+			Ok(a) => next!(a)
+		}
+
+		## Flattens a result nested inside another result's `Ok`. An outer `Err`, or an
+		## inner `Err` inside an outer `Ok`, is returned as the `Err`. This is
+		## [Try.join_map] with the identity function.
+		## ```roc
+		## expect Try.Ok(Try.Ok(5.I64)).join() == Ok(5)
+		##
+		## expect {
+		## 	nested : Try(Try(I64, Str), Str)
+		## 	nested = Ok(Err("inner"))
+		## 	nested.join() == Err("inner")
+		## }
+		##
+		## expect {
+		## 	nested : Try(Try(I64, Str), Str)
+		## 	nested = Err("outer")
+		## 	nested.join() == Err("outer")
+		## }
+		## ```
+		join : Try(Try(a, err), err) -> Try(a, err)
+		join = |try| match try {
+			Err(err) => Err(err)
+			Ok(inner) => inner
 		}
 
 		## If the result is `Err`, runs a recovery function on the value it holds. That
@@ -28000,13 +28312,16 @@ list_map_prepare_reuse : List(input) -> List(input)
 # layouts are interchangeable, and at runtime the list is uniquely owned and
 # not a seamless slice. Lowered to a constant 0 when the layouts are not
 # interchangeable, which lets lowering drop the in-place branch entirely.
+# The output list is never evaluated: its type is the returned list's, so its
+# item is the one the in-place loop writes.
 # Note: success is U8 (0 = false, 1 = true) since Bool is not available at top level
-list_map_can_reuse : List(input), (input -> output) -> U8
+list_map_can_reuse : List(input), List(output) -> U8
 
 # Implemented by the compiler. Retypes a unique, non-slice list in place so
 # List.map can overwrite its items without allocating a new list. Must only
-# be called on a list for which list_map_can_reuse returned 1.
-list_map_cast_unsafe : List(input) -> List(output)
+# be called on a list for which list_map_can_reuse returned 1. The output list is
+# never evaluated: the result has its type.
+list_map_cast_unsafe : List(input), List(output) -> List(output)
 
 # Implemented by the compiler. Moves ownership of the item at the given
 # index out of the list's buffer; the slot keeps stale bytes until
@@ -28030,6 +28345,12 @@ list_move_out_unsafe : List(item), U64 -> item
 # for a list whose item type does not change. Stores an owned item into the
 # slot at the index, doing no refcount work. No bounds checks.
 list_move_in_unsafe : List(item), U64, item -> List(item)
+
+# Implemented by the compiler. Sets a uniquely owned, non-slice list's length to
+# one no greater than its current length, keeping its capacity and doing no
+# refcount work: the caller has already moved out or released every item past
+# the new length. No bounds checks.
+list_set_len_unsafe : List(item), U64 -> List(item)
 
 # Implemented by the compiler. Returns 1 (otherwise 0) when the list is
 # uniquely owned, not a seamless slice, and has an allocation, so its buffer
@@ -28085,6 +28406,10 @@ list_release_excess_capacity : List(item) -> List(item)
 # Implemented by the compiler: removes every item, keeping the allocation and
 # its capacity when the list is uniquely owned
 list_clear : List(item) -> List(item)
+
+# Implemented by the compiler: reverses the items, in place when the list is
+# uniquely owned and into a copy otherwise
+list_reverse : List(item) -> List(item)
 
 # Unsafe conversion functions - these return simple records instead of Try types
 # They are low-level operations that get replaced by the compiler

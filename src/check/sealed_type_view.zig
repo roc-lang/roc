@@ -960,6 +960,12 @@ const ReachWalker = struct {
 const ViewTestError = @import("test/TestEnv.zig").TestEnvError || error{ CorruptArtifact, CorruptBuiltinArtifact, BuiltinArtifactVersionMismatch };
 
 fn expectViewRendersPublishedTypes(source: []const u8) ViewTestError!void {
+    return expectViewRendersPublishedTypesAfterErrors(source, &.{});
+}
+
+/// `expectViewRendersPublishedTypes` for a source whose checking reports
+/// exactly the type problems titled `expected_type_errors`, in order.
+fn expectViewRendersPublishedTypesAfterErrors(source: []const u8, expected_type_errors: []const []const u8) ViewTestError!void {
     const TestEnv = @import("test/TestEnv.zig");
     const compiled_builtins = @import("compiled_builtins");
     const CheckedModuleArtifact = checked_artifact.CheckedModuleArtifact;
@@ -967,7 +973,11 @@ fn expectViewRendersPublishedTypes(source: []const u8) ViewTestError!void {
 
     var test_env = try TestEnv.init("SealedTypeViewTest", source);
     defer test_env.deinit();
-    try test_env.assertNoErrors();
+    if (expected_type_errors.len == 0) {
+        try test_env.assertNoErrors();
+    } else {
+        try test_env.assertTypeErrorTitles(expected_type_errors);
+    }
     try std.testing.expect(test_env.module_env.types.isSealed());
 
     var builtin_artifact = try CheckedModuleArtifact.viewStaticBuiltin(compiled_builtins.builtin_artifact_bin, allocator, .{ .static_builtin = test_env.builtin_module.env });
@@ -1208,4 +1218,29 @@ test "sealed type view renders published types: bounded row extensions" {
         \\wrap : a -> [Wrapped(a)]
         \\wrap = |a| Wrapped(a)
     );
+}
+
+test "sealed type view renders published types: a row variable ending both a record and a tag union" {
+    // Found by `fuzz-check-syntax`. A rigid written as both `{ ..v }` and
+    // `[A, ..v]` is never unified with either row's structure, so nothing
+    // rejected it and publication reached it as both kinds of row tail.
+    // Checking rejects the tag row instead, wherever the shared tail is
+    // written: in one annotation, through a caller's instantiation of it, and
+    // in an alias declaration.
+    try expectViewRendersPublishedTypesAfterErrors(
+        \\f : {..v}, [A, ..v] -> Str
+        \\f = |_, _| ""
+    , &.{"Type Mismatch"});
+    try expectViewRendersPublishedTypesAfterErrors(
+        \\f : {..v} -> [A, ..v]
+        \\f = |_| A
+        \\
+        \\g = |r| f(r)
+    , &.{ "Type Mismatch", "Type Mismatch" });
+    try expectViewRendersPublishedTypesAfterErrors(
+        \\T(v) : ({..v}, [A, ..v])
+        \\
+        \\f : T(v) -> Str
+        \\f = |_| ""
+    , &.{"Type Mismatch"});
 }

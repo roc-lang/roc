@@ -232,6 +232,9 @@ pub const LirLoweringOptions = struct {
     monotype_diagnostics_out: ?*postcheck.Monotype.Lower.Diagnostics = null,
     /// Let Monotype replay completed interface summaries.
     replay_interface_summaries: bool = true,
+    /// The allocator checking and lowering run on, for tests that measure
+    /// the memory lowering holds. Null uses `std.testing.allocator`.
+    allocator: ?std.mem.Allocator = null,
 };
 
 /// Lower an app whose body is `app_body` (everything after the platform header
@@ -284,18 +287,30 @@ threadlocal var inspected_modules: ?lir.CheckedPipeline.CheckedModuleSet = null;
 /// inspection. The caller installs it on its interpreter and deinitializes it
 /// after the interpreter.
 pub fn interpreterStaticData(lowered: *const lir.CheckedPipeline.LoweredProgram) std.mem.Allocator.Error!?eval.InterpreterStaticData {
+    const exports = try staticDataExports(lowered);
+    defer freeStaticDataExports(exports);
+    if (exports.len == 0) return null;
+    return try eval.InterpreterStaticData.init(std.testing.allocator, exports, lowered.lir_result.static_data_values.items.len);
+}
+
+/// The frozen exports of a lowered program's readonly object, built as
+/// every real pipeline builds them. Called from a lowered or prepared
+/// inspection; free them with `freeStaticDataExports`.
+pub fn staticDataExports(lowered: *const lir.CheckedPipeline.LoweredProgram) std.mem.Allocator.Error![]lir.Program.StaticDataExport {
     const modules = inspected_modules orelse
-        base.invariant("interpreterStaticData is called only from a lowered or prepared inspection", .{});
-    const exports = static_materialization.buildStaticDataForWidth(std.testing.allocator, .{
+        base.invariant("staticDataExports is called only from a lowered or prepared inspection", .{});
+    return static_materialization.buildStaticDataForWidth(std.testing.allocator, .{
         .root = modules.root,
         .imports = modules.imports,
     }, lowered, lowered.target_usize, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnsupportedTarget => base.invariant("a harness program's own pointer width has no static data layout", .{}),
     };
-    defer static_materialization.deinitStaticData(std.testing.allocator, exports);
-    if (exports.len == 0) return null;
-    return try eval.InterpreterStaticData.init(std.testing.allocator, exports, lowered.lir_result.static_data_values.items.len);
+}
+
+/// Frees exports returned by `staticDataExports`.
+pub fn freeStaticDataExports(exports: []lir.Program.StaticDataExport) void {
+    static_materialization.deinitStaticData(std.testing.allocator, exports);
 }
 
 /// Lower an app at `app_path` to LIR with explicit lowering options, then run
@@ -1246,7 +1261,7 @@ fn runToLirInspected(
     const app_path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, "main.roc", gpa);
     defer gpa.free(app_path);
 
-    try lowerAppPathToLir(gpa, app_path, dump, opts, inspect, inspect_lowered);
+    try lowerAppPathToLir(opts.allocator orelse gpa, app_path, dump, opts, inspect, inspect_lowered);
 }
 
 /// Keep structural and executable inspections on the same lowering policy.

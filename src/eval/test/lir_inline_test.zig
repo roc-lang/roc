@@ -161,6 +161,13 @@ const LowerModuleOptions = struct {
     imports: []const helpers.ModuleSource = &.{},
 };
 
+/// An inline mode with the SpecConstr clone-inlining scope it is lowered
+/// under. `.wrappers_and_source_single_use` requires `.no_calls`.
+const InlineSetting = struct {
+    mode: lir.CheckedPipeline.InlineMode,
+    clone_inlining: lir.CheckedPipeline.SpecConstrCloneInlining,
+};
+
 fn lowerModuleWithOptions(
     allocator: Allocator,
     source: []const u8,
@@ -2459,7 +2466,7 @@ test "issue 9802 same-type map2 specialization counters are bounded" {
         .nested_misses = 8,
         .template_lookup_candidates = 0,
         .nested_lookup_candidates = 0,
-        .specialization_type_digest_requests = 74,
+        .specialization_type_digest_requests = 73,
         .max_specialization_type_digest_cache_hits = 160,
         .max_specialization_type_digest_cache_misses = 160,
         .max_specialization_type_digest_nodes_visited = 160,
@@ -2944,7 +2951,7 @@ test "issue 9802 growing-structural map2 specialization counters are bounded" {
         .nested_misses = 6,
         .template_lookup_candidates = 0,
         .nested_lookup_candidates = 0,
-        .specialization_type_digest_requests = 70,
+        .specialization_type_digest_requests = 69,
         .max_specialization_type_digest_cache_hits = 320,
         .max_specialization_type_digest_cache_misses = 360,
         .max_specialization_type_digest_nodes_visited = 360,
@@ -3834,8 +3841,11 @@ test "single-use capturing lambda is inlined with its captures bound" {
     // wrapper, so it stays a procedure; the loop keeps `main` from being a
     // wrapper, which dev never inlines a source-single-use body into.
     const allocator = std.testing.allocator;
-    for ([_]lir.CheckedPipeline.InlineMode{ .wrappers, .wrappers_and_source_single_use }) |inline_mode| {
-        var lowered_source = try lowerModule(allocator,
+    for ([_]InlineSetting{
+        .{ .mode = .wrappers, .clone_inlining = .all_calls },
+        .{ .mode = .wrappers_and_source_single_use, .clone_inlining = .no_calls },
+    }) |setting| {
+        var lowered_source = try lowerModuleWithOptions(allocator,
             \\callee : U64 -> U64
             \\callee = |x| {
             \\    y = x * 3
@@ -3853,7 +3863,7 @@ test "single-use capturing lambda is inlined with its captures bound" {
             \\    wrapper = |x| callee(x + offset)
             \\    wrapper($total) + callee(offset)
             \\}
-        , inline_mode);
+        , setting.mode, .{ .spec_constr_clone_inlining = setting.clone_inlining });
         defer lowered_source.deinit(allocator);
 
         const root_calls = try collectAssignCallProcs(allocator, &lowered_source.lowered, try rootProc(&lowered_source.lowered));
@@ -3873,14 +3883,17 @@ test "issue 12029: recursion through an inlined capturing lambda is a loop" {
     // guard makes `capturing_lambda` a wrapper as well, and the two form a
     // cycle; rejecting only the wrapper leaves the lambda inlined.
     const allocator = std.testing.allocator;
-    for ([_]lir.CheckedPipeline.InlineMode{ .wrappers, .wrappers_and_source_single_use }) |inline_mode| {
-        var lowered_source = try lowerModule(allocator,
+    for ([_]InlineSetting{
+        .{ .mode = .wrappers, .clone_inlining = .all_calls },
+        .{ .mode = .wrappers_and_source_single_use, .clone_inlining = .no_calls },
+    }) |setting| {
+        var lowered_source = try lowerModuleWithOptions(allocator,
             \\capturing_lambda : U64 -> U64
             \\capturing_lambda = |n| if n == 0 0 else 0 |> (|_| capturing_lambda(n - 1))
             \\
             \\main : U64
             \\main = capturing_lambda(10)
-        , inline_mode);
+        , setting.mode, .{ .spec_constr_clone_inlining = setting.clone_inlining });
         defer lowered_source.deinit(allocator);
 
         const target = try rootDirectCallTarget(allocator, &lowered_source.lowered);
@@ -4754,6 +4767,28 @@ test "spec constr preserves nested known-match payload effect order" {
         \\main : I64
         \\main = outer({ n: 1 })
     , &.{ "\"payload\"", "\"branch-before\"" });
+}
+
+test "spec constr runs the parts of a let's only arm value once, before the rest of the block" {
+    try expectOptimizedDbgEvents(
+        \\tap : I64 -> I64
+        \\tap = |n| {
+        \\    dbg "part"
+        \\    if n < 0 { tap(n + 1) } else { n }
+        \\}
+        \\
+        \\pick : Bool, I64 -> I64
+        \\pick = |flag, n| {
+        \\    a : (I64, I64)
+        \\    a = if flag { crash "flag" } else { (tap(n), 1) }
+        \\    dbg "rest"
+        \\    b = List.map([1.I64, 2], |k| if k == 1 { a } else { (k, k) })
+        \\    a.0 + a.1 + List.fold(b, 0, |sum, pair| sum + pair.0)
+        \\}
+        \\
+        \\main : I64
+        \\main = pick(Str.is_empty("k"), 1) + pick(Str.is_empty("l"), 2)
+    , &.{ "\"part\"", "\"rest\"", "\"part\"", "\"rest\"" });
 }
 
 test "spec constr writes dynamically discovered workers once" {
@@ -6118,12 +6153,13 @@ test "ARC keeps a loop-invariant record field out of the loop body keep" {
 // case below must retain `sum_it` as either a reachable proc or an inline scope
 // (the debug-name sanity probe), avoid the public `Iter.next` boundary, and
 // lower without iterator-state heap or ARC operations.
-// List-backed cases retain exactly the one decref required to release their
-// concrete source list; range-backed cases have none.
+// A list of number literals is packed image data, which is never released, so
+// those cases and the range-backed ones have no decref. The list of tuples is
+// built at runtime and keeps exactly the one decref that releases it.
 test "iterator producers and delegating wrappers fuse into a scalar loop" {
     const allocator = std.testing.allocator;
     const cases = [_]struct { name: []const u8, decrefs: usize, src: []const u8 }{
-        .{ .name = "direct List (baseline)", .decrefs = 1, .src =
+        .{ .name = "direct List (baseline)", .decrefs = 0, .src =
         \\sum_it : List(U64) -> U64
         \\sum_it = |xs| {
         \\    var $sum = 0
@@ -6136,7 +6172,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it([1, 2, 3])
         },
-        .{ .name = "type alias of List", .decrefs = 1, .src =
+        .{ .name = "type alias of List", .decrefs = 0, .src =
         \\Nums : List(U64)
         \\
         \\sum_it : Nums -> U64
@@ -6151,7 +6187,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it([1, 2, 3])
         },
-        .{ .name = "record wrapper with method delegate", .decrefs = 1, .src =
+        .{ .name = "record wrapper with method delegate", .decrefs = 0, .src =
         \\Rows := { items : List(U64) }.{
         \\    iter : Rows -> Iter(U64)
         \\    iter = |rows| rows.items.iter()
@@ -6169,7 +6205,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it(Rows.{ items: [1, 2, 3] })
         },
-        .{ .name = "tag wrapper with qualified delegate", .decrefs = 1, .src =
+        .{ .name = "tag wrapper with qualified delegate", .decrefs = 0, .src =
         \\Bag(a) := [Items({ entries : List(a) })].{
         \\    iter : Bag(a) -> Iter(a)
         \\    iter = |bag| match bag {
@@ -6189,7 +6225,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it(Bag.Items({ entries: [1, 2, 3] }))
         },
-        .{ .name = "generic record wrapper", .decrefs = 1, .src =
+        .{ .name = "generic record wrapper", .decrefs = 0, .src =
         \\Bag(a) := { entries : List(a) }.{
         \\    iter : Bag(a) -> Iter(a)
         \\    iter = |bag| bag.entries.iter()
@@ -6225,7 +6261,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it(Bag.{ entries: [(1, 10), (2, 20)] })
         },
-        .{ .name = "explicit method invocation", .decrefs = 1, .src =
+        .{ .name = "explicit method invocation", .decrefs = 0, .src =
         \\Rows := { items : List(U64) }.{
         \\    iter : Rows -> Iter(U64)
         \\    iter = |rows| rows.items.iter()
@@ -6244,7 +6280,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it(Rows.{ items: [1, 2, 3] })
         },
-        .{ .name = "fully qualified invocation", .decrefs = 1, .src =
+        .{ .name = "fully qualified invocation", .decrefs = 0, .src =
         \\Rows := { items : List(U64) }.{
         \\    iter : Rows -> Iter(U64)
         \\    iter = |rows| rows.items.iter()
@@ -6263,7 +6299,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it(Rows.{ items: [1, 2, 3] })
         },
-        .{ .name = "reverse-list delegate", .decrefs = 1, .src =
+        .{ .name = "reverse-list delegate", .decrefs = 0, .src =
         \\Rows := { items : List(U64) }.{
         \\    iter : Rows -> Iter(U64)
         \\    iter = |rows| rows.items.iter_rev()
@@ -7300,7 +7336,7 @@ test "iter alloc static: recursive map wrapping is a self-containing set behind 
 
     var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .tag_reachability = true });
     defer optimized.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 11);
+    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 9);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "erased_call_count", 0);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "packed_erased_fn_count", 0);
 }
@@ -15650,7 +15686,7 @@ fn lambdaSolvedSetCensusInOrder(
                     for (types.captureSpan(member.captures)) |capture| try pending.append(allocator, .{ .ty = capture.ty, .env = member.captures_env });
                 }
             },
-            .link, .unbound, .primitive, .zst, .hole, .mono => {},
+            .link, .unbound, .primitive, .zst, .hole, .mono, .image => {},
         }
     }
 
@@ -15693,7 +15729,7 @@ fn lambdaSolvedSetCensusInOrder(
                         for (types.captureSpan(member.captures)) |capture| try pending.append(allocator, .{ .ty = capture.ty, .env = member.captures_env });
                     }
                 },
-                .link, .unbound, .primitive, .erased, .zst, .hole, .mono => {},
+                .link, .unbound, .primitive, .erased, .zst, .hole, .mono, .image => {},
             }
         } else false;
         if (contains_itself) census.self_containing_sets += 1;
@@ -15762,7 +15798,7 @@ fn lambdaSolvedSetCensusInOrder(
                                 try children.append(allocator, .{ .ty = func.callable, .env = env });
                                 try children.append(allocator, .{ .ty = func.ret, .env = env });
                             },
-                            .link, .unbound, .primitive, .erased, .zst, .hole, .mono => {},
+                            .link, .unbound, .primitive, .erased, .zst, .hole, .mono, .image => {},
                         }
                         var index = children.items.len;
                         while (index > 0) {
@@ -16266,6 +16302,67 @@ fn inspectSolved(
     return try inspect(&solved);
 }
 
+/// How much one solve of a program made.
+const SolvedSize = struct {
+    types: usize,
+    scheme_nodes: usize,
+    instantiations: usize,
+};
+
+fn solvedSize(solved: *const postcheck.LambdaSolved.Ast.Program) TestError!SolvedSize {
+    return .{
+        .types = solved.types.varCount(),
+        .scheme_nodes = solved.poly.scheme_nodes.items.len,
+        .instantiations = solved.poly.instantiations.items.len,
+    };
+}
+
+/// A function nested `depth` lambdas deep, applied to `depth` arguments
+/// `uses` times.
+fn curriedLambdasSource(allocator: std.mem.Allocator, depth: usize, uses: usize) std.mem.Allocator.Error![]u8 {
+    var source: std.ArrayList(u8) = .empty;
+    errdefer source.deinit(allocator);
+    try source.appendSlice(allocator, "f = ");
+    for (0..depth) |_| try source.appendSlice(allocator, "|_| ");
+    try source.appendSlice(allocator, "1.U64\nmain : U64\nmain = ");
+    for (0..uses) |use| {
+        if (use != 0) try source.appendSlice(allocator, " + ");
+        try source.appendSlice(allocator, "f");
+        for (0..depth) |_| try source.appendSlice(allocator, "(0)");
+    }
+    try source.appendSlice(allocator, "\n");
+    return try source.toOwnedSlice(allocator);
+}
+
+// Each lambda of a curried function is its own generalized group, whose
+// function type returns the next lambda's. Instantiating a group copies
+// nothing: a lambda's scheme holds one delayed image of the next lambda's
+// type, and a reference reads the whole nest through one chain, so the
+// types, scheme nodes and instantiations a solve makes all grow linearly
+// with the nesting depth, whether the function is used once or twice.
+test "issue 13560: curried lambdas solve in linear work" {
+    const allocator = std.testing.allocator;
+    for ([_]usize{ 1, 2 }) |uses| {
+        var sizes: [3]SolvedSize = undefined;
+        for ([_]usize{ 16, 32, 64 }, &sizes) |depth, *out| {
+            const source = try curriedLambdasSource(allocator, depth, uses);
+            defer allocator.free(source);
+            out.* = try inspectSolved(source, SolvedSize, solvedSize, .none);
+        }
+        // Compare deltas to remove fixed module work. A linear delta
+        // doubles; quadratic work approaches four times the preceding delta.
+        inline for (@typeInfo(SolvedSize).@"struct".field_names) |field_name| {
+            const small = @field(sizes[0], field_name);
+            const medium = @field(sizes[1], field_name);
+            const large = @field(sizes[2], field_name);
+            const linear = small <= medium and medium <= large and
+                large - medium <= ((medium - small) *| 5) / 2;
+            if (!linear) std.debug.print("issue 13560 {s} grew nonlinearly at {d} uses: {d}->{d}->{d}\n", .{ field_name, uses, small, medium, large });
+            try std.testing.expect(linear);
+        }
+    }
+}
+
 /// How the instances of a definer group classify the references its bodies
 /// make to one callee group (`Instances.referenceEnv`).
 const NamedInstances = struct {
@@ -16626,6 +16723,8 @@ test "a closure inlined into a closure of its own lambda clones its arguments un
     for (cases) |case| {
         inline for (.{ .none, .procedures, .wrappers, .wrappers_and_source_single_use }) |mode| {
             inline for (.{ .all_calls, .no_calls }) |clone_inlining| {
+                // Source single-use inlining requires SpecConstr to inline no call.
+                if (mode == .wrappers_and_source_single_use and clone_inlining == .all_calls) continue;
                 var lowered = try lowerModuleWithOptions(allocator, case.source, mode, .{ .spec_constr_clone_inlining = clone_inlining });
                 defer lowered.deinit(allocator);
                 var run = try runLoweredWithHostEvents(allocator, &lowered.lowered);
@@ -17016,5 +17115,274 @@ test "issue 13416 List.sort_with and List.map fold layout-resolved matches under
         }
         try std.testing.expectEqual(@as(usize, 0), reuse_checks);
         try std.testing.expectEqual(@as(usize, 0), reuse_casts);
+    }
+}
+
+// Issue 13413: matching the members of one lambda held at several
+// instantiations must not repeat the equality work once per candidate
+// pairing. Each list holds `n` closures of `make`'s lambda, and `apply_all` is
+// instantiated at all three lists, so classifying its occurrences compares
+// sets holding `n` members of one lambda on each side. With `mixed`, the
+// closures alternate between two instances, capturing an `I64` or a `U8`, so
+// some candidate pairings are unequal. Doubling `n` must at most about double
+// the member trials and the type pairs compared; the second increase is at
+// most twice the first.
+fn repeatedMemberSource(allocator: std.mem.Allocator, n: usize, mixed: bool) (std.mem.Allocator.Error || std.Io.Writer.Error)![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll(
+        \\make = |k| |x| if k.to_str() == "" 0 else x
+        \\
+        \\apply_all = |fs, v| fs.fold(0.I64, |acc, f| acc + f(v))
+        \\
+        \\main : I64
+        \\main = {
+        \\
+    );
+    for (0..3) |list| {
+        try w.print("    fs{d} = [", .{list});
+        for (0..n) |i| {
+            const suffix = if (mixed and i % 2 == 1) "U8" else "I64";
+            try w.print("make({d}.{s}), ", .{ i + list, suffix });
+        }
+        try w.writeAll("]\n");
+    }
+    try w.writeAll(
+        \\    total = apply_all(fs0, 1) + apply_all(fs1, 2) + apply_all(fs2, 3)
+        \\    dbg total
+        \\    total
+        \\}
+        \\
+    );
+    return out.toOwnedSlice();
+}
+
+fn expectMemberMatchingLinear(mixed: bool) TestError!void {
+    const allocator = std.testing.allocator;
+    const sizes = [_]usize{ 8, 16, 32 };
+    var trials: [sizes.len]usize = undefined;
+    var pairs: [sizes.len]usize = undefined;
+    for (sizes, 0..) |n, index| {
+        const source = try repeatedMemberSource(allocator, n, mixed);
+        defer allocator.free(source);
+        var specialized: postcheck.LambdaSolved.Instances.Census = .{};
+        _ = try lambdaSolvedSetCensusInOrder(source, .none, .binding_groups, null, &specialized);
+        trials[index] = specialized.member_trials;
+        pairs[index] = specialized.compared_pairs;
+    }
+    const linear = trials[2] - trials[1] <= 2 * (trials[1] - trials[0]) + 2 and
+        pairs[2] - pairs[1] <= 2 * (pairs[1] - pairs[0]) + 2;
+    if (!linear) {
+        std.debug.print("member trials at n = 8, 16, 32: {any}; compared pairs: {any}\n", .{ trials, pairs });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "lambda set instances: matching repeated equivalent members grows linearly" {
+    try expectMemberMatchingLinear(false);
+}
+
+test "lambda set instances: matching members at two instances grows linearly" {
+    try expectMemberMatchingLinear(true);
+}
+
+// `shrink` has one source call site inside `step`, and `step` is called twice
+// from `main` with a known `Wrapped` value. Source single-use inlining runs
+// SpecConstr without call inlining, so `step` stays one procedure and
+// `shrink`'s body is lowered once in it.
+test "a source single-use body whose owner is called twice is lowered once per owner" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\Payload : { xs : List(U64), ys : List(U64), n : U64 }
+        \\
+        \\Wrapped : [Wrapped(Payload), Missing]
+        \\
+        \\keep : Wrapped -> Wrapped
+        \\keep = |wrapped| wrapped
+        \\
+        \\shrink : Payload -> Payload
+        \\shrink = |payload| { xs: payload.xs.append(payload.n), ys: payload.ys.drop_last(1), n: payload.n }
+        \\
+        \\step : Wrapped, U8 -> Wrapped
+        \\step = |wrapped, kind| match kind {
+        \\    0 => keep(wrapped)
+        \\    _ => match wrapped {
+        \\        Wrapped(payload) => Wrapped(shrink(payload))
+        \\        Missing => wrapped
+        \\    }
+        \\}
+        \\
+        \\main : U64 -> U64
+        \\main = |n| {
+        \\    first = step(Wrapped({ xs: List.repeat(1, n), ys: List.repeat(2, n), n }), U64.to_u8_wrap(n))
+        \\    match step(first, U64.to_u8_wrap(n + 1)) {
+        \\        Wrapped({ xs, ys, .. }) => List.len(xs) + List.len(ys)
+        \\        Missing => 0
+        \\    }
+        \\}
+    ;
+
+    var lowered = try lowerModuleWithOptions(allocator, source, .wrappers_and_source_single_use, .{ .spec_constr_clone_inlining = .no_calls });
+    defer lowered.deinit(allocator);
+}
+
+/// Lower `source` as `--opt=speed` does, generate its LLVM module with `main`
+/// as the only entrypoint, and return LLVM's O3-optimized textual IR.
+fn issue12868OptimizedIr(allocator: Allocator, source: []const u8) TestError![]u8 {
+    const llvm_compile = @import("llvm_compile");
+    const bindings = llvm_compile.bindings;
+
+    var lowered_source = try lowerModule(allocator, source, .wrappers);
+    defer lowered_source.deinit(allocator);
+    const lowered = &lowered_source.lowered;
+    const main_proc = try rootProc(lowered);
+    const arg_layouts = try mainProcArgLayouts(allocator, lowered);
+    defer allocator.free(arg_layouts);
+    const entrypoints = [_]llvm_compile.MonoLlvmCodeGen.Entrypoint{.{
+        .symbol_name = "issue_12868_main",
+        .proc = main_proc,
+        .arg_layouts = arg_layouts,
+        .ret_layout = lowered.lir_result.store.getProcSpec(main_proc).ret_layout,
+    }};
+    var bitcode = generate: {
+        var codegen = llvm_compile.MonoLlvmCodeGen.initForLinkedObject(allocator, &lowered.lir_result.store, @import("builtin").target);
+        defer codegen.deinit();
+        codegen.layout_store = &lowered.lir_result.layouts;
+        break :generate codegen.generateEntrypointModule("issue_12868", &entrypoints) catch return error.TestUnexpectedResult;
+    };
+    defer bitcode.deinit();
+
+    bindings.initializeAllTargets();
+    const bytes = std.mem.sliceAsBytes(bitcode.bitcode);
+    const mem_buf = bindings.MemoryBuffer.createMemoryBufferWithMemoryRange(bytes.ptr, bytes.len, "issue_12868", bindings.Bool.False);
+    defer mem_buf.dispose();
+    const context = bindings.Context.create();
+    defer context.dispose();
+    var module: *bindings.Module = undefined;
+    if (context.parseBitcodeInContext2(mem_buf, &module).toBool()) return error.TestUnexpectedResult;
+    defer module.dispose();
+    const triple = module.getTargetTriple();
+    var target: *bindings.Target = undefined;
+    var error_message: [*:0]const u8 = undefined;
+    if (bindings.Target.getFromTriple(triple, &target, &error_message).toBool()) return error.TestUnexpectedResult;
+    const machine = bindings.TargetMachine.create(target, triple, null, null, .Aggressive, .Default, .Default, true, true, .Default, null, false);
+    defer machine.dispose();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator) catch return error.TestUnexpectedResult;
+    defer allocator.free(dir_path);
+    const ir_path = try std.fmt.allocPrintSentinel(allocator, "{s}/optimized.ll", .{dir_path}, 0);
+    defer allocator.free(ir_path);
+    const emit_options = bindings.TargetMachine.EmitOptions{
+        .is_debug = false,
+        .ir_opt_level = .O3,
+        .time_report_out = null,
+        .tsan = false,
+        .sancov = false,
+        .lto = .None,
+        .allow_fast_isel = false,
+        .allow_machine_outliner = true,
+        .asm_filename = null,
+        .bin_filename = null,
+        .llvm_ir_filename = ir_path.ptr,
+        .bitcode_filename = null,
+        .coverage = std.mem.zeroes(bindings.TargetMachine.EmitOptions.Coverage),
+        .no_target_libcalls = false,
+        .lower_memory_intrinsics_to_loops = false,
+    };
+    if (machine.emitToFile(module, &error_message, &emit_options)) return error.TestUnexpectedResult;
+    return tmp.dir.readFileAlloc(std.testing.io, "optimized.ll", allocator, .unlimited) catch return error.TestUnexpectedResult;
+}
+
+/// The number of `llvm.memcpy` calls of at least `min_bytes` in the module's
+/// one self-recursive function. LLVM writes textual IR with the host's text
+/// line endings, so each line drops a trailing carriage return.
+fn issue12868RecursiveFunctionCopies(ir: []const u8, min_bytes: u64) TestError!usize {
+    var lines = std.mem.splitScalar(u8, ir, '\n');
+    var name: []const u8 = "";
+    var self_call_buf: [256]u8 = undefined;
+    var self_call: []const u8 = "";
+    var copies: usize = 0;
+    var recursive = false;
+    var found: ?usize = null;
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (std.mem.startsWith(u8, line, "define ")) {
+            const at = std.mem.findScalar(u8, line, '@') orelse return error.TestUnexpectedResult;
+            const paren = std.mem.findScalarPos(u8, line, at, '(') orelse return error.TestUnexpectedResult;
+            name = line[at..paren];
+            self_call = std.fmt.bufPrint(&self_call_buf, "{s}(", .{name}) catch return error.TestUnexpectedResult;
+            copies = 0;
+            recursive = false;
+            continue;
+        }
+        if (name.len == 0) continue;
+        if (std.mem.eql(u8, line, "}")) {
+            if (recursive) {
+                if (found != null) return error.TestUnexpectedResult;
+                found = copies;
+            }
+            name = "";
+            continue;
+        }
+        if (std.mem.find(u8, line, "call ") != null and std.mem.find(u8, line, self_call) != null) recursive = true;
+        if (std.mem.find(u8, line, "@llvm.memcpy") == null) continue;
+        const tail = ", i1 false)";
+        const end = std.mem.find(u8, line, tail) orelse continue;
+        const start = (std.mem.findLast(u8, line[0..end], "i64 ") orelse continue) + "i64 ".len;
+        const len = std.fmt.parseInt(u64, line[start..end], 10) catch continue;
+        if (len >= min_bytes) copies += 1;
+    }
+    return found orelse error.TestUnexpectedResult;
+}
+
+const issue12868Main =
+    \\main : U64 -> Str
+    \\main = |seed| {
+    \\    q = (seed, seed + 1, seed + 2, seed + 3, seed + 4, seed + 5, seed + 6, seed + 7)
+    \\    s = { pad: (q, q, q, q, q, q, q, q), now: seed }
+    \\    Str.inspect((advance(s, seed + 10), s))
+    \\}
+;
+
+// repro for https://github.com/roc-lang/roc/issues/12868
+// A function whose body is `if c { a } else { b }` returns each branch's value
+// the same way as the equivalent `if c { return a }` followed by `b`: the
+// 512-byte payload of the record `advance` returns is copied into the return
+// buffer once per path, not first into a stack temporary shared by both
+// branches and then again into the return buffer.
+test "issue 12868: an if/else body copies its large result no more than the early-return spelling" {
+    const allocator = std.testing.allocator;
+    const payload_bytes = 512;
+
+    const if_else = try issue12868OptimizedIr(allocator,
+        \\advance = |s, target| if target - s.now > 2 {
+        \\    { ..advance({ ..s, now: s.now + 2 }, target), now: s.now.bitwise_xor(target) }
+        \\} else {
+        \\    { ..s, now: target }
+        \\}
+        \\
+    ++ issue12868Main);
+    defer allocator.free(if_else);
+    const early_return = try issue12868OptimizedIr(allocator,
+        \\advance = |s, target| {
+        \\    if target - s.now > 2 {
+        \\        return { ..advance({ ..s, now: s.now + 2 }, target), now: s.now.bitwise_xor(target) }
+        \\    }
+        \\    { ..s, now: target }
+        \\}
+        \\
+    ++ issue12868Main);
+    defer allocator.free(early_return);
+
+    const if_else_copies = try issue12868RecursiveFunctionCopies(if_else, payload_bytes);
+    const early_return_copies = try issue12868RecursiveFunctionCopies(early_return, payload_bytes);
+    // The early-return spelling must still move its payload with a whole
+    // `llvm.memcpy`; otherwise the counts no longer measure the copies.
+    if (early_return_copies == 0 or if_else_copies > early_return_copies) {
+        std.debug.print("payload-sized copies in optimized `advance`: if/else {d}, early return {d}\n", .{ if_else_copies, early_return_copies });
+        return error.TestUnexpectedResult;
     }
 }

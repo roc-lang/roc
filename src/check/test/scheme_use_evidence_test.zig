@@ -67,7 +67,7 @@ test "issue 11311: forwarding evidence belongs to the value and not its annotati
 const constrained_forwarding =
     \\a.Stringable : where [a.to_str : a -> Str]
     \\render : Try(a, Str) -> Str where [a.Stringable]
-    \\render = |result| match result {
+    \\render = |outcome| match outcome {
     \\    Ok(value) => value.to_str()
     \\    Err(message) => message
     \\}

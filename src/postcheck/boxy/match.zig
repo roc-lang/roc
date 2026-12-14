@@ -59,6 +59,9 @@ pub const State = struct {
     /// The merge of the binders the match reassigns, restored before each
     /// branch body and guard.
     merge: ?body_mod.MergeId,
+    /// For each guarded branch's guard and body, the locals holding the
+    /// versions its guard leaves of the merged binders it reassigns.
+    guard_versions: collections.DenseMapUnmanaged(bodies_mod.ExprId, []const body_mod.GuardVersion) = .empty,
     /// The hole the decision tree goes into.
     remainder: CFStmtId,
     /// The checked site a match lowered in a compile-time root's own body
@@ -66,6 +69,9 @@ pub const State = struct {
     /// exhaustiveness; null where no branch matching is a plain runtime
     /// error.
     comptime_failure: ?ComptimeFailure = null,
+    /// Whether the reuse allocation is unconsumed after the scrutinee,
+    /// where every branch body starts (`Builder.reuse_available`).
+    reuse_start: bool,
 
     /// The type of each occurrence local.
     occ_types: collections.DenseMapUnmanaged(LocalId, TypeId) = .empty,
@@ -526,13 +532,10 @@ pub const Ctx = struct {
         return try self.b.store.addCFStmt(try ComptimeFailure.terminal(self.state.comptime_failure, self.b.store), self.b.origin(.lowering_glue));
     }
 
-    pub fn lirLocalForOcc(self: Ctx, step: match_tree.Step, ty: types.TypeId, parent: ?LIR.LocalId) Allocator.Error!LIR.LocalId {
+    pub fn lirLocalForOcc(self: Ctx, step: match_tree.Step, ty: types.TypeId) Allocator.Error!LIR.LocalId {
         const local = if (try self.b.closed(ty))
             try self.b.localOf(ty, .frame)
         else switch (step) {
-            // A dynamic nominal is its backing, read through its own
-            // descriptor.
-            .nominal_backing => parent.?,
             // Components of a dynamic value are views of its storage.
             .field, .tag_payload => try self.b.localOf(ty, .view),
             .root, .callable_payload, .list_elem_front, .list_elem_back, .list_rest, .str_capture, .record_rest, .retype => try self.b.localOf(ty, .frame),
@@ -644,16 +647,11 @@ pub const Ctx = struct {
         return try self.b.endBackward(start, next);
     }
 
-    pub fn readNominalBacking(self: Ctx, dest: LIR.LocalId, _: types.TypeId, source: LIR.LocalId, _: types.TypeId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
-        if (dest == source) return next;
-        return try self.b.store.addCFStmt(.{ .assign_ref = .{ .target = dest, .op = LIR.RefOp.local(source), .next = next } }, self.b.origin(.source));
-    }
-
     /// The fields of `source` a record pattern does not name, as the rest
-    /// record of type `ty` (`adapt` moves them by its plan).
+    /// record of type `ty` (`Builder.emitRecordRest`).
     pub fn readRecordRest(self: Ctx, dest: LIR.LocalId, ty: types.TypeId, source: LIR.LocalId, source_ty: types.TypeId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
         const start = try self.b.beginBackward();
-        try self.b.emitAdapt(dest, source, source_ty, ty);
+        try self.b.emitRecordRest(dest, source, source_ty, ty);
         return try self.b.endBackward(start, next);
     }
 

@@ -3,7 +3,243 @@
 const TestCase = @import("parallel_runner.zig").TestCase;
 
 /// Eval regression cases.
-pub const tests = [_]TestCase{
+pub const tests = regression_cases ++
+    underEachStrategy(var_reassigned_in_if_condition) ++
+    underEachStrategy(var_reassigned_in_else_if_conditions) ++
+    underEachStrategy(var_reassigned_in_tail_if_condition) ++
+    underEachStrategy(var_reassigned_in_match_scrutinee) ++
+    underEachStrategy(var_reassigned_in_match_scrutinee_read_by_guard_and_shared_arm) ++
+    underEachStrategy(var_reassigned_in_tail_match_scrutinee) ++
+    underEachStrategy(var_reassigned_in_match_guard) ++
+    underEachStrategy(refcounted_var_reassigned_in_guard_of_alternatives) ++
+    underEachStrategy(imported_top_level_nominal_record_destructure_read_from_method);
+
+/// `case` lowered with specialization, then without (`--specialize=no`).
+/// The wasm evaluator runs a module without the Boxy runtime object that a
+/// `roc build` links in, so the unspecialized variant runs on the native
+/// backends.
+fn underEachStrategy(comptime case: TestCase) [2]TestCase {
+    var boxy = case;
+    boxy.name = case.name ++ " (specialize=no)";
+    boxy.specialization_strategy = .boxy;
+    boxy.skip.wasm = true;
+    return .{ case, boxy };
+}
+
+// A top-level nominal record destructure in an imported type module must
+// materialize its required extraction roots so associated methods can read its
+// binders.
+const imported_top_level_nominal_record_destructure_read_from_method: TestCase = .{
+    .name = "imported top-level nominal record destructuring read from associated method",
+    .source_kind = .module,
+    .imports = &.{.{
+        .name = "T100",
+        .source =
+        \\v101000 : T100.T100004
+        \\v101000 = { ..(T100.T100004.{ r0: False, r1: T100.A100000 }), r0: False }
+        \\T100.T100004.{ r0: v101001, r1: v101002, r3: _ } = v101000
+        \\T100 := [A100000, A100001(U64), A100002({}), A100003({ r0 : Bool, r3 ?: U64 })].{
+        \\    T100004 := { r0 : Bool, r1 : T100, r3 ?: U64 }
+        \\    f110000 : Bool -> Bool
+        \\    f110000 = |_v110001| v101001
+        \\}
+        ,
+    }},
+    .source =
+    \\import T100
+    \\
+    \\main = T100.f110000(True)
+    ,
+    .expected = .{ .inspect_str = "False" },
+};
+
+// An `if` condition runs before both of its sides, so the branches and the
+// code after the `if` read a variable the condition reassigns at the version
+// it leaves.
+const var_reassigned_in_if_condition: TestCase = .{
+    .name = "a var reassigned in an if condition keeps that value in the branches and after",
+    .source_kind = .module,
+    .source =
+    \\f : I64 -> I64
+    \\f = |n| {
+    \\    var $x = n
+    \\    y = if {
+    \\        $x = $x + 1
+    \\        $x == 2
+    \\    } { $x } else { $x + 100 }
+    \\    y * 1000 + $x
+    \\}
+    \\
+    \\main = (f(1), f(5))
+    ,
+    .expected = .{ .inspect_str = "(2002, 106006)" },
+};
+
+// Each later level of an `if` chain starts from the versions every earlier
+// condition left.
+const var_reassigned_in_else_if_conditions: TestCase = .{
+    .name = "a var reassigned in each condition of an else-if chain keeps each value",
+    .source_kind = .module,
+    .source =
+    \\f : I64 -> I64
+    \\f = |n| {
+    \\    var $x = n
+    \\    y = if {
+    \\        $x = $x + 1
+    \\        $x == 5
+    \\    } { $x } else if {
+    \\        $x = $x * 10
+    \\        $x == 20
+    \\    } { $x + 1 } else { $x + 100 }
+    \\    y * 1000 + $x
+    \\}
+    \\
+    \\main = (f(4), f(1), f(2))
+    ,
+    .expected = .{ .inspect_str = "(5005, 21020, 130030)" },
+};
+
+// In tail position every branch returns, and still starts from the version
+// the condition leaves.
+const var_reassigned_in_tail_if_condition: TestCase = .{
+    .name = "a var reassigned in a tail if condition keeps that value in the branches",
+    .source_kind = .module,
+    .source =
+    \\g : I64 -> I64
+    \\g = |n| {
+    \\    var $x = n
+    \\    if {
+    \\        $x = $x * 3
+    \\        $x > 5
+    \\    } { $x } else { $x + 100 }
+    \\}
+    \\
+    \\main = (g(1), g(2))
+    ,
+    .expected = .{ .inspect_str = "(103, 6)" },
+};
+
+// A match scrutinee runs before every guard and branch, so they and the code
+// after the match read a variable the scrutinee reassigns at the version it
+// leaves.
+const var_reassigned_in_match_scrutinee: TestCase = .{
+    .name = "a var reassigned in a match scrutinee keeps that value in the branches and after",
+    .source_kind = .module,
+    .source =
+    \\f : I64 -> I64
+    \\f = |n| {
+    \\    var $x = n
+    \\    y = match {
+    \\        $x = $x + 1
+    \\        $x == 2
+    \\    } {
+    \\        True => $x
+    \\        False => $x + 100
+    \\    }
+    \\    y * 1000 + $x
+    \\}
+    \\
+    \\main = (f(1), f(5))
+    ,
+    .expected = .{ .inspect_str = "(2002, 106006)" },
+};
+
+// Alternatives sharing one body, and a guard, read the scrutinee's version
+// too.
+const var_reassigned_in_match_scrutinee_read_by_guard_and_shared_arm: TestCase = .{
+    .name = "a var reassigned in a match scrutinee keeps that value in guards and shared arms",
+    .source_kind = .module,
+    .source =
+    \\f : I64 -> I64
+    \\f = |n| {
+    \\    var $x = n
+    \\    y = match {
+    \\        $x = $x * 2
+    \\        if $x > 4 Red else if $x > 2 Green else Blue
+    \\    } {
+    \\        Red | Green => $x
+    \\        Blue if $x > 0 => $x + 100
+    \\        Blue => 7
+    \\    }
+    \\    y * 1000 + $x
+    \\}
+    \\
+    \\main = (f(1), f(3), f(0))
+    ,
+    .expected = .{ .inspect_str = "(102002, 6006, 7000)" },
+};
+
+const var_reassigned_in_tail_match_scrutinee: TestCase = .{
+    .name = "a var reassigned in a tail match scrutinee keeps that value in the branches",
+    .source_kind = .module,
+    .source =
+    \\g : I64 -> I64
+    \\g = |n| {
+    \\    var $x = n
+    \\    match {
+    \\        $x = $x * 3
+    \\        $x > 5
+    \\    } {
+    \\        True => $x
+    \\        False => $x + 100
+    \\    }
+    \\}
+    \\
+    \\main = (g(1), g(2))
+    ,
+    .expected = .{ .inspect_str = "(103, 6)" },
+};
+
+// A guard runs before its branch body, which reads a variable the guard
+// reassigns at the version it leaves.
+const var_reassigned_in_match_guard: TestCase = .{
+    .name = "a var reassigned in a match guard keeps that value in its branch and after",
+    .source_kind = .module,
+    .source =
+    \\f : I64 -> I64
+    \\f = |n| {
+    \\    var $x = n
+    \\    y = match n {
+    \\        k if {
+    \\            $x = $x + 1
+    \\            k > 0
+    \\        } => $x
+    \\        _ => 100
+    \\    }
+    \\    y * 1000 + $x
+    \\}
+    \\
+    \\main = (f(1), f(5))
+    ,
+    .expected = .{ .inspect_str = "(2002, 6006)" },
+};
+
+// A guard of several alternatives sharing one body, reassigning a
+// reference-counted var.
+const refcounted_var_reassigned_in_guard_of_alternatives: TestCase = .{
+    .name = "a refcounted var reassigned in a guard of alternatives keeps that value in their body and after",
+    .source_kind = .module,
+    .source =
+    \\f : List(Str), Str -> Str
+    \\f = |items, sep| {
+    \\    var $acc = Str.concat("start", sep)
+    \\    tag = match items {
+    \\        [first, ..] | [_, first] if {
+    \\            $acc = Str.concat($acc, first)
+    \\            Str.count_utf8_bytes(first) > 2
+    \\        } => Str.concat($acc, "!")
+    \\        [] => "none"
+    \\        _ => "other"
+    \\    }
+    \\    "${tag}|${$acc}"
+    \\}
+    \\
+    \\main = (f(["hello", "x"], ":"), f([], ":"))
+    ,
+    .expected = .{ .inspect_str = "(\"start:hello!|start:hello\", \"none|start:\")" },
+};
+
+const regression_cases = [_]TestCase{
     .{
         // `Str.from_utf8_lossy` returns independently owned storage. The Wasm
         // lowering must not reinterpret the consumed List allocation as the
@@ -1854,5 +2090,55 @@ pub const tests = [_]TestCase{
         \\main = count.len()
         ,
         .expected = .{ .inspect_str = "0" },
+    },
+    .{
+        // `x` reads `f` without calling it and `f` reads `x`, so they are
+        // one binding group. `x` is a value, so it stays weak in the group's
+        // shared generalization: one number type, defaulted to `Dec`, and no
+        // polymorphic constant whose instance root seals that type to `[]`.
+        .name = "a value in a recursive group with a function is weak",
+        .source_kind = .module,
+        .source =
+        \\f = |_| x
+        \\
+        \\x = {
+        \\    _y = f
+        \\    3
+        \\}
+        \\
+        \\main = f({}) + x
+        ,
+        .expected = .{ .inspect_str = "6.0" },
+    },
+    .{
+        // Found by the check-syntax fuzzer. `dbg` inspects its operand's
+        // value, so an operand rejected by a type mismatch retires the `dbg`
+        // (design.md "Erroneous Call Operand Retirement"). Lowering the
+        // compile-time root `shown` must not inspect a value of the
+        // erroneous type.
+        .name = "dbg expression over a rejected operand reports a problem and crashes at runtime",
+        .source_kind = .module,
+        .source =
+        \\shown = dbg Str.concat(1.U8, "x")
+        \\
+        \\main = shown
+        ,
+        .expected = .{ .problem_and_crash = {} },
+    },
+    .{
+        // The statement form: a `dbg` statement over a rejected operand is
+        // rejected like an expression statement over one, and evaluates the
+        // operand's runtime error.
+        .name = "dbg statement over a rejected operand reports a problem and crashes at runtime",
+        .source_kind = .module,
+        .source =
+        \\shown = {
+        \\    dbg Str.concat(1.U8, "x")
+        \\    {}
+        \\}
+        \\
+        \\main = shown
+        ,
+        .expected = .{ .problem_and_crash = {} },
     },
 };
