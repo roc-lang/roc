@@ -61,7 +61,10 @@ pub const Construction = union(enum) { field: u32, payload: u32 };
 /// `part` is an operand of a record or tag construction whose own definition
 /// writes its bytes where the construction stores them, inside the storage
 /// owner, so the construction leaves them in place instead of copying them.
-pub const Place = union(enum) { slot, parameter, view: View, part: View };
+/// A `result` local lives in the caller's result storage: its definition
+/// writes the procedure's result where the caller reads it, so the `ret`
+/// that returns it copies nothing.
+pub const Place = union(enum) { slot, parameter, result, view: View, part: View };
 
 /// How the emitter accesses one operand.
 pub const Access = enum {
@@ -678,6 +681,9 @@ deferred: std.AutoHashMapUnmanaged(u32, void) = .empty,
 copies: std.ArrayList([2]LocalId) = .empty,
 /// Construction operands the emitter could define in place, in walk order.
 part_candidates: std.ArrayList(PartCandidate) = .empty,
+/// Locals whose definition the procedure's `ret` of them follows directly,
+/// which may live in the caller's result storage.
+result_candidates: std.ArrayList(LocalId) = .empty,
 /// The most parts any `str_from_parts` of the procedure concatenates.
 max_str_parts: u32 = 0,
 /// By local id, the next member of its storage owner's group, or
@@ -744,6 +750,7 @@ pub fn deinit(self: *Self) void {
     self.deferred.deinit(self.allocator);
     self.copies.deinit(self.allocator);
     self.part_candidates.deinit(self.allocator);
+    self.result_candidates.deinit(self.allocator);
     self.group_next.deinit(self.allocator);
     self.group_tail.deinit(self.allocator);
     self.group_first.deinit(self.allocator);
@@ -777,7 +784,7 @@ pub fn place(self: *const Self, local: LocalId) Place {
 pub fn storageRoot(self: *const Self, local: LocalId) LocalId {
     return switch (self.place(local)) {
         .view, .part => |view| view.source,
-        .slot, .parameter => local,
+        .slot, .parameter, .result => local,
     };
 }
 
@@ -785,7 +792,7 @@ pub fn storageRoot(self: *const Self, local: LocalId) LocalId {
 pub fn storageOffset(self: *const Self, local: LocalId) u32 {
     return switch (self.place(local)) {
         .view, .part => |view| view.offset,
-        .slot, .parameter => 0,
+        .slot, .parameter, .result => 0,
     };
 }
 
@@ -804,7 +811,7 @@ pub fn isDeferredCapture(self: *const Self, local: LocalId) bool {
 pub fn ownerDefinition(self: *const Self, local: LocalId) StackPlan.AliasDefinition {
     return switch (self.place(local)) {
         .part => if (self.first_parts.contains(@backingInt(local))) .writes else .updates,
-        .slot, .parameter, .view => .reads,
+        .slot, .parameter, .result, .view => .reads,
     };
 }
 
@@ -853,6 +860,7 @@ pub fn clear(self: *Self) void {
     self.deferred.clearRetainingCapacity();
     self.copies.clearRetainingCapacity();
     self.part_candidates.clearRetainingCapacity();
+    self.result_candidates.clearRetainingCapacity();
     self.max_str_parts = 0;
     self.group_first.clearRetainingCapacity();
     self.first_parts.clearRetainingCapacity();
@@ -874,8 +882,9 @@ pub fn clear(self: *Self) void {
 /// `memoryView(assign)` (the committed byte range of an aggregate alias),
 /// `partOffset(target, operand, construction)` (where a record or tag
 /// construction stores one operand in its target's own slot), `slotSize(local)` (the bytes of a
-/// memory local's storage), and `returnAccess()` (how a `ret` reads its
-/// value).
+/// memory local's storage), `returnAccess()` (how a `ret` reads its
+/// value), and `resultStorage(local)` (the procedure writes its result
+/// through the caller's result pointer, in `local`'s layout).
 pub fn plan(
     self: *Self,
     store: *const LirStore,
@@ -934,6 +943,10 @@ pub fn plan(
         if ((try self.visited.getOrPut(self.allocator, @backingInt(id))).found_existing) continue;
         const stmt = store.getCFStmt(id);
         self.noteAddressedOperands(store, stmt, ops);
+        if (returnedDefinition(store, stmt)) |target| if (ops.resultStorage(target)) {
+            self.view_states.items[@backingInt(target)] = .candidate;
+            try self.result_candidates.append(self.allocator, target);
+        };
         switch (stmt) {
             .assign_ref => |assign| {
                 if (ops.memoryView(assign)) |view| {
@@ -1024,6 +1037,86 @@ pub fn plan(
     } else false;
     if (self.ssa_locals.items.len == 0 and !has_memory_candidates and self.str_literal_defs.items.len == 0) return;
     try self.classify(store, params, param_count, root, ops);
+}
+
+/// The local `stmt` defines when the statements after it, other than
+/// reference counting, return that local: the definition writes the value the
+/// procedure returns, and nothing else runs before it is returned.
+fn returnedDefinition(store: *const LirStore, stmt: lir.LIR.CFStmt) ?LocalId {
+    const target, var next = switch (stmt) {
+        .assign_call => |call| blk: {
+            const extra = store.stmtRowOrDefault(call.extra);
+            // A frame-replacing call already writes the caller's result
+            // storage, and a pending drive writes the target later.
+            if (extra.frame_call != .ordinary or extra.drive.canDriveHere()) return null;
+            break :blk .{ call.target, call.next };
+        },
+        inline .assign_ref,
+        .assign_literal,
+        .assign_call_erased,
+        .assign_low_level,
+        .assign_list,
+        .assign_struct,
+        .assign_tag,
+        => |assign| .{ assign.target, assign.next },
+        .init_uninitialized,
+        .assign_packed_erased_fn,
+        .store_struct,
+        .store_tag,
+        .set_local,
+        .debug,
+        .expect,
+        .expect_err,
+        .dyn,
+        .runtime_error,
+        .comptime_exhaustiveness_failed,
+        .incref,
+        .decref,
+        .decref_if_initialized,
+        .free,
+        .switch_stmt,
+        .switch_initialized_payload,
+        .str_match,
+        .str_match_set,
+        .join,
+        .jump,
+        .ret,
+        .crash,
+        => return null,
+    };
+    while (true) {
+        switch (store.getCFStmt(next)) {
+            .ret => |ret| return if (ret.value == target) target else null,
+            inline .incref, .decref, .decref_if_initialized, .free => |rc| next = rc.next,
+            .init_uninitialized,
+            .assign_ref,
+            .assign_literal,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_low_level,
+            .assign_list,
+            .assign_struct,
+            .assign_tag,
+            .store_struct,
+            .store_tag,
+            .set_local,
+            .debug,
+            .expect,
+            .expect_err,
+            .dyn,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .join,
+            .jump,
+            .crash,
+            => return null,
+        }
+    }
 }
 
 fn notePartCandidate(self: *Self, target: LocalId, part: LocalId, construction: Construction, ops: anytype) Allocator.Error!void {
@@ -1142,6 +1235,19 @@ fn planMemory(self: *Self, store: *const LirStore, stack: *StackPlan, params: Lo
         }
     }
     try self.placeParts(store, stack, ops);
+    self.placeResults(stack);
+}
+
+/// Define each returned local in the caller's result storage. Its one
+/// definition is followed only by reference counting and the `ret` of it, so
+/// it is live nowhere another result local, or a part of one, is written: any
+/// path through such a write returns that other local first. Parts of a result
+/// local are written inside it, as for any storage owner.
+fn placeResults(self: *Self, stack: *const StackPlan) void {
+    for (self.result_candidates.items) |local| {
+        if (self.place(local) != .slot or !self.singleDefinitionMemory(stack, local)) continue;
+        self.places.items[@backingInt(local)] = .result;
+    }
 }
 
 /// Define construction operands in place, inside the storage their record or
@@ -1204,6 +1310,7 @@ fn placePart(self: *Self, stack: *StackPlan, target: LocalId, part: LocalId, off
     switch (self.place(target)) {
         .slot, .part => {},
         .parameter, .view => return,
+        .result => unreachable, // results are placed after every part
     }
     if (!self.singleDefinitionMemory(stack, part) or !self.singleDefinitionMemory(stack, target)) return;
     const root = self.storageRoot(target);
@@ -1239,7 +1346,7 @@ fn placePart(self: *Self, stack: *StackPlan, target: LocalId, part: LocalId, off
             .slot => .{ .part = .{ .source = root, .offset = base } },
             .view => |view| .{ .view = .{ .source = root, .offset = base + view.offset } },
             .part => |view| .{ .part = .{ .source = root, .offset = base + view.offset } },
-            .parameter => unreachable, // the part's group holds only the part (a slot) and its views and parts
+            .parameter, .result => unreachable, // the part's group holds only the part (a slot) and its views and parts
         };
     }
     self.appendMember(root, part);
@@ -1461,6 +1568,8 @@ const TestOps = struct {
     /// Construction operands that are not scalar carriers are stored at
     /// 8 bytes per operand index.
     parts: bool = false,
+    /// The procedure returns every local's layout through a result pointer.
+    result_storage: bool = false,
 
     pub fn isCandidate(self: TestOps, local: LocalId) bool {
         return switch (self.store.getLocal(local).layout_idx) {
@@ -1504,6 +1613,10 @@ const TestOps = struct {
 
     pub fn returnAccess(_: TestOps) Access {
         return .value;
+    }
+
+    pub fn resultStorage(self: TestOps, _: LocalId) bool {
+        return self.result_storage;
     }
 };
 
@@ -1693,6 +1806,9 @@ test "a local live into a shared continuation from two arms merges there" {
         pub fn returnAccess(self: @This()) Access {
             return self.inner.returnAccess();
         }
+        pub fn resultStorage(self: @This(), local: LocalId) bool {
+            return self.inner.resultStorage(local);
+        }
     };
     var value_plan = Self.init(gpa);
     defer value_plan.deinit();
@@ -1852,4 +1968,58 @@ test "a construction operand keeps its own slot while the previous aggregate is 
     const reordered = try store.addCFStmt(.{ .join = .{ .id = join_id, .params = .empty(), .body = make_field_first, .remainder = jump } }, .test_fixture);
     try value_plan.plan(&store, try store.addLocalSpan(&.{ input, done }), try store.addLocalSpan(&.{ field, previous, record }), reordered, TestOps{ .store = &store, .parts = true });
     try std.testing.expectEqual(View{ .source = record, .offset = 0 }, value_plan.place(field).part);
+}
+
+test "a returned construction is built in the caller's result storage together with its parts" {
+    const gpa = std.testing.allocator;
+    var store = LirStore.init(gpa);
+    defer store.deinit();
+    const input = try store.addLocal(.{ .layout_idx = .str });
+    const first = try store.addLocal(.{ .layout_idx = .str });
+    const second = try store.addLocal(.{ .layout_idx = .str });
+    const record = try store.addLocal(.{ .layout_idx = .str });
+    const callee_param = try store.addLocal(.{ .layout_idx = .str });
+    const callee = try store.addProcSpec(.{ .name = .fromRaw(1), .identity = lir.LIR.ProcIdentity.forTest(1), .args = try store.addLocalSpan(&.{callee_param}), .ret_layout = .str }, .none);
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = record } }, .test_fixture);
+    // Reference counting between the definition and the return writes no
+    // local's bytes.
+    const release = try store.addCFStmt(.{ .decref = .{
+        .value = input,
+        .rc = try store.addRcHelperRef(.{ .concrete = .{ .op = .decref, .layout_idx = .str } }),
+        .next = ret,
+    } }, .test_fixture);
+    const build = try store.addCFStmt(.{ .assign_struct = .{ .target = record, .fields = try store.addLocalSpan(&.{ first, second }), .next = release } }, .test_fixture);
+    const make_second = try store.addCFStmt(.{ .assign_call = .{ .target = second, .proc = callee, .args = try store.addLocalSpan(&.{input}), .next = build } }, .test_fixture);
+    const make_first = try store.addCFStmt(.{ .assign_call = .{ .target = first, .proc = callee, .args = try store.addLocalSpan(&.{input}), .next = make_second } }, .test_fixture);
+    var value_plan = Self.init(gpa);
+    defer value_plan.deinit();
+    try value_plan.plan(&store, try store.addLocalSpan(&.{input}), try store.addLocalSpan(&.{ first, second, record }), make_first, TestOps{ .store = &store, .parts = true, .result_storage = true });
+    try std.testing.expect(value_plan.place(record) == .result);
+    try std.testing.expectEqual(View{ .source = record, .offset = 0 }, value_plan.place(first).part);
+    try std.testing.expectEqual(View{ .source = record, .offset = 8 }, value_plan.place(second).part);
+
+    // Without a result pointer the record keeps its own slot.
+    try value_plan.plan(&store, try store.addLocalSpan(&.{input}), try store.addLocalSpan(&.{ first, second, record }), make_first, TestOps{ .store = &store, .parts = true });
+    try std.testing.expect(value_plan.place(record) == .slot);
+}
+
+test "only a call result the next statement returns is defined in the caller's result storage" {
+    const gpa = std.testing.allocator;
+    var store = LirStore.init(gpa);
+    defer store.deinit();
+    const input = try store.addLocal(.{ .layout_idx = .str });
+    const kept = try store.addLocal(.{ .layout_idx = .str });
+    const returned = try store.addLocal(.{ .layout_idx = .str });
+    const callee_param = try store.addLocal(.{ .layout_idx = .str });
+    const callee = try store.addProcSpec(.{ .name = .fromRaw(1), .identity = lir.LIR.ProcIdentity.forTest(1), .args = try store.addLocalSpan(&.{callee_param}), .ret_layout = .str }, .none);
+    // `kept` is read by the second call before anything returns it, so it
+    // must not occupy the storage the second call's result is written to.
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = returned } }, .test_fixture);
+    const make_returned = try store.addCFStmt(.{ .assign_call = .{ .target = returned, .proc = callee, .args = try store.addLocalSpan(&.{kept}), .next = ret } }, .test_fixture);
+    const make_kept = try store.addCFStmt(.{ .assign_call = .{ .target = kept, .proc = callee, .args = try store.addLocalSpan(&.{input}), .next = make_returned } }, .test_fixture);
+    var value_plan = Self.init(gpa);
+    defer value_plan.deinit();
+    try value_plan.plan(&store, try store.addLocalSpan(&.{input}), try store.addLocalSpan(&.{ kept, returned }), make_kept, TestOps{ .store = &store, .result_storage = true });
+    try std.testing.expect(value_plan.place(returned) == .result);
+    try std.testing.expect(value_plan.place(kept) == .slot);
 }
