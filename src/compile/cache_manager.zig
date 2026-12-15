@@ -46,7 +46,7 @@ pub const CacheManager = struct {
 
     /// Whether this compiler keeps `stats`: test builds and Debug builds do,
     /// release compilers do not.
-    pub const tracks_stats = builtin.is_test or builtin.mode == .Debug;
+    pub const tracks_stats = builtin.is_test or builtin.mode == .debug;
 
     /// Which cache an operation belongs to; each has its own counters.
     pub const Kind = CacheStats.Kind;
