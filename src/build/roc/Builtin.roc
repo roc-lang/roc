@@ -3367,7 +3367,7 @@ Builtin :: [].{
 		## expect Iter.empty().collect() == []
 		## ```
 		empty : () -> Iter(item)
-		empty = || Iter.custom({}, Ok(0), |_| Err(NoMore))
+		empty = || iter_from_step(Ok(0), || Done)
 
 		## Returns an iterator that yields exactly one item.
 		## ```roc
@@ -3376,7 +3376,7 @@ Builtin :: [].{
 		single : item -> Iter(item)
 		single = |item| {
 			# The post-item empty state is a `pending = Bool.False` value of this
-			# same iterator rather than the distinct `range_done` type, so the
+			# same iterator rather than the distinct `Iter.empty` type, so the
 			# `rest` a consumer holds by value keeps one monomorphic type.
 			make = |pending|
 				iter_from_step(
@@ -3433,7 +3433,7 @@ Builtin :: [].{
 					},
 					||
 						# Once `remaining_first` is exhausted it is kept (not swapped
-						# for `range_done()`) so `make`'s inner-iterator argument keeps
+						# for `Iter.empty()`) so `make`'s inner-iterator argument keeps
 						# a single monomorphic type for the whole chain. An exhausted
 						# iterator reports length 0 and its `next` stays `Done`, so this
 						# is length- and result-equivalent.
@@ -8154,9 +8154,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										U8.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -8914,9 +8914,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										I8.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -9742,9 +9742,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										U16.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -10647,9 +10647,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										I16.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -11491,9 +11491,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										U32.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -12430,9 +12430,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										I32.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -13319,9 +13319,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										U64.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -14302,9 +14302,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										I64.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -15187,9 +15187,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										U128.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -16211,9 +16211,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										I128.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -17781,9 +17781,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										Dec.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -27940,12 +27940,6 @@ stream_from_step = |len_if_known, step!| {
 	len_if_known,
 	step!,
 }
-
-range_done : () -> Iter(item)
-range_done = || iter_from_step(
-	Ok(0),
-	|| Done,
-)
 
 # The recursive worker behind `Iter.with_index`. It is a registered iterator
 # adapter (`static_dispatch_registry.zig`), so it must take the source iterator

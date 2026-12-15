@@ -46,7 +46,7 @@ NO CHANGE
 # CANONICALIZE
 ~~~clojure
 (e-call (constraint-fn-var 223)
-	(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "20191") (target-def "20191"))
+	(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "20279") (target-def "20279"))
 	(e-runtime-error (tag "erroneous_value_expr")))
 ~~~
 # TYPES
