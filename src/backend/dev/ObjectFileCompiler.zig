@@ -2189,3 +2189,96 @@ test "ObjectFileCompiler runtime static-root excerpts own only reachable canonic
         }
     }
 }
+
+test "every procedure and refcount helper in a unit image has call frame information" {
+    const allocator = std.testing.allocator;
+    const eh_frame = @import("object/eh_frame.zig");
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout.Store.init(allocator, .u64);
+    defer layouts.deinit();
+    // Dropping a list of strings takes an unnamed helper that drops each
+    // element.
+    const list_str = try layouts.insertList(.str);
+    const list = try store.addLocal(.{ .layout_idx = list_str });
+    const result = try store.addLocal(.{ .layout_idx = .i64 });
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    const answer = try store.addCFStmt(.{ .assign_literal = .{
+        .target = result,
+        .value = .{ .i64_literal = .{ .value = 42, .layout_idx = .i64 } },
+        .next = ret,
+    } }, .test_fixture);
+    const drop = try store.addCFStmt(.{ .decref = .{
+        .value = list,
+        .rc = try store.addRcHelperRef(lir.LIR.RcHelper.fromConcrete(.{ .op = .decref, .layout_idx = list_str })),
+        .next = answer,
+    } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&.{list}),
+        .body = .some(drop),
+        .ret_layout = .i64,
+    }, .none);
+
+    for ([_]RocTarget{ .x64linux, .arm64linux, .x64mac, .arm64mac }) |target| {
+        var compiler = ObjectFileCompiler.init(allocator);
+        var pieces = try compiler.compileToPieces(&store, &layouts, &.{}, &.{}, store.getProcSpecs(), target);
+        defer pieces.deinit();
+        var functions: usize = 0;
+        var helpers: usize = 0;
+        for (pieces.set.excerpts) |excerpt| switch (excerpt.kind) {
+            .proc, .rc_helper, .entrypoint => {
+                // Every function carries the frame its unwind rows come from.
+                try std.testing.expect(excerpt.frame != null);
+                functions += 1;
+                if (excerpt.kind == .rc_helper) helpers += 1;
+            },
+            .message_pool_run, .branch_island => {},
+        };
+        try std.testing.expect(helpers >= 1);
+
+        const image = try compiler.buildUnitImage(&pieces, target, .every_procedure, null);
+        defer allocator.free(image);
+        const view = try UnitImage.View.init(image);
+        const records = view.ehFrame();
+        const isa: eh_frame.Isa = if (target.toCpuArch() == .aarch64) .aarch64 else .x86_64;
+        var starts: std.ArrayList([2]u64) = .empty;
+        defer starts.deinit(allocator);
+        var it: eh_frame.Iterator = .{ .bytes = records };
+        while (try it.next()) |record| switch (record.kind) {
+            .cie => {},
+            .fde => |fde| {
+                // The FDE's address is a site into the block.
+                const start: u64 = for (view.sites()) |site| {
+                    if (@as(UnitImage.Region, @fromBackingInt(site.region)) != .eh_frame) continue;
+                    if (site.offset != fde.pc_begin.offset) continue;
+                    try std.testing.expectEqual(UnitImage.Region.block, @as(UnitImage.Region, @fromBackingInt(site.target_region)));
+                    break @intCast(site.addend);
+                } else return error.TestUnexpectedResult;
+                try starts.append(allocator, .{ start, start + fde.pc_range });
+                // At its first instruction a function's frame is the call's.
+                const entry = try eh_frame.rowAt(records, fde, 0);
+                try std.testing.expectEqual(@as(u64, isa.sp()), entry.cfa_reg);
+                switch (isa) {
+                    .x86_64 => {
+                        try std.testing.expectEqual(@as(i64, 8), entry.cfa_offset);
+                        try std.testing.expectEqual(eh_frame.Rule{ .at_cfa = -8 }, entry.regs[isa.returnAddressColumn()]);
+                    },
+                    .aarch64 => {
+                        try std.testing.expectEqual(@as(i64, 0), entry.cfa_offset);
+                        try std.testing.expectEqual(eh_frame.Rule.same, entry.regs[isa.returnAddressColumn()]);
+                    },
+                }
+            },
+        };
+        // One FDE per function, none overlapping another.
+        try std.testing.expectEqual(functions, starts.items.len);
+        std.mem.sort([2]u64, starts.items, {}, struct {
+            fn lessThan(_: void, a: [2]u64, b: [2]u64) bool {
+                return a[0] < b[0];
+            }
+        }.lessThan);
+        for (starts.items[0 .. starts.items.len - 1], starts.items[1..]) |a, b| try std.testing.expect(a[1] <= b[0]);
+    }
+}
