@@ -765,6 +765,8 @@ const CustomCase = enum {
     build_int_interpreter_output_runs,
     build_int_dev_output_runs,
     issue_10492_build_default_app_args,
+    issue_13534_built_app_allocation_beyond_memory_dev,
+    issue_13534_built_app_allocation_beyond_memory_speed,
     issue_11995_build_default_app_glibc_dev,
     issue_11453_nested_alias_json_encode,
     issue_11355_boxy_built_platform_codec_root,
@@ -2020,6 +2022,9 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "issue 12021: a local nominal method that ignores its receiver (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_12021_local_nominal_method_ignoring_receiver.roc", .stdout_exact = "0.0\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12037: a method interpolating mismatched receiver fields crashes once called (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_12037_interpolated_method_receiver_field.roc", .exit = .{ .code = 1 }, .stdout_exact = "before", .occurrences = &.{.{ .stream = .stderr, .text = "runtime error", .count = 1 }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12038: a constant list too large to allocate is a compile-time crash (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_12038_constant_list_too_large.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "Attempted to allocate a collection larger than the platform address space" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13534: an allocation beyond the address space is out of memory on the echo host (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/issue_13534_capacity_beyond_memory.roc", .exit = .{ .code = 1 }, .stdout_exact = "before", .contains = &.{.{ .stream = .stderr, .text = "roc_alloc failed: OOM" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stdout, .text = "after" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13534: an allocation beyond the address space is out of memory (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_13534_capacity_beyond_memory.roc", .exit = .{ .code = 1 }, .stdout_exact = "before", .contains = &.{.{ .stream = .stderr, .text = "out of memory" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stdout, .text = "after" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13534: roc test fails an expect whose allocation is beyond the address space (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_13534_test_capacity_beyond_memory.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stderr, .text = "out of memory" }, .{ .stream = .stderr, .text = "1 failed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "internal compiler error" } } } } },
     .{ .id = 0, .suite = .echo, .name = "a list of zero-sized items grown past the largest list crashes (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/echo/zero_sized_list_length_limit.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stdout, .text = "4611686018427387904" }, .{ .stream = .stderr, .text = "Attempted to allocate a collection larger than the platform address space" } }, .not_contains = &.{ .{ .stream = .stdout, .text = "9223372036854775808" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .echo, .name = "a list of zero-sized items grown past the largest list crashes (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/zero_sized_list_length_limit.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stdout, .text = "4611686018427387904" }, .{ .stream = .stderr, .text = "Attempted to allocate a collection larger than the platform address space" } }, .not_contains = &.{ .{ .stream = .stdout, .text = "9223372036854775808" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .echo, .name = "a list of zero-sized items grown past the largest list crashes (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/zero_sized_list_length_limit.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stdout, .text = "4611686018427387904" }, .{ .stream = .stderr, .text = "Attempted to allocate a collection larger than the platform address space" } }, .not_contains = &.{ .{ .stream = .stdout, .text = "9223372036854775808" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
@@ -5850,6 +5855,8 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc build executable runs correctly (interpreter)", .backend = .interpreter, .skip = .{ .windows = "test/int platform does not have Windows host libraries" }, .body = .{ .custom = .build_int_interpreter_output_runs } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build --opt=dev executable runs correctly for test/int/app.roc", .backend = .dev, .skip = .{ .windows = "test/int platform does not have Windows host libraries" }, .body = .{ .custom = .build_int_dev_output_runs } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 10492: roc build default-platform executable receives args", .body = .{ .custom = .issue_10492_build_default_app_args } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13534: a built default-platform executable crashes on an allocation beyond the address space (dev)", .body = .{ .custom = .issue_13534_built_app_allocation_beyond_memory_dev } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13534: a built default-platform executable crashes on an allocation beyond the address space (speed)", .body = .{ .custom = .issue_13534_built_app_allocation_beyond_memory_speed } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11995: roc build --opt=dev default-platform executable for a glibc target runs", .body = .{ .custom = .issue_11995_build_default_app_glibc_dev } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default-platform executable receives args (interpreter)", .backend = .interpreter, .body = .{ .custom = .build_default_app_interpreter_args } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build writes intermediates only to its own scratch directory (interpreter)", .backend = .interpreter, .body = .{ .custom = .build_interpreter_owns_intermediates } },
@@ -7694,6 +7701,8 @@ fn runCustomCase(
         .build_int_interpreter_output_runs => customBuildIntOutputRuns(io, allocator, &env, &timer, timeout_ms, .interpreter),
         .build_int_dev_output_runs => customBuildIntOutputRuns(io, allocator, &env, &timer, timeout_ms, .dev),
         .issue_10492_build_default_app_args => customBuildDefaultAppArgs(io, allocator, &env, &timer, timeout_ms, .dev, null),
+        .issue_13534_built_app_allocation_beyond_memory_dev => customBuiltAppAllocationBeyondMemory(io, allocator, &env, &timer, timeout_ms, .dev),
+        .issue_13534_built_app_allocation_beyond_memory_speed => customBuiltAppAllocationBeyondMemory(io, allocator, &env, &timer, timeout_ms, .speed),
         .issue_11995_build_default_app_glibc_dev => customBuildDefaultAppGlibcDev(io, allocator, &env, &timer, timeout_ms),
         .issue_11453_nested_alias_json_encode => customIssue11453NestedAliasJsonEncode(io, allocator, &env, &timer, timeout_ms),
         .issue_11355_boxy_built_platform_codec_root => customBoxyBuiltEchoApp(io, allocator, &env, &timer, timeout_ms, .{
@@ -17620,6 +17629,42 @@ fn customBuildIntOutputRuns(
         .args = &.{},
         .contains_any = &.{.{ .needles = &.{ .{ .stream = .stdout, .text = expected_text }, .{ .stream = .stdout, .text = alternate_text } } }},
     })) |message| return failureFromRun(allocator, timer, run_result, message);
+    return null;
+}
+
+/// A built default-platform executable whose allocation is beyond the address
+/// space crashes as out of memory.
+fn customBuiltAppAllocationBeyondMemory(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+    backend: OptMode,
+) ?TestResult {
+    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "issue_13534_capacity" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+    const out_arg = outputArg(allocator, output_path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
+    const opt_arg = backendOptArg(allocator, backend) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate opt arg: {}", .{err});
+
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "build", opt_arg, "--no-cache", out_arg },
+        .roc_file = "test/echo/issue_13534_capacity_beyond_memory.roc",
+        .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
+    })) |failure| return failure;
+
+    const executable_path = runnableOutputPath(io, allocator, output_path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to find built executable: {}", .{err});
+
+    if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{executable_path}, env.dirs.work_dir, .{
+        .args = &.{},
+        .exit = .{ .code = 1 },
+        .stdout_exact = "before",
+        .contains = &.{.{ .stream = .stderr, .text = "out of memory" }},
+    })) |failure| return failure;
+
     return null;
 }
 
