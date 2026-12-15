@@ -2526,7 +2526,7 @@ fn translateCompactUnwind(arena: Allocator, sections: []Section, symbols: []cons
             cie = offset;
             break :first offset;
         };
-        const field = try encoder.appendFde(arena, cie_offset, 0, length, frame.state, &.{}, frame.saved);
+        const field = try encoder.appendFde(arena, cie_offset, 0, length, frame.state, &.{}, 0, frame.saved);
         try pointers.append(arena, .{ .section = compact_index, .offset = field, .symbol = reloc.symbol, .addend = reloc.addend });
     }
     relocs.shrinkRetainingCapacity(kept);

@@ -424,8 +424,8 @@ pub const Encoder = struct {
     }
 
     /// Append an FDE for `length` bytes of code whose first row is
-    /// `initial` and which then follows `marks` (offsets from the first
-    /// byte, ascending, all below `length`). Returns the offset in the
+    /// `initial` and which then follows `marks` (ascending, their offsets
+    /// less `mark_base` all below `length`). Returns the offset in the
     /// section of the FDE's PC-relative function address (`addresses`),
     /// which the caller fills or relocates; it holds `pc_begin` until then.
     pub fn appendFde(
@@ -436,43 +436,53 @@ pub const Encoder = struct {
         length: u32,
         initial: FrameState,
         marks: []const FrameMark,
+        mark_base: u32,
         saved: SavedRegisters,
     ) Allocator.Error!u32 {
         const out = &self.out;
+        // Every byte the record can take, reserved once: its fixed fields,
+        // then per row an advance and a transition.
+        try out.ensureUnusedCapacity(gpa, fde_fixed_bound + (marks.len + 1) * transitionBound(saved));
+        const bytes: Bytes = .{ .list = out };
         const start = out.items.len;
-        try appendU32(out, gpa, 0); // length
+        bytes.u32le(0); // length
         // The CIE pointer: the distance back from this field to the CIE.
-        try appendU32(out, gpa, @intCast(out.items.len - cie_offset));
+        bytes.u32le(@intCast(out.items.len - cie_offset));
         const pc_begin_offset: u32 = @intCast(out.items.len);
         switch (self.addresses) {
             .pcrel_sdata4 => {
-                try appendU32(out, gpa, @bitCast(pc_begin));
-                try appendU32(out, gpa, length);
+                bytes.u32le(@bitCast(pc_begin));
+                bytes.u32le(length);
             },
             .pcrel_absptr => {
-                try appendU64(out, gpa, @bitCast(@as(i64, pc_begin)));
-                try appendU64(out, gpa, length);
+                bytes.u64le(@bitCast(@as(i64, pc_begin)));
+                bytes.u64le(length);
             },
         }
-        try appendUleb(out, gpa, 0); // augmentation data length
+        bytes.uleb(0); // augmentation data length
         var state = FrameState.entry(self.isa);
-        try self.appendTransition(gpa, state, initial, saved);
+        self.writeTransition(bytes, state, initial, saved);
         state = initial;
         var at: u32 = 0;
         for (marks) |mark| {
-            std.debug.assert(mark.offset >= at and mark.offset < length);
+            const offset = mark.offset - mark_base;
+            std.debug.assert(offset >= at and offset < length);
             if (mark.state.eql(state)) continue;
-            try appendAdvance(out, gpa, mark.offset - at);
-            at = mark.offset;
-            try self.appendTransition(gpa, state, mark.state, saved);
+            writeAdvance(bytes, offset - at);
+            at = offset;
+            self.writeTransition(bytes, state, mark.state, saved);
             state = mark.state;
         }
-        try finishRecord(out, gpa, start);
+        bytes.pad(start);
         return pc_begin_offset;
     }
 
     fn appendTransition(self: *Encoder, gpa: Allocator, from: ?FrameState, to: FrameState, saved: SavedRegisters) Allocator.Error!void {
-        const out = &self.out;
+        try self.out.ensureUnusedCapacity(gpa, transitionBound(saved));
+        self.writeTransition(.{ .list = &self.out }, from, to, saved);
+    }
+
+    fn writeTransition(self: *const Encoder, bytes: Bytes, from: ?FrameState, to: FrameState, saved: SavedRegisters) void {
         const isa = self.isa;
         const base_reg: u8 = switch (to.cfa_base) {
             .sp => isa.sp(),
@@ -483,73 +493,135 @@ pub const Encoder = struct {
         if (base_changed or offset_changed) {
             if (to.cfa_offset >= 0) {
                 if (base_changed) {
-                    try out.append(gpa, cfaOp(.def_cfa));
-                    try appendUleb(out, gpa, base_reg);
+                    bytes.byte(cfaOp(.def_cfa));
+                    bytes.uleb(base_reg);
                 } else {
-                    try out.append(gpa, cfaOp(.def_cfa_offset));
+                    bytes.byte(cfaOp(.def_cfa_offset));
                 }
-                try appendUleb(out, gpa, @intCast(to.cfa_offset));
+                bytes.uleb(@intCast(to.cfa_offset));
             } else {
                 std.debug.assert(@rem(to.cfa_offset, 8) == 0);
-                try out.append(gpa, cfaOp(.def_cfa_sf));
-                try appendUleb(out, gpa, base_reg);
-                try appendSleb(out, gpa, @divExact(@as(i64, to.cfa_offset), isa.dataAlign()));
+                bytes.byte(cfaOp(.def_cfa_sf));
+                bytes.uleb(base_reg);
+                bytes.sleb(@divExact(@as(i64, to.cfa_offset), isa.dataAlign()));
             }
         }
         const fp_from: Rule = if (from) |f| f.fp else .same;
-        if (from == null or !fp_from.eql(to.fp)) try appendRule(out, gpa, isa, isa.fp(), to.fp, from == null);
+        if (from == null or !fp_from.eql(to.fp)) writeRule(bytes, isa, isa.fp(), to.fp, from == null);
         const ra_from: Rule = if (from) |f| f.ra else .same;
-        if (from == null or !ra_from.eql(to.ra)) try appendRule(out, gpa, isa, isa.returnAddressColumn(), to.ra, from == null);
+        if (from == null or !ra_from.eql(to.ra)) writeRule(bytes, isa, isa.returnAddressColumn(), to.ra, from == null);
         const saved_from = if (from) |f| f.callee_saved else false;
         if (saved_from != to.callee_saved) {
             for (saved.slice()) |reg| {
-                try appendRule(out, gpa, isa, reg.reg, if (to.callee_saved) .{ .at_cfa = reg.cfa_offset } else .same, false);
+                writeRule(bytes, isa, reg.reg, if (to.callee_saved) .{ .at_cfa = reg.cfa_offset } else .same, false);
             }
         }
     }
 };
 
-fn appendRule(out: *std.ArrayList(u8), gpa: Allocator, isa: Isa, reg: u8, rule: Rule, initial: bool) Allocator.Error!void {
+/// The bytes an FDE's fields other than its instructions take at most: its
+/// length, CIE pointer, 8-byte address and range, augmentation length, and
+/// padding.
+const fde_fixed_bound = 4 + 4 + 16 + 1 + record_align;
+
+/// The bytes one row of an FDE takes at most: an advance, then a
+/// transition naming the CFA and every register a rule names. A rule takes
+/// an opcode and two LEB128 operands of at most 10 bytes each.
+fn transitionBound(saved: SavedRegisters) usize {
+    const rule_bound = 1 + 10 + 10;
+    return 5 + (3 + saved.slice().len) * rule_bound;
+}
+
+/// Writes into an array list whose capacity the caller reserved.
+const Bytes = struct {
+    list: *std.ArrayList(u8),
+
+    fn byte(self: Bytes, value: u8) void {
+        self.list.appendAssumeCapacity(value);
+    }
+    fn slice(self: Bytes, values: []const u8) void {
+        self.list.appendSliceAssumeCapacity(values);
+    }
+    fn u32le(self: Bytes, value: u32) void {
+        var buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &buf, value, .little);
+        self.list.appendSliceAssumeCapacity(&buf);
+    }
+    fn u64le(self: Bytes, value: u64) void {
+        var buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &buf, value, .little);
+        self.list.appendSliceAssumeCapacity(&buf);
+    }
+    fn uleb(self: Bytes, value: u64) void {
+        var v = value;
+        while (true) {
+            const low: u8 = @truncate(v & 0x7f);
+            v >>= 7;
+            if (v == 0) return self.byte(low);
+            self.byte(low | 0x80);
+        }
+    }
+    fn sleb(self: Bytes, value: i64) void {
+        var v = value;
+        while (true) {
+            const low: u8 = @truncate(@as(u64, @bitCast(v)) & 0x7f);
+            v >>= 7;
+            if ((v == 0 and low & 0x40 == 0) or (v == -1 and low & 0x40 != 0)) return self.byte(low);
+            self.byte(low | 0x80);
+        }
+    }
+    /// Pad the record that starts at `start` to `record_align` and write
+    /// its length.
+    fn pad(self: Bytes, start: usize) void {
+        const out = self.list;
+        const unpadded = out.items.len - start;
+        const padded = std.mem.alignForward(usize, unpadded, record_align);
+        out.appendNTimesAssumeCapacity(cfaOp(.nop), padded - unpadded);
+        std.mem.writeInt(u32, out.items[start..][0..4], @intCast(padded - 4), .little);
+    }
+};
+
+fn writeRule(bytes: Bytes, isa: Isa, reg: u8, rule: Rule, initial: bool) void {
     switch (rule) {
         // A CIE leaves an unmentioned register as it is.
         .same => if (!initial) {
-            try out.append(gpa, cfaOp(.same_value));
-            try appendUleb(out, gpa, reg);
+            bytes.byte(cfaOp(.same_value));
+            bytes.uleb(reg);
         },
         .at_cfa => |offset| {
             const factored = @divExact(@as(i64, offset), isa.dataAlign());
             if (factored >= 0 and reg < 64) {
-                try out.append(gpa, CfaPrimary.offset.with(@intCast(reg)));
-                try appendUleb(out, gpa, @intCast(factored));
+                bytes.byte(CfaPrimary.offset.with(@intCast(reg)));
+                bytes.uleb(@intCast(factored));
             } else {
-                try out.append(gpa, cfaOp(.offset_extended_sf));
-                try appendUleb(out, gpa, reg);
-                try appendSleb(out, gpa, factored);
+                bytes.byte(cfaOp(.offset_extended_sf));
+                bytes.uleb(reg);
+                bytes.sleb(factored);
             }
         },
         .reg => |holder| {
-            try out.append(gpa, cfaOp(.register));
-            try appendUleb(out, gpa, reg);
-            try appendUleb(out, gpa, holder);
+            bytes.byte(cfaOp(.register));
+            bytes.uleb(reg);
+            bytes.uleb(holder);
         },
     }
 }
 
-fn appendAdvance(out: *std.ArrayList(u8), gpa: Allocator, delta: u32) Allocator.Error!void {
+fn writeAdvance(bytes: Bytes, delta: u32) void {
     if (delta == 0) return;
     if (delta < 64) {
-        try out.append(gpa, CfaPrimary.advance_loc.with(@intCast(delta)));
+        bytes.byte(CfaPrimary.advance_loc.with(@intCast(delta)));
     } else if (delta <= std.math.maxInt(u8)) {
-        try out.append(gpa, cfaOp(.advance_loc1));
-        try out.append(gpa, @intCast(delta));
+        bytes.byte(cfaOp(.advance_loc1));
+        bytes.byte(@intCast(delta));
     } else if (delta <= std.math.maxInt(u16)) {
-        try out.append(gpa, cfaOp(.advance_loc2));
-        var bytes: [2]u8 = undefined;
-        std.mem.writeInt(u16, &bytes, @intCast(delta), .little);
-        try out.appendSlice(gpa, &bytes);
+        bytes.byte(cfaOp(.advance_loc2));
+        var buf: [2]u8 = undefined;
+        std.mem.writeInt(u16, &buf, @intCast(delta), .little);
+        bytes.slice(&buf);
     } else {
-        try out.append(gpa, cfaOp(.advance_loc4));
-        try appendU32(out, gpa, delta);
+        bytes.byte(cfaOp(.advance_loc4));
+        bytes.u32le(delta);
     }
 }
 
@@ -570,9 +642,10 @@ pub const Fragment = struct {
     end: u32,
     /// The frame state at `start`.
     initial: FrameState,
-    /// The function's marks inside the fragment, with offsets from the
-    /// fragment's start.
+    /// The function's marks inside the fragment, whose offsets less
+    /// `mark_base` count from the fragment's start.
     marks: []const FrameMark,
+    mark_base: u32,
     saved: SavedRegisters,
 };
 
@@ -644,16 +717,17 @@ fn appendFragment(arena: Allocator, isa: Isa, out: *std.ArrayList(Fragment), fun
     if (start >= end) return;
     const rel_start = start - function.start;
     const rel_end = end - function.start;
-    var marks: std.ArrayList(FrameMark) = .empty;
-    for (function.marks) |mark| {
-        if (mark.offset <= rel_start or mark.offset >= rel_end) continue;
-        try marks.append(arena, .{ .offset = mark.offset - rel_start, .state = mark.state });
-    }
+    // The marks are ascending: the fragment's are a run of them.
+    var first: usize = 0;
+    while (first < function.marks.len and function.marks[first].offset <= rel_start) first += 1;
+    var last = first;
+    while (last < function.marks.len and function.marks[last].offset < rel_end) last += 1;
     try out.append(arena, .{
         .start = start,
         .end = end,
         .initial = stateAt(isa, function.marks, rel_start),
-        .marks = marks.items,
+        .marks = function.marks[first..last],
+        .mark_base = rel_start,
         .saved = function.saved,
     });
 }
@@ -674,7 +748,7 @@ pub fn encodeFunctions(
     const pieces = try fragments(arena, encoder.isa, functions);
     const cie = try encoder.appendCie(gpa);
     for (pieces) |piece| {
-        const field = try encoder.appendFde(gpa, cie, 0, piece.end - piece.start, piece.initial, piece.marks, piece.saved);
+        const field = try encoder.appendFde(gpa, cie, 0, piece.end - piece.start, piece.initial, piece.marks, piece.mark_base, piece.saved);
         try site(context, field, piece.start);
     }
 }
