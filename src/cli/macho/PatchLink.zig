@@ -67,6 +67,20 @@ pub const Inputs = struct {
     pool: unit_walk.PoolSource,
 };
 
+/// The most of the unwind room a link of `images` (the support image and
+/// the units) takes beyond the host's own tables: every record of their
+/// call frame information, 4-aligned, and what an `__unwind_info` entry for
+/// each of their FDEs adds. A link keeps a subset of each image's records.
+pub fn unwindNeed(images: []const UnitImage.View) u64 {
+    var records: u64 = 0;
+    var fdes: u64 = 0;
+    for (images) |view| {
+        records += view.ehFrame().len;
+        fdes += eh_frame_link.fdeCount(view.ehFrame());
+    }
+    return std.mem.alignForward(u64, records, 4) + UnwindInfo.appSize(fdes);
+}
+
 /// Link `inputs` into `output`, whose first `host.segments().len` bytes
 /// already hold the host's mapped segments.
 pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, output: *OutputFile, executor: ?Executor, timing: *Timing, outcome: *Outcome) LinkError!void {
@@ -284,7 +298,10 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     const unwind_info_offset = std.mem.alignForward(u64, eh_frame_size, 4);
     const unwind_info_size = UnwindInfo.size(host_unwind, unwind_entries.len);
     const room_used = unwind_info_offset + unwind_info_size;
-    if (room_used > room.size) return error.ProgramTooLarge;
+    // The host's key named the class of `unwindNeed` of these images, and
+    // the prelink sized the room to hold it and the host's own tables
+    // (`HostPrelink.hostUnwindNeed`).
+    std.debug.assert(room_used <= room.size);
 
     // Import addresses and dylib bindings, now that every image has its
     // place.

@@ -35206,8 +35206,16 @@ the following into the room:
   give each app function a DWARF-mode entry naming its FDE.
 
 The section headers of `__eh_frame` and `__unwind_info` then point into the
-room. A program whose tables do not fit the room is too large for a fast
-dev link.
+room.
+
+The room is sized so every link that uses the host fits in it. It
+holds the host's own tables, which a first link of the host measures; they
+do not depend on the room, which follows the host's code. The second link
+adds an app part of a size class: 64 KiB times a power of 4. The class is
+part of the host's key. A link chooses it from an upper bound over the
+program's unit images and the support image: all of their records, and an
+`__unwind_info` entry for each of their FDEs. So a cached host serves every
+program whose bound falls in its class.
 
 A Mach-O object stores an FDE's address and length as 8-byte fields. The
 linker reads a 4-byte address that carries no relocation as unsigned. An

@@ -59,8 +59,50 @@ const tramp_section = "__roc_tramp";
 /// The room in `__TEXT` a patch link writes the executable's unwind tables
 /// into (`PatchLink.zig`).
 pub const unwind_section = "__roc_unwind";
-/// The size of the unwind room.
-pub const unwind_room_size: u64 = 32 << 20;
+
+/// The unwind room holds the host's own tables (`hostUnwindNeed`) and an
+/// app part of a size class: 64 KiB times a power of 4. A host's key names
+/// its class, the smallest whose app part holds what the program's images
+/// can need (`PatchLink.unwindNeed`), so one host serves every program up
+/// to four times the size of the smallest that needs its class.
+/// The largest, 4 GiB, is as far as a Mach-O section's 32-bit file offset
+/// reaches.
+pub const UnwindClass = u4;
+pub const max_unwind_class: UnwindClass = 8;
+
+/// The app part of the room of `class`.
+pub fn unwindClassSize(class: UnwindClass) u64 {
+    std.debug.assert(class <= max_unwind_class);
+    return @as(u64, 64 << 10) << (2 * @as(u6, class));
+}
+
+/// The smallest class whose app part holds `app_need` bytes, or null when
+/// none does.
+pub fn unwindClass(app_need: u64) ?UnwindClass {
+    var class: UnwindClass = 0;
+    while (unwindClassSize(class) < app_need) {
+        if (class == max_unwind_class) return null;
+        class += 1;
+    }
+    return class;
+}
+
+/// The room a linked host needs for its own unwind tables, at most, in a
+/// patch link: its `__eh_frame` records, 4-aligned, and its part of the
+/// rebuilt `__unwind_info` (`UnwindInfo.hostSize`). It does not depend on
+/// the room's size, which `linkObject` places after the host's code.
+pub fn hostUnwindNeed(exe: []const u8) FinishError!u64 {
+    var parsed: Executable.Parsed = undefined;
+    const image = parsed.parse(exe) catch return error.UnexpectedHostLayout;
+    const tables = image.unwindTables() orelse return error.UnexpectedHostLayout;
+    const host_unwind = UnwindInfo.parse(exe[tables.unwind_info.offset..][0..@intCast(tables.unwind_info.size)]) catch return error.UnexpectedHostLayout;
+    var records_end: u64 = 0;
+    if (tables.eh_frame) |section| {
+        var it: eh_frame.Iterator = .{ .bytes = exe[section.offset..][0..@intCast(section.size)] };
+        while (it.next() catch return error.UnexpectedHostLayout) |record| records_end = record.offset + record.size;
+    }
+    return std.mem.alignForward(u64, records_end, 4) + UnwindInfo.hostSize(host_unwind);
+}
 
 /// The generated object of a host link, for arm64 or x86_64. `provides` and
 /// `keep` must be sorted and distinct. `unwind_reserve` is the size of the
@@ -342,8 +384,9 @@ pub const FinishError = Allocator.Error || error{
 };
 
 /// Make the host executable LLD linked from `linkObject(provides, keep)` and
-/// the platform's inputs into a host record.
-pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, keep: []const []const u8) FinishError![]align(16) u8 {
+/// the platform's inputs into a host record, whose unwind room must hold
+/// the host's tables and the app part of `unwind_class`.
+pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, keep: []const []const u8, unwind_class: UnwindClass) FinishError![]align(16) u8 {
     var parsed: Executable.Parsed = undefined;
     const image = parsed.parse(exe) catch return error.UnexpectedHostLayout;
     const signature = image.code_signature orelse return error.UnexpectedHostLayout;
@@ -411,7 +454,7 @@ pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, 
     // host's `__eh_frame` moves to the room's start, which its records must
     // reach.
     const tables = image.unwindTables() orelse return error.UnexpectedHostLayout;
-    _ = UnwindInfo.parse(exe[tables.unwind_info.offset..][0..@intCast(tables.unwind_info.size)]) catch return error.UnexpectedHostLayout;
+    if (tables.room.size < unwindClassSize(unwind_class) + try hostUnwindNeed(exe)) return error.UnexpectedHostLayout;
     if (tables.eh_frame) |section| {
         const moved = try allocator.dupe(u8, exe[section.offset..][0..@intCast(section.size)]);
         defer allocator.free(moved);

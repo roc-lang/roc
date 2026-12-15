@@ -12363,10 +12363,22 @@ const FastDevLink = struct {
 
         // A Mach-O or COFF host's key covers the provides' kinds and layout
         // sizes, which the images tell; its lookup waits for them.
+        // A Mach-O host's key also covers the class of its unwind room,
+        // which holds the program's unwind tables.
         var provides: []const host_prelink.Provide = &.{};
+        var unwind_class: macho_host_prelink.UnwindClass = 0;
+        if (self.spec.format == .macho) {
+            const views = try ctx.arena.alloc(backend.dev.UnitImage.View, units.len + 1);
+            views[0] = support_view;
+            for (units, views[1..]) |unit, *view| view.* = unit.view;
+            unwind_class = macho_host_prelink.unwindClass(macho_patch_link.unwindNeed(views)) orelse {
+                reporter.fail();
+                return ctx.fail(.{ .dev_program_too_large = .{ .target = target_name } });
+            };
+        }
         if (self.spec.format == .macho or self.spec.format == .coff or self.spec.shared or self.spec.pie) {
             provides = try self.provideLayouts(ctx, support_view, units);
-            if (self.job.outcome == .hashed) self.job.lookupWithLayouts(provides);
+            if (self.job.outcome == .hashed) self.job.lookupWithLayouts(provides, unwind_class);
         }
         const record_bytes: []align(16) const u8 = switch (self.job.outcome) {
             .pending, .hashed => unreachable, // waiting joined the job, which always records an outcome, and a lookup by layouts followed
@@ -12385,7 +12397,7 @@ const FastDevLink = struct {
             .hit => |hit| hit.mapping,
             .miss => miss: {
                 const started = std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
-                const record = fast_dev_link.prelink(ctx, &self.spec, self.job.key, self.job.manager, scratch_dir, provides) catch |err| {
+                const record = fast_dev_link.prelink(ctx, &self.spec, self.job.key, self.job.manager, scratch_dir, provides, unwind_class) catch |err| {
                     reporter.fail();
                     return switch (err) {
                         error.OutOfMemory => error.OutOfMemory,

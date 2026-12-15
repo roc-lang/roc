@@ -140,21 +140,41 @@ pub const Entry = struct {
 };
 
 /// The size of the table `write` makes of `host` and `app_count` app
-/// functions.
+/// functions, at most `hostSize(host) + appSize(app_count)`.
 pub fn size(host: Host, app_count: usize) u64 {
     if (app_count == 0) return host.bytes.len;
+    return hostPart(host) + appSize(app_count);
+}
+
+/// The most of a table `write` makes that `host` takes, whatever the app.
+pub fn hostSize(host: Host) u64 {
+    return @max(host.bytes.len, hostPart(host));
+}
+
+/// The host's part of a table with app functions: its header, arrays and
+/// pages, and its index entries but the sentinel.
+fn hostPart(host: Host) u64 {
     const host_pages = host.indexCount() - 1;
     var total: u64 = header_size + host.common.len + host.personalities.len;
-    total += (host_pages + 1 + appPages(app_count) + 1) * index_entry_size;
+    total += host_pages * index_entry_size;
     total += host.lsdas.len;
     for (0..host_pages) |entry| total += host.page(entry).len;
-    total += regular_page_header_size + regular_entry_size;
-    total += appPages(app_count) * regular_page_header_size + app_count * regular_entry_size;
     return total;
 }
 
-fn appPages(app_count: usize) usize {
-    return std.math.divCeil(usize, app_count, regular_entries_per_page) catch unreachable; // the divisor is nonzero
+/// What `app_count` app functions add to a table: the page from the
+/// host's end to the app, the app's pages, and their index entries and the
+/// sentinel.
+pub fn appSize(app_count: u64) u64 {
+    if (app_count == 0) return 0;
+    const pages = appPages(app_count);
+    return (1 + pages + 1) * index_entry_size +
+        regular_page_header_size + regular_entry_size +
+        pages * regular_page_header_size + app_count * regular_entry_size;
+}
+
+fn appPages(app_count: u64) u64 {
+    return std.math.divCeil(u64, app_count, regular_entries_per_page) catch unreachable; // the divisor is nonzero
 }
 
 /// Write the table of `host` and the app's functions, sorted by start and
@@ -319,6 +339,10 @@ test "the app's functions follow the host's in pages of their own" {
     const out = try allocator.alloc(u8, @intCast(size(host, app.len)));
     defer allocator.free(out);
     write(host, out, app, app_end);
+    // The room a patch link sizes from the parts holds the table.
+    try std.testing.expect(out.len <= hostSize(host) + appSize(app.len));
+    try std.testing.expectEqual(host_bytes.items.len, size(host, 0));
+    try std.testing.expect(size(host, 0) <= hostSize(host) + appSize(0));
 
     // The host's functions keep their encodings; nothing covers the space
     // between the host and the app, or past the app.

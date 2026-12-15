@@ -150,11 +150,12 @@ pub fn headerSize(fde_count: u64) u64 {
 }
 
 /// The FDEs of `bytes`, a call frame information section ending with a
-/// terminator or at its end.
+/// terminator or at its end: one a link writes, or an image's normalized
+/// one.
 pub fn fdeCount(bytes: []const u8) u64 {
     var count: u64 = 0;
     var it: eh_frame.Iterator = .{ .bytes = bytes };
-    while (it.next() catch unreachable) |record| count += @intFromBool(record.kind == .fde); // a link writes this section itself
+    while (it.next() catch unreachable) |record| count += @intFromBool(record.kind == .fde); // a link writes this section itself, and images hold only normalized call frame information
     return count;
 }
 
