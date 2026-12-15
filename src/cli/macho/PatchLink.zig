@@ -76,7 +76,7 @@ pub fn unwindNeed(images: []const UnitImage.View) u64 {
     var fdes: u64 = 0;
     for (images) |view| {
         records += view.ehFrame().len;
-        fdes += eh_frame_link.fdeCount(view.ehFrame());
+        fdes += view.ehFrameSites().len;
     }
     return std.mem.alignForward(u64, records, 4) + UnwindInfo.appSize(fdes);
 }
@@ -279,8 +279,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         const view = images.items[index].view;
         // Each kept FDE's address field is a site into the image's block,
         // which the link places whole; its range follows it.
-        for (view.sites()) |site| {
-            if (@as(UnitImage.Region, @fromBackingInt(site.region)) != .eh_frame) continue;
+        for (view.ehFrameSites()) |site| {
             const field = eh_records[index].map(site.offset) orelse continue;
             std.debug.assert(site.target_region == @backingInt(UnitImage.Region.block));
             const start = places[index].block + @as(u64, @intCast(site.addend));

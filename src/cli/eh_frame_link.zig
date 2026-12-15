@@ -49,41 +49,46 @@ pub const ImageRecords = struct {
 
     /// Choose the records of `view`'s call frame information that describe
     /// code the link places: the FDEs whose code is in an atom
-    /// `atoms_reached` marks, and the CIEs those use.
+    /// `atoms_reached` marks, and the CIEs those use. Normalized records
+    /// need no parsing beyond their lengths and CIE pointers, and each
+    /// FDE's address field is the next of the image's call frame sites
+    /// (`View.ehFrameSites`), which names the atom holding its code.
     pub fn plan(gpa: Allocator, view: UnitImage.View, atoms_reached: []const bool) Allocator.Error!ImageRecords {
         const bytes = view.ehFrame();
         if (bytes.len == 0) return .{};
-        // Each FDE's address field is a site into the block naming the
-        // atom holding the FDE's code.
-        var fde_atoms: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-        defer fde_atoms.deinit(gpa);
-        for (view.localSites()) |site| {
-            if (@as(UnitImage.Region, @fromBackingInt(site.region)) != .eh_frame) continue;
-            std.debug.assert(site.target_region == @backingInt(UnitImage.Region.block)); // an image's FDEs name only its own code
-            try fde_atoms.put(gpa, site.offset, site.target);
-        }
-        const used_cies = try gpa.alloc(bool, bytes.len);
-        defer gpa.free(used_cies);
-        @memset(used_cies, false);
+        const fde_sites = view.ehFrameSites();
         var kept: std.ArrayList(Kept) = .empty;
         errdefer kept.deinit(gpa);
-        var it: eh_frame.Iterator = .{ .bytes = bytes };
-        while (it.next() catch unreachable) |record| { // images hold only normalized call frame information
-            switch (record.kind) {
-                .cie => try kept.append(gpa, .{ .in = record.offset, .out = 0, .size = record.size, .cie_in = null }),
-                .fde => |fde| {
-                    const atom = fde_atoms.get(fde.pc_begin.offset) orelse unreachable; // every normalized FDE's address is a site
-                    if (!atoms_reached[atom]) continue;
-                    used_cies[fde.cie_offset] = true;
-                    try kept.append(gpa, .{ .in = record.offset, .out = 0, .size = record.size, .cie_in = fde.cie_offset });
-                },
+        // The CIEs kept FDEs use, by offset; an image has a few.
+        var used_cies: std.ArrayList(u32) = .empty;
+        defer used_cies.deinit(gpa);
+        var site_at: usize = 0;
+        var at: u32 = 0;
+        while (at < bytes.len) {
+            const length = std.mem.readInt(u32, bytes[at..][0..4], .little);
+            std.debug.assert(length != 0 and length != 0xffff_ffff); // images hold only normalized call frame information, which has no terminator
+            const size = 4 + length;
+            const cie_pointer = std.mem.readInt(u32, bytes[at + 4 ..][0..4], .little);
+            if (cie_pointer == 0) {
+                try kept.append(gpa, .{ .in = at, .out = 0, .size = size, .cie_in = null });
+            } else {
+                const site = fde_sites[site_at];
+                site_at += 1;
+                std.debug.assert(site.offset == at + eh_frame.fde_pc_begin_offset and site.target_region == @backingInt(UnitImage.Region.block)); // an image's FDEs name only its own code
+                if (atoms_reached[site.target]) {
+                    const cie_in = at + 4 - cie_pointer;
+                    if (std.mem.indexOfScalar(u32, used_cies.items, cie_in) == null) try used_cies.append(gpa, cie_in);
+                    try kept.append(gpa, .{ .in = at, .out = 0, .size = size, .cie_in = cie_in });
+                }
             }
+            at += size;
         }
+        std.debug.assert(site_at == fde_sites.len);
         // Drop the CIEs no kept FDE uses, then lay the rest out in order.
         var count: usize = 0;
         var out: u32 = 0;
         for (kept.items) |record| {
-            if (record.cie_in == null and !used_cies[record.in]) continue;
+            if (record.cie_in == null and std.mem.indexOfScalar(u32, used_cies.items, record.in) == null) continue;
             kept.items[count] = record;
             kept.items[count].out = out;
             out += record.size;
@@ -150,12 +155,11 @@ pub fn headerSize(fde_count: u64) u64 {
 }
 
 /// The FDEs of `bytes`, a call frame information section ending with a
-/// terminator or at its end: one a link writes, or an image's normalized
-/// one.
+/// terminator or at its end, which a link writes.
 pub fn fdeCount(bytes: []const u8) u64 {
     var count: u64 = 0;
     var it: eh_frame.Iterator = .{ .bytes = bytes };
-    while (it.next() catch unreachable) |record| count += @intFromBool(record.kind == .fde); // a link writes this section itself, and images hold only normalized call frame information
+    while (it.next() catch unreachable) |record| count += @intFromBool(record.kind == .fde); // a link writes this section itself
     return count;
 }
 

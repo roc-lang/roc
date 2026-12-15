@@ -491,6 +491,14 @@ pub const View = struct {
     pub fn localSites(self: View) []const Site {
         return self.sites()[self.header.import_site_count..];
     }
+    /// The call frame information's sites, which end the local sites: the
+    /// address field of each FDE, in the FDEs' order.
+    pub fn ehFrameSites(self: View) []const Site {
+        const locals = self.localSites();
+        var start = locals.len;
+        while (start > 0 and @as(Region, @fromBackingInt(locals[start - 1].region)) == .eh_frame) start -= 1;
+        return locals[start..];
+    }
     /// The string table: NUL-terminated names, starting with an empty one.
     /// It is also the image's ELF string table blob.
     pub fn strings(self: View) []const u8 {
@@ -1073,7 +1081,29 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
         all_sites[import_records[sorted].first_site + fill[sorted]] = site;
         fill[sorted] += 1;
     }
-    @memcpy(all_sites[sites.import_sites.items.len..], sites.local_sites.items);
+    // The local sites in the order found, but the call frame information's
+    // last, by offset: one per FDE, in the FDEs' order (`View.ehFrameSites`).
+    {
+        const locals = all_sites[sites.import_sites.items.len..];
+        var front: usize = 0;
+        var back: usize = locals.len;
+        for (sites.local_sites.items) |site| {
+            if (@as(Region, @fromBackingInt(site.region)) == .eh_frame) continue;
+            locals[front] = site;
+            front += 1;
+        }
+        for (sites.local_sites.items) |site| {
+            if (@as(Region, @fromBackingInt(site.region)) != .eh_frame) continue;
+            back -= 1;
+            locals[back] = site;
+        }
+        std.debug.assert(front == back);
+        std.mem.sort(Site, locals[front..], {}, struct {
+            fn lessThan(_: void, a: Site, b: Site) bool {
+                return a.offset < b.offset;
+            }
+        }.lessThan);
+    }
 
     // Edges by atom, imports by their sorted index, without repeats.
     const atom_list = sites.atom_list;

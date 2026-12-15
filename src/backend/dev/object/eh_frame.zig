@@ -800,6 +800,8 @@ pub fn pointerTarget(bytes: []const u8, section_address: u64, ptr: Pointer) Read
 pub const Iterator = struct {
     bytes: []const u8,
     at: usize = 0,
+    /// The CIE the last FDE used, which the next FDE most likely shares.
+    last_cie: ?struct { offset: u32, cie: ParsedCie } = null,
 
     pub fn next(self: *Iterator) ReadError!?Record {
         if (self.at == self.bytes.len) return null;
@@ -823,7 +825,9 @@ pub const Iterator = struct {
         }
         if (id > id_at) return error.InvalidEhFrame;
         const cie_offset: u32 = @intCast(id_at - id);
-        const cie = try readCieAt(self.bytes, cie_offset);
+        const cached = if (self.last_cie) |last| last.offset == cie_offset else false;
+        const cie = if (cached) self.last_cie.?.cie else try readCieAt(self.bytes, cie_offset);
+        self.last_cie = .{ .offset = cie_offset, .cie = cie };
         const pc_begin = try reader.pointer(cie.fde_encoding);
         // The range has the format of the address, without its application.
         const range_ptr = try reader.pointer(cie.fde_encoding & 0x0f);
