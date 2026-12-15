@@ -114,6 +114,22 @@ pub const Frame = struct {
     /// Frame-state changes at instruction boundaries, by offset from the
     /// function's first byte, in increasing offset order.
     marks: []const eh_frame.FrameMark,
+
+    /// Whether two frames describe the same frame metadata, comparing their
+    /// marks by content.
+    pub fn eql(self: Frame, other: Frame) bool {
+        if (self.prologue_size != other.prologue_size or
+            self.stack_alloc != other.stack_alloc or
+            self.frame_size != other.frame_size or
+            self.callee_saved_mask != other.callee_saved_mask or
+            self.epilogue_offset != other.epilogue_offset or
+            self.uses_frame_pointer != other.uses_frame_pointer or
+            self.marks.len != other.marks.len) return false;
+        for (self.marks, other.marks) |left, right| {
+            if (!std.meta.eql(left, right)) return false;
+        }
+        return true;
+    }
 };
 
 /// What an excerpt holds. Procedures and helpers are named by
