@@ -20,11 +20,12 @@ const collections = @import("collections");
 const lir = @import("lir");
 const CodeExcerpt = @import("CodeExcerpt.zig");
 const RelocationMod = @import("Relocation.zig");
+const eh_frame = @import("object/eh_frame.zig");
 const Allocator = std.mem.Allocator;
 
 const magic = "RUPC";
 /// Format version; bump whenever the encoding or its contents change.
-pub const format_version: u32 = 8;
+pub const format_version: u32 = 9;
 
 /// One source file the pieces' lines name, in the order the set indexes them.
 pub const SourceFile = struct {
@@ -142,6 +143,8 @@ pub fn encode(allocator: Allocator, pieces: *const Pieces) Allocator.Error![]u8 
             try writer.word(frame.callee_saved_mask);
             try writer.word(frame.epilogue_offset);
             try writer.byte(@intFromBool(frame.uses_frame_pointer));
+            try writer.word(@intCast(frame.marks.len));
+            for (frame.marks) |frame_mark| try writeFrameMark(&writer, frame_mark);
         } else {
             try writer.byte(0);
         }
@@ -285,6 +288,11 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
                 .callee_saved_mask = try reader.word(),
                 .epilogue_offset = try reader.word(),
                 .uses_frame_pointer = try reader.flag(),
+                .marks = marks: {
+                    const marks = try sa.alloc(eh_frame.FrameMark, try reader.word());
+                    for (marks) |*frame_mark| frame_mark.* = try readFrameMark(&reader);
+                    break :marks marks;
+                },
             },
             else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
         };
@@ -606,6 +614,54 @@ const Writer = struct {
     }
 };
 
+fn writeRule(writer: *Writer, rule: eh_frame.Rule) Allocator.Error!void {
+    switch (rule) {
+        .same => try writer.byte(0),
+        .at_cfa => |offset| {
+            try writer.byte(1);
+            try writer.word(@bitCast(offset));
+        },
+        .reg => |reg| {
+            try writer.byte(2);
+            try writer.byte(reg);
+        },
+    }
+}
+
+fn writeFrameMark(writer: *Writer, frame_mark: eh_frame.FrameMark) Allocator.Error!void {
+    try writer.word(frame_mark.offset);
+    try writer.byte(@intFromEnum(frame_mark.state.cfa_base));
+    try writer.word(@bitCast(frame_mark.state.cfa_offset));
+    try writeRule(writer, frame_mark.state.fp);
+    try writeRule(writer, frame_mark.state.ra);
+    try writer.byte(@intFromBool(frame_mark.state.callee_saved));
+}
+
+fn readRule(reader: *Reader) ReadError!eh_frame.Rule {
+    return switch (try reader.byte()) {
+        0 => .same,
+        1 => .{ .at_cfa = @bitCast(try reader.word()) },
+        2 => .{ .reg = try reader.byte() },
+        else => if (checks) error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
+    };
+}
+
+fn readFrameMark(reader: *Reader) ReadError!eh_frame.FrameMark {
+    const offset = try reader.word();
+    const cfa_base: eh_frame.CfaBase = switch (try reader.byte()) {
+        0 => .sp,
+        1 => .fp,
+        else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
+    };
+    return .{ .offset = offset, .state = .{
+        .cfa_base = cfa_base,
+        .cfa_offset = @bitCast(try reader.word()),
+        .fp = try readRule(reader),
+        .ra = try readRule(reader),
+        .callee_saved = try reader.flag(),
+    } };
+}
+
 const Reader = struct {
     bytes: []const u8,
     at: usize = 0,
@@ -649,7 +705,7 @@ test "pieces round-trip through their encoding" {
         .kind = .{ .proc = identity },
         .code = try sa.dupe(u8, "\x01\x02\x03\x04"),
         .entry = 0,
-        .frame = .{ .prologue_size = 4, .stack_alloc = 16, .frame_size = 32, .callee_saved_mask = 3, .epilogue_offset = 2, .uses_frame_pointer = true },
+        .frame = .{ .prologue_size = 4, .stack_alloc = 16, .frame_size = 32, .callee_saved_mask = 3, .epilogue_offset = 2, .uses_frame_pointer = true, .marks = &.{} },
         .refs = try sa.dupe(CodeExcerpt.Reference, &.{.{ .site = 0, .form = .call, .target = 1, .delta = 0, .veneer = .none }}),
         .symbolic_refs = try sa.dupe(CodeExcerpt.SymbolicReference, &.{.{ .site = 2, .form = .addr, .target = .{ .rc_helper = try sa.dupe(u8, "roc__helper") } }}),
         .lines = try sa.dupe(CodeExcerpt.LineEntry, &.{.{ .offset = 0, .loc = .{ .file = .some(0), .line = 3, .column = 1 }, .region = base.Region.from_raw_offsets(5, 9) }}),

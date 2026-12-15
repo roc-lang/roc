@@ -1029,7 +1029,7 @@ fn encodeObject(
         symbols,
         relocations,
         rodata_relocations,
-        codegen.getUnwindFunctions(),
+        .{ .functions = codegen.getUnwindFunctions(), .marks = codegen.getUnwindMarks() },
         .{
             .line = dwarf_sections.debug_line,
             .abbrev = dwarf_sections.debug_abbrev,
@@ -1101,7 +1101,7 @@ fn buildCompositionImage(
     defer _ = ObjectFileCompiler.Timing.lapDetail(timing, image_started, "unit_image_ns");
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
-    const object = ObjectWriter.indexedImageObject(arena_state.allocator(), target, code, rodata, zero_fill_size, symbols, relocations, rodata_relocations, codegen.getUnwindFunctions(), .{
+    const object = ObjectWriter.indexedImageObject(arena_state.allocator(), target, code, rodata, zero_fill_size, symbols, relocations, rodata_relocations, .{ .functions = codegen.getUnwindFunctions(), .marks = codegen.getUnwindMarks() }, .{
         .line = dwarf_sections.debug_line,
         .abbrev = dwarf_sections.debug_abbrev,
         .info = dwarf_sections.debug_info,
@@ -1378,7 +1378,7 @@ fn compileStaticDataObjectBytes(
         resolved.symbols,
         &.{},
         rodata_relocations.items,
-        &.{},
+        .{},
         null,
         &output,
     ) catch |err| switch (err) {

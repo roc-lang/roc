@@ -435,6 +435,7 @@ fn hostTarget(state: unit_walk.Walk.State, site: UnitImage.Site) ?usize {
 fn placedSite(view: UnitImage.View, state: unit_walk.Walk.State, slots: []const collections.OptionalU32, entry_size: u32, site: UnitImage.Site) bool {
     const region: UnitImage.Region = @fromBackingInt(site.region);
     if (!region.isAllocated()) return false;
+    if (region == .eh_frame) return false; // RUN_EH_FRAME
     if (region == .pdata) return slots[site.offset / entry_size] != .none;
     return if (view.siteAtom(site)) |atom| state.atoms[atom] else true;
 }
@@ -513,7 +514,7 @@ pub fn write(self: *const Plan, std_io: std.Io, inputs: Inputs, composed: RunIma
                 .data => .{ place.data + site.offset, composed.writable, bases.writable },
                 .pdata => .{ @as(u64, slots[site.offset / entry_size].get().?) * entry_size + site.offset % entry_size, composed.function_table, bases.function_table },
                 .xdata => .{ place.xdata + site.offset, composed.unwind_info, bases.unwind_info },
-                .bss, .debug_line, .debug_info, .debug_abbrev => unreachable, // a placed site is a field with bytes: in the block, the data or the unwind tables
+                .bss, .debug_line, .debug_info, .debug_abbrev, .eh_frame => unreachable, // a placed site is a field with bytes: in the block, the data or the unwind tables
             };
             const site_offset = part_base + in_part;
             const field = part[@intCast(in_part)..][0..width];
@@ -616,6 +617,7 @@ fn regionBase(place: Place, bases: Bases, region: UnitImage.Region) u64 {
         // one and no field refers into one.
         .pdata => base.invariant("run image invariant violated: a unit image refers into its function table", .{}),
         .debug_line, .debug_info, .debug_abbrev => unreachable, // debug fragments are never placed in a run image
+        .eh_frame => unreachable, // RUN_EH_FRAME
     };
 }
 

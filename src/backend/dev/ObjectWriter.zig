@@ -74,7 +74,7 @@ pub fn generateObjectFileWithDebug(
         .addend = rel.addend,
     };
     const rodata_piece = [1]UnitImage.SectionPiece{.{ .offset = 0, .bytes = rodata }};
-    return generateIndexedObjectFileWithDebug(allocator, target, code, .whole(&rodata_piece), 0, symbols, indexed.items, indexed_data, &.{}, debug, output);
+    return generateIndexedObjectFileWithDebug(allocator, target, code, .whole(&rodata_piece), 0, symbols, indexed.items, indexed_data, .{}, debug, output);
 }
 
 /// Write producer-resolved relocations. Every target indexes the supplied symbol column.
@@ -82,11 +82,8 @@ pub fn generateObjectFileWithDebug(
 /// `zero_fill_size` is the byte size of the object's zero-fill section, which
 /// symbols in `.zero_fill` address; the object stores no bytes for it.
 ///
-/// `unwind_functions` names every callable range code generation recorded,
-/// including reference-count helpers emitted inline after a procedure body
-/// without a symbol of their own. Windows unwind tables must cover those
-/// ranges too: a frame whose return address has no `.pdata` entry is walked
-/// as a leaf, which corrupts every frame above it.
+/// `unwind` is what code generation recorded about the frames of the code
+/// it emitted, which the object's unwind tables describe.
 pub fn generateIndexedObjectFileWithDebug(
     allocator: Allocator,
     target: RocTarget,
@@ -96,11 +93,11 @@ pub fn generateIndexedObjectFileWithDebug(
     symbols: []const Symbol,
     relocations: []const IndexedRelocation,
     rodata_relocations: []const IndexedDataRelocation,
-    unwind_functions: []const object.coff.FunctionInfo,
+    unwind: Unwind,
     debug: ?DebugSections,
     output: *std.ArrayList(u8),
 ) (Allocator.Error || error{UnsupportedTarget})!void {
-    emitIndexed(allocator, target, code, rodata, zero_fill_size, symbols, relocations, rodata_relocations, unwind_functions, debug, .{ .bytes = output }) catch |err| switch (err) {
+    emitIndexed(allocator, target, code, rodata, zero_fill_size, symbols, relocations, rodata_relocations, unwind, debug, .{ .bytes = output }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnsupportedTarget => return error.UnsupportedTarget,
         // Only reading an object into its image form fails these ways.
@@ -128,14 +125,75 @@ pub fn indexedImageObject(
     symbols: []const Symbol,
     relocations: []const IndexedRelocation,
     rodata_relocations: []const IndexedDataRelocation,
-    unwind_functions: []const object.coff.FunctionInfo,
+    unwind: Unwind,
     debug: ?DebugSections,
     keep_debug: bool,
 ) (UnitImage.BuildError || error{UnsupportedTarget})!UnitImage.Object {
     var out: UnitImage.Object = undefined;
-    try emitIndexed(arena, target, code, rodata, zero_fill_size, symbols, relocations, rodata_relocations, unwind_functions, debug, .{ .image_object = .{ .arena = arena, .keep_debug = keep_debug, .out = &out } });
+    try emitIndexed(arena, target, code, rodata, zero_fill_size, symbols, relocations, rodata_relocations, unwind, debug, .{ .image_object = .{ .arena = arena, .keep_debug = keep_debug, .out = &out } });
     return out;
 }
+
+/// What code generation recorded about the frames of the code it emitted.
+pub const Unwind = struct {
+    /// Every callable range, including reference-count helpers emitted
+    /// inline after a procedure body without a symbol of their own. Unwind
+    /// tables must cover those ranges too: an unwinder walks a frame whose
+    /// return address no entry covers as a leaf, or stops there, which
+    /// loses every frame above it.
+    functions: []const object.coff.FunctionInfo = &.{},
+    /// The frame marks the functions index (`FunctionInfo.marks_start`),
+    /// offsets from each function's start.
+    marks: []const object.eh_frame.FrameMark = &.{},
+};
+
+/// The `.eh_frame` section for `unwind`'s functions: a CIE and an FDE per
+/// fragment (`eh_frame.fragments`), each FDE's address a site naming the
+/// text offset its fragment starts at.
+const EncodedEhFrame = struct {
+    encoder: object.eh_frame.Encoder,
+    sites: std.ArrayList(object.EhFrame.Site) = .empty,
+
+    fn init(allocator: Allocator, isa: object.eh_frame.Isa, unwind: Unwind) Allocator.Error!EncodedEhFrame {
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var functions: std.ArrayList(object.eh_frame.Function) = .empty;
+        for (unwind.functions) |function| {
+            if (function.start_offset == function.end_offset) continue;
+            // Every function the dev backend emits builds a frame, whose
+            // prologue records marks.
+            std.debug.assert(function.marks_len != 0);
+            try functions.append(arena, .{
+                .start = function.start_offset,
+                .end = function.end_offset,
+                .marks = unwind.marks[function.marks_start..][0..function.marks_len],
+                .saved = .of(isa, function.callee_saved_mask, function.frame_size),
+            });
+        }
+        var self: EncodedEhFrame = .{ .encoder = .{ .isa = isa } };
+        errdefer self.deinit(allocator);
+        try object.eh_frame.encodeFunctions(allocator, arena, &self.encoder, functions.items, Site{ .self = &self, .allocator = allocator }, Site.add);
+        return self;
+    }
+
+    const Site = struct {
+        self: *EncodedEhFrame,
+        allocator: Allocator,
+        fn add(context: Site, field_offset: u32, text_offset: u32) Allocator.Error!void {
+            try context.self.sites.append(context.allocator, .{ .field_offset = field_offset, .text_offset = text_offset });
+        }
+    };
+
+    fn deinit(self: *EncodedEhFrame, allocator: Allocator) void {
+        self.encoder.deinit(allocator);
+        self.sites.deinit(allocator);
+    }
+
+    fn section(self: *const EncodedEhFrame) object.EhFrame {
+        return .{ .bytes = self.encoder.out.items, .sites = self.sites.items };
+    }
+};
 
 /// What `emitIndexed` produces from a populated format writer.
 const Emit = union(enum) {
@@ -154,7 +212,7 @@ fn emitIndexed(
     symbols: []const Symbol,
     relocations: []const IndexedRelocation,
     rodata_relocations: []const IndexedDataRelocation,
-    unwind_functions: []const object.coff.FunctionInfo,
+    unwind: Unwind,
     debug: ?DebugSections,
     emit: Emit,
 ) (UnitImage.BuildError || error{UnsupportedTarget})!void {
@@ -176,6 +234,9 @@ fn emitIndexed(
             elf.setRodata(rodata);
             elf.setZeroFill(zero_fill_size);
             if (debug) |d| elf.debug = d;
+            var eh = try EncodedEhFrame.init(allocator, ehIsa(isa), unwind);
+            defer eh.deinit(allocator);
+            elf.eh_frame = eh.section();
 
             // Add symbols
             for ([_]bool{ false, true }) |global| {
@@ -220,6 +281,9 @@ fn emitIndexed(
             macho.setRodata(rodata);
             macho.setZeroFill(zero_fill_size);
             if (debug) |d| macho.debug = d;
+            var eh = try EncodedEhFrame.init(allocator, ehIsa(isa), unwind);
+            defer eh.deinit(allocator);
+            macho.eh_frame = eh.section();
 
             // Add symbols (underscore prefix for C ABI is added in MachOWriter.write())
             // A relocation names its target by symbol table index, so a
@@ -304,7 +368,7 @@ fn emitIndexed(
             // helpers) still need unwind entries. Procedures record themselves
             // too, so a range that starts where a published symbol starts is
             // already covered and is skipped rather than duplicated.
-            for (unwind_functions) |function| {
+            for (unwind.functions) |function| {
                 if (function.start_offset == function.end_offset) continue;
                 if (covered_starts.contains(function.start_offset)) continue;
                 var info = function;
@@ -327,6 +391,13 @@ fn emitIndexed(
         },
         .other => return error.UnsupportedTarget,
     }
+}
+
+fn ehIsa(isa: @import("isa.zig").Isa) object.eh_frame.Isa {
+    return switch (isa) {
+        .x86_64 => .x86_64,
+        .aarch64 => .aarch64,
+    };
 }
 
 /// Symbol information for object file generation
@@ -672,7 +743,7 @@ test "x86_64 windows object covers recorded helper ranges without symbols" {
     }) |case| {
         var output: std.ArrayList(u8) = .empty;
         defer output.deinit(allocator);
-        try generateIndexedObjectFileWithDebug(allocator, .x64win, code, .{}, 0, symbols, &.{}, &.{}, case.recorded, null, &output);
+        try generateIndexedObjectFileWithDebug(allocator, .x64win, code, .{}, 0, symbols, &.{}, &.{}, .{ .functions = case.recorded }, null, &output);
 
         // No .rdata, so .pdata is the second section header; each x64 entry is 12 bytes.
         const num_sections = std.mem.readInt(u16, output.items[2..4], .little);
@@ -1048,7 +1119,7 @@ test "indexed object relocations preserve targets through format symbol ordering
         var output: std.ArrayList(u8) = .empty;
         defer output.deinit(allocator);
         const zero_piece = [1]UnitImage.SectionPiece{.{ .offset = 0, .bytes = &(@as([32]u8, @splat(0))) }};
-        try generateIndexedObjectFileWithDebug(allocator, target, &(@as([32]u8, @splat(0))), .whole(&zero_piece), 0, &symbols, &relocations, &data_relocations, &.{}, null, &output);
+        try generateIndexedObjectFileWithDebug(allocator, target, &(@as([32]u8, @splat(0))), .whole(&zero_piece), 0, &symbols, &relocations, &data_relocations, .{}, null, &output);
         const decoded = try TestObjectTables.read(target, output.items);
         const expected = [_][]const u8{ "local_data", "external_function", "local_data", "global_data" };
         try std.testing.expectEqual(@as(usize, 4), decoded.text.len / decoded.relocation_size);

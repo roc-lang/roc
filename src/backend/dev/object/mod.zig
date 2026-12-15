@@ -13,6 +13,7 @@ const std = @import("std");
 pub const elf = @import("elf.zig");
 pub const macho = @import("macho.zig");
 pub const coff = @import("coff.zig");
+pub const eh_frame = @import("eh_frame.zig");
 
 /// A section referenced by a field in a DWARF debug section.
 pub const DebugRelocTarget = enum {
@@ -44,6 +45,19 @@ pub const DebugSections = struct {
     info: []const u8 = &.{},
     line_relocs: []const DebugReloc = &.{},
     info_relocs: []const DebugReloc = &.{},
+};
+
+/// An object's `.eh_frame` section, borrowed from the caller: its bytes,
+/// and for each FDE the offset of its address field and the text offset of
+/// the code the FDE describes, which the object relocates.
+pub const EhFrame = struct {
+    bytes: []const u8 = &.{},
+    sites: []const Site = &.{},
+
+    pub const Site = struct {
+        field_offset: u32,
+        text_offset: u32,
+    };
 };
 
 pub const ElfWriter = elf.ElfWriter;

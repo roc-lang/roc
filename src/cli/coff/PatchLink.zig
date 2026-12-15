@@ -289,6 +289,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
                 .block, .data, .pdata, .xdata => {},
                 // Debug words are not loaded.
                 .bss, .debug_line, .debug_info, .debug_abbrev => continue,
+                .eh_frame => unreachable, // a COFF image carries no DWARF call frame information
             }
             try fixups.append(gpa, place.base(region) + site.offset);
         }
@@ -551,7 +552,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
                 },
                 // Zero-fill: the window is already zero.
                 .bss => {},
-                .debug_line, .debug_info, .debug_abbrev, .pdata, .xdata => unreachable, // image symbols live only in the block, the data and the zero-fill
+                .debug_line, .debug_info, .debug_abbrev, .pdata, .xdata, .eh_frame => unreachable, // image symbols live only in the block, the data and the zero-fill
             },
         }
     }
@@ -642,6 +643,7 @@ const Place = struct {
             .bss => self.bss,
             .pdata => self.pdata,
             .xdata => self.xdata,
+            .eh_frame => unreachable, // a COFF image carries no DWARF call frame information
             .debug_abbrev => self.debug[0],
             .debug_info => self.debug[1],
             .debug_line => self.debug[2],
@@ -879,6 +881,7 @@ const Context = struct {
         return switch (region) {
             .block, .data, .pdata, .xdata => self.out[@intCast(self.fileOffsetOf(place.base(region)))..][0..len],
             .bss => &.{},
+            .eh_frame => unreachable, // a COFF image carries no DWARF call frame information
             .debug_abbrev, .debug_info, .debug_line => self.out[@intCast(self.sections[self.debug_index[debugSlot(region)].?].raw_offset + place.base(region))..][0..len],
         };
     }
@@ -889,7 +892,7 @@ fn debugSlot(region: UnitImage.Region) usize {
         .debug_abbrev => 0,
         .debug_info => 1,
         .debug_line => 2,
-        .block, .data, .bss, .pdata, .xdata => unreachable, // only debug regions have fragment slots
+        .block, .data, .bss, .pdata, .xdata, .eh_frame => unreachable, // only debug regions have fragment slots
     };
 }
 
@@ -949,7 +952,7 @@ const Task = struct {
                 .block => 0,
                 .data, .bss => 1,
                 .pdata, .xdata => 2,
-                .debug_line, .debug_info, .debug_abbrev => unreachable, // image symbols live only in allocated regions
+                .debug_line, .debug_info, .debug_abbrev, .eh_frame => unreachable, // image symbols live only in the block, the data, the zero-fill and the unwind tables
             };
             const section = context.sections[
                 switch (section_slot) {

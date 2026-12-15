@@ -31,6 +31,7 @@ const RelocationMod = @import("Relocation.zig");
 const LirCodeGenMod = @import("LirCodeGen.zig");
 const abiOf = @import("isa.zig").abiOf;
 const SymbolTable = @import("SymbolTable.zig");
+const eh_frame = @import("object/eh_frame.zig");
 
 /// Whether a symbol's name means the same thing in every program.
 pub const SymbolScope = SymbolTable.Scope;
@@ -110,6 +111,9 @@ pub const Frame = struct {
     callee_saved_mask: u32,
     epilogue_offset: u32,
     uses_frame_pointer: bool,
+    /// Frame-state changes at instruction boundaries, by offset from the
+    /// function's first byte, in increasing offset order.
+    marks: []const eh_frame.FrameMark,
 };
 
 /// What an excerpt holds. Procedures and helpers are named by
@@ -674,6 +678,7 @@ fn copyExcerpts(a: Allocator, excerpts: *std.ArrayList(Excerpt), set: *const Set
             .proc, .message_pool_run, .branch_island => source.kind,
         };
         excerpt.code = try a.dupe(u8, source.code);
+        excerpt.frame = try cloneFrame(a, source.frame);
         const refs = try a.dupe(Reference, source.refs);
         for (refs) |*ref| ref.target += first;
         excerpt.refs = refs;
@@ -703,6 +708,13 @@ fn copyExcerpts(a: Allocator, excerpts: *std.ArrayList(Excerpt), set: *const Set
         excerpt.data_graph = if (source.data_graph) |graph| try graph.clone(a) else null;
         try excerpts.append(a, excerpt);
     }
+}
+
+/// `frame` with its marks owned by `a`.
+fn cloneFrame(a: Allocator, frame: ?Frame) Allocator.Error!?Frame {
+    var owned = frame orelse return null;
+    owned.marks = try a.dupe(eh_frame.FrameMark, owned.marks);
+    return owned;
 }
 
 /// `loc` with its file index carried from one source-file domain to another
@@ -1308,6 +1320,7 @@ pub fn extractPrepared(
     if (covered != code.len) return error.UncoveredCode;
 
     const unwind = codegen.getUnwindFunctions();
+    const unwind_marks = codegen.getUnwindMarks();
     const relocations = try codegen.excerptRelocations(allocator);
     defer allocator.free(relocations);
     // Each symbol's name, copied into the set once however many relocations
@@ -1370,6 +1383,7 @@ pub fn extractPrepared(
                 .callee_saved_mask = function.callee_saved_mask,
                 .epilogue_offset = function.epilogue_offset,
                 .uses_frame_pointer = function.uses_frame_pointer,
+                .marks = try arena_allocator.dupe(eh_frame.FrameMark, unwind_marks[function.marks_start..][0..function.marks_len]),
             };
         } else null;
 
@@ -1863,6 +1877,7 @@ pub fn retainReachable(allocator: Allocator, set: *const Set, catalog: *const Pr
             .proc, .message_pool_run, .branch_island => source.kind,
         };
         excerpt.code = try a.dupe(u8, source.code);
+        excerpt.frame = try cloneFrame(a, source.frame);
         const refs = try a.dupe(Reference, source.refs);
         for (refs) |*ref| ref.target = new_index[ref.target];
         excerpt.refs = refs;
@@ -2026,6 +2041,7 @@ pub fn arrange(allocator: Allocator, set: *const Set, host_visible: []const Data
             .proc, .message_pool_run, .branch_island => source.kind,
         };
         out.code = try a.dupe(u8, source.code);
+        out.frame = try cloneFrame(a, source.frame);
         const refs = try a.dupe(Reference, source.refs);
         for (refs) |*ref| ref.target = position[ref.target];
         out.refs = refs;
@@ -2422,7 +2438,7 @@ pub fn verifyRoundTrip(
         std.debug.print("ROUNDTRIP relocation mismatch: original {d}, fresh {d}\n", .{ original.getRelocations().len, fresh.getRelocations().len });
         return error.RoundTripMismatch;
     }
-    if (!unwindMatches(original.getUnwindFunctions(), fresh.getUnwindFunctions())) {
+    if (!unwindFunctionsMatch(original, fresh)) {
         std.debug.print("ROUNDTRIP unwind mismatch: original {d}, fresh {d}\n", .{ original.getUnwindFunctions().len, fresh.getUnwindFunctions().len });
         return error.RoundTripMismatch;
     }
@@ -2472,6 +2488,25 @@ fn relocationEql(comptime CG: type, original: *CG, fresh: *CG, lhs: IndexedReloc
             std.mem.eql(u8, original.symbolName(data.symbol), fresh.symbolName(rhs.linked_data.symbol)),
         .local_data, .retired => false,
     };
+}
+
+/// Whether two programs recorded the same functions with the same frame
+/// marks, wherever in their mark lists the marks sit.
+fn unwindFunctionsMatch(original: anytype, fresh: @TypeOf(original)) bool {
+    const original_functions = original.getUnwindFunctions();
+    const fresh_functions = fresh.getUnwindFunctions();
+    if (original_functions.len != fresh_functions.len) return false;
+    for (original_functions, fresh_functions) |lhs, rhs| {
+        var lhs_shape = lhs;
+        var rhs_shape = rhs;
+        lhs_shape.marks_start = 0;
+        rhs_shape.marks_start = 0;
+        if (!std.meta.eql(lhs_shape, rhs_shape)) return false;
+        const lhs_marks = original.getUnwindMarks()[lhs.marks_start..][0..lhs.marks_len];
+        const rhs_marks = fresh.getUnwindMarks()[rhs.marks_start..][0..rhs.marks_len];
+        if (!unwindMatches(lhs_marks, rhs_marks)) return false;
+    }
+    return true;
 }
 
 fn unwindMatches(original: anytype, fresh: @TypeOf(original)) bool {
@@ -3196,7 +3231,7 @@ fn testProc(id: u8, code: []const u8, refs: []const Reference, symbolic_refs: []
         .kind = .{ .proc = lir.ProcIdentity.forTest(id) },
         .code = code,
         .entry = 0,
-        .frame = .{ .prologue_size = 1, .stack_alloc = 0, .frame_size = 0, .callee_saved_mask = 0, .epilogue_offset = 1, .uses_frame_pointer = true },
+        .frame = .{ .prologue_size = 1, .stack_alloc = 0, .frame_size = 0, .callee_saved_mask = 0, .epilogue_offset = 1, .uses_frame_pointer = true, .marks = &.{} },
         .refs = refs,
         .symbolic_refs = symbolic_refs,
         .relocations = relocations,

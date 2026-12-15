@@ -283,7 +283,8 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
                 // Debug words are not loaded.
                 .block => unreachable, // the image builder admits no absolute words in code, which cannot be rebased
                 .bss, .debug_line, .debug_info, .debug_abbrev => continue,
-                .pdata, .xdata => unreachable, // a Mach-O image carries no unwind regions
+                .eh_frame => unreachable, // call frame information holds only PC-relative fields
+                .pdata, .xdata => unreachable, // a Mach-O image carries no Windows unwind regions
             }
             const fixup: Fixup = .{ .segment = data_segment_index, .offset = place.data - data_vmaddr + site.offset };
             if (site.target_region == UnitImage.import_target) {
@@ -492,8 +493,8 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
                 },
                 // Zero-fill: the window is already zero.
                 .bss => {},
-                .debug_line, .debug_info, .debug_abbrev => unreachable, // image symbols live only in allocated regions
-                .pdata, .xdata => unreachable, // a Mach-O image carries no unwind regions
+                .debug_line, .debug_info, .debug_abbrev, .eh_frame => unreachable, // image symbols live only in the block, the data and the zero-fill
+                .pdata, .xdata => unreachable, // a Mach-O image carries no Windows unwind regions
             },
         }
     }
@@ -591,7 +592,8 @@ const Place = struct {
             .block => self.block,
             .data => self.data,
             .bss => self.bss,
-            .pdata, .xdata => unreachable, // a Mach-O image carries no unwind regions
+            .eh_frame => unreachable, // MACHO_EH_FRAME
+            .pdata, .xdata => unreachable, // a Mach-O image carries no Windows unwind regions
             .debug_abbrev => self.debug[0],
             .debug_info => self.debug[1],
             .debug_line => self.debug[2],
@@ -779,7 +781,8 @@ const Context = struct {
             .block => self.out[@intCast(self.fileOffsetOf(place.block))..][0..len],
             .data => self.out[@intCast(self.fileOffsetOf(place.data))..][0..len],
             .bss => &.{},
-            .pdata, .xdata => unreachable, // a Mach-O image carries no unwind regions
+            .eh_frame => unreachable, // MACHO_EH_FRAME
+            .pdata, .xdata => unreachable, // a Mach-O image carries no Windows unwind regions
             .debug_abbrev => self.out[@intCast(self.debug_offsets[0] + place.debug[0])..][0..len],
             .debug_info => self.out[@intCast(self.debug_offsets[1] + place.debug[1])..][0..len],
             .debug_line => self.out[@intCast(self.debug_offsets[2] + place.debug[2])..][0..len],
@@ -862,8 +865,8 @@ const Task = struct {
                     .block => 0,
                     .data => 1,
                     .bss => 2,
-                    .debug_line, .debug_info, .debug_abbrev => unreachable, // image symbols live only in allocated regions
-                    .pdata, .xdata => unreachable, // a Mach-O image carries no unwind regions
+                    .debug_line, .debug_info, .debug_abbrev, .eh_frame => unreachable, // image symbols live only in the block, the data and the zero-fill
+                    .pdata, .xdata => unreachable, // a Mach-O image carries no Windows unwind regions
                 }
             ];
             std.mem.writeInt(u16, entry[6..8], 0, .little);
@@ -882,6 +885,7 @@ const Task = struct {
         for (view.sites()[range.first..][0..range.count]) |site| {
             if (view.siteAtom(site)) |atom| if (!atoms_reached[atom]) continue;
             const region: UnitImage.Region = @fromBackingInt(site.region);
+            if (region == .eh_frame) continue; // MACHO_EH_FRAME
             const kind: UnitImage.SiteKind = @fromBackingInt(site.kind);
             const out = context.regionOut(place, view, region);
             const field = out[site.offset..][0..@intCast(UnitImage.kindWidth(kind))];

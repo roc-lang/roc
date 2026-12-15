@@ -30,6 +30,7 @@
 //! of a path (`key`).
 const std = @import("std");
 const build_options = @import("build_options");
+const eh_frame = @import("backend").dev.object.eh_frame;
 const Allocator = std.mem.Allocator;
 
 /// ELF artifact identity, independent of whether its load addresses slide.
@@ -83,7 +84,8 @@ pub const app_base: u64 = 0x4000_0000;
 pub const provide_window: u64 = 64 * 1024;
 /// Program header entries the reserved table holds.
 pub const phdr_capacity: u32 = 32;
-/// Spare program header entries kept for the app's segments; two are used.
+/// Spare program header entries kept for the app: two for its segments, and
+/// a third for `PT_GNU_EH_FRAME` when the host has none.
 pub const spare_phdrs: u32 = 4;
 
 const phdr_size = 56;
@@ -404,7 +406,7 @@ fn hashList(hasher: *std.crypto.hash.sha2.Sha256, list: []const []const u8) void
 }
 
 /// The record format; bumped whenever `finish`'s output changes.
-pub const format_version: u32 = 6;
+pub const format_version: u32 = 7;
 const magic = "RHST".*;
 /// The offset of the host's bytes in a record, so they can be copied by
 /// file range from a page boundary.
@@ -464,7 +466,14 @@ const Header = extern struct {
     /// The `.dynamic` entries holding the table's address and size.
     rela_entry: u32,
     relasz_entry: u32,
-    reserved1: u32 = 0,
+    /// The call frame information's section and its index's section; 0
+    /// when the host has none. A link moves the host's records into the
+    /// app's (`patch_link.zig`).
+    eh_frame_index: u32,
+    eh_frame_hdr_index: u32,
+    /// The program header naming the index: the host's `PT_GNU_EH_FRAME`,
+    /// or the spare after the app's segments when the host has none.
+    eh_frame_phdr: u32,
     total_size: u64,
     /// BLAKE3 of the host's bytes: what identifies the host in a link's
     /// build id, whatever compiler or key produced it.
@@ -509,9 +518,11 @@ pub fn finish(allocator: Allocator, exe: []u8, provides: []const []const u8, kee
     var first_delta: ?u64 = null;
     var host_end: u64 = 0;
     var dynamic: ?[2]u64 = null;
+    var eh_frame_phdr: ?u32 = null;
     for (0..phnum) |index| {
         const at: usize = @intCast(phoff + index * phdr_size);
         if (readU32(exe, at) == PT_DYNAMIC) dynamic = .{ readU64(exe, at + 8), readU64(exe, at + 32) };
+        if (readU32(exe, at) == PT_GNU_EH_FRAME) eh_frame_phdr = @intCast(index);
         if (readU32(exe, at) != PT_LOAD) continue;
         const offset = readU64(exe, at + 8);
         const vaddr = readU64(exe, at + 16);
@@ -529,6 +540,8 @@ pub fn finish(allocator: Allocator, exe: []u8, provides: []const []const u8, kee
     var build_id_size: u32 = 0;
     var symtab_index: u32 = 0;
     var debug_indices = [_]u32{ 0, 0, 0 };
+    var eh_frame_index: u32 = 0;
+    var eh_frame_hdr_index: u32 = 0;
     // Section-backed windows, by their address and file offset.
     var procedure_section: ?[2]u64 = null;
     var value_section: ?[2]u64 = null;
@@ -559,6 +572,18 @@ pub fn finish(allocator: Allocator, exe: []u8, provides: []const []const u8, kee
             build_id_size = descsz;
         } else if (section_type == SHT_SYMTAB) {
             symtab_index = @intCast(index);
+        } else if (std.mem.eql(u8, name, ".eh_frame")) {
+            // A link copies its records into the app region, which moves
+            // their pointers relative to their place by at most the 2 GiB
+            // the app region spans: a move to its start shows they hold one
+            // of the forms a link can relocate, wide enough to reach.
+            const records = sliceAt(exe, offset, size) orelse return error.UnexpectedHostLayout;
+            const copy = try allocator.dupe(u8, records);
+            defer allocator.free(copy);
+            eh_frame.relocateSection(copy, addr, app_base) catch return error.UnexpectedHostLayout;
+            eh_frame_index = @intCast(index);
+        } else if (std.mem.eql(u8, name, ".eh_frame_hdr")) {
+            eh_frame_hdr_index = @intCast(index);
         } else if (std.mem.eql(u8, name, ".debug_line")) {
             debug_indices[0] = @intCast(index);
         } else if (std.mem.eql(u8, name, ".debug_info")) {
@@ -773,6 +798,9 @@ pub fn finish(allocator: Allocator, exe: []u8, provides: []const []const u8, kee
         .rela_section = dynamic_info.rela_section,
         .rela_entry = dynamic_info.rela_entry,
         .relasz_entry = dynamic_info.relasz_entry,
+        .eh_frame_index = eh_frame_index,
+        .eh_frame_hdr_index = eh_frame_hdr_index,
+        .eh_frame_phdr = eh_frame_phdr orelse phnum + 2,
         .total_size = total,
         .host_digest = @splat(0),
     };
@@ -1000,6 +1028,7 @@ fn readU64(bytes: []const u8, at: usize) u64 {
 
 const PT_LOAD = 1;
 const PT_PHDR = 6;
+const PT_GNU_EH_FRAME = 0x6474e550;
 const ET_REL = 1;
 const ET_EXEC = 2;
 const ET_DYN = 3;
