@@ -263,7 +263,7 @@ pub fn buildList(elem: *const TypeDesc, dst: *RocList, elems: []const [*]const u
         dst.* = zstList(elems.len);
         return;
     }
-    const data = utils.allocateWithRefcount(elem.size * elems.len, elem.alignment, elem.flags.contains_refcounted, ops);
+    const data = utils.allocateWithRefcount(utils.checkedByteCount(elems.len, elem.size, ops), elem.alignment, elem.flags.contains_refcounted, ops);
     for (elems, 0..) |src, index| {
         walk.copyBytes(data + index * elem.size, src, elem.size);
     }
@@ -371,7 +371,7 @@ pub fn adapt(plan: *const AdaptPlan, dst: [*]u8, src: [*]const u8, ops: *RocOps)
                     target.* = zstList(len);
                     continue;
                 }
-                const data = utils.allocateWithRefcount(to_elem.size * len, to_elem.alignment, to_elem.flags.contains_refcounted, ops);
+                const data = utils.allocateWithRefcount(utils.checkedByteCount(len, to_elem.size, ops), to_elem.alignment, to_elem.flags.contains_refcounted, ops);
                 target.* = .{ .bytes = data, .length = len, .capacity_or_alloc_ptr = RocList.encodeCapacity(len) };
                 // A list of zero-sized elements has no bytes (`zstList`):
                 // each element reads none, so any address stands for it.
@@ -535,20 +535,20 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
             walk.copyBytes(req.out, at, e.width);
         },
         .append_unsafe => writeList(req.out, if (e.width == 0)
-            a.zeroSizedKeeping(a.len() + 1)
+            a.zeroSizedKeeping(RocList.checkedZeroSizedLen(@as(u64, a.len()) + 1, ops))
         else
             list.listAppendUnsafe(a, req.element, e.width, &walk.elemCopy)),
         .concat => {
             const b = req.list2.?.*;
             writeList(req.out, if (e.width == 0)
-                a.zeroSizedKeeping(a.len() + b.len())
+                a.zeroSizedKeeping(RocList.checkedZeroSizedLen(@as(u64, a.len()) + b.len(), ops))
             else
                 list.listConcat(a, b, e.alignment, e.width, e.rc, e.context, e.inc, e.context, e.dec, m0, mode(req.unique_args, 1), ops));
         },
         .append_range_within => {
             const count = req.n[1];
             writeList(req.out, if (e.width == 0)
-                a.zeroSizedKeeping(a.len() + @as(usize, @intCast(count)))
+                a.zeroSizedKeeping(RocList.checkedZeroSizedLen(@as(u64, a.len()) +| count, ops))
             else if (count == 0)
                 a
             else
@@ -564,7 +564,7 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
         .append_range_within_unsafe => {
             const count = req.n[1];
             writeList(req.out, if (e.width == 0)
-                a.zeroSizedKeeping(a.len() + @as(usize, @intCast(count)))
+                a.zeroSizedKeeping(RocList.checkedZeroSizedLen(@as(u64, a.len()) +| count, ops))
             else if (count == 0)
                 a
             else
@@ -573,12 +573,12 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
         .append_sublist => {
             const count = req.n[1];
             writeList(req.out, if (e.width == 0)
-                a.zeroSizedKeeping(a.len() + @as(usize, @intCast(count)))
+                a.zeroSizedKeeping(RocList.checkedZeroSizedLen(@as(u64, a.len()) +| count, ops))
             else
                 list.listAppendSublist(a, req.list2.?.*, req.n[0], count, e.alignment, e.width, e.rc, e.context, e.inc, e.context, e.dec, m0, ops));
         },
         .prepend => writeList(req.out, if (e.width == 0)
-            a.zeroSizedKeeping(a.len() + 1)
+            a.zeroSizedKeeping(RocList.checkedZeroSizedLen(@as(u64, a.len()) + 1, ops))
         else
             list.listPrepend(a, e.alignment, req.element, e.width, e.rc, e.context, e.inc, e.context, e.dec, m0, &walk.elemCopy, ops)),
         .swap => writeList(req.out, if (e.width == 0)
