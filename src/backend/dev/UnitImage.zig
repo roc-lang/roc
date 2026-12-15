@@ -1903,12 +1903,6 @@ pub const EhPointer = struct {
     addend: i64,
 };
 
-/// Put every call frame information section of an object in the one form
-/// images carry (`eh_frame.normalize`), each FDE's address a `pc32`
-/// relocation (appended to `relocs`) to what `pointers`, the section's
-/// pointer fields, say it names. Every object reader and writer passes its
-/// call frame information through here, so an image holds the same bytes
-/// whichever way its object arrived.
 /// An FDE's address field in `.eh_frame` records the dev backend encoded,
 /// and the offset in the text section of the code it describes.
 pub const EhFrameSite = struct {
@@ -1940,6 +1934,13 @@ pub fn addNormalizedEhFrame(arena: Allocator, sections: []Section, section_index
     section.addralign = eh_frame.record_align;
 }
 
+/// Put every call frame information section of an object in the one form
+/// images carry (`eh_frame.normalize`), each FDE's address a `pc32`
+/// relocation (appended to `relocs`) to what `pointers`, the section's
+/// pointer fields, say it names. Every object reader passes its call frame
+/// information through here; the dev backend's image objects are encoded
+/// in that form already (`addNormalizedEhFrame`), so an image holds the
+/// same bytes whichever way its object arrived.
 pub fn normalizeEhFrames(arena: Allocator, sections: []Section, pointers: []const EhPointer, relocs: *std.ArrayList(Reloc)) BuildError!void {
     var by_field: std.AutoHashMapUnmanaged(struct { u32, u64 }, EhPointer) = .empty;
     for (pointers) |pointer| {

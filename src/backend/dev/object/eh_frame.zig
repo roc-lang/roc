@@ -379,12 +379,6 @@ fn appendU32(out: *std.ArrayList(u8), gpa: Allocator, value: u32) Allocator.Erro
     try out.appendSlice(gpa, &bytes);
 }
 
-fn appendU64(out: *std.ArrayList(u8), gpa: Allocator, value: u64) Allocator.Error!void {
-    var bytes: [8]u8 = undefined;
-    std.mem.writeInt(u64, &bytes, value, .little);
-    try out.appendSlice(gpa, &bytes);
-}
-
 /// Pad the record that starts at `start` (its length field) with
 /// `DW_CFA_nop` to a multiple of `record_align`, and write its length.
 fn finishRecord(out: *std.ArrayList(u8), gpa: Allocator, start: usize) Allocator.Error!void {
