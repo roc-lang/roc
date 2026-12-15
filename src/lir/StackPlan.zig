@@ -33,6 +33,10 @@ ranges: std.ArrayList(Range) = .empty,
 // Solving's working storage, kept with the plan so a plan reused for the
 // next procedure (see `Indexes`) allocates only past its earlier sizes.
 blocks: std.ArrayList(Block) = .empty,
+/// Every block's last position, ascending: the blocks in layout order. Only a
+/// block's last node can have a successor other than the node at the next
+/// position.
+block_lasts: std.ArrayList(u32) = .empty,
 block_states: std.ArrayList(BlockState) = .empty,
 loop_epochs: collections.EpochSet(u32, .stamps, .internal) = .{},
 units: std.ArrayList(Unit) = .empty,
@@ -204,6 +208,7 @@ pub fn deinit(self: *Self) void {
     self.slots.deinit(a);
     self.ranges.deinit(a);
     self.blocks.deinit(a);
+    self.block_lasts.deinit(a);
     self.block_states.deinit(a);
     self.loop_epochs.deinit(a);
     self.units.deinit(a);
@@ -476,6 +481,7 @@ fn appendBlock(self: *Self, blocks: *std.ArrayList(Block), first: u32, position:
         current = next;
     }
     try blocks.append(self.allocator, .{ .first = first, .start = start, .end = position.* });
+    try self.block_lasts.append(self.allocator, position.* - 1);
 }
 fn accessLess(self: *Self, a: Access, b: Access) bool {
     if (a.value != b.value) return a.value < b.value;
@@ -615,7 +621,7 @@ const BlockStructure = struct {
         // order of blocks does not change which values interfere.
         {
             var position: u32 = 0;
-            for (blocks_by_loop) |block_index| {
+            for (blocks_by_loop, plan.block_lasts.items) |block_index, *last| {
                 const block = &blocks[block_index];
                 const start = position;
                 var current = block.first;
@@ -632,6 +638,7 @@ const BlockStructure = struct {
                 }
                 block.start = start;
                 block.end = position;
+                last.* = position - 1;
             }
         }
         const first_position = try allocator.alloc(u32, loop_count);
@@ -918,6 +925,7 @@ pub fn solve(self: *Self) Allocator.Error!void {
 pub fn solveLifetimes(self: *Self) Allocator.Error!void {
     const blocks = &self.blocks;
     blocks.clearRetainingCapacity();
+    self.block_lasts.clearRetainingCapacity();
     var position: u32 = 0;
     for (self.nodes.items, 0..) |n, i| {
         if (n.block != .none) continue;
@@ -1100,19 +1108,7 @@ pub fn appendLifetimeBoundaries(self: *const Self, entry: u32, out: *std.ArrayLi
     const position_nodes = try self.allocator.alloc(u32, self.nodes.items.len);
     defer self.allocator.free(position_nodes);
     for (self.nodes.items, 0..) |n, i| position_nodes[n.position] = @intCast(i);
-    // Every block's last position, ascending. Only a block's last node can
-    // have a successor other than the node at the next position.
-    const block_lasts = try self.allocator.alloc(u32, self.blocks.items.len);
-    defer self.allocator.free(block_lasts);
-    {
-        var count: usize = 0;
-        for (position_nodes, 0..) |n, position| {
-            if (self.blocks.items[self.nodeBlock(n)].end - 1 != position) continue;
-            block_lasts[count] = @intCast(position);
-            count += 1;
-        }
-        std.debug.assert(count == block_lasts.len);
-    }
+    const block_lasts = self.block_lasts.items;
     const accesses = self.accesses.items;
     var begin: usize = 0;
     while (begin < accesses.len) {
