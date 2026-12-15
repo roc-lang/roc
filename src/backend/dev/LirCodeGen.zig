@@ -28938,8 +28938,11 @@ fn addBinaryLowLevelProc(
     operand_layout: layout.Idx,
     ret_layout: layout.Idx,
 ) Allocator.Error!lir.LIR.LirProcSpecId {
+    // Every shift builtin takes a U8 count, whatever the operand's width.
+    const is_shift = op == .num_shift_left_by or op == .num_shift_right_by or op == .num_shift_right_zf_by;
+    const rhs_layout: layout.Idx = if (is_shift) .u8 else operand_layout;
     const lhs = try addLocal(store, operand_layout);
-    const rhs = try addLocal(store, operand_layout);
+    const rhs = try addLocal(store, rhs_layout);
     const result = try addLocal(store, ret_layout);
     const ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
     const args = try store.addLocalSpan(&.{ lhs, rhs });
@@ -28952,7 +28955,7 @@ fn addBinaryLowLevelProc(
     } }, .test_fixture);
     const assign_rhs = try store.addCFStmt(.{ .assign_literal = .{
         .target = rhs,
-        .value = .{ .i64_literal = .{ .value = rhs_value, .layout_idx = operand_layout } },
+        .value = .{ .i64_literal = .{ .value = rhs_value, .layout_idx = rhs_layout } },
         .next = assign_op,
     } }, .test_fixture);
     const assign_lhs = try store.addCFStmt(.{ .assign_literal = .{
@@ -29157,6 +29160,9 @@ test "aggregate copy loops preserve exact bytes and base registers" {
     const allocator = std.testing.allocator;
     var source: [8208]u8 = undefined;
     var dest: [8208]u8 = undefined;
+    // r4 to r10, the callee-saved registers arm32 allocates as temporaries,
+    // plus r11 so the push keeps sp 8-byte aligned.
+    const arm32_r4_to_r11: u16 = @intCast(arm32.Call.CALLEE_SAVED_GENERAL_MASK | arm32.GeneralReg.r11.listBit());
     for (&source, 0..) |*byte, i| byte.* = @truncate(i *% 37 +% 11);
     for (0..80) |case| {
         const size: u32 = @intCast(if (case < 72) case else 8192 + case - 72);
@@ -29170,14 +29176,31 @@ test "aggregate copy loops preserve exact bytes and base registers" {
         const src = try cg.allocTempGeneral();
         const dst = try cg.allocTempGeneral();
         const temp = try cg.allocTempGeneral();
+        // This code runs bare, with no frame to save callee-saved registers.
+        // x86_64 and aarch64 have enough caller-saved temporaries for the copy.
+        // arm32 has only r0 to r3, so a copy of more than 32 bytes also takes
+        // r4 and r5, and the test saves r4 to r11 around the code itself.
+        switch (comptime isaOf(host_lir_codegen_target)) {
+            .aarch64, .x86_64 => {},
+            .arm32 => try cg.codegen.emit.push(arm32_r4_to_r11),
+        }
         try cg.codegen.emitLoadImm(src, @intCast(@intFromPtr(&source)));
         try cg.codegen.emitLoadImm(dst, @intCast(@intFromPtr(&dest)));
         try cg.copyChunked(temp, src, 1, dst, 1, size);
         // Reuse both original bases after the copy, detecting clobbered bases.
         try cg.emitLoadW8(temp, src, 0);
         try cg.emitStoreW8(dst, 0, temp);
-        try cg.codegen.emit.ret();
-        try std.testing.expectEqual(@as(u32, 0), cg.codegen.callee_saved_used);
+        switch (comptime isaOf(host_lir_codegen_target)) {
+            .aarch64, .x86_64 => {
+                try cg.codegen.emit.ret();
+                try std.testing.expectEqual(@as(u32, 0), cg.codegen.callee_saved_used);
+            },
+            .arm32 => {
+                try cg.codegen.emit.pop(arm32_r4_to_r11);
+                try cg.codegen.emit.ret();
+                try std.testing.expectEqual(@as(u32, 0), cg.codegen.callee_saved_used & ~@as(u32, arm32_r4_to_r11));
+            },
+        }
         var executable = try ExecutableMemory.init(cg.codegen.getCode());
         defer executable.deinit();
         const run: *const fn () callconv(.c) void = @ptrCast(executable.memory.ptr);
@@ -37099,9 +37122,10 @@ test "entrypoint param slots round aggregates to ABI word width" {
     var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
     defer codegen.deinit();
 
-    try std.testing.expectEqual(@as(u32, 16), codegen.entrypointParamSlotSize(aggregate_layout));
-    try std.testing.expectEqual(@as(u32, 24), codegen.entrypointParamSlotSize(.str));
-    try std.testing.expectEqual(@as(u32, 8), codegen.entrypointParamSlotSize(.bool));
+    const word: u32 = @sizeOf(usize);
+    try std.testing.expectEqual(std.mem.alignForward(u32, 12, word), codegen.entrypointParamSlotSize(aggregate_layout));
+    try std.testing.expectEqual(3 * word, codegen.entrypointParamSlotSize(.str));
+    try std.testing.expectEqual(word, codegen.entrypointParamSlotSize(.bool));
 }
 
 test "aarch64 hosted HFA and HVA returns expose V0 through V3" {
@@ -37114,10 +37138,10 @@ test "aarch64 hosted HFA and HVA returns expose V0 through V3" {
 
 /// Complete argument registers a hosted callee saw for its narrow parameters.
 const NarrowHostedArgRegisters = struct {
-    u8_register: u64 = 0,
-    i8_register: u64 = 0,
-    u16_register: u64 = 0,
-    i16_register: u64 = 0,
+    u8_register: usize = 0,
+    i8_register: usize = 0,
+    u16_register: usize = 0,
+    i16_register: usize = 0,
 };
 
 var narrow_hosted_arg_registers: NarrowHostedArgRegisters = .{};
@@ -37125,10 +37149,10 @@ var narrow_hosted_arg_registers: NarrowHostedArgRegisters = .{};
 /// Hosted callee declared over the full argument registers, so it observes every
 /// bit the caller placed there rather than only the bits the Roc types describe.
 fn observeNarrowHostedArgs(
-    u8_register: u64,
-    i8_register: u64,
-    u16_register: u64,
-    i16_register: u64,
+    u8_register: usize,
+    i8_register: usize,
+    u16_register: usize,
+    i16_register: usize,
 ) callconv(.c) i64 {
     narrow_hosted_arg_registers = .{
         .u8_register = u8_register,
@@ -37289,10 +37313,10 @@ test "issue 10748: hosted call promotes narrow integer arguments in registers" {
 
     // C promotes each of these to `int`, so the callee is entitled to read the
     // complete low 32 bits of the register.
-    try std.testing.expectEqual(@as(u64, 3), narrow_hosted_arg_registers.u8_register);
-    try std.testing.expectEqual(@as(u64, 0xFFFF_FFFD), narrow_hosted_arg_registers.i8_register);
-    try std.testing.expectEqual(@as(u64, 0x0102), narrow_hosted_arg_registers.u16_register);
-    try std.testing.expectEqual(@as(u64, 0xFFFF_FFFE), narrow_hosted_arg_registers.i16_register);
+    try std.testing.expectEqual(@as(usize, 3), narrow_hosted_arg_registers.u8_register);
+    try std.testing.expectEqual(@as(usize, 0xFFFF_FFFD), narrow_hosted_arg_registers.i8_register);
+    try std.testing.expectEqual(@as(usize, 0x0102), narrow_hosted_arg_registers.u16_register);
+    try std.testing.expectEqual(@as(usize, 0xFFFF_FFFE), narrow_hosted_arg_registers.i16_register);
 }
 
 test "issue 10748: hosted call promotes narrow integer arguments that overflow to the stack" {

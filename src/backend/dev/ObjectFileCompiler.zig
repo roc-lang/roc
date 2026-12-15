@@ -2109,13 +2109,15 @@ test "ObjectFileCompiler runtime static-root excerpts own only reachable canonic
     // The native target joins the fixed ones only where native LIR codegen exists.
     const native_targets = if (LirCodeGenMod.host_lir_codegen_available) .{comptime RocTarget.detectNative()} else .{};
     inline for (.{ RocTarget.x64linux, RocTarget.arm64linux } ++ native_targets) |target| {
+        // Layouts at the target's width, as composeWithCodeGen builds them.
+        const target_usize = comptime TargetUsize.fromPtrBitWidth(target.ptrBitWidth());
         var result = producer: {
             var arena = collections.SingleThreadArena.init(allocator);
             defer arena.deinit();
             const a = arena.allocator();
             var store = LirStore.init(a);
             defer store.deinit();
-            var layouts = try layout.Store.init(a, .u64);
+            var layouts = try layout.Store.init(a, target_usize);
             defer layouts.deinit();
             const local = try store.addLocal(.{ .layout_idx = .str });
             const ret = try store.addCFStmt(.{ .ret = .{ .value = local } }, .test_fixture);
@@ -2131,10 +2133,18 @@ test "ObjectFileCompiler runtime static-root excerpts own only reachable canonic
                 .body = .some(body),
                 .ret_layout = .str,
             }, .none);
-            const descriptor = try a.alloc(u8, 24);
+            const descriptor = try a.alloc(u8, 3 * target_usize.size());
             @memset(descriptor, 0);
-            std.mem.writeInt(u64, descriptor[8..16], text.len << 1, .little);
-            std.mem.writeInt(u64, descriptor[16..24], text.len, .little);
+            switch (target_usize) {
+                .u32 => {
+                    std.mem.writeInt(u32, descriptor[4..8], text.len << 1, .little);
+                    std.mem.writeInt(u32, descriptor[8..12], text.len, .little);
+                },
+                .u64 => {
+                    std.mem.writeInt(u64, descriptor[8..16], text.len << 1, .little);
+                    std.mem.writeInt(u64, descriptor[16..24], text.len, .little);
+                },
+            }
             const backing = try a.alloc(u8, 16 + text.len);
             @memset(backing[0..16], 0);
             @memcpy(backing[16..], text);
@@ -2204,7 +2214,7 @@ test "ObjectFileCompiler runtime static-root excerpts own only reachable canonic
         defer allocator.free(files);
         for (files, owned.source_files) |*file, module_identity| file.* = .{ .name = "module", .qualified_name = "module", .module_identity = module_identity };
         try store.setSourceFiles(files);
-        var layouts = try layout.Store.init(allocator, .u64);
+        var layouts = try layout.Store.init(allocator, target_usize);
         defer layouts.deinit();
         const CG = LirCodeGenMod.LirCodeGen(abiOf(target));
         var receiver = try CG.init(allocator, &store, &layouts, .{}, .default);
