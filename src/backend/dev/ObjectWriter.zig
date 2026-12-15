@@ -154,7 +154,7 @@ const EncodedEhFrame = struct {
     encoder: object.eh_frame.Encoder,
     sites: std.ArrayList(object.EhFrame.Site) = .empty,
 
-    fn init(allocator: Allocator, isa: object.eh_frame.Isa, unwind: Unwind) Allocator.Error!EncodedEhFrame {
+    fn init(allocator: Allocator, isa: object.eh_frame.Isa, addresses: object.eh_frame.FdeAddresses, unwind: Unwind) Allocator.Error!EncodedEhFrame {
         var arena_state = std.heap.ArenaAllocator.init(allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -171,7 +171,7 @@ const EncodedEhFrame = struct {
                 .saved = .of(isa, function.callee_saved_mask, function.frame_size),
             });
         }
-        var self: EncodedEhFrame = .{ .encoder = .{ .isa = isa } };
+        var self: EncodedEhFrame = .{ .encoder = .{ .isa = isa, .addresses = addresses } };
         errdefer self.deinit(allocator);
         try object.eh_frame.encodeFunctions(allocator, arena, &self.encoder, functions.items, Site{ .self = &self, .allocator = allocator }, Site.add);
         return self;
@@ -234,7 +234,7 @@ fn emitIndexed(
             elf.setRodata(rodata);
             elf.setZeroFill(zero_fill_size);
             if (debug) |d| elf.debug = d;
-            var eh = try EncodedEhFrame.init(allocator, ehIsa(isa), unwind);
+            var eh = try EncodedEhFrame.init(allocator, ehIsa(isa), .pcrel_sdata4, unwind);
             defer eh.deinit(allocator);
             elf.eh_frame = eh.section();
 
@@ -281,7 +281,7 @@ fn emitIndexed(
             macho.setRodata(rodata);
             macho.setZeroFill(zero_fill_size);
             if (debug) |d| macho.debug = d;
-            var eh = try EncodedEhFrame.init(allocator, ehIsa(isa), unwind);
+            var eh = try EncodedEhFrame.init(allocator, ehIsa(isa), .pcrel_absptr, unwind);
             defer eh.deinit(allocator);
             macho.eh_frame = eh.section();
 

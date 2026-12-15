@@ -464,8 +464,7 @@ pub const MachOWriter = struct {
         const bytes = try arena.dupe(u8, self.eh_frame.bytes);
         for (self.eh_frame.sites) |site| {
             const field_addr: i64 = @intCast(eh_frame_addr + site.field_offset);
-            const distance = std.math.cast(i32, @as(i64, site.text_offset) - field_addr) orelse invariant("Mach-O invariant violated: an FDE's code is out of a 32-bit distance's reach", .{});
-            std.mem.writeInt(i32, bytes[site.field_offset..][0..4], distance, .little);
+            std.mem.writeInt(i64, bytes[site.field_offset..][0..8], @as(i64, site.text_offset) - field_addr, .little);
         }
         return bytes;
     }

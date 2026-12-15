@@ -274,9 +274,37 @@ pub const DW_EH_PE_datarel: u8 = 0x30;
 pub const DW_EH_PE_indirect: u8 = 0x80;
 pub const DW_EH_PE_omit: u8 = 0xff;
 
-/// The pointer encoding of every FDE this file writes: a signed 32-bit
-/// offset from the field to the function.
+/// The pointer encoding of normalized FDEs (`normalize`) and of the FDEs an
+/// `Encoder` writes by default: a signed 32-bit offset from the field to
+/// the function.
 pub const fde_pointer_encoding: u8 = DW_EH_PE_pcrel | DW_EH_PE_sdata4;
+
+/// How the FDEs an `Encoder` writes store their function's address and
+/// length.
+pub const FdeAddresses = enum {
+    /// 4 bytes each, the address as `fde_pointer_encoding`.
+    pcrel_sdata4,
+    /// 8 bytes each, the address a signed 64-bit offset from the field
+    /// (`DW_EH_PE_pcrel | DW_EH_PE_absptr`): the form Mach-O objects carry,
+    /// which ld64.lld reads as an 8-byte field it adds to the field's
+    /// address. It reads a 4-byte field zero-extended, so an FDE whose code
+    /// precedes it would name an address past the object's end.
+    pcrel_absptr,
+
+    pub fn encoding(self: FdeAddresses) u8 {
+        return switch (self) {
+            .pcrel_sdata4 => fde_pointer_encoding,
+            .pcrel_absptr => DW_EH_PE_pcrel | DW_EH_PE_absptr,
+        };
+    }
+
+    pub fn size(self: FdeAddresses) u8 {
+        return switch (self) {
+            .pcrel_sdata4 => 4,
+            .pcrel_absptr => 8,
+        };
+    }
+};
 
 /// Bytes every record is padded to.
 pub const record_align = 8;
@@ -318,6 +346,12 @@ fn appendU32(out: *std.ArrayList(u8), gpa: Allocator, value: u32) Allocator.Erro
     try out.appendSlice(gpa, &bytes);
 }
 
+fn appendU64(out: *std.ArrayList(u8), gpa: Allocator, value: u64) Allocator.Error!void {
+    var bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &bytes, value, .little);
+    try out.appendSlice(gpa, &bytes);
+}
+
 /// Pad the record that starts at `start` (its length field) with
 /// `DW_CFA_nop` to a multiple of `record_align`, and write its length.
 fn finishRecord(out: *std.ArrayList(u8), gpa: Allocator, start: usize) Allocator.Error!void {
@@ -330,6 +364,7 @@ fn finishRecord(out: *std.ArrayList(u8), gpa: Allocator, start: usize) Allocator
 /// Writes CIEs and FDEs into one `.eh_frame` section's bytes.
 pub const Encoder = struct {
     isa: Isa,
+    addresses: FdeAddresses = .pcrel_sdata4,
     out: std.ArrayList(u8) = .empty,
 
     pub fn deinit(self: *Encoder, gpa: Allocator) void {
@@ -349,7 +384,7 @@ pub const Encoder = struct {
         try appendSleb(out, gpa, self.isa.dataAlign());
         try appendUleb(out, gpa, self.isa.returnAddressColumn());
         try appendUleb(out, gpa, 1); // augmentation data length
-        try out.append(gpa, fde_pointer_encoding);
+        try out.append(gpa, self.addresses.encoding());
         try self.appendTransition(gpa, null, FrameState.entry(self.isa), .{});
         try finishRecord(out, gpa, start);
         return @intCast(start);
@@ -358,8 +393,8 @@ pub const Encoder = struct {
     /// Append an FDE for `length` bytes of code whose first row is
     /// `initial` and which then follows `marks` (offsets from the first
     /// byte, ascending, all below `length`). Returns the offset in the
-    /// section of the FDE's 4-byte PC-relative function address, which the
-    /// caller fills or relocates; it holds `pc_begin` until then.
+    /// section of the FDE's PC-relative function address (`addresses`),
+    /// which the caller fills or relocates; it holds `pc_begin` until then.
     pub fn appendFde(
         self: *Encoder,
         gpa: Allocator,
@@ -376,8 +411,16 @@ pub const Encoder = struct {
         // The CIE pointer: the distance back from this field to the CIE.
         try appendU32(out, gpa, @intCast(out.items.len - cie_offset));
         const pc_begin_offset: u32 = @intCast(out.items.len);
-        try appendU32(out, gpa, @bitCast(pc_begin));
-        try appendU32(out, gpa, length);
+        switch (self.addresses) {
+            .pcrel_sdata4 => {
+                try appendU32(out, gpa, @bitCast(pc_begin));
+                try appendU32(out, gpa, length);
+            },
+            .pcrel_absptr => {
+                try appendU64(out, gpa, @bitCast(@as(i64, pc_begin)));
+                try appendU64(out, gpa, length);
+            },
+        }
         try appendUleb(out, gpa, 0); // augmentation data length
         var state = FrameState.entry(self.isa);
         try self.appendTransition(gpa, state, initial, saved);
