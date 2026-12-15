@@ -262,22 +262,23 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     // each placed image's kept records, then a terminator, and the index
     // over all of their FDEs that `PT_GNU_EH_FRAME` names. The records
     // are contiguous, as unwinders walk them.
-    const host_eh_frame: ?host_prelink.SectionHeader = if (host.header.eh_frame_index != 0) host.section(host.header.eh_frame_index) else null;
-    const host_records: []const u8 = if (host_eh_frame) |section| records: {
-        const bytes = hostBytes(host, section.offset, section.size);
-        break :records bytes[0..eh_frame_link.recordsEnd(bytes)];
-    } else &.{};
+    // The host's part is what its prelink recorded of it, so a link reads
+    // none of its records.
+    const host_records = host.ehRecords();
     const eh_records = try gpa.alloc(eh_frame_link.ImageRecords, images.items.len);
     @memset(eh_records, .{});
     defer {
         for (eh_records) |*records| records.deinit(gpa);
         gpa.free(eh_records);
     }
-    var fde_count: u64 = eh_frame_link.fdeCount(host_records);
+    var app_fde_count: u64 = 0;
     for (order.items) |index| {
         eh_records[index] = try eh_frame_link.ImageRecords.plan(gpa, images.items[index].view, reached_atoms[index]);
-        fde_count += eh_records[index].fdeCount();
+        app_fde_count += eh_records[index].fde_count;
     }
+    const fde_count = host.ehIndex().len + app_fde_count;
+    const app_fdes = try gpa.alloc(eh_frame_link.PlacedFde, @intCast(app_fde_count));
+    defer gpa.free(app_fdes);
     var eh_frame_vaddr: u64 = 0;
     var eh_frame_size: u64 = 0;
     var eh_frame_hdr_vaddr: u64 = 0;
@@ -496,7 +497,6 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         .section_index = .{ text_index, data_index, bss_index },
         .reached_atoms = reached_atoms,
         .symbol_slots = symbol_slots,
-        .eh_records = eh_records,
     };
     var copy_list: std.ArrayList(fanout.Copy) = .empty;
     defer copy_list.deinit(gpa);
@@ -530,7 +530,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         }
         try fanout.addCopies(gpa, &copy_list, view.strings(), strtab_offset + place.strings);
         try fanout.addRanges(gpa, &symbol_ranges, index, view.symbols().len);
-        try fanout.addRanges(gpa, &site_ranges, index, view.sites().len);
+        try fanout.addRanges(gpa, &site_ranges, index, view.sitesOutsideEhFrame().len);
         try fanout.addRanges(gpa, &ref_ranges, index, view.atoms().len);
     }
     if (host_symtab) |symtab| try fanout.addCopies(gpa, &copy_list, hostBytes(host, symtab.offset + sym_size, symtab.size -| sym_size), symtab_offset + (1 + app_symbol_count) * sym_size);
@@ -555,17 +555,26 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     for (site_ranges.items) |range| try patches.append(gpa, .{ .context = &context, .work = .{ .sites = range } });
     for (ref_ranges.items) |range| try patches.append(gpa, .{ .context = &context, .work = .{ .refs = range } });
     // The call frame information's records, before the waves: the host's
-    // moved to their new place, then each image's kept ones, whose
-    // addresses the image's sites fill.
+    // moved to their new place, then each image's kept ones with their
+    // addresses filled.
     if (fde_count != 0) {
         const records_out = mapped[@intCast(context.fileOffsetOf(eh_frame_vaddr))..][0..@intCast(eh_frame_size)];
         @memcpy(records_out[0..host_records.len], host_records);
-        // The prelink checked that the host's records move anywhere in the
-        // app region (`host_prelink.finish`).
-        eh_frame.relocateSection(records_out[0..host_records.len], host_eh_frame.?.addr, eh_frame_vaddr) catch unreachable; // the prelink checked the host's records move anywhere in the app region
+        if (host_records.len != 0 and !eh_frame.moveFields(records_out[0..host_records.len], host.ehMoves(), host.section(host.header.eh_frame_index).addr, eh_frame_vaddr)) {
+            base.invariant("fast dev link invariant violated: the host's call frame pointers no longer fit once moved", .{});
+        }
+        var fde_at: usize = 0;
         for (order.items) |index| {
             const place = places[index];
-            eh_records[index].write(images.items[index].view, records_out[@intCast(place.eh_frame - eh_frame_vaddr)..][0..place.eh_frame_size]);
+            const records = eh_records[index];
+            records.write(
+                images.items[index].view,
+                records_out[@intCast(place.eh_frame - eh_frame_vaddr)..][0..place.eh_frame_size],
+                place.eh_frame,
+                BlockCode{ .place = &places[index], .view = images.items[index].view },
+                app_fdes[fde_at..][0..records.fde_count],
+            );
+            fde_at += records.fde_count;
         }
         @memcpy(records_out[records_out.len - eh_frame_link.terminator.len ..], &eh_frame_link.terminator);
     }
@@ -639,11 +648,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     if (rw_mem_size != 0) writeLoad(phdrs[(host.header.first_spare + 1) * 56 ..][0..56], rw_offset, rw_base, rw_file_size, rw_mem_size, PF_R | PF_W, segment_align);
     if (fde_count != 0) {
         const hdr_offset = context.fileOffsetOf(eh_frame_hdr_vaddr);
-        const records = mapped[@intCast(context.fileOffsetOf(eh_frame_vaddr))..][0..@intCast(eh_frame_size)];
-        // Every address the index holds is in the host or the app region,
-        // below `maxInt(i32)` as the layout checked.
-        eh_frame_link.writeHeader(gpa, records, eh_frame_vaddr, mapped[@intCast(hdr_offset)..][0..@intCast(eh_frame_hdr_size)], eh_frame_hdr_vaddr) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
+        eh_frame_link.writeHeader(mapped[@intCast(hdr_offset)..][0..@intCast(eh_frame_hdr_size)], eh_frame_hdr_vaddr, eh_frame_vaddr, host.ehIndex(), app_fdes) catch |err| switch (err) {
             error.HeaderOutOfRange => unreachable, // the layout keeps every indexed address below `maxInt(i32)`
         };
         const entry = phdrs[host.header.eh_frame_phdr * 56 ..][0..56];
@@ -682,6 +687,17 @@ fn findHostSymbol(context: *const anyopaque, name: []const u8) ?u64 {
     const host: *const host_prelink.View = @ptrCast(@alignCast(context));
     return host.findSymbol(name);
 }
+
+/// The address of the code an image's call frame site names: its block
+/// atom, where the link moved it.
+const BlockCode = struct {
+    place: *const Place,
+    view: UnitImage.View,
+
+    pub fn of(self: BlockCode, site: UnitImage.Site) u64 {
+        return @intCast(@as(i64, @intCast(self.place.block - self.place.shift(self.view, site.target))) + site.addend);
+    }
+};
 
 const Place = struct {
     block: u64 = 0,
@@ -794,8 +810,6 @@ const Context = struct {
     /// For each placed image, each symbol's position among the image's
     /// entries in the output symbol table, absent for an omitted one.
     symbol_slots: []const []const collections.OptionalU32,
-    /// For each placed image, the call frame records the link keeps.
-    eh_records: []const eh_frame_link.ImageRecords,
 
     /// The file offset of an address in the app region's file-backed bytes.
     fn fileOffsetOf(self: *const Context, address: u64) u64 {
@@ -811,8 +825,8 @@ const Context = struct {
             .block => self.out[@intCast(self.fileOffsetOf(place.block))..][0..@intCast(place.block_size)],
             .data => self.out[@intCast(self.fileOffsetOf(place.data))..][0..len],
             .bss => &.{},
-            .eh_frame => self.out[@intCast(self.fileOffsetOf(place.eh_frame))..][0..place.eh_frame_size],
             .pdata, .xdata => unreachable, // an ELF image carries no Windows unwind regions
+            .eh_frame => unreachable, // a link writes the call frame information with its records (`eh_frame_link.ImageRecords.write`)
             .debug_abbrev => self.out[@intCast(self.debug_offsets[0] + place.debug[0])..][0..len],
             .debug_info => self.out[@intCast(self.debug_offsets[1] + place.debug[1])..][0..len],
             .debug_line => self.out[@intCast(self.debug_offsets[2] + place.debug[2])..][0..len],
@@ -907,19 +921,12 @@ const Task = struct {
         const place = context.places[range.image];
         const addresses = context.resolved[range.image];
         const atoms_reached = context.reached_atoms[range.image];
-        for (view.sites()[range.first..][0..range.count]) |site| {
+        for (view.sitesOutsideEhFrame()[range.first..][0..range.count]) |site| {
             if (view.siteAtom(site)) |atom| if (!atoms_reached[atom]) continue;
             const region: UnitImage.Region = @fromBackingInt(site.region);
             const kind: UnitImage.SiteKind = @fromBackingInt(site.kind);
-            // A field in the block sits where its atom moved to, and one in
-            // the call frame information where its record moved to; a
-            // record of code the link leaves out is not written.
-            const offset: u64 = if (region == .eh_frame)
-                context.eh_records[range.image].map(site.offset) orelse {
-                    std.debug.assert(!atoms_reached[site.target]);
-                    continue;
-                }
-            else if (site.atom.get()) |atom| site.offset - place.shift(view, atom) else site.offset;
+            // A field in the block sits where its atom moved to.
+            const offset: u64 = if (site.atom.get()) |atom| site.offset - place.shift(view, atom) else site.offset;
             const site_address = place.base(region) + offset;
             const out = context.regionOut(place, view, region);
             const field = out[@intCast(offset)..][0..@intCast(UnitImage.kindWidth(kind))];
@@ -1021,7 +1028,7 @@ fn relativeSite(view: UnitImage.View, site: UnitImage.Site, atoms_reached: []con
 
 fn relativeSiteCount(view: UnitImage.View, atoms_reached: []const bool, range: ?[2]u64) u64 {
     var count: u64 = 0;
-    for (view.sites()) |site| count += @intFromBool(relativeSite(view, site, atoms_reached, range));
+    for (view.sitesOutsideEhFrame()) |site| count += @intFromBool(relativeSite(view, site, atoms_reached, range));
     return count;
 }
 
@@ -1031,7 +1038,7 @@ fn relativeSiteCount(view: UnitImage.View, atoms_reached: []const bool, range: ?
 /// end of the entries written.
 fn writeRelatives(table: []u8, at_start: usize, r_type: u64, view: UnitImage.View, place: Place, resolved: []const u64, atoms_reached: []const bool, range: ?[2]u64, window_address: u64) usize {
     var at = at_start;
-    for (view.sites()) |site| {
+    for (view.sitesOutsideEhFrame()) |site| {
         if (!relativeSite(view, site, atoms_reached, range)) continue;
         // A block target names its atom, which sits where the compaction
         // moved it; a word in writable data names a reached atom.

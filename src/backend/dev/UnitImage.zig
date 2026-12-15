@@ -45,7 +45,7 @@ const Allocator = std.mem.Allocator;
 
 const magic = "RBXU".*;
 /// Format version; bump whenever the encoding or its contents change.
-pub const format_version: u32 = 10;
+pub const format_version: u32 = 11;
 /// Alignment of the code block inside an image, and of every region the
 /// linker places.
 pub const page_size: u32 = 4096;
@@ -377,7 +377,9 @@ const Header = extern struct {
     data_atoms_offset: u32,
     data_atom_count: u32,
     total_size: u32,
-    reserved: u32 = 0,
+    /// The call frame information's sites, which end the sites
+    /// (`View.ehFrameSites`).
+    eh_frame_site_count: u32,
     /// BLAKE3 of the image's bytes with this field zeroed: what places the
     /// image in a link and identifies its content, whatever compiler or key
     /// produced it.
@@ -435,6 +437,7 @@ pub const View = struct {
         try checkRange(bytes.len, header.refs_offset, header.ref_count, @sizeOf(Ref));
         if (header.atom_count == 0 or header.data_atom_count == 0) return error.InvalidImage;
         if (header.text_size > header.block_size or header.import_site_count > header.site_count) return error.InvalidImage;
+        if (header.eh_frame_site_count > header.site_count - header.import_site_count) return error.InvalidImage;
         if (header.strings_size == 0 or bytes[header.strings_offset + header.strings_size - 1] != 0) return error.InvalidImage;
         if (header.block_offset % page_size != 0 or header.symbols_offset % 8 != 0 or header.exports_offset % 8 != 0 or
             header.imports_offset % 8 != 0 or header.sites_offset % 8 != 0 or
@@ -494,10 +497,15 @@ pub const View = struct {
     /// The call frame information's sites, which end the local sites: the
     /// address field of each FDE, in the FDEs' order.
     pub fn ehFrameSites(self: View) []const Site {
-        const locals = self.localSites();
-        var start = locals.len;
-        while (start > 0 and @as(Region, @fromBackingInt(locals[start - 1].region)) == .eh_frame) start -= 1;
-        return locals[start..];
+        const all = self.sites();
+        return all[all.len - self.header.eh_frame_site_count ..];
+    }
+    /// The sites a link fills one by one: every site but the call frame
+    /// information's, which a link fills as it writes the records holding
+    /// them (`eh_frame_link.ImageRecords.write`).
+    pub fn sitesOutsideEhFrame(self: View) []const Site {
+        const all = self.sites();
+        return all[0 .. all.len - self.header.eh_frame_site_count];
     }
     /// The string table: NUL-terminated names, starting with an empty one.
     /// It is also the image's ELF string table blob.
@@ -1083,7 +1091,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     }
     // The local sites in the order found, but the call frame information's
     // last, by offset: one per FDE, in the FDEs' order (`View.ehFrameSites`).
-    {
+    const eh_frame_site_count = eh_frame_sites: {
         const locals = all_sites[sites.import_sites.items.len..];
         var front: usize = 0;
         var back: usize = locals.len;
@@ -1103,7 +1111,8 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
                 return a.offset < b.offset;
             }
         }.lessThan);
-    }
+        break :eh_frame_sites locals.len - front;
+    };
 
     // Edges by atom, imports by their sorted index, without repeats.
     const atom_list = sites.atom_list;
@@ -1240,6 +1249,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
         .data_atoms_offset = data_atoms_offset,
         .data_atom_count = @intCast(sites.data_atom_list.starts.len),
         .total_size = @intCast(total),
+        .eh_frame_site_count = @intCast(eh_frame_site_count),
         .digest = @splat(0),
     };
     @memcpy(out[0..@sizeOf(Header)], std.mem.asBytes(&header));

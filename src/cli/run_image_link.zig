@@ -336,8 +336,8 @@ pub fn plan(gpa: Allocator, std_io: std.Io, inputs: Inputs) PlanError!Plan {
     for (order) |index| {
         const view = images[index].view;
         const state = walk.states[index].?;
-        for (view.sites()) |site| {
-            if (!placedSite(view, state, table_slots[index], entry_size, eh_records[index], site)) continue;
+        for (view.sitesOutsideEhFrame()) |site| {
+            if (!placedSite(view, state, table_slots[index], entry_size, site)) continue;
             const kind: UnitImage.SiteKind = @fromBackingInt(site.kind);
             const region: UnitImage.Region = @fromBackingInt(site.region);
             // The table is sorted once written, so no field in it may be
@@ -454,14 +454,15 @@ fn hostTarget(state: unit_walk.Walk.State, site: UnitImage.Site) ?usize {
     };
 }
 
-/// Whether `site` is one the placed image keeps: a field in data, in its
-/// unwind information, in a kept entry of its function table (`slots`),
-/// or in a reached atom of the block. Sites in debug fragments are never
-/// placed.
-fn placedSite(view: UnitImage.View, state: unit_walk.Walk.State, slots: []const collections.OptionalU32, entry_size: u32, records: eh_frame_link.ImageRecords, site: UnitImage.Site) bool {
+/// Whether `site`, one outside the call frame information (which the
+/// records' writing fills), is one the placed image keeps: a field in
+/// data, in its unwind information, in a kept entry of its function table
+/// (`slots`), or in a reached atom of the block. Sites in debug fragments
+/// are never placed.
+fn placedSite(view: UnitImage.View, state: unit_walk.Walk.State, slots: []const collections.OptionalU32, entry_size: u32, site: UnitImage.Site) bool {
     const region: UnitImage.Region = @fromBackingInt(site.region);
     if (!region.isAllocated()) return false;
-    if (region == .eh_frame) return records.map(site.offset) != null;
+    std.debug.assert(region != .eh_frame);
     if (region == .pdata) return slots[site.offset / entry_size] != .none;
     return if (view.siteAtom(site)) |atom| state.atoms[atom] else true;
 }
@@ -521,7 +522,7 @@ pub fn write(self: *const Plan, std_io: std.Io, inputs: Inputs, composed: RunIma
             timing.bytes_written += view.xdata().len;
         }
         const records = self.eh_records[index];
-        records.write(view, composed.call_frames[@intCast(place.eh_frame)..][0..records.size]);
+        records.write(view, composed.call_frames[@intCast(place.eh_frame)..][0..records.size], bases.call_frames + place.eh_frame, ImageCode{ .block = place.block }, null);
         timing.bytes_written += records.size;
     }
     if (composed.call_frames.len != 0) @memcpy(composed.call_frames[composed.call_frames.len - eh_frame_link.terminator.len ..], &eh_frame_link.terminator);
@@ -534,8 +535,8 @@ pub fn write(self: *const Plan, std_io: std.Io, inputs: Inputs, composed: RunIma
         const place = self.places[index];
         const state = self.states[index].?;
         const slots = self.table_slots[index];
-        for (view.sites()) |site| {
-            if (!placedSite(view, state, slots, entry_size, self.eh_records[index], site)) continue;
+        for (view.sitesOutsideEhFrame()) |site| {
+            if (!placedSite(view, state, slots, entry_size, site)) continue;
             const kind: UnitImage.SiteKind = @fromBackingInt(site.kind);
             const region: UnitImage.Region = @fromBackingInt(site.region);
             const width: usize = @intCast(UnitImage.kindWidth(kind));
@@ -545,7 +546,7 @@ pub fn write(self: *const Plan, std_io: std.Io, inputs: Inputs, composed: RunIma
                 .data => .{ place.data + site.offset, composed.writable, bases.writable },
                 .pdata => .{ @as(u64, slots[site.offset / entry_size].get().?) * entry_size + site.offset % entry_size, composed.function_table, bases.function_table },
                 .xdata => .{ place.xdata + site.offset, composed.unwind_info, bases.unwind_info },
-                .eh_frame => .{ place.eh_frame + self.eh_records[index].map(site.offset).?, composed.call_frames, bases.call_frames },
+                .eh_frame => unreachable, // the records' writing fills their sites
                 .bss, .debug_line, .debug_info, .debug_abbrev => unreachable, // a placed site is a field with bytes: in the block, the data or the unwind tables
             };
             const site_offset = part_base + in_part;
@@ -639,6 +640,16 @@ pub fn write(self: *const Plan, std_io: std.Io, inputs: Inputs, composed: RunIma
 }
 
 /// The offset from the start of the image's code of an image's region.
+/// The offset in the run image of the code an image's call frame site
+/// names, in its block, which the image places whole at `block`.
+const ImageCode = struct {
+    block: u64,
+
+    pub fn of(self: ImageCode, site: UnitImage.Site) u64 {
+        return @intCast(@as(i64, @intCast(self.block)) + site.addend);
+    }
+};
+
 fn regionBase(place: Place, bases: Bases, region: UnitImage.Region) u64 {
     return switch (region) {
         .block => place.block,

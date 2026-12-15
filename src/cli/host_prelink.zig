@@ -31,6 +31,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const eh_frame = @import("backend").dev.object.eh_frame;
+const eh_frame_link = @import("eh_frame_link.zig");
 const Allocator = std.mem.Allocator;
 
 /// ELF artifact identity, independent of whether its load addresses slide.
@@ -410,7 +411,7 @@ fn hashList(hasher: *std.crypto.hash.sha2.Sha256, list: []const []const u8) void
 }
 
 /// The record format; bumped whenever `finish`'s output changes.
-pub const format_version: u32 = 7;
+pub const format_version: u32 = 8;
 const magic = "RHST".*;
 /// The offset of the host's bytes in a record, so they can be copied by
 /// file range from a page boundary.
@@ -478,6 +479,16 @@ const Header = extern struct {
     /// The program header naming the index: the host's `PT_GNU_EH_FRAME`,
     /// or the spare after the app's segments when the host has none.
     eh_frame_phdr: u32,
+    /// The length of the host's records, up to its section's terminator.
+    eh_records_size: u64,
+    /// The PC-relative pointers of the host's records, which a link moves
+    /// with them (`eh_frame.MovedField`).
+    eh_moves_offset: u32,
+    eh_move_count: u32,
+    /// The host's FDEs by code address, which a link's index starts with
+    /// (`eh_frame_link.HostFde`).
+    eh_index_offset: u32,
+    eh_fde_count: u32,
     total_size: u64,
     /// BLAKE3 of the host's bytes: what identifies the host in a link's
     /// build id, whatever compiler or key produced it.
@@ -546,6 +557,11 @@ pub fn finish(allocator: Allocator, exe: []u8, provides: []const []const u8, kee
     var debug_indices = [_]u32{ 0, 0, 0 };
     var eh_frame_index: u32 = 0;
     var eh_frame_hdr_index: u32 = 0;
+    var eh_records_size: u64 = 0;
+    var eh_moves: []eh_frame.MovedField = &.{};
+    defer allocator.free(eh_moves);
+    var eh_index: []eh_frame_link.HostFde = &.{};
+    defer allocator.free(eh_index);
     // Section-backed windows, by their address and file offset.
     var procedure_section: ?[2]u64 = null;
     var value_section: ?[2]u64 = null;
@@ -581,10 +597,22 @@ pub fn finish(allocator: Allocator, exe: []u8, provides: []const []const u8, kee
             // their pointers relative to their place by at most the 2 GiB
             // the app region spans: a move to its start shows they hold one
             // of the forms a link can relocate, wide enough to reach.
-            const records = sliceAt(exe, offset, size) orelse return error.UnexpectedHostLayout;
-            const copy = try allocator.dupe(u8, records);
+            // Their pointers, their FDEs and their length are recorded for
+            // every link, which then reads none of the records.
+            const section_bytes = sliceAt(exe, offset, size) orelse return error.UnexpectedHostLayout;
+            const copy = try allocator.dupe(u8, section_bytes);
             defer allocator.free(copy);
             eh_frame.relocateSection(copy, addr, app_base) catch return error.UnexpectedHostLayout;
+            const records = section_bytes[0..eh_frame_link.recordsEnd(section_bytes)];
+            eh_moves = eh_frame.movedFields(allocator, records) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.UnexpectedHostLayout,
+            };
+            eh_index = eh_frame_link.hostIndex(allocator, records, addr) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.UnexpectedHostLayout,
+            };
+            eh_records_size = records.len;
             eh_frame_index = @intCast(index);
         } else if (std.mem.eql(u8, name, ".eh_frame_hdr")) {
             eh_frame_hdr_index = @intCast(index);
@@ -761,6 +789,11 @@ pub fn finish(allocator: Allocator, exe: []u8, provides: []const []const u8, kee
     end = std.mem.alignForward(u64, end, 8);
     const windows_offset = end;
     end += windows.len * @sizeOf(Window);
+    end = std.mem.alignForward(u64, end, 8);
+    const eh_index_offset = end;
+    end += eh_index.len * @sizeOf(eh_frame_link.HostFde);
+    const eh_moves_offset = end;
+    end += eh_moves.len * @sizeOf(eh_frame.MovedField);
     const strings_offset = end;
     end += strings.items.len;
     const total = std.mem.alignForward(u64, end, 16);
@@ -805,6 +838,11 @@ pub fn finish(allocator: Allocator, exe: []u8, provides: []const []const u8, kee
         .eh_frame_index = eh_frame_index,
         .eh_frame_hdr_index = eh_frame_hdr_index,
         .eh_frame_phdr = eh_frame_phdr orelse phnum + 2,
+        .eh_records_size = eh_records_size,
+        .eh_moves_offset = @intCast(eh_moves_offset),
+        .eh_move_count = @intCast(eh_moves.len),
+        .eh_index_offset = @intCast(eh_index_offset),
+        .eh_fde_count = @intCast(eh_index.len),
         .total_size = total,
         .host_digest = @splat(0),
     };
@@ -819,6 +857,8 @@ pub fn finish(allocator: Allocator, exe: []u8, provides: []const []const u8, kee
     @memcpy(out[@intCast(provides_offset)..][0 .. provide_names.len * @sizeOf(u32)], std.mem.sliceAsBytes(provide_names));
     @memcpy(out[@intCast(strings_offset)..][0..strings.items.len], strings.items);
     @memcpy(out[@intCast(windows_offset)..][0 .. windows.len * @sizeOf(Window)], std.mem.sliceAsBytes(windows));
+    @memcpy(out[@intCast(eh_index_offset)..][0 .. eh_index.len * @sizeOf(eh_frame_link.HostFde)], std.mem.sliceAsBytes(eh_index));
+    @memcpy(out[@intCast(eh_moves_offset)..][0 .. eh_moves.len * @sizeOf(eh_frame.MovedField)], std.mem.sliceAsBytes(eh_moves));
     return out;
 }
 
@@ -888,6 +928,8 @@ pub const View = struct {
             if (header.windows_offset % 8 != 0 or @as(u64, header.windows_offset) + @as(u64, header.provide_count) * @sizeOf(Window) > bytes.len) return error.InvalidRecord;
             if (header.dynamic_offset >= header.host_size or header.rela_offset + header.rela_size > header.host_size or header.rela_section >= header.shnum) return error.InvalidRecord;
         }
+        if (header.eh_index_offset % 8 != 0 or @as(u64, header.eh_index_offset) + @as(u64, header.eh_fde_count) * @sizeOf(eh_frame_link.HostFde) > bytes.len) return error.InvalidRecord;
+        if (header.eh_moves_offset % 4 != 0 or @as(u64, header.eh_moves_offset) + @as(u64, header.eh_move_count) * @sizeOf(eh_frame.MovedField) > bytes.len) return error.InvalidRecord;
         if (header.host_size < 64) return error.InvalidRecord;
         const machine = readU16(bytes[host_offset..], 18);
         if (machine != EM_X86_64 and machine != EM_AARCH64) return error.InvalidRecord;
@@ -953,6 +995,24 @@ pub const View = struct {
             }
         }
         return null;
+    }
+    /// The host's call frame records, up to its section's terminator;
+    /// empty when the host has none.
+    pub fn ehRecords(self: View) []const u8 {
+        if (self.header.eh_frame_index == 0) return &.{};
+        const records = self.section(self.header.eh_frame_index);
+        return self.host()[@intCast(records.offset)..][0..@intCast(self.header.eh_records_size)];
+    }
+    /// The PC-relative pointers of `ehRecords`, which a link moves with
+    /// them.
+    pub fn ehMoves(self: View) []const eh_frame.MovedField {
+        const start: [*]const eh_frame.MovedField = @ptrCast(@alignCast(self.bytes.ptr + self.header.eh_moves_offset));
+        return start[0..self.header.eh_move_count];
+    }
+    /// The FDEs of `ehRecords` by code address.
+    pub fn ehIndex(self: View) []const eh_frame_link.HostFde {
+        const start: [*]const eh_frame_link.HostFde = @ptrCast(@alignCast(self.bytes.ptr + self.header.eh_index_offset));
+        return start[0..self.header.eh_fde_count];
     }
     /// The host's section header `index`.
     pub fn section(self: View, index: u32) SectionHeader {

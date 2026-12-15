@@ -30,6 +30,7 @@ const std = @import("std");
 const host_prelink = @import("../host_prelink.zig");
 const UnwindInfo = @import("UnwindInfo.zig");
 const eh_frame = @import("backend").dev.object.eh_frame;
+const eh_frame_link = @import("../eh_frame_link.zig");
 const Allocator = std.mem.Allocator;
 const macho = std.macho;
 
@@ -364,7 +365,7 @@ const macho_platform_macos: u32 = 1;
 const macos_11: u32 = 0x000b_0000;
 
 /// The record format; bumped whenever `finish`'s output changes.
-pub const format_version: u32 = 2;
+pub const format_version: u32 = 3;
 const magic = "RHSM".*;
 
 /// One symbol the app region may import, as the host provides it.
@@ -421,6 +422,9 @@ const Trailer = extern struct {
     strings_offset: u64,
     strings_size: u64,
     page_hashes_offset: u64,
+    /// The host's `__eh_frame` records, moved to the unwind room's start.
+    eh_records_offset: u64,
+    eh_records_size: u64,
     total_size: u64,
     /// BLAKE3 of the host's bytes: what identifies the host in a link's
     /// build id, whatever compiler or key produced it.
@@ -504,15 +508,19 @@ pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, 
         if (section.size != keep.len * trampoline_size) return error.UnexpectedHostLayout;
     }
     // The unwind tables a patch link rebuilds in the unwind room: the
-    // host's `__eh_frame` moves to the room's start, which its records must
-    // reach.
+    // host's `__eh_frame` records move to the room's start, which they must
+    // reach. Every link of the host moves them to the same place, so the
+    // record holds them moved.
     const tables = image.unwindTables() orelse return error.UnexpectedHostLayout;
     if (tables.room.size < unwindClassSize(unwind_class) + try hostUnwindNeed(exe)) return error.UnexpectedHostLayout;
-    if (tables.eh_frame) |section| {
-        const moved = try allocator.dupe(u8, exe[section.offset..][0..@intCast(section.size)]);
-        defer allocator.free(moved);
+    const moved_records: []u8 = if (tables.eh_frame) |section| moved: {
+        const bytes = exe[section.offset..][0..@intCast(section.size)];
+        const moved = try allocator.dupe(u8, bytes[0..eh_frame_link.recordsEnd(bytes)]);
+        errdefer allocator.free(moved);
         eh_frame.relocateSection(moved, section.addr, tables.room.addr) catch return error.UnexpectedHostLayout;
-    }
+        break :moved moved;
+    } else &.{};
+    defer allocator.free(moved_records);
 
     // Each kept symbol: the host's definition, or its trampoline when a
     // dylib defines it; one left to dynamic lookup is absent.
@@ -575,6 +583,9 @@ pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, 
     const strings_offset = end;
     end += strings.items.len;
     end = std.mem.alignForward(u64, end, 16);
+    const eh_records_offset = end;
+    end += moved_records.len;
+    end = std.mem.alignForward(u64, end, 16);
     const page_hashes_offset = end;
     end += page_count * 32;
     end = std.mem.alignForward(u64, end, 16);
@@ -589,6 +600,7 @@ pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, 
     @memcpy(out[@intCast(symbols_offset)..][0 .. symbols.items.len * @sizeOf(HostSymbol)], std.mem.sliceAsBytes(symbols.items));
     @memcpy(out[@intCast(provides_offset)..][0 .. provide_records.len * @sizeOf(ProvideRecord)], std.mem.sliceAsBytes(provide_records));
     @memcpy(out[@intCast(strings_offset)..][0..strings.items.len], strings.items);
+    @memcpy(out[@intCast(eh_records_offset)..][0..moved_records.len], moved_records);
     for (0..page_count) |page| {
         @import("base").Sha256.hash(exe[@intCast(page * page_size)..][0..@intCast(page_size)], out[@intCast(page_hashes_offset + page * 32)..][0..32], .{});
     }
@@ -612,6 +624,8 @@ pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, 
         .strings_offset = strings_offset,
         .strings_size = strings.items.len,
         .page_hashes_offset = page_hashes_offset,
+        .eh_records_offset = eh_records_offset,
+        .eh_records_size = moved_records.len,
         .total_size = total,
         .host_digest = host_digest,
     };
@@ -663,6 +677,7 @@ pub const View = struct {
         if (bytes[@intCast(trailer.strings_offset + trailer.strings_size - 1)] != 0) return error.InvalidRecord;
         if (trailer.page_hashes_offset + @as(u64, trailer.page_hash_count) * 32 > trailer_offset) return error.InvalidRecord;
         if (trailer.text_offset + trailer.text_size > trailer.linkedit_offset) return error.InvalidRecord;
+        if (trailer.eh_records_offset + trailer.eh_records_size > trailer_offset) return error.InvalidRecord;
     }
 
     /// The host executable's bytes up to its code signature.
@@ -687,6 +702,11 @@ pub const View = struct {
     /// Whether the host is an arm64 executable rather than an x86_64 one.
     pub fn arm64(self: View) bool {
         return std.mem.readInt(u32, self.bytes[4..8], .little) == macho.CPU_TYPE_ARM64;
+    }
+    /// The host's `__eh_frame` records, moved to the start of its unwind
+    /// room, where every link puts them.
+    pub fn ehRecords(self: View) []const u8 {
+        return self.bytes[@intCast(self.trailer.eh_records_offset)..][0..@intCast(self.trailer.eh_records_size)];
     }
     /// The SHA-256 of each page (`pageSize`) of `segments()`.
     pub fn pageHashes(self: View) []const [32]u8 {
