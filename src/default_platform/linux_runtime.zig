@@ -263,7 +263,7 @@ fn outOfMemory() noreturn {
 fn rocAlloc(length: usize, alignment: usize) callconv(.c) *anyopaque {
     const byte_alignment = normalizedAlignment(alignment);
     const prefix = alignForward(allocation_header_size, byte_alignment);
-    // `length` is Roc-controlled and can be anywhere up to `maxInt(usize)`.
+    // A length whose header prefix overflows `usize` cannot be allocated.
     const raw_len = std.math.add(usize, prefix, length) catch outOfMemory();
     // Allocator alignment is a base-2 exponent. Compute it directly so x86
     // baseline builds use BSR, without LLVM's REP-prefixed BSF encoding.

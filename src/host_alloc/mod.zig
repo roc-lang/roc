@@ -191,24 +191,30 @@ test "alloc stores a size dealloc and realloc can read back" {
     dealloc(backing, grown, 16);
 }
 
-test "a length whose size prefix overflows usize is an allocation failure" {
-    const backing = std.testing.allocator;
-    const length = std.math.maxInt(usize) - 3;
-
-    try std.testing.expect(alloc(backing, length, 8) == null);
-
-    const live = alloc(backing, 8, 8).?;
-    try std.testing.expect(realloc(backing, live, length, 8) == null);
-    try std.testing.expectEqual(@as(usize, 8 + 8), storedTotalSize(live));
-    dealloc(backing, live, 8);
-}
-
 test "small alignments still keep the size prefix aligned" {
     const backing = std.testing.allocator;
 
     const ptr = alloc(backing, 3, 1).?;
     try std.testing.expectEqual(@as(usize, 3 + @alignOf(usize)), storedTotalSize(ptr));
     dealloc(backing, ptr, 1);
+}
+
+// A length so large that adding the size prefix overflows `usize` cannot be
+// satisfied, so the allocation reports OOM (null) instead of wrapping to a
+// tiny allocation.
+test "alloc of a length whose size prefix overflows usize returns null" {
+    const backing = std.testing.allocator;
+
+    try std.testing.expectEqual(@as(?*anyopaque, null), alloc(backing, std.math.maxInt(usize) - 8, 16));
+}
+
+test "realloc to a length whose size prefix overflows usize returns null and keeps the allocation" {
+    const backing = std.testing.allocator;
+
+    const ptr = alloc(backing, 8, 16).?;
+    try std.testing.expectEqual(@as(?*anyopaque, null), realloc(backing, ptr, std.math.maxInt(usize) - 8, 16));
+    try std.testing.expectEqual(@as(usize, 8 + 16), storedTotalSize(ptr));
+    dealloc(backing, ptr, 16);
 }
 
 const AccountingTestHost = struct {

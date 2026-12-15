@@ -7,6 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const builtins = @import("builtins");
+const host_alloc = @import("host_alloc");
 const roc_args = @import("roc_args");
 
 /// Shared MinGW runtime inventory and default-platform link inputs.
@@ -199,65 +200,30 @@ fn handleStdoutError(err: std.Io.File.Writer.Error) noreturn {
 /// Create a minimal RocOps struct for default_app execution.
 pub fn makeDefaultRocOps(env: *EchoEnv, hosted_fns: []host_abi.HostedFn) host_abi.RocOps {
     const fns = struct {
-        const alloc = if (is_wasm) std.heap.wasm_allocator else std.heap.smp_allocator;
-
-        /// Each block starts with a prefix that ends in the payload's length,
-        /// so realloc and dealloc can recover the block's size. The prefix is
-        /// a whole multiple of the alignment, so the payload after it keeps
-        /// the block's alignment.
-        fn prefixLen(alignment: usize) usize {
-            return @max(alignment, @sizeOf(usize));
+        fn backing() std.mem.Allocator {
+            return if (comptime is_wasm) std.heap.wasm_allocator else std.heap.smp_allocator;
         }
 
-        fn blockAlignment(alignment: usize) std.mem.Alignment {
-            return std.mem.Alignment.fromByteUnits(prefixLen(alignment));
-        }
-
-        fn lengthSlot(payload: [*]u8) *usize {
-            return @ptrCast(@alignCast(payload - @sizeOf(usize)));
-        }
-
-        fn outOfMemory(comptime context: []const u8) noreturn {
+        fn allocFailed(comptime callback: []const u8) noreturn {
             if (comptime is_wasm) @trap() else {
-                std.debug.print(context ++ " failed: OOM\n", .{});
+                std.debug.print(callback ++ " failed: OOM\n", .{});
                 std.process.exit(1);
             }
         }
 
-        /// Allocate a block for a payload of `length` bytes, recording `length`
-        /// in its prefix.
-        fn allocBlock(length: usize, alignment: usize, comptime context: []const u8) [*]u8 {
-            const prefix = prefixLen(alignment);
-            // `length` is Roc-controlled and can be anywhere up to `maxInt(usize)`.
-            const total = std.math.add(usize, prefix, length) catch outOfMemory(context);
-            const raw = alloc.rawAlloc(total, blockAlignment(alignment), @returnAddress()) orelse outOfMemory(context);
-            const payload = raw + prefix;
-            lengthSlot(payload).* = length;
-            return payload;
-        }
-
-        fn freeBlock(payload: [*]u8, alignment: usize) void {
-            const prefix = prefixLen(alignment);
-            const length = lengthSlot(payload).*;
-            alloc.rawFree((payload - prefix)[0 .. prefix + length], blockAlignment(alignment), @returnAddress());
-        }
-
+        /// Allocate with a size prefix so realloc/dealloc can recover the
+        /// old length. The prefix is as wide as the alignment, so the user
+        /// data keeps it.
         fn rocAlloc(_: *host_abi.RocOps, length: usize, alignment: usize) callconv(.c) *anyopaque {
-            return @ptrCast(allocBlock(length, alignment, "roc_alloc"));
+            return host_alloc.alloc(backing(), length, alignment) orelse allocFailed("roc_alloc");
         }
 
         fn rocDealloc(_: *host_abi.RocOps, ptr: *anyopaque, alignment: usize) callconv(.c) void {
-            freeBlock(@ptrCast(ptr), alignment);
+            host_alloc.dealloc(backing(), ptr, alignment);
         }
 
         fn rocRealloc(_: *host_abi.RocOps, ptr: *anyopaque, new_length: usize, alignment: usize) callconv(.c) *anyopaque {
-            const old_payload: [*]u8 = @ptrCast(ptr);
-            const old_length = lengthSlot(old_payload).*;
-            const new_payload = allocBlock(new_length, alignment, "roc_realloc");
-            const copy_len = @min(old_length, new_length);
-            @memcpy(new_payload[0..copy_len], old_payload[0..copy_len]);
-            freeBlock(old_payload, alignment);
-            return @ptrCast(new_payload);
+            return host_alloc.realloc(backing(), ptr, new_length, alignment) orelse allocFailed("roc_realloc");
         }
 
         fn rocDbg(ops: *host_abi.RocOps, bytes: [*]const u8, len: usize) callconv(.c) void {

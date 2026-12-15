@@ -384,8 +384,9 @@ fn outOfMemory() noreturn {
 
 fn rocAlloc(length: usize, alignment: usize) callconv(.c) *anyopaque {
     const byte_alignment = normalizedAlignment(alignment);
-    // `length` is Roc-controlled and can be anywhere up to `maxInt(usize)`.
-    const total = std.math.add(usize, byte_alignment + @sizeOf(AllocationHeader), length) catch outOfMemory();
+    // A length whose header and alignment slack overflow `usize` cannot be
+    // allocated.
+    const total = std.math.add(usize, length, byte_alignment + @sizeOf(AllocationHeader)) catch outOfMemory();
     const raw_any = c.malloc(total) orelse outOfMemory();
     const raw: [*]u8 = @ptrCast(raw_any);
     const user_addr = alignForward(@intFromPtr(raw) + @sizeOf(AllocationHeader), byte_alignment);
