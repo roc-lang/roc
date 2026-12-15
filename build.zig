@@ -6315,6 +6315,16 @@ fn programObjectUnwindTables(target: ResolvedTarget) ?std.builtin.UnwindTables {
 /// whatever the compiler's own build mode. Zig's self-hosted backends leave
 /// out a stripped object's unwind tables, and a program object is both
 /// stripped and required to carry them (`programObjectUnwindTables`).
+/// A test executable that links the machine-code shim links it as a host's
+/// link does, with LLD: the shim imports its process's unwinder weakly
+/// (`FrameRegistration`), and LLD resolves a weak import nothing defines to
+/// null, where Zig's self-hosted ELF linker rejects it.
+fn linkShimLikeHost(step: *Step.Compile, target: ResolvedTarget) void {
+    if (target.result.ofmt != .elf) return;
+    step.use_llvm = true;
+    step.use_lld = true;
+}
+
 fn configureProgramObject(step: *Step.Compile, target: ResolvedTarget) void {
     configureBackend(step, target);
     if (!target.result.cpu.arch.isWasm()) step.use_llvm = true;
@@ -6492,6 +6502,7 @@ fn addMachineCodeShimLinkCheck(
         }),
     });
     configureBackend(consumer, target);
+    linkShimLikeHost(consumer, target);
     consumer.root_module.addImport("builtins", roc_modules.builtins);
     consumer.root_module.addOptions("boundary_test_options", options);
     consumer.root_module.addObject(host);
@@ -6934,6 +6945,7 @@ fn addMainExe(
             .filters = test_filters,
         });
         configureBackend(machine_code_shim_test, target);
+        linkShimLikeHost(machine_code_shim_test, target);
         roc_modules.addAll(machine_code_shim_test);
         machine_code_shim_test.root_module.addImport("vendor_parse_float", roc_modules.vendor_parse_float);
         machine_code_shim_test.root_module.addImport("vendor_ryu", roc_modules.vendor_ryu);
@@ -6972,6 +6984,7 @@ fn addMainExe(
                 }),
             });
             configureBackend(boundary_link_test, target);
+            linkShimLikeHost(boundary_link_test, target);
             boundary_link_test.root_module.addImport("builtins", roc_modules.builtins);
             boundary_link_test.root_module.addOptions("boundary_test_options", options);
             boundary_link_test.root_module.addObject(machine_code_shim_test_host);

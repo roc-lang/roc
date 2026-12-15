@@ -46,9 +46,9 @@ pub const Registered = struct {
             .none => {},
             .apple_per_fde => if (apple) forEachFde(self.section, apple_api.__deregister_frame) else unreachable,
             // An unwinder that registers sections also removes them.
-            .llvm_section => llvm.remove_section.?(@intFromPtr(self.section.ptr)),
-            .llvm_per_fde => forEachFdeAddress(self.section, llvm.remove_fde.?),
-            .libgcc_section => libgcc.deregister.?(self.section.ptr),
+            .llvm_section => llvm.removeSection().?(@intFromPtr(self.section.ptr)),
+            .llvm_per_fde => forEachFdeAddress(self.section, llvm.removeFde().?),
+            .libgcc_section => libgcc.deregister().?(self.section.ptr),
         }
         self.* = .{};
     }
@@ -64,15 +64,15 @@ pub fn register(section: []const u8) Registered {
         return .{ .section = section, .api = .apple_per_fde };
     }
     if (builtin.os.tag == .windows) return .{};
-    if (llvm.add_section) |add| {
+    if (llvm.addSection()) |add| {
         add(@intFromPtr(section.ptr));
         return .{ .section = section, .api = .llvm_section };
     }
-    if (llvm.add_fde) |add| {
+    if (llvm.addFde()) |add| {
         forEachFdeAddress(section, add);
         return .{ .section = section, .api = .llvm_per_fde };
     }
-    if (libgcc.register) |add| {
+    if (libgcc.register()) |add| {
         add(section.ptr);
         return .{ .section = section, .api = .libgcc_section };
     }
@@ -85,20 +85,42 @@ const apple_api = struct {
 };
 
 const llvm = struct {
-    const add_section = weak(SectionFn, "__unw_add_dynamic_eh_frame_section");
-    const remove_section = weak(SectionFn, "__unw_remove_dynamic_eh_frame_section");
-    const add_fde = weak(SectionFn, "__unw_add_dynamic_fde");
-    const remove_fde = weak(SectionFn, "__unw_remove_dynamic_fde");
+    fn addSection() ?SectionFn {
+        return weak(SectionFn, "__unw_add_dynamic_eh_frame_section");
+    }
+    fn removeSection() ?SectionFn {
+        return weak(SectionFn, "__unw_remove_dynamic_eh_frame_section");
+    }
+    fn addFde() ?SectionFn {
+        return weak(SectionFn, "__unw_add_dynamic_fde");
+    }
+    fn removeFde() ?SectionFn {
+        return weak(SectionFn, "__unw_remove_dynamic_fde");
+    }
 };
 
 const libgcc = struct {
-    const register = weak(RegisterFn, "__register_frame");
-    const deregister = weak(RegisterFn, "__deregister_frame");
+    fn register() ?RegisterFn {
+        return weak(RegisterFn, "__register_frame");
+    }
+    fn deregister() ?RegisterFn {
+        return weak(RegisterFn, "__deregister_frame");
+    }
 };
 
+/// A weak symbol's address, which is null when nothing defines it.
+///
+/// The address passes through an empty inline-asm block before it is
+/// tested, because the compiler otherwise takes the address of a global as
+/// non-null and deletes the test.
 fn weak(comptime T: type, comptime name: []const u8) ?T {
     if (apple or builtin.os.tag == .windows) return null;
-    return @extern(?T, .{ .name = name, .linkage = .weak });
+    var address: usize = @intFromPtr(@extern(T, .{ .name = name, .linkage = .weak }));
+    asm volatile (""
+        : [address] "+r" (address),
+    );
+    if (address == 0) return null;
+    return @ptrFromInt(address);
 }
 
 fn forEachFde(section: []const u8, comptime call: fn (*const anyopaque) callconv(.c) void) void {

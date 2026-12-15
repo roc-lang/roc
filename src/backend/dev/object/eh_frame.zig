@@ -784,9 +784,10 @@ pub const Iterator = struct {
         var lsda: ?Pointer = null;
         if (cie.has_augmentation_data) {
             const aug_len = try reader.uleb();
-            const aug_end = reader.at + aug_len;
+            if (reader.at > end or aug_len > end - reader.at) return error.InvalidEhFrame;
+            const aug_end = reader.at + @as(usize, @intCast(aug_len));
             if (cie.lsda_encoding != DW_EH_PE_omit and aug_len > 0) lsda = try reader.pointer(cie.lsda_encoding);
-            if (aug_end > end) return error.InvalidEhFrame;
+            if (reader.at > aug_end) return error.InvalidEhFrame;
             reader.at = aug_end;
         }
         return .{ .offset = @intCast(offset), .size = @intCast(end - offset), .kind = .{ .fde = .{
@@ -838,8 +839,8 @@ fn readCie(reader: *Reader, end: usize) ReadError!ParsedCie {
     const has_z = augmentation.len > 0 and augmentation[0] == 'z';
     if (has_z) {
         const aug_len = try reader.uleb();
-        const aug_end = reader.at + aug_len;
-        if (aug_end > end) return error.InvalidEhFrame;
+        if (reader.at > end or aug_len > end - reader.at) return error.InvalidEhFrame;
+        const aug_end = reader.at + @as(usize, @intCast(aug_len));
         for (augmentation[1..]) |c| switch (c) {
             'R' => fde_encoding = try reader.byte(),
             'L' => lsda_encoding = try reader.byte(),
@@ -856,6 +857,7 @@ fn readCie(reader: *Reader, end: usize) ReadError!ParsedCie {
             },
             else => return error.UnsupportedEhFrame,
         };
+        if (reader.at > aug_end) return error.InvalidEhFrame;
         reader.at = aug_end;
     } else if (augmentation.len != 0) return error.UnsupportedEhFrame;
     return .{

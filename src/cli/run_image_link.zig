@@ -907,3 +907,116 @@ test "an arm64 unit placed after another reads its read-only data through ADRP a
     const reached: [*]const u8 = @ptrFromInt(address);
     try std.testing.expectEqualStrings(constant, reached[0..constant.len]);
 }
+
+/// The unit image of one procedure the dev backend compiles for x86_64
+/// Linux: it takes a list of strings, drops it through its refcount helper
+/// and returns 42. Its global symbol is written to `symbol`.
+fn testDevImage(allocator: Allocator, identity: u32, symbol: *[@import("lir").ProcIdentity.symbol_name_len]u8) ![]align(UnitImage.alignment.toByteUnits()) u8 {
+    const lir = @import("lir");
+    const layout = @import("layout");
+    var store = lir.LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout.Store.init(allocator, .u64);
+    defer layouts.deinit();
+    const list_str = try layouts.insertList(.str);
+    const list = try store.addLocal(.{ .layout_idx = list_str });
+    const result = try store.addLocal(.{ .layout_idx = .i64 });
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    const answer = try store.addCFStmt(.{ .assign_literal = .{
+        .target = result,
+        .value = .{ .i64_literal = .{ .value = 42, .layout_idx = .i64 } },
+        .next = ret,
+    } }, .test_fixture);
+    const drop = try store.addCFStmt(.{ .decref = .{
+        .value = list,
+        .rc = try store.addRcHelperRef(lir.LIR.RcHelper.fromConcrete(.{ .op = .decref, .layout_idx = list_str })),
+        .next = answer,
+    } }, .test_fixture);
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.LIR.ProcIdentity.forTest(identity),
+        .args = try store.addLocalSpan(&.{list}),
+        .body = .some(drop),
+        .ret_layout = .i64,
+    }, .none);
+    _ = store.getProcSpec(proc).identity.writeSymbolName(symbol);
+    var compiler = backend.dev.ObjectFileCompiler.init(allocator);
+    var pieces = try compiler.compileToPieces(&store, &layouts, &.{}, &.{}, store.getProcSpecs(), .x64linux);
+    defer pieces.deinit();
+    return compiler.buildUnitImage(&pieces, .x64linux, .every_procedure, null);
+}
+
+test "a run image carries the call frame information of the functions it places" {
+    const allocator = std.testing.allocator;
+    const eh_frame = backend.dev.object.eh_frame;
+    var support_symbol: [@import("lir").ProcIdentity.symbol_name_len]u8 = undefined;
+    const support = try testDevImage(allocator, 1, &support_symbol);
+    defer allocator.free(support);
+    var root_symbol: [@import("lir").ProcIdentity.symbol_name_len]u8 = undefined;
+    const root = try testDevImage(allocator, 2, &root_symbol);
+    defer allocator.free(root);
+    const root_view = try UnitImage.View.init(root);
+
+    // The root's imports are the shim's to resolve.
+    var host_symbols: std.ArrayList([]const u8) = .empty;
+    defer host_symbols.deinit(allocator);
+    for (root_view.imports()) |import| {
+        const name = root_view.name(import.name);
+        for (host_symbols.items) |seen| {
+            if (std.mem.eql(u8, seen, name)) break;
+        } else try host_symbols.append(allocator, name);
+    }
+    std.mem.sort([]const u8, host_symbols.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+
+    const units = [_]ImageInput{.{ .view = root_view }};
+    const inputs: Inputs = .{
+        .support = .{ .view = try UnitImage.View.init(support) },
+        .units = &units,
+        .root = 0,
+        .entrypoints = &.{&root_symbol},
+        .host_symbols = host_symbols.items,
+        .shim_builtins = &.{},
+        .function_table_entry_size = 12,
+        .pool = unit_walk.emptyPoolSource(),
+    };
+    var composition = try plan(allocator, std.testing.io, inputs);
+    defer composition.deinit();
+
+    const page_size = std.heap.pageSize();
+    var shm = try ipc.SharedMemoryAllocator.createExecutable(std.testing.io, 1 << 20, page_size);
+    defer shm.deinit(allocator);
+    const composed = try RunImage.allocComposed(shm.allocator(), shm.base_ptr, page_size, composition.layout);
+    var timing: Timing = .{};
+    try write(&composition, std.testing.io, inputs, composed, &timing);
+    const view = try RunImage.viewMappedImage(composed.header, shm.base_ptr, @intCast(composed.header.image_size), shm.total_size);
+    try std.testing.expectEqual(composed.call_frames.ptr, view.call_frames.ptr);
+    try std.testing.expectEqual(composed.call_frames.len, view.call_frames.len);
+
+    // The root's records whole, since the entrypoint reaches all of its
+    // code; none of the support image's, which nothing calls; then the
+    // terminator.
+    const frames = composed.call_frames;
+    try std.testing.expect(root_view.ehFrame().len != 0);
+    try std.testing.expectEqual(root_view.ehFrame().len + 4, frames.len);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, frames[frames.len - 4 ..]);
+    // Every FDE's address is a function of the root's placed block.
+    const frames_address = @intFromPtr(frames.ptr);
+    const block_start = @intFromPtr(composed.code.ptr) + composition.places[1].block;
+    const block_end = block_start + root_view.block().len;
+    var fdes: usize = 0;
+    var it: eh_frame.Iterator = .{ .bytes = frames[0 .. frames.len - 4] };
+    while (try it.next()) |record| switch (record.kind) {
+        .cie => {},
+        .fde => |fde| {
+            const start = try eh_frame.pointerTarget(frames, frames_address, fde.pc_begin);
+            try std.testing.expect(start >= block_start and start + fde.pc_range <= block_end);
+            fdes += 1;
+        },
+    };
+    // The procedure and its helpers.
+    try std.testing.expect(fdes >= 2);
+}
