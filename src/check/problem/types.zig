@@ -853,6 +853,12 @@ pub const TypeMismatch = struct {
     /// How the report suggests turning the actual value into the expected
     /// builtin `Str`.
     str_conversion: StrConversion = .none,
+    /// Set while `str_conversion` waits for the solved types of the
+    /// conversion methods (`StrMethod`) of a type declared in the module
+    /// being checked; the checker decides `str_conversion` from them and
+    /// clears this once every binding group is checked, before any report is
+    /// built.
+    pending_str_methods: ?PendingStrMethods = null,
     /// Set when the relation failed because a tag row a `match` closed by
     /// inference refused a tag (design.md "Uncommitted Tag Tails"): the
     /// report shows that match as the reason the row has only its tags.
@@ -886,19 +892,57 @@ pub const MethodConflict = struct {
     second_type: ExtraStringIdx,
 };
 
+/// The conversion methods of a type declared in the module being checked,
+/// whose solved types decide a type mismatch's `str_conversion`.
+pub const PendingStrMethods = struct {
+    /// The type of each `StrMethod` the type has, indexed by the method.
+    method_vars: std.EnumArray(StrMethod, ?Var),
+    /// The type's declaration in its module.
+    owner_decl: ?u32,
+    /// The conversion when the type has no `to_str` method and neither other
+    /// method converts its values.
+    absent: StrConversion,
+};
+
+/// A method that converts a value to a `Str`, by name. `to_str` is the
+/// conventional one; a type without it may name a conversion that can fail
+/// `try_to_str` or `to_str_try`.
+pub const StrMethod = enum {
+    to_str,
+    try_to_str,
+    to_str_try,
+
+    /// The method's name, as written in source.
+    pub fn text(self: StrMethod) []const u8 {
+        return @tagName(self);
+    }
+
+    /// A call of the method on a value, as a hint writes it.
+    pub fn callText(self: StrMethod) []const u8 {
+        return switch (self) {
+            .to_str => ".to_str()",
+            .try_to_str => ".try_to_str()",
+            .to_str_try => ".to_str_try()",
+        };
+    }
+};
+
 /// The way a report suggests turning a value into a `Str` when it is used
 /// where the builtin `Str` is needed, decided by the checker from the value's
 /// type and that type's methods.
-pub const StrConversion = enum {
+pub const StrConversion = union(enum) {
     /// The value's type is not one a hint applies to.
     none,
-    /// The value's type has a `to_str` method.
-    to_str,
+    /// Calling the method on the value gives a `Str`.
+    call: StrMethod,
+    /// Calling the method on the value gives a `Try` whose `Ok` holds a
+    /// `Str`, so the caller also handles its `Err` case.
+    call_then_handle_err: StrMethod,
     /// The value's type is a nominal type declared in the module being
-    /// checked, and it has no `to_str` method.
+    /// checked, and it has no method that converts its values to a `Str`.
     define_to_str,
-    /// The value's type has no `to_str` method, and `Str.inspect` gives a
-    /// representation of it for debugging.
+    /// The value's type has no method that converts it to a `Str`, and
+    /// `Str.inspect` gives a representation of it for debugging.
     inspect,
 };
 
