@@ -562,7 +562,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         @memcpy(records_out[0..host_records.len], host_records);
         // The prelink checked that the host's records move anywhere in the
         // app region (`host_prelink.finish`).
-        eh_frame.relocateSection(records_out[0..host_records.len], host_eh_frame.?.addr, eh_frame_vaddr) catch unreachable;
+        eh_frame.relocateSection(records_out[0..host_records.len], host_eh_frame.?.addr, eh_frame_vaddr) catch unreachable; // the prelink checked the host's records move anywhere in the app region
         for (order.items) |index| {
             const place = places[index];
             eh_records[index].write(images.items[index].view, records_out[@intCast(place.eh_frame - eh_frame_vaddr)..][0..place.eh_frame_size]);
@@ -644,7 +644,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         // below `maxInt(i32)` as the layout checked.
         eh_frame_link.writeHeader(gpa, records, eh_frame_vaddr, mapped[@intCast(hdr_offset)..][0..@intCast(eh_frame_hdr_size)], eh_frame_hdr_vaddr) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.HeaderOutOfRange => unreachable,
+            error.HeaderOutOfRange => unreachable, // the layout keeps every indexed address below `maxInt(i32)`
         };
         const entry = phdrs[host.header.eh_frame_phdr * 56 ..][0..56];
         std.mem.writeInt(u32, entry[0..4], PT_GNU_EH_FRAME, .little);

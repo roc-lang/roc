@@ -1182,7 +1182,7 @@ fn setRule(row: *Row, reg: u64, rule: Rule) void {
 
 const testing = std.testing;
 
-fn testFunctions(isa: Isa, buf: *Encoder, gpa: Allocator, arena: Allocator, functions: []const Function) Allocator.Error![]u32 {
+fn testFunctions(buf: *Encoder, gpa: Allocator, arena: Allocator, functions: []const Function) Allocator.Error![]u32 {
     var fields: std.ArrayList(u32) = .empty;
     const Ctx = struct {
         fields: *std.ArrayList(u32),
@@ -1191,7 +1191,6 @@ fn testFunctions(isa: Isa, buf: *Encoder, gpa: Allocator, arena: Allocator, func
             try ctx.fields.append(ctx.arena, field);
         }
     };
-    _ = isa;
     try encodeFunctions(gpa, arena, buf, functions, Ctx{ .fields = &fields, .arena = arena }, Ctx.site);
     return fields.items;
 }
@@ -1213,7 +1212,7 @@ test "x86_64 frame rows follow the marks at every instruction" {
     const functions = [_]Function{.{ .start = 0, .end = 60, .marks = &marks, .saved = SavedRegisters.of(.x86_64, 1 << 3 | 1 << 12, 0) }};
     var encoder: Encoder = .{ .isa = .x86_64 };
     defer encoder.deinit(gpa);
-    _ = try testFunctions(.x86_64, &encoder, gpa, arena, &functions);
+    _ = try testFunctions(&encoder, gpa, arena, &functions);
 
     var it: Iterator = .{ .bytes = encoder.out.items };
     _ = (try it.next()).?; // CIE
@@ -1277,7 +1276,7 @@ test "moving a section keeps every PC-relative pointer's target" {
     };
     var encoder: Encoder = .{ .isa = .x86_64 };
     defer encoder.deinit(gpa);
-    const fields = try testFunctions(.x86_64, &encoder, gpa, arena, &functions);
+    const fields = try testFunctions(&encoder, gpa, arena, &functions);
     // The section sits at 0x10000, the code at 0x1000.
     const section: u64 = 0x10000;
     for (fields, [_]u64{ 0x1000, 0x1010 }) |field, target| {

@@ -145,7 +145,11 @@ pub const terminator = [4]u8{ 0, 0, 0, 0 };
 pub fn recordsEnd(bytes: []const u8) usize {
     var it: eh_frame.Iterator = .{ .bytes = bytes };
     var end: usize = 0;
-    while (it.next() catch unreachable) |record| end = record.offset + record.size; // the prelink checked the host's records (`host_prelink.finish`)
+    while (true) {
+        const next = it.next() catch unreachable; // the prelink checked the host's records (`host_prelink.finish`)
+        const record = next orelse break;
+        end = record.offset + record.size;
+    }
     return end;
 }
 
@@ -159,7 +163,11 @@ pub fn headerSize(fde_count: u64) u64 {
 pub fn fdeCount(bytes: []const u8) u64 {
     var count: u64 = 0;
     var it: eh_frame.Iterator = .{ .bytes = bytes };
-    while (it.next() catch unreachable) |record| count += @intFromBool(record.kind == .fde); // a link writes this section itself
+    while (true) {
+        const next = it.next() catch unreachable; // a link writes this section itself
+        const record = next orelse break;
+        count += @intFromBool(record.kind == .fde);
+    }
     return count;
 }
 
@@ -178,7 +186,9 @@ pub fn writeHeader(gpa: Allocator, section: []const u8, section_vaddr: u64, out:
     var entries: std.ArrayList(Entry) = .empty;
     defer entries.deinit(gpa);
     var it: eh_frame.Iterator = .{ .bytes = section };
-    while (it.next() catch unreachable) |record| { // a link writes this section itself
+    while (true) {
+        const next = it.next() catch unreachable; // a link writes this section itself
+        const record = next orelse break;
         const fde = switch (record.kind) {
             .cie => continue,
             .fde => |fde| fde,

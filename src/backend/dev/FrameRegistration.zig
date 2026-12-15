@@ -44,7 +44,7 @@ pub const Registered = struct {
     pub fn deregister(self: *Registered) void {
         switch (self.api) {
             .none => {},
-            .apple_per_fde => if (apple) forEachFde(self.section, apple_api.__deregister_frame) else unreachable,
+            .apple_per_fde => if (apple) forEachFde(self.section, apple_api.__deregister_frame) else unreachable, // `register` uses this API only on Apple targets
             // An unwinder that registers sections also removes them.
             .llvm_section => llvm.removeSection().?(@intFromPtr(self.section.ptr)),
             .llvm_per_fde => forEachFdeAddress(self.section, llvm.removeFde().?),
@@ -125,14 +125,18 @@ fn weak(comptime T: type, comptime name: []const u8) ?T {
 
 fn forEachFde(section: []const u8, comptime call: fn (*const anyopaque) callconv(.c) void) void {
     var it: eh_frame.Iterator = .{ .bytes = section };
-    while (it.next() catch unreachable) |record| { // only this compiler writes the sections it registers
+    while (true) {
+        const next = it.next() catch unreachable; // only this compiler writes the sections it registers
+        const record = next orelse break;
         if (record.kind == .fde) call(@ptrCast(section.ptr + record.offset));
     }
 }
 
 fn forEachFdeAddress(section: []const u8, call: SectionFn) void {
     var it: eh_frame.Iterator = .{ .bytes = section };
-    while (it.next() catch unreachable) |record| { // only this compiler writes the sections it registers
+    while (true) {
+        const next = it.next() catch unreachable; // only this compiler writes the sections it registers
+        const record = next orelse break;
         if (record.kind == .fde) call(@intFromPtr(section.ptr + record.offset));
     }
 }
