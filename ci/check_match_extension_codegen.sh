@@ -111,9 +111,14 @@ cd "$repo_root"
 # unchanged on both targets; the limit's setup ahead of the loop and the
 # loop's exit branch take one more instruction on x64musl, 109 to 110, and
 # three more on arm64musl, 90 to 93.
+# A list's byte count is bounded by the largest signed pointer-sized integer,
+# since its capacity word keeps a bit for the seamless-slice tag. The fixture's
+# `List.repeat` length is only known at run time, so its allocation tests that
+# bound: on x64musl a sign test on the length and a cold call to the crash,
+# 110 to 113, with the compare loop unchanged. arm64musl goes from 93 to 91.
 expectations=(
-    "x64musl:110"
-    "arm64musl:93"
+    "x64musl:113"
+    "arm64musl:91"
 )
 
 failed=0
