@@ -348,7 +348,7 @@ pub fn prelink(ctx: *CliCtx, spec: *const HostSpec, key: [32]u8, manager: ?*Cach
     const output_kind: linker.OutputKind = if (spec.shared) .shared_lib else .exe;
     const object = switch (spec.format) {
         .elf => if (elf_kind.positionIndependent()) try host_prelink.linkPositionIndependentObject(ctx.gpa, arm64, provides) else try host_prelink.linkObject(ctx.gpa, arm64, spec.provides),
-        .macho => try HostPrelink.linkObject(ctx.gpa, arm64, provides, spec.keep),
+        .macho => try HostPrelink.linkObject(ctx.gpa, arm64, provides, spec.keep, HostPrelink.unwind_room_size),
         .coff => try CoffHostPrelink.linkObject(ctx.gpa, arm64, provides, spec.keep),
     };
     defer ctx.gpa.free(object);

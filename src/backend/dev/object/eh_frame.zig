@@ -281,6 +281,10 @@ pub const fde_pointer_encoding: u8 = DW_EH_PE_pcrel | DW_EH_PE_sdata4;
 /// Bytes every record is padded to.
 pub const record_align = 8;
 
+/// Where an FDE this file writes holds its address field: after its length
+/// and its CIE pointer.
+pub const fde_pc_begin_offset = 8;
+
 fn appendUleb(out: *std.ArrayList(u8), gpa: Allocator, value: u64) Allocator.Error!void {
     var v = value;
     while (true) {
