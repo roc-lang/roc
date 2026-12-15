@@ -952,7 +952,7 @@ test "native driver helper runs keep the serial queue order at every lane count"
     }
 }
 
-fn testCoordinatorAllocationFailure(a: Allocator) Allocator.Error!void {
+fn testCoordinatorAllocationFailure(a: Allocator) RunError(Emitter.HostLirCodeGen)!void {
     const backing = std.testing.allocator;
     var store = lir.LirStore.init(backing);
     defer store.deinit();
