@@ -539,7 +539,7 @@ test "pure package function cannot call an effectful capability" {
     }, "app.roc");
     defer outcome.deinit();
 
-    try outcome.expectBlocked("Type Mismatch");
+    try outcome.expectBlocked("Effectful Function Annotated As Pure");
 }
 
 test "package can use an effectful capability the app passes explicitly" {
