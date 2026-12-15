@@ -30,7 +30,9 @@
 //! results, heap pointers, integer arithmetic, compares and conversions at
 //! each width, 64-bit and 128-bit values, SIMD vectors, switches on wide
 //! conditions, tail calls, and closures that capture values, which Boxy may
-//! build in the frame of the procedure that packs them.
+//! build in the frame of the procedure that packs them. One case pins F32
+//! arithmetic on subnormal values, which arm32 hardware must not flush to
+//! zero.
 //!
 //!     zig build run-check-arm32-linked
 //!
@@ -91,6 +93,28 @@ const cases = [_]Case{
     .{ .name = "I128 negative values", .source = "-170_141_183_460_469_231_731_687_303_715_884_105_727.I128 + 5", .expected = "-170141183460469231731687303715884105722" },
     .{ .name = "Dec arithmetic", .source = "1.5.Dec * 4 - 0.25", .expected = "5.75" },
     .{ .name = "F64 and F32 arithmetic", .source = "(1.5.F64 * 2.5, 0.5.F32 + 0.25)", .expected = "(3.75, 0.75)" },
+    // F32 arithmetic on subnormal values gives its IEEE result, as bits.
+    // The CPU floor's scalar VFP keeps subnormals, where its NEON would
+    // flush them to zero.
+    .{
+        .name = "F32 subnormals keep their IEEE results",
+        .source =
+        \\{
+        \\    f = |bits| F32.from_bits(bits)
+        \\    b = |x| F32.to_bits(x)
+        \\    tiny = f(0x0000_0001)
+        \\    (
+        \\        (b(tiny + tiny), b(f(0x0080_0000) - tiny), b(f(0x0080_0001) - f(0x0080_0000)), b(0.0 - tiny)),
+        \\        (b(f(0x0D80_0000) * f(0x3080_0000)), b(f(0x0000_0003) * 0.5), b(tiny * 16_777_216.0)),
+        \\        (b(1.0 / f(0x7F00_0000)), b(f(0x007F_FFFF) / 3.0), b(F32.sqrt(f(0x0000_0002)))),
+        \\        (F64.to_bits(F32.to_f64(f(0x007F_FFFF))), b(F64.to_f32_wrap(F64.from_bits(0x36A8_0000_0000_0000))), b(F64.to_f32_wrap(F64.from_bits(0x3734_0000_0000_0000)))),
+        \\        tiny > 0.0,
+        \\    )
+        \\}
+        ,
+        .expected = "((2, 8388607, 1, 2147483649), (524288, 2, 16777216), (4194304, 2796202, 444596224), (4039728864677593088, 2, 640), True)",
+        .lowers_to = .num_sqrt,
+    },
     // A switch on a condition wider than the word compares both words.
     .{
         .name = "a switch on a U64 compares both words",
