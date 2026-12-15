@@ -911,7 +911,7 @@ test "an arm64 unit placed after another reads its read-only data through ADRP a
 /// The unit image of one procedure the dev backend compiles for x86_64
 /// Linux: it takes a list of strings, drops it through its refcount helper
 /// and returns 42. Its global symbol is written to `symbol`.
-fn testDevImage(allocator: Allocator, identity: u32, symbol: *[@import("lir").ProcIdentity.symbol_name_len]u8) ![]align(UnitImage.alignment.toByteUnits()) u8 {
+fn testDevImage(allocator: Allocator, identity: u32, symbol: *[@import("lir").ProcIdentity.symbol_name_len]u8) backend.dev.CompilationError![]align(UnitImage.alignment.toByteUnits()) u8 {
     const lir = @import("lir");
     const layout = @import("layout");
     var store = lir.LirStore.init(allocator);

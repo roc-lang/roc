@@ -77,7 +77,7 @@ pub const ImageRecords = struct {
                 std.debug.assert(site.offset == at + eh_frame.fde_pc_begin_offset and site.target_region == @backingInt(UnitImage.Region.block)); // an image's FDEs name only its own code
                 if (atoms_reached[site.target]) {
                     const cie_in = at + 4 - cie_pointer;
-                    if (std.mem.indexOfScalar(u32, used_cies.items, cie_in) == null) try used_cies.append(gpa, cie_in);
+                    if (std.mem.findScalar(u32, used_cies.items, cie_in) == null) try used_cies.append(gpa, cie_in);
                     try kept.append(gpa, .{ .in = at, .out = 0, .size = size, .cie_in = cie_in });
                 }
             }
@@ -88,7 +88,7 @@ pub const ImageRecords = struct {
         var count: usize = 0;
         var out: u32 = 0;
         for (kept.items) |record| {
-            if (record.cie_in == null and std.mem.indexOfScalar(u32, used_cies.items, record.in) == null) continue;
+            if (record.cie_in == null and std.mem.findScalar(u32, used_cies.items, record.in) == null) continue;
             kept.items[count] = record;
             kept.items[count].out = out;
             out += record.size;
@@ -163,6 +163,7 @@ pub fn fdeCount(bytes: []const u8) u64 {
     return count;
 }
 
+/// Why an `.eh_frame_hdr` cannot index a section.
 pub const HeaderError = error{
     /// The table's 32-bit fields cannot reach an FDE or its code.
     HeaderOutOfRange,

@@ -23,8 +23,12 @@ const std = @import("std");
 const header_size = 28;
 const index_entry_size = 12;
 const lsda_entry_size = 8;
-const regular_page_kind: u32 = 2;
-const compressed_page_kind: u32 = 3;
+/// A second-level page's kind, its first word.
+const PageKind = enum(u32) {
+    regular = 2,
+    compressed = 3,
+    _,
+};
 const regular_page_header_size = 8;
 const regular_entry_size = 8;
 /// The regular entries of one 4 KiB page, as Apple's linker packs them.
@@ -38,6 +42,7 @@ pub fn dwarfMode(arm64: bool) u32 {
 /// The largest `__eh_frame` offset an encoding holds.
 pub const max_fde_offset: u32 = 0x00ff_ffff;
 
+/// A host's table that does not read as one.
 pub const ParseError = error{InvalidUnwindInfo};
 
 /// A host's table, as `parse` read it.
@@ -110,18 +115,18 @@ fn range(bytes: []const u8, offset: u32, count: u32, entry_size: u32) ParseError
 /// one that lies within `bytes`.
 fn pageSize(bytes: []const u8, offset: u32) ?u32 {
     if (offset > bytes.len or bytes.len - offset < regular_page_header_size) return null;
-    const kind = readU32(bytes, offset);
+    const kind: PageKind = @fromBackingInt(@intCast(readU32(bytes, offset)));
     const entries_offset: u32 = readU16(bytes, offset + 4);
     const entry_count: u32 = readU16(bytes, offset + 6);
     const page_size: u32 = switch (kind) {
-        regular_page_kind => entries_offset + entry_count * regular_entry_size,
-        compressed_page_kind => compressed: {
+        .regular => entries_offset + entry_count * regular_entry_size,
+        .compressed => compressed: {
             if (bytes.len - offset < 12) return null;
             const encodings_offset: u32 = readU16(bytes, offset + 8);
             const encoding_count: u32 = readU16(bytes, offset + 10);
             break :compressed @max(entries_offset + entry_count * 4, encodings_offset + encoding_count * 4);
         },
-        else => return null,
+        _ => return null,
     };
     if (page_size > bytes.len - offset) return null;
     return page_size;
@@ -243,7 +248,7 @@ pub fn write(host: Host, out: []u8, app: []const Entry, app_end: u32) void {
 }
 
 fn writeRegularPage(out: []u8, at: u32, entries: []const Entry) u32 {
-    writeU32(out, at, regular_page_kind);
+    writeU32(out, at, @backingInt(PageKind.regular));
     std.mem.writeInt(u16, out[at + 4 ..][0..2], regular_page_header_size, .little);
     std.mem.writeInt(u16, out[at + 6 ..][0..2], @intCast(entries.len), .little);
     var entry_at = at + regular_page_header_size;
@@ -274,13 +279,13 @@ pub fn lookup(bytes: []const u8, function: u32) ?u32 {
     const entries_offset = page + readU16(bytes, page + 4);
     const count = readU16(bytes, page + 6);
     var found: ?u32 = null;
-    switch (readU32(bytes, page)) {
-        regular_page_kind => for (0..count) |entry| {
+    switch (@as(PageKind, @fromBackingInt(@intCast(readU32(bytes, page))))) {
+        .regular => for (0..count) |entry| {
             const at = entries_offset + @as(u32, @intCast(entry)) * regular_entry_size;
             if (readU32(bytes, at) > function) break;
             found = readU32(bytes, at + 4);
         },
-        compressed_page_kind => {
+        .compressed => {
             const encodings_offset = page + readU16(bytes, page + 8);
             const common_count = readU32(bytes, 8);
             for (0..count) |entry| {
@@ -293,7 +298,7 @@ pub fn lookup(bytes: []const u8, function: u32) ?u32 {
                     readU32(bytes, encodings_offset + (encoding_index - common_count) * 4);
             }
         },
-        else => return null,
+        _ => return null,
     }
     return found;
 }
@@ -324,7 +329,7 @@ test "the app's functions follow the host's in pages of their own" {
     };
     for (host_words) |word| try host_bytes.appendSlice(allocator, std.mem.asBytes(&word));
     // The compressed page: entries at 12, no page encodings.
-    const page_words = [_]u32{ compressed_page_kind, 2 << 16 | 12, 20 << 0, 0x0000_0000, 0x0000_0040 };
+    const page_words = [_]u32{ @backingInt(PageKind.compressed), 2 << 16 | 12, 20 << 0, 0x0000_0000, 0x0000_0040 };
     for (page_words) |word| try host_bytes.appendSlice(allocator, std.mem.asBytes(&word));
     const host = try parse(host_bytes.items);
     try std.testing.expectEqual(@as(u32, 0x1080), host.end);

@@ -2478,7 +2478,7 @@ fn translateCompactUnwind(arena: Allocator, sections: []Section, symbols: []cons
         const function_section = symbol.section orelse return error.InvalidObject;
         if (starts.contains(.{ function_section, @as(i64, @intCast(symbol.value)) + reloc.addend })) continue;
         if (x86_64) return error.UnsupportedSection;
-        if (encoding & eh_frame.UNWIND_ARM64_MODE_MASK == eh_frame.UNWIND_ARM64_MODE_DWARF) return error.InvalidObject;
+        if (eh_frame.CompactArm64Mode.of(encoding) == .dwarf) return error.InvalidObject;
         const frame = eh_frame.compactArm64(encoding) catch return error.UnsupportedSection;
         const cie_offset = cie orelse first: {
             const offset = try encoder.appendCie(arena);
@@ -4250,9 +4250,9 @@ test "an arm64 Mach-O object's compact unwind entries become FDEs in its image" 
     const text = words(&.{ ret_instruction, ret_instruction, ret_instruction, ret_instruction });
     var compact: [64]u8 = @splat(0);
     std.mem.writeInt(u32, compact[8..12], 8, .little);
-    std.mem.writeInt(u32, compact[12..16], eh_frame.UNWIND_ARM64_MODE_FRAME | 0x1, .little);
+    std.mem.writeInt(u32, compact[12..16], @as(u32, @backingInt(eh_frame.CompactArm64Mode.frame)) << 24 | 0x1, .little);
     std.mem.writeInt(u32, compact[40..44], 8, .little);
-    std.mem.writeInt(u32, compact[44..48], eh_frame.UNWIND_ARM64_MODE_FRAMELESS | (2 << 12), .little);
+    std.mem.writeInt(u32, compact[44..48], @as(u32, @backingInt(eh_frame.CompactArm64Mode.frameless)) << 24 | (2 << 12), .little);
     const object = try TestMachObject.encode(allocator, &.{
         .{ .segname = "__TEXT", .sectname = "__text", .bytes = &text, .flags = S_ATTR_PURE_INSTRUCTIONS },
         .{ .segname = "__LD", .sectname = "__compact_unwind", .bytes = &compact, .@"align" = 3 },

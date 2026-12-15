@@ -190,15 +190,24 @@ pub const Compact = struct {
     saved: SavedRegisters,
 };
 
-pub const UNWIND_ARM64_MODE_MASK: u32 = 0x0f000000;
-pub const UNWIND_ARM64_MODE_FRAMELESS: u32 = 0x02000000;
-pub const UNWIND_ARM64_MODE_DWARF: u32 = 0x03000000;
-pub const UNWIND_ARM64_MODE_FRAME: u32 = 0x04000000;
+/// An arm64 compact unwind encoding's mode, its bits 24 to 27.
+pub const CompactArm64Mode = enum(u4) {
+    frameless = 2,
+    dwarf = 3,
+    frame = 4,
+    _,
 
+    pub fn of(encoding: u32) CompactArm64Mode {
+        return @fromBackingInt(@intCast((encoding >> 24) & 0xf));
+    }
+};
+
+/// The frame an arm64 compact unwind encoding in FRAME or FRAMELESS mode
+/// describes; any other is `UnsupportedEhFrame`.
 pub fn compactArm64(encoding: u32) ReadError!Compact {
     const pairs = encoding & 0xf1f;
-    switch (encoding & UNWIND_ARM64_MODE_MASK) {
-        UNWIND_ARM64_MODE_FRAME => {
+    switch (CompactArm64Mode.of(encoding)) {
+        .frame => {
             var saved: SavedRegisters = .{};
             var offset: i32 = -24;
             for ([_]u8{ 19, 21, 23, 25, 27, 72, 74, 76, 78 }, [_]u32{ 0x1, 0x2, 0x4, 0x8, 0x10, 0x100, 0x200, 0x400, 0x800 }) |first, bit| {
@@ -212,7 +221,7 @@ pub fn compactArm64(encoding: u32) ReadError!Compact {
                 .saved = saved,
             };
         },
-        UNWIND_ARM64_MODE_FRAMELESS => {
+        .frameless => {
             if (pairs != 0) return error.UnsupportedEhFrame;
             const size: i32 = @intCast(16 * ((encoding >> 12) & 0xfff));
             return .{
@@ -220,7 +229,7 @@ pub fn compactArm64(encoding: u32) ReadError!Compact {
                 .saved = .{},
             };
         },
-        else => return error.UnsupportedEhFrame,
+        .dwarf, _ => return error.UnsupportedEhFrame,
     }
 }
 
@@ -230,49 +239,73 @@ pub fn usesFrameSize(isa: Isa) bool {
     return isa == .aarch64;
 }
 
-// DWARF call frame instructions.
-const DW_CFA_advance_loc: u8 = 0x40;
-const DW_CFA_offset: u8 = 0x80;
-const DW_CFA_restore: u8 = 0xc0;
-const DW_CFA_nop: u8 = 0x00;
-const DW_CFA_set_loc: u8 = 0x01;
-const DW_CFA_advance_loc1: u8 = 0x02;
-const DW_CFA_advance_loc2: u8 = 0x03;
-const DW_CFA_advance_loc4: u8 = 0x04;
-const DW_CFA_offset_extended: u8 = 0x05;
-const DW_CFA_restore_extended: u8 = 0x06;
-const DW_CFA_undefined: u8 = 0x07;
-const DW_CFA_same_value: u8 = 0x08;
-const DW_CFA_register: u8 = 0x09;
-const DW_CFA_remember_state: u8 = 0x0a;
-const DW_CFA_restore_state: u8 = 0x0b;
-const DW_CFA_def_cfa: u8 = 0x0c;
-const DW_CFA_def_cfa_register: u8 = 0x0d;
-const DW_CFA_def_cfa_offset: u8 = 0x0e;
-const DW_CFA_def_cfa_expression: u8 = 0x0f;
-const DW_CFA_expression: u8 = 0x10;
-const DW_CFA_offset_extended_sf: u8 = 0x11;
-const DW_CFA_def_cfa_sf: u8 = 0x12;
-const DW_CFA_def_cfa_offset_sf: u8 = 0x13;
-const DW_CFA_val_offset: u8 = 0x14;
-const DW_CFA_val_offset_sf: u8 = 0x15;
-const DW_CFA_val_expression: u8 = 0x16;
-const DW_CFA_GNU_args_size: u8 = 0x2e;
+// DWARF call frame instructions: the primary ones hold an operand in
+// their low 6 bits, the rest are whole bytes.
+const CfaPrimary = enum(u2) {
+    extended = 0,
+    advance_loc = 1,
+    offset = 2,
+    restore = 3,
 
-// Pointer encodings.
-pub const DW_EH_PE_absptr: u8 = 0x00;
-pub const DW_EH_PE_uleb128: u8 = 0x01;
-pub const DW_EH_PE_udata2: u8 = 0x02;
-pub const DW_EH_PE_udata4: u8 = 0x03;
-pub const DW_EH_PE_udata8: u8 = 0x04;
-pub const DW_EH_PE_sleb128: u8 = 0x09;
-pub const DW_EH_PE_sdata2: u8 = 0x0a;
-pub const DW_EH_PE_sdata4: u8 = 0x0b;
-pub const DW_EH_PE_sdata8: u8 = 0x0c;
-pub const DW_EH_PE_pcrel: u8 = 0x10;
-pub const DW_EH_PE_datarel: u8 = 0x30;
-pub const DW_EH_PE_indirect: u8 = 0x80;
-pub const DW_EH_PE_omit: u8 = 0xff;
+    fn with(self: CfaPrimary, operand: u6) u8 {
+        return @as(u8, @backingInt(self)) << 6 | operand;
+    }
+};
+
+const CfaOp = enum(u8) {
+    nop = 0x00,
+    set_loc = 0x01,
+    advance_loc1 = 0x02,
+    advance_loc2 = 0x03,
+    advance_loc4 = 0x04,
+    offset_extended = 0x05,
+    restore_extended = 0x06,
+    undefined = 0x07,
+    same_value = 0x08,
+    register = 0x09,
+    remember_state = 0x0a,
+    restore_state = 0x0b,
+    def_cfa = 0x0c,
+    def_cfa_register = 0x0d,
+    def_cfa_offset = 0x0e,
+    def_cfa_expression = 0x0f,
+    expression = 0x10,
+    offset_extended_sf = 0x11,
+    def_cfa_sf = 0x12,
+    def_cfa_offset_sf = 0x13,
+    val_offset = 0x14,
+    val_offset_sf = 0x15,
+    val_expression = 0x16,
+    GNU_args_size = 0x2e,
+    _,
+};
+
+fn cfaOp(op: CfaOp) u8 {
+    return @backingInt(op);
+}
+
+// Pointer encodings: a format in the low 4 bits, an application above.
+const PointerFormat = enum(u4) {
+    absptr = 0x0,
+    uleb128 = 0x1,
+    udata2 = 0x2,
+    udata4 = 0x3,
+    udata8 = 0x4,
+    sleb128 = 0x9,
+    sdata2 = 0xa,
+    sdata4 = 0xb,
+    sdata8 = 0xc,
+    _,
+
+    fn of(encoding: u8) PointerFormat {
+        return @fromBackingInt(@intCast(encoding & 0x0f));
+    }
+};
+
+const DW_EH_PE_absptr: u8 = 0x00;
+const DW_EH_PE_sdata4: u8 = 0x0b;
+const DW_EH_PE_pcrel: u8 = 0x10;
+const DW_EH_PE_omit: u8 = 0xff;
 
 /// The pointer encoding of normalized FDEs (`normalize`) and of the FDEs an
 /// `Encoder` writes by default: a signed 32-bit offset from the field to
@@ -357,7 +390,7 @@ fn appendU64(out: *std.ArrayList(u8), gpa: Allocator, value: u64) Allocator.Erro
 fn finishRecord(out: *std.ArrayList(u8), gpa: Allocator, start: usize) Allocator.Error!void {
     const unpadded = out.items.len - start;
     const padded = std.mem.alignForward(usize, unpadded, record_align);
-    try out.appendNTimes(gpa, DW_CFA_nop, padded - unpadded);
+    try out.appendNTimes(gpa, cfaOp(.nop), padded - unpadded);
     std.mem.writeInt(u32, out.items[start..][0..4], @intCast(padded - 4), .little);
 }
 
@@ -450,15 +483,15 @@ pub const Encoder = struct {
         if (base_changed or offset_changed) {
             if (to.cfa_offset >= 0) {
                 if (base_changed) {
-                    try out.append(gpa, DW_CFA_def_cfa);
+                    try out.append(gpa, cfaOp(.def_cfa));
                     try appendUleb(out, gpa, base_reg);
                 } else {
-                    try out.append(gpa, DW_CFA_def_cfa_offset);
+                    try out.append(gpa, cfaOp(.def_cfa_offset));
                 }
                 try appendUleb(out, gpa, @intCast(to.cfa_offset));
             } else {
                 std.debug.assert(@rem(to.cfa_offset, 8) == 0);
-                try out.append(gpa, DW_CFA_def_cfa_sf);
+                try out.append(gpa, cfaOp(.def_cfa_sf));
                 try appendUleb(out, gpa, base_reg);
                 try appendSleb(out, gpa, @divExact(@as(i64, to.cfa_offset), isa.dataAlign()));
             }
@@ -480,22 +513,22 @@ fn appendRule(out: *std.ArrayList(u8), gpa: Allocator, isa: Isa, reg: u8, rule: 
     switch (rule) {
         // A CIE leaves an unmentioned register as it is.
         .same => if (!initial) {
-            try out.append(gpa, DW_CFA_same_value);
+            try out.append(gpa, cfaOp(.same_value));
             try appendUleb(out, gpa, reg);
         },
         .at_cfa => |offset| {
             const factored = @divExact(@as(i64, offset), isa.dataAlign());
             if (factored >= 0 and reg < 64) {
-                try out.append(gpa, DW_CFA_offset | reg);
+                try out.append(gpa, CfaPrimary.offset.with(@intCast(reg)));
                 try appendUleb(out, gpa, @intCast(factored));
             } else {
-                try out.append(gpa, DW_CFA_offset_extended_sf);
+                try out.append(gpa, cfaOp(.offset_extended_sf));
                 try appendUleb(out, gpa, reg);
                 try appendSleb(out, gpa, factored);
             }
         },
         .reg => |holder| {
-            try out.append(gpa, DW_CFA_register);
+            try out.append(gpa, cfaOp(.register));
             try appendUleb(out, gpa, reg);
             try appendUleb(out, gpa, holder);
         },
@@ -505,17 +538,17 @@ fn appendRule(out: *std.ArrayList(u8), gpa: Allocator, isa: Isa, reg: u8, rule: 
 fn appendAdvance(out: *std.ArrayList(u8), gpa: Allocator, delta: u32) Allocator.Error!void {
     if (delta == 0) return;
     if (delta < 64) {
-        try out.append(gpa, DW_CFA_advance_loc | @as(u8, @intCast(delta)));
+        try out.append(gpa, CfaPrimary.advance_loc.with(@intCast(delta)));
     } else if (delta <= std.math.maxInt(u8)) {
-        try out.append(gpa, DW_CFA_advance_loc1);
+        try out.append(gpa, cfaOp(.advance_loc1));
         try out.append(gpa, @intCast(delta));
     } else if (delta <= std.math.maxInt(u16)) {
-        try out.append(gpa, DW_CFA_advance_loc2);
+        try out.append(gpa, cfaOp(.advance_loc2));
         var bytes: [2]u8 = undefined;
         std.mem.writeInt(u16, &bytes, @intCast(delta), .little);
         try out.appendSlice(gpa, &bytes);
     } else {
-        try out.append(gpa, DW_CFA_advance_loc4);
+        try out.append(gpa, cfaOp(.advance_loc4));
         try appendU32(out, gpa, delta);
     }
 }
@@ -648,6 +681,7 @@ pub fn encodeFunctions(
 
 // Reading `.eh_frame` sections.
 
+/// Why a section's records do not read.
 pub const ReadError = error{
     /// The section is truncated or a record is malformed.
     InvalidEhFrame,
@@ -668,6 +702,7 @@ pub const Record = struct {
     },
 };
 
+/// A CIE's fields, as an FDE that uses it needs them.
 pub const Cie = struct {
     code_align: u64,
     data_align: i64,
@@ -681,6 +716,7 @@ pub const Cie = struct {
     instructions: Span,
 };
 
+/// An FDE's fields: its CIE, the code it covers and its instructions.
 pub const Fde = struct {
     /// Offset of the CIE this FDE uses.
     cie_offset: u32,
@@ -690,6 +726,7 @@ pub const Fde = struct {
     instructions: Span,
 };
 
+/// A range of a section's bytes.
 pub const Span = struct { offset: u32, len: u32 };
 
 /// An encoded pointer field: where it is and how it is encoded.
@@ -745,13 +782,13 @@ const Reader = struct {
     /// Skip a pointer encoded with `encoding`, returning where it was.
     fn pointer(self: *Reader, encoding: u8) ReadError!Pointer {
         const at: u32 = @intCast(self.at);
-        switch (encoding & 0x0f) {
-            DW_EH_PE_absptr, DW_EH_PE_udata8, DW_EH_PE_sdata8 => _ = try self.int(u64),
-            DW_EH_PE_udata4, DW_EH_PE_sdata4 => _ = try self.int(u32),
-            DW_EH_PE_udata2, DW_EH_PE_sdata2 => _ = try self.int(u16),
-            DW_EH_PE_uleb128 => _ = try self.uleb(),
-            DW_EH_PE_sleb128 => _ = try self.sleb(),
-            else => return error.InvalidEhFrame,
+        switch (PointerFormat.of(encoding)) {
+            .absptr, .udata8, .sdata8 => _ = try self.int(u64),
+            .udata4, .sdata4 => _ = try self.int(u32),
+            .udata2, .sdata2 => _ = try self.int(u16),
+            .uleb128 => _ = try self.uleb(),
+            .sleb128 => _ = try self.sleb(),
+            _ => return error.InvalidEhFrame,
         }
         return .{ .offset = at, .encoding = encoding };
     }
@@ -759,11 +796,11 @@ const Reader = struct {
 
 /// The size in bytes of a fixed-width pointer encoding, or null for LEB128.
 fn pointerWidth(encoding: u8) ?u8 {
-    return switch (encoding & 0x0f) {
-        DW_EH_PE_absptr, DW_EH_PE_udata8, DW_EH_PE_sdata8 => 8,
-        DW_EH_PE_udata4, DW_EH_PE_sdata4 => 4,
-        DW_EH_PE_udata2, DW_EH_PE_sdata2 => 2,
-        else => null,
+    return switch (PointerFormat.of(encoding)) {
+        .absptr, .udata8, .sdata8 => 8,
+        .udata4, .sdata4 => 4,
+        .udata2, .sdata2 => 2,
+        .uleb128, .sleb128, _ => null,
     };
 }
 
@@ -771,14 +808,14 @@ fn pointerWidth(encoding: u8) ?u8 {
 /// the signed formats.
 pub fn readPointerValue(bytes: []const u8, ptr: Pointer) i64 {
     const at = bytes[ptr.offset..];
-    return switch (ptr.encoding & 0x0f) {
-        DW_EH_PE_absptr, DW_EH_PE_udata8 => @bitCast(std.mem.readInt(u64, at[0..8], .little)),
-        DW_EH_PE_sdata8 => std.mem.readInt(i64, at[0..8], .little),
-        DW_EH_PE_udata4 => std.mem.readInt(u32, at[0..4], .little),
-        DW_EH_PE_sdata4 => std.mem.readInt(i32, at[0..4], .little),
-        DW_EH_PE_udata2 => std.mem.readInt(u16, at[0..2], .little),
-        DW_EH_PE_sdata2 => std.mem.readInt(i16, at[0..2], .little),
-        else => unreachable, // callers read fixed-width fields only
+    return switch (PointerFormat.of(ptr.encoding)) {
+        .absptr, .udata8 => @bitCast(std.mem.readInt(u64, at[0..8], .little)),
+        .sdata8 => std.mem.readInt(i64, at[0..8], .little),
+        .udata4 => std.mem.readInt(u32, at[0..4], .little),
+        .sdata4 => std.mem.readInt(i32, at[0..4], .little),
+        .udata2 => std.mem.readInt(u16, at[0..2], .little),
+        .sdata2 => std.mem.readInt(i16, at[0..2], .little),
+        .uleb128, .sleb128, _ => unreachable, // callers read fixed-width fields only
     };
 }
 
@@ -1076,59 +1113,58 @@ fn runInstructions(bytes: []const u8, span: Span, cie: Cie, row: *Row, location:
     var depth: usize = 0;
     while (reader.at < reader.bytes.len) {
         const op = try reader.byte();
-        const high = op & 0xc0;
         const low = op & 0x3f;
         var advance: ?u64 = null;
-        switch (high) {
-            DW_CFA_advance_loc => advance = @as(u64, low) * cie.code_align,
-            DW_CFA_offset => setRule(row, low, .{ .at_cfa = @intCast(@as(i64, @intCast(try reader.uleb())) * cie.data_align) }),
-            DW_CFA_restore => setRule(row, low, if (initial) |i| (if (low < 33) i.regs[low] else .same) else .same),
-            else => switch (op) {
-                DW_CFA_nop => {},
-                DW_CFA_set_loc => return error.UnsupportedEhFrame,
-                DW_CFA_advance_loc1 => advance = @as(u64, try reader.byte()) * cie.code_align,
-                DW_CFA_advance_loc2 => advance = @as(u64, try reader.int(u16)) * cie.code_align,
-                DW_CFA_advance_loc4 => advance = @as(u64, try reader.int(u32)) * cie.code_align,
-                DW_CFA_offset_extended => {
+        switch (@as(CfaPrimary, @fromBackingInt(@intCast(op >> 6)))) {
+            .advance_loc => advance = @as(u64, low) * cie.code_align,
+            .offset => setRule(row, low, .{ .at_cfa = @intCast(@as(i64, @intCast(try reader.uleb())) * cie.data_align) }),
+            .restore => setRule(row, low, if (initial) |i| (if (low < 33) i.regs[low] else .same) else .same),
+            .extended => switch (@as(CfaOp, @fromBackingInt(@intCast(op)))) {
+                .nop => {},
+                .set_loc => return error.UnsupportedEhFrame,
+                .advance_loc1 => advance = @as(u64, try reader.byte()) * cie.code_align,
+                .advance_loc2 => advance = @as(u64, try reader.int(u16)) * cie.code_align,
+                .advance_loc4 => advance = @as(u64, try reader.int(u32)) * cie.code_align,
+                .offset_extended => {
                     const reg = try reader.uleb();
                     setRule(row, reg, .{ .at_cfa = @intCast(@as(i64, @intCast(try reader.uleb())) * cie.data_align) });
                 },
-                DW_CFA_offset_extended_sf => {
+                .offset_extended_sf => {
                     const reg = try reader.uleb();
                     setRule(row, reg, .{ .at_cfa = @intCast(try reader.sleb() * cie.data_align) });
                 },
-                DW_CFA_restore_extended => {
+                .restore_extended => {
                     const reg = try reader.uleb();
                     setRule(row, reg, if (initial) |i| (if (reg < 33) i.regs[reg] else .same) else .same);
                 },
-                DW_CFA_undefined, DW_CFA_same_value => setRule(row, try reader.uleb(), .same),
-                DW_CFA_register => {
+                .undefined, .same_value => setRule(row, try reader.uleb(), .same),
+                .register => {
                     const reg = try reader.uleb();
                     setRule(row, reg, .{ .reg = @intCast(try reader.uleb()) });
                 },
-                DW_CFA_remember_state => {
+                .remember_state => {
                     if (depth == stack.len) return error.UnsupportedEhFrame;
                     stack[depth] = row.*;
                     depth += 1;
                 },
-                DW_CFA_restore_state => {
+                .restore_state => {
                     if (depth == 0) return error.InvalidEhFrame;
                     depth -= 1;
                     row.* = stack[depth];
                 },
-                DW_CFA_def_cfa => {
+                .def_cfa => {
                     row.cfa_reg = try reader.uleb();
                     row.cfa_offset = @intCast(try reader.uleb());
                 },
-                DW_CFA_def_cfa_sf => {
+                .def_cfa_sf => {
                     row.cfa_reg = try reader.uleb();
                     row.cfa_offset = try reader.sleb() * cie.data_align;
                 },
-                DW_CFA_def_cfa_register => row.cfa_reg = try reader.uleb(),
-                DW_CFA_def_cfa_offset => row.cfa_offset = @intCast(try reader.uleb()),
-                DW_CFA_def_cfa_offset_sf => row.cfa_offset = try reader.sleb() * cie.data_align,
-                DW_CFA_GNU_args_size => _ = try reader.uleb(),
-                else => return error.UnsupportedEhFrame,
+                .def_cfa_register => row.cfa_reg = try reader.uleb(),
+                .def_cfa_offset => row.cfa_offset = @intCast(try reader.uleb()),
+                .def_cfa_offset_sf => row.cfa_offset = try reader.sleb() * cie.data_align,
+                .GNU_args_size => _ = try reader.uleb(),
+                .def_cfa_expression, .expression, .val_offset, .val_offset_sf, .val_expression, _ => return error.UnsupportedEhFrame,
             },
         }
         if (advance) |delta| {
@@ -1146,7 +1182,7 @@ fn setRule(row: *Row, reg: u64, rule: Rule) void {
 
 const testing = std.testing;
 
-fn testFunctions(isa: Isa, buf: *Encoder, gpa: Allocator, arena: Allocator, functions: []const Function) ![]u32 {
+fn testFunctions(isa: Isa, buf: *Encoder, gpa: Allocator, arena: Allocator, functions: []const Function) Allocator.Error![]u32 {
     var fields: std.ArrayList(u32) = .empty;
     const Ctx = struct {
         fields: *std.ArrayList(u32),

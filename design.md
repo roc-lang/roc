@@ -35320,7 +35320,7 @@ Everywhere else they are DWARF call frame information in the `.eh_frame`
 format.
 
 The dev backend records each function's frame state at every instruction
-boundary where it changes: where the canonical frame address is computed
+boundary where it changes: where the call frame address (CFA) is computed
 from, and where the frame pointer, the return address and the callee-saved
 registers are saved. The prologue's records come from the frame builder as
 it emits each instruction. The epilogue's records, and those of every call
@@ -35347,11 +35347,11 @@ An ELF fast dev link writes the host's `.eh_frame` records, moved to their
 new place, followed by every placed image's kept records and a terminator.
 It then writes an `.eh_frame_hdr` holding the binary-search table over all
 of their FDEs, and points `PT_GNU_EH_FRAME` at it, which is how unwinders
-find frames in an executable. The prelink records where the host's
+find frames in an executable binary. The prelink records where the host's
 `.eh_frame`, `.eh_frame_hdr` and `PT_GNU_EH_FRAME` are, so the patch link
 repoints them.
 
-On macOS the unwinder finds frames only through the executable's
+On macOS the unwinder finds frames only through the executable binary's
 `__TEXT,__unwind_info` and `__TEXT,__eh_frame`. A fast dev link places the
 app's code in its own segment after the host's, and the linker that
 prelinks the host fixes the size of `__TEXT`. So the prelink reserves a

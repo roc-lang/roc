@@ -69,9 +69,9 @@ const compact_unwind_entry_size = 32;
 /// its class, the smallest whose app part holds what the program's images
 /// can need (`PatchLink.unwindNeed`), so one host serves every program up
 /// to four times the size of the smallest that needs its class.
-/// The largest, 4 GiB, is as far as a Mach-O section's 32-bit file offset
-/// reaches.
 pub const UnwindClass = u4;
+/// The largest class, whose 4 GiB app part is as far as a Mach-O section's
+/// 32-bit file offset reaches.
 pub const max_unwind_class: UnwindClass = 8;
 
 /// The app part of the room of `class`.

@@ -473,7 +473,7 @@ test "every function of a dev-built Linux executable's app is in its .eh_frame_h
 /// Look each function of `elf`'s app region (its last executable segment,
 /// which the fast dev link appends) up in its `.eh_frame_hdr` search table,
 /// as an unwinder does, and check the FDE found covers it.
-fn expectAppFunctionsInSearchTable(elf: []const u8) !void {
+fn expectAppFunctionsInSearchTable(elf: []const u8) error{ TestUnexpectedResult, TestExpectedEqual }!void {
     const Segment = struct { kind: u32, flags: u32, offset: u64, vaddr: u64, filesz: u64 };
     const phoff: usize = @intCast(std.mem.readInt(u64, elf[32..40], .little));
     const phsize = std.mem.readInt(u16, elf[54..56], .little);
@@ -501,7 +501,7 @@ fn expectAppFunctionsInSearchTable(elf: []const u8) !void {
     const Reader = struct {
         elf: []const u8,
         loads: []const Segment,
-        fn at(self: @This(), vaddr: u64) ![]const u8 {
+        fn at(self: @This(), vaddr: u64) error{TestUnexpectedResult}![]const u8 {
             for (self.loads) |load| {
                 if (vaddr >= load.vaddr and vaddr < load.vaddr + load.filesz) return self.elf[@intCast(load.offset + (vaddr - load.vaddr))..];
             }
@@ -986,7 +986,7 @@ fn expectMachoFunctionsUnwind(bytes: []const u8, arch: std.Target.Cpu.Arch) erro
         if (!std.mem.eql(u8, section.name, "__text")) continue;
         const app = std.mem.eql(u8, section.segment, "__ROC_TEXT");
         if (!app and !std.mem.eql(u8, section.segment, "__TEXT")) continue;
-        const name = std.mem.sliceTo(bytes[stroff + read.u32At(bytes, entry)..], 0);
+        const name = std.mem.sliceTo(bytes[stroff + read.u32At(bytes, entry) ..], 0);
         // Assembler-local labels are not functions, and the Mach-O header's
         // symbol names the start of the segment.
         if (name.len > 0 and (name[0] == 'l' or name[0] == 'L')) continue;
