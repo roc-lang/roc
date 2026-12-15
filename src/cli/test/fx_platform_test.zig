@@ -730,6 +730,149 @@ test "macOS and Windows executable builds retain ASLR flags and pointer fixups" 
     }
 }
 
+test "macOS builds link the frameworks a platform bundles in its sysroot" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = util.tmpDir(testing.io);
+    defer tmp.cleanup();
+
+    // Framework names LLD would read as a response file and as an option,
+    // one stub in each layout a framework bundle uses, and a header-only
+    // framework, which has no stub to link.
+    const Framework = struct { name: []const u8, symbol: []const u8, stub_dir: []const u8 };
+    const frameworks = [_]Framework{
+        .{ .name = "@Odd", .symbol = "_odd_value", .stub_dir = "platform/targets/macos-sysroot/System/Library/Frameworks/@Odd.framework" },
+        .{ .name = "-Dash", .symbol = "_dash_value", .stub_dir = "platform/targets/macos-sysroot/System/Library/Frameworks/-Dash.framework/Versions/Current" },
+    };
+    for (frameworks) |framework| {
+        try tmp.dir.createDirPath(io, framework.stub_dir);
+        const stub_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tbd", .{ framework.stub_dir, framework.name });
+        defer allocator.free(stub_path);
+        const stub = try std.fmt.allocPrint(allocator,
+            \\--- !tapi-tbd
+            \\tbd-version:     4
+            \\targets:         [ x86_64-macos, arm64-macos ]
+            \\install-name:    '/System/Library/Frameworks/{0s}.framework/Versions/A/{0s}'
+            \\exports:
+            \\  - targets:         [ x86_64-macos, arm64-macos ]
+            \\    symbols:         [ {1s} ]
+            \\...
+            \\
+        , .{ framework.name, framework.symbol });
+        defer allocator.free(stub);
+        try tmp.dir.writeFile(io, .{ .sub_path = stub_path, .data = stub });
+    }
+    try tmp.dir.createDirPath(io, "platform/targets/macos-sysroot/System/Library/Frameworks/Headers.framework/Headers");
+    try tmp.dir.createDirPath(io, "platform/targets/macos-sysroot/usr/lib");
+    try std.Io.Dir.cwd().copyFile("src/cli/darwin/usr/lib/libSystem.tbd", tmp.dir, "platform/targets/macos-sysroot/usr/lib/libSystem.tbd", io, .{});
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "platform/main.roc", .data =
+        \\platform ""
+        \\    requires {} { main : I64 -> I64 }
+        \\    exposes []
+        \\    packages {}
+        \\    provides { "roc_entry": entry_for_host }
+        \\    targets: {
+        \\        inputs_dir: "targets/",
+        \\        x64mac: { inputs: ["host.o", app] },
+        \\        arm64mac: { inputs: ["host.o", app] },
+        \\    }
+        \\
+        \\entry_for_host : I64 -> I64
+        \\entry_for_host = |n| main(n)
+        \\
+    });
+    // The host calls into both frameworks, so the link fails unless both
+    // stubs are linked.
+    try tmp.dir.writeFile(io, .{ .sub_path = "host.c", .data =
+        \\extern int odd_value(void);
+        \\extern int dash_value(void);
+        \\extern long long roc_entry(long long);
+        \\void *roc_alloc(unsigned long length, unsigned long alignment) { (void)length; (void)alignment; return 0; }
+        \\void roc_dealloc(void *ptr, unsigned long alignment) { (void)ptr; (void)alignment; }
+        \\void *roc_realloc(void *ptr, unsigned long length, unsigned long alignment) { (void)ptr; (void)length; (void)alignment; return 0; }
+        \\void roc_dbg(const char *bytes, unsigned long len) { (void)bytes; (void)len; }
+        \\void roc_expect_failed(const char *bytes, unsigned long len) { (void)bytes; (void)len; }
+        \\void roc_crashed(const char *bytes, unsigned long len) { (void)bytes; (void)len; }
+        \\int main(void) { return (int)roc_entry(odd_value() + dash_value()); }
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.roc", .data =
+        \\app [main] { pf: platform "platform/main.roc" }
+        \\
+        \\main : I64 -> I64
+        \\main = |n| n + 1
+        \\
+    });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+    const host_c = try std.fs.path.join(allocator, &.{ dir, "host.c" });
+    defer allocator.free(host_c);
+    const app = try std.fs.path.join(allocator, &.{ dir, "app.roc" });
+    defer allocator.free(app);
+    const output = try std.fs.path.join(allocator, &.{ dir, "program" });
+    defer allocator.free(output);
+    const output_arg = try std.fmt.allocPrint(allocator, "--output={s}", .{output});
+    defer allocator.free(output_arg);
+
+    for ([_]struct { roc: []const u8, zig: []const u8 }{
+        .{ .roc = "x64mac", .zig = "x86_64-macos" },
+        .{ .roc = "arm64mac", .zig = "aarch64-macos" },
+    }) |target| {
+        const target_dir = try std.fmt.allocPrint(allocator, "platform/targets/{s}", .{target.roc});
+        defer allocator.free(target_dir);
+        try tmp.dir.createDirPath(io, target_dir);
+        const host_o = try std.fs.path.join(allocator, &.{ dir, target_dir, "host.o" });
+        defer allocator.free(host_o);
+        const compile = try util.runChildWithTimeout(io, allocator, &.{ "zig", "cc", "-target", target.zig, "-O2", "-c", host_c, "-o", host_o }, .{ .max_output_bytes = 1024 * 1024 });
+        defer allocator.free(compile.stdout);
+        defer allocator.free(compile.stderr);
+        if (compile.term != .exited or compile.term.exited != 0) {
+            std.debug.print("host compile {s}: {any}\n{s}\n", .{ target.zig, compile.term, compile.stderr });
+            return error.TestUnexpectedResult;
+        }
+        const target_arg = try std.fmt.allocPrint(allocator, "--target={s}", .{target.roc});
+        defer allocator.free(target_arg);
+        // The dev build links the host once and patches the app in; the
+        // speed build links everything in one LLD run.
+        for ([_][]const u8{ "--opt=dev", "--opt=speed" }) |opt| {
+            const build = try util.runChildWithTimeout(io, allocator, &.{
+                util.roc_binary_path, "build", "--no-cache", target_arg, opt, output_arg, app,
+            }, .{ .max_output_bytes = 10 * 1024 * 1024 });
+            defer allocator.free(build.stdout);
+            defer allocator.free(build.stderr);
+            if (build.term != .exited or build.term.exited != 0) {
+                std.debug.print("sysroot build {s} {s}: {any}\n{s}\n{s}\n", .{ target.roc, opt, build.term, build.stdout, build.stderr });
+                return error.TestUnexpectedResult;
+            }
+            const bytes = try tmp.dir.readFileAlloc(io, "program", allocator, .unlimited);
+            defer allocator.free(bytes);
+            try testing.expectEqual(@as(u32, 0xfeedfacf), std.mem.readInt(u32, bytes[0..4], .little));
+            var loaded: [frameworks.len + 1]bool = @splat(false);
+            var at: usize = 32;
+            for (0..std.mem.readInt(u32, bytes[16..20], .little)) |_| {
+                try testing.expect(at + 8 <= bytes.len);
+                const cmd = std.mem.readInt(u32, bytes[at..][0..4], .little);
+                const size = std.mem.readInt(u32, bytes[at + 4 ..][0..4], .little);
+                try testing.expect(size >= 8 and at + size <= bytes.len);
+                if (cmd == 0xc) { // LC_LOAD_DYLIB
+                    const name_at = std.mem.readInt(u32, bytes[at + 8 ..][0..4], .little);
+                    try testing.expect(name_at < size);
+                    const name = std.mem.sliceTo(bytes[at + name_at .. at + size], 0);
+                    for (frameworks, 0..) |framework, index| {
+                        const install_name = try std.fmt.allocPrint(allocator, "/System/Library/Frameworks/{0s}.framework/Versions/A/{0s}", .{framework.name});
+                        defer allocator.free(install_name);
+                        if (std.mem.eql(u8, name, install_name)) loaded[index] = true;
+                    }
+                    if (std.mem.eql(u8, name, "/usr/lib/libSystem.B.dylib")) loaded[frameworks.len] = true;
+                }
+                at += size;
+            }
+            for (loaded) |found| try testing.expect(found);
+        }
+    }
+}
+
 fn expectNativeAddressRandomization(bytes: []const u8, os: std.Target.Os.Tag) error{ TestUnexpectedResult, TestExpectedEqual }!void {
     try testing.expect(bytes.len >= 128);
     if (os == .windows) {
