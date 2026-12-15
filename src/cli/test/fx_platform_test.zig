@@ -418,6 +418,11 @@ test "fx platform stream left with break is released at loop exit (speed backend
     try runIoSpecTest("--opt=speed", fx_test_specs.loop_break_release_test);
 }
 
+test "fx platform host unwinds through Roc frames with call frame information (interpreter)" {
+    if (!unwindCheckSupported()) return error.SkipZigTest;
+    try runIoSpecTest("--opt=interpreter", fx_test_specs.unwind_through_roc_test);
+}
+
 test "fx platform host unwinds through Roc frames with call frame information (dev backend)" {
     if (!unwindCheckSupported()) return error.SkipZigTest;
     try runIoSpecTest("--opt=dev", fx_test_specs.unwind_through_roc_test);
@@ -428,8 +433,8 @@ test "fx platform host unwinds through Roc frames with call frame information (s
     try runIoSpecTest("--opt=speed", fx_test_specs.unwind_through_roc_test);
 }
 
-/// The hosts whose own unwinder `unwind_check!` uses walks DWARF call frame
-/// information.
+/// Where `unwind_check!` has an unwinder to walk with: the fx platform links
+/// LLVM's libunwind on its Linux targets.
 fn unwindCheckSupported() bool {
     return builtin.os.tag == .linux;
 }

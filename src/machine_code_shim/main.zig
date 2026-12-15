@@ -52,6 +52,7 @@ const shim_symbols = builtins.shim_symbols;
 const SharedMemoryAllocator = ipc.SharedMemoryAllocator;
 const hot_reload = ipc.hot_reload;
 const RunImage = backend.RunImage;
+const FrameRegistration = backend.dev.FrameRegistration;
 
 const DevProgram = struct {
     entrypoints: []const RunImage.Entrypoint,
@@ -67,12 +68,16 @@ const DevProgram = struct {
     /// The image's function table, registered with the process while the
     /// program is loaded (`registerFunctionTable`).
     function_table: ?*anyopaque,
+    /// The image's call frame information, registered with the process's
+    /// DWARF unwinder while the program is loaded.
+    call_frames: FrameRegistration.Registered,
 
     fn deinit(self: *DevProgram) void {
         if (comptime builtin.os.tag == .windows) {
             if (self.function_table) |table| _ = unwind_tables.RtlDeleteFunctionTable(table);
         }
         self.function_table = null;
+        self.call_frames.deregister();
         self.entrypoints = &.{};
         self.code = &.{};
         self.executable = &.{};
@@ -327,6 +332,9 @@ fn loadDevProgram(
     try applyComposedRelocations(view);
     try finishDirectImageRelocation(view);
     const function_table = try registerFunctionTable(view);
+    // A composed image from ELF or Mach-O unit images carries call frame
+    // information; an unwinder the host links learns its functions here.
+    const call_frames: FrameRegistration.Registered = if (view.call_frames.len != 0) FrameRegistration.register(view.call_frames) else .{};
 
     return .{
         .entrypoints = view.entrypoints,
@@ -339,6 +347,7 @@ fn loadDevProgram(
         .local_refs = std.atomic.Value(usize).init(1),
         .static_code_references = view.static_code_references,
         .function_table = function_table,
+        .call_frames = call_frames,
     };
 }
 

@@ -1408,27 +1408,46 @@ fn hostedHostUnwindCheck() callconv(.c) RocStr {
     return RocStr.fromSlice(unwindToRocMainCaller(&buf), ops);
 }
 
-/// Walk the stack from here with the DWARF unwinder alone, which finds each
-/// frame's rules through the executable's `PT_GNU_EH_FRAME` index and has no
-/// frame-pointer walk to fall back to, until it reaches `main`'s call of
-/// `roc_main`.
+/// Walk the stack from here with the process's unwinder, `_Unwind_Backtrace`
+/// (LLVM's libunwind, which the platform links on Linux, or libSystem's on
+/// macOS), until it reaches `main`'s call of `roc_main`. The unwinder steps
+/// only by unwind entries, never by frame pointers: a frame without one ends
+/// the walk early.
 noinline fn unwindToRocMainCaller(buf: []u8) []const u8 {
-    const SelfInfo = std.debug.SelfInfo;
-    if (comptime SelfInfo == void or !@hasDecl(SelfInfo, "can_unwind") or std.debug.cpu_context.Native == noreturn) return "unwinding is unsupported on this target";
-    if (comptime !SelfInfo.can_unwind) return "unwinding is unsupported on this target";
-    const info = std.debug.getSelfDebugInfo() catch return "no debug information";
-    var context: SelfInfo.UnwindContext = .init(&.current());
-    defer context.deinit();
-    for (0..1024) |_| {
-        const pc = context.pc;
-        const return_address = info.unwindFrame(std.Options.debug_io, &context) catch |err| {
-            return std.fmt.bufPrint(buf, "no unwind at 0x{x}: {s}", .{ pc, @errorName(err) }) catch "no unwind";
-        };
-        if (return_address == roc_main_caller_return) return "unwound through Roc to the host";
-        if (return_address <= 1) return "the stack ended before the host's call into Roc";
-    }
-    return "the walk never reached the host's call into Roc";
+    if (comptime !unwinder.available) return "unwinding is unsupported on this target";
+    var walk: unwinder.Walk = .{};
+    _ = unwinder._Unwind_Backtrace(unwinder.Walk.step, &walk);
+    if (walk.reached) return "unwound through Roc to the host";
+    return std.fmt.bufPrint(buf, "the walk ended at 0x{x} after {d} frames", .{ walk.last_pc, walk.frames }) catch "the walk ended early";
 }
+
+const unwinder = struct {
+    const available = builtin.os.tag == .linux or builtin.os.tag == .macos;
+
+    const _URC_NO_REASON: c_int = 0;
+    const _URC_NORMAL_STOP: c_int = 4;
+
+    extern fn _Unwind_Backtrace(callback: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) c_int, state: ?*anyopaque) c_int;
+    extern fn _Unwind_GetIP(context: ?*anyopaque) usize;
+
+    const Walk = struct {
+        frames: usize = 0,
+        last_pc: usize = 0,
+        reached: bool = false,
+
+        fn step(context: ?*anyopaque, state: ?*anyopaque) callconv(.c) c_int {
+            const walk: *Walk = @ptrCast(@alignCast(state.?));
+            const pc = _Unwind_GetIP(context);
+            walk.frames += 1;
+            walk.last_pc = pc;
+            if (pc == roc_main_caller_return) {
+                walk.reached = true;
+                return _URC_NORMAL_STOP;
+            }
+            return _URC_NO_REASON;
+        }
+    };
+};
 
 fn hostedHostResetBoxedDropReport() callconv(.c) void {
     const ops = g_roc_ops.?;

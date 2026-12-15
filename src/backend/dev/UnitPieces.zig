@@ -630,7 +630,7 @@ fn writeRule(writer: *Writer, rule: eh_frame.Rule) Allocator.Error!void {
 
 fn writeFrameMark(writer: *Writer, frame_mark: eh_frame.FrameMark) Allocator.Error!void {
     try writer.word(frame_mark.offset);
-    try writer.byte(@intFromEnum(frame_mark.state.cfa_base));
+    try writer.byte(@backingInt(frame_mark.state.cfa_base));
     try writer.word(@bitCast(frame_mark.state.cfa_offset));
     try writeRule(writer, frame_mark.state.fp);
     try writeRule(writer, frame_mark.state.ra);
