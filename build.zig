@@ -2506,6 +2506,8 @@ pub fn build(b: *std.Build) void {
     const run_check_arm32_link_smoke_step = b.step("run-check-arm32-link-smoke", "Check that an arm32 object links and its relocations resolve to their targets");
     const run_check_zig_libc_runtime_step = b.step("run-check-zig-libc-runtime-relative-cache", "Check that the C runtime copy tool works with a relative Zig global cache");
     const run_check_arm32_linked_step = b.step("run-check-arm32-linked", "Run small Roc programs the arm32 dev backend compiles, under qemu-arm-static");
+    const run_check_arm32_linked_kept_step = b.step("run-check-arm32-linked-kept", "Run the executables build-arm32-linked keeps, with their run.sh, under qemu-arm-static on the CPU floor");
+    const build_arm32_linked_step = b.step("build-arm32-linked", "Build the arm32 linked tests' executables, their expected output and a script that runs them, into zig-out/arm32-linked, without running them");
     const run_test_arm32_unit_step = b.step("run-test-arm32-unit", "Run the sljmp, base, relocatable loader and machine-code shim unit tests for arm32musl, under qemu-arm-static");
     const run_check_str_eq_same_allocation_step = b.step("run-check-str-eq-same-allocation", "Check that comparing a string against itself does not read its bytes");
     const run_check_record_consumer_copies_step = b.step("run-check-record-consumer-copies", "Check that a record costs the same copies whether its consumer is applied to it or passed down to it");
@@ -3288,6 +3290,35 @@ pub fn build(b: *std.Build) void {
     if (run_args.len != 0) run_arm32_linked.addArgs(run_args);
     run_arm32_linked.has_side_effects = true;
     run_check_arm32_linked_step.dependOn(&run_arm32_linked.step);
+    // The same executables, kept with their expected output and run.sh
+    // instead of run, so they can be copied to arm32 hardware and run there.
+    const keep_arm32_linked = b.addRunArtifact(arm32_linked_exe);
+    keep_arm32_linked.addArg(b.graph.zig_exe);
+    keep_arm32_linked.addFileArg(arm32_builtins_obj.getEmittedBin());
+    keep_arm32_linked.addFileArg(arm32_boxy_runtime_obj.getEmittedBin());
+    keep_arm32_linked.addFileArg(arm32_link_smoke_dir.path(b, "arm32_link_smoke"));
+    const kept_arm32_linked_dir = keep_arm32_linked.addOutputDirectoryArg("arm32-linked");
+    keep_arm32_linked.addArg("--keep");
+    if (run_args.len != 0) keep_arm32_linked.addArgs(run_args);
+    keep_arm32_linked.has_side_effects = true;
+    const install_kept_arm32_linked = b.addInstallDirectory(.{
+        .source_dir = kept_arm32_linked_dir,
+        .install_dir = .prefix,
+        .install_subdir = "arm32-linked",
+        .exclude_extensions = &.{ ".o", ".c" },
+    });
+    const clean_kept_arm32_linked = buildChecksRun(b, "remove-dir-tree");
+    clean_kept_arm32_linked.addDirectoryArg(.{ .relative = .{ .base = .install_prefix, .sub_path = "arm32-linked" } });
+    install_kept_arm32_linked.step.dependOn(&clean_kept_arm32_linked.step);
+    build_arm32_linked_step.dependOn(&install_kept_arm32_linked.step);
+    // The kept executables, run by their own run.sh as on arm32 hardware, so
+    // a broken manifest or script fails here rather than on the device.
+    const run_kept_arm32_linked = b.addSystemCommand(&.{"sh"});
+    run_kept_arm32_linked.addFileArg(.{ .relative = .{ .base = .install_prefix, .sub_path = "arm32-linked/run.sh" } });
+    run_kept_arm32_linked.addArgs(&.{ "qemu-arm-static", "-cpu", "cortex-a9" });
+    run_kept_arm32_linked.has_side_effects = true;
+    run_kept_arm32_linked.step.dependOn(&install_kept_arm32_linked.step);
+    run_check_arm32_linked_kept_step.dependOn(&run_kept_arm32_linked.step);
 
     // Setup test platform host libraries
     const test_platform_hosts = setupTestPlatforms(b, target, optimize, roc_modules, build_test_hosts_step, strip, omit_frame_pointer, platform_filter, host_only_flag);

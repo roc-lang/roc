@@ -35074,7 +35074,10 @@ out, but qemu's Cortex-A9 has it.
   with both specialization strategies, links each with a C host, and runs it
   under qemu (`ci/arm32_linked_tests.zig`). A case is an expression, never a
   module: compile-time evaluation computes a module's constant `main` on the
-  host, so its object would only print a stored value.
+  host, so its object would only print a stored value. `zig build
+  build-arm32-linked` links the same executables without running them and
+  installs them to `zig-out/arm32-linked` with their expected output and
+  `run.sh`, which runs them on arm32 hardware.
 - `zig build run-test-arm32-unit` runs the sljmp, base, relocatable loader
   and machine-code shim unit tests, built for `arm32musl`, under qemu.
 - The eval test runner, built for `arm32musl` and run under qemu, runs the
