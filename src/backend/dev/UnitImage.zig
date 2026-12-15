@@ -864,6 +864,9 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
             const section = symbol.section orelse continue;
             const place = object_places[section] orelse continue;
             if (!place.region.isAllocated()) continue;
+            // A symbol in the call frame information, such as an AArch64
+            // `$d` mapping symbol, names nothing a link resolves.
+            if (place.region == .eh_frame) continue;
             if (symbol.name.len == 0) continue;
             const is_global = symbol.bind != .local;
             if (is_global) {
