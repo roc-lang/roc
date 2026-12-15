@@ -40,3 +40,50 @@ expect {
 	[first_word, second_word].cycle().take_first(5).collect()
 		== [first_word, second_word, first_word, second_word, first_word]
 }
+
+expect {
+	first_word = "a".repeat(30)
+	second_word = "b".repeat(30)
+	words = [first_word, second_word]
+
+	prefix = words.cycle().take_first(3).collect()
+
+	prefix == [first_word, second_word, first_word]
+		and words == [first_word, second_word]
+}
+
+expect {
+	var $collected = []
+
+	for number in [10.I64, 20, 30].cycle() {
+		$collected = $collected.append(number)
+		if $collected.len() == 5 {
+			break
+		}
+	}
+
+	$collected == [10, 20, 30, 10, 20]
+}
+
+expect {
+	var $count = 0.I64
+
+	for number in empty_number_iter() {
+		$count = $count + number
+	}
+
+	$count == 0
+}
+
+expect
+	match [10.I64, 20].cycle().next() {
+		One({ item, rest }) => item == 10 and rest.len_if_known() == Err(Unknown)
+		_ => Bool.False
+	}
+
+expect empty_number_iter().first() == Err(IterWasEmpty)
+
+expect empty_number_iter()
+	.concat([1.I64, 2].iter())
+	.concat(empty_number_iter())
+	.collect() == [1, 2]

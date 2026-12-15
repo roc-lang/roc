@@ -1135,7 +1135,7 @@ lambda_arg = |f| f(|_| ...)
 			(args
 				(p-underscore))
 			(e-call (constraint-fn-var 640)
-				(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "20279") (target-def "20279"))
+				(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "20286") (target-def "20286"))
 				(e-not-implemented))))
 	(d-let
 		(p-assign (ident "question"))

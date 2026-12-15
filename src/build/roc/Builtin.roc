@@ -4160,23 +4160,44 @@ Builtin :: [].{
 			make(List.len(list))
 		}
 
-		## Returns an empty iterator when the list is empty, or a lazy iterator that
-		## repeatedly cycles through a nonempty list's items.
+		## Returns an empty iterator when the list is empty, or an infinite lazy
+		## iterator that repeatedly cycles through a nonempty list's items. Bound a
+		## nonempty cycle (for example with [Iter.take_first]) before collecting it.
 		## ```roc
 		## expect [1, 2].cycle().take_first(4).collect() == [1, 2, 1, 2]
 		## expect [].cycle().collect() == []
 		## ```
 		cycle : List(item) -> Iter(item)
 		cycle = |list| {
-			if (list.is_empty()) return Iter.empty()
+			make = |index| {
+				length = List.len(list)
 
-			advance : U64 -> Try((item, U64), [NoMore])
-			advance = |n| {
-				item = list.get(n.mod_by(list.len())) ?? crash "unreachable"
-				Ok((item, n + 1))
+				iter_from_step(
+					if length == 0 {
+						Ok(0)
+					} else {
+						Err(Unknown)
+					},
+					||
+						if length == 0 {
+							Done
+						} else {
+							next_index = index + 1
+							wrapped_index = if next_index == length {
+								0
+							} else {
+								next_index
+							}
+
+							One({
+								item: list_get_unsafe(list, index),
+								rest: make(wrapped_index),
+							})
+						},
+				)
 			}
 
-			Iter.custom(0.U64, Err(Unknown), advance)
+			make(0)
 		}
 
 		## Build a list from a pure [Iter], pre-sizing the allocation from the
