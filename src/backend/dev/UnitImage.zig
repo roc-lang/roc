@@ -4213,6 +4213,72 @@ test "an arm64 Mach-O object becomes an image with its C names" {
     try std.testing.expectEqualSlices(u8, image, again);
 }
 
+test "an arm64 Mach-O object's compact unwind entries become FDEs in its image" {
+    const allocator = std.testing.allocator;
+    // _framed: a frame with x19 and x20 saved; _leaf: 32 bytes of stack,
+    // no frame.
+    const text = words(&.{ ret_instruction, ret_instruction, ret_instruction, ret_instruction });
+    var compact: [64]u8 = @splat(0);
+    std.mem.writeInt(u32, compact[8..12], 8, .little);
+    std.mem.writeInt(u32, compact[12..16], eh_frame.UNWIND_ARM64_MODE_FRAME | 0x1, .little);
+    std.mem.writeInt(u32, compact[40..44], 8, .little);
+    std.mem.writeInt(u32, compact[44..48], eh_frame.UNWIND_ARM64_MODE_FRAMELESS | (2 << 12), .little);
+    const object = try TestMachObject.encode(allocator, &.{
+        .{ .segname = "__TEXT", .sectname = "__text", .bytes = &text, .flags = S_ATTR_PURE_INSTRUCTIONS },
+        .{ .segname = "__LD", .sectname = "__compact_unwind", .bytes = &compact, .@"align" = 3 },
+    }, &.{
+        .{ .name = "_framed", .section = 1, .value = 0, .external = true },
+        .{ .name = "_leaf", .section = 1, .value = 8, .external = true },
+    }, &.{
+        .{ .section = 2, .offset = 0, .symbol = 1, .type = ARM64_RELOC_UNSIGNED, .pcrel = false, .length = 3 },
+        .{ .section = 2, .offset = 32, .symbol = 2, .type = ARM64_RELOC_UNSIGNED, .pcrel = false, .length = 3 },
+    });
+    defer allocator.free(object);
+    const image = try build(allocator, &.{object}, .{ .keep_debug = false, .atoms = .whole });
+    defer allocator.free(image);
+    const view = try View.init(image);
+
+    // One FDE per entry, each a site to its function in the block.
+    const records = view.ehFrame();
+    var fdes: [2]eh_frame.Fde = undefined;
+    var count: usize = 0;
+    var it: eh_frame.Iterator = .{ .bytes = records };
+    while (try it.next()) |record| switch (record.kind) {
+        .cie => {},
+        .fde => |fde| {
+            fdes[count] = fde;
+            count += 1;
+        },
+    };
+    try std.testing.expectEqual(@as(usize, 2), count);
+    var starts: [2]i64 = undefined;
+    for (fdes, &starts) |fde, *start| {
+        start.* = for (view.sites()) |site| {
+            if (site.region != @backingInt(Region.eh_frame) or site.offset != fde.pc_begin.offset) continue;
+            try std.testing.expectEqual(@backingInt(Region.block), site.target_region);
+            break site.addend;
+        } else return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u64, 8), fde.pc_range);
+    }
+    try std.testing.expectEqualSlices(i64, &.{ 0, 8 }, &starts);
+
+    // The frame: the CFA 16 above the frame pointer, which is saved at the
+    // CFA - 16, the link register at - 8, and x19 and x20 below them.
+    const framed = try eh_frame.rowAt(records, fdes[0], 4);
+    try std.testing.expectEqual(@as(u64, 29), framed.cfa_reg);
+    try std.testing.expectEqual(@as(i64, 16), framed.cfa_offset);
+    try std.testing.expectEqual(eh_frame.Rule{ .at_cfa = -16 }, framed.regs[29]);
+    try std.testing.expectEqual(eh_frame.Rule{ .at_cfa = -8 }, framed.regs[30]);
+    try std.testing.expectEqual(eh_frame.Rule{ .at_cfa = -24 }, framed.regs[19]);
+    try std.testing.expectEqual(eh_frame.Rule{ .at_cfa = -32 }, framed.regs[20]);
+    // The leaf: the CFA 32 above the stack pointer, the return address in
+    // the link register.
+    const leaf = try eh_frame.rowAt(records, fdes[1], 4);
+    try std.testing.expectEqual(@as(u64, 31), leaf.cfa_reg);
+    try std.testing.expectEqual(@as(i64, 32), leaf.cfa_offset);
+    try std.testing.expectEqual(eh_frame.Rule.same, leaf.regs[30]);
+}
+
 test "a Mach-O debug section relocates text addresses by section" {
     const allocator = std.testing.allocator;
     const text = words(&.{ret_instruction});
