@@ -7464,7 +7464,7 @@ fn resolveUrlBundle(ctx: *CliCtx, url: []const u8) (CliError || error{OutOfMemor
         // the hash-named directory never exists half-written. Other processes
         // read this cache while we fill it, and a directory under the hash is
         // their only signal that the bundle is complete.
-        const staging_dir_path = try compile.package_resolution.packageStagingDirPath(ctx.io.std_io, ctx.arena, package_dir_path);
+        const staging_dir_path = try compile.package_resolution.cacheStagingPath(ctx.io.std_io, ctx.arena, package_dir_path);
         std.Io.Dir.cwd().createDir(ctx.io.std_io, staging_dir_path, .default_dir) catch |make_err| {
             return ctx.fail(.{ .directory_create_failed = .{
                 .path = staging_dir_path,
@@ -8290,7 +8290,7 @@ fn rocUnbundle(ctx: *CliCtx, args: cli_args.UnbundleArgs) CliMainError!void {
         // Extract into a staging directory and rename it into place only once
         // the archive's hash has been verified, so a rejected archive leaves
         // nothing behind under the name its hash claims.
-        const staging_dir_path = try compile.package_resolution.packageStagingDirPath(ctx.io.std_io, ctx.arena, dir_name);
+        const staging_dir_path = try compile.package_resolution.cacheStagingPath(ctx.io.std_io, ctx.arena, dir_name);
         var staging_dir = try cwd.createDirPathOpen(ctx.io.std_io, staging_dir_path, .{});
         var staging_dir_open = true;
         var published = false;
@@ -22256,7 +22256,7 @@ fn extractBundleForBump(ctx: *CliCtx, archive_path: []const u8) CliMainError![]c
         return ctx.fail(.{ .directory_create_failed = .{ .path = cache_dir_path, .err = make_err } });
     };
     compile.package_resolution.sweepStalePackageCacheEntries(ctx.coreCtx(), ctx.arena, cache_dir_path);
-    const staging_dir_path = try compile.package_resolution.packageStagingDirPath(ctx.io.std_io, ctx.arena, package_dir_path);
+    const staging_dir_path = try compile.package_resolution.cacheStagingPath(ctx.io.std_io, ctx.arena, package_dir_path);
     var staging_dir = std.Io.Dir.cwd().createDirPathOpen(ctx.io.std_io, staging_dir_path, .{}) catch |make_err| {
         return ctx.fail(.{ .directory_create_failed = .{ .path = staging_dir_path, .err = make_err } });
     };
