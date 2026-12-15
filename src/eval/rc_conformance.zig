@@ -591,6 +591,11 @@ test "a count the op adds on top of ARC's retain is a finding" {
 
     begin();
     defer end();
+
+    // A row under which ARC retains argument 0 before the op runs.
+    overrideRow(.str_drop_prefix, RcEffect.retainsSharingArgs(1));
+    defer clearOverrides();
+
     record(observation);
 
     try std.testing.expectEqual(@as(usize, 1), findings().len);

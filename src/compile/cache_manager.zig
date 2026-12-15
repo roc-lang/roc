@@ -329,7 +329,8 @@ pub const CacheManager = struct {
         return .{ .bytes = bytes, .stamp = artifact.stamp() };
     }
 
-    /// Discard a loaded entry that is corrupt: count it as an invalidation of
+    /// Discard a loaded entry that is not the length it records (design.md
+    /// "Cache storage"): count it as an invalidation of
     /// `kind`, say why under `--verbose`, and delete its file unless another
     /// writer has replaced it since it was loaded (`artifacts.Store.discard`),
     /// so no later build reads it again.
