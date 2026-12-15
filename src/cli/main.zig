@@ -198,6 +198,7 @@ comptime {
         std.testing.refAllDecls(@import("elf_pie_test.zig"));
         std.testing.refAllDecls(macho_host_prelink);
         std.testing.refAllDecls(macho_patch_link);
+        std.testing.refAllDecls(@import("macho/UnwindInfo.zig"));
         std.testing.refAllDecls(coff_host_prelink);
         std.testing.refAllDecls(coff_import_library);
         std.testing.refAllDecls(coff_patch_link);
