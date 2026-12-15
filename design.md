@@ -35192,6 +35192,28 @@ find frames in an executable. The prelink records where the host's
 `.eh_frame`, `.eh_frame_hdr` and `PT_GNU_EH_FRAME` are, so the patch link
 repoints them.
 
+On macOS the unwinder finds frames only through the executable's
+`__TEXT,__unwind_info` and `__TEXT,__eh_frame`. A fast dev link places the
+app's code in its own segment after the host's, and the linker that
+prelinks the host fixes the size of `__TEXT`. So the prelink reserves a
+file-backed room in `__TEXT` (`__roc_unwind`), which the linker places
+just before the host's `__unwind_info` and `__eh_frame`. The patch link writes
+the following into the room:
+- the host's `__eh_frame` records, moved;
+- every placed image's kept records;
+- a rebuilt `__unwind_info` (`cli/macho/UnwindInfo.zig`), which keeps the
+  host's pages with their offsets moved, and adds pages of its own that
+  give each app function a DWARF-mode entry naming its FDE.
+
+The section headers of `__eh_frame` and `__unwind_info` then point into the
+room. A program whose tables do not fit the room is too large for a fast
+dev link.
+
+A Mach-O object stores an FDE's address and length as 8-byte fields. The
+linker reads a 4-byte address that carries no relocation as unsigned. An
+FDE that follows its code holds a negative distance, so a 4-byte field would
+name an address past the object's end.
+
 An image the machine-code shim loads into a running process (a run image)
 carries its kept records after its code, as a section `FrameRegistration`
 registers with the process's unwinder when the image is loaded. It is
