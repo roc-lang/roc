@@ -1392,6 +1392,44 @@ fn hostedHostBoxedDropReport() callconv(.c) RocStr {
     return RocStr.fromSlice(report, ops);
 }
 
+/// Where `roc_main` returns to in `main`: the walk `unwind_check!` makes
+/// from inside Roc code ends here when every frame on the way has call
+/// frame information.
+var roc_main_caller_return: usize = 0;
+
+noinline fn callRocMain() void {
+    roc_main_caller_return = @returnAddress();
+    roc_main();
+}
+
+fn hostedHostUnwindCheck() callconv(.c) RocStr {
+    const ops = g_roc_ops.?;
+    var buf: [256]u8 = undefined;
+    return RocStr.fromSlice(unwindToRocMainCaller(&buf), ops);
+}
+
+/// Walk the stack from here with the DWARF unwinder alone, which finds each
+/// frame's rules through the executable's `PT_GNU_EH_FRAME` index and has no
+/// frame-pointer walk to fall back to, until it reaches `main`'s call of
+/// `roc_main`.
+noinline fn unwindToRocMainCaller(buf: []u8) []const u8 {
+    const SelfInfo = std.debug.SelfInfo;
+    if (comptime SelfInfo == void or !@hasDecl(SelfInfo, "can_unwind") or std.debug.cpu_context.Native == noreturn) return "unwinding is unsupported on this target";
+    if (comptime !SelfInfo.can_unwind) return "unwinding is unsupported on this target";
+    const info = std.debug.getSelfDebugInfo() catch return "no debug information";
+    var context: SelfInfo.UnwindContext = .init(&.current());
+    defer context.deinit();
+    for (0..1024) |_| {
+        const pc = context.pc;
+        const return_address = info.unwindFrame(std.Options.debug_io, &context) catch |err| {
+            return std.fmt.bufPrint(buf, "no unwind at 0x{x}: {s}", .{ pc, @errorName(err) }) catch "no unwind";
+        };
+        if (return_address == roc_main_caller_return) return "unwound through Roc to the host";
+        if (return_address <= 1) return "the stack ended before the host's call into Roc";
+    }
+    return "the walk never reached the host's call into Roc";
+}
+
 fn hostedHostResetBoxedDropReport() callconv(.c) void {
     const ops = g_roc_ops.?;
     if (stored_boxed_callable) |boxed| {
@@ -1450,6 +1488,7 @@ comptime {
     @export(&hostedHostTakeSeed, .{ .name = "roc_host_take_seed", .visibility = .hidden });
     @export(&hostedHostStoredBoxedCall, .{ .name = "roc_host_stored_boxed_call", .visibility = .hidden });
     @export(&hostedHostSumStrBytes, .{ .name = "roc_host_sum_str_bytes", .visibility = .hidden });
+    @export(&hostedHostUnwindCheck, .{ .name = "roc_host_unwind_check", .visibility = .hidden });
     @export(&hostedHostHandleNew, .{ .name = "roc_proc_handle_new", .visibility = .hidden });
     @export(&hostedHostHandlePoll, .{ .name = "roc_proc_handle_poll", .visibility = .hidden });
     @export(&hostedHostHandleClose, .{ .name = "roc_proc_handle_close", .visibility = .hidden });
@@ -1572,7 +1611,7 @@ fn platform_main(test_spec: ?[]const u8, test_verbose: bool) (Allocator.Error ||
     g_roc_ops = &roc_ops;
 
     // Call the app's main! entrypoint with its natural C ABI.
-    roc_main();
+    callRocMain();
 
     // Check test results if in test mode
     if (host_env.test_state.enabled) {

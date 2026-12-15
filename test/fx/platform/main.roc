@@ -38,6 +38,7 @@ platform ""
         "roc_stdout_line": Stdout.line!,
         "roc_host_release_boxed_iter": Host.release_boxed_iter!,
         "roc_host_release_boxed_stream": Host.release_boxed_stream!,
+        "roc_host_unwind_check": Host.unwind_check!,
     }
     targets: {
         inputs_dir: "targets/",
