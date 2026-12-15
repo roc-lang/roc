@@ -234,6 +234,7 @@ fn replaceProvidedByCompilerLowLevels(env: *ModuleEnv) (Allocator.Error || error
         .{ "u8_list_reserve_for_append", .list_reserve_for_append },
         .{ "list_release_excess_capacity", .list_release_excess_capacity },
         .{ "list_clear", .list_clear },
+        .{ "list_reverse", .list_reverse },
         .{ "Builtin.List.drop_at", .list_drop_at },
         .{ "Builtin.List.sublist", .list_sublist },
         .{ "Builtin.List.prepend", .list_prepend },

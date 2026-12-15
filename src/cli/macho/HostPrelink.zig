@@ -501,7 +501,8 @@ pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, 
     return out;
 }
 
-/// Why bytes are not a host record this compiler wrote.
+/// Why bytes are not a host record this compiler wrote, which only Debug
+/// builds check.
 pub const ReadError = error{InvalidRecord};
 
 /// Read access to a host record, borrowing its bytes.
@@ -509,7 +510,24 @@ pub const View = struct {
     bytes: []align(16) const u8,
     trailer: Trailer,
 
+    /// Whether `bytes` is as long as the record's trailer says it was
+    /// written: the one check a release build makes of a cached record
+    /// (design.md "Cache storage").
+    pub fn lengthMatches(bytes: []align(16) const u8) bool {
+        if (bytes.len < @sizeOf(Trailer) or bytes.len % 16 != 0) return false;
+        const trailer_offset = std.mem.alignBackward(usize, bytes.len - @sizeOf(Trailer), 16);
+        return std.mem.bytesToValue(Trailer, bytes[trailer_offset..][0..@sizeOf(Trailer)]).total_size == bytes.len;
+    }
+
+    /// View `bytes`, which only this compiler writes. Debug builds check
+    /// that they are a record it wrote (design.md "Cache storage").
     pub fn init(bytes: []align(16) const u8) ReadError!View {
+        if (@import("base").checks_cache_contents) try check(bytes);
+        const trailer_offset = std.mem.alignBackward(usize, bytes.len - @sizeOf(Trailer), 16);
+        return .{ .bytes = bytes, .trailer = std.mem.bytesToValue(Trailer, bytes[trailer_offset..][0..@sizeOf(Trailer)]) };
+    }
+
+    fn check(bytes: []align(16) const u8) ReadError!void {
         if (bytes.len < @sizeOf(Trailer) or bytes.len % 16 != 0) return error.InvalidRecord;
         const cputype = std.mem.readInt(u32, bytes[4..8], .little);
         if (cputype != macho.CPU_TYPE_ARM64 and cputype != macho.CPU_TYPE_X86_64) return error.InvalidRecord;
@@ -538,7 +556,6 @@ pub const View = struct {
         for (view.provides()) |provide| {
             if (provide.name >= trailer.strings_size) return error.InvalidRecord;
         }
-        return view;
     }
 
     /// The host executable's bytes up to its code signature.
@@ -944,7 +961,8 @@ test "an executable whose load commands or link-edit data overrun it does not pa
     try std.testing.expectError(error.InvalidExecutable, parsed.parse(&bytes));
 }
 
-test "a host record round-trips its trailer" {
+test "Debug builds reject bytes that are not a host record" {
+    if (!@import("base").checks_cache_contents) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     try std.testing.expectError(error.InvalidRecord, View.init(&[_]u8{}));
     const bytes = try allocator.alignedAlloc(u8, .@"16", 256);

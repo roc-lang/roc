@@ -813,7 +813,8 @@ pub const Window = extern struct {
     reserved: u32 = 0,
 };
 
-/// Why bytes are not a host record this compiler wrote.
+/// Why bytes are not a host record this compiler wrote, which only Debug
+/// builds check.
 pub const ReadError = error{InvalidRecord};
 
 /// Read access to a host record, borrowing its bytes.
@@ -821,7 +822,22 @@ pub const View = struct {
     bytes: []align(16) const u8,
     header: Header,
 
+    /// Whether `bytes` is as long as the record's header says it was
+    /// written: the one check a release build makes of a cached record
+    /// (design.md "Cache storage").
+    pub fn lengthMatches(bytes: []align(16) const u8) bool {
+        if (bytes.len < @sizeOf(Header)) return false;
+        return std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]).total_size == bytes.len;
+    }
+
+    /// View `bytes`, which only this compiler writes. Debug builds check
+    /// that they are a record it wrote (design.md "Cache storage").
     pub fn init(bytes: []align(16) const u8) ReadError!View {
+        if (@import("base").checks_cache_contents) try check(bytes);
+        return .{ .bytes = bytes, .header = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]) };
+    }
+
+    fn check(bytes: []align(16) const u8) ReadError!void {
         if (bytes.len < @sizeOf(Header)) return error.InvalidRecord;
         const header = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]);
         if (!std.mem.eql(u8, &header.magic, &magic) or header.version != format_version) return error.InvalidRecord;
@@ -871,7 +887,6 @@ pub const View = struct {
         for (name_offsets[0..header.provide_count]) |offset| {
             if (offset >= header.strings_size) return error.InvalidRecord;
         }
-        return view;
     }
 
     /// Whether section `index`'s contents lie in the host's bytes.
@@ -1061,7 +1076,8 @@ const STT_FUNC = 2;
 const STT_SECTION = 3;
 const STV_HIDDEN = 2;
 
-test "a record whose ranges overrun it is not admitted" {
+test "Debug builds reject a host record whose ranges overrun it" {
+    if (!@import("base").checks_cache_contents) return error.SkipZigTest;
     // A record of a fixed executable with four program headers, one
     // (null) section and an empty string table.
     const host_size = 64 + 4 * phdr_size;
