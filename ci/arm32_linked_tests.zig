@@ -34,7 +34,20 @@
 //!
 //!     zig build run-check-arm32-linked
 //!
-//! Usage: arm32-linked-tests <zig executable> <arm32 builtins object> <arm32 Boxy runtime object> <arm32 link smoke executable> <work directory> [filter]
+//! With `--keep` it links every executable and runs none, so they can run on
+//! arm32 hardware. It leaves each executable in the work directory with its
+//! expected text in `<executable>.stdout`, lists them in `cases.txt`, one
+//! `<executable> <label>` line each, and writes `run.sh`, a POSIX shell
+//! script that runs each one and compares what it prints with that file. A
+//! program passes when it exits 0 and prints exactly its expected text.
+//! `zig build build-arm32-linked` installs that directory to
+//! `zig-out/arm32-linked`, and on the arm32 machine
+//!
+//!     sh run.sh [command to run each executable under]
+//!
+//! runs them, for example under `timeout 600`.
+//!
+//! Usage: arm32-linked-tests <zig executable> <arm32 builtins object> <arm32 Boxy runtime object> <arm32 link smoke executable> <work directory> [--keep] [filter]
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -47,7 +60,7 @@ const lir = @import("lir");
 
 const link_smoke = @import("arm32_link_smoke");
 
-const usage = "usage: arm32-linked-tests <zig executable> <arm32 builtins object> <arm32 Boxy runtime object> <arm32 link smoke executable> <work directory> [filter]";
+const usage = "usage: arm32-linked-tests <zig executable> <arm32 builtins object> <arm32 Boxy runtime object> <arm32 link smoke executable> <work directory> [--keep] [filter]";
 
 const Case = struct {
     name: []const u8,
@@ -509,6 +522,50 @@ const host_c =
     \\
 ;
 
+/// The script `--keep` writes next to the executables. Its arguments, if
+/// any, are a command to run each executable under. It prints a PASS or FAIL
+/// line for each, and exits 0 only when at least one ran and every one
+/// passed.
+const run_sh =
+    \\#!/bin/sh
+    \\# Run the arm32 linked tests listed in cases.txt, each line
+    \\# `<executable> <label>`. A test passes when its executable exits 0 and
+    \\# prints exactly the contents of <executable>.stdout. Arguments, if any,
+    \\# are a command to run each executable under, such as `timeout 600`.
+    \\cd "$(dirname "$0")" || exit 1
+    \\passed=0
+    \\failed=0
+    \\while read -r exe label; do
+    \\    "$@" "./$exe" < /dev/null > "$exe.out" 2> "$exe.err"
+    \\    status=$?
+    \\    if [ "$status" -ne 0 ]; then
+    \\        echo "FAIL $exe $label: exit status $status"
+    \\        cat "$exe.err"
+    \\        failed=$((failed + 1))
+    \\    elif ! cmp -s "$exe.out" "$exe.stdout"; then
+    \\        echo "FAIL $exe $label:"
+    \\        echo "  expected: $(cat "$exe.stdout")"
+    \\        echo "  printed:  $(cat "$exe.out")"
+    \\        failed=$((failed + 1))
+    \\    else
+    \\        echo "PASS $exe $label"
+    \\        passed=$((passed + 1))
+    \\    fi
+    \\done < cases.txt
+    \\echo "arm32 linked tests: $passed passed, $failed failed"
+    \\[ "$failed" -eq 0 ] && [ "$passed" -gt 0 ]
+    \\
+;
+
+/// What the tool does with each executable it links.
+const Mode = union(enum) {
+    /// Run it under qemu and compare what it prints with its expected text.
+    run,
+    /// Keep it with its expected text, and list it in the manifest
+    /// (`cases.txt`) this writer collects.
+    keep: *Io.Writer,
+};
+
 /// A failure the tool reports to the person running it, with the message
 /// already written to the output.
 const Failure = error{Reported};
@@ -559,10 +616,12 @@ fn run(gpa: Allocator, io: Io, init: std.process.Init, report: Report) !void {
     const boxy_runtime_obj = args.next() orelse return report.fail(usage, .{});
     const link_smoke_exe = args.next() orelse return report.fail(usage, .{});
     const work_dir = args.next() orelse return report.fail(usage, .{});
-    const filter = args.next();
+    var filter = args.next();
+    const keep = if (filter) |arg| std.mem.eql(u8, arg, "--keep") else false;
+    if (keep) filter = args.next();
+    var manifest: Io.Writer.Allocating = .init(gpa);
+    const mode: Mode = if (keep) .{ .keep = &manifest.writer } else .run;
     if (args.next()) |extra| return report.fail("unexpected argument `{s}`\n" ++ usage, .{extra});
-
-    try requireQemu(gpa, io, report);
 
     const cwd = Io.Dir.cwd();
     try cwd.createDirPath(io, work_dir);
@@ -573,15 +632,24 @@ fn run(gpa: Allocator, io: Io, init: std.process.Init, report: Report) !void {
     var ran: usize = 0;
     var failed: usize = 0;
     ran += 1;
-    runLinkSmoke(gpa, io, link_smoke_exe, report) catch |err| switch (err) {
-        error.Reported => failed += 1,
-        else => return err,
-    };
+    switch (mode) {
+        .run => {
+            try requireQemu(gpa, io, report);
+            runLinkSmoke(gpa, io, link_smoke_exe, report) catch |err| switch (err) {
+                error.Reported => failed += 1,
+                else => return err,
+            };
+        },
+        .keep => |writer| {
+            try cwd.copyFile(link_smoke_exe, cwd, try std.fs.path.join(gpa, &.{ work_dir, "link-smoke" }), io, .{});
+            try keepExpected(gpa, io, paths, writer, "link smoke", "link-smoke", link_smoke.expected_stdout);
+        },
+    }
     for (cases, 0..) |case, index| {
         if (filter) |wanted| if (std.mem.find(u8, case.name, wanted) == null) continue;
         for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
             ran += 1;
-            runCase(gpa, io, paths, case, index, strategy, report) catch |err| switch (err) {
+            runCase(gpa, io, paths, mode, case, index, strategy, report) catch |err| switch (err) {
                 error.Reported => failed += 1,
                 else => return err,
             };
@@ -591,13 +659,20 @@ fn run(gpa: Allocator, io: Io, init: std.process.Init, report: Report) !void {
         const label = try std.fmt.allocPrint(gpa, "u128_mul_high 0x{x} 0x{x}", .{ operands[0], operands[1] });
         if (filter) |wanted| if (std.mem.find(u8, label, wanted) == null) continue;
         ran += 1;
-        runMulHighCase(gpa, io, paths, label, operands, index, report) catch |err| switch (err) {
+        runMulHighCase(gpa, io, paths, mode, label, operands, index, report) catch |err| switch (err) {
             error.Reported => failed += 1,
             else => return err,
         };
     }
     if (failed != 0) return report.fail("arm32 linked tests: {d} of {d} failed", .{ failed, ran });
-    try report.writer.print("arm32 linked tests: {d} passed\n", .{ran});
+    switch (mode) {
+        .run => try report.writer.print("arm32 linked tests: {d} passed\n", .{ran}),
+        .keep => {
+            try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(gpa, &.{ work_dir, "cases.txt" }), .data = manifest.written() });
+            try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(gpa, &.{ work_dir, "run.sh" }), .data = run_sh });
+            try report.writer.print("arm32 linked tests: {d} kept in {s}\n", .{ ran, work_dir });
+        },
+    }
 }
 
 /// The executables run under `qemu-arm-static`, so the check needs it.
@@ -621,7 +696,7 @@ fn runLinkSmoke(gpa: Allocator, io: Io, exe_path: []const u8, report: Report) !v
     }
 }
 
-fn runCase(gpa: Allocator, io: Io, paths: Paths, case: Case, index: usize, strategy: base.SpecializationStrategy, report: Report) !void {
+fn runCase(gpa: Allocator, io: Io, paths: Paths, mode: Mode, case: Case, index: usize, strategy: base.SpecializationStrategy, report: Report) !void {
     const label = try std.fmt.allocPrint(gpa, "{s} [{t}]", .{ case.name, strategy });
     const object = compileCase(gpa, io, case, strategy) catch |err| switch (err) {
         error.LowLevelMissing => return report.fail("FAIL {s}: the lowered program has no {t}", .{ label, case.lowers_to.? }),
@@ -629,20 +704,20 @@ fn runCase(gpa: Allocator, io: Io, paths: Paths, case: Case, index: usize, strat
     };
 
     const stem = try std.fmt.allocPrint(gpa, "case{d}-{t}", .{ index, strategy });
-    return linkAndRun(gpa, io, paths, label, stem, object, case.expected, report);
+    return linkAndRun(gpa, io, paths, mode, label, stem, object, case.expected, report);
 }
 
-fn runMulHighCase(gpa: Allocator, io: Io, paths: Paths, label: []const u8, operands: [2]u128, index: usize, report: Report) !void {
+fn runMulHighCase(gpa: Allocator, io: Io, paths: Paths, mode: Mode, label: []const u8, operands: [2]u128, index: usize, report: Report) !void {
     const object = compileMulHighCase(gpa, operands) catch |err| return report.fail("FAIL {s}: compiling failed: {s}", .{ label, @errorName(err) });
     const high: u128 = @truncate(std.math.mulWide(u128, operands[0], operands[1]) >> 128);
     const expected = try std.fmt.allocPrint(gpa, "{d}", .{high});
     const stem = try std.fmt.allocPrint(gpa, "mul-high{d}", .{index});
-    return linkAndRun(gpa, io, paths, label, stem, object, expected, report);
+    return linkAndRun(gpa, io, paths, mode, label, stem, object, expected, report);
 }
 
-/// Link `object` with the host, run it under qemu, and compare what it prints
-/// with `expected`.
-fn linkAndRun(gpa: Allocator, io: Io, paths: Paths, label: []const u8, stem: []const u8, object: []const u8, expected: []const u8, report: Report) !void {
+/// Link `object` with the host. Then run it under qemu and compare what it
+/// prints with `expected`, or keep it for `run.sh` to run.
+fn linkAndRun(gpa: Allocator, io: Io, paths: Paths, mode: Mode, label: []const u8, stem: []const u8, object: []const u8, expected: []const u8, report: Report) !void {
     const cwd = Io.Dir.cwd();
     const obj_path = try std.fmt.allocPrint(gpa, "{s}/{s}.o", .{ paths.work_dir, stem });
     const exe_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ paths.work_dir, stem });
@@ -652,6 +727,10 @@ fn linkAndRun(gpa: Allocator, io: Io, paths: Paths, label: []const u8, stem: []c
         .argv = &.{ paths.zig_exe, "cc", "-target", "arm-linux-musleabihf", "-static", paths.host_path, obj_path, paths.builtins_obj, paths.boxy_runtime_obj, "-o", exe_path },
     });
     if (link.term != .exited or link.term.exited != 0) return report.fail("FAIL {s}: linking failed:\n{s}", .{ label, link.stderr });
+    switch (mode) {
+        .run => {},
+        .keep => |writer| return keepExpected(gpa, io, paths, writer, label, stem, expected),
+    }
 
     // cortex-a9 sits on the arm32 CPU floor (`CpuLevel`): an instruction
     // above it, such as an integer divide or VFPv4, raises SIGILL.
@@ -662,6 +741,16 @@ fn linkAndRun(gpa: Allocator, io: Io, paths: Paths, label: []const u8, stem: []c
     if (!std.mem.eql(u8, result.stdout, expected)) {
         return report.fail("FAIL {s}:\n  expected: {s}\n  printed:  {s}", .{ label, expected, result.stdout });
     }
+}
+
+/// Write `expected` to `<stem>.stdout` in the work directory, next to the
+/// executable `stem`, and list the executable in the manifest.
+fn keepExpected(gpa: Allocator, io: Io, paths: Paths, manifest: *Io.Writer, label: []const u8, stem: []const u8, expected: []const u8) !void {
+    // `run.sh` reads the manifest a line at a time.
+    std.debug.assert(std.mem.findScalar(u8, label, '\n') == null);
+    const expected_path = try std.fmt.allocPrint(gpa, "{s}/{s}.stdout", .{ paths.work_dir, stem });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = expected_path, .data = expected });
+    try manifest.print("{s} {s}\n", .{ stem, label });
 }
 
 /// The case as an arm32 object whose global `roc_linked_case` returns the
