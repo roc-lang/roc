@@ -3132,8 +3132,10 @@ pub fn build(b: *std.Build) void {
     run_arm32_encoding_oracle_step.dependOn(&run_arm32_encoding_oracle.step);
 
     // The arm32 Boxy runtime object, which the link smoke tool checks and the
-    // linked tests link.
+    // linked tests link. `build-ci` builds it with the check tools, so neither
+    // run step compiles it.
     const arm32_boxy_runtime_obj = addBoxyRuntimeObject(b, roc_modules, "roc_boxy_runtime_arm32_linked_tests", "src/boxy_runtime/static_lib.zig", b.resolveTargetQuery(roc_target.RocTarget.arm32musl.llvmTargetQuery()), false);
+    build_check_tools_step.dependOn(&arm32_boxy_runtime_obj.step);
 
     // The arm32 link smoke tool writes an object with the arm32 encoder and
     // ELF writer, links it with the build's own `zig cc`, and checks what the
