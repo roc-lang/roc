@@ -35148,6 +35148,67 @@ Windows rejects empty mapped sections. Headers and symbols share dense section
 numbers for the remaining regions, including zero-fill-only regions, without
 changing their image-relative placement.
 
+## Unwind Tables
+
+Every piece of native code the compiler produces or links describes its
+frames to the platform's unwinder. Frame pointers alone are not enough:
+C++ exceptions and Rust panics that cross Roc frames, backtraces taken
+inside a host callback, and profilers that unwind with DWARF all read unwind
+tables, and stop at the first frame that has none. On Windows the tables
+are function table entries with their unwind information (see "Fast Dev
+Link" and the composed images of "Hot Loading For Default Dev-Shim Runs").
+Everywhere else they are DWARF call frame information in the `.eh_frame`
+format.
+
+The dev backend records each function's frame state at every instruction
+boundary where it changes: where the canonical frame address is computed
+from, and where the frame pointer, the return address and the callee-saved
+registers are saved. The prologue's records come from the frame builder as
+it emits each instruction. The epilogue's records, and those of every call
+that replaces the frame, come from the code that tears the frame down. One
+encoder (`backend/dev/object/eh_frame.zig`) turns them into an FDE whose rows
+are exact at every instruction, for every function the backend emits,
+including the reference-counting helpers it emits without names. ELF
+objects carry an `.eh_frame` section. Mach-O objects carry `__eh_frame`.
+
+A unit image carries its frames as an `eh_frame` region in one form,
+whatever object it came from (`eh_frame.normalize`):
+- one CIE shape per instruction set;
+- every FDE's address is a 4-byte PC-relative field, and that field is a patch
+  site into the image's block, naming the atom that holds the FDE's code;
+- a Mach-O object's compact unwind entries become FDEs too.
+
+Its fields are relative to themselves, so an x86_64 patch site in the region
+takes no instruction-length bias. A link of unit images
+(`cli/eh_frame_link.zig`) keeps the FDEs of the atoms it places and the CIEs
+they use, packs them, and fills their sites like any other. The support
+image keeps the frames of the Zig-compiled support objects the same way.
+
+An ELF fast dev link writes the host's `.eh_frame` records, moved to their
+new place, followed by every placed image's kept records and a terminator.
+It then writes an `.eh_frame_hdr` holding the binary-search table over all
+of their FDEs, and points `PT_GNU_EH_FRAME` at it, which is how unwinders
+find frames in an executable. The prelink records where the host's
+`.eh_frame`, `.eh_frame_hdr` and `PT_GNU_EH_FRAME` are, so the patch link
+repoints them.
+
+An image the machine-code shim loads into a running process (a run image)
+carries its kept records after its code, as a section `FrameRegistration`
+registers with the process's unwinder when the image is loaded. It is
+deregistered when the shim destroys the loaded image, including a program a
+hot reload retires. Which registration entry point a process has depends on
+how it was linked, so the shim looks the candidates up weakly and uses the
+one it finds. Compiled code the compiler runs inside its own process is
+not registered: nothing unwinds through it except the compiler's own crash
+handling, which walks frame pointers (see "Compile-Time Constants").
+
+The native objects Roc's own build compiles for programs are built with
+LLVM and asynchronous unwind tables: the builtins object, the Boxy runtime
+object, the machine-code shim and the interpreter shim. Zig's self-hosted
+backend omits `.eh_frame` from a stripped object, so those objects never use
+it. The interpreter's hosted-call trampoline is assembly, and states its
+frame with CFI directives, or SEH directives on Windows.
+
 ## Watch Mode For Check And Test
 
 `roc check --watch` and `roc test --watch` are long-running compiler commands.
