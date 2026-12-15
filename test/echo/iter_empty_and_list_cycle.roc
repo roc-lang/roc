@@ -53,6 +53,37 @@ expect {
 }
 
 expect {
+	first_word = "a".repeat(30)
+	second_word = "b".repeat(30)
+	words = [first_word, second_word]
+
+	prefix = words.cycle().take_first(1).collect()
+
+	prefix == [first_word] and words == [first_word, second_word]
+}
+
+expect {
+	numbers = [1.I64, 2, 3]
+	cycled = numbers.cycle()
+	doubled = numbers.map(|number| number * 2)
+
+	cycled.take_first(5).collect() == [1, 2, 3, 1, 2]
+		and doubled == [2, 4, 6]
+}
+
+expect {
+	first_word = "a".repeat(30)
+	second_word = "b".repeat(30)
+	third_word = "c".repeat(30)
+	words = [first_word, second_word]
+	cycled = words.cycle()
+	updated = words.set(0, third_word)
+
+	cycled.take_first(3).collect() == [first_word, second_word, first_word]
+		and updated == Ok([third_word, second_word])
+}
+
+expect {
 	var $collected = []
 
 	for number in [10.I64, 20, 30].cycle() {
