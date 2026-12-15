@@ -390,10 +390,19 @@ pub fn adapt(plan: *const AdaptPlan, dst: [*]u8, src: [*]const u8, ops: *RocOps)
                     target.* = 0;
                     continue;
                 }
-                const source = boxPayloadAddr(node.from.?.child.?, @ptrCast(@alignCast(work.src)));
+                // The source box holds an allocation. A box whose payload
+                // stores nothing holds the word 0, but no conversion turns
+                // such a payload into one that stores bytes: a box's payload
+                // is outside every row conversion's reach (design.md "Sealed
+                // Result Rows"), so its tag rows are the same on both sides,
+                // and a record field's storage is fixed at an instantiation,
+                // so a field gains its presence slot where the record is
+                // built, before it is boxed.
+                const word = @as(*const usize, @ptrCast(@alignCast(work.src))).* & ~utils.DATA_PTR_TAG_MASK;
+                if (word == 0) invariant(ops, "a box whose payload stores nothing was adapted into a box whose payload stores bytes");
                 const data = utils.allocateWithRefcount(payload_to.size, payload_to.alignment, payload_to.flags.contains_refcounted, ops);
                 target.* = @intFromPtr(data);
-                stack.push(.{ .plan = node.child.?, .src = source, .dst = data }, ops);
+                stack.push(.{ .plan = node.child.?, .src = @ptrFromInt(word), .dst = data }, ops);
             },
             .mismatch => invariant(ops, "adapted descriptors describe different kinds of value"),
             .unbox => stack.push(.{ .plan = node.child.?, .src = boxPayloadAddr(node.from.?.child.?, @ptrCast(@alignCast(work.src))), .dst = work.dst }, ops),
