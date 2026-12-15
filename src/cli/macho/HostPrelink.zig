@@ -105,8 +105,7 @@ pub fn hostUnwindNeed(exe: []const u8) FinishError!u64 {
     const host_unwind = UnwindInfo.parse(exe[tables.unwind_info.offset..][0..@intCast(tables.unwind_info.size)]) catch return error.UnexpectedHostLayout;
     var records_end: u64 = 0;
     if (tables.eh_frame) |section| {
-        var it: eh_frame.Iterator = .{ .bytes = exe[section.offset..][0..@intCast(section.size)] };
-        while (it.next() catch return error.UnexpectedHostLayout) |record| records_end = record.offset + record.size;
+        records_end = eh_frame_link.recordsEnd(exe[section.offset..][0..@intCast(section.size)]) orelse return error.UnexpectedHostLayout;
     }
     return std.mem.alignForward(u64, std.mem.alignForward(u64, records_end, 4) + UnwindInfo.hostSize(host_unwind), 8);
 }
@@ -515,7 +514,7 @@ pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, 
     if (tables.room.size < unwindClassSize(unwind_class) + try hostUnwindNeed(exe)) return error.UnexpectedHostLayout;
     const moved_records: []u8 = if (tables.eh_frame) |section| moved: {
         const bytes = exe[section.offset..][0..@intCast(section.size)];
-        const moved = try allocator.dupe(u8, bytes[0..eh_frame_link.recordsEnd(bytes)]);
+        const moved = try allocator.dupe(u8, bytes[0 .. eh_frame_link.recordsEnd(bytes) orelse return error.UnexpectedHostLayout]);
         errdefer allocator.free(moved);
         eh_frame.relocateSection(moved, section.addr, tables.room.addr) catch return error.UnexpectedHostLayout;
         break :moved moved;

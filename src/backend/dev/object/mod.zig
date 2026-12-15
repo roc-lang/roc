@@ -53,11 +53,10 @@ pub const DebugSections = struct {
 pub const EhFrame = struct {
     bytes: []const u8 = &.{},
     sites: []const Site = &.{},
+    /// How the FDEs' address fields hold their code's address.
+    addresses: eh_frame.FdeAddresses = .pcrel_sdata4,
 
-    pub const Site = struct {
-        field_offset: u32,
-        text_offset: u32,
-    };
+    pub const Site = @import("../UnitImage.zig").EhFrameSite;
 };
 
 pub const ElfWriter = elf.ElfWriter;

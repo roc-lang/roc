@@ -558,10 +558,8 @@ pub fn finish(allocator: Allocator, exe: []u8, provides: []const []const u8, kee
     var eh_frame_index: u32 = 0;
     var eh_frame_hdr_index: u32 = 0;
     var eh_records_size: u64 = 0;
-    var eh_moves: []eh_frame.MovedField = &.{};
-    defer allocator.free(eh_moves);
-    var eh_index: []eh_frame_link.HostFde = &.{};
-    defer allocator.free(eh_index);
+    var host_records: eh_frame_link.HostRecords = .{ .moves = &.{}, .index = &.{} };
+    defer host_records.deinit(allocator);
     // Section-backed windows, by their address and file offset.
     var procedure_section: ?[2]u64 = null;
     var value_section: ?[2]u64 = null;
@@ -600,18 +598,14 @@ pub fn finish(allocator: Allocator, exe: []u8, provides: []const []const u8, kee
             // Their pointers, their FDEs and their length are recorded for
             // every link, which then reads none of the records.
             const section_bytes = sliceAt(exe, offset, size) orelse return error.UnexpectedHostLayout;
-            const copy = try allocator.dupe(u8, section_bytes);
+            const records = section_bytes[0 .. eh_frame_link.recordsEnd(section_bytes) orelse return error.UnexpectedHostLayout];
+            host_records = eh_frame_link.HostRecords.read(allocator, records, addr) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.UnexpectedHostLayout,
+            };
+            const copy = try allocator.dupe(u8, records);
             defer allocator.free(copy);
-            eh_frame.relocateSection(copy, addr, app_base) catch return error.UnexpectedHostLayout;
-            const records = section_bytes[0..eh_frame_link.recordsEnd(section_bytes)];
-            eh_moves = eh_frame.movedFields(allocator, records) catch |err| return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                else => error.UnexpectedHostLayout,
-            };
-            eh_index = eh_frame_link.hostIndex(allocator, records, addr) catch |err| return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                else => error.UnexpectedHostLayout,
-            };
+            if (!eh_frame.moveFields(copy, host_records.moves, addr, app_base)) return error.UnexpectedHostLayout;
             eh_records_size = records.len;
             eh_frame_index = @intCast(index);
         } else if (std.mem.eql(u8, name, ".eh_frame_hdr")) {
@@ -790,6 +784,8 @@ pub fn finish(allocator: Allocator, exe: []u8, provides: []const []const u8, kee
     const windows_offset = end;
     end += windows.len * @sizeOf(Window);
     end = std.mem.alignForward(u64, end, 8);
+    const eh_moves = host_records.moves;
+    const eh_index = host_records.index;
     const eh_index_offset = end;
     end += eh_index.len * @sizeOf(eh_frame_link.HostFde);
     const eh_moves_offset = end;

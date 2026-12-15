@@ -461,6 +461,7 @@ pub const MachOWriter = struct {
     /// The `__eh_frame` contents `write` stores: each FDE's address field
     /// holds the distance from the field to its code.
     fn implicitEhFrame(self: *const Self, arena: Allocator, eh_frame_addr: u64) Allocator.Error![]u8 {
+        std.debug.assert(self.eh_frame.sites.len == 0 or self.eh_frame.addresses == .pcrel_absptr); // a Mach-O object's FDEs hold 8-byte addresses for ld64.lld
         const bytes = try arena.dupe(u8, self.eh_frame.bytes);
         for (self.eh_frame.sites) |site| {
             const field_addr: i64 = @intCast(eh_frame_addr + site.field_offset);
@@ -859,15 +860,13 @@ pub const MachOWriter = struct {
                 return if (keep) class else .skip;
             }
         }.of;
-        const eh_frame_addr = ehFrameAddr(self.text.len, self.rodata.len, self.debug.line.len, self.debug.abbrev.len, self.debug.info.len);
-        const eh_frame = try self.implicitEhFrame(arena, eh_frame_addr);
         const sections = try arena.alloc(UnitImage.Section, 7);
         sections[0] = .{ .class = .text, .bytes = self.text, .size = self.text.len, .addralign = 16 };
         sections[1] = .{ .class = .data, .bytes = rodata, .size = rodata.len, .addralign = 16 };
         sections[2] = .{ .class = debug_class(keep_debug, .debug_line), .bytes = debug_line, .size = debug_line.len, .addralign = 1 };
         sections[3] = .{ .class = debug_class(keep_debug, .debug_abbrev), .bytes = self.debug.abbrev, .size = self.debug.abbrev.len, .addralign = 1 };
         sections[4] = .{ .class = debug_class(keep_debug, .debug_info), .bytes = debug_info, .size = debug_info.len, .addralign = 1 };
-        sections[5] = .{ .class = .eh_frame, .bytes = eh_frame, .size = eh_frame.len, .addralign = eh_frame_alignment };
+        sections[5] = .{ .class = .eh_frame, .bytes = self.eh_frame.bytes, .size = self.eh_frame.bytes.len, .addralign = eh_frame_alignment };
         sections[6] = .{ .class = .bss, .bytes = &.{}, .size = self.zero_fill_size, .addralign = 16 };
         // Section start addresses in the object's one address space, which
         // a local relocation's field holds an address in.
@@ -880,7 +879,7 @@ pub const MachOWriter = struct {
             debug_addr_base,
             debug_addr_base + self.debug.line.len,
             debug_addr_base + self.debug.line.len + self.debug.abbrev.len,
-            eh_frame_addr,
+            ehFrameAddr(self.text.len, self.rodata.len, self.debug.line.len, self.debug.abbrev.len, self.debug.info.len),
             zero_fill_addr,
         };
         for (sections, section_addrs) |*section, addr| section.addr = addr;
@@ -992,9 +991,10 @@ pub const MachOWriter = struct {
         // The references between debug sections, which the encoded object
         // leaves unrelocated, as `UnitImage` derives them from its bytes.
         try UnitImage.addMachODebugOffsetRelocs(arena, sections, @intCast(num_syms), &relocs);
-        var eh_pointers: std.ArrayList(UnitImage.EhPointer) = .empty;
-        try UnitImage.addMachOImplicitEhPointers(arena, sections, @intCast(num_syms), &eh_pointers);
-        try UnitImage.normalizeEhFrames(arena, sections, eh_pointers.items, &relocs);
+        // The call frame information, which the dev backend encodes in the
+        // form unit images hold; its addresses name the text section.
+        std.debug.assert(self.eh_frame.sites.len == 0 or self.eh_frame.addresses == .pcrel_sdata4); // a unit image's object is encoded in the form unit images hold
+        try UnitImage.addNormalizedEhFrame(arena, sections, 5, @intCast(num_syms), self.eh_frame.sites, &relocs);
         return .{ .sections = sections, .symbols = symbols, .relocs = relocs.items, .text_section = 0, .static_data_section = 1, .x86_64 = x86_64 };
     }
 

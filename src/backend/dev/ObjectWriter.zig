@@ -191,7 +191,7 @@ const EncodedEhFrame = struct {
     }
 
     fn section(self: *const EncodedEhFrame) object.EhFrame {
-        return .{ .bytes = self.encoder.out.items, .sites = self.sites.items };
+        return .{ .bytes = self.encoder.out.items, .sites = self.sites.items, .addresses = self.encoder.addresses };
     }
 };
 
@@ -281,7 +281,14 @@ fn emitIndexed(
             macho.setRodata(rodata);
             macho.setZeroFill(zero_fill_size);
             if (debug) |d| macho.debug = d;
-            var eh = try EncodedEhFrame.init(allocator, ehIsa(isa), .pcrel_absptr, unwind);
+            // An object for a linker gets the 8-byte addresses ld64.lld
+            // reads; a unit image's records are taken as they are, in the
+            // one form unit images hold (`UnitImage.addNormalizedEhFrame`).
+            const addresses: object.eh_frame.FdeAddresses = switch (emit) {
+                .bytes => .pcrel_absptr,
+                .image_object => .pcrel_sdata4,
+            };
+            var eh = try EncodedEhFrame.init(allocator, ehIsa(isa), addresses, unwind);
             defer eh.deinit(allocator);
             macho.eh_frame = eh.section();
 

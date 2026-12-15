@@ -77,9 +77,12 @@ pub const ImageRecords = struct {
         // until the CIEs are laid out.
         var kept: std.ArrayList(Kept) = .empty;
         errdefer kept.deinit(gpa);
-        // The CIEs kept FDEs use, by offset in `bytes`; an image has a few.
+        try kept.ensureTotalCapacity(gpa, fde_sites.len + 1);
+        // The CIEs kept FDEs use, by offset in `bytes`; an image has a few,
+        // and an FDE mostly uses the previous one's.
         var used_cies: std.ArrayList(u32) = .empty;
         defer used_cies.deinit(gpa);
+        var last_cie_in: ?u32 = null;
         var site_at: u32 = 0;
         var at: u32 = 0;
         while (at < bytes.len) {
@@ -94,7 +97,10 @@ pub const ImageRecords = struct {
                 std.debug.assert(site.offset == at + eh_frame.fde_pc_begin_offset and site.target_region == @backingInt(UnitImage.Region.block)); // an image's FDEs name only its own code
                 if (atoms_reached[site.target]) {
                     const cie_in = at + 4 - cie_pointer;
-                    if (std.mem.findScalar(u32, used_cies.items, cie_in) == null) try used_cies.append(gpa, cie_in);
+                    if (last_cie_in != cie_in) {
+                        if (std.mem.findScalar(u32, used_cies.items, cie_in) == null) try used_cies.append(gpa, cie_in);
+                        last_cie_in = cie_in;
+                    }
                     try kept.append(gpa, .{ .in = at, .out = 0, .size = size, .fde = .{ .cie_out = cie_in, .site = site_at } });
                 }
                 site_at += 1;
@@ -109,12 +115,16 @@ pub const ImageRecords = struct {
         var count: usize = 0;
         var fde_count: u32 = 0;
         var out: u32 = 0;
+        var last_cie: struct { in: u32, out: u32 } = .{ .in = std.math.maxInt(u32), .out = 0 };
         for (kept.items) |record| {
             var placed = record;
             placed.out = out;
             if (placed.fde) |*fde| {
-                const cie = std.mem.findScalar(u32, used_cies.items, fde.cie_out).?; // every kept FDE's CIE was recorded above
-                fde.cie_out = cie_outs[cie];
+                if (fde.cie_out != last_cie.in) {
+                    const cie = std.mem.findScalar(u32, used_cies.items, fde.cie_out).?; // every kept FDE's CIE was recorded above
+                    last_cie = .{ .in = fde.cie_out, .out = cie_outs[cie] };
+                }
+                fde.cie_out = last_cie.out;
                 fde_count += 1;
             } else {
                 const cie = std.mem.findScalar(u32, used_cies.items, record.in) orelse continue;
@@ -182,16 +192,17 @@ const DW_EH_PE_datarel: u8 = 0x30;
 pub const terminator = [4]u8{ 0, 0, 0, 0 };
 
 /// The length of the records of `bytes`, a linked call frame information
-/// section: up to its terminator, or all of it when it has none.
-pub fn recordsEnd(bytes: []const u8) usize {
-    var it: eh_frame.Iterator = .{ .bytes = bytes };
-    var end: usize = 0;
-    while (true) {
-        const next = it.next() catch unreachable; // the prelink admitted only host records that parse
-        const record = next orelse break;
-        end = record.offset + record.size;
+/// section: up to its terminator, or all of it when it has none. Null when
+/// a record's length runs past the section or is 64-bit DWARF's escape.
+pub fn recordsEnd(bytes: []const u8) ?usize {
+    var at: usize = 0;
+    while (at + 4 <= bytes.len) {
+        const length = std.mem.readInt(u32, bytes[at..][0..4], .little);
+        if (length == 0) return at;
+        if (length == 0xffff_ffff or length > bytes.len - at - 4) return null;
+        at += 4 + length;
     }
-    return end;
+    return if (at == bytes.len) at else null;
 }
 
 /// The size of an `.eh_frame_hdr` indexing `fde_count` FDEs.
@@ -209,26 +220,46 @@ pub const HostFde = extern struct {
     record: u64,
 };
 
-/// The FDEs of `bytes`, a host's call frame information at
-/// `section_address`, by code address.
-pub fn hostIndex(gpa: Allocator, bytes: []const u8, section_address: u64) (eh_frame.ReadError || Allocator.Error)![]HostFde {
-    var fdes: std.ArrayList(HostFde) = .empty;
-    errdefer fdes.deinit(gpa);
-    var it: eh_frame.Iterator = .{ .bytes = bytes };
-    while (try it.next()) |record| {
-        const fde = switch (record.kind) {
-            .cie => continue,
-            .fde => |fde| fde,
-        };
-        try fdes.append(gpa, .{ .code = try eh_frame.pointerTarget(bytes, section_address, fde.pc_begin), .record = record.offset });
+/// What every link of a host needs of its call frame records, found in
+/// one walk over them: the pointers a move rewrites and the FDEs by code
+/// address.
+pub const HostRecords = struct {
+    moves: []eh_frame.MovedField,
+    index: []HostFde,
+
+    pub fn deinit(self: *HostRecords, gpa: Allocator) void {
+        gpa.free(self.moves);
+        gpa.free(self.index);
+        self.* = undefined;
     }
-    std.sort.pdq(HostFde, fdes.items, {}, struct {
-        fn lessThan(_: void, a: HostFde, b: HostFde) bool {
-            return a.code < b.code;
+
+    /// Read `bytes`, a host's call frame records at `section_address`.
+    pub fn read(gpa: Allocator, bytes: []const u8, section_address: u64) (eh_frame.ReadError || Allocator.Error)!HostRecords {
+        var moves: std.ArrayList(eh_frame.MovedField) = .empty;
+        errdefer moves.deinit(gpa);
+        var fdes: std.ArrayList(HostFde) = .empty;
+        errdefer fdes.deinit(gpa);
+        var it: eh_frame.Iterator = .{ .bytes = bytes };
+        while (try it.next()) |record| {
+            switch (record.kind) {
+                .cie => |cie| if (cie.personality) |ptr| try eh_frame.appendMovedField(gpa, &moves, ptr),
+                .fde => |fde| {
+                    try eh_frame.appendMovedField(gpa, &moves, fde.pc_begin);
+                    if (fde.lsda) |ptr| try eh_frame.appendMovedField(gpa, &moves, ptr);
+                    try fdes.append(gpa, .{ .code = try eh_frame.pointerTarget(bytes, section_address, fde.pc_begin), .record = record.offset });
+                },
+            }
         }
-    }.lessThan);
-    return fdes.toOwnedSlice(gpa);
-}
+        std.sort.pdq(HostFde, fdes.items, {}, struct {
+            fn lessThan(_: void, a: HostFde, b: HostFde) bool {
+                return a.code < b.code;
+            }
+        }.lessThan);
+        const owned_moves = try moves.toOwnedSlice(gpa);
+        errdefer gpa.free(owned_moves);
+        return .{ .moves = owned_moves, .index = try fdes.toOwnedSlice(gpa) };
+    }
+};
 
 /// Why an `.eh_frame_hdr` cannot index a section.
 pub const HeaderError = error{

@@ -1060,33 +1060,16 @@ pub fn relocateSection(bytes: []u8, from: u64, to: u64) ReadError!void {
 }
 
 /// A PC-relative pointer of an `.eh_frame` section, which a move of the
-/// section rewrites (`movedFields`, `moveFields`).
+/// section rewrites (`appendMovedField`, `moveFields`).
 pub const MovedField = extern struct {
     offset: u32,
     /// 2, 4 or 8 bytes.
     width: u32,
 };
 
-/// The PC-relative pointers of `bytes`, an `.eh_frame` section, in order:
-/// what `relocateSection` rewrites, found once so that every later move of
-/// the same records is `moveFields`.
-pub fn movedFields(gpa: Allocator, bytes: []const u8) (ReadError || Allocator.Error)![]MovedField {
-    var fields: std.ArrayList(MovedField) = .empty;
-    errdefer fields.deinit(gpa);
-    var it: Iterator = .{ .bytes = bytes };
-    while (try it.next()) |record| {
-        switch (record.kind) {
-            .cie => |cie| if (cie.personality) |ptr| try appendMovedField(gpa, &fields, ptr),
-            .fde => |fde| {
-                try appendMovedField(gpa, &fields, fde.pc_begin);
-                if (fde.lsda) |ptr| try appendMovedField(gpa, &fields, ptr);
-            },
-        }
-    }
-    return fields.toOwnedSlice(gpa);
-}
-
-fn appendMovedField(gpa: Allocator, fields: *std.ArrayList(MovedField), ptr: Pointer) (ReadError || Allocator.Error)!void {
+/// Append `ptr` to `fields` when a move of its section rewrites it: when it
+/// is PC-relative.
+pub fn appendMovedField(gpa: Allocator, fields: *std.ArrayList(MovedField), ptr: Pointer) (ReadError || Allocator.Error)!void {
     switch (ptr.encoding & 0x70) {
         0 => return,
         DW_EH_PE_pcrel => {},
@@ -1113,7 +1096,7 @@ pub fn moveFields(bytes: []u8, fields: []const MovedField, from: u64, to: u64) b
                 const narrow = std.math.cast(i16, @as(i64, std.mem.readInt(i16, at[0..2], .little)) - delta) orelse return false;
                 std.mem.writeInt(i16, at[0..2], narrow, .little);
             },
-            else => unreachable, // `movedFields` records only 2, 4 and 8 byte pointers
+            else => unreachable, // `appendMovedField` records only 2, 4 and 8 byte pointers
         }
     }
     return true;

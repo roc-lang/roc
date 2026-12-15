@@ -1909,6 +1909,37 @@ pub const EhPointer = struct {
 /// pointer fields, say it names. Every object reader and writer passes its
 /// call frame information through here, so an image holds the same bytes
 /// whichever way its object arrived.
+/// An FDE's address field in `.eh_frame` records the dev backend encoded,
+/// and the offset in the text section of the code it describes.
+pub const EhFrameSite = struct {
+    field_offset: u32,
+    text_offset: u32,
+};
+
+/// Take section `section_index`, `.eh_frame` records the dev backend
+/// encoded in the one form unit images hold (`eh_frame.normalize`), as
+/// they are but for each FDE's address, which becomes a PC-relative
+/// relocation against `text_symbol` at its site, its field zero as
+/// `normalize` leaves it. Debug builds check that normalizing the records
+/// would change nothing.
+pub fn addNormalizedEhFrame(arena: Allocator, sections: []Section, section_index: u32, text_symbol: u32, sites: []const EhFrameSite, relocs: *std.ArrayList(Reloc)) Allocator.Error!void {
+    const section = &sections[section_index];
+    const bytes = try arena.dupe(u8, section.bytes);
+    for (sites) |site| @memset(bytes[site.field_offset..][0..4], 0);
+    section.bytes = bytes;
+    if (builtin.mode == .debug) {
+        const normalized = eh_frame.normalize(arena, section.bytes) catch |err| std.debug.panic("the dev backend's call frame information does not normalize: {s}", .{@errorName(err)});
+        std.debug.assert(std.mem.eql(u8, normalized.bytes, section.bytes));
+        std.debug.assert(normalized.addresses.len == sites.len);
+        for (normalized.addresses, sites) |moved, site| std.debug.assert(moved.in == site.field_offset and moved.out == site.field_offset);
+    }
+    try relocs.ensureUnusedCapacity(arena, sites.len);
+    for (sites) |site| {
+        relocs.appendAssumeCapacity(.{ .section = section_index, .offset = site.field_offset, .kind = .pc32, .symbol = text_symbol, .addend = site.text_offset });
+    }
+    section.addralign = eh_frame.record_align;
+}
+
 pub fn normalizeEhFrames(arena: Allocator, sections: []Section, pointers: []const EhPointer, relocs: *std.ArrayList(Reloc)) BuildError!void {
     var by_field: std.AutoHashMapUnmanaged(struct { u32, u64 }, EhPointer) = .empty;
     for (pointers) |pointer| {

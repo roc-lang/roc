@@ -785,12 +785,10 @@ pub const ElfWriter = struct {
             }
         }
         std.debug.assert(at == relocs.len);
-        // The call frame information, as `UnitImage` reads it from
-        // `.rela.eh_frame`.
-        const pointers = try arena.alloc(UnitImage.EhPointer, self.eh_frame.sites.len);
-        for (self.eh_frame.sites, pointers) |site, *pointer| pointer.* = .{ .section = 14, .offset = site.field_offset, .symbol = text_section_symbol, .addend = site.text_offset };
+        // The call frame information, which the dev backend encodes in the
+        // form unit images hold.
         var all_relocs: std.ArrayList(UnitImage.Reloc) = .fromOwnedSlice(relocs);
-        try UnitImage.normalizeEhFrames(arena, sections, pointers, &all_relocs);
+        try UnitImage.addNormalizedEhFrame(arena, sections, 14, text_section_symbol, self.eh_frame.sites, &all_relocs);
         return .{ .sections = sections, .symbols = symbols, .relocs = all_relocs.items, .text_section = 1, .static_data_section = 2, .x86_64 = self.arch == .x86_64 };
     }
 
