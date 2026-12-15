@@ -35354,10 +35354,17 @@ whatever object it came from (`eh_frame.normalize`):
   site into the image's block, naming the atom that holds the FDE's code;
 - a Mach-O object's compact unwind entries become FDEs too.
 
+The dev backend encodes the records of a unit image's object in that form
+directly (`UnitImage.addNormalizedEhFrame`), so only objects read from bytes
+are normalized. The FDE sites end the image's sites, and the image's header
+counts them.
+
 Its fields are relative to themselves, so an x86_64 patch site in the region
 takes no instruction-length bias. A link of unit images
 (`cli/eh_frame_link.zig`) keeps the FDEs of the atoms it places and the CIEs
-they use, packs them, and fills their sites like any other. The support
+they use, and packs them. It fills each kept FDE's address as it copies the
+record, and learns there each FDE's code address and place, which is all an
+index of the FDEs needs, so no link reads back records it wrote. The support
 image keeps the frames of the Zig-compiled support objects the same way.
 
 An ELF fast dev link writes the host's `.eh_frame` records, moved to their
@@ -35366,7 +35373,9 @@ It then writes an `.eh_frame_hdr` holding the binary-search table over all
 of their FDEs, and points `PT_GNU_EH_FRAME` at it, which is how unwinders
 find frames in an executable binary. The prelink records where the host's
 `.eh_frame`, `.eh_frame_hdr` and `PT_GNU_EH_FRAME` are, so the patch link
-repoints them.
+repoints them. It also records the length of the host's records, their
+PC-relative pointers and the host's FDEs sorted by code address, so a link
+moves the host's records and indexes them without reading them.
 
 On macOS the unwinder finds frames only through the executable binary's
 `__TEXT,__unwind_info` and `__TEXT,__eh_frame`. A fast dev link places the
@@ -35375,7 +35384,8 @@ prelinks the host fixes the size of `__TEXT`. So the prelink reserves a
 file-backed room in `__TEXT` (`__roc_unwind`), which the linker places
 just before the host's `__unwind_info` and `__eh_frame`. The patch link writes
 the following into the room:
-- the host's `__eh_frame` records, moved;
+- the host's `__eh_frame` records, moved, which the host record holds
+  already moved, as every link moves them to the room's start;
 - every placed image's kept records;
 - a rebuilt `__unwind_info` (`cli/macho/UnwindInfo.zig`), which keeps the
   host's pages with their offsets moved, and adds pages of its own that
