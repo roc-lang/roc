@@ -16,9 +16,8 @@
 //! app's code lies after the host's, so the host's sentinel becomes the
 //! start of a page that says the code from there to the app's first
 //! function has no unwind information, as the sentinel said before. Each
-//! app function's encoding names its FDE in `__eh_frame` (`dwarf_mode`), or
-//! is 0 for an FDE beyond the 24 bits an encoding holds, which leaves the
-//! unwinder to search `__eh_frame` for it.
+//! app function's encoding names its FDE in `__eh_frame` (`dwarfMode`),
+//! within the 24 bits an encoding holds.
 const std = @import("std");
 
 const header_size = 28;

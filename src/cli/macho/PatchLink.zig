@@ -285,9 +285,13 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
             std.debug.assert(site.target_region == @backingInt(UnitImage.Region.block));
             const start = places[index].block + @as(u64, @intCast(site.addend));
             const fde_offset = places[index].eh_frame - room.addr + field - eh_frame.fde_pc_begin_offset;
+            // The unwinder reads an entry of encoding 0 as code without
+            // unwind information, and searches `__eh_frame` only for code
+            // the table has no entry for.
+            if (fde_offset > UnwindInfo.max_fde_offset) return error.ProgramTooLarge;
             unwind_entries[entry_count] = .{
                 .function = @intCast(start - host_text.vmaddr),
-                .encoding = if (fde_offset <= UnwindInfo.max_fde_offset) UnwindInfo.dwarfMode(arm64) | @as(u32, @intCast(fde_offset)) else 0,
+                .encoding = UnwindInfo.dwarfMode(arm64) | @as(u32, @intCast(fde_offset)),
             };
             entry_count += 1;
             app_end = @max(app_end, start + std.mem.readInt(u32, view.ehFrame()[site.offset + 4 ..][0..4], .little));
@@ -641,7 +645,9 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     writeSectionHeader(mapped, tables.unwind_info.header_offset, null, room.addr + unwind_info_offset, unwind_info_size, room.offset + unwind_info_offset);
     if (tables.eh_frame) |section| {
         writeSectionHeader(mapped, section.header_offset, null, room.addr, eh_frame_size, room.offset);
+        // The room's size is a multiple of 8 (`HostPrelink.hostUnwindNeed`).
         const left = std.mem.alignForward(u64, room_used, 8);
+        std.debug.assert(left <= room.size);
         writeSectionHeader(mapped, room.header_offset, null, room.addr + left, room.size - left, room.offset + left);
     } else if (eh_frame_size != 0) {
         writeSectionHeader(mapped, room.header_offset, "__eh_frame", room.addr, eh_frame_size, room.offset);

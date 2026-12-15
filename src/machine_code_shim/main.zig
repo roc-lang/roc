@@ -88,9 +88,11 @@ const DevProgram = struct {
 const RuntimeState = struct {
     shm: SharedMemoryAllocator,
     program: *DevProgram,
-    /// Loaded generations that are no longer the active entrypoint target. The
-    /// compiler parent reclaims shared-memory bytes after the descriptor refcount
-    /// reaches zero; the shim only frees these small process-local descriptors.
+    /// Loaded generations that are no longer the active entrypoint target.
+    /// Each holds its loaded reference until `reclaimRetiredProgramsLocked`
+    /// deregisters it. The compiler parent reclaims shared-memory bytes after
+    /// the descriptor refcount reaches zero; the shim only frees these small
+    /// process-local descriptors.
     retired_programs: std.ArrayList(*DevProgram),
     control: ?*hot_reload.Control,
 };
@@ -841,20 +843,6 @@ fn acquireDevProgramRef(program: *DevProgram) void {
     }
 }
 
-fn releaseDevProgramRefLocked(state: *RuntimeState, program: *DevProgram) void {
-    if (program.descriptor) |descriptor| {
-        hot_reload.releaseDescriptor(descriptor);
-    } else if (program.descriptor_offset != hot_reload.invalid_descriptor_offset) {
-        invariant("machine-code shim invariant violated: hot reload program has no descriptor", .{});
-    } else {
-        const previous = program.local_refs.fetchSub(1, .acq_rel);
-        if (builtin.mode == .debug and previous == 0) {
-            invariant("machine-code shim invariant violated: released unreferenced dev program", .{});
-        }
-    }
-    reclaimRetiredProgramsLocked(state);
-}
-
 fn releaseDevProgramRef(program: *DevProgram) void {
     runtime_state_mutex.lockUncancelable(shimIo());
     defer runtime_state_mutex.unlock(shimIo());
@@ -875,15 +863,37 @@ fn releaseDevProgramRef(program: *DevProgram) void {
     }
 }
 
+/// Destroy each retired program that only its own loaded reference still
+/// holds. Its call frames and function table are deregistered before that
+/// reference is released: once the descriptor's count reaches zero, the
+/// compiler parent may reuse the image's bytes, which the process's unwinder
+/// reads while they are registered. A retired program gains references only
+/// under the runtime mutex, which the caller holds.
 fn reclaimRetiredProgramsLocked(state: *RuntimeState) void {
     var i: usize = 0;
     while (i < state.retired_programs.items.len) {
         const program = state.retired_programs.items[i];
-        if (devProgramRefCount(program) == 0) {
+        if (devProgramRefCount(program) == 1) {
             _ = state.retired_programs.swapRemove(i);
-            destroyDevProgram(allocator(), program);
+            program.deinit();
+            releaseLoadedReference(program);
+            allocator().destroy(program);
         } else {
             i += 1;
+        }
+    }
+}
+
+/// Release the reference a loaded program holds on itself.
+fn releaseLoadedReference(program: *DevProgram) void {
+    if (program.descriptor) |descriptor| {
+        hot_reload.releaseDescriptor(descriptor);
+    } else if (program.descriptor_offset != hot_reload.invalid_descriptor_offset) {
+        invariant("machine-code shim invariant violated: hot reload program has no descriptor", .{});
+    } else {
+        const previous = program.local_refs.fetchSub(1, .acq_rel);
+        if (builtin.mode == .debug and previous == 0) {
+            invariant("machine-code shim invariant violated: released unreferenced dev program", .{});
         }
     }
 }
@@ -953,7 +963,7 @@ fn refreshRuntimeProgramIfNeeded(state: *RuntimeState) void {
         const old_program = state.program;
         state.program = next_program;
         state.retired_programs.appendAssumeCapacity(old_program);
-        releaseDevProgramRefLocked(state, old_program);
+        reclaimRetiredProgramsLocked(state);
         hot_reload.acknowledge(control, retained_image.generation, .accepted);
         return;
     }

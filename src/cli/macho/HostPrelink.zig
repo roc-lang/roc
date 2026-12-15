@@ -59,6 +59,10 @@ const tramp_section = "__roc_tramp";
 /// The room in `__TEXT` a patch link writes the executable's unwind tables
 /// into (`PatchLink.zig`).
 pub const unwind_section = "__roc_unwind";
+/// The code section that anchors the host's `__unwind_info` (`linkObject`).
+const unwind_anchor_section = "__roc_unw_anchor";
+const unwind_anchor_size = 4;
+const compact_unwind_entry_size = 32;
 
 /// The unwind room holds the host's own tables (`hostUnwindNeed`) and an
 /// app part of a size class: 64 KiB times a power of 4. A host's key names
@@ -89,8 +93,10 @@ pub fn unwindClass(app_need: u64) ?UnwindClass {
 
 /// The room a linked host needs for its own unwind tables, at most, in a
 /// patch link: its `__eh_frame` records, 4-aligned, and its part of the
-/// rebuilt `__unwind_info` (`UnwindInfo.hostSize`). It does not depend on
-/// the room's size, which `linkObject` places after the host's code.
+/// rebuilt `__unwind_info` (`UnwindInfo.hostSize`), rounded to the room's
+/// 8-byte alignment, which a patch link's leftover room header keeps. It
+/// does not depend on the room's size, which `linkObject` places after the
+/// host's code.
 pub fn hostUnwindNeed(exe: []const u8) FinishError!u64 {
     var parsed: Executable.Parsed = undefined;
     const image = parsed.parse(exe) catch return error.UnexpectedHostLayout;
@@ -101,7 +107,7 @@ pub fn hostUnwindNeed(exe: []const u8) FinishError!u64 {
         var it: eh_frame.Iterator = .{ .bytes = exe[section.offset..][0..@intCast(section.size)] };
         while (it.next() catch return error.UnexpectedHostLayout) |record| records_end = record.offset + record.size;
     }
-    return std.mem.alignForward(u64, records_end, 4) + UnwindInfo.hostSize(host_unwind);
+    return std.mem.alignForward(u64, std.mem.alignForward(u64, records_end, 4) + UnwindInfo.hostSize(host_unwind), 8);
 }
 
 /// The generated object of a host link, for arm64 or x86_64. `provides` and
@@ -118,7 +124,7 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
     const text_prov_size: u64 = procedures * procedure_window;
     const tramp_size: u64 = keep.len * trampoline_size;
     const SectionSpec = struct { segname: []const u8, sectname: []const u8, size: u64, flags: u32, @"align": u32 };
-    var specs: [4]SectionSpec = undefined;
+    var specs: [6]SectionSpec = undefined;
     var section_count: usize = 0;
     // Section ordinals the symbols refer to, 1-based; 0 when absent.
     var text_prov_ordinal: u8 = 0;
@@ -144,6 +150,16 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
     // reference.
     specs[section_count] = .{ .segname = "__TEXT", .sectname = unwind_section, .size = unwind_reserve, .flags = macho.S_ATTR_NO_DEAD_STRIP, .@"align" = 3 };
     section_count += 1;
+    // A trap with a compact unwind entry that says it has no frame to
+    // unwind: the linker writes `__unwind_info` only for an executable with
+    // such an entry, and a patch link rebuilds the host's table, so the
+    // host has one whatever its own objects carry.
+    specs[section_count] = .{ .segname = "__TEXT", .sectname = unwind_anchor_section, .size = unwind_anchor_size, .flags = code_flags, .@"align" = 2 };
+    section_count += 1;
+    const anchor_ordinal: u8 = @intCast(section_count);
+    specs[section_count] = .{ .segname = "__LD", .sectname = "__compact_unwind", .size = compact_unwind_entry_size, .flags = macho.S_ATTR_DEBUG, .@"align" = 3 };
+    section_count += 1;
+    const compact_unwind_ordinal: u8 = @intCast(section_count);
     const sections = specs[0..section_count];
 
     const header_size: usize = 32;
@@ -154,7 +170,7 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
     const commands_size = segment_size + symtab_size + dysymtab_size + build_version_size;
     const contents_offset = header_size + commands_size;
     // Sections contiguous in one address space, each 16-aligned.
-    var addrs: [4]u64 = undefined;
+    var addrs: [6]u64 = undefined;
     var total: u64 = 0;
     for (sections, 0..) |section, index| {
         total = std.mem.alignForward(u64, total, window_align);
@@ -163,9 +179,12 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
     }
     const contents_size: usize = @intCast(total);
     const reloc_offset = contents_offset + contents_size;
-    const reloc_size = keep.len * 8;
+    // The trampolines' relocations, then the compact unwind entry's.
+    const compact_unwind_reloc_offset = reloc_offset + keep.len * 8;
+    const reloc_size = keep.len * 8 + 8;
     const symtab_offset = std.mem.alignForward(usize, reloc_offset + reloc_size, 8);
-    const symbol_count = provides.len + keep.len;
+    // The anchor's local symbol, the provides, the kept names.
+    const symbol_count = 1 + provides.len + keep.len;
     const strtab_offset = symtab_offset + symbol_count * 16;
 
     var out: std.ArrayList(u8) = .empty;
@@ -199,9 +218,13 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
         std.mem.writeInt(u64, entry[40..48], section.size, .little);
         std.mem.writeInt(u32, entry[48..52], @intCast(contents_offset + addrs[index]), .little);
         std.mem.writeInt(u32, entry[52..56], section.@"align", .little);
-        const is_tramp = index + 1 == tramp_ordinal;
-        std.mem.writeInt(u32, entry[56..60], if (is_tramp) @intCast(reloc_offset) else 0, .little);
-        std.mem.writeInt(u32, entry[60..64], if (is_tramp) @intCast(keep.len) else 0, .little);
+        if (index + 1 == tramp_ordinal) {
+            std.mem.writeInt(u32, entry[56..60], @intCast(reloc_offset), .little);
+            std.mem.writeInt(u32, entry[60..64], @intCast(keep.len), .little);
+        } else if (index + 1 == compact_unwind_ordinal) {
+            std.mem.writeInt(u32, entry[56..60], @intCast(compact_unwind_reloc_offset), .little);
+            std.mem.writeInt(u32, entry[60..64], 1, .little);
+        }
         std.mem.writeInt(u32, entry[64..68], section.flags, .little);
         at += 80;
     }
@@ -215,9 +238,11 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
     at += symtab_size;
     std.mem.writeInt(u32, bytes[at..][0..4], @backingInt(macho.LC.DYSYMTAB), .little);
     std.mem.writeInt(u32, bytes[at + 4 ..][0..4], dysymtab_size, .little);
-    // ilocalsym 0, nlocalsym 0; iextdefsym 0, nextdefsym; iundefsym, nundefsym.
+    // ilocalsym 0, nlocalsym 1; iextdefsym 1, nextdefsym; iundefsym, nundefsym.
+    std.mem.writeInt(u32, bytes[at + 12 ..][0..4], 1, .little);
+    std.mem.writeInt(u32, bytes[at + 16 ..][0..4], 1, .little);
     std.mem.writeInt(u32, bytes[at + 20 ..][0..4], @intCast(provides.len), .little);
-    std.mem.writeInt(u32, bytes[at + 24 ..][0..4], @intCast(provides.len), .little);
+    std.mem.writeInt(u32, bytes[at + 24 ..][0..4], @intCast(1 + provides.len), .little);
     std.mem.writeInt(u32, bytes[at + 28 ..][0..4], @intCast(keep.len), .little);
     at += dysymtab_size;
     std.mem.writeInt(u32, bytes[at..][0..4], @backingInt(macho.LC.BUILD_VERSION), .little);
@@ -253,7 +278,7 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
             }
             const reloc = bytes[reloc_offset + index * 8 ..][0..8];
             std.mem.writeInt(u32, reloc[0..4], @intCast(index * trampoline_size + field_offset), .little);
-            const symbolnum: u32 = @intCast(provides.len + index);
+            const symbolnum: u32 = @intCast(1 + provides.len + index);
             // Pc-relative, 4 bytes, external; `ARM64_RELOC_BRANCH26` and
             // `X86_64_RELOC_BRANCH` share the type number.
             const info: u32 = symbolnum | (1 << 24) | (2 << 25) | (1 << 27) | (@as(u32, reloc_branch) << 28);
@@ -261,15 +286,43 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
         }
     }
 
-    // Symbols: the provides as defined externals, then the kept names as
-    // undefined ones; names with the Mach-O underscore.
+    // The anchor traps, and its compact unwind entry gives its address
+    // through an unsigned 8-byte relocation to its symbol, its length, and
+    // encoding 0.
+    {
+        const start: usize = @intCast(contents_offset + addrs[anchor_ordinal - 1]);
+        if (arm64) {
+            std.mem.writeInt(u32, bytes[start..][0..4], brk_instruction, .little);
+        } else {
+            @memset(bytes[start..][0..unwind_anchor_size], int3_instruction);
+        }
+        const entry: usize = @intCast(contents_offset + addrs[compact_unwind_ordinal - 1]);
+        std.mem.writeInt(u32, bytes[entry + 8 ..][0..4], unwind_anchor_size, .little);
+        const reloc = bytes[compact_unwind_reloc_offset..][0..8];
+        std.mem.writeInt(u32, reloc[0..4], 0, .little);
+        // Symbol 0, not PC-relative, 8 bytes, external; `ARM64_RELOC_UNSIGNED`
+        // and `X86_64_RELOC_UNSIGNED` are type 0.
+        std.mem.writeInt(u32, reloc[4..8], (3 << 25) | (1 << 27), .little);
+    }
+
+    // Symbols: the anchor as a local, the provides as defined externals,
+    // then the kept names as undefined ones; names with the Mach-O
+    // underscore.
     var strtab: std.ArrayList(u8) = .empty;
     defer strtab.deinit(allocator);
     try strtab.appendSlice(allocator, " \x00");
+    {
+        const entry = bytes[symtab_offset..][0..16];
+        std.mem.writeInt(u32, entry[0..4], @intCast(strtab.items.len), .little);
+        try strtab.appendSlice(allocator, "_roc__unwind_anchor\x00");
+        entry[4] = macho.N_SECT;
+        entry[5] = anchor_ordinal;
+        std.mem.writeInt(u64, entry[8..16], addrs[anchor_ordinal - 1], .little);
+    }
     var procedure_index: u64 = 0;
     var data_offset: u64 = 0;
     for (provides, 0..) |provide, index| {
-        const entry = bytes[symtab_offset + index * 16 ..][0..16];
+        const entry = bytes[symtab_offset + (1 + index) * 16 ..][0..16];
         std.mem.writeInt(u32, entry[0..4], @intCast(strtab.items.len), .little);
         try strtab.append(allocator, '_');
         try strtab.appendSlice(allocator, provide.name);
@@ -289,7 +342,7 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
         }
     }
     for (keep, 0..) |name, index| {
-        const entry = bytes[symtab_offset + (provides.len + index) * 16 ..][0..16];
+        const entry = bytes[symtab_offset + (1 + provides.len + index) * 16 ..][0..16];
         std.mem.writeInt(u32, entry[0..4], @intCast(strtab.items.len), .little);
         try strtab.append(allocator, '_');
         try strtab.appendSlice(allocator, name);
