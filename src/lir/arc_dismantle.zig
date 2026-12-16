@@ -3242,7 +3242,7 @@ const ParamEmissionPlaces = struct {
             }
         }
         if (self.rc_local[@backingInt(local)] and self.result.take_bindings[@backingInt(local)]) return true;
-        return std.mem.indexOfScalar(LIR.LocalId, self.carriers, local) != null;
+        return std.mem.findScalar(LIR.LocalId, self.carriers, local) != null;
     }
 
     /// The leader of `local`'s ownership place in the emission, by the rule
