@@ -14927,14 +14927,16 @@ const ProgramProcedureUsage = struct {
         for (self.referenced_list.items) |target| self.referenced.unset(@backingInt(target));
         self.referenced_list.clearRetainingCapacity();
         self.lost.clearRetainingCapacity();
-        if (suspects.items.len != 0) try self.unreachUnreferenced(program, suspects.items);
+        if (suspects.items.len != 0) try self.unreachUnreferenced(program, caller, suspects.items);
     }
 
     /// Unreach every function among `suspects`, and among the functions they
     /// reach, that no seed reaches any more. A function stays reached when it
-    /// is a seed, when a reached function outside that set references it, or
-    /// when a function that stays reached references it.
-    fn unreachUnreferenced(self: *ProgramProcedureUsage, program: *const Ast.Program, suspects: []const Ast.FnId) Allocator.Error!void {
+    /// is a seed or `caller`, when a reached function outside that set
+    /// references it, or when a function that stays reached references it.
+    /// The search does not enter the bodies of seeds or `caller`: they stay
+    /// reached, so each function they use has a use from outside the set.
+    fn unreachUnreferenced(self: *ProgramProcedureUsage, program: *const Ast.Program, caller: Ast.FnId, suspects: []const Ast.FnId) Allocator.Error!void {
         const allocator = self.allocator;
         self.scope.clearRetainingCapacity();
         for (suspects) |suspect| {
@@ -14944,15 +14946,21 @@ const ProgramProcedureUsage = struct {
         }
         var next: usize = 0;
         while (next < self.scope.items.len) : (next += 1) {
-            try self.forEachUse(program, self.scope.items[next], enterScope, {});
+            const fn_id = self.scope.items[next];
+            if (fn_id == caller or self.seeds.isSet(@backingInt(fn_id))) continue;
+            try self.forEachUse(program, fn_id, enterScope, {});
         }
 
         var live_pending: std.ArrayList(Ast.FnId) = .empty;
         defer live_pending.deinit(allocator);
         for (self.scope.items) |fn_id| {
             const index = @backingInt(fn_id);
+            if (fn_id == caller or self.seeds.isSet(index)) {
+                self.live.set(index);
+                continue;
+            }
             const all = self.fn_uses[index].external_calls + self.fn_uses[index].value_refs;
-            if (self.seeds.isSet(index) or all > self.scope_uses[index]) {
+            if (all > self.scope_uses[index]) {
                 self.live.set(index);
                 try live_pending.append(allocator, fn_id);
             }
@@ -20428,6 +20436,7 @@ test "issue 13499: localizing single-use tail-recursive workers does linear work
     const medium = try localizationAllocatedBytesForTest(16);
     const large = try localizationAllocatedBytesForTest(32);
     try std.testing.expect(medium > small);
+    try std.testing.expect(large > medium);
     if ((large - medium) * 2 > (medium - small) * 5) {
         std.debug.print("localization bytes: 8 workers={d} 16 workers={d} 32 workers={d}\n", .{ small, medium, large });
         return error.TestUnexpectedResult;

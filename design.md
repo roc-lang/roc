@@ -12585,8 +12585,11 @@ rewrite-legality result. Exact function uses are kept in one program-wide
 inventory, `ProgramProcedureUsage`, counted once. Worker localization keeps it
 exact as it moves each worker's body into its caller: it removes the uses of
 the worker's body, adds the uses of the moved copy, and unreaches exactly the
-functions no root reaches any more, so localizing K workers walks only the
-bodies that move rather than the whole program K times. Debug builds check the
+functions no root reaches any more. Localizing K workers therefore walks the
+bodies that move rather than the whole program K times. Only when a moved copy
+drops a reference the worker's body made does it also search the functions
+reachable from the dropped ones, stopping at seeds and at the caller, which
+stay reached. Debug builds check the
 kept inventory against a fresh count once localization finishes. A worker's
 tail-self-call summary is taken from its body when the worker is considered,
 after every earlier localization. A source-relative early
