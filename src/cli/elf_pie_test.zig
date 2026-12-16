@@ -106,10 +106,12 @@ test "ELF PIE prelink and patch relocate host app and provided pointers at start
             const linked = try tmp.dir.readFileAlloc(io, "linked_host", a, .unlimited);
             const record = try host_prelink.finish(std.testing.allocator, linked, &provides, &keep, kind, if (kind.positionIndependent()) &layouts else &.{});
             defer std.testing.allocator.free(record);
-            // Old records cannot be admitted under the new relocation policy.
-            std.mem.writeInt(u32, record[4..8], host_prelink.format_version - 1, .little);
-            try std.testing.expectError(error.InvalidRecord, host_prelink.View.init(record));
-            std.mem.writeInt(u32, record[4..8], host_prelink.format_version, .little);
+            // Debug builds reject a record of another format version.
+            if (@import("base").checks_cache_contents) {
+                std.mem.writeInt(u32, record[4..8], host_prelink.format_version - 1, .little);
+                try std.testing.expectError(error.InvalidRecord, host_prelink.View.init(record));
+                std.mem.writeInt(u32, record[4..8], host_prelink.format_version, .little);
+            }
             const host = try host_prelink.View.init(record);
             try std.testing.expectEqual(kind == .shared, host.shared());
             try std.testing.expectEqual(kind.positionIndependent(), host.positionIndependent());
