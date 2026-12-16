@@ -2,9 +2,10 @@
 //!
 //! The innermost of a deep nest of closures calls a local procedure that
 //! captures several values, so each of those values must be captured by every
-//! closure the nest wraps around that call. Publishing those runtime captures
-//! must pass each needed value up the nest once, not sweep every closure
-//! again for each level the values climb.
+//! closure the nest wraps around that call. No closure of the nest names the
+//! closure nested in it, so only nesting carries those values outward.
+//! Publishing those runtime captures must pass each needed value up the nest
+//! once, not sweep every closure again for each level the values climb.
 
 const std = @import("std");
 const roc_target = @import("roc_target");
@@ -19,7 +20,8 @@ fn setupFailed(err: anytype) error{TestUnexpectedResult} {
 }
 
 /// A type module whose `run` nests `depth` closures around a call of a
-/// local procedure that captures `value_count` values.
+/// local procedure that captures `value_count` values. Each closure returns
+/// its argument and leaves the closure nested in it unused.
 fn nest(allocator: std.mem.Allocator, depth: usize) std.mem.Allocator.Error![]u8 {
     var source: std.ArrayList(u8) = .empty;
     errdefer source.deinit(allocator);
@@ -28,18 +30,14 @@ fn nest(allocator: std.mem.Allocator, depth: usize) std.mem.Allocator.Error![]u8
     try source.appendSlice(allocator, "        g = |x| \"");
     for (0..value_count) |i| try source.print(allocator, "${{v{d}}}", .{i});
     try source.appendSlice(allocator, "${x}\"\n");
-    for (1..depth + 1) |level| try source.print(allocator, "        f{d} = |a{d}| {{\n", .{ level, level });
-    try source.print(allocator, "        g(a{d})\n", .{depth});
-    var level = depth;
+    try source.appendSlice(allocator, "        f1 = |a1| {\n");
+    for (2..depth) |level| try source.print(allocator, "        _f{d} = |a{d}| {{\n", .{ level, level });
+    try source.print(allocator, "        _f{d} = |a{d}| g(a{d})\n", .{ depth, depth, depth });
+    var level = depth - 1;
     while (level > 0) : (level -= 1) {
-        try source.appendSlice(allocator, "        }\n");
-        if (level > 1) {
-            try source.print(allocator, "        f{d}(a{d})\n", .{ level, level - 1 });
-        } else {
-            try source.appendSlice(allocator, "        f1(s)\n");
-        }
+        try source.print(allocator, "        a{d}\n        }}\n", .{level});
     }
-    try source.appendSlice(allocator, "    }\n}\n");
+    try source.appendSlice(allocator, "        f1(s)\n    }\n}\n");
     return source.toOwnedSlice(allocator);
 }
 
@@ -77,11 +75,11 @@ test "issue 13523: runtime captures climb a deep closure nest once" {
     var small: u64 = std.math.maxInt(u64);
     var large: u64 = std.math.maxInt(u64);
     for (0..3) |_| {
-        small = @min(small, try nestedProcSitesNs(25));
-        large = @min(large, try nestedProcSitesNs(200));
+        small = @min(small, try nestedProcSitesNs(100));
+        large = @min(large, try nestedProcSitesNs(800));
     }
     if (large > small * 20) {
-        std.debug.print("publishing nested procedure sites took {d}us at depth 25 and {d}us at depth 200\n", .{ small / 1000, large / 1000 });
+        std.debug.print("publishing nested procedure sites took {d}us at depth 100 and {d}us at depth 800\n", .{ small / 1000, large / 1000 });
         return error.RuntimeCapturePublicationGrewSuperlinearly;
     }
 }
