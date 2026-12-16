@@ -21,6 +21,7 @@ const parse = @import("parse");
 const reporting = @import("reporting");
 const eval = @import("eval");
 const lir = @import("lir");
+const shim_io = @import("shim_io");
 const GuardedList = lir.LirStore.GuardedList;
 const types = @import("types");
 const can = @import("can");
@@ -63,6 +64,7 @@ const PlaygroundEvaluateTestsError = PlaygroundCompileError || lir.CheckedPipeli
 pub const std_options: std.Options = .{
     .log_level = .warn,
     .logFn = logFn,
+    .page_size_max = shim_io.page_size_max,
 };
 
 const logFn = if (builtin.target.os.tag == .freestanding)

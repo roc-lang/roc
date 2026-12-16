@@ -8,6 +8,13 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const fuzz_test = @import("fuzz_test");
+const shim_io = @import("shim_io");
+
+/// Lets a 32-bit Arm build ask the kernel its page size (see
+/// `shim_io.page_size_max`).
+pub const std_options: std.Options = .{
+    .page_size_max = shim_io.page_size_max,
+};
 
 // TODO: add a func zig_pretty_print or something to dump the test case in a pretty printed format.
 // For example, for intermediate IRs, would pretty print the input IR.

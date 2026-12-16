@@ -21,9 +21,10 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-/// Configure std library logging to suppress debug messages in production.
-/// This prevents debug logs from polluting stderr which should only contain
-/// actual program output (like Stderr.line! calls).
+const shim_io = @import("shim_io");
+/// std settings for roc: log only warnings and errors, so stderr holds only
+/// program output (like Stderr.line! calls); leave Zig's segfault handler off
+/// on Windows; and set the largest page size.
 pub const std_options: std.Options = .{
     .log_level = .warn,
     // On Windows, Zig's default segfault handler installs a vectored exception
@@ -31,6 +32,9 @@ pub const std_options: std.Options = .{
     // our handler in src/base/stack_overflow.zig. Disable it on Windows so our
     // signal-safe handler runs and we get stable exit codes (134/136/139).
     .enable_segfault_handler = builtin.os.tag != .windows and std.debug.default_enable_segfault_handler,
+    // Lets a 32-bit Arm roc ask the kernel its page size (see
+    // `shim_io.page_size_max`).
+    .page_size_max = shim_io.page_size_max,
 };
 /// Every compiler panic prints what the panicking thread was doing and the
 /// command that reproduces it (see `base.ice_context`), then the panic message

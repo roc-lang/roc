@@ -51,6 +51,8 @@ pub const std_options: std.Options = .{
     // which isn't available when the host static archive is linked into a roc-compiled
     // program. Disabling stack tracing avoids pulling that code in.
     .allow_stack_tracing = false,
+    .queryPageSize = shim_io.queryPageSize,
+    .page_size_max = shim_io.page_size_max,
 };
 
 /// Override the default panic handler to avoid secondary crashes in stack trace generation

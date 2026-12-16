@@ -62,6 +62,13 @@ const check = @import("check");
 const lir = @import("lir");
 const roc_target = @import("roc_target");
 const static_data = @import("static_data");
+const shim_io = @import("shim_io");
+
+/// Lets a 32-bit Arm runner ask the kernel its page size (see
+/// `shim_io.page_size_max`).
+pub const std_options: std.Options = .{
+    .page_size_max = shim_io.page_size_max,
+};
 
 /// When true (set via `zig build run-coverage-eval`), the runner:
 /// - Only builds/runs the interpreter backend (dev/wasm are DCE'd)

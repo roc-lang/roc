@@ -27,6 +27,14 @@ const build_options = @import("build_options");
 const compiler_identity = @import("compiler_identity");
 const RocTarget = @import("roc_target").RocTarget;
 const builtin = @import("builtin");
+const shim_io = @import("shim_io");
+
+/// Lets a 32-bit Arm build ask the kernel its page size (see
+/// `shim_io.page_size_max`).
+pub const std_options: std.Options = .{
+    .page_size_max = shim_io.page_size_max,
+};
+
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
 
