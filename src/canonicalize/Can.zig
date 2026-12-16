@@ -10570,7 +10570,6 @@ const DefiniteInitAnalyzer = struct {
             .e_empty_list,
             .e_empty_record,
             .e_zero_argument_tag,
-            .e_runtime_error,
             .e_ellipsis,
             .e_anno_only,
             .e_derived_method,
@@ -10578,6 +10577,7 @@ const DefiniteInitAnalyzer = struct {
             .e_lambda,
             .e_hosted_lambda,
             => return .{ .done = true },
+            .e_runtime_error => seqJob(null, self.can.env.store.exprView(expr_idx).e_runtime_error.get(.evaluated), null),
             .e_crash => return .{ .done = false },
             .e_break => {
                 try breaks.append(self.allocator, try state.clone(self.allocator));
@@ -11529,11 +11529,16 @@ fn scanLoopExitFacts(self: *Self, body: Expr.Idx) std.mem.Allocator.Error!LoopEx
                     .e_empty_list,
                     .e_empty_record,
                     .e_zero_argument_tag,
-                    .e_runtime_error,
                     .e_ellipsis,
                     .e_anno_only,
                     .e_derived_method,
                     => {},
+                    .e_runtime_error => {
+                        const runtime_error = self.env.store.exprView(expr_frame.idx).e_runtime_error.decode();
+                        for (self.env.store.sliceExpr(runtime_error.evaluated)) |operand| {
+                            try pending.append(stack_allocator, .{ .expr = .{ .idx = operand, .loop_depth = expr_frame.loop_depth } });
+                        }
+                    },
                 }
             },
             .stmt => |stmt_frame| {

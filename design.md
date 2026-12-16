@@ -195,6 +195,18 @@ delay added when input is quiet. A request that needs checked types runs its
 document's scheduled check first, since it answers from that build. Shutdown
 drops scheduled checks; the end of client input runs them.
 
+Every request that reads checked data (completion, hover, go-to-definition,
+references, rename, semantic tokens, document symbols) answers from one build:
+the build of the document's current text, whether or not that build reported
+errors. The server retains that one build and no other, so no answer mixes
+types from an earlier text with offsets from the current one. A request about
+a document whose text the retained build does not match builds that text
+first. Completion after a value's dot reads the receiver's checked type from
+the node at the cursor (`cir_queries.findAccessReceiverTypeVar`): the receiver
+operand of an unfinished access, or the receiver of a field access, method
+call or tuple access whose name is partly typed. A receiver whose type is an
+error offers no fields or methods.
+
 A message that makes the check in progress stale (an edit to, reopening of, or
 closing of the checked document, or shutdown or exit) sets the build's cancel
 request. `BuildEnv.cancel_request` is read between coordinator tasks, before
@@ -4159,6 +4171,13 @@ Recovery may use parser-local heuristics because parsing and error reporting are
 the only compiler stages allowed to do so. Recovery must still output explicit
 malformed AST nodes and diagnostics; later stages must not recover missing
 syntax on their own.
+
+An access with nothing after its dot (`value.`, `f(x).`, `Mod.f(x).`) is
+reported where it is parsed and committed as an `incomplete_access` node that
+keeps its receiver, rather than as a malformed node in the receiver's place.
+The receiver is complete syntax, so every later stage sees it: it is
+canonicalized and checked like any other expression, and source tools read its
+checked type.
 
 The expression kernel in `src/canonicalize` turns every AST expression into a
 CIR expression. A malformed AST expression becomes a runtime-error expression
@@ -9973,6 +9992,15 @@ containing such a runtime error therefore depends on everything its
 `evaluated` operands read: post-solve pruning walks them like any other
 children, so a root whose operand calls a local procedure that needs its
 declaration context is not kept.
+
+Canonicalization produces the same node for an access with nothing after its
+dot: a runtime error carrying `expr_syntax_error` whose one `evaluated`
+operand is the access's receiver. The checker checks those operands in order
+as discarded values (`resumeRuntimeErrorCheck`), then retires the node and
+records its operand sequence exactly as it does for a call it retires, so the
+sweep truncates the sequence at an erroneous receiver by the rule above. Such
+a node is its own source expression: the sweep rewrites its operands in place,
+and `getSourceExpr` answers the node itself.
 
 A rejected static dispatch retires its owner by the same rule
 (`replaceRejectedOperationWithRuntimeError`). An owner that dispatches on its
