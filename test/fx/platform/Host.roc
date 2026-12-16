@@ -76,4 +76,9 @@ Host :: {
     ## list argument and releases exactly one ownership unit of it, elements
     ## included, before returning.
     sum_str_bytes! : List(Str) => U64
+
+    ## Walk the stack from the host with call frame information alone, never
+    ## frame pointers, through the Roc code that called it, and report whether
+    ## the walk reached the host's call into Roc.
+    unwind_check! : () => Str
 }
