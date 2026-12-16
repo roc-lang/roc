@@ -25961,10 +25961,24 @@ instance). A lambda held once on each side compares directly; otherwise each
 candidate pairing is a trial, compared to completion under the assumptions
 already made, and a failed trial takes back everything it assumed. Any other
 difference fails the whole comparison, so equality is exact: the assumed
-pairs are a bisimulation. To avoid comparing every distinct callback passed
-to a method with every earlier one, discovery indexes occurrences by their
-scheme nodes' outer constructors and distinct lambda symbols. Those must
-agree for equal occurrences; a matching index key never establishes equality.
+pairs are a bisimulation. So that no occurrence is compared with every
+earlier instance, discovery first keys each occurrence by its scheme nodes'
+outer constructors and distinct lambda symbols, which equal occurrences share.
+An occurrence whose key no earlier one has is an instance of its own. The
+instances of one key are sorted into a decision tree by where they differ.
+When an occurrence equals none of the instances at a leaf, discovery walks it
+and the leaf's first instance in step, as the comparison does, to the nearest
+pair of parts that differ locally, entering a lambda's members only where
+each side holds that lambda once. The path to that pair splits the leaf: an
+occurrence reads a label along the path (what each part on it holds apart
+from its children, with a run of one lambda's members read as the set of
+what they read), and equal occurrences read equal labels, so an occurrence is
+compared only with the instances under its own label, and an occurrence
+whose label is new there is a new instance without comparison. Instances no
+path tells apart stay at one leaf and are compared in turn. Neither the key
+nor a label decides equality: the comparison does. Labels are read with
+explicit frame storage, and test builds check every group's instances against
+comparing each occurrence with every earlier instance of its key.
 While one group's occurrences are classified, comparisons reuse each other's
 proofs. A pair of types an earlier successful comparison related is equal,
 so a later comparison skips it. A failed trial's members are unequal whatever

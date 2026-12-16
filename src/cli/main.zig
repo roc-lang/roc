@@ -7465,7 +7465,7 @@ fn resolveUrlBundle(ctx: *CliCtx, url: []const u8) (CliError || error{OutOfMemor
         // the hash-named directory never exists half-written. Other processes
         // read this cache while we fill it, and a directory under the hash is
         // their only signal that the bundle is complete.
-        const staging_dir_path = try compile.package_resolution.packageStagingDirPath(ctx.io.std_io, ctx.arena, package_dir_path);
+        const staging_dir_path = try compile.package_resolution.cacheStagingPath(ctx.io.std_io, ctx.arena, package_dir_path);
         std.Io.Dir.cwd().createDir(ctx.io.std_io, staging_dir_path, .default_dir) catch |make_err| {
             return ctx.fail(.{ .directory_create_failed = .{
                 .path = staging_dir_path,
@@ -7527,9 +7527,10 @@ fn urlDefaultOutputBasename(url: []const u8) ?[]const u8 {
     var it = std.mem.splitBackwardsScalar(u8, parsed.url_id.prefix(url), '/');
     while (it.next()) |segment| {
         if (segment.len == 0) continue;
-        // The host segment can carry a port; a colon is not a usable filename
-        // on Windows, so fall back to the module name instead.
-        if (std.mem.findScalar(u8, segment, ':') != null) return null;
+        // The output is created in the working directory under this name, so
+        // anything but a plain, visible file name (a host segment carrying a
+        // port, a backslash, `..`, a dotfile) falls back to the module name.
+        if (!unbundle.isPortableFileName(segment) or segment[0] == '.') return null;
         return segment;
     }
     return null;
@@ -7541,6 +7542,15 @@ test "urlDefaultOutputBasename derives the package segment" {
     // A bare host:port segment is not a usable filename on Windows.
     try std.testing.expect(urlDefaultOutputBasename("http://127.0.0.1:8642/AQmoxbAY7eQfXMbi9XUxBvBGZcxZCs1tdNeFriRRkwSc.tar.zst") == null);
     try std.testing.expect(urlDefaultOutputBasename("not a url") == null);
+}
+
+// The derived output basename is joined onto the current directory, so it must
+// be a single plain filename: no backslash (a path separator on Windows) and no
+// leading dot (`..`-style traversal or a hidden dotfile). Unsafe segments fall
+// back to the module name, signalled by `null`.
+test "urlDefaultOutputBasename rejects backslashes and leading dots" {
+    try std.testing.expectEqual(@as(?[]const u8, null), urlDefaultOutputBasename("https://example.com/..\\..\\evil/AQmoxbAY7eQfXMbi9XUxBvBGZcxZCs1tdNeFriRRkwSc.tar.zst"));
+    try std.testing.expectEqual(@as(?[]const u8, null), urlDefaultOutputBasename("https://example.com/.bashrc/AQmoxbAY7eQfXMbi9XUxBvBGZcxZCs1tdNeFriRRkwSc.tar.zst"));
 }
 
 /// A staging directory older than this cannot belong to a live install and
@@ -7838,6 +7848,7 @@ fn formatPathValidationReason(reason: unbundle.PathValidationReason) []const u8 
 fn discoverAndAddBundleInputs(
     ctx: *CliCtx,
     abs_entry: []const u8,
+    bundle_root: []const u8,
     source_paths: *std.ArrayList([]const u8),
     stderr: anytype,
 ) CliMainError!void {
@@ -7905,6 +7916,23 @@ fn discoverAndAddBundleInputs(
                         env.fileDependencyRelativePath(dep),
                     });
                     if (bundled_set.contains(dep_path)) continue;
+                    // The bundle stores the file under its logical path but
+                    // packs the bytes found where that path really leads, so
+                    // a symlink must not lead out of the bundle root.
+                    const real_path = std.Io.Dir.cwd().realPathFileAlloc(ctx.io.std_io, dep_path, ctx.arena) catch |err| {
+                        try stderr.print("Error: Could not resolve file '{s}': {}\n", .{ dep_path, err });
+                        return error.InvalidPath;
+                    };
+                    _ = bundleArchivePath(ctx.arena, bundle_root, real_path) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.InvalidPath => {
+                            try stderr.print(
+                                "Error: Cannot bundle '{s}' because it is outside the entry point directory '{s}'.\n",
+                                .{ real_path, bundle_root },
+                            );
+                            return error.InvalidPath;
+                        },
+                    };
                     try source_paths.append(ctx.arena, dep_path);
                     try bundled_set.put(dep_path, {});
                 }
@@ -8047,7 +8075,7 @@ pub fn rocBundle(ctx: *CliCtx, args: cli_args.BundleArgs) CliMainError!void {
 
     // Discover transitive modules and their recorded file imports, including
     // modules exposed by a `package [...]` header, and add their source paths.
-    try discoverAndAddBundleInputs(ctx, entry_source_path, &source_paths, stderr);
+    try discoverAndAddBundleInputs(ctx, entry_source_path, bundle_root_path, &source_paths, stderr);
 
     var entries = std.ArrayList(bundle.Entry).empty;
     defer entries.deinit(ctx.arena);
@@ -8291,7 +8319,7 @@ fn rocUnbundle(ctx: *CliCtx, args: cli_args.UnbundleArgs) CliMainError!void {
         // Extract into a staging directory and rename it into place only once
         // the archive's hash has been verified, so a rejected archive leaves
         // nothing behind under the name its hash claims.
-        const staging_dir_path = try compile.package_resolution.packageStagingDirPath(ctx.io.std_io, ctx.arena, dir_name);
+        const staging_dir_path = try compile.package_resolution.cacheStagingPath(ctx.io.std_io, ctx.arena, dir_name);
         var staging_dir = try cwd.createDirPathOpen(ctx.io.std_io, staging_dir_path, .{});
         var staging_dir_open = true;
         var published = false;
@@ -22269,7 +22297,7 @@ fn extractBundleForBump(ctx: *CliCtx, archive_path: []const u8) CliMainError![]c
         return ctx.fail(.{ .directory_create_failed = .{ .path = cache_dir_path, .err = make_err } });
     };
     compile.package_resolution.sweepStalePackageCacheEntries(ctx.coreCtx(), ctx.arena, cache_dir_path);
-    const staging_dir_path = try compile.package_resolution.packageStagingDirPath(ctx.io.std_io, ctx.arena, package_dir_path);
+    const staging_dir_path = try compile.package_resolution.cacheStagingPath(ctx.io.std_io, ctx.arena, package_dir_path);
     var staging_dir = std.Io.Dir.cwd().createDirPathOpen(ctx.io.std_io, staging_dir_path, .{}) catch |make_err| {
         return ctx.fail(.{ .directory_create_failed = .{ .path = staging_dir_path, .err = make_err } });
     };
