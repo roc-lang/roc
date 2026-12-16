@@ -61,11 +61,10 @@ jobs:
       - name: Replay the fuzz corpus
         run: zig build run-test-fuzz-corpus
 
-  # Links every fuzz executable as roc-compiler-fuzz's scheduled job builds
-  # them (ReleaseSafe, system AFL++, the gnu target). PR CI links only the
-  # cheap targets (ci_manager.yml `fuzz-link-check`); the rest each compile
-  # the whole compiler, so they are linked here, one target per build to bound
-  # peak memory. Nothing waits on this job.
+  # Links every fuzz executable with system AFL++ and the GNU target.
+  # PR CI links only the cheap targets (ci_manager.yml `fuzz-link-check`).
+  # The other targets compile the whole compiler, so link them one at a time
+  # here to bound peak memory. Nothing waits on this job.
   fuzz-link:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
