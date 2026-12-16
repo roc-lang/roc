@@ -3346,9 +3346,12 @@ fn edgeIsLastUse(
 /// The pieces of a whole move's early-released mask whose slots the
 /// receiving callee position takes in its owned emission. A callee of the
 /// component being solved publishes its slots with the component, so only
-/// a final callee's are known.
+/// a final callee's are known. The container and the parameter share one
+/// ownership structure (a dynamic product's layout can differ from the
+/// concrete one passed to it), so their slots correspond one to one.
 fn wholeMoveFeedsTakes(
     store: *const LirStore,
+    layouts: *const layout_mod.Store,
     benefit_slots: *const std.AutoHashMapUnmanaged(u32, []const SlotRange),
     component_of_proc: []const u32,
     component: usize,
@@ -3363,8 +3366,10 @@ fn wholeMoveFeedsTakes(
     if (component_of_proc[@backingInt(call.proc)] == component) return 0;
     const slots = benefit_slots.get(@intCast(@backingInt(call.proc) * arc_sig.tracked_param_count + site.position)) orelse return 0;
     const params = store.getLocalSpan(store.getProcSpecImmediate(call.proc).args);
-    if (store.getLocal(GuardedList.at(params, site.position)).layout_idx != store.getLocal(container).layout_idx) {
-        dismantleInvariant("ARC dismantle whole move passed a container to a parameter of another layout");
+    const param_fields = ProductFields.of(store, layouts, GuardedList.at(params, site.position)) orelse
+        dismantleInvariant("ARC dismantle whole move passed a container to a parameter that is no product");
+    if (param_fields.slotCount() != ProductFields.of(store, layouts, container).?.slotCount()) {
+        dismantleInvariant("ARC dismantle whole move passed a container to a parameter of another ownership structure");
     }
     var mask: u64 = 0;
     for (pieces, 0..) |piece, index| {
@@ -5432,7 +5437,7 @@ pub fn compute(
                 // that slot's only unit.
                 var feeding_move_mask: u64 = 0;
                 for (whole_move_sites.items) |site| {
-                    feeding_move_mask |= wholeMoveFeedsTakes(store, &param_benefit_slots, component_of_proc, component, local, pieces.items, site);
+                    feeding_move_mask |= wholeMoveFeedsTakes(store, layouts, &param_benefit_slots, component_of_proc, component, local, pieces.items, site);
                 }
                 // A container nothing takes from dismantles for its whole
                 // moves alone only when it holds its unit in every emission
