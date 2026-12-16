@@ -49,8 +49,9 @@ expect match find(nums, 3) {
 	Err(_) => count == 2
 }
 
-# The same name written twice is shown twice; functions are not shown.
-expect nums.map(|x| x + count).len() == count + count
+# The same name written twice is shown twice. A function is not shown, and
+# nothing inside one is.
+expect nums.map(|x| x + count).len() == nums.len() + nums.len()
 
 # A value too long for the line is cut short.
 expect nums.map(|x| x + 1000000000000).concat(nums.map(|x| x + 2000000000000)).concat(nums.map(|x| x + 3000000000000)).len() == 1
