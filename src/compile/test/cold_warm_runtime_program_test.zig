@@ -1087,7 +1087,7 @@ test "issue 13609: a lambda a constant holds keeps its source name whether evalu
         });
         for ([_][]const u8{ cold_names.items, warm_names.items }) |names| {
             for ([_][]const u8{ "make_adder.lambda@4:23\n", "Pt.f.lambda@6:36\n" }) |expected| {
-                if (std.mem.indexOf(u8, names, expected) == null) {
+                if (std.mem.find(u8, names, expected) == null) {
                     std.debug.print("{s}: no procedure named {s}procedure debug names:\n{s}", .{ @tagName(strategy), expected, names });
                     return error.TestUnexpectedResult;
                 }
