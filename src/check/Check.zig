@@ -44965,7 +44965,13 @@ fn settledCauseSources(
     scratch.clearRetainingCapacity();
     const store = &self.cir.store;
     switch (store.exprKind(expr_idx)) {
-        .e_block => try scratch.append(self.gpa, store.exprView(expr_idx).e_block.get(.final_expr)),
+        // A capture block of a diagrammed `expect` stands for the expression
+        // it binds, so it is erroneous the way that expression is, not as a
+        // use of the name it binds the expression to.
+        .e_block => try scratch.append(self.gpa, if (self.cir.blockIsExpectValueCapture(expr_idx))
+            store.getStatement(store.statementAt(store.exprView(expr_idx).e_block.get(.stmts), 0)).s_decl.expr
+        else
+            store.exprView(expr_idx).e_block.get(.final_expr)),
         .e_tuple => try scratch.appendSlice(self.gpa, store.sliceExpr(store.exprView(expr_idx).e_tuple.get(.elems))),
         .e_tag => try scratch.appendSlice(self.gpa, store.sliceExpr(store.exprView(expr_idx).e_tag.get(.args))),
         .e_nominal => try scratch.append(self.gpa, store.exprView(expr_idx).e_nominal.get(.backing_expr)),
