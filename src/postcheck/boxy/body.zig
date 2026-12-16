@@ -4709,10 +4709,9 @@ pub const Builder = struct {
         if (conversion_root) |root| return try self.restoreConversionRoot(root, at, .numeral, plan);
         if (plan) |plan_id| return try self.lowerPlannedLiteral(at.node(), .numeral, plan_id, try self.literalType(at));
         const ty = try self.literalType(at);
-        // A numeral at a non-builtin type with no conversion plan is one
-        // whose conversion checking rejected and reported: the checked
-        // module records no plan for it, and reaching it is a checked error.
-        if (self.program.store.get(ty) != .primitive) return try self.rejectedLiteralValue(ty);
+        // Checking retires every numeral whose conversion it rejected, so a
+        // numeral with no conversion plan is at a builtin number type.
+        if (self.program.store.get(ty) != .primitive) invariant("a numeral with no conversion plan is not at a builtin type");
         try self.pushValue(try self.builtinNumeral(literal, ty));
     }
 
@@ -4727,7 +4726,9 @@ pub const Builder = struct {
             .primitive => |primitive| primitive == .str,
             .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => false,
         };
-        if (!is_str) return try self.rejectedLiteralValue(ty);
+        // Checking retires every quote whose conversion it rejected, so a
+        // quote with no conversion plan is at `Str`.
+        if (!is_str) invariant("a quote with no conversion plan is not at Str");
         try self.pushValue(try self.textLiteral(literal));
     }
 
@@ -4746,14 +4747,6 @@ pub const Builder = struct {
         defer bytes.deinit(self.allocator);
         try self.bodies().appendText(self.allocator, text, &bytes);
         return try self.strLiteral(bytes.items);
-    }
-
-    /// A literal whose conversion checking rejected: the crash a
-    /// specialized program reaches there.
-    fn rejectedLiteralValue(self: *Builder, ty: TypeId) Allocator.Error!void {
-        const literal = try self.store.insertString("runtime error");
-        try self.emitTerminal(.{ .crash = .{ .msg = .{ .literal = literal }, .checked_error = true } });
-        try self.pushValue(try self.localOf(ty, .frame));
     }
 
     /// A literal whose conversion plan has no stored root value: converted

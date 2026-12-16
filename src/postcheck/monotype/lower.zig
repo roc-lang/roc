@@ -39793,20 +39793,10 @@ const BodyContext = struct {
             },
             .str => |segments| {
                 const expr_node = try self.lowerExprTypeNode(expr_id);
-                // A string literal whose node the surrounding context already
-                // pinned to a different primitive is a reported
-                // literal-conversion mismatch; like a numeral that cannot fit
-                // its target, it lowers to the conversion's failure mapping
-                // instead of a value the target cannot hold. Checking reports
-                // every such literal, so this is reachable only while running
-                // a program with reported errors.
+                // Checking retires every string literal whose conversion it
+                // rejected, so a builtin string literal is at `Str`.
                 switch ((try self.graph.content(expr_node))) {
-                    .primitive => |primitive| if (primitive != .str) {
-                        return self.exprInnerDone(task, try self.addExprWithTypeCell(
-                            DraftTypeCell.fromGraphNode(expr_node),
-                            .{ .crash = try self.addStringLiteral("invalid string literal") },
-                        ));
-                    },
+                    .primitive => |primitive| if (primitive != .str) Common.invariant("a builtin string literal is at a primitive other than Str"),
                     .redirect, .leaf, .unresolved, .list, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => {},
                 }
                 try self.graph.unify(expr_node, try self.graph.importMono(try self.primitiveType(.str)));
