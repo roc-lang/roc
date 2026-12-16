@@ -9999,8 +9999,9 @@ operand is the access's receiver. The checker checks those operands in order
 as discarded values (`resumeRuntimeErrorCheck`), then retires the node and
 records its operand sequence exactly as it does for a call it retires, so the
 sweep truncates the sequence at an erroneous receiver by the rule above. Such
-a node is its own source expression: the sweep rewrites its operands in place,
-and `getSourceExpr` answers the node itself.
+a node is source structure, so the sweep keeps it as written in
+`replaced_source_nodes` like any other node it replaces, and `getSourceExpr`
+still answers the receiver when the swept sequence ends before it.
 
 A rejected static dispatch retires its owner by the same rule
 (`replaceRejectedOperationWithRuntimeError`). An owner that dispatches on its
