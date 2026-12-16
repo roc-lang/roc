@@ -58564,6 +58564,18 @@ inline fn processDeferredDispatchEntryRelations(
     // scheme's. One entry can carry relations several schemes created.
     const active_scheme_root_before = self.active_scheme_root;
     defer self.active_scheme_root = active_scheme_root_before;
+    // Nor does any expression the drain's caller is checking own them: no
+    // source expression is checked while a relation resolves, so the
+    // requirements its resolution makes concrete inherit the relation's own
+    // failure expression (`passOnDeferredEntryFailureExpr`).
+    const instantiation_source_before = self.instantiation_source_expr;
+    const discarded_binding_rhs_before = self.discarded_binding_rhs_expr;
+    self.instantiation_source_expr = null;
+    self.discarded_binding_rhs_expr = null;
+    defer {
+        self.instantiation_source_expr = instantiation_source_before;
+        self.discarded_binding_rhs_expr = discarded_binding_rhs_before;
+    }
     const retained_top = self.scratch_deferred_static_dispatch_constraints.top();
     const scheme_owned_codecs_top = self.scratch_scheme_owned_codec_fns.items.len;
     defer self.scratch_scheme_owned_codec_fns.shrinkRetainingCapacity(scheme_owned_codecs_top);
