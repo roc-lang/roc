@@ -303,6 +303,8 @@ pub const WorkStats = struct {
     definition_walks: usize = 0,
     definition_statement_visits: usize = 0,
     variant_lookups: usize = 0,
+    /// Statements the procedure graph counted entering or leaving.
+    graph_statement_visits: usize = 0,
     fusions: usize = 0,
 };
 
@@ -386,9 +388,13 @@ fn runProcWithStats(
     // so both stay on the allocators their owners gave them.
     var iteration = collections.SingleThreadArena.init(allocator);
     defer iteration.deinit();
+    var graph: LazyProcGraph = .{ .store = store, .body = body, .stats = stats, .allocator = allocator };
+    defer graph.deinit();
+    var changes = std.ArrayList(ProcGraph.Change).empty;
+    defer changes.deinit(allocator);
     var first_round = true;
     while (true) {
-        var discovery = try Discovery.init(store, layouts, proc, body, if (first_round) null else &mutated, stats, allocator, analysis);
+        var discovery = try Discovery.init(store, layouts, proc, body, if (first_round) null else &mutated, &graph, stats, allocator, analysis);
         defer discovery.deinit();
         mutated.clearRetainingCapacity();
         var rewrote = false;
@@ -401,20 +407,25 @@ fn runProcWithStats(
                 indexed = true;
             }
             const first_new_stmt = store.cfStmtCount();
-            try mutated.put(candidate.join_stmt, {});
+            changes.clearRetainingCapacity();
+            try changes.append(allocator, .{ .stmt = candidate.join_stmt, .old = store.getCFStmt(candidate.join_stmt) });
+            if (!candidate.shared_wrappers) {
+                for (candidate.wrappers.items) |wrapper| try changes.append(allocator, .{ .stmt = wrapper, .old = store.getCFStmt(wrapper) });
+                for (candidate.builds.items) |build| try changes.append(allocator, .{ .stmt = build.stmt, .old = store.getCFStmt(build.stmt) });
+            }
+            for (changes.items) |change| try mutated.put(change.stmt, {});
             if (candidate.shared_wrappers) {
                 // Cloning changes binder and statement identities. The walk
                 // returns to the join and discovers its fusion plan from that
                 // committed graph, never reusing old facts.
-                try cloneSharedConsumer(store, join_params, &candidate, &new_locals, iteration_allocator);
+                try cloneSharedConsumer(store, join_params, &candidate, &new_locals, try graph.get(), iteration_allocator);
             } else {
                 const fused_id = store.getCFStmtImmediate(candidate.join_stmt).join.id;
-                for (candidate.wrappers.items) |wrapper| try mutated.put(wrapper, {});
-                for (candidate.builds.items) |build| try mutated.put(build.stmt, {});
-                try applyCandidate(store, layouts, join_params, &candidate, &new_locals, stats, iteration_allocator);
+                try applyCandidate(store, layouts, join_params, &candidate, &new_locals, try graph.get(), stats, iteration_allocator);
                 stats.fusions += 1;
                 try debugCheckJumpScopes(store, proc, fused_id, iteration_allocator);
             }
+            try graph.update(changes.items, iteration_allocator);
             rewrote = true;
             try discovery.rewrote(&candidate, first_new_stmt);
         }
@@ -539,6 +550,168 @@ const NewLocals = struct {
     }
 };
 
+/// The procedure's reachable statements, each with its structural
+/// predecessors, and the operand reads they make. A rewrite reports the
+/// statements it changed in place with their old contents, and the graph
+/// follows it in time proportional to the statements that enter or leave the
+/// procedure. Structural successors form a DAG, so a statement leaves exactly
+/// when its last predecessor does.
+const ProcGraph = struct {
+    store: *const LirStore,
+    body: LIR.CFStmtId,
+    allocator: Allocator,
+    stats: *WorkStats,
+    /// Every reachable statement, mapped to its predecessors, one entry per
+    /// edge. The body has none.
+    preds: collections.DenseMap(LIR.CFStmtId, std.ArrayList(LIR.CFStmtId)),
+    /// Operand reads of every local by the reachable statements.
+    reads: body_clone.ReadCounts,
+    edges: std.ArrayList(Edge) = .empty,
+    successors: std.ArrayList(LIR.CFStmtId) = .empty,
+
+    const Edge = struct { from: LIR.CFStmtId, to: LIR.CFStmtId };
+
+    /// A statement a rewrite replaced in place, and what it held before.
+    const Change = struct { stmt: LIR.CFStmtId, old: LIR.CFStmt };
+
+    fn init(store: *const LirStore, body: LIR.CFStmtId, stats: *WorkStats, allocator: Allocator) ResourceError!ProcGraph {
+        var self: ProcGraph = .{
+            .store = store,
+            .body = body,
+            .allocator = allocator,
+            .stats = stats,
+            .preds = collections.DenseMap(LIR.CFStmtId, std.ArrayList(LIR.CFStmtId)).init(allocator),
+            .reads = .{ .counts = collections.DenseMap(LIR.LocalId, u32).init(allocator) },
+        };
+        errdefer self.deinit();
+        try self.preds.put(body, .empty);
+        try self.enter(body);
+        try self.linkPending();
+        return self;
+    }
+
+    fn deinit(self: *ProcGraph) void {
+        self.successors.deinit(self.allocator);
+        self.edges.deinit(self.allocator);
+        self.reads.deinit();
+        var lists = self.preds.valueIterator();
+        while (lists.next()) |list| list.deinit(self.allocator);
+        self.preds.deinit();
+    }
+
+    /// The structural predecessors of a reachable statement.
+    fn predecessors(self: *const ProcGraph, stmt: LIR.CFStmtId) []const LIR.CFStmtId {
+        return self.preds.getPtrConst(stmt).?.items;
+    }
+
+    /// Follow a rewrite that replaced each change's statement in place.
+    /// Every statement the rewrite created is reachable only through them.
+    fn update(self: *ProcGraph, changes: []const Change) ResourceError!void {
+        // New edges go in first, so a statement both the old and the new
+        // contents reach never leaves.
+        for (changes) |change| {
+            const stmt = self.store.getCFStmt(change.stmt);
+            try body_clone.addStmtReads(self.store, &self.reads, stmt);
+            body_clone.removeStmtReads(self.store, &self.reads, change.old);
+            self.successors.clearRetainingCapacity();
+            try body_clone.appendStmtSuccessors(self.store, &self.successors, stmt, self.allocator);
+            for (self.successors.items) |next| try self.edges.append(self.allocator, .{ .from = change.stmt, .to = next });
+        }
+        try self.linkPending();
+        for (changes) |change| {
+            self.successors.clearRetainingCapacity();
+            try body_clone.appendStmtSuccessors(self.store, &self.successors, change.old, self.allocator);
+            for (self.successors.items) |next| try self.edges.append(self.allocator, .{ .from = change.stmt, .to = next });
+        }
+        try self.unlinkPending();
+    }
+
+    /// Count a statement that just became reachable, and queue its edges.
+    fn enter(self: *ProcGraph, stmt_id: LIR.CFStmtId) ResourceError!void {
+        self.stats.graph_statement_visits += 1;
+        const stmt = self.store.getCFStmt(stmt_id);
+        try body_clone.addStmtReads(self.store, &self.reads, stmt);
+        self.successors.clearRetainingCapacity();
+        try body_clone.appendStmtSuccessors(self.store, &self.successors, stmt, self.allocator);
+        for (self.successors.items) |next| try self.edges.append(self.allocator, .{ .from = stmt_id, .to = next });
+    }
+
+    fn linkPending(self: *ProcGraph) ResourceError!void {
+        while (self.edges.pop()) |edge| {
+            const entry = try self.preds.getOrPut(edge.to);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            try entry.value_ptr.append(self.allocator, edge.from);
+            if (!entry.found_existing) try self.enter(edge.to);
+        }
+    }
+
+    fn unlinkPending(self: *ProcGraph) ResourceError!void {
+        while (self.edges.pop()) |edge| {
+            const list = self.preds.getPtr(edge.to).?;
+            const index = std.mem.indexOfScalar(LIR.CFStmtId, list.items, edge.from).?;
+            _ = list.swapRemove(index);
+            if (list.items.len != 0 or edge.to == self.body) continue;
+            list.deinit(self.allocator);
+            _ = self.preds.remove(edge.to);
+            self.stats.graph_statement_visits += 1;
+            const stmt = self.store.getCFStmt(edge.to);
+            body_clone.removeStmtReads(self.store, &self.reads, stmt);
+            self.successors.clearRetainingCapacity();
+            try body_clone.appendStmtSuccessors(self.store, &self.successors, stmt, self.allocator);
+            for (self.successors.items) |next| try self.edges.append(self.allocator, .{ .from = edge.to, .to = next });
+        }
+    }
+
+    /// Debug-only invariant: the graph matches a fresh walk of the procedure.
+    fn debugCheck(self: *const ProcGraph, scratch: Allocator) ResourceError!void {
+        if (builtin.mode != .debug) return;
+        var stats: WorkStats = .{};
+        var fresh = try ProcGraph.init(self.store, self.body, &stats, scratch);
+        defer fresh.deinit();
+        std.debug.assert(fresh.preds.count() == self.preds.count());
+        var entries = fresh.preds.constIterator();
+        while (entries.next()) |entry| {
+            const mine = self.preds.getPtrConst(entry.key_ptr.*).?.items;
+            std.debug.assert(mine.len == entry.value_ptr.items.len);
+            for (entry.value_ptr.items) |pred| {
+                std.debug.assert(std.mem.count(LIR.CFStmtId, mine, &.{pred}) == std.mem.count(LIR.CFStmtId, entry.value_ptr.items, &.{pred}));
+            }
+        }
+        var counts = fresh.reads.counts.constIterator();
+        while (counts.next()) |entry| std.debug.assert(self.reads.get(entry.key_ptr.*) == entry.value_ptr.*);
+        var mine = self.reads.counts.constIterator();
+        while (mine.next()) |entry| std.debug.assert(fresh.reads.get(entry.key_ptr.*) == entry.value_ptr.*);
+    }
+};
+
+/// The procedure graph, built the first time a candidate needs it. Most
+/// procedures have none.
+const LazyProcGraph = struct {
+    store: *const LirStore,
+    body: LIR.CFStmtId,
+    stats: *WorkStats,
+    allocator: Allocator,
+    graph: ?ProcGraph = null,
+
+    fn deinit(self: *LazyProcGraph) void {
+        if (self.graph) |*graph| graph.deinit();
+    }
+
+    fn get(self: *LazyProcGraph) ResourceError!*ProcGraph {
+        if (self.graph == null) self.graph = try ProcGraph.init(self.store, self.body, self.stats, self.allocator);
+        return &self.graph.?;
+    }
+
+    /// Follow a rewrite, when the graph exists; otherwise it is built from
+    /// the rewritten procedure when first needed. `scratch` holds the debug
+    /// check, which is given back after the rewrite.
+    fn update(self: *LazyProcGraph, changes: []const ProcGraph.Change, scratch: Allocator) ResourceError!void {
+        const graph = if (self.graph) |*graph| graph else return;
+        try graph.update(changes);
+        try graph.debugCheck(scratch);
+    }
+};
+
 /// One round's search for fusion candidates. The round walks the procedure
 /// once. A rewrite replaces the rewritten join's statement and what it
 /// reaches, so the walk returns to that statement and continues into its new
@@ -565,6 +738,7 @@ const Discovery = struct {
     /// decides whatever `stale` holds.
     first_new_stmt: usize,
     walk: body_clone.ReachableStmts,
+    graph: *LazyProcGraph,
     // Every candidate join's inventory reuses one predecessor map and
     // successor buffer.
     predecessors: collections.DenseMap(LIR.CFStmtId, u32),
@@ -576,6 +750,7 @@ const Discovery = struct {
         proc: LIR.LirProcSpecId,
         body: LIR.CFStmtId,
         mutated: ?*const collections.DenseMap(LIR.CFStmtId, void),
+        graph: *LazyProcGraph,
         stats: *WorkStats,
         allocator: Allocator,
         analysis: *body_clone.AnalysisScratch,
@@ -609,6 +784,7 @@ const Discovery = struct {
             .stale = stale,
             .first_new_stmt = store.cfStmtCount(),
             .walk = walk,
+            .graph = graph,
             .predecessors = collections.DenseMap(LIR.CFStmtId, u32).init(allocator),
             .successors = .empty,
         };
@@ -652,7 +828,6 @@ const Discovery = struct {
         const proc = self.proc;
         const stats = self.stats;
         const analysis = self.analysis;
-        const body = rewritableProcBody(store, proc).?;
         const tag_targets = &self.tag_targets;
         const predecessors = &self.predecessors;
         const successors = &self.successors;
@@ -827,7 +1002,8 @@ const Discovery = struct {
                 continue;
             };
             const complete = known_edges_cover and !shared_edge;
-            const shared_wrappers = try hasExternalWrapperEntry(store, body, join_stmt, join.body, wrappers.items, stats, allocator);
+            const shared_wrappers = wrappers.items.len != 0 and
+                try hasExternalWrapperEntry(store, try self.graph.get(), join_stmt, join.body, wrappers.items, stats, allocator);
             keep_wrappers = true;
             keep_variants = true;
             keep_branch_facts = true;
@@ -897,16 +1073,17 @@ fn scanRewrittenProc(
     }
 }
 
+/// Whether a statement outside `owner` and its consumer enters one of the
+/// consumer's wrapper joins.
 fn hasExternalWrapperEntry(
     store: *LirStore,
-    proc_body: LIR.CFStmtId,
+    graph: *const ProcGraph,
     owner: LIR.CFStmtId,
     consumer: LIR.CFStmtId,
     wrappers: []const LIR.CFStmtId,
     stats: *WorkStats,
     allocator: Allocator,
 ) ResourceError!bool {
-    if (wrappers.len == 0) return false;
     var inside = collections.DenseMap(LIR.CFStmtId, void).init(allocator);
     defer inside.deinit();
     var consumer_walk = try body_clone.ReachableStmts.initWithAllocator(store, consumer, allocator);
@@ -916,18 +1093,9 @@ fn hasExternalWrapperEntry(
         stats.inventory_statement_visits += 1;
         try inside.put(stmt, {});
     }
-    var walk = try body_clone.ReachableStmts.initWithAllocator(store, proc_body, allocator);
-    defer walk.deinit();
-    var successors = std.ArrayList(LIR.CFStmtId).empty;
-    defer successors.deinit(allocator);
-    stats.inventory_walks += 1;
-    while (try walk.next()) |stmt| {
-        stats.inventory_statement_visits += 1;
-        if (stmt == owner or inside.contains(stmt)) continue;
-        successors.clearRetainingCapacity();
-        try body_clone.appendSuccessors(store, &successors, stmt, allocator);
-        for (successors.items) |next| {
-            for (wrappers) |wrapper| if (next == wrapper) return true;
+    for (wrappers) |wrapper| {
+        for (graph.predecessors(wrapper)) |pred| {
+            if (pred != owner and !inside.contains(pred)) return true;
         }
     }
     return false;
@@ -955,13 +1123,13 @@ fn cloneSharedConsumer(
     join_params: *body_clone.JoinParamIndex,
     candidate: *const Candidate,
     new_locals: *NewLocals,
+    graph: *const ProcGraph,
     allocator: Allocator,
 ) ResourceError!void {
     const body = store.getCFStmtImmediate(candidate.join_stmt).join.body;
     var defs = try body_clone.collectReachableDefinitionsWithAllocator(store, body, allocator);
     defer defs.deinit();
-    var outside = try OutsideReads.init(store, candidate.proc, join_params, allocator);
-    defer outside.deinit();
+    const outside: OutsideReads = .{ .proc_reads = &graph.reads, .join_params = join_params };
     var body_reads = try body_clone.countReachableReadsWithAllocator(store, body, allocator);
     defer body_reads.deinit();
     var cloner = try body_clone.BodyCloner(ConsumerRewriter).initWithFreshDeclaredJoinsAndAllocator(store, .{
@@ -1215,26 +1383,8 @@ const ArmCopyPlan = struct {
 /// A procedure's reads of each local and its join parameters, which decide
 /// the binders a copy of one of its regions keeps (`keepsBinder`).
 const OutsideReads = struct {
-    proc_reads: body_clone.ReadCounts,
-    params: collections.DenseMap(LIR.LocalId, void),
-
-    fn init(store: *LirStore, proc: LIR.LirProcSpecId, join_params: *body_clone.JoinParamIndex, allocator: Allocator) ResourceError!OutsideReads {
-        var proc_reads = try body_clone.countReachableReadsWithAllocator(store, rewritableProcBody(store, proc).?, allocator);
-        errdefer proc_reads.deinit();
-        var params = collections.DenseMap(LIR.LocalId, void).init(allocator);
-        errdefer params.deinit();
-        var spans = join_params.params.valueIterator();
-        while (spans.next()) |span| {
-            const locals = store.getLocalSpan(span.*);
-            for (0..locals.len) |index| try params.put(GuardedList.at(locals, index), {});
-        }
-        return .{ .proc_reads = proc_reads, .params = params };
-    }
-
-    fn deinit(self: *OutsideReads) void {
-        self.params.deinit();
-        self.proc_reads.deinit();
-    }
+    proc_reads: *const body_clone.ReadCounts,
+    join_params: *const body_clone.JoinParamIndex,
 
     /// Whether a copy of a region keeps `local` rather than renaming it,
     /// given the region's reads: a statement outside the region reads it
@@ -1246,7 +1396,7 @@ const OutsideReads = struct {
     /// writes. The copy then defines that local itself, as the original
     /// does, and exactly one of the two runs on any path into the join.
     fn keepsBinder(self: *const OutsideReads, region_reads: *const body_clone.ReadCounts, local: LIR.LocalId) bool {
-        if (self.params.contains(local)) return false;
+        if (self.join_params.isParam(local)) return false;
         return self.proc_reads.get(local) != region_reads.get(local);
     }
 };
@@ -1393,6 +1543,7 @@ fn applyCandidate(
     join_params: *body_clone.JoinParamIndex,
     candidate: *const Candidate,
     new_locals: *NewLocals,
+    graph: *const ProcGraph,
     stats: *WorkStats,
     allocator: Allocator,
 ) ResourceError!void {
@@ -1411,8 +1562,7 @@ fn applyCandidate(
     var clone_scratch = body_clone.CloneScratch.init(allocator);
     defer clone_scratch.deinit();
     const rewrite: ArmRewrite = .{ .matched_value = candidate.matched_value, .union_locals = candidate.union_locals.items };
-    var outside = try OutsideReads.init(store, candidate.proc, join_params, allocator);
-    defer outside.deinit();
+    const outside: OutsideReads = .{ .proc_reads = &graph.reads, .join_params = join_params };
     for (candidate.variants.targets.items) |branch| {
         if (plans.contains(branch)) continue;
         var plan = try ArmCopyPlan.init(store, branch, rewrite, join_params, &outside, stats, allocator);
@@ -1433,7 +1583,7 @@ fn applyCandidate(
             .body = join.remainder,
             .remainder = join.remainder,
         } }, fusionOrigin(store.stmtOrigin(candidate.join_stmt)));
-        try join_params.record(store.getCFStmtImmediate(join_stmt).join);
+        try join_params.record(store, store.getCFStmtImmediate(join_stmt).join);
 
         const plan = plans.getPtr(branch).?;
         var cloner = try body_clone.BodyCloner(BranchRewriter).initWithFreshDeclaredJoinsInScratch(store, .{
@@ -1742,7 +1892,10 @@ test "tag case fusion procedure scratch is bounded and output survives scratch d
 
 /// The candidate a procedure's first round fuses first.
 fn testFirstCandidate(store: *LirStore, layouts: *const layout_mod.Store, proc: LIR.LirProcSpecId, stats: *WorkStats, analysis: *body_clone.AnalysisScratch) ResourceError!?Candidate {
-    var discovery = try Discovery.init(store, layouts, proc, rewritableProcBody(store, proc).?, null, stats, std.testing.allocator, analysis);
+    const body = rewritableProcBody(store, proc).?;
+    var graph: LazyProcGraph = .{ .store = store, .body = body, .stats = stats, .allocator = std.testing.allocator };
+    defer graph.deinit();
+    var discovery = try Discovery.init(store, layouts, proc, body, null, &graph, stats, std.testing.allocator, analysis);
     defer discovery.deinit();
     return discovery.nextCandidate(std.testing.allocator);
 }
@@ -3173,4 +3326,77 @@ test "tag case fusion does not re-inventory rejected joins on every fusion round
     // Sixty-four fusion rounds at most double the rejected joins' inventory
     // work; re-inventorying them every round multiplies it by about 64.
     try std.testing.expect(rejected_cost_many <= 2 * rejected_cost_once);
+}
+
+/// Statements every walk of one fusion fixed point visits, as `stats`
+/// counts them.
+fn totalStatementVisits(stats: WorkStats) usize {
+    return stats.discovery_statement_visits + stats.inventory_statement_visits + stats.definition_statement_visits + stats.graph_statement_visits;
+}
+
+/// One procedure whose root switch holds `count` independent fusible
+/// candidates, each consumer inside a continuation join that its arms jump
+/// to, so every fusion hoists a wrapper.
+fn testWrappedFusionWork(count: usize) TestError!WorkStats {
+    const testing = std.testing;
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(testing.allocator, .u64);
+    defer layouts.deinit();
+    var graph: TestGraph = .{ .store = &store };
+    defer graph.deinit();
+    const selector = try graph.local(.u64);
+    const result = try graph.local(.u64);
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    var branches = std.ArrayList(LIR.CFSwitchBranch).empty;
+    defer branches.deinit(testing.allocator);
+    for (0..count) |_| {
+        const param = try graph.local(.bool);
+        const cont_id = graph.freshJoin();
+        const leave = try store.addCFStmt(.{ .jump = .{ .target = cont_id } }, .test_fixture);
+        const id = graph.freshJoin();
+        var producers: [2]LIR.CFSwitchBranch = undefined;
+        for (&producers, 0..) |*producer, index| {
+            const jump = try store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture);
+            producer.* = .{ .value = index, .body = try graph.tag(param, @intCast(index), jump) };
+        }
+        const choose = try store.addCFStmt(.{ .switch_stmt = .{
+            .cond = selector,
+            .branches = try store.addCFSwitchBranches(&producers),
+            .default_branch = producers[0].body,
+        } }, .test_fixture);
+        const wrapper = try store.addCFStmt(.{ .join = .{
+            .id = cont_id,
+            .params = .empty(),
+            .body = ret,
+            .remainder = try graph.consumer(param, .{ leave, leave }),
+        } }, .test_fixture);
+        const candidate = try store.addCFStmt(.{ .join = .{
+            .id = id,
+            .params = try store.addLocalSpan(&.{param}),
+            .body = wrapper,
+            .remainder = choose,
+        } }, .test_fixture);
+        try branches.append(testing.allocator, .{ .value = branches.items.len, .body = candidate });
+    }
+    const root = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = selector,
+        .branches = try store.addCFSwitchBranches(branches.items),
+        .default_branch = ret,
+    } }, .test_fixture);
+    _ = try graph.proc(root);
+    const stats = try runWithStats(&store, &layouts);
+    try testing.expectEqual(count, stats.fusions);
+    return stats;
+}
+
+test "tag case fusion work per fusion does not grow with the procedure" {
+    const small = totalStatementVisits(try testWrappedFusionWork(64));
+    const medium = totalStatementVisits(try testWrappedFusionWork(128));
+    const large = totalStatementVisits(try testWrappedFusionWork(256));
+    // Doubling the fusions, and with them the procedure, at most about
+    // doubles the work; a walk of the whole procedure for every fusion
+    // quadruples it.
+    try std.testing.expect(medium * 2 <= small * 5);
+    try std.testing.expect(large * 2 <= medium * 5);
 }

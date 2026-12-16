@@ -524,7 +524,7 @@ const Analysis = struct {
         const remainder = try self.store.addCFStmt(.{ .switch_stmt = switch_stmt }, origin);
         const join: @FieldType(LIR.CFStmt, "join") = .{ .id = exit, .params = .empty(), .body = arm, .remainder = remainder };
         try self.store.replaceCFStmt(switch_id, .{ .join = join }, origin);
-        try joins.record(join);
+        try joins.record(self.store, join);
         try self.joins.put(exit, switch_id);
         // The arm keeps its predecessor, now the join; the switch's other
         // successors move under the switch's copy.
