@@ -21,7 +21,9 @@ const Captures = struct {
 /// One captured value: the source its column hangs from.
 const Anchor = struct { kind: ModuleEnv.ExpectCapture.Kind, text: []const u8 };
 
-fn expectCaptures(source: []const u8, expected: Captures, expected_anchors: []const Anchor) !void {
+const CaptureTestError = std.mem.Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult };
+
+fn expectCaptures(source: []const u8, expected: Captures, expected_anchors: []const Anchor) CaptureTestError!void {
     const allocator = testing.allocator;
 
     var builtin_ctx = try BuiltinTestContext.init(allocator);

@@ -4517,7 +4517,7 @@ fn expectCaptureNameAnchor(self: *Self, token: Token.Idx) Region {
 /// a construction's last line shows the whole value.
 fn expectCaptureDelimiterAnchor(self: *Self, region: Region) Region {
     const text = self.env.getSource(region);
-    if (std.mem.indexOfScalar(u8, text, '\n') == null or region.end.offset == region.start.offset) {
+    if (std.mem.findScalar(u8, text, '\n') == null or region.end.offset == region.start.offset) {
         return .{ .start = region.start, .end = .{ .offset = @min(region.start.offset + 1, region.end.offset) } };
     }
     return .{ .start = .{ .offset = region.end.offset - 1 }, .end = region.end };
@@ -4530,7 +4530,7 @@ fn expectCaptureCalleeAnchor(self: *Self, callee: AST.Expr.Idx) Region {
     switch (ast_callee) {
         .ident => |ident| return self.expectCaptureNameAnchor(ident.token),
         .tag => |tag| return self.expectCaptureNameAnchor(tag.token),
-        else => {
+        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => {
             const region = self.parse_ir.tokenizedRegionToRegion(ast_callee.to_tokenized_region());
             return .{ .start = region.start, .end = .{ .offset = @min(region.start.offset + 1, region.end.offset) } };
         },
@@ -4588,7 +4588,7 @@ fn enterExpectCapturePosition(
                     }
                     break :value null;
                 },
-                else => {},
+                .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_without_else, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .for_expr, .malformed => {},
             }
         }
         break :value try self.planExpectValueCapture(capture, expr, source_region);
@@ -4670,7 +4670,7 @@ fn planExpectValueCapture(
                     for (self.parse_ir.store.exprSlice(call.args)) |arg| try self.markExpectCapturePosition(capture, arg, .{});
                     return .{ .anchor = self.expectCaptureNameAnchor(call.method_token) };
                 },
-                else => return .{ .anchor = self.expectCaptureCalleeAnchor(arrow.right) },
+                .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .record_updater, .field_access, .tuple_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => return .{ .anchor = self.expectCaptureCalleeAnchor(arrow.right) },
             }
         },
         .bin_op => |bin_op| {
