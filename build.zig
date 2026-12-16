@@ -885,15 +885,20 @@ const TestSuiteSpec = struct {
 };
 
 /// Configures Roc's registered Zig unit tests to use Zig's stock runner with
-/// stack-trace capture controlled by `-Ddebug-gpa-traces`.
+/// stack-trace capture controlled by `-Ddebug-gpa-traces`, and `page_size_max`
+/// from shim_io.
 const UnitTestRunner = struct {
     path: std.Build.LazyPath,
     build_options: *std.Build.Module,
     zig_default_test_runner: *std.Build.Module,
+    /// Where the runner reads its `page_size_max` from. A test whose root
+    /// already imports shim_io gets this instance in its place.
+    shim_io: *std.Build.Module,
 
     fn configure(self: UnitTestRunner, compile: *Step.Compile) void {
         compile.root_module.addImport("build_options", self.build_options);
         compile.root_module.addImport("zig_default_test_runner", self.zig_default_test_runner);
+        compile.root_module.addImport("shim_io", self.shim_io);
         compile.test_runner = .{
             .path = self.path,
             .mode = runnerMode(compile),
@@ -1033,6 +1038,7 @@ fn addStackOverflowTestHelper(b: *std.Build, roc_modules: modules.RocModules, ta
     });
     exe.root_module.addImport("base", roc_modules.base);
     exe.root_module.addImport("sljmp", roc_modules.sljmp);
+    exe.root_module.addImport("shim_io", createShimIoModule(b));
     roc_modules.addModuleDependencies(exe, .base);
     return exe;
 }
@@ -1370,6 +1376,7 @@ fn addBuiltinUnitTool(
             },
         }),
     });
+    tool.root_module.addImport("shim_io", createShimIoModule(b));
     configureBackend(tool, target);
     add_tracy(b, roc_modules.build_options, tool, target, false, tracy);
     tool.step.dependOn(&write_compiled_builtins.step);
@@ -1553,9 +1560,7 @@ fn createTestPlatformHostLib(
     lib.root_module.addImport("host_alloc", roc_modules.host_alloc);
     lib.root_module.addImport("vendor_parse_float", roc_modules.vendor_parse_float);
     lib.root_module.addImport("vendor_ryu", roc_modules.vendor_ryu);
-    lib.root_module.addImport("shim_io", b.createModule(.{
-        .root_source_file = b.path("src/shim_io.zig"),
-    }));
+    lib.root_module.addImport("shim_io", createShimIoModule(b));
     // Bundle compiler_rt when generated host object code may call compiler_rt
     // routines that are not supplied by the OS libraries. Linux and x86_64
     // macOS LLVM builds can emit symbols like __zig_probe_stack; ARM64 Windows
@@ -2888,6 +2893,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("vendor/zig_test_runner.zig"),
             .imports = &.{.{ .name = "stale_borrow_allocator", .module = roc_modules.stale_borrow_allocator }},
         }),
+        .shim_io = createShimIoModule(b),
     };
 
     // The native Boxy runtime object (`roc_desc_*`) for the host target.
@@ -3789,6 +3795,7 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
+        parallel_cli_runner_exe.root_module.addImport("shim_io", createShimIoModule(b));
         parallel_cli_runner_exe.root_module.link_libc = true;
         parallel_cli_runner_exe.root_module.addOptions("fixture_options", fixture_options);
         parallel_cli_runner_exe.root_module.addOptions("cli_test_options", cli_test_options);
@@ -3897,6 +3904,7 @@ pub fn build(b: *std.Build) void {
             .valgrind = valgrind_support,
         }),
     });
+    snapshot_exe.root_module.addImport("shim_io", createShimIoModule(b));
     splitCompilerSections(snapshot_exe);
     configureBackend(snapshot_exe, target);
     roc_modules.addAll(snapshot_exe);
@@ -3927,6 +3935,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    check_bench_exe.root_module.addImport("shim_io", createShimIoModule(b));
     configureBackend(check_bench_exe, target);
     check_bench_exe.root_module.addImport("base", roc_modules.base);
     check_bench_exe.root_module.addImport("parse", roc_modules.parse);
@@ -3971,6 +3980,7 @@ pub fn build(b: *std.Build) void {
     eval_test_exe.root_module.addImport("bytebox", bytebox.module("bytebox"));
     eval_test_exe.root_module.addImport("test_harness", createTestHarnessModule(b, roc_modules));
     eval_test_exe.root_module.addImport("simd_test_sources", simd_test_sources_module);
+    eval_test_exe.root_module.addImport("shim_io", createShimIoModule(b));
     eval_test_exe.step.dependOn(&write_compiled_builtins.step);
     llvm_support.add(eval_test_exe);
     add_tracy(b, roc_modules.build_options, eval_test_exe, target, true, flag_enable_tracy);
@@ -4031,6 +4041,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    eval_host_effects_exe.root_module.addImport("shim_io", createShimIoModule(b));
     configureBackend(eval_host_effects_exe, target);
     roc_modules.addAll(eval_host_effects_exe);
     eval_host_effects_exe.root_module.addImport("builtins", roc_modules.builtins);
@@ -4069,6 +4080,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    strategy_differential_exe.root_module.addImport("shim_io", createShimIoModule(b));
     strategy_differential_exe.stack_size = stack_budget.roc_stack_size;
     configureBackend(strategy_differential_exe, target);
     roc_modules.addAll(strategy_differential_exe);
@@ -4164,6 +4176,7 @@ pub fn build(b: *std.Build) void {
             .optimize = playground_wasm_optimize,
         }),
     });
+    playground_exe.root_module.addImport("shim_io", createShimIoModule(b));
     configureBackend(playground_exe, b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
         .os_tag = .freestanding,
@@ -4203,6 +4216,7 @@ pub fn build(b: *std.Build) void {
             .optimize = .small,
         }),
     });
+    repl_wasm.root_module.addImport("shim_io", createShimIoModule(b));
     configureBackend(repl_wasm, repl_wasm_target);
     repl_wasm.entry = .disabled;
     repl_wasm.rdynamic = true;
@@ -4254,6 +4268,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    repl_wasm_test.root_module.addImport("shim_io", createShimIoModule(b));
     configureBackend(repl_wasm_test, target);
     repl_wasm_test.root_module.addImport("bytebox", bytebox.module("bytebox"));
     repl_wasm_test.root_module.addImport("build_options", roc_modules.build_options);
@@ -4278,6 +4293,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = .small,
             }),
         });
+        echo_wasm.root_module.addImport("shim_io", createShimIoModule(b));
         configureBackend(echo_wasm, echo_wasm_target);
         // This embeds the recursive compiler and interpreter, so its linear-memory
         // stack needs the compiler budget rather than wasm's 1 MiB default.
@@ -4339,6 +4355,7 @@ pub fn build(b: *std.Build) void {
                 .link_libc = true,
             }),
         });
+        echo_native_exe.root_module.addImport("shim_io", createShimIoModule(b));
         configureBackend(echo_native_exe, target);
         echo_native_exe.root_module.linkLibrary(zstd.artifact("zstd"));
         echo_native_exe.root_module.addImport("build_options", roc_modules.build_options);
@@ -4410,6 +4427,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
             }),
         });
+        echo_wasm_test_exe.root_module.addImport("shim_io", createShimIoModule(b));
         configureBackend(echo_wasm_test_exe, target);
         echo_wasm_test_exe.root_module.addImport("bytebox", bytebox.module("bytebox"));
         echo_wasm_test_exe.root_module.addImport("build_options", roc_modules.build_options);
@@ -4434,6 +4452,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
             }),
         });
+        glue_release_exe.root_module.addImport("shim_io", createShimIoModule(b));
         configureBackend(glue_release_exe, target);
         glue_release_exe.root_module.addImport("build_options", roc_modules.build_options);
 
@@ -4469,6 +4488,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
             }),
         });
+        playground_integration_test_exe.root_module.addImport("shim_io", createShimIoModule(b));
         configureBackend(playground_integration_test_exe, target);
         playground_integration_test_exe.root_module.addImport("compiler_version", compiler_version_module);
         playground_integration_test_exe.root_module.addImport("bytebox", bytebox.module("bytebox"));
@@ -4514,6 +4534,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = .debug,
             }),
         });
+        size_check_native.root_module.addImport("shim_io", createShimIoModule(b));
         configureBackend(size_check_native, target);
         roc_modules.addAll(size_check_native);
 
@@ -4529,6 +4550,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = .debug,
             }),
         });
+        size_check_wasm32.root_module.addImport("shim_io", createShimIoModule(b));
         configureBackend(size_check_wasm32, b.resolveTargetQuery(.{
             .cpu_arch = .wasm32,
             .os_tag = .freestanding,
@@ -4610,6 +4632,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
             }),
         });
+        wasm_test_exe.root_module.addImport("shim_io", createShimIoModule(b));
         configureBackend(wasm_test_exe, target);
         wasm_test_exe.root_module.addImport("bytebox", bytebox.module("bytebox"));
         wasm_test_exe.root_module.addImport("build_options", roc_modules.build_options);
@@ -4639,6 +4662,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
             }),
         });
+        wasm_dce_check_exe.root_module.addImport("shim_io", createShimIoModule(b));
         configureBackend(wasm_dce_check_exe, target);
         build_test_wasm_static_lib_runner_step.dependOn(&wasm_dce_check_exe.step);
         const run_wasm_dce_check = b.addRunArtifact(wasm_dce_check_exe);
@@ -4709,6 +4733,7 @@ pub fn build(b: *std.Build) void {
                 .link_libc = true,
             }),
         });
+        dylib_loader_exe.root_module.addImport("shim_io", createShimIoModule(b));
         configureBackend(dylib_loader_exe, output_target.resolved);
 
         const install_dylib_loader = b.addInstallArtifact(dylib_loader_exe, .{});
@@ -4736,6 +4761,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
             }),
         });
+        dylib_dce_check_exe.root_module.addImport("shim_io", createShimIoModule(b));
         configureBackend(dylib_dce_check_exe, target);
         build_test_dylib_step.dependOn(&dylib_dce_check_exe.step);
         const run_dylib_dce_check = b.addRunArtifact(dylib_dce_check_exe);
@@ -4786,6 +4812,7 @@ pub fn build(b: *std.Build) void {
                 .strip = true,
             }),
         });
+        archive_consumer_exe.root_module.addImport("shim_io", createShimIoModule(b));
         configureBackend(archive_consumer_exe, output_target.resolved);
         archive_consumer_exe.root_module.addObjectFile(archive_output);
         archive_consumer_exe.step.dependOn(&build_archive_app.step);
@@ -4816,6 +4843,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
             }),
         });
+        archive_check_exe.root_module.addImport("shim_io", createShimIoModule(b));
         configureBackend(archive_check_exe, target);
         build_test_archive_step.dependOn(&archive_check_exe.step);
 
@@ -4861,6 +4889,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
             }),
         });
+        wasm_pic_check_exe.root_module.addImport("shim_io", createShimIoModule(b));
         configureBackend(wasm_pic_check_exe, target);
         build_test_archive_step.dependOn(&wasm_pic_check_exe.step);
 
@@ -5002,6 +5031,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    guarded_list_violation_exe.root_module.addImport("shim_io", createShimIoModule(b));
     guarded_list_violation_exe.root_module.addImport("collections", roc_modules.collections);
     guarded_list_violation_exe.root_module.addImport("check", roc_modules.check);
     guarded_list_violation_exe.root_module.addImport("layout", roc_modules.layout);
@@ -5218,6 +5248,9 @@ pub fn build(b: *std.Build) void {
             run.setName(b.fmt("run test {s} under qemu-arm-static", .{arm32_test.name}));
             run.addArtifactArg(arm32_test);
             run.setEnvironmentVariable("QEMU_CPU", "cortex-a9");
+            // A 16 KiB page size, as a Raspberry Pi 5 kernel reports, so base's
+            // page-size test can fail here.
+            run.setEnvironmentVariable("QEMU_PAGESIZE", "16384");
             run.has_side_effects = true;
             run_test_arm32_unit_step.dependOn(&run.step);
         }
@@ -5237,6 +5270,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    lsp_integration_runner_exe.root_module.addImport("shim_io", createShimIoModule(b));
     lsp_integration_runner_exe.root_module.linkLibrary(zstd.artifact("zstd"));
     add_tracy(b, roc_modules.build_options, lsp_integration_runner_exe, target, false, flag_enable_tracy);
     lsp_integration_runner_exe.step.dependOn(&write_compiled_builtins.step);
@@ -5417,6 +5451,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    cli_io_writer_test_helper.root_module.addImport("shim_io", createShimIoModule(b));
     cli_io_writer_test_helper.root_module.addImport("reporting", roc_modules.reporting);
     cli_io_writer_test_helper.root_module.addImport("ctx", roc_modules.ctx);
     const install_cli_io_writer_test_helper = b.addInstallArtifact(cli_io_writer_test_helper, .{});
@@ -5735,6 +5770,7 @@ pub fn build(b: *std.Build) void {
                 eval_coverage_exe.root_module.addImport("bytebox", bytebox.module("bytebox"));
                 eval_coverage_exe.root_module.addImport("test_harness", createTestHarnessModule(b, roc_modules));
                 eval_coverage_exe.root_module.addImport("simd_test_sources", simd_test_sources_module);
+                eval_coverage_exe.root_module.addImport("shim_io", createShimIoModule(b));
                 eval_coverage_exe.step.dependOn(&write_compiled_builtins.step);
                 llvm_support.add(eval_coverage_exe);
 
@@ -6242,6 +6278,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    ground_sharing_differential_exe.root_module.addImport("shim_io", createShimIoModule(b));
     configureBackend(ground_sharing_differential_exe, target);
     roc_modules.addAll(ground_sharing_differential_exe);
     ground_sharing_differential_exe.root_module.addImport("compiled_builtins", compiled_builtins_module);
@@ -6533,6 +6570,7 @@ fn addFuzzLane(
             .link_libc = true,
         }),
     });
+    repro_exe.root_module.addImport("shim_io", createShimIoModule(b));
     configureBackend(repro_exe, target);
     repro_exe.root_module.addImport("fuzz_test", fuzz_obj.root_module);
     repro_exe.root_module.addImport("build_options", roc_modules.build_options);
@@ -6904,9 +6942,7 @@ fn addInterpreterShimLib(
     if (target.result.os.tag == .linux) interpreter_shim_lib.root_module.link_libc = false;
     interpreter_shim_lib.root_module.addImport("vendor_parse_float", roc_modules.vendor_parse_float);
     interpreter_shim_lib.root_module.addImport("vendor_ryu", roc_modules.vendor_ryu);
-    interpreter_shim_lib.root_module.addImport("shim_io", b.createModule(.{
-        .root_source_file = b.path("src/shim_io.zig"),
-    }));
+    interpreter_shim_lib.root_module.addImport("shim_io", createShimIoModule(b));
     interpreter_shim_lib.root_module.addImport("shim_host_abi", shim_host_abi_module);
     // Add compiled builtins module for loading builtin types
     interpreter_shim_lib.root_module.addImport("compiled_builtins", compiled_builtins_module);
@@ -6988,9 +7024,7 @@ fn addMachineCodeShimImports(
     shim.root_module.addImport("lir", roc_modules.lir);
     shim.root_module.addImport("vendor_parse_float", roc_modules.vendor_parse_float);
     shim.root_module.addImport("vendor_ryu", roc_modules.vendor_ryu);
-    shim.root_module.addImport("shim_io", b.createModule(.{
-        .root_source_file = b.path("src/shim_io.zig"),
-    }));
+    shim.root_module.addImport("shim_io", createShimIoModule(b));
     shim.root_module.addImport("shim_host_abi", shim_host_abi_module);
     shim.root_module.addImport("compiled_builtins", compiled_builtins_module);
     shim.step.dependOn(&write_compiled_builtins.step);
@@ -7039,6 +7073,12 @@ fn addMachineCodeShimLinkCheck(
     consumer.link_gc_sections = false;
     _ = consumer.getEmittedBin();
     return consumer;
+}
+
+/// The `shim_io` module: the shims' std.Io, and the `page_size_max` every root
+/// built for the target sets.
+fn createShimIoModule(b: *std.Build) *std.Build.Module {
+    return b.createModule(.{ .root_source_file = b.path("src/shim_io.zig") });
 }
 
 /// The `shim_host_abi` module the shims and their tests import.
@@ -7223,7 +7263,7 @@ fn addBuiltinsImports(b: *std.Build, roc_modules: modules.RocModules, module: *s
     module.addImport("tracy", b.createModule(.{ .root_source_file = b.path("src/builtins/tracy_stub.zig") }));
     module.addImport("vendor_parse_float", roc_modules.vendor_parse_float);
     module.addImport("vendor_ryu", roc_modules.vendor_ryu);
-    module.addImport("shim_io", b.createModule(.{ .root_source_file = b.path("src/shim_io.zig") }));
+    module.addImport("shim_io", createShimIoModule(b));
 }
 
 /// A builtins object compiled from `root_source_file`.
@@ -7312,7 +7352,7 @@ fn addBoxyRuntimeObject(
     });
     obj.root_module.addImport("builtins", builtins_module);
     obj.root_module.addImport("boxy_runtime", runtime_module);
-    obj.root_module.addImport("shim_io", b.createModule(.{ .root_source_file = b.path("src/shim_io.zig") }));
+    obj.root_module.addImport("shim_io", createShimIoModule(b));
     // A -nostdlib executable links it next to the extern builtins object,
     // which supplies compiler-rt; nothing there defines the stack
     // protector's symbols. A `roc app.roc` run links it without the extern
@@ -7602,6 +7642,7 @@ fn addMainExe(
     configureBackend(exe, target);
     exe.root_module.addImport("llvm_codegen", llvm_codegen_module);
     exe.root_module.addImport("compiler_identity", roc_modules.compiler_identity);
+    exe.root_module.addImport("shim_io", createShimIoModule(b));
     modules.linkWatchPlatformLibs(exe, target);
 
     // Create builtins object file at build time with minimal dependencies.

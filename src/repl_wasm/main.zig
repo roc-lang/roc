@@ -6,6 +6,7 @@ const eval = @import("eval");
 const reporting = @import("reporting");
 const CoreCtx = @import("ctx").CoreCtx;
 const ReplSession = @import("ReplSession.zig");
+const shim_io = @import("shim_io");
 
 const Allocator = std.mem.Allocator;
 const protocol_version: u32 = 1;
@@ -18,6 +19,7 @@ var session_revision: u32 = 0;
 pub const std_options: std.Options = .{
     .log_level = .warn,
     .logFn = if (builtin.target.os.tag == .freestanding) quietLog else std.log.defaultLog,
+    .page_size_max = shim_io.page_size_max,
 };
 
 fn quietLog(comptime _: std.log.Level, comptime _: @TypeOf(.enum_literal), comptime _: []const u8, _: anytype) void {}

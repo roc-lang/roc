@@ -15,6 +15,13 @@ const builtin = @import("builtin");
 const base = @import("base");
 const collections = @import("collections");
 const can = @import("can");
+const shim_io = @import("shim_io");
+
+/// Lets a 32-bit Arm build ask the kernel its page size (see
+/// `shim_io.page_size_max`).
+pub const std_options: std.Options = .{
+    .page_size_max = shim_io.page_size_max,
+};
 
 const ModuleEnv = can.ModuleEnv;
 const NodeStore = can.CIR.NodeStore;

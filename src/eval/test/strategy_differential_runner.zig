@@ -30,6 +30,13 @@ const base = @import("base");
 const collections = @import("collections");
 const test_harness = @import("test_harness");
 const build_options = @import("build_options");
+const shim_io = @import("shim_io");
+
+/// Lets a 32-bit Arm build ask the kernel its page size (see
+/// `shim_io.page_size_max`).
+pub const std_options: std.Options = .{
+    .page_size_max = shim_io.page_size_max,
+};
 
 const helpers = eval.test_helpers;
 const InspectedRun = eval.InspectedRun;

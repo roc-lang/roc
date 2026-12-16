@@ -8,6 +8,13 @@
 
 const std = @import("std");
 const build_options = @import("build_options");
+const shim_io = @import("shim_io");
+
+/// Lets a 32-bit Arm build ask the kernel its page size (see
+/// `shim_io.page_size_max`).
+pub const std_options: std.Options = .{
+    .page_size_max = shim_io.page_size_max,
+};
 
 /// Application IO instance, initialized from `std.process.Init` in `main`.
 /// Use this instead of `app_io` for all application IO.

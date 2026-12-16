@@ -1,5 +1,5 @@
 //! Zig's stock test runner with stack-trace capture controlled by Roc's
-//! `-Ddebug-gpa-traces` option.
+//! `-Ddebug-gpa-traces` option, and `page_size_max` from shim_io.
 //!
 //! `std.testing.allocator` uses Zig's leak-checking SafeAllocator. Capturing
 //! allocation stack traces through Mach-O/DWARF can dominate
@@ -14,11 +14,14 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const default_test_runner = @import("zig_default_test_runner");
+const shim_io = @import("shim_io");
 
-/// Inherit Zig's stock test-runner options and only override stack tracing.
+/// Inherit Zig's stock test-runner options and only override stack tracing and
+/// the largest page size (see `shim_io.page_size_max`).
 pub const std_options: std.Options = options: {
     var options = default_test_runner.std_options;
     options.allow_stack_tracing = build_options.debug_gpa_traces;
+    options.page_size_max = shim_io.page_size_max;
     break :options options;
 };
 

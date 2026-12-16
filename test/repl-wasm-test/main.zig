@@ -3,6 +3,13 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const bytebox = @import("bytebox");
+const shim_io = @import("shim_io");
+
+/// Lets a 32-bit Arm build ask the kernel its page size (see
+/// `shim_io.page_size_max`).
+pub const std_options: std.Options = .{
+    .page_size_max = shim_io.page_size_max,
+};
 
 const Interface = struct {
     instance: *bytebox.ModuleInstance,
