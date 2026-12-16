@@ -6648,9 +6648,20 @@ const Certifier = struct {
         const direct = callee orelse return false;
         if (index >= arc_sig.tracked_param_count or callee_sig.paramMode(index) != .borrowed) return false;
         if (!self.isRc(arg) or !self.isInlineAggregateRepresentation(arg)) return false;
-        const slots = self.sigs.paramReadSlots(direct, index) orelse return false;
+        const slots = self.directReadSlots(direct, index, arg) orelse return false;
         const refcounted = try arc_read_slots.refcountedSlots(self.allocator, self.layouts, self.store.getLocal(arg).layout_idx);
         return slots & refcounted == 0;
+    }
+
+    /// The read-slot row of a direct callee's borrowed position `index`, in
+    /// the slot coordinates of `arg`. A row counts the slots of the callee's
+    /// parameter layout, so an argument of any other layout lends every
+    /// slot.
+    fn directReadSlots(self: *Certifier, callee: LIR.LirProcSpecId, index: usize, arg: LIR.LocalId) ?u64 {
+        const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(callee).args);
+        if (index >= GuardedList.borrowLen(params)) return null;
+        if (self.store.getLocal(GuardedList.at(params, index)).layout_idx != self.store.getLocal(arg).layout_idx) return null;
+        return self.sigs.paramReadSlots(callee, index);
     }
 
     /// A borrowed call position lends the callee the stored units of every
@@ -6730,6 +6741,8 @@ const Certifier = struct {
                     const stmt = self.store.getCFStmtImmediate(stmt_id);
                     if (stmt.* != .assign_ref or stmt.assign_ref.op.kind != .local) continue;
                     if (!aliases.contains(@backingInt(stmt.assign_ref.op.source))) continue;
+                    // An alias of another layout already reads every slot.
+                    if (self.store.getLocal(stmt.assign_ref.target).layout_idx != param_layout) continue;
                     if ((try aliases.getOrPut(self.allocator, @backingInt(stmt.assign_ref.target))).found_existing) continue;
                     added = true;
                 }
@@ -7136,7 +7149,7 @@ const Certifier = struct {
                 state,
                 arg,
                 arg_values_buffer[index],
-                if (callee) |direct| self.sigs.paramReadSlots(direct, index) else null,
+                if (callee) |direct| self.directReadSlots(direct, index, arg) else null,
                 index,
             );
         }

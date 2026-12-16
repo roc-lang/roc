@@ -7516,7 +7516,15 @@ const Inserter = struct {
                 // a callee that never reads the others and cannot move
                 // (design.md "Borrowed Read Slots").
                 if (owned.contains(self.unitOf(local)) and
-                    owned.residualMask(self.unitOf(local)) != owned.fullResidualMask(self.unitOf(local))) continue;
+                    owned.residualMask(self.unitOf(local)) != owned.fullResidualMask(self.unitOf(local)))
+                {
+                    // Dismantling observes every piece of a container at a
+                    // recursive tail transfer and at a position whose owned
+                    // variant takes a field, so no take precedes either.
+                    if (tail_call) |fact| std.debug.assert(fact.argumentOutlivesScc(position, self.current_sig));
+                    if (callee) |direct| std.debug.assert(!same_unit or (self.dismantles.ownedOnlyParamBenefits(direct) & bit) == 0);
+                    continue;
+                }
                 const requires_tail_transfer = if (tail_call) |fact|
                     !fact.argumentOutlivesScc(position, self.current_sig)
                 else
