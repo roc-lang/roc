@@ -469,6 +469,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
                 },
                 .host => |vaddr| vaddr,
                 .missing => unreachable, // a missing host symbol failed the link above
+                .unbound => unreachable, // the walk resolved imports with the host
                 .pool => |entry| pool.address(entry, pool_base),
             };
         }

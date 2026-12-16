@@ -1106,7 +1106,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
             locals[back] = site;
         }
         std.debug.assert(front == back);
-        std.mem.sort(Site, locals[front..], {}, struct {
+        std.sort.pdq(Site, locals[front..], {}, struct {
             fn lessThan(_: void, a: Site, b: Site) bool {
                 return a.offset < b.offset;
             }

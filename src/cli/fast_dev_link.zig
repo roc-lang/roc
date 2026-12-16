@@ -89,8 +89,8 @@ pub const HostJob = struct {
     digests: std.ArrayList([32]u8) = .empty,
     outcome: Outcome = .pending,
     /// What a Mach-O host's unwind room must hold of the program's tables
-    /// beside the host's own (`PatchLink.unwindNeed`); 0 for any other
-    /// host.
+    /// beside the host's own (`PatchLink.Program.unwind_need`); 0 for any
+    /// other host.
     unwind_need: u64 = 0,
     hash_ns: u64 = 0,
     lookup_ns: u64 = 0,

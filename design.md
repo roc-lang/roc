@@ -35296,8 +35296,10 @@ unslid address and every reference across the host boundary is
 page-relative or rebased; the app region must lie within 4 GiB of the
 host's text, LLD's own limit for arm64 code, and a program beyond it is the
 reported dev-program-too-large error. An x86_64 Mach-O host has 4 KiB
-segment pages where an arm64 one has 16 KiB (`HostPrelink.pageSize`), and
-is linked with an ad hoc signature as an arm64 one is by default.
+segment pages where an arm64 one has 16 KiB (`HostPrelink.pageSize`). The
+host is linked without a signature, as only the output runs: the prelink
+files the host's page hashes itself, and the patch link adds the
+signature's load command after the app's segments.
 
 An ELF link of an AArch64 program binary places its two segments on 64 KiB
 boundaries, which load under a kernel of 4, 16 or 64 KiB pages, as LLD's
@@ -35409,13 +35411,17 @@ The section headers of `__eh_frame` and `__unwind_info` then point into the
 room.
 
 The room's size is a class: 64 KiB times a power of 4. The class is part of
-the host's key. The room holds the host's own tables and the program's. A
-link bounds the program's tables over its unit images and the support
-image: all of their records, and an `__unwind_info` entry for each of their
-FDEs. It starts from the smallest class that holds that bound. The host's
+the host's key. The room holds the host's own tables and the program's.
+What the program reaches does not depend on the host, since an import
+resolves to an image's export before the host's symbol. So a link reaches
+the program and plans the records it keeps before it looks the host up,
+and binds the imports no image defines once the host is known. The
+program's tables are then exactly its kept records and an `__unwind_info`
+entry for each of their FDEs. The link starts from the smallest class that
+holds them. The host's
 tables are known only once the host is linked, and they do not depend on
 the room, which follows the host's code. So the host record stores how much
-of the room they take. When they leave too little for the program's bound,
+of the room they take. When they leave too little for the program's tables,
 the link moves to the class that holds both, whether the host came from the
 cache or from a fresh link. A host links once unless its own tables do not
 fit beside the program's in the first class.

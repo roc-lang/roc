@@ -52,60 +52,105 @@ pub const LinkError = patch_link.LinkError;
 pub const Outcome = patch_link.Outcome;
 pub const OutputFile = link_output.OutputFile;
 
-/// Everything a patch link reads.
-pub const Inputs = struct {
-    host: HostPrelink.View,
+/// What a program is made of, which a link reads before the host is known.
+pub const ProgramInputs = struct {
     /// The builtins and the Boxy runtime.
     support: ImageInput,
     /// Every unit of the program; `root` indexes the root unit.
     units: []const ImageInput,
     root: usize,
+    /// The `provides` symbols, which the program reaches from.
+    provides: []const []const u8,
     /// Symbols the host must provide when the app imports them. Sorted.
     host_required: []const []const u8,
     /// Where the stored images the units' pool imports name are.
     pool: unit_walk.PoolSource,
 };
 
-/// The most of the unwind room a link of `images` (the support image and
-/// the units) takes beyond the host's own tables: every record of their
-/// call frame information, 4-aligned, and what an `__unwind_info` entry for
-/// each of their FDEs adds. A link keeps a subset of each image's records.
-pub fn unwindNeed(images: []const UnitImage.View) u64 {
-    var records: u64 = 0;
-    var fdes: u64 = 0;
-    for (images) |view| {
-        records += view.ehFrame().len;
-        fdes += view.ehFrameSites().len;
+/// What a link of a program places, worked out before the host is known,
+/// which a host's unwind room is sized by: the atoms the program reaches
+/// from its `provides` symbols, which do not depend on the host, as an
+/// import resolves to an image's export before the host's symbol; the
+/// stored images they name; and the call frame records the link keeps of
+/// each image. Binding the imports no image defines waits for the host
+/// (`link`). It must not move once `init` ran.
+pub const Program = struct {
+    images: std.ArrayList(ImageInput) = .empty,
+    exports: unit_walk.Exports = .empty,
+    pool: unit_walk.Pool,
+    walk: unit_walk.Walk,
+    root_image: usize,
+    /// Per image: the records the link keeps, empty for one it does not
+    /// place.
+    eh_records: []eh_frame_link.ImageRecords = &.{},
+    /// The most of the unwind room the program's tables take beside the
+    /// host's: its kept records, 4-aligned, and what an `__unwind_info`
+    /// entry for each of its FDEs adds.
+    unwind_need: u64 = 0,
+
+    /// Reach the program of `inputs` into `self`.
+    pub fn init(self: *Program, gpa: Allocator, inputs: ProgramInputs) Allocator.Error!void {
+        self.* = .{
+            .pool = .{ .source = inputs.pool },
+            .walk = .{ .gpa = gpa, .images = &.{}, .resolver = .{ .exports = &self.exports, .host = null, .host_required = inputs.host_required, .pool = &self.pool } },
+            .root_image = inputs.root + 1,
+        };
+        errdefer self.deinit(gpa);
+        try self.images.append(gpa, inputs.support);
+        try self.images.appendSlice(gpa, inputs.units);
+        self.exports = try unit_walk.collectExports(gpa, self.images.items);
+        self.walk.images = self.images.items;
+        try self.walk.init();
+        for (inputs.provides) |name| {
+            const found = self.exports.get(name) orelse base.invariant("fast dev link invariant violated: no unit image defines the provided symbol {s}", .{name});
+            try self.walk.reachSymbol(found.image, found.symbol);
+        }
+        std.debug.assert(self.walk.states[self.root_image] != null);
+        try self.walk.run();
+        // The stored images reached atoms name, each placed once.
+        self.pool.markKept(self.walk.states);
+        try self.pool.layOut(gpa);
+
+        self.eh_records = try gpa.alloc(eh_frame_link.ImageRecords, self.images.items.len);
+        @memset(self.eh_records, .{});
+        var records: u64 = 0;
+        var fdes: u64 = 0;
+        for (self.walk.states, self.eh_records, self.images.items) |state_or_null, *kept, image| {
+            const state = state_or_null orelse continue;
+            kept.* = try eh_frame_link.ImageRecords.plan(gpa, image.view, state.atoms);
+            records += kept.size;
+            fdes += kept.fde_count;
+        }
+        self.unwind_need = std.mem.alignForward(u64, records, 4) + UnwindInfo.appSize(fdes);
     }
-    return std.mem.alignForward(u64, records, 4) + UnwindInfo.appSize(fdes);
-}
+
+    pub fn deinit(self: *Program, gpa: Allocator) void {
+        for (self.eh_records) |*records| records.deinit(gpa);
+        gpa.free(self.eh_records);
+        self.walk.deinit();
+        self.pool.deinit(gpa);
+        self.exports.deinit(gpa);
+        self.images.deinit(gpa);
+    }
+};
+
+/// Everything a patch link reads.
+pub const Inputs = struct {
+    host: HostPrelink.View,
+    /// The program, reached (`Program.init`).
+    program: *Program,
+};
 
 /// Link `inputs` into `output`, whose first `host.segments().len` bytes
 /// already hold the host's mapped segments.
 pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, output: *OutputFile, executor: ?Executor, timing: *Timing, outcome: *Outcome) LinkError!void {
     const layout_started = now(std_io);
-    var images: std.ArrayList(ImageInput) = .empty;
-    defer images.deinit(gpa);
-    try images.append(gpa, inputs.support);
-    try images.appendSlice(gpa, inputs.units);
-    const root_image = inputs.root + 1;
-
-    var exports = try unit_walk.collectExports(gpa, images.items);
-    defer exports.deinit(gpa);
-
-    // What the program reaches from the `provides` symbols.
+    const program = inputs.program;
+    const images = &program.images;
     const host = inputs.host;
-    var pool: unit_walk.Pool = .{ .source = inputs.pool };
-    defer pool.deinit(gpa);
-    var walk: unit_walk.Walk = .{ .gpa = gpa, .images = images.items, .resolver = .{ .exports = &exports, .host = .{ .context = &host, .find = findHostSymbol }, .host_required = inputs.host_required, .pool = &pool } };
-    defer walk.deinit();
-    try walk.init();
-    for (host.provides()) |provide| {
-        const found = exports.get(host.name(provide.name)) orelse base.invariant("fast dev link invariant violated: no unit image defines the provided symbol {s}", .{host.name(provide.name)});
-        try walk.reachSymbol(found.image, found.symbol);
-    }
-    std.debug.assert(walk.states[root_image] != null);
-    try walk.run();
+    const walk = &program.walk;
+    const pool = &program.pool;
+    try unit_walk.bindHost(walk, .{ .context = &host, .find = findHostSymbol });
     if (walk.resolver.missing.count() != 0) {
         const names_out = try arena.alloc([]const u8, walk.resolver.missing.count());
         for (walk.resolver.missing.keys(), names_out) |name, *out| out.* = try arena.dupe(u8, name);
@@ -115,9 +160,6 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     const reached = try gpa.alloc(bool, images.items.len);
     defer gpa.free(reached);
     for (walk.states, reached) |state, *placed| placed.* = state != null;
-    // The stored images reached atoms name, each placed once.
-    pool.markKept(walk.states);
-    try pool.layOut(gpa);
     timing.pool_named = pool.entries.items.len;
     timing.pool_placed = pool.kept.items.len;
     timing.pool_bytes = pool.size;
@@ -252,16 +294,10 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     const room = tables.room;
     const host_unwind = UnwindInfo.parse(hostPiece(host, tables.unwind_info.offset, tables.unwind_info.size)) catch unreachable; // the host record was admitted only with a table that parses
     const host_records = host.ehRecords();
-    const eh_records = try gpa.alloc(eh_frame_link.ImageRecords, images.items.len);
-    @memset(eh_records, .{});
-    defer {
-        for (eh_records) |*records| records.deinit(gpa);
-        gpa.free(eh_records);
-    }
+    const eh_records = program.eh_records;
     var eh_frame_size: u64 = host_records.len;
     var app_fdes: u64 = 0;
     for (order.items) |index| {
-        eh_records[index] = try eh_frame_link.ImageRecords.plan(gpa, images.items[index].view, reached_atoms[index]);
         places[index].eh_frame = room.addr + eh_frame_size;
         places[index].eh_frame_size = eh_records[index].size;
         eh_frame_size += eh_records[index].size;
@@ -276,8 +312,9 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     const unwind_info_offset = std.mem.alignForward(u64, eh_frame_size, 4);
     const unwind_info_size = UnwindInfo.size(host_unwind, app_fdes);
     const room_used = unwind_info_offset + unwind_info_size;
-    // The host's key named a class whose room holds `unwindNeed` of these
-    // images beside the host's own tables (`HostPrelink.View.unwindCapacity`).
+    // The host's key named a class whose room holds the program's
+    // `unwind_need` beside the host's own tables
+    // (`HostPrelink.View.unwindCapacity`).
     std.debug.assert(room_used <= room.size);
 
     // Import addresses and dylib bindings, now that every image has its
@@ -312,6 +349,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
                     break :host vaddr;
                 },
                 .missing => unreachable, // a missing host symbol failed the link above
+                .unbound => unreachable, // `bindHost` bound every import of a placed image
                 .pool => |entry| pool.address(entry, pool_base),
             };
         }
@@ -363,7 +401,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     defer gpa.free(provided);
     for (host.provides(), provided) |provide, *slot| {
         const name = host.name(provide.name);
-        slot.* = exports.get(name) orelse unreachable; // the walk above resolved every provided symbol
+        slot.* = program.exports.get(name) orelse unreachable; // the program was reached from every provided symbol
         const view = images.items[slot.image].view;
         const symbol = view.symbols()[slot.symbol];
         if (@as(HostPrelink.ProvideKind, @fromBackingInt(@intCast(provide.kind))) == .procedure) continue;

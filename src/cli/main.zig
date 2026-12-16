@@ -12432,14 +12432,25 @@ const FastDevLink = struct {
         // which holds the host's unwind tables and the program's. The class
         // starts as the smallest that holds the program's; a host whose own
         // tables leave too little of that names the class that holds both.
+        var pool_source = try BuildPoolSource.init(ctx.gpa, build_env);
+        defer pool_source.deinit();
         var provides: []const host_prelink.Provide = &.{};
         var unwind_need: u64 = 0;
         var unwind_class: macho_host_prelink.UnwindClass = 0;
+        // A Mach-O link reaches the program before the host is known, as
+        // what it keeps sizes the host's unwind room.
+        var macho_program: macho_patch_link.Program = undefined;
+        if (self.spec.format == .macho) try macho_program.init(ctx.gpa, .{
+            .support = .{ .view = support_view },
+            .units = units,
+            .root = library.images.len,
+            .provides = self.spec.provides,
+            .host_required = self.spec.host_required,
+            .pool = pool_source.source(),
+        });
+        defer if (self.spec.format == .macho) macho_program.deinit(ctx.gpa);
         if (self.spec.format == .macho) {
-            const views = try ctx.arena.alloc(backend.dev.UnitImage.View, units.len + 1);
-            views[0] = support_view;
-            for (units, views[1..]) |unit, *view| view.* = unit.view;
-            unwind_need = macho_patch_link.unwindNeed(views);
+            unwind_need = macho_program.unwind_need;
             unwind_class = macho_host_prelink.unwindClass(unwind_need) orelse {
                 reporter.fail();
                 return ctx.fail(.{ .dev_program_too_large = .{ .target = target_name } });
@@ -12514,8 +12525,6 @@ const FastDevLink = struct {
             },
         };
 
-        var pool_source = try BuildPoolSource.init(ctx.gpa, build_env);
-        defer pool_source.deinit();
         var timing: patch_link.Timing = .{};
         var outcome: patch_link.Outcome = .{};
         const linked: patch_link.LinkError!void = switch (self.spec.format) {
@@ -12529,11 +12538,7 @@ const FastDevLink = struct {
             }, &self.output, build_env.postCheckExecutor(), &timing, &outcome),
             .macho => macho_patch_link.link(ctx.gpa, ctx.arena, ctx.io.std_io, .{
                 .host = macho_host_prelink.View.init(record_bytes) catch unreachable, // the job or the prelink admitted the record
-                .support = .{ .view = support_view },
-                .units = units,
-                .root = library.images.len,
-                .host_required = self.spec.host_required,
-                .pool = pool_source.source(),
+                .program = &macho_program,
             }, &self.output, build_env.postCheckExecutor(), &timing, &outcome),
             .coff => coff_patch_link.link(ctx.gpa, ctx.arena, ctx.io.std_io, .{
                 .host = coff_host_prelink.View.init(record_bytes) catch unreachable, // the job or the prelink admitted the record

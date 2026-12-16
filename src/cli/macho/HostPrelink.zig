@@ -72,8 +72,8 @@ const compact_unwind_entry_size = 32;
 /// The unwind room's size is a class: 64 KiB times a power of 4. The room
 /// holds the host's own tables (`hostUnwindNeed`), and what they leave
 /// (`View.unwindCapacity`) holds the program's. A host's key names its
-/// class: the smallest whose room holds what the program's images can need
-/// (`PatchLink.unwindNeed`) beside the host's tables, so one link of the
+/// class: the smallest whose room holds the program's tables
+/// (`PatchLink.Program.unwind_need`) beside the host's, so one link of the
 /// host serves every program whose need is within what its tables leave.
 pub const UnwindClass = u4;
 /// The largest class, whose 4 GiB room is as far as a Mach-O section's
@@ -724,7 +724,7 @@ pub const View = struct {
         return self.trailer.host_unwind_need;
     }
     /// How much of the unwind room the host's own tables leave for the
-    /// program's (`PatchLink.unwindNeed`).
+    /// program's (`PatchLink.Program.unwind_need`).
     pub fn unwindCapacity(self: View) u64 {
         return self.trailer.unwind_room_size -| self.trailer.host_unwind_need;
     }

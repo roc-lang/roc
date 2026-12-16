@@ -674,7 +674,7 @@ pub fn fragments(arena: Allocator, isa: Isa, functions: []const Function) Alloca
             return fa.end > fb.end;
         }
     };
-    std.mem.sort(u32, order, Context{ .functions = functions }, Context.lessThan);
+    std.sort.pdq(u32, order, Context{ .functions = functions }, Context.lessThan);
 
     var result: std.ArrayList(Fragment) = .empty;
     const Open = struct { index: u32, cursor: u32 };
@@ -699,7 +699,7 @@ pub fn fragments(arena: Allocator, isa: Isa, functions: []const Function) Alloca
     while (open.pop()) |done| {
         try appendFragment(arena, isa, &result, functions[done.index], done.cursor, functions[done.index].end);
     }
-    std.mem.sort(Fragment, result.items, {}, struct {
+    std.sort.pdq(Fragment, result.items, {}, struct {
         fn lessThan(_: void, a: Fragment, b: Fragment) bool {
             return a.start < b.start;
         }
