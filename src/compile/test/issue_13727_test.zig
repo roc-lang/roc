@@ -68,3 +68,29 @@ test "issue 13727: refutable destructuring of a polymorphic numeral inside a fun
 test "issue 13727: refutable destructuring of a polymorphic numeral inside a function lowers under lss" {
     try expectLowersToLirWithOptions(numeral_source, .{ .specialization_strategy = .lss });
 }
+
+const nested_source =
+    \\mk : List(a) -> Try(List(a), [Bad]) where [a.to_str : a -> Str]
+    \\mk = |xs| {
+    \\    _ = List.map(xs, |x| x.to_str())
+    \\    Ok(xs)
+    \\}
+    \\
+    \\f = |_x| {
+    \\    g = |_y| {
+    \\        Try.Ok(v) = mk([])
+    \\        v
+    \\    }
+    \\    g(1)
+    \\}
+    \\
+    \\main! = |_args| Ok({})
+;
+
+test "issue 13727: refutable destructuring of a where-constrained call inside a nested function lowers under boxy" {
+    try expectLowersToLirWithOptions(nested_source, .{ .specialization_strategy = .boxy });
+}
+
+test "issue 13727: refutable destructuring of a where-constrained call inside a nested function lowers under lss" {
+    try expectLowersToLirWithOptions(nested_source, .{ .specialization_strategy = .lss });
+}

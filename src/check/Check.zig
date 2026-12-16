@@ -1109,6 +1109,15 @@ hoist_selected_exprs: std.AutoHashMapUnmanaged(CIR.Expr.Idx, u32) = .{},
 /// Unit-valued roots that validate one refutable destructure, keyed by the
 /// source destructure pattern.
 hoist_selected_pattern_validations: std.AutoHashMapUnmanaged(CIR.Pattern.Idx, u32) = .{},
+/// The bindings whose schemes enclose each recorded refutable destructure
+/// validation candidate, keyed by the destructure pattern: the definitions of
+/// the top-level group being checked and the local function bindings around
+/// the destructure. Only a binding generalizes, so these are the schemes that
+/// can quantify a type variable of the destructure's right-hand side. Each
+/// value is a range of `hoist_validation_enclosing_patterns`.
+hoist_validation_enclosing: std.AutoHashMapUnmanaged(CIR.Pattern.Idx, HoistValidationEnclosing) = .{},
+/// The binding patterns `hoist_validation_enclosing` ranges over.
+hoist_validation_enclosing_patterns: std.ArrayListUnmanaged(CIR.Pattern.Idx) = .empty,
 /// Expressions whose original subtrees were replaced with explicit runtime
 /// errors after hoist selection had already seen them. Selected roots and
 /// dependencies inside these subtrees must be pruned before publication.
@@ -2133,6 +2142,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .hoist_selected_bindings = .keyed,
     .hoist_selected_exprs = .keyed,
     .hoist_selected_pattern_validations = .keyed,
+    .hoist_validation_enclosing = .keyed,
+    .hoist_validation_enclosing_patterns = .keyed,
     .hoist_invalidated_exprs = .keyed,
     .hoist_retired_binders = .keyed,
     .hoist_retired_binder_walk = .scratch,
@@ -3823,6 +3834,12 @@ const HoistFrame = struct {
 comptime {
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(HoistFrame) == 40);
 }
+
+/// A range of `hoist_validation_enclosing_patterns`.
+const HoistValidationEnclosing = struct {
+    start: u32,
+    len: u32,
+};
 
 const CompletedHoistResult = struct {
     promotion_dependency: ?HoistPromotionDependencyId,
@@ -7627,6 +7644,19 @@ fn recordHoistPatternValidationCandidate(
     if (builtin.mode == .debug) std.debug.assert(completed.hoist_position == hoist_position);
     if (!completed.hoist_position.allowsSelection() or !completed.top_level_equivalent) return;
 
+    const enclosing_start: u32 = @intCast(self.hoist_validation_enclosing_patterns.items.len);
+    try self.hoist_validation_enclosing_patterns.appendSlice(self.gpa, self.local_procedure_candidate_stack.items);
+    if (self.group_stack.getLastOrNull()) |frame| {
+        const order = self.check_order orelse hoistSelectionInvariant("a top-level group is being checked without a check order");
+        for (order.sccs[frame.group_index].defs) |def_idx| {
+            try self.hoist_validation_enclosing_patterns.append(self.gpa, self.cir.store.getDef(def_idx).pattern);
+        }
+    }
+    try self.hoist_validation_enclosing.put(self.gpa, pattern, .{
+        .start = enclosing_start,
+        .len = @as(u32, @intCast(self.hoist_validation_enclosing_patterns.items.len)) - enclosing_start,
+    });
+
     try self.hoist_deferred_roots.append(self.gpa, .{ .pattern_validation = .{
         .validation = .{
             .base_expr = expr,
@@ -8458,6 +8488,8 @@ const HoistSelectionTestState = struct {
         checker.hoist_selected_bindings = .{};
         checker.hoist_selected_exprs = .{};
         checker.hoist_selected_pattern_validations = .{};
+        checker.hoist_validation_enclosing = .{};
+        checker.hoist_validation_enclosing_patterns = .empty;
         checker.hoist_invalidated_exprs = .{};
         checker.hoist_retired_binders = .{};
         checker.rejected_instantiation_exprs = .{};
@@ -8495,6 +8527,8 @@ const HoistSelectionTestState = struct {
         self.checker.hoist_selected_bindings.deinit(self.allocator);
         self.checker.hoist_selected_exprs.deinit(self.allocator);
         self.checker.hoist_selected_pattern_validations.deinit(self.allocator);
+        self.checker.hoist_validation_enclosing.deinit(self.allocator);
+        self.checker.hoist_validation_enclosing_patterns.deinit(self.allocator);
         self.checker.hoist_invalidated_exprs.deinit(self.allocator);
         self.checker.hoist_retired_binders.deinit(self.allocator);
         self.checker.rejected_instantiation_exprs.deinit(self.allocator);
@@ -12523,37 +12557,34 @@ fn bindBindingSchemeVar(self: *Self, scheme_var: Var, alias_var: Var) Allocator.
     }
 }
 
-/// Which quantified variables a `typeReachesGeneralizedVar` walk looks for.
-const GeneralizedVarQuery = enum {
-    /// Any quantified variable.
-    any,
-    /// A quantified variable whose instances need evidence: one with a
-    /// static dispatch constraint.
-    evidence,
-
-    fn matches(self: GeneralizedVarQuery, desc: types_mod.Descriptor) bool {
-        if (desc.rank != .generalized) return false;
-        return switch (self) {
-            .any => true,
-            .evidence => switch (desc.content) {
-                .flex => |flex| flex.constraints.len() > 0,
-                .rigid => |rigid| rigid.constraints.len() > 0,
-                .alias, .structure, .err, .field_presence => false,
-            },
-        };
-    }
-};
-
 /// Whether the post-generalization graph reachable from `root_var` contains a
 /// quantified variable.
 fn typeHasGeneralizedVar(self: *Self, root_var: Var) Allocator.Error!bool {
-    return try self.typeReachesGeneralizedVar(root_var, .any);
+    const AnyGeneralized = struct {
+        fn stop(_: @This(), class: Var, desc: types_mod.Descriptor) Allocator.Error!bool {
+            _ = class;
+            return desc.rank == .generalized;
+        }
+    };
+    return try self.findInTypeGraph(root_var, AnyGeneralized{});
 }
 
-/// Whether the post-generalization graph reachable from `root_var` contains a
-/// quantified variable that `query` looks for.
-fn typeReachesGeneralizedVar(self: *Self, root_var: Var, query: GeneralizedVarQuery) Allocator.Error!bool {
-    if (query.matches(self.types.resolveVar(root_var).desc)) return true;
+/// Whether a type variable class is quantified and carries a static dispatch
+/// constraint, so each instance of its scheme supplies evidence for it.
+fn isConstrainedGeneralizedVar(desc: types_mod.Descriptor) bool {
+    if (desc.rank != .generalized) return false;
+    return switch (desc.content) {
+        .flex => |flex| flex.constraints.len() > 0,
+        .rigid => |rigid| rigid.constraints.len() > 0,
+        .alias, .structure, .err, .field_presence => false,
+    };
+}
+
+/// Walk the post-generalization graph reachable from `root_var`, visiting
+/// each class once, until `visitor.stop` accepts one; whether one was
+/// accepted. Aliases are walked through their arguments and backing, and a
+/// nominal type through its arguments.
+fn findInTypeGraph(self: *Self, root_var: Var, visitor: anytype) Allocator.Error!bool {
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
     self.binding_scheme_classification_stack.clearRetainingCapacity();
@@ -12562,8 +12593,8 @@ fn typeReachesGeneralizedVar(self: *Self, root_var: Var, query: GeneralizedVarQu
     try self.binding_scheme_classification_stack.append(self.gpa, root_var);
     while (self.binding_scheme_classification_stack.pop()) |pending_var| {
         const resolved = self.types.resolveVar(pending_var);
-        if (query.matches(resolved.desc)) return true;
         if (try self.closed_walk_seen.testAndInsert(resolved.var_)) continue;
+        if (try visitor.stop(resolved.var_, resolved.desc)) return true;
 
         switch (resolved.desc.content) {
             .err, .field_presence => {},
@@ -17483,14 +17514,7 @@ fn hoistedRootIsIntrinsicallyKept(
 
     if (root.body == .pattern_validation) {
         root.value_kind = .discarded;
-        // A validation root evaluates its right-hand side once, with no
-        // evidence of its own. A right-hand side whose type reaches a
-        // quantified variable with a static dispatch constraint gets that
-        // constraint's evidence from the enclosing function and can have a
-        // different value at each of the function's instances, so no single
-        // evaluation validates it (design.md "Compile-Time Constants and
-        // Hoisted Roots").
-        return !try self.typeReachesGeneralizedVar(ModuleEnv.varFrom(root.expr), .evidence);
+        return !try self.validationNeedsEnclosingEvidence(root.body.pattern_validation);
     }
 
     const type_var = if (root.pattern.get()) |pattern|
@@ -17536,6 +17560,44 @@ fn hoistedRootIsIntrinsicallyKept(
     if (!try self.hoistedRootTypeIsConcrete(concreteness, .data_constant, type_var)) return false;
     root.value_kind = .proven_data_constant;
     return true;
+}
+
+/// Whether a refutable destructure validation's right-hand side needs
+/// evidence that an enclosing function supplies: its type reaches a
+/// quantified variable with a static dispatch constraint that an enclosing
+/// binding's scheme quantifies (its type reaches the variable too). Each
+/// instance of that function supplies its own evidence and can give the
+/// right-hand side a different value, so no single evaluation, which has no
+/// evidence of its own, validates the destructure (design.md "Compile-Time
+/// Constants and Hoisted Roots"). A constrained variable no enclosing scheme
+/// reaches is fixed by no instance and needs no evidence from one.
+fn validationNeedsEnclosingEvidence(self: *Self, validation: hoist_roots.PatternValidation) Allocator.Error!bool {
+    var constrained: std.ArrayListUnmanaged(Var) = .empty;
+    defer constrained.deinit(self.gpa);
+    const Collect = struct {
+        gpa: Allocator,
+        out: *std.ArrayListUnmanaged(Var),
+        fn stop(collect: @This(), class: Var, desc: types_mod.Descriptor) Allocator.Error!bool {
+            if (isConstrainedGeneralizedVar(desc)) try collect.out.append(collect.gpa, class);
+            return false;
+        }
+    };
+    _ = try self.findInTypeGraph(ModuleEnv.varFrom(validation.base_expr), Collect{ .gpa = self.gpa, .out = &constrained });
+    if (constrained.items.len == 0) return false;
+
+    const Reaches = struct {
+        targets: []const Var,
+        fn stop(reaches: @This(), class: Var, _: types_mod.Descriptor) Allocator.Error!bool {
+            for (reaches.targets) |target| if (target == class) return true;
+            return false;
+        }
+    };
+    const enclosing = self.hoist_validation_enclosing.get(validation.scrutinee_pattern) orelse
+        hoistSelectionInvariant("a refutable destructure validation root has no recorded enclosing bindings");
+    for (self.hoist_validation_enclosing_patterns.items[enclosing.start..][0..enclosing.len]) |binding| {
+        if (try self.findInTypeGraph(ModuleEnv.varFrom(binding), Reaches{ .targets = constrained.items })) return true;
+    }
+    return false;
 }
 
 fn debugVerifyKeptHoistedRootDependencies(self: *Self, concreteness: *HoistedTypeConcreteness) Allocator.Error!void {
