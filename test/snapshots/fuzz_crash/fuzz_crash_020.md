@@ -2156,7 +2156,7 @@ h == foo
 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 1219)
+								(e-call (constraint-fn-var 1220)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))))))))))
