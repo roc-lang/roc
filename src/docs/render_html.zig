@@ -178,6 +178,25 @@ pub const BrokenLink = struct {
     resolved_anchor: []const u8,
 };
 
+/// A Markdown link whose URL has a scheme the generated docs never link to
+/// (anything other than `http`, `https` and `mailto`, such as `javascript:`),
+/// so it was rendered as its label alone.
+pub const DisallowedLink = struct {
+    /// Filesystem path of the `.roc` or `.md` file the link is written in.
+    /// Empty when the source isn't tracked (e.g. in unit tests that build a
+    /// `PackageDocs` in memory).
+    source_path: []const u8,
+    /// Module whose doc comment contains the link. Empty for a link in a
+    /// language reference article.
+    source_module: []const u8,
+    /// 1-based source line number of the line the link starts on. Zero when
+    /// the source line couldn't be determined.
+    source_line: u32,
+    /// The link's URL. Owned by the caller-provided allocator (see
+    /// `renderPackageDocs`).
+    url: []const u8,
+};
+
 /// Context for rendering, shared across all pages.
 const RenderContext = struct {
     package_docs: *const DocModel.PackageDocs,
@@ -220,6 +239,11 @@ const RenderContext = struct {
     /// `broken_links_gpa`; the caller owns and must free them.
     broken_links: ?*std.ArrayListUnmanaged(BrokenLink) = null,
     broken_links_gpa: ?Allocator = null,
+    /// When non-null, links with a disallowed URL scheme are appended here
+    /// as they are encountered, with their URLs allocated with
+    /// `disallowed_links_gpa`; the caller owns and must free them.
+    disallowed_links: ?*std.ArrayListUnmanaged(DisallowedLink) = null,
+    disallowed_links_gpa: ?Allocator = null,
     /// Source path of the module currently being rendered, if known.
     /// Mutated as we move between modules, so it lives behind a pointer
     /// to keep `*const RenderContext` callers able to update it.
@@ -346,6 +370,37 @@ const RenderContext = struct {
             .label = label_dup,
             .resolved_anchor = anchor_dup,
         });
+    }
+
+    /// The sink the Markdown renderer reports a doc comment's disallowed
+    /// links to, or null when they are not being collected.
+    fn docCommentLinkSink(self: *const RenderContext) ?render_markdown.DisallowedLinks {
+        if (self.disallowed_links == null) return null;
+        return .{ .ctx = self, .report = reportDocCommentLink };
+    }
+
+    /// Records a disallowed link in the active doc comment. `line` counts
+    /// lines from the doc comment's first.
+    fn reportDocCommentLink(erased_ctx: *const anyopaque, url: []const u8, line: u32) Allocator.Error!void {
+        const self: *const RenderContext = @ptrCast(@alignCast(erased_ctx));
+        const start_line = self.active_doc.start_line;
+        try self.recordDisallowedLink(.{
+            .source_path = self.current_source_path.*,
+            .source_module = self.current_module orelse "",
+            .source_line = if (start_line == 0) 0 else start_line + line,
+            .url = url,
+        });
+    }
+
+    /// Appends `link` to the collected disallowed links, with its own copy
+    /// of the URL.
+    fn recordDisallowedLink(self: *const RenderContext, link: DisallowedLink) Allocator.Error!void {
+        const list = self.disallowed_links orelse unreachable; // the sink exists only while collecting
+        const gpa = self.disallowed_links_gpa orelse unreachable; // set together with the list
+        var owned = link;
+        owned.url = try gpa.dupe(u8, link.url);
+        errdefer gpa.free(owned.url);
+        try list.append(gpa, owned);
     }
 
     /// Replace `current_module` and `current_module_entries`, then rebuild the
@@ -515,13 +570,17 @@ fn entryNameHasModulePrefix(module_name: []const u8, entry_name: []const u8) boo
 /// When `broken_links_out` is non-null, every `[Name]` shorthand reference
 /// that resolves to a non-existent anchor is appended to it. The entries
 /// (including their `label` and `resolved_anchor` strings) are allocated
-/// with `gpa` and become the caller's responsibility.
+/// with `gpa` and become the caller's responsibility. Likewise, when
+/// `disallowed_links_out` is non-null, every Markdown link rendered as its
+/// label alone because its URL scheme is disallowed is appended to it, each
+/// with its `url` allocated with `gpa`.
 pub fn renderPackageDocs(
     gpa: Allocator,
     io: std.Io,
     package_docs: *const DocModel.PackageDocs,
     output_dir_path: []const u8,
     broken_links_out: ?*std.ArrayListUnmanaged(BrokenLink),
+    disallowed_links_out: ?*std.ArrayListUnmanaged(DisallowedLink),
     langref: ?*const render_markdown.LangRef,
 ) RenderError!void {
     // Ensure the output directory exists
@@ -534,6 +593,8 @@ pub fn renderPackageDocs(
     defer ctx.deinit(gpa);
     ctx.broken_links = broken_links_out;
     ctx.broken_links_gpa = if (broken_links_out != null) gpa else null;
+    ctx.disallowed_links = disallowed_links_out;
+    ctx.disallowed_links_gpa = if (disallowed_links_out != null) gpa else null;
     ctx.langref = langref;
 
     // Write static assets
@@ -597,6 +658,23 @@ fn writeLangRefPages(
     }
 }
 
+/// Records the disallowed links of one language reference article.
+const ArticleLinks = struct {
+    ctx: *const RenderContext,
+    article: *const render_markdown.Article,
+
+    /// `line` counts lines from the start of the article's Markdown.
+    fn report(erased: *const anyopaque, url: []const u8, line: u32) Allocator.Error!void {
+        const self: *const ArticleLinks = @ptrCast(@alignCast(erased));
+        try self.ctx.recordDisallowedLink(.{
+            .source_path = self.article.source_path,
+            .source_module = "",
+            .source_line = line + 1,
+            .url = url,
+        });
+    }
+};
+
 fn writeLangRefArticlePage(
     ctx: *const RenderContext,
     gpa: Allocator,
@@ -630,7 +708,12 @@ fn writeLangRefArticlePage(
     try renderSidebar(w, ctx, gpa, base);
 
     try writeMainOpen(w, ctx, gpa, base);
-    try render_markdown.renderArticleBody(w, gpa, langref.articles, article, langref_base);
+    const article_links = ArticleLinks{ .ctx = ctx, .article = article };
+    const link_sink: ?render_markdown.DisallowedLinks = if (ctx.disallowed_links != null)
+        .{ .ctx = &article_links, .report = ArticleLinks.report }
+    else
+        null;
+    try render_markdown.renderArticleBody(w, gpa, langref.articles, article, langref_base, link_sink);
     try writeFooter(w);
     try w.writeAll("    </main>\n");
     try writeBodyClose(w);
@@ -1627,7 +1710,8 @@ fn writeSearchIndex(ctx: *const RenderContext, gpa: Allocator, io: std.Io, dir: 
                 try w.writeAll("/");
             }
             try w.writeAll("\">");
-            try render_markdown.renderArticleBody(w, gpa, lr.articles, article, "");
+            // The article's own page reports its disallowed links.
+            try render_markdown.renderArticleBody(w, gpa, lr.articles, article, "", null);
             try w.writeAll("</article>\n");
         }
     }
@@ -1807,7 +1891,7 @@ fn renderDocComment(
     try render_markdown.renderDocComment(w, gpa, doc, doc_comment_indent, .{
         .ctx = ctx,
         .render = renderShorthandRef,
-    }, heading_ids, heading_id_prefix);
+    }, heading_ids, heading_id_prefix, ctx.docCommentLinkSink());
 }
 
 /// Indent written before each block element of a rendered doc comment.
@@ -2820,7 +2904,7 @@ test "writeDocRefHref reports broken shorthand refs" {
         broken_links.deinit(gpa);
     }
 
-    try renderPackageDocs(gpa, std.testing.io, &package_docs, tmp_path, &broken_links, null);
+    try renderPackageDocs(gpa, std.testing.io, &package_docs, tmp_path, &broken_links, null, null);
 
     // Exactly the `[div_by]` ref should be flagged. It sits on the third
     // line of the doc, which started at source line 41 → expected line 43.
@@ -2831,6 +2915,72 @@ test "writeDocRefHref reports broken shorthand refs" {
     try testing.expectEqual(@as(u32, 43), bl.source_line);
     try testing.expectEqualStrings("div_by", bl.label);
     try testing.expectEqualStrings("Builtin.div_by", bl.resolved_anchor);
+}
+
+test "renderPackageDocs collects each link with a disallowed URL scheme once, with its source line" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    const entries = try gpa.alloc(DocModel.DocEntry, 1);
+    entries[0] = .{
+        .name = try gpa.dupe(u8, "run"),
+        .kind = .value,
+        .type_signature = null,
+        .doc_comment = try gpa.dupe(u8, "Runs it.\n\nSee [the docs](javascript:alert(1)).\n"),
+        .children = try gpa.alloc(DocModel.DocEntry, 0),
+        .doc_comment_start_line = 10,
+    };
+    const modules = try gpa.alloc(DocModel.ModuleDocs, 1);
+    defer gpa.free(modules);
+    modules[0] = .{
+        .name = try gpa.dupe(u8, "Thing"),
+        .package_name = try gpa.dupe(u8, "thing"),
+        .kind = .type_module,
+        .module_doc = try gpa.dupe(u8, "A [safe](https://roc-lang.org) link and a [bad](vbscript:x) one.\n"),
+        .module_doc_start_line = 1,
+        .entries = entries,
+        .source_path = try gpa.dupe(u8, "/fake/Thing.roc"),
+    };
+    defer modules[0].deinit(gpa);
+    var package_docs = DocModel.PackageDocs{ .name = "thing", .modules = modules };
+    try package_docs.resolveDocRefs(gpa);
+
+    var articles = [_]render_markdown.Article{.{
+        .slug = "intro",
+        .title = "Intro",
+        .source_path = "docs/langref/intro.md",
+        .markdown = "# Intro\n\nRead [this](data:text/html,x).\n",
+        .is_index = false,
+    }};
+    const langref = render_markdown.LangRef{ .articles = &articles, .gpa = gpa };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(tmp_path);
+
+    var disallowed: std.ArrayListUnmanaged(DisallowedLink) = .empty;
+    defer {
+        for (disallowed.items) |link| gpa.free(link.url);
+        disallowed.deinit(gpa);
+    }
+    try renderPackageDocs(gpa, std.testing.io, &package_docs, tmp_path, null, &disallowed, &langref);
+
+    try testing.expectEqual(@as(usize, 3), disallowed.items.len);
+    const module_link = disallowed.items[0];
+    try testing.expectEqualStrings("Thing", module_link.source_module);
+    try testing.expectEqualStrings("/fake/Thing.roc", module_link.source_path);
+    try testing.expectEqual(@as(u32, 1), module_link.source_line);
+    try testing.expectEqualStrings("vbscript:x", module_link.url);
+    const entry_link = disallowed.items[1];
+    try testing.expectEqualStrings("Thing", entry_link.source_module);
+    try testing.expectEqual(@as(u32, 12), entry_link.source_line);
+    try testing.expectEqualStrings("javascript:alert(1)", entry_link.url);
+    const article_link = disallowed.items[2];
+    try testing.expectEqualStrings("", article_link.source_module);
+    try testing.expectEqualStrings("docs/langref/intro.md", article_link.source_path);
+    try testing.expectEqual(@as(u32, 3), article_link.source_line);
+    try testing.expectEqualStrings("data:text/html,x", article_link.url);
 }
 
 test "doc shorthand refs in package docs resolve builtins and nested type-module anchors" {
@@ -2914,7 +3064,7 @@ test "doc shorthand refs in package docs resolve builtins and nested type-module
         broken_links.deinit(gpa);
     }
 
-    try renderPackageDocs(gpa, std.testing.io, &package_docs, tmp_path, &broken_links, null);
+    try renderPackageDocs(gpa, std.testing.io, &package_docs, tmp_path, &broken_links, null, null);
 
     if (broken_links.items.len != 0) {
         for (broken_links.items) |bl| {

@@ -302,6 +302,16 @@ pub const DocCommentRefs = struct {
     render: *const fn (ctx: *const anyopaque, w: Writer, text: []const u8, start: usize, linked: bool) RenderError!?usize,
 };
 
+/// Receives every link whose URL has a disallowed scheme (such as
+/// `javascript:`). Such a link renders as its label alone, so the caller
+/// collects them to warn that the link was dropped.
+pub const DisallowedLinks = struct {
+    ctx: *const anyopaque,
+    /// `line` is the 0-based index of the source line the link starts on,
+    /// within the Markdown passed to the render function.
+    report: *const fn (ctx: *const anyopaque, url: []const u8, line: u32) Allocator.Error!void,
+};
+
 const RenderCtx = struct {
     w: Writer,
     gpa: Allocator,
@@ -339,10 +349,30 @@ const RenderCtx = struct {
     inline_frames: std.ArrayList(InlineFrame) = .empty,
     /// `renderInline`'s bracket matches, kept here for the same reason.
     brackets: BracketMatches = .{},
+    /// Where to report links whose URL has a disallowed scheme, if anywhere.
+    disallowed_links: ?DisallowedLinks = null,
+    /// The Markdown being rendered. Every inline run starts on one of its
+    /// lines, which is how a disallowed link's source line is found.
+    source: []const u8 = "",
+    /// The source line of the most recently reported disallowed link.
+    /// Blocks render in source order, so counting lines onward from here
+    /// keeps the total counting linear in the source's length.
+    line_cursor: LineCursor = .{},
 
     fn deinit(self: *RenderCtx) void {
         self.inline_frames.deinit(self.gpa);
         self.brackets.deinit(self.gpa);
+    }
+
+    /// The 0-based index of the source line containing `byte`, a pointer
+    /// into `source`.
+    fn sourceLine(self: *RenderCtx, byte: [*]const u8) u32 {
+        const offset = @intFromPtr(byte) - @intFromPtr(self.source.ptr);
+        std.debug.assert(offset <= self.source.len);
+        if (offset < self.line_cursor.offset) self.line_cursor = .{};
+        self.line_cursor.line += @intCast(std.mem.countScalar(u8, self.source[self.line_cursor.offset..offset], '\n'));
+        self.line_cursor.offset = offset;
+        return self.line_cursor.line;
     }
 
     /// Writes the block indent followed by `rest`, which carries both the
@@ -379,18 +409,21 @@ pub fn renderTitleInline(
         .slugger = &slugger,
     };
     defer rctx.deinit();
-    try renderInline(&rctx, article.title);
+    try renderInline(&rctx, article.title, article.title.ptr);
 }
 
 /// Renders an article's body—everything that goes inside `.main-content`:
 /// an `<h1 class="module-name">` title followed by a `<section>` with the
-/// converted Markdown.
+/// converted Markdown. Links whose URL has a disallowed scheme are reported to
+/// `disallowed_links` when it is non-null, with lines counted in
+/// `article.markdown`.
 pub fn renderArticleBody(
     w: Writer,
     gpa: Allocator,
     articles: []const Article,
     article: *const Article,
     langref_base: []const u8,
+    disallowed_links: ?DisallowedLinks,
 ) RenderError!void {
     var slugger = Slugger.init(gpa);
     defer slugger.deinit();
@@ -405,10 +438,14 @@ pub fn renderArticleBody(
     defer rctx.deinit();
 
     // Page title (rendered from the first `# ` heading; the heading itself is
-    // skipped while rendering the body so it is not duplicated).
+    // skipped while rendering the body so it is not duplicated). The title is
+    // its own copy of the heading, so the heading's links are reported when
+    // the body skips it rather than here.
     try w.writeAll("        <h1 class=\"module-name langref-title\">");
-    try renderInline(&rctx, article.title);
+    try renderInline(&rctx, article.title, article.title.ptr);
     try w.writeAll("</h1>\n");
+    rctx.disallowed_links = disallowed_links;
+    rctx.source = article.markdown;
 
     var lines = std.ArrayList([]const u8).empty;
     defer lines.deinit(gpa);
@@ -423,7 +460,9 @@ pub fn renderArticleBody(
 /// with the `##` prefixes already stripped). Unlike `renderArticleBody` this
 /// emits no page chrome of its own—just the converted blocks, each prefixed
 /// with `block_indent`—because the caller has already opened the element the
-/// doc comment belongs to.
+/// doc comment belongs to. Links whose URL has a disallowed scheme are
+/// reported to `disallowed_links` when it is non-null, with lines counted in
+/// `doc`.
 pub fn renderDocComment(
     w: Writer,
     gpa: Allocator,
@@ -432,6 +471,7 @@ pub fn renderDocComment(
     refs: DocCommentRefs,
     slugger: *Slugger,
     heading_id_prefix: []const u8,
+    disallowed_links: ?DisallowedLinks,
 ) RenderError!void {
     var lines = std.ArrayList([]const u8).empty;
     defer lines.deinit(gpa);
@@ -445,6 +485,8 @@ pub fn renderDocComment(
         .heading_id_prefix = heading_id_prefix,
         .block_indent = block_indent,
         .doc_comment = refs,
+        .disallowed_links = disallowed_links,
+        .source = doc,
     };
     defer rctx.deinit();
     try renderBlocks(&rctx, lines.items);
@@ -523,6 +565,7 @@ fn renderBlocks(rctx: *RenderCtx, top_lines: []const []const u8) RenderError!voi
             // line of its own, so its `# ` headings all render here.
             if (h.level == 1 and rctx.doc_comment == null and !rctx.h1_consumed) {
                 rctx.h1_consumed = true;
+                if (rctx.disallowed_links != null) try reportHeadingLinks(rctx, h.text);
                 i += 1;
                 continue;
             }
@@ -573,6 +616,16 @@ fn renderBlocks(rctx: *RenderCtx, top_lines: []const []const u8) RenderError!voi
     }
 }
 
+/// Reports the disallowed links in the text of a heading that is not rendered
+/// in place (an article's title heading), by rendering it to nowhere.
+fn reportHeadingLinks(rctx: *RenderCtx, text: []const u8) RenderError!void {
+    var discarding = std.Io.Writer.Discarding.init(&.{});
+    const w = rctx.w;
+    defer rctx.w = w;
+    rctx.w = &discarding.writer;
+    try renderInline(rctx, text, text.ptr);
+}
+
 /// Whether the line at `i` begins a block that should interrupt a paragraph.
 fn startsNewBlock(lines: []const []const u8, i: usize) bool {
     const line = lines[i];
@@ -594,7 +647,7 @@ fn renderParagraph(rctx: *RenderCtx, lines: []const []const u8) RenderError!void
         try buf.appendSlice(rctx.gpa, std.mem.trim(u8, ln, " \t"));
     }
     try rctx.indent("<p>");
-    try renderInline(rctx, buf.items);
+    try renderInline(rctx, buf.items, lines[0].ptr);
     try rctx.w.writeAll("</p>\n");
 }
 
@@ -629,7 +682,7 @@ fn renderHeading(rctx: *RenderCtx, level: u8, text: []const u8, explicit_id: ?[]
     try w.writeAll("\" class=\"heading-link\">");
     rctx.in_heading_link = true;
     defer rctx.in_heading_link = false;
-    try renderInline(rctx, text);
+    try renderInline(rctx, text, text.ptr);
     try w.writeAll("</a></");
     try w.writeAll(&tag);
     try w.writeAll(">\n");
@@ -707,7 +760,7 @@ fn renderTableCells(
         if (at_end or (trimmed[i] == '|' and !in_code)) {
             const cell = std.mem.trim(u8, trimmed[start..i], " \t");
             try w.writeAll("<" ++ cell_tag ++ ">");
-            try renderInline(rctx, cell);
+            try renderInline(rctx, cell, cell.ptr);
             try w.writeAll("</" ++ cell_tag ++ ">");
             cells += 1;
             start = i + 1;
@@ -747,7 +800,7 @@ fn renderList(rctx: *RenderCtx, lines: []const []const u8, start: usize) RenderE
         if (!in_item) {
             if (nextListItem(lines, &i, list.indent, list.ordered)) |info| {
                 try rctx.indent("    <li>");
-                try renderInline(rctx, lines[i][info.content_start..]);
+                try renderInline(rctx, lines[i][info.content_start..], lines[i].ptr);
                 i += 1;
                 in_item = true;
             } else {
@@ -774,7 +827,7 @@ fn renderList(rctx: *RenderCtx, lines: []const []const u8, start: usize) RenderE
             } else if (indentOf(lines[i]) > list.indent) {
                 // Continuation text for the current item.
                 try w.writeAll(" ");
-                try renderInline(rctx, std.mem.trimStart(u8, lines[i], " "));
+                try renderInline(rctx, std.mem.trimStart(u8, lines[i], " "), lines[i].ptr);
                 i += 1;
                 continue;
             }
@@ -822,13 +875,21 @@ fn nextNonBlank(lines: []const []const u8, from: usize) ?usize {
 
 // Inline rendering
 
+/// A position in the source together with the 0-based index of its line.
+const LineCursor = struct { offset: usize = 0, line: u32 = 0 };
+
 /// Renders inline Markdown: `code` spans, **strong**/_em_ emphasis, and
 /// `[label](url)` links (with relative links rewritten to article pages).
 ///
 /// A link label or emphasized run is rendered in place, without recursion:
 /// `rctx.inline_frames` holds one entry per enclosing construct, so nesting
 /// depth costs heap rather than stack.
-fn renderInline(rctx: *RenderCtx, text: []const u8) RenderError!void {
+///
+/// `origin` points into `rctx.source` somewhere on the line `text` starts
+/// on. Each line break in `text` is a line break in the source (a paragraph
+/// joins its source lines with them), which is how a disallowed link's
+/// source line is found. It is only read when disallowed links are reported.
+fn renderInline(rctx: *RenderCtx, text: []const u8, origin: [*]const u8) RenderError!void {
     const w = rctx.w;
     const open = &rctx.inline_frames;
     std.debug.assert(open.items.len == 0);
@@ -841,6 +902,9 @@ fn renderInline(rctx: *RenderCtx, text: []const u8) RenderError!void {
     var limit = text.len;
     var i: usize = 0;
     var plain_start: usize = 0;
+    // Line breaks in `text` before the last disallowed link reported. Links
+    // are reached in order of position, so this only ever counts onward.
+    var run_cursor: LineCursor = .{};
     while (true) {
         if (i >= limit) {
             try reporting.writeEscapedHtml(w, text[plain_start..limit]);
@@ -882,7 +946,13 @@ fn renderInline(rctx: *RenderCtx, text: []const u8) RenderError!void {
                     // A link inside a heading (which is itself a link to its
                     // own anchor) or whose URL has a disallowed scheme (such
                     // as `javascript:`) renders as its label alone.
-                    const linked = !rctx.in_heading_link and linkUrlScheme(link.url) != .disallowed;
+                    const disallowed = linkUrlScheme(link.url) == .disallowed;
+                    if (disallowed) if (rctx.disallowed_links) |sink| {
+                        run_cursor.line += @intCast(std.mem.countScalar(u8, text[run_cursor.offset..i], '\n'));
+                        run_cursor.offset = i;
+                        try sink.report(sink.ctx, link.url, rctx.sourceLine(origin) + run_cursor.line);
+                    };
+                    const linked = !rctx.in_heading_link and !disallowed;
                     if (linked) {
                         try w.writeAll("<a href=\"");
                         try writeLinkHref(rctx, link.url);
@@ -1519,7 +1589,7 @@ fn expectInline(gpa: Allocator, text: []const u8, expected: []const u8) (RenderE
         .slugger = &slugger,
     };
     defer rctx.deinit();
-    try renderInline(&rctx, text);
+    try renderInline(&rctx, text, text.ptr);
     try testing.expectEqualStrings(expected, aw.written());
 }
 
@@ -1535,14 +1605,14 @@ fn renderInlineForTest(gpa: Allocator, text: []const u8) RenderError![]u8 {
         .slugger = &slugger,
     };
     defer rctx.deinit();
-    try renderInline(&rctx, text);
+    try renderInline(&rctx, text, text.ptr);
     return aw.toOwnedSlice();
 }
 
 fn expectBody(gpa: Allocator, article: *const Article, needle: []const u8) (RenderError || error{NeedleNotFound})!void {
     var aw = std.Io.Writer.Allocating.init(gpa);
     defer aw.deinit();
-    try renderArticleBody(&aw.writer, gpa, &[_]Article{}, article, "");
+    try renderArticleBody(&aw.writer, gpa, &[_]Article{}, article, "", null);
     if (std.mem.find(u8, aw.written(), needle) == null) {
         std.debug.print("expected body to contain:\n{s}\n--- actual ---\n{s}\n", .{ needle, aw.written() });
         return error.NeedleNotFound;
@@ -1654,7 +1724,7 @@ test "renderArticleBody resolves cross-article links against langref_base" {
     {
         var aw = std.Io.Writer.Allocating.init(gpa);
         defer aw.deinit();
-        try renderArticleBody(&aw.writer, gpa, &[_]Article{}, &article, "");
+        try renderArticleBody(&aw.writer, gpa, &[_]Article{}, &article, "", null);
         try testing.expect(std.mem.find(u8, aw.written(), "href=\"expressions/#value\"") != null);
         try testing.expect(std.mem.find(u8, aw.written(), "href=\"./\"") != null);
     }
@@ -1664,7 +1734,7 @@ test "renderArticleBody resolves cross-article links against langref_base" {
     {
         var aw = std.Io.Writer.Allocating.init(gpa);
         defer aw.deinit();
-        try renderArticleBody(&aw.writer, gpa, &[_]Article{}, &article, "../");
+        try renderArticleBody(&aw.writer, gpa, &[_]Article{}, &article, "../", null);
         try testing.expect(std.mem.find(u8, aw.written(), "href=\"../expressions/#value\"") != null);
         try testing.expect(std.mem.find(u8, aw.written(), "href=\"../\"") != null);
     }
@@ -1686,7 +1756,7 @@ test "renderArticleBody honors explicit heading ids and hides the attribute" {
     // ...and the `{#values}` attribute is not rendered as visible text.
     var aw = std.Io.Writer.Allocating.init(gpa);
     defer aw.deinit();
-    try renderArticleBody(&aw.writer, gpa, &[_]Article{}, &article, "");
+    try renderArticleBody(&aw.writer, gpa, &[_]Article{}, &article, "", null);
     try testing.expect(std.mem.find(u8, aw.written(), "{#values}") == null);
 }
 
@@ -1772,7 +1842,7 @@ fn renderDocCommentForTest(gpa: Allocator, doc: []const u8) Allocator.Error![]u8
         .ctx = undefined, // testShorthandRef needs no context
 
         .render = testShorthandRef,
-    }, &slugger, "List.map") catch |err| switch (err) {
+    }, &slugger, "List.map", null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.WriteFailed => unreachable, // Allocating writer only fails on OOM
     };
@@ -1903,6 +1973,98 @@ test "a link with a disallowed URL scheme renders as its label alone" {
     try expectDocComment(gpa, "[a](mailto:x@y.z)\n", "<a href=\"mailto:x@y.z\">a</a>");
     try expectDocComment(gpa, "[a](docs/a:b)\n", "<a href=\"docs/a:b\">a</a>");
     try expectInline(gpa, "[a](https://roc-lang.org)", "<a href=\"https://roc-lang.org\">a</a>");
+}
+
+/// Writes each disallowed link a render reports to `out`, as `<line>: <url>`.
+const CollectedLinks = struct {
+    out: *std.Io.Writer,
+
+    fn sink(self: *const CollectedLinks) DisallowedLinks {
+        return .{ .ctx = self, .report = report };
+    }
+
+    fn report(ctx: *const anyopaque, url: []const u8, line: u32) Allocator.Error!void {
+        const self: *const CollectedLinks = @ptrCast(@alignCast(ctx));
+        self.out.print("{d}: {s}\n", .{ line, url }) catch return error.OutOfMemory; // an Allocating writer only fails on OOM
+    }
+};
+
+test "a doc comment reports each disallowed link with the source line it starts on" {
+    const gpa = testing.allocator;
+    var reported = std.Io.Writer.Allocating.init(gpa);
+    defer reported.deinit();
+    const collected = CollectedLinks{ .out = &reported.writer };
+    var slugger = Slugger.init(gpa);
+    defer slugger.deinit();
+    var html = std.Io.Writer.Allocating.init(gpa);
+    defer html.deinit();
+
+    const doc =
+        \A [fine](https://roc-lang.org) link and a [bad](javascript:a) one,
+        \then a soft-wrapped [second](vbscript:b) and [third](data:c).
+        \
+        \```
+        \[in code](javascript:not-a-link)
+        \```
+        \
+        \## A [heading](javascript:d)
+        \
+        \- item [e](javascript:e)
+        \
+        \> quoted [f](javascript:f)
+        \
+        \| a | b |
+        \| - | - |
+        \| [g](javascript:g) | `[h](javascript:h)` |
+        \
+    ;
+    try renderDocComment(&html.writer, gpa, doc, "", .{
+        .ctx = undefined, // testShorthandRef needs no context
+        .render = testShorthandRef,
+    }, &slugger, "x", collected.sink());
+    try testing.expectEqualStrings(
+        \0: javascript:a
+        \1: vbscript:b
+        \1: data:c
+        \7: javascript:d
+        \9: javascript:e
+        \11: javascript:f
+        \15: javascript:g
+        \
+    , reported.written());
+}
+
+test "an article reports a disallowed link in its title heading once" {
+    const gpa = testing.allocator;
+    var reported = std.Io.Writer.Allocating.init(gpa);
+    defer reported.deinit();
+    const collected = CollectedLinks{ .out = &reported.writer };
+    var html = std.Io.Writer.Allocating.init(gpa);
+    defer html.deinit();
+
+    const markdown =
+        \Intro line.
+        \
+        \# Title [t](javascript:t)
+        \
+        \Body [b](javascript:b).
+        \
+    ;
+    const article = Article{
+        .slug = "a",
+        .title = "Title [t](javascript:t)",
+        .source_path = "a.md",
+        .markdown = markdown,
+        .is_index = false,
+    };
+    try renderArticleBody(&html.writer, gpa, &[_]Article{}, &article, "", collected.sink());
+    try testing.expectEqualStrings(
+        \2: javascript:t
+        \4: javascript:b
+        \
+    , reported.written());
+    // The skipped title heading renders nothing into the page body.
+    try testing.expect(std.mem.find(u8, html.written(), "<h1 id=") == null);
 }
 
 test "linkUrlScheme reads the scheme the way a browser does" {
@@ -2076,7 +2238,7 @@ test "renderArticleBody links every section heading to its own anchor" {
 
     var aw = std.Io.Writer.Allocating.init(gpa);
     defer aw.deinit();
-    try renderArticleBody(&aw.writer, gpa, &[_]Article{}, &article, "");
+    try renderArticleBody(&aw.writer, gpa, &[_]Article{}, &article, "", null);
     const html = aw.written();
 
     var headings_seen: usize = 0;

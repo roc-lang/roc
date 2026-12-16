@@ -21774,6 +21774,38 @@ fn printVerboseStats(writer: anytype, result: *const CheckResult) void {
     }
 }
 
+/// Writes `text` with each control character (which could otherwise move the
+/// cursor or restyle the terminal) written as a `\xNN` escape, and each
+/// bidirectional control (which could reorder the text around it) spelled out.
+fn writeWithControlsEscaped(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const c = text[i];
+        if (c < 0x20 or c == 0x7f) {
+            try w.writeAll(text[start..i]);
+            try w.print("\\x{x:0>2}", .{c});
+            i += 1;
+            start = i;
+        } else if (base.bidi.at(text[i..])) |control| {
+            try w.writeAll(text[start..i]);
+            try w.writeAll(control.visible);
+            i += control.utf8.len;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    try w.writeAll(text[start..]);
+}
+
+test "writeWithControlsEscaped makes terminal and bidirectional controls visible" {
+    var aw = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer aw.deinit();
+    try writeWithControlsEscaped(&aw.writer, "java\x1b[31mscript:\u{202e}x\x7f");
+    try std.testing.expectEqualStrings("java\\x1b[31mscript:<U+202E RLO>x\\x7f", aw.written());
+}
+
 /// Serves the generated documentation over HTTP until the process is stopped.
 fn serveDocumentation(ctx: *CliCtx, docs_dir: []const u8, port: u16) CliMainError!void {
     var errors: docs_server.ErrorLog = .{ .writer = ctx.io.stderr() };
@@ -22835,9 +22867,32 @@ fn writeDocsSite(
         }
         broken_links.deinit(ctx.gpa);
     }
-    render_html.renderPackageDocs(ctx.gpa, ctx.io.std_io, &package_docs, base_output_dir, &broken_links, if (langref) |*lr| lr else null) catch |err| {
+    var disallowed_links: std.ArrayListUnmanaged(render_html.DisallowedLink) = .empty;
+    defer {
+        for (disallowed_links.items) |link| ctx.gpa.free(link.url);
+        disallowed_links.deinit(ctx.gpa);
+    }
+    render_html.renderPackageDocs(ctx.gpa, ctx.io.std_io, &package_docs, base_output_dir, &broken_links, &disallowed_links, if (langref) |*lr| lr else null) catch |err| {
         return err;
     };
+
+    if (disallowed_links.items.len > 0) {
+        const stderr = ctx.io.stderr();
+        const report_config = ctx.reportConfig(.stderr);
+        try stderr.print("Warning: {d} doc link(s) were rendered as plain text, because their URL scheme is not http, https, or mailto:\n", .{disallowed_links.items.len});
+        for (disallowed_links.items) |link| {
+            const path = if (link.source_path.len > 0) link.source_path else link.source_module;
+            const display_path = try reporting.displayPath(ctx.gpa, path, report_config.source_path_base);
+            defer ctx.gpa.free(display_path);
+            if (link.source_line > 0) {
+                try stderr.print("  {s}:{d}: ", .{ display_path, link.source_line });
+            } else {
+                try stderr.print("  {s}: ", .{display_path});
+            }
+            try writeWithControlsEscaped(stderr, link.url);
+            try stderr.writeAll("\n");
+        }
+    }
 
     if (broken_links.items.len > 0) {
         // Report while the link data is alive, through the writer the CLI
