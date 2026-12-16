@@ -295,20 +295,10 @@ pub fn restore(gpa: Allocator, cache_manager: ?*CacheManager, key: object_cache.
     };
     const bytes = loaded.bytes;
     defer manager.allocator.free(bytes);
-    const entry = object_cache.decode(gpa, bytes) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidEntry => {
-            if (dev_diagnostics.isSet(.trace_boxy_work)) std.debug.print("boxy-work: object cache entry for key {s} is not an entry ({d} bytes)\n", .{ &std.fmt.bytesToHex(key.bytes[0..8], .lower), bytes.len });
-            manager.rejectEntry(.checked, .boxy_object, key.bytes, object_cache.scope, loaded.stamp, "it does not decode as a Boxy object", .{});
-            return null;
-        },
-    };
+    const entry = try object_cache.decode(gpa, bytes);
     errdefer object_cache.deinitEntry(gpa, entry);
-    if (!imageReads(entry, imageKind(target))) {
-        if (dev_diagnostics.isSet(.trace_boxy_work)) std.debug.print("boxy-work: object cache entry for key {s} holds no image this compiler reads\n", .{&std.fmt.bytesToHex(key.bytes[0..8], .lower)});
-        object_cache.deinitEntry(gpa, entry);
-        return null;
-    }
+    // The key names the target, so the entry holds an image of its kind.
+    if (base.checks_cache_contents and !imageReads(entry, imageKind(target))) base.invariant("the Boxy object cache entry for key {x} holds no image this compiler reads", .{&key.bytes});
     try recordInterfaces(interfaces, entry);
     return entry;
 }
@@ -317,9 +307,8 @@ pub fn restore(gpa: Allocator, cache_manager: ?*CacheManager, key: object_cache.
 /// its code locations, if it has them, a table this compiler reads. A
 /// native library unit's entry carries both; a native root unit's, which no
 /// compile-time evaluation loads, only the image; a wasm unit's only its
-/// wasm image, which is all of its code. An entry that does not read is
-/// bytes this compiler did not write (a miss), never a link-time or
-/// compile-time evaluation failure.
+/// wasm image, which is all of its code. Debug builds check this of every
+/// entry they restore.
 fn imageReads(entry: object_cache.Entry, kind: ImageKind) bool {
     const function_metadata: ?lir.CheckedPipeline.BoxyFunctionMetadata.MetadataView = if (entry.function_metadata.len != 0) metadata: {
         if (kind != .native or entry.image.len == 0) return false;
@@ -362,26 +351,19 @@ fn restoreMapped(gpa: Allocator, cache_manager: ?*CacheManager, key: object_cach
         if (dev_diagnostics.isSet(.trace_boxy_work)) std.debug.print("boxy-work: no object cache entry for key {s}\n", .{&std.fmt.bytesToHex(key.bytes[0..8], .lower)});
         return null;
     };
-    const entry = object_cache.decodeView(gpa, data.data()) catch |err| switch (err) {
-        error.OutOfMemory => {
-            data.deinit(gpa);
-            return error.OutOfMemory;
-        },
-        error.InvalidEntry => {
-            manager.rejectEntry(.checked, .boxy_object, key.bytes, object_cache.scope, data.stamp, "it does not decode as a Boxy object", .{});
-            data.deinit(gpa);
-            return null;
-        },
+    const entry = object_cache.decodeView(gpa, data.data()) catch |err| {
+        data.deinit(gpa);
+        return err;
     };
     errdefer {
         object_cache.deinitEntryView(gpa, entry);
         data.deinit(gpa);
     }
-    if ((entry.function_metadata.len != 0) != function_metadata or !imageReads(entry, imageKind(target))) {
-        if (dev_diagnostics.isSet(.trace_boxy_work)) std.debug.print("boxy-work: object cache entry for key {s} holds no image this compiler reads\n", .{&std.fmt.bytesToHex(key.bytes[0..8], .lower)});
-        object_cache.deinitEntryView(gpa, entry);
-        data.deinit(gpa);
-        return null;
+    // The key names the target and whether the unit is a function unit, so
+    // the entry holds an image of its kind and function metadata exactly
+    // when the unit is one.
+    if (base.checks_cache_contents and ((entry.function_metadata.len != 0) != function_metadata or !imageReads(entry, imageKind(target)))) {
+        base.invariant("the Boxy object cache entry for key {x} holds no image this compiler reads", .{&key.bytes});
     }
     try recordInterfaces(interfaces, entry);
     return .{ .entry = entry, .data = data };
@@ -557,12 +539,10 @@ fn restoreOrBuildUnit(unit: Unit) BuildError!Built {
         if (dev_diagnostics.isSet(.trace_boxy_work)) std.debug.print("boxy-work: embedded entry for {s} key {s}\n", .{ module_name, &std.fmt.bytesToHex(unit.key.bytes[0..8], .lower) });
         // The compiler's build wrote these bytes with this compiler's
         // encoder, for an ordinary unit of a target this compiler compiles.
-        const entry = object_cache.decodeView(gpa, bytes) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidEntry => base.invariant("the embedded entry of module {s} does not decode", .{module_name}),
-        };
-        std.debug.assert(entry.function_metadata.len == 0 and unit.config.boxy_function_unit == null);
-        if (std.debug.runtime_safety) std.debug.assert(imageReads(entry, imageKind(unit.target)));
+        const entry = try object_cache.decodeView(gpa, bytes);
+        if (base.checks_cache_contents and (entry.function_metadata.len != 0 or unit.config.boxy_function_unit != null or !imageReads(entry, imageKind(unit.target)))) {
+            base.invariant("the embedded entry of module {s} is not an ordinary unit of this target", .{module_name});
+        }
         recordInterfaces(unit.interfaces, entry) catch |err| {
             object_cache.deinitEntryView(gpa, entry);
             return err;

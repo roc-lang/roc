@@ -1751,6 +1751,10 @@ pub const CFStmt = union(enum) {
         /// One per field in checked field order; none when the target's
         /// layout is zero-sized, which stores no field.
         fields: LocalSpan,
+        /// Set by ARC when the aggregate is a borrow of its single
+        /// refcounted operand: it holds no unit, and the operand keeps its
+        /// own.
+        borrowed: bool = false,
         next: CFStmtId,
     },
     assign_tag: struct {
@@ -1758,6 +1762,9 @@ pub const CFStmt = union(enum) {
         variant_index: u32,
         discriminant: u32,
         payload: ?LocalId,
+        /// Set by ARC when the tag is a borrow of its refcounted payload: it
+        /// holds no unit, and the payload keeps its own.
+        borrowed: bool = false,
         next: CFStmtId,
     },
     store_struct: struct {
@@ -1778,6 +1785,10 @@ pub const CFStmt = union(enum) {
         target: LocalId,
         value: LocalId,
         mode: SetLocalWriteMode,
+        /// Set by ARC on an `initialize_join_param` write into a borrowed
+        /// join parameter: the parameter borrows the value and the write
+        /// transfers no unit.
+        borrowed: bool = false,
         next: CFStmtId,
     },
     debug: struct {
@@ -2020,7 +2031,13 @@ pub const ProcShapes = packed struct(u32) {
     /// A function value packing, which may be built in its frame, or a loop
     /// step slot, which is.
     erased_pack: bool = false,
-    reserved: u14 = 0,
+    /// A 128-bit division, remainder or modulo, or a Dec multiplication,
+    /// whose operand may be a literal (`LirStore.isLiteralOperandCandidate`).
+    literal_operand_arithmetic: bool = false,
+    /// A 128-bit integer or Dec literal, which such an operation may take as
+    /// an operand.
+    wide_literal: bool = false,
+    reserved: u12 = 0,
 
     pub fn merged(self: ProcShapes, other: ProcShapes) ProcShapes {
         return @bitCast(@as(u32, @bitCast(self)) | @as(u32, @bitCast(other)));

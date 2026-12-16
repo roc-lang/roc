@@ -398,10 +398,10 @@ const min_export_record_size = 32 + 4 * @sizeOf(u64) + 4 + 5 * @sizeOf(u32);
 /// The bytes of an expect-site or test-root record: a digest and two words.
 const table_record_size = 32 + 2 * @sizeOf(u32);
 
-/// Why cached bytes are not an entry: a file this compiler did not write
-/// (another entry format, or a truncated or altered file). The cache
-/// treats it as a miss.
-pub const DecodeError = error{InvalidEntry} || Allocator.Error;
+/// Decoding allocates the entry's records. Its bytes are the ones this
+/// compiler's encoder wrote, which Debug builds check as they are read
+/// (design.md "Cache storage").
+pub const DecodeError = Allocator.Error;
 
 /// Decode an entry's bytes. Every slice of the result is allocated from
 /// `allocator`; free them with `deinitEntry`. The image is copied to memory
@@ -432,12 +432,12 @@ pub fn decode(allocator: Allocator, bytes: []const u8) DecodeError!Entry {
 /// boundary, the image is page-aligned.
 pub fn decodeView(allocator: Allocator, bytes: []const u8) DecodeError!Entry {
     var reader = Reader{ .bytes = bytes };
-    const found_magic = try reader.take(magic.len);
-    if (!std.mem.eql(u8, found_magic, magic)) return error.InvalidEntry;
-    if (try reader.word32() != format_version) return error.InvalidEntry;
-    const exports_digest = (try reader.take(32))[0..32].*;
-    const export_count = try reader.word32();
-    if (export_count > (bytes.len - reader.at) / min_export_record_size) return error.InvalidEntry;
+    const found_magic = reader.take(magic.len);
+    const found_version = reader.word32();
+    if (base.checks_cache_contents and (!std.mem.eql(u8, found_magic, magic) or found_version != format_version)) corrupt();
+    const exports_digest = (reader.take(32))[0..32].*;
+    const export_count = reader.word32();
+    reader.expectCount(export_count, min_export_record_size);
     const exports = try allocator.alloc(ExportRecord, export_count);
     errdefer allocator.free(exports);
     var decoded_exports: usize = 0;
@@ -448,45 +448,45 @@ pub fn decodeView(allocator: Allocator, bytes: []const u8) DecodeError!Entry {
         allocator.free(record.slot_fills);
     };
     for (exports) |*record| {
-        const identity = try reader.take(32);
+        const identity = reader.take(32);
         record.* = .{
             .identity = identity[0..32].*,
-            .rc_borrowed_params = try reader.word64(),
-            .rc_ret_lenders = try reader.word64(),
-            .rc_read_only_params = try reader.word64(),
-            .rc_ret_unique_fields = try reader.word64(),
-            .rc_ret_borrowed = try reader.flag(),
-            .rc_ret_unique = try reader.flag(),
-            .may_leave_pending = try reader.flag(),
-            .tail_carry = try reader.flag(),
+            .rc_borrowed_params = reader.word64(),
+            .rc_ret_lenders = reader.word64(),
+            .rc_read_only_params = reader.word64(),
+            .rc_ret_unique_fields = reader.word64(),
+            .rc_ret_borrowed = reader.flag(),
+            .rc_ret_unique = reader.flag(),
+            .may_leave_pending = reader.flag(),
+            .tail_carry = reader.flag(),
             .rc_ret_conditions = &.{},
         };
-        const condition_count = try reader.word32();
-        if (condition_count > (bytes.len - reader.at) / @sizeOf(u32)) return error.InvalidEntry;
+        const condition_count = reader.word32();
+        reader.expectCount(condition_count, @sizeOf(u32));
         const conditions = try allocator.alloc(u32, condition_count);
         errdefer allocator.free(conditions);
-        for (conditions) |*word| word.* = try reader.word32();
-        const outcome_count = try reader.word32();
-        if (outcome_count > (bytes.len - reader.at) / @sizeOf(u32)) return error.InvalidEntry;
+        for (conditions) |*word| word.* = reader.word32();
+        const outcome_count = reader.word32();
+        reader.expectCount(outcome_count, @sizeOf(u32));
         const outcomes = try allocator.alloc(u32, outcome_count);
         errdefer allocator.free(outcomes);
-        for (outcomes) |*word| word.* = try reader.word32();
-        record.nonescaping_fn_params = try reader.word64();
-        record.capture_reuse_fn_params = try reader.word64();
-        const needs_len = try reader.word32();
-        const needs = try allocator.dupe(u8, try reader.take(needs_len));
+        for (outcomes) |*word| word.* = reader.word32();
+        record.nonescaping_fn_params = reader.word64();
+        record.capture_reuse_fn_params = reader.word64();
+        const needs_len = reader.word32();
+        const needs = try allocator.dupe(u8, reader.take(needs_len));
         errdefer allocator.free(needs);
-        const fill_count = try reader.word32();
-        if (fill_count > (bytes.len - reader.at) / @sizeOf(u32)) return error.InvalidEntry;
+        const fill_count = reader.word32();
+        reader.expectCount(fill_count, @sizeOf(u32));
         const fills = try allocator.alloc(u32, fill_count);
         errdefer allocator.free(fills);
-        for (fills) |*word| word.* = try reader.word32();
+        for (fills) |*word| word.* = reader.word32();
         record.rc_ret_conditions = conditions;
         record.rc_outcomes = outcomes;
         record.table_needs = needs;
         record.slot_fills = fills;
-        record.template = @fromBackingInt(try reader.word32());
-        record.visible = try reader.flag();
+        record.template = @fromBackingInt(reader.word32());
+        record.visible = reader.flag();
         decoded_exports += 1;
     }
     const hosted_symbols = try decodeSymbols(allocator, &reader);
@@ -495,39 +495,39 @@ pub fn decodeView(allocator: Allocator, bytes: []const u8) DecodeError!Entry {
     errdefer freeSymbols(allocator, link_root_symbols);
     const app_export_symbols = try decodeSymbols(allocator, &reader);
     errdefer freeSymbols(allocator, app_export_symbols);
-    const digest_count = try reader.word32();
-    if (digest_count > (bytes.len - reader.at) / 32) return error.InvalidEntry;
+    const digest_count = reader.word32();
+    reader.expectCount(digest_count, 32);
     const host_boundary_digests = try allocator.alloc([32]u8, digest_count);
     errdefer allocator.free(host_boundary_digests);
-    for (host_boundary_digests) |*digest| digest.* = (try reader.take(32))[0..32].*;
-    const site_count = try reader.word32();
-    if (site_count > (bytes.len - reader.at) / table_record_size) return error.InvalidEntry;
+    for (host_boundary_digests) |*digest| digest.* = (reader.take(32))[0..32].*;
+    const site_count = reader.word32();
+    reader.expectCount(site_count, table_record_size);
     const expect_sites = try allocator.alloc(ExpectSiteRecord, site_count);
     errdefer allocator.free(expect_sites);
     for (expect_sites) |*site| site.* = .{
-        .module = (try reader.take(32))[0..32].*,
-        .region_start = try reader.word32(),
-        .region_end = try reader.word32(),
+        .module = (reader.take(32))[0..32].*,
+        .region_start = reader.word32(),
+        .region_end = reader.word32(),
     };
-    const root_count = try reader.word32();
-    if (root_count > (bytes.len - reader.at) / table_record_size) return error.InvalidEntry;
+    const root_count = reader.word32();
+    reader.expectCount(root_count, table_record_size);
     const test_roots = try allocator.alloc(TestRootRecord, root_count);
     errdefer allocator.free(test_roots);
     for (test_roots) |*root| root.* = .{
-        .module = (try reader.take(32))[0..32].*,
-        .root_index = try reader.word32(),
-        .symbol = try reader.word32(),
+        .module = (reader.take(32))[0..32].*,
+        .root_index = reader.word32(),
+        .symbol = reader.word32(),
     };
-    const pieces_len = try reader.word64();
-    const pieces = try reader.take(std.math.cast(usize, pieces_len) orelse return error.InvalidEntry);
-    const code_locations_len = try reader.word64();
-    const code_locations = try reader.take(std.math.cast(usize, code_locations_len) orelse return error.InvalidEntry);
-    const metadata_len = try reader.word64();
-    const function_metadata = try reader.take(std.math.cast(usize, metadata_len) orelse return error.InvalidEntry);
-    const image_len = try reader.word64();
-    const image_size = std.math.cast(usize, image_len) orelse return error.InvalidEntry;
-    if (image_size != 0) _ = try reader.take(imagePadding(reader.at));
-    const image = try reader.take(image_size);
+    const pieces_len = reader.word64();
+    const pieces = reader.take(@intCast(pieces_len));
+    const code_locations_len = reader.word64();
+    const code_locations = reader.take(@intCast(code_locations_len));
+    const metadata_len = reader.word64();
+    const function_metadata = reader.take(@intCast(metadata_len));
+    const image_len = reader.word64();
+    const image_size: usize = @intCast(image_len);
+    if (image_size != 0) _ = reader.take(imagePadding(reader.at));
+    const image = reader.take(image_size);
     return .{
         .exports = exports,
         .exports_digest = exports_digest,
@@ -545,15 +545,15 @@ pub fn decodeView(allocator: Allocator, bytes: []const u8) DecodeError!Entry {
 }
 
 fn decodeSymbols(allocator: Allocator, reader: *Reader) DecodeError![]const []const u8 {
-    const count = try reader.word32();
-    if (count > (reader.bytes.len - reader.at) / @sizeOf(u32)) return error.InvalidEntry;
+    const count = reader.word32();
+    reader.expectCount(count, @sizeOf(u32));
     const symbols = try allocator.alloc([]const u8, count);
     errdefer allocator.free(symbols);
     var decoded: usize = 0;
     errdefer for (symbols[0..decoded]) |symbol| allocator.free(symbol);
     for (symbols) |*symbol| {
-        const len = try reader.word32();
-        symbol.* = try allocator.dupe(u8, try reader.take(len));
+        const len = reader.word32();
+        symbol.* = try allocator.dupe(u8, reader.take(len));
         decoded += 1;
     }
     return symbols;
@@ -591,33 +591,43 @@ pub fn deinitEntryView(allocator: Allocator, entry: Entry) void {
     allocator.free(entry.test_roots);
 }
 
+/// Reads an entry's bytes in order. Debug builds check every read against
+/// the end of the bytes.
 const Reader = struct {
     bytes: []const u8,
     at: usize = 0,
 
-    fn take(self: *Reader, len: usize) error{InvalidEntry}![]const u8 {
-        if (self.bytes.len - self.at < len) return error.InvalidEntry;
+    fn take(self: *Reader, len: usize) []const u8 {
+        if (base.checks_cache_contents and self.bytes.len - self.at < len) corrupt();
         const slice = self.bytes[self.at..][0..len];
         self.at += len;
         return slice;
     }
 
-    fn word32(self: *Reader) error{InvalidEntry}!u32 {
-        return std.mem.readInt(u32, (try self.take(4))[0..4], .little);
+    fn word32(self: *Reader) u32 {
+        return std.mem.readInt(u32, self.take(4)[0..4], .little);
     }
 
-    fn word64(self: *Reader) error{InvalidEntry}!u64 {
-        return std.mem.readInt(u64, (try self.take(8))[0..8], .little);
+    fn word64(self: *Reader) u64 {
+        return std.mem.readInt(u64, self.take(8)[0..8], .little);
     }
 
-    fn flag(self: *Reader) error{InvalidEntry}!bool {
-        return switch ((try self.take(1))[0]) {
-            0 => false,
-            1 => true,
-            else => error.InvalidEntry,
-        };
+    fn flag(self: *Reader) bool {
+        const byte = self.take(1)[0];
+        if (base.checks_cache_contents and byte > 1) corrupt();
+        return byte == 1;
+    }
+
+    /// Debug builds: `count` records of at least `record_size` bytes each
+    /// fit in the bytes left.
+    fn expectCount(self: *const Reader, count: u32, record_size: usize) void {
+        if (base.checks_cache_contents and count > (self.bytes.len - self.at) / record_size) corrupt();
     }
 };
+
+fn corrupt() noreturn {
+    base.invariant("a Boxy object cache entry is not the one this compiler's encoder wrote", .{});
+}
 
 fn appendU32(bytes: *std.ArrayList(u8), allocator: Allocator, value: u32) Allocator.Error!void {
     var buffer: [4]u8 = undefined;
@@ -735,16 +745,6 @@ test "a Boxy object entry round-trips through its bytes" {
     try std.testing.expectEqualStrings(entry.image, decoded.image);
     try std.testing.expectEqual(@as(usize, 0), (file_offset + bytes.len - entry.image.len) % image_alignment);
 
-    // A body cut short, wrong magic, and the old layout are not entries.
-    try std.testing.expectError(error.InvalidEntry, decode(allocator, bytes[0 .. bytes.len - 1]));
-    var altered = try allocator.dupe(u8, bytes);
-    defer allocator.free(altered);
-    altered[0] = 'X';
-    try std.testing.expectError(error.InvalidEntry, decode(allocator, altered));
-    altered[0] = magic[0];
-    std.mem.writeInt(u32, altered[4..8], format_version - 1, .little);
-    try std.testing.expectError(error.InvalidEntry, decode(allocator, altered));
-
     // Needs lists round-trip with the rest of their export record.
     const needs_records: []const ExportRecord = &.{.{ .identity = @splat(3), .rc_borrowed_params = 0, .rc_ret_lenders = 0, .rc_read_only_params = 0, .rc_ret_unique_fields = 0, .rc_ret_borrowed = false, .rc_ret_unique = false, .may_leave_pending = false, .tail_carry = false, .rc_ret_conditions = &.{}, .table_needs = "a needs list" }};
     const needs_entry: Entry = .{
@@ -828,17 +828,19 @@ test "a hosted bindings digest is a function of the bindings in order" {
     try std.testing.expect(!std.mem.eql(u8, &baseline, &hostedBindingsDigest(bindings[0..1])));
 }
 
-test "a count larger than the bytes behind it is a miss, not an allocation" {
+fn decodeEntryWithOversizedExportCount() Allocator.Error!void {
     const gpa = std.testing.allocator;
     const encoded = try encode(gpa, .{ .exports = &.{}, .exports_digest = try exportRecordsDigest(gpa, &.{}), .hosted_symbols = &.{}, .pieces = "pieces" });
     defer gpa.free(encoded);
-    const count_offset = magic.len + @sizeOf(u32) + 32;
-    for ([_]usize{ count_offset, count_offset + @sizeOf(u32) }) |offset| {
-        const damaged = try gpa.dupe(u8, encoded);
-        defer gpa.free(damaged);
-        std.mem.writeInt(u32, damaged[offset..][0..4], std.math.maxInt(u32), .little);
-        try std.testing.expectError(error.InvalidEntry, decode(gpa, damaged));
-    }
+    const damaged = try gpa.dupe(u8, encoded);
+    defer gpa.free(damaged);
+    std.mem.writeInt(u32, damaged[magic.len + @sizeOf(u32) + 32 ..][0..4], std.math.maxInt(u32), .little);
+    _ = try decode(gpa, damaged);
+}
+
+test "Debug builds reject a Boxy object entry whose count exceeds the bytes behind it" {
+    if (!base.checks_cache_contents) return error.SkipZigTest;
+    try base.death_test.expectPanic("Boxy object cache entry is not the one this compiler's encoder wrote", decodeEntryWithOversizedExportCount, .{});
 }
 
 test "function unit variants preserve content addressing and separate ordinary objects" {

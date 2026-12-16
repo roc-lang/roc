@@ -664,6 +664,13 @@ pub const Worker = struct {
     /// filled with that type's, so the worker's inputs are the generic
     /// worker's.
     list_int: ?ListIntSlot = null,
+    /// For a lambda worker instantiated where it is constructed (a
+    /// generalized lambda that is not a local procedure, whose construction
+    /// edge is its only instantiation): the types its own scheme variables
+    /// take there, in its creator's scope, which its body binds them to.
+    /// Their descriptors stay inputs, filled with those types', so the
+    /// worker's inputs are the generic worker's.
+    own_bound: []const TypeId = &.{},
     /// Evidence parameters that are runtime dictionaries, in hidden
     /// dictionary order (indices into the template's params).
     dictionary_params: []const u32,
@@ -2477,6 +2484,7 @@ pub const Program = struct {
         capture_types: []const TypeId,
         fn_ty: TypeId,
         own: ?LocalScheme,
+        own_bound: ?[]const TypeId,
     ) Allocator.Error!WorkerId {
         const outer = self.reuseOriginal(outer_creator);
         const outer_worker = self.worker(outer).*;
@@ -2492,18 +2500,33 @@ pub const Program = struct {
         const key: WorkerKey = .{ .lambda = .{ .module = outer_worker.module, .expr = lambda_expr, .outer = outer, .captured_scheme = if (own) |scheme| scheme.per_call == false and (try self.isLocalProc(outer_worker.module, lambda_expr)) else false } };
         if (self.worker_ids.get(key)) |existing| return existing;
         const scheme_vars = if (own) |scheme| try std.mem.concat(self.arena.allocator(), checked.CheckedTypeId, &.{ outer_worker.scheme_vars, scheme.scheme_vars }) else outer_worker.scheme_vars;
-        // A lambda of an integer list worker's scope binds the item variable
-        // to that worker's integer type, in its signature and captures as in
-        // its body.
+        // A lambda binds each variable its creator's scope binds (an integer
+        // list worker's item variable, or an instantiated lambda's own
+        // variables), and, when it is instantiated where it is constructed,
+        // its own variables to the construction's types: in its signature
+        // and captures as in its body.
         var lambda_ty = fn_ty;
         const stored_capture_types = try self.arena.allocator().dupe(TypeId, capture_types);
-        if (outer_worker.list_int) |list_int| {
+        const stored_own_bound: []const TypeId = if (own_bound) |types_at| blk: {
+            const scheme = own orelse invariant("a lambda's own variables were bound without a scheme of its own");
+            if (scheme.per_call or types_at.len != scheme.scheme_vars.len) invariant("an instantiated lambda's bound types differ from its scheme");
+            break :blk try self.arena.allocator().dupe(TypeId, types_at);
+        } else &.{};
+        {
             const bound = try self.allocator.alloc(TypeId, scheme_vars.len);
             defer self.allocator.free(bound);
-            for (bound, 0..) |*entry, index| entry.* = try self.store.variable(@intCast(index));
-            bound[list_int.slot] = try self.store.primitive(list_int.item.primitive());
-            lambda_ty = try self.substitute(self.allocator, fn_ty, bound);
-            for (stored_capture_types) |*capture_ty| capture_ty.* = try self.substitute(self.allocator, capture_ty.*, bound);
+            const outer_bound = (try self.scopeEnv(outer)).bound;
+            if (outer_bound.len != outer_worker.scheme_vars.len) invariant("a worker's scope binds a different number of variables than it has");
+            @memcpy(bound[0..outer_bound.len], outer_bound);
+            for (bound[outer_bound.len..], outer_bound.len..) |*entry, index| entry.* = try self.store.variable(@intCast(index));
+            @memcpy(bound[outer_bound.len..][0..stored_own_bound.len], stored_own_bound);
+            const binds = for (bound, 0..) |entry, index| {
+                if (entry != try self.store.variable(@intCast(index))) break true;
+            } else false;
+            if (binds) {
+                lambda_ty = try self.substitute(self.allocator, fn_ty, bound);
+                for (stored_capture_types) |*capture_ty| capture_ty.* = try self.substitute(self.allocator, capture_ty.*, bound);
+            }
         }
         const signature = switch (self.store.get(lambda_ty)) {
             .function => |function| function,
@@ -2533,6 +2556,7 @@ pub const Program = struct {
             .scheme_vars = scheme_vars,
             .row_nodes = outer_worker.row_nodes,
             .list_int = outer_worker.list_int,
+            .own_bound = stored_own_bound,
             .dictionary_params = &.{},
             .params = try self.arena.allocator().dupe(TypeId, self.store.span(signature.args)),
             .ret = signature.ret,
@@ -4922,6 +4946,17 @@ pub const Program = struct {
             const bound = try arena.alloc(TypeId, target.scheme_vars.len);
             for (bound, 0..) |*slot, index| slot.* = try self.store.variable(@intCast(index));
             if (target.list_int) |list_int| bound[list_int.slot] = try self.store.primitive(list_int.item.primitive());
+            // A lambda's scope leads with its creator's, binding what that
+            // binds, then its own variables, bound to their types at its
+            // construction when it is instantiated there.
+            switch (target.key) {
+                .lambda => |key| {
+                    const outer_bound = (try self.scopeEnv(key.outer)).bound;
+                    @memcpy(bound[0..outer_bound.len], outer_bound);
+                    @memcpy(bound[outer_bound.len..][0..target.own_bound.len], target.own_bound);
+                },
+                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => {},
+            }
             const positions = try arena.create(types.VarPositions);
             positions.* = try types.VarPositions.init(arena, target.scheme_vars);
             const built = try arena.create(types.Env);
