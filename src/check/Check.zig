@@ -12513,7 +12513,7 @@ const GeneralizedVarQuery = enum {
     /// Any quantified variable.
     any,
     /// A quantified variable whose instances need evidence: one with a
-    /// static dispatch constraint, or a literal's still-undetermined type.
+    /// static dispatch constraint.
     evidence,
 
     fn matches(self: GeneralizedVarQuery, desc: types_mod.Descriptor) bool {
@@ -12521,7 +12521,7 @@ const GeneralizedVarQuery = enum {
         return switch (self) {
             .any => true,
             .evidence => switch (desc.content) {
-                .flex => |flex| flex.constraints.len() > 0 or flex.literal != .none,
+                .flex => |flex| flex.constraints.len() > 0,
                 .rigid => |rigid| rigid.constraints.len() > 0,
                 .alias, .structure, .err, .field_presence => false,
             },
@@ -17460,11 +17460,11 @@ fn hoistedRootIsIntrinsicallyKept(
         root.value_kind = .discarded;
         // A validation root evaluates its right-hand side once, with no
         // evidence of its own. A right-hand side whose type reaches a
-        // quantified variable that needs evidence (a `where` constraint or a
-        // literal's undetermined type) has that evidence supplied by the
-        // enclosing function, and can have a different value at each of its
-        // instances, so no single evaluation validates it (design.md
-        // "Compile-Time Constants and Hoisted Roots").
+        // quantified variable with a static dispatch constraint gets that
+        // constraint's evidence from the enclosing function and can have a
+        // different value at each of the function's instances, so no single
+        // evaluation validates it (design.md "Compile-Time Constants and
+        // Hoisted Roots").
         return !try self.typeReachesGeneralizedVar(ModuleEnv.varFrom(root.expr), .evidence);
     }
 

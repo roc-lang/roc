@@ -8598,8 +8598,8 @@ non-concrete or otherwise rejected prospective owner from losing the validation,
 while a kept owner prevents the right-hand side from evaluating twice.
 
 A validation-only root does not survive pruning when its right-hand side's
-type reaches a quantified variable that needs evidence: one with a static
-dispatch constraint, or a literal's still-undetermined type. That variable is
+type reaches a quantified variable with a static dispatch constraint (a
+`where` clause, or a numeral's conversion requirement). That variable is
 the enclosing function's: the function supplies its evidence and can give the
 right-hand side a different value at each of its instances, so one evaluation
 with no evidence of its own validates none of them. Such a destructure is
