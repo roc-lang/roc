@@ -245,7 +245,8 @@ release build: unreachable
 No stage adds release-build runtime checks for compiler invariants, emits
 fallback code, or silently repairs missing data in response to one. A
 user-facing failure (malformed source, a type error, a missing or unreadable
-file, allocation failure, a corrupt cache entry) is not a compiler invariant:
+file, allocation failure, a cache file that is not the length it records) is
+not a compiler invariant:
 it is reported or propagated as described for that failure, never asserted.
 
 Every `unreachable` keyword in the compiler's source carries a `//` comment
@@ -897,7 +898,8 @@ content-addressed files. Each cache
 identity includes compiler compatibility, family, logical group and key.
 Writers stage complete files beside their destination and install them by atomic
 rename. Readers own an open file or mapping; no writer truncates an installed
-file. Missing, corrupt, or incompatible entries are ordinary cache misses.
+file. A missing entry, and one that is not the length it records, is an
+ordinary cache miss.
 
 Every cache file the compiler reads back as data records its own total length
 in bytes at both ends: a 16-byte prefix holding the length (prefix and trailer
@@ -917,29 +919,80 @@ it computes no checksum. It catches truncation and appended bytes, and, because
 entries are renamed into place without being synced, a power loss that leaves
 a file at its full length with never-flushed blocks reading as zeros: flushing
 usually proceeds from the front, so such a file's trailer is what is lost. Loss
-confined to the middle of a file is not detected. A format's header lengths
-only locate its bodies: each body is bounds-checked against the payload (the
-file without its prefix and trailer) before it is sliced, so a header with a
-correct file length and garbage body lengths is still memory-safe, but bodies
-need not cover the payload exactly.
+confined to the middle of a file is not detected.
 
 The two prelinked-host families are not framed. A prelinked host record is
 copied into outputs by file range from block-aligned offsets, and each of its
 formats (ELF, Mach-O and COFF records, wasm unit images) already records its
-total size in its own header and checks it on load; a run host is an
-executable copied whole and launched, with no header of ours to carry a
-length.
+total size, which the reader compares with the file's length
+(`View.lengthMatches`) as its one check, in place of the framing: the Mach-O
+and COFF records in their trailer, which catches what the framing catches,
+and the ELF record and the wasm image at their start, which catches
+truncation and appended bytes but not a tail a power loss left zero-filled. A run host is an executable copied whole and launched, with no
+header of ours to carry a length.
 
-A loaded entry that fails the length check, or that its format then rejects as
-corrupt (an envelope that does not decode, a body that does not fit, an
-environment that fails validation, a parse-stage record or Boxy object that
-does not decode, a prelinked host record that is not one), is a miss: it is
-counted as an invalidation, named in one line under `--verbose`, and its file
-is deleted so no later build reads it again. The delete removes the path only
-while it still names the file that was loaded (same inode and size); a file
-another writer has renamed into place since is left alone. A failed delete is
-not an error. A test outcome file that does not parse records no outcomes and
-is replaced when the run files its outcomes.
+A loaded entry that fails its length check is a miss: it is counted as an
+invalidation, named in one line under `--verbose`, and its file is deleted so
+no later build reads it again. The delete removes the path only while it
+still names the file that was loaded (same inode and size); a file another
+writer has renamed into place since is left alone. A failed delete is not an
+error.
+
+Validating what a cache entry contains is FORBIDDEN in release builds. The
+length check above is the only check a release compiler makes of bytes it
+reads from its cache; everything past it (magic numbers, format versions,
+recorded keys and digests, header body lengths, list bounds, enum and bool
+values, table shapes, references between records, whether a record decodes
+at all) is read as written, with no bounds check, no decode error and no
+miss. The reasoning:
+
+- An entry is only ever written by this compiler, under a key that already
+  names everything the entry depends on, the compiler itself included (the
+  cache namespace is the compiler's compatibility identity, which changes
+  with its source and build options). A complete entry that the compiler
+  finds wrong can therefore only have been written wrong, by a compiler bug,
+  and the compiler does not defend against its own bugs with release-build
+  runtime checks ("Core Principles"). Those checks belong in
+  Debug builds.
+- Accidental damage, which is what a cache must survive, comes from writes
+  that did not finish: a killed process or a power loss. Atomic renames rule
+  out a partly written file at the final path, and the lengths at both ends
+  catch the file left short or zero-filled at its end by a power loss (for
+  the unframed prelinked hosts, as far as their recorded size does, above). That
+  is the whole of the damage the cache defends against.
+- Defending against deliberately crafted entries is futile. Whoever can
+  write to the cache can write a well-formed entry whose code does whatever
+  they want, which the compiler then links and runs; they already have code
+  execution and gain nothing from a malformed entry, so rejecting malformed
+  ones protects nothing.
+
+Debug builds check every entry they read, beyond its length, for exactly
+what release builds take on trust (`base.checks_cache_contents`), and a
+failed check is a compiler invariant: `base.invariant` (or its stage's
+wrapper), never a miss. These checks run in Debug builds only, and new ones
+may be added freely as long as they are gated the same way. Shared decoders
+for formats the compiler writes (Dev and wasm unit images, prelinked host
+records, Boxy function metadata, code location tables) follow the same rule
+for every caller, since every byte they decode was written by this compiler:
+cached, embedded in the compiler, or just built.
+
+None of this forbids:
+
+- Choosing among entries by what they record, which is not validation: an
+  entry filed under a typing key may hold the finalized output of another
+  evaluation, so a checked load compares its complete key to reuse either
+  all of it or only its typing; a canonicalized entry records the source pin
+  state its parse ran under, which its key does not name; a typing restore
+  reuses metadata only when its recorded sources are the current ones and its
+  references bind; a test outcome naming an inline expect in a module the
+  run cannot report against is not reused; and a package sidecar, which
+  every compiler version shares, is read only in its own format version.
+  These are ordinary misses in every build.
+- Handling I/O errors (a file that cannot be opened, mapped, or read), which
+  are misses or propagate as their reader says.
+- Validating inputs the compiler did not write: source files, packages and
+  their bundles, platform host executables and objects, and anything else a
+  user or another tool supplies.
 
 There is no cache catalog, index, lease, or background maintenance protocol.
 Each invocation owns a unique scratch directory and removes it on completion
@@ -983,13 +1036,16 @@ sorted method and exposure tables, and the type store's
 `invalid_nominal_decl_written` and `err_written` flags are all stored in the
 entry and used as loaded.
 
-Validation runs before the loader dereferences anything: every relocatable list
-must lie inside the body, and each probe table must have its stored shape (a
-power-of-two length, or empty with no entries; parallel columns of equal
-length; fewer entries than cells; list lengths agreeing with their counts). A
-violation is a cache miss. The checks are constant time and read no cell, so a
-corrupt table whose occupied cells outnumber its count, or a cell naming an
-entry that does not exist, is not detected.
+Debug builds check each body before the loader dereferences anything (see
+"Cache storage"; release builds do not): every relocatable list must lie
+inside the body, every exhaustive enum and bool stored in a body's header (not
+in its lists) must hold one of its values, and each probe table must have its
+stored shape (a power-of-two length, or empty with no entries; parallel
+columns of equal length; fewer entries than cells; list lengths agreeing with
+their counts). The same checks cover every body of a checked entry: the env,
+the artifact, the typing metadata and the stored reports (whose checking
+problems must be a prefix of its problems). A violation is a compiler
+invariant.
 
 The stores of a checked artifact relocated beside its env, and of a pairing
 entry, load over the entry's bytes the same way. Every list field of such a
@@ -1019,11 +1075,11 @@ order, so equal stores hold byte-identical tables. Growing rehashes from the
 recorded hashes alone. A loaded store therefore returns the same id for an
 existing entry as the store it was written from and deduplicates new entries
 against loaded ones; nothing marks a store as loaded and no store refuses
-additions. A table's shape is validated when the artifact or pairing body is
-loaded, together with every list's bounds (`validateLayout`, constant time):
-its length is a power of two or zero, it holds at most half as many entries as
-cells, and it holds no more entries than its column (the blob and proc-base
-indexes exactly as many). A violation is a miss.
+additions. Debug builds check a table's shape when the artifact or pairing
+body is loaded, together with every list's bounds (`validateLayout`, constant
+time): its length is a power of two or zero, it holds at most half as many
+entries as cells, and it holds no more entries than its column (the blob and
+proc-base indexes exactly as many). A violation is a compiler invariant.
 
 Reopening a finalized artifact for evaluation (`reopenForEvaluation`) copies
 nothing. Its evaluation columns and name store keep the storage they have;
@@ -1104,8 +1160,9 @@ declared: a recorded root is neither lowered nor run, its results are
 rebuilt from its entry, and the counters report how many roots were reused.
 After the run, each module's file is replaced with the reused entries
 and every outcome just observed, unless it already records exactly those.
-A file this compiler version did not write, or one that does not decode
-completely, records nothing.
+Only this compiler writes these files, under a key naming it, so a file is
+read as written; Debug builds check that it decodes completely as outcomes in
+strictly increasing order of roots ("Cache storage").
 
 ### Atomic installation of native binaries
 
@@ -2701,7 +2758,13 @@ any other image data.
   every other listed expression as a static data candidate whose initializer
   is the expression's own value (`InlineLiteralTask`), requested by module
   and expression (`StaticDataValue.inline_literal`); LIR lowering then treats
-  it exactly as a stored constant's candidate.
+  it exactly as a stored constant's candidate. Unless the expression is
+  itself a list, each non-empty list in that initializer, outside another
+  such list, is a part of the expression and a static data candidate of its
+  own, requested by its own expression, exactly as a restored constant's
+  lists and boxes are parts of it: a SpecConstr specialization on the
+  expression's known shape that reads the part names its static data
+  instead of rebuilding the list at runtime.
 
 A listed expression in a function called from many places is one static
 datum per program, read at every call. Equal listed expressions in one
@@ -5236,8 +5299,8 @@ the modules that import them.
 
 Parsing and error reporting may recover malformed source in order to construct
 the explicit malformed/runtime-error nodes that later stages consume. I/O,
-allocation failure, unsupported compiler hosts, and corrupt serialized
-CheckedModule inputs are operational aborts, not user-error module outcomes.
+allocation failure, and unsupported compiler hosts are operational aborts,
+not user-error module outcomes.
 They must propagate as operation errors rather than being converted into a user
 diagnostic or a module `Failure` value. A compiler invariant violation is
 neither: it is a debug-only assertion and unreachable in release builds, as
@@ -5252,6 +5315,15 @@ includes the module's CheckedModule. Post-build consumers of checked modules
 (documentation, public API extraction) run only for builds without error
 reports, and they read checked modules through `ModuleState.checkedModule`,
 whose CheckedModule is not optional.
+
+Every report also carries a `Report.Cause`, chosen where the report is
+created: `source` when the compiler rejected a module's source text (syntax,
+naming, import, type or compile-time evaluation problems), and `build` for
+everything else (missing or unreadable files, unresolved packages, invalid
+invocations or configuration, unimplemented features, internal failures). A
+command that draws a conclusion from a failed build reads this field, never a
+report's title or text. `roc bump` is one: when every error in the old package
+has the `source` cause, it requires a major bump instead of failing.
 
 Workers carry source-read and type-check operational errors through the existing
 result channel as explicit stage/error data. The coordinator preserves the
@@ -5489,8 +5561,8 @@ source text: each takes a digest, so a consumer has nothing to rehash.
 outside the coordinator; a caller that already holds the digest passes it to
 `ModuleEnv.initWithSourceDigest`. A serialized `ModuleEnv` records the digest of
 the source it was built from. A loader supplies the source bytes separately,
-and an entry whose recorded digest differs from the digest of those bytes is
-corrupt and is a miss.
+and the entry's key already names that digest, so only Debug builds compare
+the two ("Cache storage").
 
 A data file a module imports is likewise hashed once, when the canonicalize
 task reads it. Its digest is the file dependency's `content_hash`, which both
@@ -5542,7 +5614,7 @@ or workspaces.
 
 Inside the file's length framing, an entry holds two bodies behind one header
 (magic, entry-version hash, the key, and both body lengths, which locate the
-bodies and are bounds-checked):
+bodies; Debug builds check all of them, as "Cache storage" describes):
 
 - the serialized `ModuleEnv` exactly as canonicalization left it, which carries
   its diagnostics, import store, deferred import worklist, file-dependency
@@ -5553,9 +5625,9 @@ bodies and are bounds-checked):
   spelling, base, and parent count, and each package-qualified import name).
   The parse stage produces these source-local records in the AST rather than in
   the env, and a hit has no AST, so they are stored as an extern header over
-  lists of fixed-size records and one name-byte list, read in place after their
-  bounds are checked; each record's enum values and name ranges are checked as
-  it is read, and any failure is a miss. Nothing is re-parsed to recover them.
+  lists of fixed-size records and one name-byte list, read in place; Debug
+  builds check their bounds, and each record's enum values and name ranges as
+  it is read. Nothing is re-parsed to recover them.
   The env body is padded to 16 bytes so the record starts aligned.
 
 Location-dependent import normalization is deliberately absent from an entry:
@@ -5567,7 +5639,7 @@ against its own task inputs on a hit exactly as it does on a miss.
 The parse task probes this cache after reading and digesting the source and
 before parsing. A hit first reads the parse-stage record, renders its reports (a
 diagnostic's report reads only the source and the line starts of the env's
-common store, which alone is validated for it), and delivers them with the
+common store), and delivers them with the
 discovered imports as a `cached_parse` result. It then loads the env in place
 with a writable type store ("Loading environments in place"); the drain patches
 nodes in place and appends nodes, diagnostics, identifiers, string literals,
@@ -5577,8 +5649,9 @@ its `loaded_entry`. A hit then reads the module's file imports and renders the
 canonicalization reports in a `canonicalized_cached` result. The coordinator
 handles the two results as a parse result followed by a canonicalized result,
 through the same two steps a miss takes. A miss parses, canonicalizes, and
-stores the entry before the env leaves the canonicalize task. A corrupt,
-truncated, stale, or misaligned entry is a miss.
+stores the entry before the env leaves the canonicalize task. An entry that
+is not the length it records is a miss, and so is one whose recorded source
+pin state is not the parse's.
 
 Cache state never changes compiler output: a warm, cold, or disabled
 canonicalized cache yields identical diagnostics, identical checked data, and
@@ -5660,11 +5733,9 @@ module's imports are therefore registered once, and its reports keep the order
 a miss gives them (parse-stage reports, then import-registration reports, then
 canonicalization reports), whatever the cache state. A module that
 registration, or anything after it, finished is left finished when the task's
-own result arrives. When the env cannot be loaded after its parse stage was
-delivered, the module is parsed after all and its parse result is marked as
-already delivered: its reports and imports, which come from the same source
-bytes as the record, are not taken a second time (debug builds check that they
-match).
+own result arrives. Once its parse stage is delivered, the hit is decided: the
+env is loaded as written ("Cache storage"), and only an allocation failure
+stops it.
 
 The coordinator's loop waits only while a frontend task is out, and then for
 a worker's result: every event it reacts to arrives through the result
@@ -5703,13 +5774,13 @@ observations without evaluation.
 The canonicalized module cache is a separate, non-checked boundary; the rules
 below bind the checked module and pairing caches.
 Checked module cache entries are trusted compiler-produced data, not adversarial
-inputs. Payload-integrity checksums and recursive payload-validation scans are
-forbidden. File completeness is the file's recorded lengths compared with the
-loaded byte slice's length ("Cache storage"), without an additional file-length
-syscall; header body lengths are bounds-checked to slice the bodies safely, not
-summed against the file. Do not scan payloads to defend against malicious input,
-arbitrary malformed data or bit flips. Header identity, version and lengths
-establish which producer data to consume. Cache writers stage complete files and atomically
+inputs. Release builds validate nothing in them ("Cache storage"): file
+completeness is the file's recorded lengths compared with the loaded byte
+slice's length, without an additional file-length syscall, and header body
+lengths only locate the bodies. Do not scan payloads to defend against
+malicious input, arbitrary malformed data or bit flips. The key, and the
+complete key a typing-only entry is compared by, establish which producer
+data to consume. Cache writers stage complete files and atomically
 renames them. Content hashes identifying compilation inputs are separate from
 integrity verification. A cache hit never reruns checked validation, reselects
 hoisted roots, reconstructs checked data or walks expressions to prove cached
@@ -5781,9 +5852,9 @@ store is part of the checked module cache data. A cache hit materializes it as a
 view of its byte buffer and stops. Cache reads must not scan the string entries,
 rebuild a string interning table, check every string length header, or check
 every entry boundary. This design adds no
-store-specific release-build validation; cache reads perform only the existing
-cache-entry admission and decode checks before trusting the blob. Once those
-pass, the internal string buffer structure is a producer invariant. Debug builds
+store-specific release-build validation; release cache reads check only the
+entry's length before trusting the blob ("Cache storage"). The internal string
+buffer structure is a producer invariant. Debug builds
 may assert this invariant while constructing fresh stores and in focused store
 tests; optimized cache reads consume the store directly.
 
@@ -7017,6 +7088,8 @@ its position, never by its annotation (`Check.shouldGeneralize`,
   (local, imported, or associated, as in `shorthand = FooBar.myfunc`),
   generalizes. The reference does no work, and it is exactly as polymorphic
   as the binding it names.
+  A value the platform requires is the exception (Platform-Required
+  Values, below).
 - A top-level constant generalizes over every type variable of its type that
   carries no requirement, and keeps every one that carries one weak
   (Polymorphic Constants, below). `empty = []` and `id = mk({})` are
@@ -7160,6 +7233,32 @@ literal) is an ordinary mismatch.
 `test/echo/value_annotation_not_polymorphic.roc` runs a program past its
 unreached rejected bindings until it reaches one and crashes there, and
 `test/echo/issue_12016_stored_branch_lambdas.roc` runs the stored lambdas.
+
+### Platform-Required Values
+
+A top-level definition the platform requires at a type that is not a
+function type (`main` under `requires { [State : state] for main :
+Program(state) }`) has one type throughout the application. It never
+generalizes, whatever its right-hand side is: a bare alias of a polymorphic
+binding (`main = Mod.program`) is weak, though any other value alias is
+exactly as polymorphic as the binding it names. The platform reads the value
+at the one type the requirement solves to, and a weak binding is that one
+value (`Check.platformRequiredValue`, `Check.defRhsGeneralizes`). The alias's
+read of the binding it names is an ordinary use, which instantiates that
+binding's scheme; the binding itself still generalizes, so other uses of it
+at other types stay valid. Variables of the alias's type that nothing pins
+are closed when the module finishes, as every weak value's are.
+
+Because the value is weak, every use of it shares its one type: an
+application reading `main` at a closed type that differs from the one the
+platform solves it to is a type mismatch. Its annotation follows the weak
+value rule: one that introduces a type variable is rejected with
+`polymorphic_value_annotation`. A requirement at a function type keeps the
+ordinary rules: its definition generalizes as any function or alias does,
+and the platform's invocation instantiates its scheme.
+
+Pinned by `platform_required_value_test.zig` and the CLI test building
+`test/postcheck/platform_required_value_alias`.
 
 ### Polymorphic Constants
 
@@ -15507,7 +15606,11 @@ Required record fields demand the format method
 method with the missing field name. Optional and defaulted fields do not demand
 it and retain their absent-field behavior. JSON implements it with
 `InvalidJson` carrying an informative message; all JSON parsing entry points
-return only `[InvalidJson(Str)]`. A custom parser must return the format error
+return only `[InvalidJson(Str)]`. A JSON primitive that meets a well-formed value
+of the wrong kind names the expected and found kinds, and a fixed-arity array
+names both item counts; it first confirms, on the failure path only, that the
+value is well-formed, so malformed input keeps its syntax error and successful
+parsing does no extra work. A custom parser must return the format error
 or explicitly translate its domain errors.
 
 A dict key of a closed union of payload-free tags demands the format method
@@ -25858,10 +25961,31 @@ instance). A lambda held once on each side compares directly; otherwise each
 candidate pairing is a trial, compared to completion under the assumptions
 already made, and a failed trial takes back everything it assumed. Any other
 difference fails the whole comparison, so equality is exact: the assumed
-pairs are a bisimulation. To avoid comparing every distinct callback passed
-to a method with every earlier one, discovery indexes occurrences by their
-scheme nodes' outer constructors and distinct lambda symbols. Those must
-agree for equal occurrences; a matching index key never establishes equality.
+pairs are a bisimulation. So that no occurrence is compared with every
+earlier instance, discovery first keys each occurrence by its scheme nodes'
+outer constructors and distinct lambda symbols, which equal occurrences share.
+An occurrence whose key no earlier one has is an instance of its own. The
+instances of one key are sorted into a decision tree by where they differ.
+When an occurrence equals none of the instances at a leaf, discovery walks it
+and the leaf's first instance in step, as the comparison does, to the nearest
+pair of parts that differ locally, entering a lambda's members only where
+each side holds that lambda once. The path to that pair splits the leaf: an
+occurrence reads a label along the path (what each part on it holds apart
+from its children, with a run of one lambda's members read as the set of
+what they read), and equal occurrences read equal labels, so an occurrence is
+compared only with the instances under its own label, and an occurrence
+whose label is new there is a new instance without comparison. Instances no
+path tells apart stay at one leaf and are compared in turn. Neither the key
+nor a label decides equality: the comparison does. Labels are read with
+explicit frame storage, and test builds check every group's instances against
+comparing each occurrence with every earlier instance of its key.
+While one group's occurrences are classified, comparisons reuse each other's
+proofs. A pair of types an earlier successful comparison related is equal,
+so a later comparison skips it. A failed trial's members are unequal whatever
+was assumed around them, because a comparison reaches a mismatch only through
+pairs it compared and never through an assumption, so the same pairing is
+never tried again. Neither carries over to the next group: once a group is
+classified, its instances and classes change what its types resolve to.
 Equal occurrences are one instance, and
 each pair of types their comparison related becomes one class.
 
@@ -26625,6 +26749,15 @@ a pending diagnostic, so the evaluator reports the site's empirical failure
 whichever strategy lowered the root; every other failed test ends in a
 `crash` with the message `pattern match failed`, so both strategies report
 the same crash.
+
+String shapes overlap (`"ab"` matches both `"a${_}"` and `"${_}b"`), and a
+`str_match_set` takes only its first matching arm. A string row that can still
+fail after its string test passes (its guard, another column, or a refutable
+capture) therefore ends its test group whenever a later row of the group could
+match the same string with another shape, and the rows after it test again in
+the next group. Rows of one shape share an arm and retry each other in source
+order, and two different string literals never match the same string, so
+neither needs a split.
 
 A `str_match_set` tries its arms in order, and a backend may decide any group
 of arms together when the outcome equals trying them in order. The LLVM
@@ -28181,8 +28314,8 @@ statement that only copies saved metadata.
 Inference lifts each proc body once, assigning fresh resource variables, and
 generates constraints per statement:
 
-- `assign_literal` (str), `assign_list`, `assign_struct`, `assign_tag` with
-  refcounted payload, `assign_packed_erased_fn`: the target's top-level
+- `assign_list`, `assign_packed_erased_fn`, and an `assign_struct` or
+  `assign_tag` with two or more refcounted operands: the target's top-level
   resource is a newly created reference count, so its binding mode is owned.
   Operand occurrences that are stored into the new allocation must be owned
   at that occurrence (storage constraint). Inference treats every packing
@@ -28190,6 +28323,12 @@ generates constraints per statement:
   after ARC and the certifier and drops only the callable's own retains and
   releases, its calls' transfers and its repack, releasing its capture
   record where it dies (Frame Callables).
+- an image literal (`assign_literal` of a `str_literal`, `static_data` or
+  `bytes_literal`) and an `assign_struct` or `assign_tag` with no refcounted
+  operand: an immortal value (see Borrows Beyond One Lender).
+- an `assign_struct` or `assign_tag` with exactly one refcounted operand: a
+  single-unit aggregate, which is a same-value alias of that operand in
+  ownership terms (see Borrows Beyond One Lender).
 - `assign_ref` with `.field`, `.tag_payload`, `.tag_payload_struct`: a payload
   read. The result may be a borrow of the source. The source must be live as
   long as the result is used (lifetime constraint), and the access mode of
@@ -28323,10 +28462,12 @@ generates constraints per statement:
   layout retain acquires a separate unit without altering the original.
   Borrowing loads remain appropriate where the record needs no unit.
 - `join` / `jump`: each join parameter's resources get modes and lifetime
-  relations like an intra-proc signature. `set_local` with
-  `initialize_join_param` followed by `jump` is a flow edge from the
-  jump-site resource into the join-param resource. Back edges contribute the
-  same constraints; the fixpoint handles them.
+  relations like an intra-proc signature. Every definition of a join
+  parameter on a path to a `jump` (an `initialize_join_param` `set_local`, or
+  any statement that binds the parameter directly) is a flow edge from that
+  definition's value into the join-param resource. Back edges contribute the
+  same constraints; the fixpoint handles them. A join parameter nothing
+  demands may itself be a borrow (see Borrows Beyond One Lender).
 - `ret`: flow into the proc's `RcSig` return position.
 - `expect`, `debug`: borrowed reads.
 - `crash`, `runtime_error`: terminal; every live owned resource is dropped on
@@ -28341,7 +28482,120 @@ occurrence instead of the alias paying a retain while the source's unit is
 separately released. Payload reads do not propagate demands; borrowing the
 container is exactly the win there. The one payload read that does is a
 dynamic tag union's complete payload projection ("Resources Over Layouts"),
-which holds all of the union's refcounted contents.
+which holds all of the union's refcounted contents. Demands also propagate
+from a single-unit aggregate to its refcounted operand, and from a join
+parameter to every definition that writes it.
+
+### Borrows Beyond One Lender
+
+A borrow keeps its *anchors* live: the values whose ownership units it
+depends on. A borrow of one owned local or borrowed parameter has that one
+anchor. Three rules let a binding borrow with fewer or more anchors than one,
+so a value that is only read never pays an `incref`/`decref` pair merely
+because it was built from a literal, wrapped in a tag, or chosen between
+branches.
+
+- **Immortal values.** An image literal (`str_literal`, `static_data`,
+  `bytes_literal`) lives in the program image with the constant count
+  `REFCOUNT_STATIC_DATA`, or inline with no count at all, on every backend
+  and in the interpreter. An aggregate with no refcounted operand (a tag
+  such as `Err(BadUtf8)` in a union whose other variants hold strings) holds
+  no allocation. Neither needs a lender: such a binding is borrowed with no
+  anchor unless something demands it, in which case it is owned exactly as
+  before, with a unit that no runtime count ever observes.
+  `immortal_locals` still elides the RC statements an owned literal
+  receives; this rule only stops ARC from creating them for values nothing
+  consumes.
+- **Single-unit aggregates.** `assign_struct` and `assign_tag` build by-value
+  aggregates: committed layouts give `struct_` and `tag_union` values no
+  reference count of their own (every recursive occurrence sits behind a
+  box). An aggregate whose fields hold exactly one refcounted operand
+  therefore holds exactly that operand's ownership: a retain or release of
+  the aggregate is a retain or release of the operand's allocations through
+  the aggregate's helper. The aggregate is a same-value alias of the operand
+  for ownership: it borrows when the operand can lend and nothing demands
+  the aggregate, a demand on the aggregate is a demand on the operand, and an
+  owned aggregate takes the operand's unit, or retains it when the operand is
+  read afterwards, exactly as an owned pure alias does. `Ok(slice)` returned
+  from a cut therefore borrows from whatever the slice borrows from.
+- **Several lenders.** A join parameter that nothing demands is borrowed
+  when every definition that writes it is itself borrowed or immortal, and
+  every anchor of those definitions is a borrowed parameter of the
+  procedure, or an owned local bound once outside the join (no path reaches
+  its definition inside the join's body or remainder, since statements can
+  be shared between paths inside different joins; the parameters of an
+  enclosing join count as bound at that join). The parameter's anchors are the union
+  of its definitions' anchors, found as the least fixpoint over back edges;
+  a definition whose anchor is bound inside the join, or a definition that
+  is a fresh allocation, leaves the parameter owned, as before. Likewise a
+  direct call whose callee returns a borrow of several parameters borrows
+  from every matching argument, and a procedure whose every return is
+  immortal or borrows from its borrowed parameters returns a borrow whose
+  lenders are those parameters (none, for a procedure that returns only
+  immortal values). Every binding derived from a multi-anchor borrow
+  inherits the whole anchor set.
+
+Borrowing a single-unit aggregate or a join parameter (a *merged borrow*) is
+an option, never an obligation, and the solver takes it only where it costs
+nothing. Owning one moves its sources' units into it, so a consumer can take
+the unit that a borrow would have to retain. A merged borrow is therefore
+demanded, and owned with a demand on each source exactly as before these
+rules, when:
+
+- a demanded binding borrows through it, directly or through other borrowed
+  bindings (a consumed value read out of the aggregate's payload, say);
+- a procedure whose return is owned returns it, or a borrowed binding that
+  borrows through it;
+- a procedure returns it, or a borrowed binding that borrows through it,
+  and some caller consumes the borrowed result of a call to that procedure
+  (the result, or a borrowed binding that borrows through it, meets one of
+  these consumptions): that caller would retain the result and release the
+  argument it lent, where an owned return takes the argument's unit through
+  the merged borrow, as before these rules;
+- it, or a borrowed binding that borrows through it, is an argument at a
+  borrowed position of a procedure in the caller's emission unit whose
+  parameter a demanded binding reads through (the procedure retains a
+  field or payload it reads out of the parameter): dismantle analysis may
+  give that call an owned variant that takes the read instead (see "Mode
+  Specialization"), and that variant takes the unit its argument holds;
+- it, or a borrowed binding that borrows through it, is an argument at a
+  borrowed position of a worker another module may call, other than a
+  borrowed return's lender or a demand hole: dismantle analysis selects that
+  worker's cross-unit convention after this solve and may commit the
+  position owned (see "Mode Specialization"), and an owned position
+  takes the unit an owned merged borrow holds, exactly as an importer that
+  sees the committed signature gives it that unit;
+- its single lender is an owned local whose place is not read after some
+  read of the aggregate, the dead-lender rule that slices follow: the borrow
+  would keep the lender alive past its own last use, where an owned
+  aggregate takes the lender's unit, which a call can then hand to an owned
+  variant;
+- no lender qualifies, so it resolves owned anyway.
+
+A demand can flip a parameter to owned and so make another procedure's
+return owned in turn, so the solver settles these demands to a fixpoint
+before it decides which returns borrow. A join parameter's demand flows
+only through the values that jumps write into it: each written value supplies
+the unit, as an owned join parameter's incoming values always have. A
+parameter the join binds directly, by an operation such as a copy of a
+procedure parameter, passes no demand to that operation's input: the binding
+retains its input instead, so a loop that owns what it carries does not make
+its procedure's callers give up their own units.
+
+Emission keeps every anchor live until the borrow's last use: a use of a
+borrowed binding is a use of each of its anchors' liveness groups, and an
+anchor's release waits for all of them. Writes into a borrowed join
+parameter transfer no unit and kill no anchor's liveness, so each anchor is
+held on every path into the join body, matching the join's keep set. A
+borrowed parameter or immortal anchor never needs holding. Two bindings may
+share an allocation whenever their anchor sets intersect, and every
+may-alias query uses that test. The solver records one primary anchor per
+binding as its liveness-group leader and the rest of a multi-anchor set
+beside it; single-anchor bindings carry no extra data. The certifier
+checks these borrows independently: an immortal value is live forever and is
+exempt from the leak check, a borrowed single-unit aggregate holds no unit
+and names its operand as its lender, and a borrowed join parameter's name
+takes the union of its arrivals' lenders.
 
 The solver runs three equation groups to their least fixed points, in order,
 following the paper's Figure 8 adapted to LIR vocabulary:
@@ -29366,7 +29620,12 @@ For a low-level operation, ownership-transferring positions are exactly
 operand supplies a stored unit to the result, and emission may move its existing
 unit instead of retaining it. That entry unit is therefore spent on this path,
 just like an aggregate operand; it cannot also be promised back to the caller.
-Pure same-value aliases preserve this transfer identity. For a checked list
+Same-value bindings preserve this transfer identity: a pure alias, a list
+reinterpretation, a nominal wrap, a dynamic copy, and a string-pattern capture
+view, whose owned unit retains through the match source, so moving the capture
+into a result spends the source's entry unit. A binding defined more than once
+has an ambiguous same-value origin: a transfer of it rejects the capability
+when any of its definitions may carry the parameter. For a checked list
 replacement, success spends both the list and replacement item, while
 failure may restitute both untouched entry units. Ordinary borrowing reads
 continue to preserve the entry bit.
@@ -30698,12 +30957,15 @@ thread rely on it. Single-thread releases use plain loads and stores and
 follow the same decrement-then-decide shape, so the compiled helpers, the
 interpreter, and the dynamic-value walker share one definition.
 
-A uniqueness check that gates an in-place update reads the count with a
-relaxed atomic load, in the builtins (`loadRefcountForUniqueness`) and in the
+A uniqueness check that gates an in-place update reads the count with an
+acquire atomic load, in the builtins (`loadRefcountForUniqueness`) and in the
 checks backends emit inline. Another thread holding a reference may be
-decrementing the count during the read. A result of one means no other
-thread holds a reference, and the release ordering of that thread's
-decrement has already placed its accesses before the update.
+decrementing the count during the read. A result of one means every other
+thread has released its reference, and the acquire load synchronizes with
+those releasing decrements, so the accesses those threads made through their
+references happen before the update. A relaxed load would observe the count
+without that edge, leaving the other thread's reads racing with the update.
+On x86 the acquire load is a plain load.
 
 The concurrent-release tests in `src/builtins/atomic_rc_test.zig` run in the
 builtins module tests and, under ThreadSanitizer, in
@@ -31617,6 +31879,19 @@ frame-replacing calls overwrite shared argument storage. This changes neither
 the logical ownership of arguments nor explicit ARC operations. Heap-unboxing
 and dynamic descriptor adaptations are not inline-storage views.
 
+A procedure whose fast function returns its result through the leading result
+pointer defines a returned local directly in that storage when the local has
+the result's layout, has one definition, is no part or view of another local,
+and its definition is followed only by reference counting statements and the
+`ret` of it. That is the structural tail form a call returning its result has
+(see "Tail Return Continuations"), and the form a construction of the result
+has, so the callee writes the caller's result, the construction builds it in
+place together with its parts, and the `ret` copies nothing. The result
+pointer names caller storage no argument names, and such a local is live only
+from its definition to its return, so no other write of the storage, a
+frame-replacing call's or another returned local's, happens while it is
+live.
+
 Immediately before emitting a procedure's body, the LLVM backend plans how each
 of the procedure's LIR locals is represented (`src/backend/llvm/ValuePlan.zig`).
 The plan is LLVM-specific preparation: it runs only inside the LLVM backend's
@@ -31631,8 +31906,9 @@ are reset from the procedure's own inventory when the body finishes, including
 on allocation failure, so specializations that reuse a `LocalId` never observe
 each other's plans.
 
-A local is either `memory`, an address in a borrowed parameter, an immutable
-view, or its own fixed-size entry-block slot, or SSA, a sequence of LLVM values.
+A local is either `memory`, an address in a borrowed parameter, the caller's
+result storage, an immutable view, or its own fixed-size entry-block slot, or
+SSA, a sequence of LLVM values.
 Only a layout with a scalar carrier can be SSA: Bool as `i1`, an integer as `iN`, Dec as `i128`, F32 and F64,
 and a SIMD vector as its LLVM vector type. Strings, lists, boxes, pointers,
 records, tag unions, and callables stay in memory, because their consumers (RC

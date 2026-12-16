@@ -270,6 +270,16 @@ const OutputNeedleSet = struct {
     needles: []const OutputNeedle,
 };
 
+const issue_13670_json_wrong_shape_stdout =
+    \\wrong shape: Err(InvalidJson("Expected a list, but found an object"))
+    \\broken: Err(InvalidJson("Invalid JSON"))
+    \\out of range: Err(InvalidJson("Expected a U8, but found the number 300"))
+    \\too many: Err(InvalidJson("Expected a list of 2 items, but found a list of 3 items"))
+    \\too few: Err(InvalidJson("Expected a list of 3 items, but found a list of 1 item"))
+    \\malformed object: Err(InvalidJson("Invalid JSON"))
+    \\
+;
+
 const issue_12787_row_shapes_stdout =
     \\ok A 3 4
     \\Invalid JSON
@@ -385,7 +395,7 @@ const json_record_field_names_stdout =
     \\Ok({ age: 3, name: "x" })
     \\Ok({ outer: { name: "x" } })
     \\Ok([{ name: "x" }, { name: "y" }])
-    \\Err(InvalidJson("Invalid JSON"))
+    \\Err(InvalidJson("Expected an object, but found a string"))
     \\
 ;
 
@@ -450,7 +460,7 @@ const stored_parser_captures_stdout =
 const issue_12787_widened_question_row_stdout =
     \\Ann <ann@example.com> ***
     \\Invalid email: not an email
-    \\Invalid JSON
+    \\Expected a U64, but found the number -3
     \\Missing field: email
     \\aardvark first second 3
     \\zebra
@@ -618,6 +628,7 @@ const CustomCase = enum {
     watch_inputs_reject_absolute_import,
     absolute_platform_path_check_build_reject,
     watch_completed_run_refresh_reruns,
+    issue_13420_watch_leaves_no_zig_cache_in_cwd,
     hot_reload_dev_shim,
     hot_reload_dev_shim_boxy_unit_images,
     hot_reload_model_boundary,
@@ -636,6 +647,7 @@ const CustomCase = enum {
     generated_graph_2_100,
     generated_graph_200_5,
     issue_11133_llvm_emit_scaling,
+    issue_13443_type_checking_rss_window,
     list_builtin_inlined,
     issue_13209_try_exit_loop_state_in_registers,
     default_platform_linux_disassembly,
@@ -753,6 +765,8 @@ const CustomCase = enum {
     build_int_interpreter_output_runs,
     build_int_dev_output_runs,
     issue_10492_build_default_app_args,
+    issue_13534_built_app_allocation_beyond_memory_dev,
+    issue_13534_built_app_allocation_beyond_memory_speed,
     issue_11995_build_default_app_glibc_dev,
     issue_11453_nested_alias_json_encode,
     issue_11355_boxy_built_platform_codec_root,
@@ -788,12 +802,15 @@ const CustomCase = enum {
     build_issue_9435_hosted_nominal_return,
     bundle_complex_package,
     bundle_entrypoint_subdirectory,
+    unbundle_hash_mismatch_leaves_nothing,
     bundle_issue_12565_main_roc_root,
     bundle_file_imports,
     bundle_issue_11608_output_dir_cross_device,
     bundle_output_dir_through_symlink,
+    bundle_file_import_symlink_escape,
     install_run_roundtrip,
     install_hash_mismatch,
+    issue_13451_bump_hash_mismatch_cache,
     url_bundle_expanded_limit,
     install_glue_roundtrip,
     glue_debug,
@@ -1466,6 +1483,14 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "Str.from_utf16_le reports and replaces unpaired surrogates at every position (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/utf16_errors_at_every_position.roc", .stdout_exact = "ok 3800\n" } } },
     .{ .id = 0, .suite = .echo, .name = "Str.from_utf16_le reports and replaces unpaired surrogates at every position (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/utf16_errors_at_every_position.roc", .stdout_exact = "ok 3800\n" } } },
     .{ .id = 0, .suite = .echo, .name = "Str.from_utf16_le reports and replaces unpaired surrogates at every position (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/utf16_errors_at_every_position.roc", .stdout_exact = "ok 3800\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13670: JSON of the wrong shape reports the expected and found kinds (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/issue_13670_json_wrong_shape_errors.roc", .stdout_exact = issue_13670_json_wrong_shape_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13670: JSON of the wrong shape reports the expected and found kinds (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_13670_json_wrong_shape_errors.roc", .stdout_exact = issue_13670_json_wrong_shape_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13670: JSON of the wrong shape reports the expected and found kinds (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/issue_13670_json_wrong_shape_errors.roc", .stdout_exact = issue_13670_json_wrong_shape_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13670: JSON of the wrong shape reports the expected and found kinds (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/issue_13670_json_wrong_shape_errors.roc", .stdout_exact = issue_13670_json_wrong_shape_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13670: a JSON record field of the wrong kind reports the expected and found kinds (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/issue_13670_json_wrong_field_type.roc", .stdout_exact = "wrong field: Err(InvalidJson(\"Expected a number, but found a string\"))\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13670: a JSON record field of the wrong kind reports the expected and found kinds (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_13670_json_wrong_field_type.roc", .stdout_exact = "wrong field: Err(InvalidJson(\"Expected a number, but found a string\"))\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13670: a JSON record field of the wrong kind reports the expected and found kinds (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/issue_13670_json_wrong_field_type.roc", .stdout_exact = "wrong field: Err(InvalidJson(\"Expected a number, but found a string\"))\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13670: a JSON record field of the wrong kind reports the expected and found kinds (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/issue_13670_json_wrong_field_type.roc", .stdout_exact = "wrong field: Err(InvalidJson(\"Expected a number, but found a string\"))\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12718: JSON parse of a record with a Dict field (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/issue_12718_json_record_dict_field.roc", .stdout_exact = "ok 0\nok 0\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12718: JSON parse of a record with a Dict field (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_12718_json_record_dict_field.roc", .stdout_exact = "ok 0\nok 0\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12718: JSON parse of a record with a Dict field (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/issue_12718_json_record_dict_field.roc", .stdout_exact = "ok 0\nok 0\n" } } },
@@ -1542,6 +1567,9 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: uninhabited slots unify exactly in Lambda Solved (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/echo/uninhabited_slots_unify_exactly.roc", .stdout_exact = "<function>\n{ op: <function>, unused: [] }\n0 2\n0 7\n[]\n", .not_contains = &.{.{ .stream = .stderr, .text = "invariant violated" }} } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: shared higher-order function dispatches each closure it is given (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/echo/lambda_set_dispatch_matrix.roc", .stdout_exact = "11 3\n21 9\n6 14 12\n4 15\nseven 21\n[14, 12, 9]\n", .not_contains = &.{.{ .stream = .stderr, .text = "invariant violated" }} } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: shared higher-order function dispatches each closure it is given (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/echo/lambda_set_dispatch_matrix.roc", .stdout_exact = "11 3\n21 9\n6 14 12\n4 15\nseven 21\n[14, 12, 9]\n", .not_contains = &.{.{ .stream = .stderr, .text = "invariant violated" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a match mixing bare and qualified tags of a nominal union tests the tag once (issue 13427, interpreter, --specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/issue_13427_bare_and_qualified_tag_match.roc", .exit = .{ .code = 2 }, .stdout_exact = "2" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a match mixing bare and qualified tags of a nominal union tests the tag once (issue 13427, dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_13427_bare_and_qualified_tag_match.roc", .exit = .{ .code = 2 }, .stdout_exact = "2" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a qualified tag row catches the bare tag rows after it (issue 13427, dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_13427_qualified_then_guarded_bare_tag_match.roc", .exit = .{ .code = 2 }, .stdout_exact = "0" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a generic body reads a direct dispatch in its own scope (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/boxy_dispatch_callable_scope.roc", .stdout_exact = "long payload that does not fit in a small string, so it is on the heapemptyshort 65emptylong payload that does not fit in a small string, so it is on the heapempty16xn:7" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a generic body reads a direct dispatch in its own scope (interpreter, --specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/boxy_dispatch_callable_scope.roc", .stdout_exact = "long payload that does not fit in a small string, so it is on the heapemptyshort 65emptylong payload that does not fit in a small string, so it is on the heapempty16xn:7" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a generic body reads a direct dispatch in its own scope (speed, --specialize=no)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/boxy_dispatch_callable_scope.roc", .stdout_exact = "long payload that does not fit in a small string, so it is on the heapemptyshort 65emptylong payload that does not fit in a small string, so it is on the heapempty16xn:7" } } },
@@ -1994,6 +2022,14 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "issue 12021: a local nominal method that ignores its receiver (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_12021_local_nominal_method_ignoring_receiver.roc", .stdout_exact = "0.0\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12037: a method interpolating mismatched receiver fields crashes once called (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_12037_interpolated_method_receiver_field.roc", .exit = .{ .code = 1 }, .stdout_exact = "before", .occurrences = &.{.{ .stream = .stderr, .text = "runtime error", .count = 1 }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12038: a constant list too large to allocate is a compile-time crash (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_12038_constant_list_too_large.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "Attempted to allocate a collection larger than the platform address space" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13534: an allocation beyond the address space is out of memory on the echo host (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/issue_13534_capacity_beyond_memory.roc", .exit = .{ .code = 1 }, .stdout_exact = "before", .contains = &.{.{ .stream = .stderr, .text = "roc_alloc failed: OOM" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stdout, .text = "after" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13534: an allocation beyond the address space is out of memory (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_13534_capacity_beyond_memory.roc", .exit = .{ .code = 1 }, .stdout_exact = "before", .contains = &.{.{ .stream = .stderr, .text = "out of memory" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stdout, .text = "after" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13534: roc test fails an expect whose allocation is beyond the address space (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_13534_test_capacity_beyond_memory.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stderr, .text = "out of memory" }, .{ .stream = .stderr, .text = "1 failed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "internal compiler error" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "a list of zero-sized items grown past the largest list crashes (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/echo/zero_sized_list_length_limit.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stdout, .text = "4611686018427387904" }, .{ .stream = .stderr, .text = "Attempted to allocate a collection larger than the platform address space" } }, .not_contains = &.{ .{ .stream = .stdout, .text = "9223372036854775808" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "a list of zero-sized items grown past the largest list crashes (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/zero_sized_list_length_limit.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stdout, .text = "4611686018427387904" }, .{ .stream = .stderr, .text = "Attempted to allocate a collection larger than the platform address space" } }, .not_contains = &.{ .{ .stream = .stdout, .text = "9223372036854775808" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "a list of zero-sized items grown past the largest list crashes (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/zero_sized_list_length_limit.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stdout, .text = "4611686018427387904" }, .{ .stream = .stderr, .text = "Attempted to allocate a collection larger than the platform address space" } }, .not_contains = &.{ .{ .stream = .stdout, .text = "9223372036854775808" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "a list of zero-sized items grown past the largest list crashes (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/zero_sized_list_length_limit.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stdout, .text = "4611686018427387904" }, .{ .stream = .stderr, .text = "Attempted to allocate a collection larger than the platform address space" } }, .not_contains = &.{ .{ .stream = .stdout, .text = "9223372036854775808" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "a list of zero-sized items grown past the largest list crashes (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/zero_sized_list_length_limit.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stdout, .text = "4611686018427387904" }, .{ .stream = .stderr, .text = "Attempted to allocate a collection larger than the platform address space" } }, .not_contains = &.{ .{ .stream = .stdout, .text = "9223372036854775808" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .echo, .name = "issue 11130: record versions and eager effects (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/echo/issue_11130_record_versions.roc", .stdout_exact = issue_11130_expected_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 11130: record versions and eager effects (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/echo/issue_11130_record_versions.roc", .stdout_exact = issue_11130_expected_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 11130: record versions and eager effects (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/echo/issue_11130_record_versions.roc", .stdout_exact = issue_11130_expected_stdout } } },
@@ -2045,6 +2081,8 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: literals convert at grounded and quantified type parameters (Boxy dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/literal_unquantified_parameters.roc", .stdout_exact = "constantin bodypickedpickednumbered 5.0tagged", .not_contains = &.{ .{ .stream = .stderr, .text = "SIGSEGV" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13004: roc check evaluates a constant converting a quote of a type with an undetermined parameter", .body = .{ .command = .{ .args = &.{ "check", "--no-cache", "--no-color" }, .roc_file = "test/echo/issue_13004_phantom_quote_in_constant.roc", .contains = &.{.{ .stream = .stdout, .text = "No errors found" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "SIGSEGV" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13004: a constant converting a quote of a type with an undetermined parameter prints its value (dev backend)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/echo/issue_13004_phantom_quote_in_constant.roc", .contains = &.{.{ .stream = .stdout, .text = "Save" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "SIGSEGV" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13619: roc check restores a constant holding a closure over a nominal type with a phantom parameter", .body = .{ .command = .{ .args = &.{ "check", "--no-cache", "--no-color" }, .roc_file = "test/echo/issue_13619_phantom_nominal_stored_closure.roc", .contains = &.{.{ .stream = .stdout, .text = "No errors found" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "SIGSEGV" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13619: a constant holding a closure over a nominal type with a phantom parameter runs (dev backend, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/issue_13619_phantom_nominal_stored_closure.roc", .contains = &.{.{ .stream = .stdout, .text = "42" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "SIGSEGV" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: guarded compile-time roots crash only on the taken branch (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{"--opt=interpreter"}, .roc_file = "test/echo/guarded_root_runtime_failures.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stdout, .text = "validated 2" }, .{ .stream = .stderr, .text = "taken branch" } }, .not_contains = &.{ .{ .stream = .stdout, .text = "after the crash" }, .{ .stream = .stderr, .text = "untaken branch" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: guarded compile-time roots crash only on the taken branch (dev backend)", .backend = .dev, .body = .{ .command = .{ .args = &.{"--opt=dev"}, .roc_file = "test/echo/guarded_root_runtime_failures.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stdout, .text = "validated 2" }, .{ .stream = .stderr, .text = "taken branch" } }, .not_contains = &.{ .{ .stream = .stdout, .text = "after the crash" }, .{ .stream = .stderr, .text = "untaken branch" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: recursion that overflows the stack reports it and exits (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/echo/stack_overflow.roc", .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "overflowed its stack memory" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "SIGSEGV" }, .{ .stream = .stderr, .text = "Segmentation fault" } } } } },
@@ -2898,6 +2936,8 @@ const echo_cases = [_]CliCase{
     // anchor on the shallowest unit-carrying lender, which a join body can
     // release); re-enable the dev entry when that lands.
 
+    .{ .id = 0, .suite = .echo, .name = "issue 13428: a string-pattern capture returned in a tag passes ARC certification (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_13428_string_capture_in_tag.roc", .stdout_exact = "bad\n", .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13428: a guarded or-pattern binding returned in a tag passes ARC certification (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_13428_guarded_alternative_in_tag.roc", .stdout_exact = "ok\n", .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13340: a call from another module to a generic function in a cycle of tail calls passes every parameter it reads (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_13340_imported_tail_group_call.roc", .stdout_exact = "even 36 0\n", .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13340: a call from another module to a generic function in a cycle of tail calls passes every parameter it reads (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache", "--specialize=yes" }, .roc_file = "test/echo/issue_13340_imported_tail_group_call.roc", .stdout_exact = "even 36 0\n", .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13340: a call from another module to a generic function in a cycle of tail calls passes every parameter it reads (interpreter, --specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_13340_imported_tail_group_call.roc", .stdout_exact = "even 36 0\n", .not_contains = &no_panic_or_invariant_needles } } },
@@ -3216,6 +3256,7 @@ const subcommand_cases = [_]CliCase{
     // `roc run` reports, instead of accepting the app.
     .{ .id = 0, .suite = .subcommands, .name = "issue 11714: check and build reject an absolute platform path", .body = .{ .custom = .absolute_platform_path_check_build_reject } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check --watch reruns when completed child snapshot is stale", .skip = .{ .windows = "watch refresh race test uses a POSIX wrapper script" }, .body = .{ .custom = .watch_completed_run_refresh_reruns } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13420: roc check --watch leaves no .zig-cache in the working directory", .body = .{ .custom = .issue_13420_watch_leaves_no_zig_cache_in_cwd } },
     .{ .id = 0, .suite = .subcommands, .name = "roc --watch hot reloads dev shim code", .skip = .{ .windows = "generated hot-reload test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_dev_shim } },
     .{ .id = 0, .suite = .subcommands, .name = "boxy roc --watch with a cache hot reloads dev shim code composed from unit images", .skip = .{ .windows = "generated hot-reload test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_dev_shim_boxy_unit_images } },
     .{ .id = 0, .suite = .subcommands, .name = "roc --watch hot reloads app-provided Model through Box", .skip = .{ .windows = "generated hot-reload model test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_model_boundary } },
@@ -3852,6 +3893,7 @@ const subcommand_cases = [_]CliCase{
     // the lists.
     .{ .id = 0, .suite = .subcommands, .name = "large constant string lists build in dev within the perf guard (boxy)", .backend = .dev, .timeout_ms = 120_000, .body = .{ .command = .{ .args = &.{ "build", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/LargeConstantStringListsBuildTime.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "reached unreachable code" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "spec-constr re-cloning keeps the inline scope chain bounded", .backend = .speed, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "build", "--opt=speed", "--no-cache" }, .roc_file = "test/cli/SpecConstrInlineScopeRebaseGrowth.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "overflowed its stack memory" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "segmentation fault" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13443: --timings attributes Shared Lowering + Compile-Time Eval RSS peaks to that phase, not Type Checking", .timeout_ms = 300_000, .body = .{ .custom = .issue_13443_type_checking_rss_window } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11133: LLVM Optimize + Emit stays proportional to procedure count", .backend = .speed, .timeout_ms = 600_000, .scheduling = .exclusive, .body = .{ .custom = .issue_11133_llvm_emit_scaling } },
     // Repro for https://github.com/roc-lang/roc/issues/11783: a Stream pipeline
     // must specialize like the equivalent List pipeline. When the bug is live,
@@ -4393,7 +4435,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 12747: an app boxing a function shares a package function with an app that boxes none", .timeout_ms = 600_000, .body = .{ .custom = .issue_12747_shared_package } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12701: a package parser cached by one app's check builds in an app that omits the module sharing its codec", .timeout_ms = 600_000, .body = .{ .custom = .issue_12701_shared_package_codec_cache } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12728: a boxy dev executable runs derived codecs at runtime", .timeout_ms = 600_000, .body = .{ .custom = .issue_12728_boxy_built_codecs } },
-    .{ .id = 0, .suite = .subcommands, .name = "issue 12701: a package parser stored from another module's generic plans its codec dictionary (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/cli/issue_12701_shared_package_codec_cache/Repro.roc", .exit = .success, .stdout_exact = "Err(InvalidJson(\"Invalid JSON\"))\n", .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 12701: a package parser stored from another module's generic plans its codec dictionary (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/cli/issue_12701_shared_package_codec_cache/Repro.roc", .exit = .success, .stdout_exact = "Err(InvalidJson(\"Expected a string or an object, but found a number\"))\n", .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11826: a warm dev build keeps the ARC ownership variants of the cold build", .timeout_ms = 600_000, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .custom = .issue_11826_cache_ownership_variants } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12241: writing to a list read from a top-level constant allocates the same in cold, warm, and uncached builds", .timeout_ms = 600_000, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .custom = .issue_12241_cached_constant_insert } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12294: reading a top-level list of boxed capturing closures allocates the same in cold, warm, and uncached builds", .timeout_ms = 600_000, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .custom = .issue_12294_cached_capturing_closures } },
@@ -5038,6 +5080,14 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "boxy local closures called only directly allocate nothing (boxy size)", .backend = .size, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_direct_local_closures.roc", .contains = &.{.{ .stream = .stderr, .text = "direct local closure allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "boxy generic arithmetic and range literals allocate nothing per step (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/alloc-count/app_generic_arith_loops.roc", .contains = &.{.{ .stream = .stderr, .text = "generic recursion: 79200 0 allocations; range of 116: 6670 2 allocations" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "boxy generic arithmetic and range literals allocate nothing per step (boxy size)", .backend = .size, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_generic_arith_loops.roc", .contains = &.{.{ .stream = .stderr, .text = "generic recursion: 79200 0 allocations; range of 116: 6670 2 allocations" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13591: List.insert and List.rev on a uniquely owned list do not heap-allocate (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/alloc-count/app_list_insert_rev_unique.roc", .contains = &.{.{ .stream = .stderr, .text = "insert length: 32, insert allocations: 1, rev allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13591: List.insert and List.rev on a uniquely owned list do not heap-allocate (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_list_insert_rev_unique.roc", .contains = &.{.{ .stream = .stderr, .text = "insert length: 32, insert allocations: 1, rev allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13591: List.insert and List.rev on a uniquely owned list do not heap-allocate (boxy size)", .backend = .size, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_list_insert_rev_unique.roc", .contains = &.{.{ .stream = .stderr, .text = "insert length: 32, insert allocations: 1, rev allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13591: List.insert and List.rev keep List(Str) items and release each once, unique, shared or sliced (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "run", "--opt=interpreter", "--no-cache" }, .roc_file = "test/fx-open/issue_13591_list_insert_rev_str.roc", .exit = .success, .env = if (build_options.dev_diagnostics) &.{.{ .name = "ROC_VERIFY_ARC", .value = "1" }} else &.{}, .stdout_exact = "unique insert 0: X,0,1,2,3\nunique insert 2: 0,1,X,2,3\nunique insert 4: 0,1,2,3,X\nunique insert 5: OutOfBounds\nempty insert 0: X\ngrown: 1,3,5,4,2,0\nshared: 0,1,2 / 0,X,1,2 / 2,1,0\nrev 4: 3,2,1,0\nrev 5: 4,3,2,1,0\nrev 1: 0\nrev 0: \nshared slice: 4,3,2,1 / 1,2,X,3,4 / 1,2,3,4 / 0,1,2,3,4,5\nunique slice rev: 5,4,3,2\nunique slice insert: 2,X,3,4,5\nunique slice append-insert: 0,1,2,3,X\n", .not_contains = &.{.{ .stream = .stderr, .text = "Memory leak detected" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13591: List.insert and List.rev keep List(Str) items and release each once, unique, shared or sliced (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "run", "--opt=dev", "--no-cache" }, .roc_file = "test/fx-open/issue_13591_list_insert_rev_str.roc", .exit = .success, .env = if (build_options.dev_diagnostics) &.{.{ .name = "ROC_VERIFY_ARC", .value = "1" }} else &.{}, .stdout_exact = "unique insert 0: X,0,1,2,3\nunique insert 2: 0,1,X,2,3\nunique insert 4: 0,1,2,3,X\nunique insert 5: OutOfBounds\nempty insert 0: X\ngrown: 1,3,5,4,2,0\nshared: 0,1,2 / 0,X,1,2 / 2,1,0\nrev 4: 3,2,1,0\nrev 5: 4,3,2,1,0\nrev 1: 0\nrev 0: \nshared slice: 4,3,2,1 / 1,2,X,3,4 / 1,2,3,4 / 0,1,2,3,4,5\nunique slice rev: 5,4,3,2\nunique slice insert: 2,X,3,4,5\nunique slice append-insert: 0,1,2,3,X\n", .not_contains = &.{.{ .stream = .stderr, .text = "Memory leak detected" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13591: List.insert and List.rev keep List(Str) items and release each once, unique, shared or sliced (boxy dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "run", "--opt=dev", "--no-cache", "--specialize=no" }, .roc_file = "test/fx-open/issue_13591_list_insert_rev_str.roc", .exit = .success, .env = if (build_options.dev_diagnostics) &.{.{ .name = "ROC_VERIFY_ARC", .value = "1" }} else &.{}, .stdout_exact = "unique insert 0: X,0,1,2,3\nunique insert 2: 0,1,X,2,3\nunique insert 4: 0,1,2,3,X\nunique insert 5: OutOfBounds\nempty insert 0: X\ngrown: 1,3,5,4,2,0\nshared: 0,1,2 / 0,X,1,2 / 2,1,0\nrev 4: 3,2,1,0\nrev 5: 4,3,2,1,0\nrev 1: 0\nrev 0: \nshared slice: 4,3,2,1 / 1,2,X,3,4 / 1,2,3,4 / 0,1,2,3,4,5\nunique slice rev: 5,4,3,2\nunique slice insert: 2,X,3,4,5\nunique slice append-insert: 0,1,2,3,X\n", .not_contains = &.{.{ .stream = .stderr, .text = "Memory leak detected" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13591: List.insert and List.rev keep List(Str) items and release each once, unique, shared or sliced (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "run", "--opt=speed", "--no-cache" }, .roc_file = "test/fx-open/issue_13591_list_insert_rev_str.roc", .exit = .success, .env = if (build_options.dev_diagnostics) &.{.{ .name = "ROC_VERIFY_ARC", .value = "1" }} else &.{}, .stdout_exact = "unique insert 0: X,0,1,2,3\nunique insert 2: 0,1,X,2,3\nunique insert 4: 0,1,2,3,X\nunique insert 5: OutOfBounds\nempty insert 0: X\ngrown: 1,3,5,4,2,0\nshared: 0,1,2 / 0,X,1,2 / 2,1,0\nrev 4: 3,2,1,0\nrev 5: 4,3,2,1,0\nrev 1: 0\nrev 0: \nshared slice: 4,3,2,1 / 1,2,X,3,4 / 1,2,3,4 / 0,1,2,3,4,5\nunique slice rev: 5,4,3,2\nunique slice insert: 2,X,3,4,5\nunique slice append-insert: 0,1,2,3,X\n", .not_contains = &.{.{ .stream = .stderr, .text = "Memory leak detected" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13591: List.insert and List.rev keep List(Str) items and release each once, unique, shared or sliced (boxy size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "run", "--opt=size", "--no-cache", "--specialize=no" }, .roc_file = "test/fx-open/issue_13591_list_insert_rev_str.roc", .exit = .success, .env = if (build_options.dev_diagnostics) &.{.{ .name = "ROC_VERIFY_ARC", .value = "1" }} else &.{}, .stdout_exact = "unique insert 0: X,0,1,2,3\nunique insert 2: 0,1,X,2,3\nunique insert 4: 0,1,2,3,X\nunique insert 5: OutOfBounds\nempty insert 0: X\ngrown: 1,3,5,4,2,0\nshared: 0,1,2 / 0,X,1,2 / 2,1,0\nrev 4: 3,2,1,0\nrev 5: 4,3,2,1,0\nrev 1: 0\nrev 0: \nshared slice: 4,3,2,1 / 1,2,X,3,4 / 1,2,3,4 / 0,1,2,3,4,5\nunique slice rev: 5,4,3,2\nunique slice insert: 2,X,3,4,5\nunique slice append-insert: 0,1,2,3,X\n", .not_contains = &.{.{ .stream = .stderr, .text = "Memory leak detected" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12306: List.sort_with does not heap-allocate (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache", "--specialize=yes" }, .roc_file = "test/alloc-count/app_list_sort_with.roc", .contains = &.{.{ .stream = .stderr, .text = "sorted length: 8, sort allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12306: List.sort_with does not heap-allocate (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_list_sort_with.roc", .contains = &.{.{ .stream = .stderr, .text = "sorted length: 8, sort allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     // Specialized: under `.boxy` each predicate that captures `offset` is a
@@ -5281,6 +5331,8 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 12632: roc build dev passes a capturing function from main to a host-stored boxed closure", .backend = .dev, .body = .{ .command = .{ .args = &.{ "build", "--opt=dev", "--no-cache" }, .roc_file = "test/postcheck/issue_12632_capturing_main_function_to_host_box/app.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "target slot has no corresponding host root" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12632: roc build dev evaluates a constant whose boxed closure reads a later constant", .backend = .dev, .body = .{ .command = .{ .args = &.{ "build", "--opt=dev", "--no-cache" }, .roc_file = "test/postcheck/issue_12632_capturing_main_function_to_host_box/app_member_reads_later_root.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "target slot has no corresponding host root" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12632: boxy roc build dev passes a capturing function from main to a host-stored boxed closure", .backend = .dev, .body = .{ .command = .{ .args = &.{ "build", "--opt=dev", "--no-cache", "--specialize=no" }, .roc_file = "test/postcheck/issue_12632_capturing_main_function_to_host_box/app.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "target slot has no corresponding host root" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13619: boxy roc build dev reads a platform-required bare alias of a polymorphic constant", .backend = .dev, .body = .{ .command = .{ .args = &.{ "build", "--opt=dev", "--no-cache", "--specialize=no" }, .roc_file = "test/postcheck/platform_required_value_alias/app.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13619: roc build dev reads a platform-required bare alias of a polymorphic constant", .backend = .dev, .body = .{ .command = .{ .args = &.{ "build", "--opt=dev", "--no-cache", "--specialize=yes" }, .roc_file = "test/postcheck/platform_required_value_alias/app.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12632: boxy roc build dev evaluates a constant whose boxed closure reads a later constant", .backend = .dev, .body = .{ .command = .{ .args = &.{ "build", "--opt=dev", "--no-cache", "--specialize=no" }, .roc_file = "test/postcheck/issue_12632_capturing_main_function_to_host_box/app_member_reads_later_root.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "target slot has no corresponding host root" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build dev builds a platform whose rejected provided export crashes when called", .backend = .dev, .body = .{ .command = .{ .args = &.{ "build", "--opt=dev", "--no-cache", "--target=x64musl" }, .roc_file = "test/postcheck/boxy_rejected_provided_export/app.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stdout, .text = "successfully building" }, .{ .stream = .stderr, .text = "type mismatch" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12744: boxy roc build dev gives a platform's call of an app binding the binding's derived codec evidence", .backend = .dev, .body = .{ .command = .{ .args = &.{ "build", "--opt=dev", "--no-cache", "--target=x64musl", "--specialize=no", "--output=issue_12744_platform_derived_codec.a" }, .roc_file = "test/cli/issue_12744_platform_derived_codec/app.roc" } } },
@@ -5815,6 +5867,8 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc build executable runs correctly (interpreter)", .backend = .interpreter, .skip = .{ .windows = "test/int platform does not have Windows host libraries" }, .body = .{ .custom = .build_int_interpreter_output_runs } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build --opt=dev executable runs correctly for test/int/app.roc", .backend = .dev, .skip = .{ .windows = "test/int platform does not have Windows host libraries" }, .body = .{ .custom = .build_int_dev_output_runs } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 10492: roc build default-platform executable receives args", .body = .{ .custom = .issue_10492_build_default_app_args } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13534: a built default-platform executable crashes on an allocation beyond the address space (dev)", .body = .{ .custom = .issue_13534_built_app_allocation_beyond_memory_dev } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13534: a built default-platform executable crashes on an allocation beyond the address space (speed)", .body = .{ .custom = .issue_13534_built_app_allocation_beyond_memory_speed } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11995: roc build --opt=dev default-platform executable for a glibc target runs", .body = .{ .custom = .issue_11995_build_default_app_glibc_dev } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default-platform executable receives args (interpreter)", .backend = .interpreter, .body = .{ .custom = .build_default_app_interpreter_args } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build writes intermediates only to its own scratch directory (interpreter)", .backend = .interpreter, .body = .{ .custom = .build_interpreter_owns_intermediates } },
@@ -6030,6 +6084,13 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc bump --expect accepts crossing to 1.0.0 from 0.x", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/parser_v1", "--old-version", "0.9.0", "--expect", "1.0.0" }, .roc_file = "test/bump/parser_v2_remove_method/main.roc", .contains = &.{.{ .stream = .stdout, .text = "1.0.0 satisfies the required MAJOR bump." }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bump --expect rejects a 0.patch bump for a breaking 0.x change", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/parser_v1", "--old-version", "0.9.0", "--expect", "0.9.1" }, .roc_file = "test/bump/parser_v2_remove_method/main.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "must be at least 0.10.0" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bump --expect rejects a malformed version", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/parser_v1", "--old-version", "1.2.3", "--expect", "v2.0.0" }, .roc_file = "test/bump/parser_v1/main.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "not a valid version" }} } } },
+    // repro for https://github.com/roc-lang/roc/issues/13216: when the old package is rejected by this compiler but the new one compiles, roc bump conservatively requires a MAJOR bump instead of failing.
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13216: roc bump --expect accepts a MAJOR bump when the old package does not compile", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/old_rejected_v1", "--old-version", "0.1.0", "--expect", "0.2.0" }, .roc_file = "test/bump/old_rejected_v2/main.roc", .contains = &.{.{ .stream = .stdout, .text = "0.2.0 satisfies the required MAJOR bump." }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13216: roc bump --expect rejects a PATCH bump when the old package does not compile", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/old_rejected_v1", "--old-version", "0.1.0", "--expect", "0.1.1" }, .roc_file = "test/bump/old_rejected_v2/main.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "must be at least 0.2.0" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13216: roc bump requires MAJOR when the old package does not compile", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/old_rejected_v1", "--old-version", "0.1.0" }, .roc_file = "test/bump/old_rejected_v2/main.roc", .contains = &.{ .{ .stream = .stdout, .text = "This is a MAJOR change." }, .{ .stream = .stdout, .text = "0.1.0 -> 0.2.0" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13216: roc bump requires MAJOR when the old package has a syntax error", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/old_syntax_error", "--old-version", "0.1.0" }, .roc_file = "test/bump/old_rejected_v2/main.roc", .contains = &.{ .{ .stream = .stdout, .text = "requires a MAJOR bump to be safe" }, .{ .stream = .stdout, .text = "0.1.0 -> 0.2.0" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13216: roc bump fails when the old package is missing a module file", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/old_missing_module", "--old-version", "0.1.0", "--expect", "0.2.0" }, .roc_file = "test/bump/old_rejected_v2/main.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "The old package" }}, .not_contains = &.{.{ .stream = .stdout, .text = "satisfies" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13216: roc bump fails when the new package does not compile, even if the old one does not either", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/old_rejected_v1", "--old-version", "0.1.0", "--expect", "0.2.0" }, .roc_file = "test/bump/old_rejected_v1/main.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "The new package" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bump requires --old", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache" }, .roc_file = "test/bump/parser_v1/main.roc", .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "No value was supplied for the --old flag." }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bump requires an old version for non-URL sources", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/parser_v1" }, .roc_file = "test/bump/parser_v1/main.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "--old-version" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc install with no arguments prints usage", .body = .{ .command = .{ .args = &.{"install"}, .contains = &.{.{ .stream = .stdout, .text = "Usage: roc install" }} } } },
@@ -6044,6 +6105,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc install/run roundtrip over loopback HTTP", .body = .{ .custom = .install_run_roundtrip } },
     .{ .id = 0, .suite = .subcommands, .name = "URL and platform bundles enforce expanded-size limits during extraction", .body = .{ .custom = .url_bundle_expanded_limit } },
     .{ .id = 0, .suite = .subcommands, .name = "roc install rejects a hash mismatch and leaves no entry", .body = .{ .custom = .install_hash_mismatch } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13451: roc bump rejects an old bundle with a hash mismatch and leaves no package cache entry", .body = .{ .custom = .issue_13451_bump_hash_mismatch_cache } },
     .{ .id = 0, .suite = .subcommands, .name = "roc install/glue roundtrip for a glue spec plugin", .body = .{ .custom = .install_glue_roundtrip } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test runs pure expects for a wasm-only platform (issue 9668)", .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--no-cache" }, .roc_file = "test/cli/issue_9668_wasm_only_platform.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (1) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "shared libraries" }, .{ .stream = .stderr, .text = ".so/.dylib/.dll" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc explains wasm-only Shared output as a wasm module (issue 9668)", .body = .{ .command = .{ .args = &.{"--no-cache"}, .roc_file = "test/cli/issue_9668_wasm_only_platform.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "targets wasm32" }, .{ .stream = .stderr, .text = ".wasm module" }, .{ .stream = .stderr, .text = "roc build" }, .{ .stream = .stderr, .text = "wasm artifact" } }, .not_contains = &.{.{ .stream = .stderr, .text = ".so/.dylib/.dll" }} } } },
@@ -6119,6 +6181,12 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "same-allocation string equality fixture runs (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/cli/str_eq_same_allocation.roc", .exit = .success, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "same-allocation string equality fixture runs (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/cli/str_eq_same_allocation.roc", .exit = .success, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "same-allocation string equality fixture runs (LLVM speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/cli/str_eq_same_allocation.roc", .exit = .success, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "record consumer applied fixture runs (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/cli/record_consumer_applied.roc", .app_args = &.{ "13", "3", "4" }, .stdout_exact = "(Ok(({ bytes: [1], now: 25, pad: ((13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16)) }, 99)), { bytes: [13], now: 13, pad: ((13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16)) })" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "record consumer applied fixture runs (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/cli/record_consumer_applied.roc", .app_args = &.{ "13", "3", "4" }, .stdout_exact = "(Ok(({ bytes: [1], now: 25, pad: ((13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16)) }, 99)), { bytes: [13], now: 13, pad: ((13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16)) })" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "record consumer applied fixture runs (LLVM speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/cli/record_consumer_applied.roc", .app_args = &.{ "13", "3", "4" }, .stdout_exact = "(Ok(({ bytes: [1], now: 25, pad: ((13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16)) }, 99)), { bytes: [13], now: 13, pad: ((13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16)) })" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "record consumer passed fixture runs (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/cli/record_consumer_passed.roc", .app_args = &.{ "13", "3", "4" }, .stdout_exact = "(Ok(({ bytes: [1], now: 25, pad: ((13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16)) }, 99)), { bytes: [13], now: 13, pad: ((13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16)) })" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "record consumer passed fixture runs (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/cli/record_consumer_passed.roc", .app_args = &.{ "13", "3", "4" }, .stdout_exact = "(Ok(({ bytes: [1], now: 25, pad: ((13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16)) }, 99)), { bytes: [13], now: 13, pad: ((13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16)) })" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "record consumer passed fixture runs (LLVM speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/cli/record_consumer_passed.roc", .app_args = &.{ "13", "3", "4" }, .stdout_exact = "(Ok(({ bytes: [1], now: 25, pad: ((13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16)) }, 99)), { bytes: [13], now: 13, pad: ((13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16), (13, 14, 15, 16)) })" } } },
     .{ .id = 0, .suite = .subcommands, .name = "integer SIMD concat shift rejects counts above sixteen (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/cli/runtime_simd_concat_shift_crash.roc", .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "U8x16.concat_shift_bytes: count out of range" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "integer SIMD concat shift rejects counts above sixteen (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/cli/runtime_simd_concat_shift_crash.roc", .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "U8x16.concat_shift_bytes: count out of range" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "integer SIMD concat shift rejects counts above sixteen (LLVM speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/cli/runtime_simd_concat_shift_crash.roc", .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "U8x16.concat_shift_bytes: count out of range" }} } } },
@@ -6365,9 +6433,11 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc bundle complex_package includes all transitively imported modules", .body = .{ .custom = .bundle_complex_package } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bundle issue 11907 includes file imports and rejects missing files", .body = .{ .custom = .bundle_file_imports } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bundle issue 10845 entry point in a subdirectory bundles relative to it", .body = .{ .custom = .bundle_entrypoint_subdirectory } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc unbundle with a hash mismatch leaves no extracted directory", .body = .{ .custom = .unbundle_hash_mismatch_leaves_nothing } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bundle issue 12565 roots a platform at its main.roc whatever the argument order", .body = .{ .custom = .bundle_issue_12565_main_roc_root } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bundle issue 11608 succeeds when --output-dir is on a different filesystem", .body = .{ .custom = .bundle_issue_11608_output_dir_cross_device } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bundle reports an --output-dir reached through a symlink relative to the working directory", .body = .{ .custom = .bundle_output_dir_through_symlink } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc bundle refuses a file import whose symlink leaves the package", .body = .{ .custom = .bundle_file_import_symlink_escape } },
     .{ .id = 0, .suite = .subcommands, .name = "a destructure whose pattern rejects its value crashes at runtime instead of panicking the compiler", .backend = .dev, .body = .{ .command = .{ .args = &.{}, .roc_file = "test/cli/destructure_pattern_mismatch.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stdout, .text = "before" }, .{ .stream = .stderr, .text = "crashed" } }, .not_contains = &.{.{ .stream = .stderr, .text = "panic:" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "failed inline expect exits with code 1 and continues program (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{}, .roc_file = "test/cli/failed_inline_expect.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stdout, .text = "Hello, World!" }, .{ .stream = .stderr, .text = "expect failed" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "failed inline expect exits with code 1 and continues program (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{"--opt=interpreter"}, .roc_file = "test/cli/failed_inline_expect.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stdout, .text = "Hello, World!" }, .{ .stream = .stderr, .text = "Expect failed" } } } } },
@@ -7503,6 +7573,7 @@ fn runCustomCase(
         .watch_inputs_reject_absolute_import => customWatchInputsRejectAbsoluteImport(io, allocator, &env, &timer, timeout_ms),
         .absolute_platform_path_check_build_reject => customAbsolutePlatformPathCheckBuildReject(io, allocator, &env, &timer, timeout_ms),
         .watch_completed_run_refresh_reruns => customWatchCompletedRunRefreshReruns(io, allocator, &env, &timer, timeout_ms),
+        .issue_13420_watch_leaves_no_zig_cache_in_cwd => customIssue13420WatchLeavesNoZigCacheInCwd(io, allocator, &env, &timer, timeout_ms),
         .hot_reload_dev_shim => customHotReloadDevShim(io, allocator, &env, &timer, timeout_ms, .lss_no_cache),
         .hot_reload_dev_shim_boxy_unit_images => customHotReloadDevShim(io, allocator, &env, &timer, timeout_ms, .boxy_cache),
         .hot_reload_model_boundary => customHotReloadModelBoundary(io, allocator, &env, &timer, timeout_ms),
@@ -7522,6 +7593,7 @@ fn runCustomCase(
         .generated_graph_2_100 => customGeneratedModuleGraph(io, allocator, &env, &timer, timeout_ms, .{ .roc_file_count = 2, .symbols_per_file = 100 }),
         .generated_graph_200_5 => customGeneratedModuleGraph(io, allocator, &env, &timer, timeout_ms, .{ .roc_file_count = 200, .symbols_per_file = 5 }),
         .issue_11133_llvm_emit_scaling => customIssue11133LlvmEmitScaling(io, allocator, &env, &timer, timeout_ms),
+        .issue_13443_type_checking_rss_window => customIssue13443TypeCheckingRssWindow(io, allocator, &env, &timer, timeout_ms),
         .list_builtin_inlined => customListBuiltinInlined(io, allocator, &env, &timer, timeout_ms),
         .issue_13209_try_exit_loop_state_in_registers => customIssue13209TryExitLoopState(io, allocator, &env, &timer, timeout_ms),
         .default_platform_linux_disassembly => customDefaultPlatformLinuxDisassembly(io, allocator, &env, &timer, timeout_ms),
@@ -7641,6 +7713,8 @@ fn runCustomCase(
         .build_int_interpreter_output_runs => customBuildIntOutputRuns(io, allocator, &env, &timer, timeout_ms, .interpreter),
         .build_int_dev_output_runs => customBuildIntOutputRuns(io, allocator, &env, &timer, timeout_ms, .dev),
         .issue_10492_build_default_app_args => customBuildDefaultAppArgs(io, allocator, &env, &timer, timeout_ms, .dev, null),
+        .issue_13534_built_app_allocation_beyond_memory_dev => customBuiltAppAllocationBeyondMemory(io, allocator, &env, &timer, timeout_ms, .dev),
+        .issue_13534_built_app_allocation_beyond_memory_speed => customBuiltAppAllocationBeyondMemory(io, allocator, &env, &timer, timeout_ms, .speed),
         .issue_11995_build_default_app_glibc_dev => customBuildDefaultAppGlibcDev(io, allocator, &env, &timer, timeout_ms),
         .issue_11453_nested_alias_json_encode => customIssue11453NestedAliasJsonEncode(io, allocator, &env, &timer, timeout_ms),
         .issue_11355_boxy_built_platform_codec_root => customBoxyBuiltEchoApp(io, allocator, &env, &timer, timeout_ms, .{
@@ -7687,11 +7761,14 @@ fn runCustomCase(
         .bundle_complex_package => customBundleComplexPackage(io, allocator, &env, &timer, timeout_ms),
         .bundle_file_imports => customBundleFileImports(io, allocator, &env, &timer, timeout_ms),
         .bundle_entrypoint_subdirectory => customBundleEntrypointSubdirectory(io, allocator, &env, &timer, timeout_ms),
+        .unbundle_hash_mismatch_leaves_nothing => customUnbundleHashMismatchLeavesNothing(io, allocator, &env, &timer, timeout_ms),
         .bundle_issue_12565_main_roc_root => customBundleIssue12565MainRocRoot(io, allocator, &env, &timer, timeout_ms),
         .bundle_issue_11608_output_dir_cross_device => customBundleIssue11608OutputDirCrossDevice(io, allocator, &env, &timer, timeout_ms),
         .bundle_output_dir_through_symlink => customBundleOutputDirThroughSymlink(io, allocator, &env, &timer, timeout_ms),
+        .bundle_file_import_symlink_escape => customBundleFileImportSymlinkEscape(io, allocator, &env, &timer, timeout_ms),
         .install_run_roundtrip => customInstallRunRoundtrip(io, allocator, &env, &timer, timeout_ms),
         .install_hash_mismatch => customInstallHashMismatch(io, allocator, &env, &timer, timeout_ms),
+        .issue_13451_bump_hash_mismatch_cache => customIssue13451BumpHashMismatchCache(io, allocator, &env, &timer, timeout_ms),
         .url_bundle_expanded_limit => customUrlBundleExpandedLimit(io, allocator, &env, &timer, timeout_ms),
         .install_glue_roundtrip => customInstallGlueRoundtrip(io, allocator, &env, &timer, timeout_ms),
         .glue_debug => customGlueDebug(io, allocator, &env, &timer, timeout_ms),
@@ -8201,6 +8278,54 @@ fn customWatchCompletedRunRefreshReruns(
     std.Io.Dir.cwd().access(io, marker_path, .{}) catch |err| {
         return customFailure(allocator, timer, "watch wrapper did not record the post-child source edit: {}", .{err});
     };
+
+    return null;
+}
+
+// Repro for https://github.com/roc-lang/roc/issues/13420
+// `roc check --watch` run from an app's directory must not create anything in
+// that working directory: the watch-inputs file belongs under Roc's cache or
+// the system temporary directory, so no `.zig-cache/` may appear there.
+fn customIssue13420WatchLeavesNoZigCacheInCwd(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "main.roc" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate watch app path: {}", .{err});
+    defer allocator.free(app_path);
+
+    const zig_cache_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, ".zig-cache" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate .zig-cache path: {}", .{err});
+    defer allocator.free(zig_cache_path);
+
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = "main! = |_| Ok({})\n" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write watch app: {}", .{err});
+
+    const remaining_timeout_ms = childCommandTimeoutMs(timer, timeout_ms) orelse
+        return timeoutFailure(allocator, timer, .run, "case timeout exhausted before roc check --watch started");
+    const child_timeout_ms = @min(remaining_timeout_ms, 5_000);
+    const result = runRawInEnv(
+        io,
+        allocator,
+        env,
+        &.{ roc_binary_path, "check", "--watch", "--no-cache", "main.roc" },
+        env.dirs.work_dir,
+        null,
+        child_timeout_ms,
+    ) catch |err| return customInfraFailure(allocator, timer, "roc check --watch spawn error: {}", .{err});
+
+    if (!processTimedOut(result.stderr)) {
+        return customFailure(allocator, timer, "roc check --watch exited before timeout", .{});
+    }
+    if (std.mem.find(u8, result.stdout, "No errors found") == null) {
+        return customFailure(allocator, timer, "watch output did not contain a successful check run", .{});
+    }
+    if (std.Io.Dir.cwd().access(io, zig_cache_path, .{})) |_| {
+        return customFailure(allocator, timer, "roc check --watch created {s} in its working directory", .{zig_cache_path});
+    } else |_| {}
 
     return null;
 }
@@ -13837,7 +13962,7 @@ fn customIssue12701SharedPackageCodecCache(
     }
     return runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{exe}, env.dirs.work_dir, .{
         .args = &.{},
-        .stdout_exact = "Err(InvalidJson(\"Invalid JSON\"))\n",
+        .stdout_exact = "Err(InvalidJson(\"Expected a string or an object, but found a number\"))\n",
     });
 }
 
@@ -13957,7 +14082,7 @@ fn customIssue12728BoxyBuiltCodecs(
         \\Err(InvalidJson("Invalid JSON"))
         \\Ok("1")
         \\Ok(1)
-        \\Err(InvalidJson("Invalid JSON"))
+        \\Err(InvalidJson("Expected a string or an object, but found a number"))
         \\Ok(["1"])
         \\"1"
         \\{"a":"1"}
@@ -17166,6 +17291,68 @@ fn countModuleCacheFiles(io: std.Io, allocator: Allocator, cache_path: []const u
     return count;
 }
 
+/// The `--timings` rows whose sampled RSS ranges the issue 13443 repro compares.
+const type_checking_phase_name = "Type Checking";
+const shared_lowering_phase_name = "Shared Lowering + Compile-Time Eval";
+
+fn customIssue13443TypeCheckingRssWindow(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    // Repro for https://github.com/roc-lang/roc/issues/13443.
+    //
+    // The Type Checking row's RSS window covers only frontend checking and
+    // checked publication, which run before Shared Lowering + Compile-Time
+    // Eval. This app's footprint peaks inside Shared Boxy Lowering, so the
+    // Type Checking row's high RSS is at most the high RSS reported for
+    // Shared Lowering + Compile-Time Eval.
+    const child_timeout_ms = childCommandTimeoutMs(timer, timeout_ms) orelse
+        return timeoutFailure(allocator, timer, .run, "case timeout exhausted before roc check started");
+    const args: []const []const u8 = &.{ "check", "--no-color", "--no-cache", "--timings" };
+    const result = runRocInEnv(io, allocator, env, args, "test/cli/Issue11072HooksChainBuildTime.roc", .relative, &.{}, null, child_timeout_ms) catch |err|
+        return customInfraFailure(allocator, timer, "roc check spawn error: {}", .{err});
+    if (checkCommandExpectation(allocator, result, .{ .args = args, .exit = .success })) |message| {
+        return failureFromRun(allocator, timer, result, message);
+    }
+
+    const type_checking_high = timingsRowHighRssMb(result.stderr, type_checking_phase_name) orelse
+        return failureFromRun(allocator, timer, result, std.fmt.allocPrint(allocator, "roc check --timings reported no RSS for the \"{s}\" row", .{type_checking_phase_name}) catch "missing Type Checking RSS");
+    const shared_high = timingsRowHighRssMb(result.stderr, shared_lowering_phase_name) orelse
+        return failureFromRun(allocator, timer, result, std.fmt.allocPrint(allocator, "roc check --timings reported no RSS for the \"{s}\" row", .{shared_lowering_phase_name}) catch "missing Shared Lowering RSS");
+
+    if (type_checking_high > shared_high) {
+        return failureFromRun(allocator, timer, result, std.fmt.allocPrint(
+            allocator,
+            "\"{s}\" reported a peak of {d}MB, above the {d}MB peak of \"{s}\"; the Shared Lowering peak is attributed to Type Checking",
+            .{ type_checking_phase_name, type_checking_high, shared_high, shared_lowering_phase_name },
+        ) catch "Type Checking RSS exceeds Shared Lowering RSS");
+    }
+    return null;
+}
+
+/// Reads the high end of a `--timings` phase row's `, RSS <low> - <high>` (or
+/// `, RSS <high>`) range, in whole megabytes.
+fn timingsRowHighRssMb(stderr: []const u8, phase_name: []const u8) ?u64 {
+    var lines = std.mem.splitScalar(u8, stderr, '\n');
+    while (lines.next()) |line| {
+        const name_at = std.mem.find(u8, line, phase_name) orelse continue;
+        const after_name = line[name_at + phase_name.len ..];
+        // Phase rows pad the name with spaces before the duration.
+        if (!std.mem.startsWith(u8, after_name, "  ")) continue;
+        const rss_at = std.mem.find(u8, after_name, ", RSS ") orelse return null;
+        const range = std.mem.trimEnd(u8, after_name[rss_at + ", RSS ".len ..], " \r");
+        const high = if (std.mem.findLast(u8, range, " - ")) |dash| range[dash + 3 ..] else range;
+        if (!std.mem.endsWith(u8, high, "MB")) return null;
+        const digits = high[0 .. high.len - 2];
+        const whole = digits[0 .. std.mem.findScalar(u8, digits, '.') orelse digits.len];
+        return std.fmt.parseInt(u64, whole, 10) catch null;
+    }
+    return null;
+}
+
 /// The `--timings` row that covers LLVM's optimization pipeline and object
 /// emission for the app.
 const llvm_emit_phase_name = "LLVM Optimize + Emit";
@@ -17454,6 +17641,42 @@ fn customBuildIntOutputRuns(
         .args = &.{},
         .contains_any = &.{.{ .needles = &.{ .{ .stream = .stdout, .text = expected_text }, .{ .stream = .stdout, .text = alternate_text } } }},
     })) |message| return failureFromRun(allocator, timer, run_result, message);
+    return null;
+}
+
+/// A built default-platform executable whose allocation is beyond the address
+/// space crashes as out of memory.
+fn customBuiltAppAllocationBeyondMemory(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+    backend: OptMode,
+) ?TestResult {
+    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "issue_13534_capacity" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+    const out_arg = outputArg(allocator, output_path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
+    const opt_arg = backendOptArg(allocator, backend) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate opt arg: {}", .{err});
+
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "build", opt_arg, "--no-cache", out_arg },
+        .roc_file = "test/echo/issue_13534_capacity_beyond_memory.roc",
+        .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
+    })) |failure| return failure;
+
+    const executable_path = runnableOutputPath(io, allocator, output_path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to find built executable: {}", .{err});
+
+    if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{executable_path}, env.dirs.work_dir, .{
+        .args = &.{},
+        .exit = .{ .code = 1 },
+        .stdout_exact = "before",
+        .contains = &.{.{ .stream = .stderr, .text = "out of memory" }},
+    })) |failure| return failure;
+
     return null;
 }
 
@@ -19569,6 +19792,76 @@ fn customBundleEntrypointSubdirectory(io: std.Io, allocator: Allocator, env: *co
     return null;
 }
 
+/// Bundles a package twice, with different contents, then names the first
+/// archive's bytes after the second archive's hash. Unbundling that archive
+/// must fail without leaving any extracted files under the archive's name.
+fn customUnbundleHashMismatchLeavesNothing(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    const package_dir = createWorkSubdir(io, allocator, env, "unbundle-mismatch-package") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create package dir: {}", .{err});
+    const out_dir = createWorkSubdir(io, allocator, env, "unbundle-mismatch-out") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create bundle output dir: {}", .{err});
+    const extract_dir = createWorkSubdir(io, allocator, env, "unbundle-mismatch-extract") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create extract dir: {}", .{err});
+    const package_main = std.fs.path.join(allocator, &.{ package_dir, "main.roc" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate main.roc path: {}", .{err});
+
+    const roc_abs = if (std.fs.path.isAbsolute(roc_binary_path))
+        roc_binary_path
+    else
+        std.fs.path.join(allocator, &.{ project_root_path, roc_binary_path }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate roc path: {}", .{err});
+
+    var archives: [2][]const u8 = undefined;
+    for ([_][]const u8{ "package [] {}\n", "package [] {}\n\n# second version\n" }, 0..) |contents, i| {
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = package_main, .data = contents }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to write main.roc: {}", .{err});
+        const bundle_timeout = childCommandTimeoutMs(timer, timeout_ms) orelse
+            return timeoutFailure(allocator, timer, .run, "case timeout exhausted before bundling");
+        const bundle_result = runRawInEnv(io, allocator, env, &.{ roc_abs, "bundle", "--output-dir", out_dir, "main.roc" }, package_dir, null, bundle_timeout) catch |err|
+            return customInfraFailure(allocator, timer, "bundle spawn error: {}", .{err});
+        if (exitCode(bundle_result.term) != 0) {
+            return failureFromRun(allocator, timer, bundle_result, "roc bundle failed");
+        }
+        const created_prefix = "Created: ";
+        const created_idx = std.mem.find(u8, bundle_result.stdout, created_prefix) orelse
+            return failureFromRun(allocator, timer, bundle_result, "roc bundle did not report a created file");
+        const created_rest = bundle_result.stdout[created_idx + created_prefix.len ..];
+        const created_eol = std.mem.find(u8, created_rest, "\n") orelse created_rest.len;
+        const created = std.mem.trim(u8, created_rest[0..created_eol], " \r");
+        archives[i] = std.fs.path.join(allocator, &.{ out_dir, std.fs.path.basename(created) }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate archive path: {}", .{err});
+    }
+
+    const first_bytes = std.Io.Dir.cwd().readFileAlloc(io, archives[0], allocator, .unlimited) catch |err|
+        return customInfraFailure(allocator, timer, "failed to read first archive: {}", .{err});
+    const second_name = std.fs.path.basename(archives[1]);
+    const mismatched_path = std.fs.path.join(allocator, &.{ extract_dir, second_name }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate mismatched archive path: {}", .{err});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = mismatched_path, .data = first_bytes }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write mismatched archive: {}", .{err});
+
+    const unbundle_timeout = childCommandTimeoutMs(timer, timeout_ms) orelse
+        return timeoutFailure(allocator, timer, .run, "case timeout exhausted before unbundling");
+    const unbundle_result = runRawInEnv(io, allocator, env, &.{ roc_abs, "unbundle", second_name }, extract_dir, null, unbundle_timeout) catch |err|
+        return customInfraFailure(allocator, timer, "unbundle spawn error: {}", .{err});
+    if (exitCode(unbundle_result.term) == 0) {
+        return failureFromRun(allocator, timer, unbundle_result, "roc unbundle accepted an archive whose contents do not match its hash");
+    }
+    if (std.mem.find(u8, unbundle_result.stderr, "Hash mismatch") == null) {
+        return failureFromRun(allocator, timer, unbundle_result, "roc unbundle did not report the hash mismatch");
+    }
+
+    var extract = std.Io.Dir.cwd().openDir(io, extract_dir, .{ .iterate = true }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to open extract dir: {}", .{err});
+    defer extract.close(io);
+    var entries = extract.iterate();
+    while (entries.next(io) catch |err| return customInfraFailure(allocator, timer, "failed to list extract dir: {}", .{err})) |entry| {
+        if (std.mem.eql(u8, entry.name, second_name)) continue;
+        return customFailure(allocator, timer, "roc unbundle left {s} behind after the hash mismatch", .{entry.name});
+    }
+    return null;
+}
+
 /// Repro for https://github.com/roc-lang/roc/issues/12565
 fn customBundleIssue12565MainRocRoot(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
     const platform_dir = createWorkSubdir(io, allocator, env, "bundle-12565") catch |err|
@@ -19924,6 +20217,79 @@ fn customBundleIssue11608OutputDirCrossDevice(io: std.Io, allocator: Allocator, 
 /// symlink sits at a different depth from its target, so comparing a resolved
 /// working directory with an unresolved output path would climb to the wrong
 /// directory.
+// A file import is bundled from where it really lives, so a symlink inside
+// the package that leads out of it is refused like any other file outside
+// the entry point directory, while one that stays inside the package is kept.
+fn customBundleFileImportSymlinkEscape(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    if (builtin.os.tag == .windows) {
+        return .{ .status = .skip, .phase = .setup, .duration_ns = timer.read(), .message = "symlinked bundle fixture requires POSIX symlinks" };
+    }
+    const package_dir = createWorkSubdir(io, allocator, env, "bundle-escape/pkg") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create package dir: {}", .{err});
+    _ = createWorkSubdir(io, allocator, env, "bundle-escape/pkg/data") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create data dir: {}", .{err});
+    const files = [_]struct { path: []const u8, contents: []const u8 }{
+        .{ .path = "bundle-escape/outside.txt", .contents = "outside the package\n" },
+        .{ .path = "bundle-escape/pkg/data/inside.txt", .contents = "inside the package\n" },
+        .{ .path = "bundle-escape/pkg/main.roc", .contents = "package [Helper] {}\n" },
+        .{ .path = "bundle-escape/pkg/Helper.roc", .contents = "import \"linked.txt\" as linked : Str\nHelper :: [].{\n    size : {} -> U64\n    size = |_| linked.count_utf8_bytes()\n}\n" },
+    };
+    for (files) |file| {
+        const path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, file.path }) catch |err|
+            return customInfraFailure(allocator, timer, "fixture path: {}", .{err});
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = file.contents }) catch |err|
+            return customInfraFailure(allocator, timer, "write fixture: {}", .{err});
+    }
+    var pkg = std.Io.Dir.openDirAbsolute(io, package_dir, .{}) catch |err|
+        return customInfraFailure(allocator, timer, "failed to open package dir: {}", .{err});
+    defer pkg.close(io);
+
+    const roc_abs = if (std.fs.path.isAbsolute(roc_binary_path))
+        roc_binary_path
+    else
+        std.fs.path.join(allocator, &.{ project_root_path, roc_binary_path }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate roc path: {}", .{err});
+
+    const cases = [_]struct { target: []const u8, out: []const u8, escapes: bool }{
+        .{ .target = "data/inside.txt", .out = "bundle-escape/out-inside", .escapes = false },
+        .{ .target = "../outside.txt", .out = "bundle-escape/out-outside", .escapes = true },
+    };
+    for (cases) |case| {
+        pkg.deleteFile(io, "linked.txt") catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return customInfraFailure(allocator, timer, "failed to remove symlink: {}", .{err}),
+        };
+        pkg.symLink(io, case.target, "linked.txt", .{}) catch |err|
+            return customInfraFailure(allocator, timer, "failed to create symlink: {}", .{err});
+        const out_dir = createWorkSubdir(io, allocator, env, case.out) catch |err|
+            return customInfraFailure(allocator, timer, "failed to create bundle output dir: {}", .{err});
+
+        const bundle_timeout = childCommandTimeoutMs(timer, timeout_ms) orelse
+            return timeoutFailure(allocator, timer, .run, "case timeout exhausted before bundling");
+        const result = runRawInEnv(io, allocator, env, &.{ roc_abs, "bundle", "--output-dir", out_dir, "main.roc" }, package_dir, null, bundle_timeout) catch |err|
+            return customInfraFailure(allocator, timer, "bundle spawn error: {}", .{err});
+
+        var out = std.Io.Dir.openDirAbsolute(io, out_dir, .{ .iterate = true }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to open bundle output dir: {}", .{err});
+        defer out.close(io);
+        var it = out.iterate();
+        const wrote_archive = (it.next(io) catch |err|
+            return customInfraFailure(allocator, timer, "failed to list bundle output dir: {}", .{err})) != null;
+
+        if (case.escapes) {
+            if (exitCode(result.term) == 0 or wrote_archive) {
+                return failureFromRun(allocator, timer, result, "roc bundle packed a file import whose symlink leads outside the package");
+            }
+            if (std.mem.find(u8, result.stderr, "outside.txt") == null) {
+                return failureFromRun(allocator, timer, result, "roc bundle did not name the file outside the package");
+            }
+        } else if (exitCode(result.term) != 0 or !wrote_archive) {
+            return failureFromRun(allocator, timer, result, "roc bundle refused a file import whose symlink stays inside the package");
+        }
+    }
+    return null;
+}
+
 fn customBundleOutputDirThroughSymlink(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
     if (builtin.os.tag == .windows) {
         return .{ .status = .skip, .phase = .setup, .duration_ns = timer.read(), .message = "symlinked bundle fixture requires POSIX symlinks" };
@@ -20288,6 +20654,7 @@ fn oversizedUrlBundle(allocator: Allocator) (std.Io.Writer.Error || std.fmt.BufP
     _ = try std.fmt.bufPrint(header[124..135], "{o:0>11}", .{base.max_bundle_expanded_bytes + 512});
     @memset(header[148..156], ' ');
     header[156] = '0';
+    @memcpy(header[257..265], "ustar\x0000");
     var checksum: u32 = 0;
     for (header) |byte| checksum += byte;
     _ = try std.fmt.bufPrint(header[148..154], "{o:0>6}", .{checksum});
@@ -20441,6 +20808,65 @@ fn customInstallHashMismatch(io: std.Io, allocator: Allocator, env: *const CaseE
         .contains = &.{.{ .stream = .stderr, .text = "Nothing is installed under the name" }},
     })) |failure| return failure;
 
+    return null;
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13451
+// `roc bump --old <hash>.tar.zst` with an archive whose content does not match
+// <hash> must fail with HashMismatch and leave nothing under
+// <cache>/packages/<hash>, since a `main.roc` there is trusted as a
+// content-addressed cache hit by every later build.
+fn customIssue13451BumpHashMismatchCache(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    const serve_dir = createWorkSubdir(io, allocator, env, "bump-mismatch-bundle") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create bundle dir: {}", .{err});
+    const roc_abs = if (std.fs.path.isAbsolute(roc_binary_path))
+        roc_binary_path
+    else
+        std.fs.path.join(allocator, &.{ project_root_path, roc_binary_path }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate roc path: {}", .{err});
+    const package_dir = std.fs.path.join(allocator, &.{ project_root_path, "test/bump/parser_v1" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate package path: {}", .{err});
+
+    const bundle_timeout = childCommandTimeoutMs(timer, timeout_ms) orelse
+        return timeoutFailure(allocator, timer, .run, "case timeout exhausted before bundling");
+    const bundle_result = runRawInEnv(io, allocator, env, &.{ roc_abs, "bundle", "--output-dir", serve_dir, "main.roc" }, package_dir, null, bundle_timeout) catch |err|
+        return customInfraFailure(allocator, timer, "bundle spawn error: {}", .{err});
+    if (exitCode(bundle_result.term) != 0) {
+        return failureFromRun(allocator, timer, bundle_result, "roc bundle failed");
+    }
+    const created_prefix = "Created: ";
+    const created_idx = std.mem.find(u8, bundle_result.stdout, created_prefix) orelse
+        return failureFromRun(allocator, timer, bundle_result, "roc bundle did not report a created file");
+    const created_rest = bundle_result.stdout[created_idx + created_prefix.len ..];
+    const created_eol = std.mem.find(u8, created_rest, "\n") orelse created_rest.len;
+    const bundle_path = std.fs.path.resolve(allocator, &.{ package_dir, std.mem.trim(u8, created_rest[0..created_eol], " \r") }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate bundle path: {}", .{err});
+    const bundle_bytes = std.Io.Dir.cwd().readFileAlloc(io, bundle_path, allocator, .unlimited) catch |err|
+        return customInfraFailure(allocator, timer, "failed to read bundle {s}: {}", .{ bundle_path, err });
+
+    // A valid base58 hash that does not match the bundle's content.
+    const wrong_hash = "AQmoxbAY7eQfXMbi9XUxBvBGZcxZCs1tdNeFriRRkwSc";
+    if (std.mem.eql(u8, std.fs.path.basename(bundle_path), wrong_hash ++ ".tar.zst")) {
+        return customInfraFailure(allocator, timer, "fixture bundle unexpectedly matches the wrong-hash filename", .{});
+    }
+    const tampered_dir = createWorkSubdir(io, allocator, env, "bump-mismatch-old") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create tampered dir: {}", .{err});
+    const tampered_path = std.fs.path.join(allocator, &.{ tampered_dir, wrong_hash ++ ".tar.zst" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate tampered path: {}", .{err});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tampered_path, .data = bundle_bytes }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write tampered bundle: {}", .{err});
+
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "bump", "--no-cache", "--old", tampered_path, "--old-version", "1.2.3", "test/bump/parser_v1/main.roc" },
+        .exit = .{ .code = 1 },
+        .contains = &.{.{ .stream = .stderr, .text = "HashMismatch" }},
+    })) |failure| return failure;
+
+    const cache_entry = std.fs.path.join(allocator, &.{ env.dirs.roc_cache_dir, "roc", "packages", wrong_hash }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate cache entry path: {}", .{err});
+    if (std.Io.Dir.cwd().access(io, cache_entry, .{})) |_| {
+        return customFailure(allocator, timer, "bump of a hash-mismatched bundle left a package cache entry at {s}", .{cache_entry});
+    } else |_| {}
     return null;
 }
 
