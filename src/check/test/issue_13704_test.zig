@@ -32,7 +32,7 @@ test "issue 13704: equality required by a literal pattern fails at the pattern, 
         equality_failures += 1;
         const region = equality.owner_region orelse equality.fn_region;
         try std.testing.expectEqualStrings("1", source[region.start.offset..region.end.offset]);
-        try std.testing.expectEqual(std.mem.indexOf(u8, source, "1 =>").?, region.start.offset);
+        try std.testing.expectEqual(std.mem.find(u8, source, "1 =>").?, region.start.offset);
     }
     try std.testing.expectEqual(@as(usize, 1), equality_failures);
 }
