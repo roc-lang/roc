@@ -30589,7 +30589,7 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
                         try self.markErroneous(anno_var);
                         return anno_gen_done;
                     }
-                    if (!ext_is_alias) try self.requireNominalArgRowKinds(ext_arg_vars, anno_arg_vars, env);
+                    if (!ext_is_alias) try self.requireNominalArgRowKinds(ext_ref.local_var, anno_arg_vars, env);
                     _ = try self.unify(anno_var, instantiated_var, env);
                 } else {
                     // If this external type is unresolved, can should've reported
@@ -30688,7 +30688,7 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
         try self.markErroneous(anno_var);
         return anno_gen_done;
     }
-    if (!decl_is_alias) try self.requireNominalArgRowKinds(decl_arg_vars, anno_arg_vars, env);
+    if (!decl_is_alias) try self.requireNominalArgRowKinds(decl_var, anno_arg_vars, env);
     _ = try self.unify(anno_var, instantiated_var, env);
     return anno_gen_done;
 }
@@ -30699,9 +30699,13 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
 /// arguments stand in its backing, where `validateAliasRows` reads them.
 /// The argument is related to a fresh variable of the formal's kind, so a
 /// non-row argument is a type mismatch at that argument, and a variable
-/// argument takes the formal's kind.
-fn requireNominalArgRowKinds(self: *Self, formals: []const Var, args: []const Var, env: *Env) Allocator.Error!void {
-    for (formals, args) |formal, arg| {
+/// argument takes the formal's kind. `decl_var` is the declaration's
+/// template, whose arguments are its formals; they are read again for each
+/// argument, because relating one appends to the store holding them.
+fn requireNominalArgRowKinds(self: *Self, decl_var: Var, args: []const Var, env: *Env) Allocator.Error!void {
+    for (args, 0..) |arg, index| {
+        const decl_nominal = self.types.resolveVar(decl_var).desc.content.structure.nominal_type;
+        const formal = self.types.nominalDeclaredArgs(decl_nominal)[index];
         const word = self.types.resolveVarWord(formal).word;
         const kind: RowKindRequirement = if (word.requiresRecordRow()) .record else if (word.requiresTagRow()) .tag_union else continue;
         try self.relateToRowOfKind(arg, kind, env);

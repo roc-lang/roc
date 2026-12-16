@@ -6259,8 +6259,8 @@ node's original inner-scope rank. The child-rank reduction cannot move a capture
 type back into an inner scope. Independent inner-scope variables remain eligible
 for generalization; captured variables wait for their owning boundary.
 
-A rank is 14 bits, so `Rank.deepest` is 16,383 and source can nest at most
-16,382 generalization scopes below the outermost rank. A scope the checker
+A rank is 13 bits, so `Rank.deepest` is 8,191 and source can nest at most
+8,190 generalization scopes below the outermost rank. A scope the checker
 would enter inside one at `Rank.deepest` gets no rank of its own
 (`VarPool.pushRank`): the module reports once that its definitions are nested
 too deeply to generalize, pointing at the definition or expression whose scope
@@ -6317,12 +6317,13 @@ from its low bit:
 | Bits  | Field |
 |-------|-------|
 | 0-3   | content kind (`ContentKind`) |
-| 4-10  | the flags every kind can hold: `frozen`, `static_dispatch_rejected`, `default_decided`, `nominal_backing_structure`, `bounded_row_ext`, `deferred_callable`, `annotation_tag_ext` |
-| 11-15 | on a flex: its row-tail state (ordinary, tag row, or record tail with its copy/pattern marks) and the 2-bit literal marker (`Flex.Literal`); on every other kind: `host_fixed_row`, `compared_plain`, `annotation_tag_union`, `uncommitted_tag_tail`, `requires_tag_row` |
-| 16-17 | generalization's two scratch marks (`generalizing`, `rank_adjusted`) |
-| 18-31 | the 14-bit rank |
+| 4-11  | the flags every kind can hold: `frozen`, `static_dispatch_rejected`, `default_decided`, `nominal_backing_structure`, `bounded_row_ext`, `deferred_callable`, `annotation_tag_ext`, `requires_record_row` |
+| 12-16 | on a flex: its row-tail state (ordinary, tag row, or record tail with its copy/pattern marks) and the 2-bit literal marker (`Flex.Literal`); on every other kind: `host_fixed_row`, `compared_plain`, `annotation_tag_union`, `uncommitted_tag_tail`, `requires_tag_row` |
+| 17-18 | generalization's two scratch marks (`generalizing`, `rank_adjusted`) |
+| 19-31 | the 13-bit rank |
 
-Bits 11-15 are shared by kind (`Descriptor.FlagBits`). Exclusivity is a
+No class requires both kinds of row (Row Kinds); packing a word asserts it.
+Bits 12-16 are shared by kind (`Descriptor.FlagBits`). Exclusivity is a
 compiler invariant: an uncommitted record tail's marks and a literal marker
 describe a row variable, so only a flex holds them; the empty-tag-union,
 host-row, compared-plain and annotated-union marks describe structure, so a
@@ -13600,8 +13601,9 @@ the bound travels with the row's equivalence class, and joining a tagless row
 hands it to that row's own flexible extension. An arbitrary rigid input
 tail cannot satisfy that bound: it may stand for tags the output excludes.
 Separately, a variable used as a tag-row suffix must still be a tag row when
-it is instantiated in another position. A non-row argument is rejected at
-that argument, not during a later audit of the definition's result.
+it is instantiated in another position (Row Kinds). A non-row argument is
+rejected at that argument, not during a later audit of the definition's
+result.
 The refused relation is reported where it
 happens, as a Type Mismatch that names the unlisted tag
 (`tag_not_in_annotation`), and its recovery is the one every rejected relation
@@ -15265,6 +15267,52 @@ repeated label's occurrences in chain order; instantiation and import copies
 keep their source's order. Encoding a tag-union descriptor asserts the order in
 builds with runtime safety while a checker writes to the store
 (`Store.debugAssertTagsInNameOrder`).
+
+### Row Kinds
+
+A row variable is one kind of row. A variable a program writes after a
+record's `..` (in an annotation, a type declaration or a record pattern's
+`..rest`) is the record of the other fields, and a variable written after a
+tag union's `..` is the tag union of the other tags. That holds wherever the
+same variable also stands as an ordinary type, such as the `r` of
+`{ a : I64, ..r }, r -> I64` or a rest binder's own type. The checker records
+it on the variable's class (`DescriptorFlags.requires_record_row`,
+`DescriptorFlags.requires_tag_row`); instantiation and import copies carry
+both, and a merge keeps either.
+
+The unifier enforces the kind before relating a class that carries it
+(`Unifier.checkRecordRowKind`, `Unifier.checkTagRowKind`): a record row's
+variable relates only to a record, the empty record, or a variable that is no
+tag row; a tag row's variable relates only to a tag union, the empty tag
+union, or a variable that is no record row. A literal's type is a number or a
+string and never a row, so a flex that is still a literal's type is no row of
+either kind. Anything else is a type mismatch at the relation, where the
+program wrote the non-row, and its recovery is the ordinary one for a
+rejected relation.
+
+Three sources give a variable its kind:
+
+- An annotated row's extension (`Check.requireAnnotatedRowExtKind`). A
+  variable another row of the same annotation or declaration already made the
+  other kind is related to a row of this kind, which reports the conflict
+  there, and the row annotation is erroneous; a declaration whose backing is
+  then erroneous is invalid, as for any malformed backing.
+- A record pattern's rest binder, which is related to a fresh record row
+  variable.
+- A nominal application (`Check.requireNominalArgRowKinds`). The arguments of
+  a nominal type are substituted for its formals rather than related to them,
+  so each argument for a formal of a row kind is related to a fresh variable
+  of that kind: `T(U8)` for `T(b) := { x : U8, ..b }` is a type mismatch at
+  `U8`, and a variable argument takes the kind. An alias needs no such
+  relation: its arguments stand in its backing, where `validateAliasRows`
+  reads them, and a record row there whose tail is a tag-row variable, or the
+  reverse, fails that validation.
+
+Publication gives a variable required to be a record row the empty record as
+its row default wherever it is reached (`SealedTypeView.rowDefault`), not only
+as a record's tail. A bare `T` for that `T(b)` leaves its argument a variable
+only the kind constrains, and that variable seals to the empty record, so
+lowering converts `T`'s backing to a closed record.
 
 ### Row Union Normalization
 
