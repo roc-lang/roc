@@ -7075,11 +7075,7 @@ const Certifier = struct {
         // while it still reads its borrowed ones.
         for (0..GuardedList.borrowLen(arg_locals)) |index| {
             if (callee_sig.paramMode(index) != .owned) continue;
-            const arg = GuardedList.at(arg_locals, index);
-            const value = if (try self.lendsOnlyRepresentation(callee, callee_sig, index, arg))
-                try self.requireAggregateRepresentation(state, arg)
-            else
-                try self.requireLive(state, arg);
+            const value = try self.requireLive(state, GuardedList.at(arg_locals, index));
             if (index < arg_values_buffer.len) arg_values_buffer[index] = value;
         }
         if (restitutable_mask != 0) {
@@ -7109,38 +7105,40 @@ const Certifier = struct {
         for (0..GuardedList.borrowLen(arg_locals)) |index| {
             const arg = GuardedList.at(arg_locals, index);
             if (!self.isRc(arg)) continue;
-            switch (callee_sig.paramMode(index)) {
-                .owned => {
-                    const value = if (index < arg_values_buffer.len)
-                        arg_values_buffer[index]
-                    else
-                        state.valueOf(arg);
-                    const bit = arc_sig.paramBit(index);
-                    if (bit != null and (restitutable_mask & bit.?) != 0) {
-                        var mutations = std.ArrayList(OwnershipMutation).empty;
-                        defer mutations.deinit(self.allocator);
-                        try self.consumeUnitRecording(state, value, arg, &mutations);
-                        receipts_buffer[index] = .{
-                            .value = value,
-                            .mutations = try self.lender_arena.allocator().dupe(OwnershipMutation, mutations.items),
-                        };
-                    } else {
-                        try self.consumeUnit(state, value, arg);
-                    }
-                },
-                .borrowed => try self.requireLentSlotsHeld(
-                    state,
-                    arg,
-                    if (index < arg_values_buffer.len) arg_values_buffer[index] else state.valueOf(arg),
-                    if (callee) |direct| self.sigs.paramReadSlots(direct, index) else null,
-                    index,
-                ),
+            if (callee_sig.paramMode(index) != .owned) continue;
+            const value = if (index < arg_values_buffer.len)
+                arg_values_buffer[index]
+            else
+                state.valueOf(arg);
+            const bit = arc_sig.paramBit(index);
+            if (bit != null and (restitutable_mask & bit.?) != 0) {
+                var mutations = std.ArrayList(OwnershipMutation).empty;
+                defer mutations.deinit(self.allocator);
+                try self.consumeUnitRecording(state, value, arg, &mutations);
+                receipts_buffer[index] = .{
+                    .value = value,
+                    .mutations = try self.lender_arena.allocator().dupe(OwnershipMutation, mutations.items),
+                };
+            } else {
+                try self.consumeUnit(state, value, arg);
             }
         }
         // Positions past the tracked count are always owned.
         for (0..@min(GuardedList.borrowLen(arg_locals), arg_values_buffer.len)) |index| {
             if (callee_sig.paramMode(index) != .borrowed) continue;
-            arg_values_buffer[index] = try self.requireLive(state, GuardedList.at(arg_locals, index));
+            const arg = GuardedList.at(arg_locals, index);
+            arg_values_buffer[index] = if (try self.lendsOnlyRepresentation(callee, callee_sig, index, arg))
+                try self.requireAggregateRepresentation(state, arg)
+            else
+                try self.requireLive(state, arg);
+            if (!self.isRc(arg)) continue;
+            try self.requireLentSlotsHeld(
+                state,
+                arg,
+                arg_values_buffer[index],
+                if (callee) |direct| self.sigs.paramReadSlots(direct, index) else null,
+                index,
+            );
         }
 
         var target_value: ValueId = no_value;
