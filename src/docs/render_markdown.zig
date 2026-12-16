@@ -2000,37 +2000,37 @@ test "a doc comment reports each disallowed link with the source line it starts 
     defer html.deinit();
 
     const doc =
-        \A [fine](https://roc-lang.org) link and a [bad](javascript:a) one,
-        \then a soft-wrapped [second](vbscript:b) and [third](data:c).
-        \
-        \```
-        \[in code](javascript:not-a-link)
-        \```
-        \
-        \## A [heading](javascript:d)
-        \
-        \- item [e](javascript:e)
-        \
-        \> quoted [f](javascript:f)
-        \
-        \| a | b |
-        \| - | - |
-        \| [g](javascript:g) | `[h](javascript:h)` |
-        \
+        \\A [fine](https://roc-lang.org) link and a [bad](javascript:a) one,
+        \\then a soft-wrapped [second](vbscript:b) and [third](data:c).
+        \\
+        \\```
+        \\[in code](javascript:not-a-link)
+        \\```
+        \\
+        \\## A [heading](javascript:d)
+        \\
+        \\- item [e](javascript:e)
+        \\
+        \\> quoted [f](javascript:f)
+        \\
+        \\| a | b |
+        \\| - | - |
+        \\| [g](javascript:g) | `[h](javascript:h)` |
+        \\
     ;
     try renderDocComment(&html.writer, gpa, doc, "", .{
         .ctx = undefined, // testShorthandRef needs no context
         .render = testShorthandRef,
     }, &slugger, "x", collected.sink());
     try testing.expectEqualStrings(
-        \0: javascript:a
-        \1: vbscript:b
-        \1: data:c
-        \7: javascript:d
-        \9: javascript:e
-        \11: javascript:f
-        \15: javascript:g
-        \
+        \\0: javascript:a
+        \\1: vbscript:b
+        \\1: data:c
+        \\7: javascript:d
+        \\9: javascript:e
+        \\11: javascript:f
+        \\15: javascript:g
+        \\
     , reported.written());
 }
 
@@ -2043,12 +2043,12 @@ test "an article reports a disallowed link in its title heading once" {
     defer html.deinit();
 
     const markdown =
-        \Intro line.
-        \
-        \# Title [t](javascript:t)
-        \
-        \Body [b](javascript:b).
-        \
+        \\Intro line.
+        \\
+        \\# Title [t](javascript:t)
+        \\
+        \\Body [b](javascript:b).
+        \\
     ;
     const article = Article{
         .slug = "a",
@@ -2059,9 +2059,9 @@ test "an article reports a disallowed link in its title heading once" {
     };
     try renderArticleBody(&html.writer, gpa, &[_]Article{}, &article, "", collected.sink());
     try testing.expectEqualStrings(
-        \2: javascript:t
-        \4: javascript:b
-        \
+        \\2: javascript:t
+        \\4: javascript:b
+        \\
     , reported.written());
     // The skipped title heading renders nothing into the page body.
     try testing.expect(std.mem.find(u8, html.written(), "<h1 id=") == null);

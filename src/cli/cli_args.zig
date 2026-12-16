@@ -3503,7 +3503,7 @@ test "golden help: roc docs --help" {
         \\      --main=<main>           The .roc file of the main app/package module to resolve dependencies from
         \\      --output=<dir>          Output directory for generated documentation [default: generated-docs]
         \\      --serve                 Start an HTTP server to view the documentation
-        \\      --port=<N>              Port for the --serve HTTP server to listen on [default: 8080]
+        \\      --port=<N>              Port for the --serve HTTP server to listen on (1-65535) [default: 8080]
         \\      --search-config=<file>  Add search categories, documents, and curated terms from a TSV file
         \\      --with-lang-ref         Include the language reference articles from docs/langref
         \\      --builtins              Document the builtins of this roc compiler instead of a .roc file

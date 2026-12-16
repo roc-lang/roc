@@ -21846,10 +21846,10 @@ fn writeWithControlsEscaped(w: *std.Io.Writer, text: []const u8) std.Io.Writer.E
     var start: usize = 0;
     var i: usize = 0;
     while (i < text.len) {
-        const c = text[i];
-        if (c < 0x20 or c == 0x7f) {
+        const byte = text[i];
+        if (byte < 0x20 or byte == 0x7f) {
             try w.writeAll(text[start..i]);
-            try w.print("\\x{x:0>2}", .{c});
+            try w.print("\\x{x:0>2}", .{byte});
             i += 1;
             start = i;
         } else if (base.bidi.at(text[i..])) |control| {
