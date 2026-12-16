@@ -329,8 +329,122 @@ Builtin :: [].{
 			invalid_json : {} -> [InvalidJson(Str)]
 			invalid_json = |{}| InvalidJson("Invalid JSON")
 
-			parse_json_bool : Str -> Try({ value : Bool, rest : JsonState }, [InvalidJson(Str)])
-			parse_json_bool = |raw| {
+			## The error for a value of the wrong kind at the start of raw, such as
+			## an object where a list was expected. Only the error path calls this.
+			## A malformed value at raw gets its syntax error instead, so a message
+			## never names the kind of a value that is not well-formed JSON.
+			wrong_kind : JsonEncoding, Str, Str -> [InvalidJson(Str)]
+			wrong_kind = |encoding, expected, raw|
+				match Json.json_value_kind(encoding, raw) {
+					Ok(found) => InvalidJson("Expected ${expected}, but found ${Json.json_kind_description(found)}")
+					Err(err) => err
+				}
+
+			## Like wrong_kind, for a numeric type. A well-formed number that the
+			## type cannot hold (out of range, or fractional for an integer type)
+			## is named along with the type.
+			wrong_number : JsonEncoding, Str, Str -> [InvalidJson(Str)]
+			wrong_number = |encoding, type_name, raw|
+				match Json.json_value_kind(encoding, raw) {
+					Ok(Number(token)) => InvalidJson("Expected ${type_name}, but found the number ${token}")
+					Ok(found) => InvalidJson("Expected a number, but found ${Json.json_kind_description(found)}")
+					Err(err) => err
+				}
+
+			## The kind of the well-formed JSON value at the start of raw, or the
+			## syntax error that makes it malformed.
+			json_value_kind : JsonEncoding, Str -> Try([String, Number(Str), Boolean, Null, List, Object], [InvalidJson(Str)])
+			json_value_kind = |encoding, raw| {
+				trimmed = json_trim_start(raw)
+				_ = Json.skip_json_value(encoding, JsonState.Input(trimmed))?
+
+				if Str.starts_with(trimmed, "\"") {
+					Ok(String)
+				} else if Str.starts_with(trimmed, "{") {
+					Ok(Object)
+				} else if Str.starts_with(trimmed, "[") {
+					Ok(List)
+				} else {
+					# skip_json_value accepted a scalar, so splitting it succeeds
+					scalar_parts = Json.split_json_scalar_tail(trimmed)?
+					scalar = scalar_parts.value
+
+					if Str.is_eq(scalar, "null") {
+						Ok(Null)
+					} else if Str.is_eq(scalar, "true") or Str.is_eq(scalar, "false") {
+						Ok(Boolean)
+					} else {
+						Ok(Number(scalar))
+					}
+				}
+			}
+
+			json_kind_description : [String, Number(Str), Boolean, Null, List, Object] -> Str
+			json_kind_description = |kind|
+				match kind {
+					String => "a string"
+					Number(_) => "a number"
+					Boolean => "a boolean"
+					Null => "null"
+					List => "a list"
+					Object => "an object"
+				}
+
+			## The error for a JSON array whose item count differs from a
+			## fixed arity. raw starts at the first item not read yet (or at the
+			## closing bracket), and read items have been read before it. Only the
+			## error path calls this; it counts the remaining items, so a
+			## malformed array gets its syntax error instead.
+			wrong_item_count : JsonEncoding, U64, U64, Str -> [InvalidJson(Str)]
+			wrong_item_count = |encoding, expected, read, raw| {
+				var $remaining = json_trim_start(raw)
+				var $count = read
+
+				if !Str.starts_with($remaining, "]") {
+					while True {
+						match Json.skip_json_value(encoding, JsonState.Input($remaining)) {
+							Ok(Input(after_item)) => {
+								$count = $count + 1
+								after_item_trimmed = json_trim_start(after_item)
+
+								if Str.starts_with(after_item_trimmed, "]") {
+									break
+								}
+
+								if !Str.starts_with(after_item_trimmed, ",") {
+									return Json.invalid_json({})
+								}
+
+								after_comma = json_trim_start(Str.drop_prefix(after_item_trimmed, ","))
+
+								if Str.starts_with(after_comma, "]") {
+									if JsonEncoding.allows_trailing_commas(encoding) {
+										break
+									} else {
+										return Json.invalid_json({})
+									}
+								}
+
+								$remaining = after_comma
+							}
+							Err(err) => return err
+						}
+					}
+				}
+
+				InvalidJson("Expected a list of ${Json.json_item_count(expected)}, but found a list of ${Json.json_item_count($count)}")
+			}
+
+			json_item_count : U64 -> Str
+			json_item_count = |count|
+				if count == 1 {
+					"1 item"
+				} else {
+					"${count.to_str()} items"
+				}
+
+			parse_json_bool : JsonEncoding, Str -> Try({ value : Bool, rest : JsonState }, [InvalidJson(Str)])
+			parse_json_bool = |encoding, raw| {
 				trimmed = json_trim_start(raw)
 				parts = Json.split_json_scalar_tail(trimmed)?
 
@@ -339,32 +453,32 @@ Builtin :: [].{
 				} else if Str.is_eq(parts.value, "false") {
 					Ok({ value: False, rest: JsonState.Input(json_trim_start(parts.after)) })
 				} else {
-					Err(Json.invalid_json({}))
+					Err(Json.wrong_kind(encoding, "a boolean", trimmed))
 				}
 			}
 
-			parse_json_null : Str -> Try(JsonState, [InvalidJson(Str)])
-			parse_json_null = |raw| {
+			parse_json_null : JsonEncoding, Str -> Try(JsonState, [InvalidJson(Str)])
+			parse_json_null = |encoding, raw| {
 				trimmed = json_trim_start(raw)
 				parts = Json.split_json_scalar_tail(trimmed)?
 
 				if Str.is_eq(parts.value, "null") {
 					Ok(JsonState.Input(json_trim_start(parts.after)))
 				} else {
-					Err(Json.invalid_json({}))
+					Err(Json.wrong_kind(encoding, "null", trimmed))
 				}
 			}
 
 			## A JSON array never declares its item count up front, so list
 			## parsing always runs in Uncounted mode.
-			parse_list_start_from_json : Str -> Try([Counted({ len : U64, rest : JsonState }), Uncounted(JsonState)], [InvalidJson(Str)])
-			parse_list_start_from_json = |raw| {
+			parse_list_start_from_json : JsonEncoding, Str -> Try([Counted({ len : U64, rest : JsonState }), Uncounted(JsonState)], [InvalidJson(Str)])
+			parse_list_start_from_json = |encoding, raw| {
 				trimmed = json_trim_start(raw)
 
 				if Str.starts_with(trimmed, "[") {
 					Ok(Uncounted(JsonState.Input(json_trim_start(Str.drop_prefix(trimmed, "[")))))
 				} else {
-					Err(Json.invalid_json({}))
+					Err(Json.wrong_kind(encoding, "a list", trimmed))
 				}
 			}
 
@@ -405,12 +519,12 @@ Builtin :: [].{
 			## JSON writes tuples as arrays. Because the arity is known, a
 			## mismatch is detected here rather than by the driver, so the error
 			## can point at the item position that actually disagreed.
-			parse_tuple_start_from_json : Str, U64 -> Try(JsonState, [InvalidJson(Str)])
-			parse_tuple_start_from_json = |raw, len| {
+			parse_tuple_start_from_json : JsonEncoding, Str, U64 -> Try(JsonState, [InvalidJson(Str)])
+			parse_tuple_start_from_json = |encoding, raw, len| {
 				trimmed = json_trim_start(raw)
 
 				if !Str.starts_with(trimmed, "[") {
-					return Err(Json.invalid_json({}))
+					return Err(Json.wrong_kind(encoding, "a list", trimmed))
 				}
 
 				after_open = json_trim_start(Str.drop_prefix(trimmed, "["))
@@ -419,20 +533,26 @@ Builtin :: [].{
 					if Str.starts_with(after_open, "]") {
 						Ok(JsonState.Input(json_trim_start(Str.drop_prefix(after_open, "]"))))
 					} else {
-						Err(Json.invalid_json({}))
+						Err(Json.wrong_item_count(encoding, 0, 0, after_open))
 					}
 				} else if Str.starts_with(after_open, "]") {
-					Err(Json.invalid_json({}))
+					Err(Json.wrong_item_count(encoding, len, 0, after_open))
 				} else {
 					Ok(JsonState.Input(after_open))
 				}
 			}
 
-			parse_tuple_next_from_json : Str -> Try(JsonState, [InvalidJson(Str)])
-			parse_tuple_next_from_json = |raw| {
+			## index is the zero-based index of the item about to be read, so
+			## index items have been read before raw.
+			parse_tuple_next_from_json : JsonEncoding, Str, U64, U64 -> Try(JsonState, [InvalidJson(Str)])
+			parse_tuple_next_from_json = |encoding, raw, index, len| {
 				trimmed = json_trim_start(raw)
 
 				if !Str.starts_with(trimmed, ",") {
+					if Str.starts_with(trimmed, "]") {
+						return Err(Json.wrong_item_count(encoding, len, index, trimmed))
+					}
+
 					return Err(Json.invalid_json({}))
 				}
 
@@ -451,12 +571,18 @@ Builtin :: [].{
 					return Ok(JsonState.Input(json_trim_start(Str.drop_prefix(trimmed, "]"))))
 				}
 
-				if Str.starts_with(trimmed, ",") and JsonEncoding.allows_trailing_commas(encoding) {
+				if Str.starts_with(trimmed, ",") {
 					after_comma = json_trim_start(Str.drop_prefix(trimmed, ","))
 
 					if Str.starts_with(after_comma, "]") {
-						return Ok(JsonState.Input(json_trim_start(Str.drop_prefix(after_comma, "]"))))
+						if JsonEncoding.allows_trailing_commas(encoding) {
+							return Ok(JsonState.Input(json_trim_start(Str.drop_prefix(after_comma, "]"))))
+						}
+
+						return Err(Json.invalid_json({}))
 					}
+
+					return Err(Json.wrong_item_count(encoding, len, len, after_comma))
 				}
 
 				Err(Json.invalid_json({}))
@@ -467,20 +593,20 @@ Builtin :: [].{
 			## JSON literal and must end at a JSON scalar delimiter or at the end of input.
 			## Every Roc-only continuation (`_`, radix prefixes, `+`, `inf`, int exponents)
 			## is therefore consumed into the token and rejected by `is_json_literal`.
-			parse_json_number_prefix : Str, (Str -> { err : U8, rest : Str, value : a }), (Str -> Bool) -> Try({ value : a, rest : JsonState }, [InvalidJson(Str)])
-			parse_json_number_prefix = |raw, parse_prefix, is_json_literal| {
+			parse_json_number_prefix : JsonEncoding, Str, Str, (Str -> { err : U8, rest : Str, value : a }), (Str -> Bool) -> Try({ value : a, rest : JsonState }, [InvalidJson(Str)])
+			parse_json_number_prefix = |encoding, type_name, raw, parse_prefix, is_json_literal| {
 				trimmed = json_trim_start(raw)
 				parsed = parse_prefix(trimmed)
 
 				if parsed.err != 0 {
-					return Err(Json.invalid_json({}))
+					return Err(Json.wrong_number(encoding, type_name, trimmed))
 				}
 
 				rest_len = Str.count_utf8_bytes(parsed.rest)
 				ends_scalar = rest_len == 0 or is_json_scalar_delimiter(str_get_utf8_byte_unsafe(parsed.rest, 0))
 
 				if !ends_scalar {
-					return Err(Json.invalid_json({}))
+					return Err(Json.wrong_number(encoding, type_name, trimmed))
 				}
 
 				token = match Str.drop_last_bytes(trimmed, rest_len) {
@@ -493,22 +619,22 @@ Builtin :: [].{
 				if is_json_literal(token) {
 					Ok({ value: parsed.value, rest: JsonState.Input(json_trim_start(parsed.rest)) })
 				} else {
-					Err(Json.invalid_json({}))
+					Err(Json.wrong_number(encoding, type_name, trimmed))
 				}
 			}
 
-			parse_json_number : Str, (Str -> Try(a, [BadNumStr])) -> Try({ value : a, rest : JsonState }, [InvalidJson(Str)])
-			parse_json_number = |raw, parse_num| {
+			parse_json_number : JsonEncoding, Str, Str, (Str -> Try(a, [BadNumStr])) -> Try({ value : a, rest : JsonState }, [InvalidJson(Str)])
+			parse_json_number = |encoding, type_name, raw, parse_num| {
 				trimmed = json_trim_start(raw)
 				parts = Json.split_json_scalar_tail(trimmed)?
 
 				if Json.is_json_number(parts.value) {
 					match parse_num(parts.value) {
 						Ok(value) => Ok({ value, rest: JsonState.Input(json_trim_start(parts.after)) })
-						Err(_) => Err(Json.invalid_json({}))
+						Err(_) => Err(Json.wrong_number(encoding, type_name, trimmed))
 					}
 				} else {
-					Err(Json.invalid_json({}))
+					Err(Json.wrong_number(encoding, type_name, trimmed))
 				}
 			}
 
@@ -836,14 +962,14 @@ Builtin :: [].{
 					value + 87
 				}
 
-			parse_record_start_from_json : Str -> Try([Counted({ len : U64, rest : JsonState }), Uncounted(JsonState)], [InvalidJson(Str)])
-			parse_record_start_from_json = |raw| {
+			parse_record_start_from_json : JsonEncoding, Str -> Try([Counted({ len : U64, rest : JsonState }), Uncounted(JsonState)], [InvalidJson(Str)])
+			parse_record_start_from_json = |encoding, raw| {
 				trimmed = json_trim_start(raw)
 
 				if Str.starts_with(trimmed, "{") {
 					Ok(Uncounted(JsonState.Input(json_trim_start(Str.drop_prefix(trimmed, "{")))))
 				} else {
-					Err(Json.invalid_json({}))
+					Err(Json.wrong_kind(encoding, "an object", trimmed))
 				}
 			}
 
@@ -1100,7 +1226,7 @@ Builtin :: [].{
 				}
 
 				if !Str.starts_with(remaining, "{") {
-					return Err(Json.invalid_json({}))
+					return Err(Json.wrong_kind(encoding, "a string or an object", remaining))
 				}
 
 				after_open = json_trim_start(Str.drop_prefix(remaining, "{"))
@@ -1510,7 +1636,7 @@ Builtin :: [].{
 				}
 
 			parse_str : JsonEncoding, JsonState -> Try({ value : Str, rest : JsonState }, [InvalidJson(Str)])
-			parse_str = |_, state|
+			parse_str = |encoding, state|
 				match state {
 					Input(raw) => {
 						trimmed = json_trim_start(raw)
@@ -1519,105 +1645,105 @@ Builtin :: [].{
 							rest = json_trim_start(string_parts.after)
 							Ok({ value: string_parts.value, rest: JsonState.Input(rest) })
 						} else {
-							Err(Json.invalid_json({}))
+							Err(Json.wrong_kind(encoding, "a string", trimmed))
 						}
 					}
 				}
 
 			parse_bool : JsonEncoding, JsonState -> Try({ value : Bool, rest : JsonState }, [InvalidJson(Str)])
-			parse_bool = |_, state|
+			parse_bool = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_bool(raw)
+					Input(raw) => Json.parse_json_bool(encoding, raw)
 				}
 
 			parse_u8 : JsonEncoding, JsonState -> Try({ value : U8, rest : JsonState }, [InvalidJson(Str)])
-			parse_u8 = |_, state|
+			parse_u8 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, u8_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "a U8", raw, u8_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
 				}
 
 			parse_i8 : JsonEncoding, JsonState -> Try({ value : I8, rest : JsonState }, [InvalidJson(Str)])
-			parse_i8 = |_, state|
+			parse_i8 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, i8_from_str_prefix_raw, Json.is_json_signed_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "an I8", raw, i8_from_str_prefix_raw, Json.is_json_signed_int_literal)
 				}
 
 			parse_u16 : JsonEncoding, JsonState -> Try({ value : U16, rest : JsonState }, [InvalidJson(Str)])
-			parse_u16 = |_, state|
+			parse_u16 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, u16_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "a U16", raw, u16_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
 				}
 
 			parse_i16 : JsonEncoding, JsonState -> Try({ value : I16, rest : JsonState }, [InvalidJson(Str)])
-			parse_i16 = |_, state|
+			parse_i16 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, i16_from_str_prefix_raw, Json.is_json_signed_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "an I16", raw, i16_from_str_prefix_raw, Json.is_json_signed_int_literal)
 				}
 
 			parse_u32 : JsonEncoding, JsonState -> Try({ value : U32, rest : JsonState }, [InvalidJson(Str)])
-			parse_u32 = |_, state|
+			parse_u32 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, u32_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "a U32", raw, u32_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
 				}
 
 			parse_i32 : JsonEncoding, JsonState -> Try({ value : I32, rest : JsonState }, [InvalidJson(Str)])
-			parse_i32 = |_, state|
+			parse_i32 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, i32_from_str_prefix_raw, Json.is_json_signed_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "an I32", raw, i32_from_str_prefix_raw, Json.is_json_signed_int_literal)
 				}
 
 			parse_u64 : JsonEncoding, JsonState -> Try({ value : U64, rest : JsonState }, [InvalidJson(Str)])
-			parse_u64 = |_, state|
+			parse_u64 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, u64_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "a U64", raw, u64_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
 				}
 
 			parse_i64 : JsonEncoding, JsonState -> Try({ value : I64, rest : JsonState }, [InvalidJson(Str)])
-			parse_i64 = |_, state|
+			parse_i64 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, i64_from_str_prefix_raw, Json.is_json_signed_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "an I64", raw, i64_from_str_prefix_raw, Json.is_json_signed_int_literal)
 				}
 
 			parse_u128 : JsonEncoding, JsonState -> Try({ value : U128, rest : JsonState }, [InvalidJson(Str)])
-			parse_u128 = |_, state|
+			parse_u128 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, u128_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "a U128", raw, u128_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
 				}
 
 			parse_i128 : JsonEncoding, JsonState -> Try({ value : I128, rest : JsonState }, [InvalidJson(Str)])
-			parse_i128 = |_, state|
+			parse_i128 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, i128_from_str_prefix_raw, Json.is_json_signed_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "an I128", raw, i128_from_str_prefix_raw, Json.is_json_signed_int_literal)
 				}
 
 			parse_dec : JsonEncoding, JsonState -> Try({ value : Dec, rest : JsonState }, [InvalidJson(Str)])
-			parse_dec = |_, state|
+			parse_dec = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number(raw, Json.dec_from_json_number)
+					Input(raw) => Json.parse_json_number(encoding, "a Dec", raw, Json.dec_from_json_number)
 				}
 
 			parse_f32 : JsonEncoding, JsonState -> Try({ value : F32, rest : JsonState }, [InvalidJson(Str)])
-			parse_f32 = |_, state|
+			parse_f32 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, f32_from_str_prefix_raw, Json.is_json_number)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "an F32", raw, f32_from_str_prefix_raw, Json.is_json_number)
 				}
 
 			parse_f64 : JsonEncoding, JsonState -> Try({ value : F64, rest : JsonState }, [InvalidJson(Str)])
-			parse_f64 = |_, state|
+			parse_f64 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, f64_from_str_prefix_raw, Json.is_json_number)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "an F64", raw, f64_from_str_prefix_raw, Json.is_json_number)
 				}
 
 			parse_null : JsonEncoding, JsonState -> Try(JsonState, [InvalidJson(Str)])
-			parse_null = |_, state|
+			parse_null = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_null(raw)
+					Input(raw) => Json.parse_json_null(encoding, raw)
 				}
 
 			parse_list_start : JsonEncoding, JsonState -> Try([Counted({ len : U64, rest : JsonState }), Uncounted(JsonState)], [InvalidJson(Str)])
-			parse_list_start = |_, state|
+			parse_list_start = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_list_start_from_json(raw)
+					Input(raw) => Json.parse_list_start_from_json(encoding, raw)
 				}
 
 			parse_list_next : JsonEncoding, JsonState -> Try([Item(JsonState), Done(JsonState)], [InvalidJson(Str)])
@@ -1633,15 +1759,15 @@ Builtin :: [].{
 				}
 
 			parse_tuple_start : JsonEncoding, JsonState, U64 -> Try(JsonState, [InvalidJson(Str)])
-			parse_tuple_start = |_, state, len|
+			parse_tuple_start = |encoding, state, len|
 				match state {
-					Input(raw) => Json.parse_tuple_start_from_json(raw, len)
+					Input(raw) => Json.parse_tuple_start_from_json(encoding, raw, len)
 				}
 
 			parse_tuple_next : JsonEncoding, JsonState, U64, U64 -> Try(JsonState, [InvalidJson(Str)])
-			parse_tuple_next = |_, state, _, _|
+			parse_tuple_next = |encoding, state, index, len|
 				match state {
-					Input(raw) => Json.parse_tuple_next_from_json(raw)
+					Input(raw) => Json.parse_tuple_next_from_json(encoding, raw, index, len)
 				}
 
 			parse_tuple_end : JsonEncoding, JsonState, U64 -> Try(JsonState, [InvalidJson(Str)])
@@ -1654,9 +1780,9 @@ Builtin :: [].{
 			## parsing always runs in Uncounted mode: the driver learns the end
 			## of the record from parse_record_field or parse_record_after_field.
 			parse_record_start : JsonEncoding, JsonState -> Try([Counted({ len : U64, rest : JsonState }), Uncounted(JsonState)], [InvalidJson(Str)])
-			parse_record_start = |_, state|
+			parse_record_start = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_record_start_from_json(raw)
+					Input(raw) => Json.parse_record_start_from_json(encoding, raw)
 				}
 
 			parse_record_field : JsonEncoding,
@@ -1685,9 +1811,9 @@ Builtin :: [].{
 			## A JSON object never declares its entry count up front, so dict
 			## parsing always runs in Uncounted mode.
 			parse_dict_start : JsonEncoding, JsonState -> Try([Counted({ len : U64, rest : JsonState }), Uncounted(JsonState)], [InvalidJson(Str)])
-			parse_dict_start = |_, state|
+			parse_dict_start = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_record_start_from_json(raw)
+					Input(raw) => Json.parse_record_start_from_json(encoding, raw)
 				}
 
 			parse_dict_next : JsonEncoding, JsonState -> Try([Entry(JsonState), Done(JsonState)], [InvalidJson(Str)])
@@ -3067,8 +3193,12 @@ Builtin :: [].{
 					}
 
 				## Returns `True` if both SHA-256 digests contain the same bytes.
+				##
+				## The comparison takes the same time no matter where the digests
+				## differ, so comparing a digest of secret data does not reveal how
+				## many of its leading bytes matched.
 				is_eq : Digest, Digest -> Bool
-				is_eq = |left, right| List.is_eq(left.bytes, right.bytes)
+				is_eq = |left, right| crypto_digest_is_eq(left.bytes, right.bytes)
 
 				## Feed the digest bytes into a regular non-cryptographic [Hasher].
 				to_hash : Digest, Builtin.Hasher -> Builtin.Hasher
@@ -3149,8 +3279,12 @@ Builtin :: [].{
 					}
 
 				## Returns `True` if both BLAKE3 digests contain the same bytes.
+				##
+				## The comparison takes the same time no matter where the digests
+				## differ, so comparing a digest of secret data does not reveal how
+				## many of its leading bytes matched.
 				is_eq : Digest, Digest -> Bool
-				is_eq = |left, right| List.is_eq(left.bytes, right.bytes)
+				is_eq = |left, right| crypto_digest_is_eq(left.bytes, right.bytes)
 
 				## Feed the digest bytes into a regular non-cryptographic [Hasher].
 				to_hash : Digest, Builtin.Hasher -> Builtin.Hasher
@@ -4619,20 +4753,25 @@ Builtin :: [].{
 			if index > length {
 				Err(OutOfBounds)
 			} else {
-				# The two loops append exactly `index` then `length - index` items plus
-				# the inserted one, so every unchecked append stays within `length + 1`.
-				var $result = List.with_capacity(length + 1)
-				var $i = 0
-				while $i < index {
-					$result = list_append_unsafe($result, list_get_unsafe(list, $i))
-					$i = $i + 1
+				# The reserved list is uniquely owned and not a slice, so its items
+				# can be moved within the buffer without refcount work. Appending
+				# puts the item at the end; when it belongs earlier, it is taken back
+				# out, the items from `index` on shift one slot toward the end, and
+				# the item fills the vacated slot.
+				appended = list_append_unsafe(list_reserve_for_append(list, 1), item)
+				if index == length {
+					Ok(appended)
+				} else {
+					inserted = list_move_out_unsafe(appended, length)
+					var $out = appended
+					var $slot = length
+					while $slot > index {
+						previous = minus_infallible($slot, 1)
+						$out = list_move_in_unsafe($out, $slot, list_move_out_unsafe($out, previous))
+						$slot = previous
+					}
+					Ok(list_move_in_unsafe($out, index, inserted))
 				}
-				$result = list_append_unsafe($result, item)
-				while $i < length {
-					$result = list_append_unsafe($result, list_get_unsafe(list, $i))
-					$i = $i + 1
-				}
-				Ok($result)
 			}
 		}
 
@@ -4642,11 +4781,7 @@ Builtin :: [].{
 		## expect [].rev() == []
 		## ```
 		rev : List(item) -> List(item)
-		rev = |list| {
-			# TODO: Optimize with in-place update when list is unique
-			empty_list = List.with_capacity(list.len())
-			list.fold_rev(empty_list, |item, newlist| list_append_unsafe(newlist, item))
-		}
+		rev = |list| list_reverse(list)
 
 		for_each! : List(item), (item => {}) => {}
 		for_each! = |items, fun!| {
@@ -6623,9 +6758,9 @@ Builtin :: [].{
 		remove : Dict(k, v), k -> Dict(k, v)
 			where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher]
 		remove = |dict, key| match dict {
-			HashMap(data) => match dict_find(data, key) {
-				Found(found) => HashMap(dict_remove_bucket_data(data, found.bucket_index))
-				Missing(_) => dict
+			HashMap(data) => match dict_find_for_insert(data, key) {
+				Found({ data: next_data, bucket_index, .. }) => HashMap(dict_remove_bucket_data(next_data, bucket_index))
+				Missing({ data: next_data, .. }) => HashMap(next_data)
 			}
 		}
 
@@ -7017,19 +7152,39 @@ Builtin :: [].{
 		update : Dict(k, v), k, (Try(v, [Missing]) -> Try(v, [Missing])) -> Dict(k, v)
 			where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher]
 		update = |dict, key, alter| match dict {
-			HashMap(data) => match dict_find(data, key) {
-				Found(found) =>
-					match alter(Try.Ok(found.value)) {
-						Try.Ok(new_value) => {
-							entries = list_set_unsafe(data.entries, found.entry_index, (key, new_value))
-							HashMap({ entries, buckets: data.buckets, max_entries_before_grow: data.max_entries_before_grow, shifts: data.shifts })
-						}
-						Try.Err(Missing) => HashMap(dict_remove_bucket_data(data, found.bucket_index))
+			HashMap(data) => match dict_find_for_insert(data, key) {
+				Found({ data: next_data, bucket_index, entry_index }) => {
+					# A uniquely owned entries list hands the present value to `alter`
+					# by moving its entry out of the slot, as `List.update` does, so
+					# `alter` can mutate a refcounted value in place. A shared list
+					# reads the value and leaves the original entries unchanged.
+					prepared = list_map_prepare_reuse(next_data.entries)
+					unique = list_owned_unique(prepared)
+					(_, found_value) = match unique {
+						1 => list_move_out_unsafe(prepared, entry_index)
+						_ => list_get_unsafe(prepared, entry_index)
 					}
-				Missing(missing) =>
+					match alter(Try.Ok(found_value)) {
+						Try.Ok(new_value) => {
+							entries = match unique {
+								1 => list_move_in_unsafe(prepared, entry_index, (key, new_value))
+								_ => list_set_unsafe(prepared, entry_index, (key, new_value))
+							}
+							HashMap({ entries, buckets: next_data.buckets, max_entries_before_grow: next_data.max_entries_before_grow, shifts: next_data.shifts })
+						}
+						Try.Err(Missing) => {
+							prepared_data = { entries: prepared, buckets: next_data.buckets, max_entries_before_grow: next_data.max_entries_before_grow, shifts: next_data.shifts }
+							match unique {
+								1 => HashMap(dict_remove_vacated_bucket_data(prepared_data, bucket_index))
+								_ => HashMap(dict_remove_bucket_data(prepared_data, bucket_index))
+							}
+						}
+					}
+				}
+				Missing({ data: next_data, bucket_index, dist_and_fingerprint }) =>
 					match alter(Try.Err(Missing)) {
-						Try.Ok(new_value) => HashMap(dict_insert_absent_data(data, missing, key, new_value))
-						Try.Err(Missing) => dict
+						Try.Ok(new_value) => HashMap(dict_insert_absent_data(next_data, { bucket_index, dist_and_fingerprint }, key, new_value))
+						Try.Err(Missing) => HashMap(next_data)
 					}
 			}
 		}
@@ -24115,6 +24270,8 @@ crypto_blake3_hasher_write : List(U8), List(U8) -> List(U8)
 
 crypto_blake3_hasher_finish : List(U8) -> List(U8)
 
+crypto_digest_is_eq : List(U8), List(U8) -> Bool
+
 dict_seed : () -> U64
 dict_seed = || dict_pseudo_seed()
 
@@ -24428,34 +24585,21 @@ dict_insert_new_data = |data, bucket_index, dist_and_fingerprint, key, value| {
 dict_remove_bucket_data : Dict.DictData(k, v), U64 -> Dict.DictData(k, v)
 	where [k.to_hash : k, Hasher -> Hasher]
 dict_remove_bucket_data = |data, bucket_index| {
-	removed_bucket = list_get_unsafe(data.buckets, bucket_index)
-	removed_entry_index = removed_bucket.entry_index
-	removed_entry_index_u64 = U32.to_u64(removed_entry_index)
-
-	removed = dict_remove_bucket_from_probe(data.buckets, bucket_index)
-	buckets_without_removed = list_set_unsafe(removed.buckets, removed.empty_bucket_index, dict_empty_bucket)
+	unlinked = dict_unlink_bucket(data.buckets, bucket_index)
+	removed_entry_index_u64 = U32.to_u64(unlinked.entry_index)
 
 	last_entry_index = List.len(data.entries) - 1
 	if removed_entry_index_u64 == last_entry_index {
 		{
 			entries: List.drop_last(data.entries, 1),
-			buckets: buckets_without_removed,
+			buckets: unlinked.buckets,
 			max_entries_before_grow: data.max_entries_before_grow,
 			shifts: data.shifts,
 		}
 	} else {
 		entries_swapped = list_swap_unsafe(data.entries, removed_entry_index_u64, last_entry_index)
 		(moved_key, _) = list_get_unsafe(entries_swapped, removed_entry_index_u64)
-		moved_hash = dict_hash_key(moved_key, data.shifts)
-		moved_base_bucket_index = dict_bucket_index_from_hash(moved_hash, data.shifts)
-		moved_entry_index = dict_entry_index_from_u64(last_entry_index)
-		moved_bucket_index = dict_scan_for_entry_index(buckets_without_removed, moved_base_bucket_index, moved_entry_index)
-		moved_bucket = list_get_unsafe(buckets_without_removed, moved_bucket_index)
-		buckets = list_set_unsafe(
-			buckets_without_removed,
-			moved_bucket_index,
-			{ dist_and_fingerprint: moved_bucket.dist_and_fingerprint, entry_index: removed_entry_index },
-		)
+		buckets = dict_relink_moved_entry(unlinked.buckets, moved_key, data.shifts, last_entry_index, unlinked.entry_index)
 
 		{
 			entries: List.drop_last(entries_swapped, 1),
@@ -24464,6 +24608,68 @@ dict_remove_bucket_data = |data, bucket_index| {
 			shifts: data.shifts,
 		}
 	}
+}
+
+# Removes the entry that the bucket at `bucket_index` names, when the entries
+# list is uniquely owned and that entry has already been moved out of its slot.
+# The last entry moves into the vacated slot and the length is cut, so no entry
+# is released here: the moved-out entry belongs to whoever moved it out.
+dict_remove_vacated_bucket_data : Dict.DictData(k, v), U64 -> Dict.DictData(k, v)
+	where [k.to_hash : k, Hasher -> Hasher]
+dict_remove_vacated_bucket_data = |data, bucket_index| {
+	unlinked = dict_unlink_bucket(data.buckets, bucket_index)
+	removed_entry_index_u64 = U32.to_u64(unlinked.entry_index)
+
+	vacated = data.entries
+	last_entry_index = List.len(vacated) - 1
+	if removed_entry_index_u64 == last_entry_index {
+		{
+			entries: list_set_len_unsafe(vacated, last_entry_index),
+			buckets: unlinked.buckets,
+			max_entries_before_grow: data.max_entries_before_grow,
+			shifts: data.shifts,
+		}
+	} else {
+		filled = list_move_in_unsafe(vacated, removed_entry_index_u64, list_move_out_unsafe(vacated, last_entry_index))
+		entries = list_set_len_unsafe(filled, last_entry_index)
+		(moved_key, _) = list_get_unsafe(entries, removed_entry_index_u64)
+		buckets = dict_relink_moved_entry(unlinked.buckets, moved_key, data.shifts, last_entry_index, unlinked.entry_index)
+
+		{
+			entries,
+			buckets,
+			max_entries_before_grow: data.max_entries_before_grow,
+			shifts: data.shifts,
+		}
+	}
+}
+
+# Takes the bucket at `bucket_index` out of its probe sequence, returning the
+# bucket table without it and the index of the entry it named.
+dict_unlink_bucket : List(Dict.DictBucket), U64 -> { buckets : List(Dict.DictBucket), entry_index : U32 }
+dict_unlink_bucket = |buckets, bucket_index| {
+	removed_bucket = list_get_unsafe(buckets, bucket_index)
+	removed = dict_remove_bucket_from_probe(buckets, bucket_index)
+	{
+		buckets: list_set_unsafe(removed.buckets, removed.empty_bucket_index, dict_empty_bucket),
+		entry_index: removed_bucket.entry_index,
+	}
+}
+
+# Points the bucket that names the entry at `from_index`, whose key is
+# `moved_key`, at `to_index` instead, after that entry moved there.
+dict_relink_moved_entry : List(Dict.DictBucket), k, U8, U64, U32 -> List(Dict.DictBucket)
+	where [k.to_hash : k, Hasher -> Hasher]
+dict_relink_moved_entry = |buckets, moved_key, shifts, from_index, to_index| {
+	moved_hash = dict_hash_key(moved_key, shifts)
+	moved_base_bucket_index = dict_bucket_index_from_hash(moved_hash, shifts)
+	moved_bucket_index = dict_scan_for_entry_index(buckets, moved_base_bucket_index, dict_entry_index_from_u64(from_index))
+	moved_bucket = list_get_unsafe(buckets, moved_bucket_index)
+	list_set_unsafe(
+		buckets,
+		moved_bucket_index,
+		{ dist_and_fingerprint: moved_bucket.dist_and_fingerprint, entry_index: to_index },
+	)
 }
 
 dict_remove_bucket_from_probe : List(Dict.DictBucket), U64 -> { buckets : List(Dict.DictBucket), empty_bucket_index : U64 }
@@ -28279,6 +28485,10 @@ list_release_excess_capacity : List(item) -> List(item)
 # Implemented by the compiler: removes every item, keeping the allocation and
 # its capacity when the list is uniquely owned
 list_clear : List(item) -> List(item)
+
+# Implemented by the compiler: reverses the items, in place when the list is
+# uniquely owned and into a copy otherwise
+list_reverse : List(item) -> List(item)
 
 # Unsafe conversion functions - these return simple records instead of Try types
 # They are low-level operations that get replaced by the compiler

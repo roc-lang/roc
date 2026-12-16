@@ -99,16 +99,18 @@ pub fn encode(allocator: Allocator, inventory: Inventory) Allocator.Error![]cons
 
 /// Read a stored inventory. `bytes` must be aligned to
 /// `CompactWriter.SERIALIZATION_ALIGNMENT`; its names are borrowed, and the
-/// slices of the result belong to `allocator`.
-pub fn decode(allocator: Allocator, bytes: []const u8) (Allocator.Error || codec.DecodeError)!Inventory {
-    if (bytes.len < @sizeOf(Serialized)) return error.CorruptParseStageRecord;
-    if (@intFromPtr(bytes.ptr) % CompactWriter.SERIALIZATION_ALIGNMENT.toByteUnits() != 0) return error.CorruptParseStageRecord;
+/// slices of the result belong to `allocator`. Debug builds check the record
+/// (design.md "Cache storage").
+pub fn decode(allocator: Allocator, bytes: []const u8) Allocator.Error!Inventory {
     const header: *const Serialized = @ptrCast(@alignCast(bytes.ptr));
-    header.local_imports.validateRelocations(bytes.len) catch return error.CorruptParseStageRecord;
-    header.external_imports.validateRelocations(bytes.len) catch return error.CorruptParseStageRecord;
-    header.public.validateRelocations(bytes.len) catch return error.CorruptParseStageRecord;
-    header.names.validateRelocations(bytes.len) catch return error.CorruptParseStageRecord;
-    if (header.is_application > 1) return error.CorruptParseStageRecord;
+    if (base.checks_cache_contents) {
+        if (bytes.len < @sizeOf(Serialized) or
+            header.is_application > 1) corrupt();
+        header.local_imports.validateRelocations(bytes.len) catch corrupt();
+        header.external_imports.validateRelocations(bytes.len) catch corrupt();
+        header.public.validateRelocations(bytes.len) catch corrupt();
+        header.names.validateRelocations(bytes.len) catch corrupt();
+    }
 
     const base_addr = @intFromPtr(bytes.ptr);
     const record = codec.View{
@@ -122,33 +124,32 @@ pub fn decode(allocator: Allocator, bytes: []const u8) (Allocator.Error || codec
 
     const local = try allocator.alloc(discovery.LocalImport, record.local_imports.len);
     for (local, 0..) |*out, i| {
-        const item = try record.localImport(i);
+        const item = record.localImport(i);
         out.* = .{ .import_name = item.import_name, .base = item.base, .parent_count = item.parent_count };
     }
     const external = try allocator.alloc([]const u8, record.external_imports.len);
-    for (external, 0..) |*out, i| out.* = try record.externalImport(i);
+    for (external, 0..) |*out, i| out.* = record.externalImport(i);
     const public = try allocator.alloc(discovery.PublicModule, stored_public.len);
     for (public, stored_public) |*out, item| out.* = .{
-        .name = try record.name(item.name),
-        .target = try record.name(item.target),
+        .name = record.name(item.name),
+        .target = record.name(item.target),
         .nested_type = null, // Graph traversal needs the source module, not its selected type.
     };
     return .{ .is_application = header.is_application == 1, .local = local, .external = external, .public = public };
 }
 
-/// Load an inventory into the caller arena; stale or corrupt records miss.
+fn corrupt() noreturn {
+    base.invariant("a cache entry's source import inventory is not the one its writer recorded", .{});
+}
+
+/// Load an inventory into the caller arena; a missing record, or one whose
+/// file is not the length it records, misses.
 pub fn load(allocator: Allocator, manager: *CacheManager, source_key: [32]u8) Allocator.Error!?Inventory {
     const loaded = manager.loadFamilyBytes(.canonicalized, source_key, scope) orelse return null;
     defer manager.allocator.free(loaded.bytes);
     const bytes = try allocator.alignedAlloc(u8, CompactWriter.SERIALIZATION_ALIGNMENT, loaded.bytes.len);
     @memcpy(bytes, loaded.bytes);
-    return decode(allocator, bytes) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.CorruptParseStageRecord => {
-            manager.rejectEntry(.canonicalized, .canonicalized, source_key, scope, loaded.stamp, "it does not decode as a source import inventory", .{});
-            return null;
-        },
-    };
+    return try decode(allocator, bytes);
 }
 
 /// Publish an inventory through the ordinary compiler artifact store.
@@ -174,7 +175,7 @@ pub fn publishAst(allocator: Allocator, manager: *CacheManager, ast: *const pars
     try store(allocator, manager, key(source_digest), inventory);
 }
 
-test "loc inventory roundtrip preserves relative imports and public aliases and rejects truncation" {
+test "loc inventory roundtrip preserves relative imports and public aliases" {
     var arena = base.SingleThreadArena.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -191,11 +192,19 @@ test "loc inventory roundtrip preserves relative imports and public aliases and 
     try std.testing.expectEqualStrings("dep.Foo", restored.external[0]);
     try std.testing.expectEqualStrings("Alias", restored.public[0].name);
     try std.testing.expectEqualStrings("Internal/Foo", restored.public[0].target);
-    for (0..bytes.len) |len| try std.testing.expectError(error.CorruptParseStageRecord, decode(a, bytes[0..len]));
-    const corrupt = try a.alignedAlloc(u8, CompactWriter.SERIALIZATION_ALIGNMENT, bytes.len);
-    @memcpy(corrupt, bytes);
-    const header: *Serialized = @ptrCast(corrupt.ptr);
-    header.is_application = 2;
-    try std.testing.expectError(error.CorruptParseStageRecord, decode(a, corrupt));
     try std.testing.expect(!std.mem.eql(u8, &key(base.SourceDigest.of("import Foo")), &key(base.SourceDigest.of("import Bar"))));
+}
+
+fn decodeInventoryWithBadApplicationFlag() Allocator.Error!void {
+    var arena = base.SingleThreadArena.init(std.testing.allocator);
+    defer arena.deinit();
+    const bytes = try encode(arena.allocator(), .{ .local = &.{}, .external = &.{}, .public = &.{} });
+    const header: *Serialized = @ptrCast(@alignCast(@constCast(bytes.ptr)));
+    header.is_application = 2;
+    _ = try decode(arena.allocator(), bytes);
+}
+
+test "Debug builds reject a source import inventory with an out-of-range application flag" {
+    if (!base.checks_cache_contents) return error.SkipZigTest;
+    try base.death_test.expectPanic("source import inventory is not the one its writer recorded", decodeInventoryWithBadApplicationFlag, .{});
 }

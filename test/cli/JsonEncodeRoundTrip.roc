@@ -484,14 +484,14 @@ expect {
 	result : Try((Str, U64), [InvalidJson(Str)])
 	result = Json.parse("[\"only\"]")
 
-	result == Err(Json.invalid_json({}))
+	result == Err(InvalidJson("Expected a list of 2 items, but found a list of 1 item"))
 }
 
 expect {
 	result : Try((Str, U64), [InvalidJson(Str)])
 	result = Json.parse("[\"too\",2,true]")
 
-	result == Err(Json.invalid_json({}))
+	result == Err(InvalidJson("Expected a list of 2 items, but found a list of 3 items"))
 }
 
 expect {
@@ -598,14 +598,14 @@ expect {
 	result : Try([Multi(Str, U64, Bool)], [InvalidJson(Str)])
 	result = Json.parse("{\"Multi\":[\"tag\",9]}")
 
-	result == Err(Json.invalid_json({}))
+	result == Err(InvalidJson("Expected a list of 3 items, but found a list of 2 items"))
 }
 
 expect {
 	result : Try([Multi(Str, U64, Bool)], [InvalidJson(Str)])
 	result = Json.parse("{\"Multi\":[\"tag\",9,true,0]}")
 
-	result == Err(Json.invalid_json({}))
+	result == Err(InvalidJson("Expected a list of 3 items, but found a list of 4 items"))
 }
 
 expect {

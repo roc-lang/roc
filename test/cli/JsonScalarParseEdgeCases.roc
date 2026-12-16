@@ -41,6 +41,14 @@ u64_rejects = |json| {
 	result == Err(Json.invalid_json({}))
 }
 
+## A well-formed JSON number that U64 cannot hold.
+u64_rejects_number : Str -> Bool
+u64_rejects_number = |json| {
+	result : Try(U64, [InvalidJson(Str)])
+	result = Json.parse(json)
+	result == Err(InvalidJson("Expected a U64, but found the number ${json}"))
+}
+
 i64_parses_as : Str, I64 -> Bool
 i64_parses_as = |json, expected| {
 	result : Try(I64, [InvalidJson(Str)])
@@ -74,6 +82,14 @@ dec_rejects = |json| {
 	result : Try(Dec, [InvalidJson(Str)])
 	result = Json.parse(json)
 	result == Err(Json.invalid_json({}))
+}
+
+## A well-formed JSON number that Dec cannot hold.
+dec_rejects_number : Str -> Bool
+dec_rejects_number = |json| {
+	result : Try(Dec, [InvalidJson(Str)])
+	result = Json.parse(json)
+	result == Err(InvalidJson("Expected a Dec, but found the number ${json}"))
 }
 
 # --- literal spellings must be exact ---
@@ -138,16 +154,16 @@ expect dec_parses_as("-1.5e-3", -0.0015)
 
 # exponents at the I64 limits are out of Dec range and must be rejected, not
 # overflow while locating the decimal point
-expect dec_rejects("1e9223372036854775807")
-expect dec_rejects("99e+9223372036854775807")
-expect dec_rejects("0.01e-9223372036854775808")
-expect dec_rejects("-0.001e-9223372036854775807")
+expect dec_rejects_number("1e9223372036854775807")
+expect dec_rejects_number("99e+9223372036854775807")
+expect dec_rejects_number("0.01e-9223372036854775808")
+expect dec_rejects_number("-0.001e-9223372036854775807")
 
 # negative zero is a valid JSON number (signed and float targets accept it;
 # unsigned targets reject any minus sign)
 expect i64_parses_as("-0", 0)
 expect f64_parses_as("-0", 0.0)
-expect u64_rejects("-0")
+expect u64_rejects_number("-0")
 
 # --- scalar tokenization at each delimiter ---
 

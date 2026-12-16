@@ -1431,9 +1431,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 			(annotated symbol-unqualified "rest")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_rest")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_028.md") (start 70 38) (end 70 42) (annotation error) (line-text "\t\t\"foo\" | \"bar\" => 20[1, 2, 3, .. as rest] # t"))))
 	(report
@@ -1460,9 +1460,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 			(annotated symbol-unqualified "rest")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_rest")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_028.md") (start 72 23) (end 72 27) (annotation error) (line-text "\t\t[1, 2 | 5, 3, .. as rest] => 123"))))
 	(report
@@ -1502,9 +1502,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 			(annotated symbol-unqualified "rest")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_rest")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_028.md") (start 78 21) (end 78 27) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12->add(34)"))))
 	(report
@@ -1531,9 +1531,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 			(annotated symbol-unqualified "b")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_b")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_028.md") (start 62 2) (end 62 3) (annotation error) (line-text "\tb,"))))
 	(report
@@ -1801,9 +1801,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 			(annotated symbol-unqualified "tag_")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_tag_")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_028.md") (start 112 2) (end 112 6) (annotation error) (line-text "\ttag_ = Ok(number)"))))
 	(report
@@ -1815,9 +1815,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 			(annotated symbol-unqualified "i")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_i")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_028.md") (start 113 2) (end 113 3) (annotation error) (line-text "\ti= \"H, ${world}\""))))
 	(report
@@ -1829,9 +1829,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 			(annotated symbol-unqualified "t")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_t")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_028.md") (start 114 1) (end 114 2) (annotation error) (line-text "t = ["))))
 	(report
@@ -1843,9 +1843,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 			(annotated symbol-unqualified "rd")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_rd")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_028.md") (start 123 2) (end 123 4) (annotation error) (line-text "\trd = { foo: 123, bar: \"H\", baz: tag, qux: Ok(world),ned }"))))
 	(report
@@ -1857,9 +1857,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 			(annotated symbol-unqualified "mle")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_mle")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_028.md") (start 125 2) (end 125 5) (annotation error) (line-text "\tmle = ("))))
 	(report
@@ -1871,9 +1871,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 			(annotated symbol-unqualified "b")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_b")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_028.md") (start 132 2) (end 132 3) (annotation error) (line-text "\tb = Err(foo) ?? 12 > 5 * 5 or 13 + 2 < 5 and 10 - 1 >= 16 or 12 <= 3 / 5"))))
 	(report
@@ -1885,9 +1885,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 			(annotated symbol-unqualified "le")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_le")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_028.md") (start 133 1) (end 133 3) (annotation error) (line-text "le =(arg1)?.od()?.ned()?.recd?"))))
 	(report
@@ -1935,9 +1935,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 			(annotated symbol-unqualified "f")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_f")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_028.md") (start 147 2) (end 147 3) (annotation error) (line-text "\tf= 1"))))
 	(report
@@ -2045,13 +2045,23 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 		(document
 			(source-region (file "fuzz_crash_028.md") (start 68 3) (end 68 8) (annotation error) (line-text "\t\t\"foo\" => # ent"))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "[Blue, Red]")
-			(annotation-end)))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or another type with a")
+			(reflow " ")
+			(annotated code "from_quote")
+			(reflow " ")
+			(reflow "method.")))
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
@@ -2061,13 +2071,23 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 		(document
 			(source-region (file "fuzz_crash_028.md") (start 68 3) (end 68 8) (annotation error) (line-text "\t\t\"foo\" => # ent"))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "[Blue, Red, ..d] where [d.is_eq : d, d -> Bool]")
-			(annotation-end)))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or another type with a")
+			(reflow " ")
+			(annotated code "from_quote")
+			(reflow " ")
+			(reflow "method.")))
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")

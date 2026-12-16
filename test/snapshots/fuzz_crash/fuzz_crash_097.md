@@ -23,7 +23,7 @@ TYPE MISMATCH - fuzz_crash_097.md:1:4:2:4
 		(document
 			(source-region (file "fuzz_crash_097.md") (start 1 4) (end 1 5) (annotation error) (line-text "a=(0(0->X)"))
 			(line-break)
-			(reflow "The type was determined to be non-numeric here:")
+			(reflow "It gets that type from here:")
 			(line-break)
 			(source-region (file "fuzz_crash_097.md") (start 1 4) (end 1 11) (annotation error) (line-text "a=(0(0->X)"))
 			(line-break)
