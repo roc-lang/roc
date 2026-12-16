@@ -3737,8 +3737,12 @@ plan records. The builtin reads the parts before it returns, so every
 concatenation in the procedure reuses the same frame bytes.
 
 A speed build marks two kinds of procedure `alwaysinline`: a wrapper, a
-loop-free body of a few statements, and a leaf, a moderate loop-free body
-that emits no calls. Both are judged by the body LLVM emits, with always-inline
+loop-free body of a few statements around at most one call (refcount helper
+calls aside), and a leaf, a moderate loop-free body that emits no calls. A
+small body that makes several calls, such as one that calls a function
+value, renders a value and joins strings, does work that outweighs a call
+into it; it stays an `inlinehint` call, so LLVM's cost model, which sees how
+many sites call it, decides whether to copy it into each. Both are judged by the body LLVM emits, with always-inline
 callees expanded, so a chain of small procedures that each call the next
 several times is not a chain of wrappers: each call site of a wrapper
 duplicates at most a few expanded statements. A leaf emits no calls only when
@@ -11706,7 +11710,8 @@ the solved inline analyzer; the analyzer does not rescan the whole program or
 reconstruct uses from emitted code. Lambda Solved does not change the lifted
 expression graph, so function ids and use counts remain exact across that
 boundary. When a group has a further instance, uses are counted per function
-at each instance instead ("Lambda Set Instances").
+at each instance instead, and summed over the instances that lower to one
+procedure ("Lambda Set Instances").
 
 The solved inline plan admits functions with exactly one non-cold external
 direct call and no function-value or root uses. A single call-site proof
@@ -26035,7 +26040,17 @@ it by content. Solved Inline decides per spec function. SpecConstr's
 procedure-use inventory counts uses per lifted function, which is the answer
 when no group has a further instance; otherwise `Instances.procedureUsage`
 counts uses per spec function, following each reference to the instance it
-names.
+names, and gives each spec function the uses of the procedure it lowers to.
+Instances that differ only where procedure identity does not look, such as
+the members of an erased callable among a function's arguments, lower the
+function to one procedure, which Direct LIR interns once and every such
+instance's calls reach. So when a group gets further instances, discovery
+also records for each of its functions at each further instance the first
+instance whose signature (arguments, result and the function's own captures)
+compares equal under the comparison procedure identity makes
+(`Table.specFnProcedure`), and the uses of those spec functions are summed.
+A function passed a different boxed closure at each of many call sites is
+then one procedure with many calls, not many single-use bodies.
 
 The developer-only `ROC_LAMBDA_SOLVE_STATS` diagnostic reports, per solve,
 generalized groups, scheme nodes, instantiations and the images expanded,
