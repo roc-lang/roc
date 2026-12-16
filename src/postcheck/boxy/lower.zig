@@ -5447,12 +5447,12 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
         for (view.view.callable_eval_templates.templates) |callable| {
             if (callable.forwarded_lookup.get()) |lookup| try visit.literalRoots(module_index, lookup);
         }
+        for (view.view.method_registry.method_aliases.items()) |alias| switch (alias.binding) {
+            .local => |local| try visit.literalRoots(module_index, local.lookup),
+            .top_level => {},
+        };
         for (view.view.method_registry.entries.items()) |entry| {
             const target = entry.target orelse continue;
-            if (target.alias) |alias| switch (alias.binding) {
-                .local => |local| try visit.literalRoots(module_index, local.lookup),
-                .top_level => {},
-            };
             switch (target.kind) {
                 .procedure => |procedure| try visit.template(module_index, procedure.template),
                 .local_proc, .structural, .callable_binding => {},

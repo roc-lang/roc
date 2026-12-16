@@ -14478,12 +14478,12 @@ fn publishLocalMethodDispatchScopes(
     method_registry: *static_dispatch.MethodRegistry,
     scope_by_checked_expr: *const collections.DenseMap(CIR.Expr.Idx, DispatchScopeId),
 ) void {
+    for (method_registry.method_aliases.items()) |*alias| switch (alias.binding) {
+        .local => |*local| local.dispatch_scope = scope_by_checked_expr.get(local.lookup),
+        .top_level => {},
+    };
     for (method_registry.entries.items()) |*entry| {
         const target = if (entry.target) |*target| target else continue;
-        if (target.alias) |*alias| switch (alias.binding) {
-            .local => |*local| local.dispatch_scope = scope_by_checked_expr.get(local.lookup),
-            .top_level => {},
-        };
         if (target.kind != .local_proc) continue;
         const local = &target.kind.local_proc;
 
@@ -15098,7 +15098,18 @@ const EvidencePass = struct {
             self.destructured_uses.shrinkRetainingCapacity(kept);
         }
 
-        self.plan_table.evidence_nodes = .fromOwnedSlice(try self.evidence_nodes.toOwnedSlice(self.allocator));
+        {
+            const stored_nodes = try self.allocator.alloc(static_dispatch.StoredEvidenceNode, self.evidence_nodes.items.len);
+            errdefer self.allocator.free(stored_nodes);
+            var method_aliases = std.ArrayList(static_dispatch.MethodAlias).empty;
+            errdefer method_aliases.deinit(self.allocator);
+            for (stored_nodes, self.evidence_nodes.items) |*stored, node| {
+                stored.* = try static_dispatch.StoredEvidenceNode.store(self.allocator, &method_aliases, node);
+            }
+            self.plan_table.method_aliases = .fromOwnedSlice(try method_aliases.toOwnedSlice(self.allocator));
+            self.plan_table.evidence_nodes = .fromOwnedSlice(stored_nodes);
+            self.evidence_nodes.clearAndFree(self.allocator);
+        }
         self.plan_table.evidence_refs = .fromOwnedSlice(try self.evidence_refs.toOwnedSlice(self.allocator));
         self.plan_table.site_evidence = .fromOwnedSlice(try self.site_evidence.toOwnedSlice(self.allocator));
         self.plan_table.site_substitutions = .fromOwnedSlice(try self.site_substitutions.toOwnedSlice(self.allocator));
@@ -16825,7 +16836,7 @@ const EvidencePass = struct {
         self.current_chain = &.{};
         for (self.local_method_registry.entries.items()) |*entry| {
             const callable_ty = entry.inspect_override.get() orelse continue;
-            const target = entry.target orelse
+            const target = self.local_method_registry.entryTarget(entry.*) orelse
                 checkedArtifactInvariant("inspect override entry had no method target", .{});
             const use_var = module_env.inspectOverrideInstance(target.def_idx) orelse
                 checkedArtifactInvariant("inspect override entry had no checked use", .{});
@@ -34663,7 +34674,7 @@ pub const CheckedModuleArtifact = struct {
             // POD inline `key`/`source_hash`/`module_identity` contribute 0. Fixed at
             // compile time, independent of stored data size. Bodies are the module's
             // CIR, so no body column contributes a pointer.
-            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 229);
+            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 231);
         }
 
         /// Every field but the inline POD `key`, `source_hash`, and
