@@ -15831,8 +15831,13 @@ still match it against `Unset`. A row that is decided is bounded rather than
 closed (Polarity's bounded row): nothing extends it or makes its value a
 nominal type, its requirements leave it as they are decided, and it stays a
 variable that later stages close as they close every unreached row, so its
-values' types are no more concrete to checking than an unconstrained row's. A
-requirement keeps the expression it was first held with as the place its
+values' types are no more concrete to checking than an unconstrained row's.
+For the same reason a bounded row holds no requirement: a row holding
+requirements that joins one (an annotation's implicitly open result row, as
+in `g : U64 -> [T]` with `g = |n| if n == 0 1 + 2 else T`) hands each to the
+value it is about at that join (`unify.releaseHeldIntoBoundedRow`), which
+decides it against the plain type exactly as when the value meets the
+bounded row first. A requirement keeps the expression it was first held with as the place its
 failure is reported: for one a use copied from a scheme, that use.
 
 An operator and an explicit method call differ in one way that comes from

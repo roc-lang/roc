@@ -1806,10 +1806,12 @@ const Unifier = struct {
                     }
                 };
 
+                const a_kept = try self.releaseHeldIntoBoundedRow(vars, vars.a.desc.flags.bounded_row_ext, vars.b.desc.flags.bounded_row_ext, a_flex.constraints);
+                const b_kept = try self.releaseHeldIntoBoundedRow(vars, vars.b.desc.flags.bounded_row_ext, vars.a.desc.flags.bounded_row_ext, b_flex.constraints);
                 const merged_constraints = try self.unifyStaticDispatchConstraints(
                     .{ .expected = vars.a.var_, .actual = vars.b.var_ },
-                    a_flex.constraints,
-                    b_flex.constraints,
+                    a_kept,
+                    b_kept,
                 );
                 try self.merge(vars, Content{ .flex = .{
                     .name = mb_ident,
@@ -1846,6 +1848,42 @@ const Unifier = struct {
                 try self.merge(vars, .err);
             },
         }
+    }
+
+    /// A bounded row holds no requirement about the value it ends: the bound
+    /// means no call supplies that value's type, so such a requirement is
+    /// decided against the plain record or tag union (design.md "Methods On
+    /// Open Rows"). When a row holding requirements joins a bounded row, the
+    /// requirements it holds about its value are queued on the merged row,
+    /// where the checker hands each to the value it is about, and only the
+    /// rest stay on the merged class. Returns the constraints that stay.
+    fn releaseHeldIntoBoundedRow(
+        self: *Self,
+        vars: *const ResolvedVarDescs,
+        own_bounded: bool,
+        other_bounded: bool,
+        constraints: StaticDispatchConstraint.SafeList.Range,
+    ) Error!StaticDispatchConstraint.SafeList.Range {
+        if (own_bounded or !other_bounded) return constraints;
+        const all = self.types_store.sliceStaticDispatchConstraints(constraints);
+        const holds_any = for (all) |constraint| {
+            if (constraint.receiver == .open_row_value) break true;
+        } else false;
+        if (!holds_any) return constraints;
+
+        var held: std.ArrayListUnmanaged(StaticDispatchConstraint) = .empty;
+        defer held.deinit(self.scratch.gpa);
+        var kept: std.ArrayListUnmanaged(StaticDispatchConstraint) = .empty;
+        defer kept.deinit(self.scratch.gpa);
+        for (self.types_store.sliceStaticDispatchConstraints(constraints)) |constraint| {
+            switch (constraint.receiver) {
+                .open_row_value => try held.append(self.scratch.gpa, constraint),
+                .holder => try kept.append(self.scratch.gpa, constraint),
+            }
+        }
+        const held_range = try self.types_store.unifierAppendStaticDispatchConstraintsAfter(.empty(), held.items);
+        try self.recordDeferredConstraint(vars, held_range);
+        return try self.types_store.unifierAppendStaticDispatchConstraintsAfter(.empty(), kept.items);
     }
 
     // Unify rigid //
