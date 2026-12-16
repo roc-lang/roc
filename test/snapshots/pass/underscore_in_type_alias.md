@@ -216,37 +216,37 @@ TagType := [Some(_), None]
 (can-ir
 	(s-alias-decl
 		(ty-header (name "MyType"))
-		(ty-underscore))
+		(ty-malformed))
 	(s-nominal-decl
 		(ty-header (name "OtherType"))
-		(ty-underscore))
+		(ty-malformed))
 	(s-nominal-decl
 		(ty-header (name "ComplexType"))
 		(ty-apply (name "List") (builtin)
-			(ty-underscore)))
+			(ty-malformed)))
 	(s-nominal-decl
 		(ty-header (name "RecordType"))
 		(ty-record
 			(field (field "field")
-				(ty-underscore))
+				(ty-malformed))
 			(field (field "other")
 				(ty-lookup (name "U32") (builtin)))))
 	(s-nominal-decl
 		(ty-header (name "FunctionType"))
 		(ty-fn (effectful false)
-			(ty-underscore)
-			(ty-underscore)))
+			(ty-malformed)
+			(ty-malformed)))
 	(s-nominal-decl
 		(ty-header (name "TupleType"))
 		(ty-tuple
-			(ty-underscore)
+			(ty-malformed)
 			(ty-lookup (name "U32") (builtin))
-			(ty-underscore)))
+			(ty-malformed)))
 	(s-nominal-decl
 		(ty-header (name "TagType"))
 		(ty-tag-union
 			(ty-tag-name (name "Some")
-				(ty-underscore))
+				(ty-malformed))
 			(ty-tag-name (name "None")))))
 ~~~
 # TYPES
@@ -254,19 +254,19 @@ TagType := [Some(_), None]
 (inferred-types
 	(defs)
 	(type_decls
-		(alias (type "MyType")
+		(alias (type "Error")
 			(ty-header (name "MyType")))
-		(nominal (type "OtherType")
+		(nominal (type "Error")
 			(ty-header (name "OtherType")))
-		(nominal (type "ComplexType")
+		(nominal (type "Error")
 			(ty-header (name "ComplexType")))
-		(nominal (type "RecordType")
+		(nominal (type "Error")
 			(ty-header (name "RecordType")))
-		(nominal (type "FunctionType")
+		(nominal (type "Error")
 			(ty-header (name "FunctionType")))
-		(nominal (type "TupleType")
+		(nominal (type "Error")
 			(ty-header (name "TupleType")))
-		(nominal (type "TagType")
+		(nominal (type "Error")
 			(ty-header (name "TagType"))))
 	(expressions))
 ~~~

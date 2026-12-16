@@ -15,7 +15,6 @@ value = 42
 # EXPECTED
 UNDERSCORE IN TYPE ALIAS - usage_test.md:1:15:1:16
 UNDERSCORE IN TYPE ALIAS - usage_test.md:3:13:3:14
-TYPE MISMATCH - usage_test.md:6:9:6:11
 # PROBLEMS
 ~~~clojure
 (reports
@@ -38,23 +37,7 @@ TYPE MISMATCH - usage_test.md:6:9:6:11
 		(document
 			(source-region (file "usage_test.md") (start 3 13) (end 3 14) (annotation error) (line-text "UsedType := _"))
 			(line-break)
-			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead.")))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
-		(region (start 6 9) (end 6 11))
-		(headline
-			(reflow "This number is being used where a non-number type is needed."))
-		(document
-			(source-region (file "usage_test.md") (start 6 9) (end 6 11) (annotation error) (line-text "value = 42"))
-			(line-break)
-			(reflow "Other code expects this to have the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "UsedType")
-			(annotation-end))))
+			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead."))))
 ~~~
 # TOKENS
 ~~~zig
@@ -97,21 +80,21 @@ NO CHANGE
 			(ty-lookup (name "UsedType") (local))))
 	(s-nominal-decl
 		(ty-header (name "UnusedType"))
-		(ty-underscore))
+		(ty-malformed))
 	(s-nominal-decl
 		(ty-header (name "UsedType"))
-		(ty-underscore)))
+		(ty-malformed)))
 ~~~
 # TYPES
 ~~~clojure
 (inferred-types
 	(defs
-		(patt (type "UsedType")))
+		(patt (type "Error")))
 	(type_decls
-		(nominal (type "UnusedType")
+		(nominal (type "Error")
 			(ty-header (name "UnusedType")))
-		(nominal (type "UsedType")
+		(nominal (type "Error")
 			(ty-header (name "UsedType"))))
 	(expressions
-		(expr (type "UsedType"))))
+		(expr (type "Error"))))
 ~~~

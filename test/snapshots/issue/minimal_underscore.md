@@ -47,14 +47,14 @@ NO CHANGE
 (can-ir
 	(s-nominal-decl
 		(ty-header (name "BadType"))
-		(ty-underscore)))
+		(ty-malformed)))
 ~~~
 # TYPES
 ~~~clojure
 (inferred-types
 	(defs)
 	(type_decls
-		(nominal (type "BadType")
+		(nominal (type "Error")
 			(ty-header (name "BadType"))))
 	(expressions))
 ~~~
