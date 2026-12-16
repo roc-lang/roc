@@ -996,6 +996,10 @@ implicit_parse_mode: ImplicitParseMode = .validate,
 /// Implicit parser relations a queueing drain resolved whose derived-parser
 /// validation the owning walk has not run yet, stacked by drain.
 implicit_parse_requests: std.ArrayListUnmanaged(ImplicitParseRequest) = .empty,
+/// Local binders checking retires every use of: a lookup of one becomes a
+/// runtime error, so a closure's capture of one reads nothing
+/// (`removeRetiredClosureCaptures`).
+retired_use_binders: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
 /// Tracks bindings whose defining expression is known erroneous and whose
 /// subsequent local lookups must therefore become explicit runtime errors.
 erroneous_value_patterns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
@@ -2108,6 +2112,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .active_codec_owner_region = .lexical,
     .implicit_parse_mode = .lexical,
     .implicit_parse_requests = .frame_partitioned,
+    .retired_use_binders = .settled,
     .erroneous_value_patterns = .settled,
     .binder_source_exprs = .keyed,
     .binder_source_path = .scratch,
@@ -16996,15 +17001,23 @@ fn finalizeTopLevelDemandDependencies(self: *Self) Allocator.Error!void {
     try self.removeRetiredClosureCaptures();
 }
 
-/// A closure's capture of a binder the erroneous-use sweep retires is a use
-/// of it too: the closure's body no longer reads the binder, so constructing
-/// the closure must not read it either. Runs once, after the last sweep, so
-/// the published captures name only binders a procedure can read.
+/// A closure's capture of a binder checking retires every use of is a use of
+/// it too: the closure's body no longer reads the binder, so constructing the
+/// closure must not read it either. Runs once, after the last erroneous-use
+/// sweep, so the published captures name only binders a procedure can read.
 fn removeRetiredClosureCaptures(self: *Self) Allocator.Error!void {
-    // A binder's own type is erroneous only where checking reported a problem.
-    if (self.erroneous_value_patterns.count() == 0 and self.problems.problems.items.len == 0) return;
-    try self.cir.store.removeRetiredClosureCaptures(RetiredBinders{ .checker = self });
+    if (self.retired_use_binders.count() == 0) return;
+    try self.cir.store.removeRetiredClosureCaptures(RetiredUseBinders{ .binders = &self.retired_use_binders });
 }
+
+/// The capture filter `removeRetiredClosureCaptures` hands the node store.
+const RetiredUseBinders = struct {
+    binders: *const collections.DenseMapUnmanaged(CIR.Pattern.Idx, void),
+
+    pub fn retiresCapture(self: RetiredUseBinders, pattern: CIR.Pattern.Idx) bool {
+        return self.binders.contains(pattern);
+    }
+};
 
 /// Resolves the foreign functions a module's lookups name to their owners'
 /// invoking records.
@@ -34531,6 +34544,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                     },
                     .erroneous_annotation => {
                         try self.noteLocalLookupForLocalProcedures(lookup.pattern_idx);
+                        try self.retired_use_binders.put(self.gpa, lookup.pattern_idx, {});
                         try self.markErroneousNameUse(expr_idx, expr_var);
                         break :blk;
                     },
@@ -34542,6 +34556,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 try self.binderIsErroneous(lookup.pattern_idx))
             {
                 try self.noteLocalLookupForLocalProcedures(lookup.pattern_idx);
+                try self.retired_use_binders.put(self.gpa, lookup.pattern_idx, {});
                 try self.markErroneousNameUse(expr_idx, expr_var);
                 break :blk;
             }
@@ -45113,6 +45128,7 @@ fn poisonErroneousValueUses(self: *Self) Allocator.Error!void {
             continue;
         }
 
+        try self.retired_use_binders.put(self.gpa, entry.pattern_idx, {});
         const ident = self.getPatternIdent(entry.pattern_idx) orelse continue;
         const diagnostic_idx = try self.cir.addDiagnostic(.{ .erroneous_value_use = .{
             .ident = ident,
@@ -45125,17 +45141,6 @@ fn poisonErroneousValueUses(self: *Self) Allocator.Error!void {
         try self.retireErroneousLookupOccurrence(expr_idx);
     }
 }
-
-/// The binders whose every use the erroneous-use sweep retires: a binder that
-/// binds nothing, or one whose own type is erroneous.
-const RetiredBinders = struct {
-    checker: *Self,
-
-    pub fn retiresCapture(self: RetiredBinders, pattern: CIR.Pattern.Idx) bool {
-        return self.checker.erroneous_value_patterns.contains(pattern) or
-            self.checker.types.resolveVar(ModuleEnv.varFrom(pattern)).desc.content == .err;
-    }
-};
 
 /// Retire each `for` loop whose iterable was rejected after the loop was
 /// checked. Its `iter` and `next` plans were resolved against the iterable's
