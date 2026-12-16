@@ -3368,10 +3368,14 @@ fn edgeIsLastUse(
 /// The pieces of a whole move's early-released mask whose slots the
 /// receiving callee position takes in its owned emission. A callee of the
 /// component being solved publishes its slots with the component, so only
-/// a final callee's are known. The container and the parameter share one
-/// ownership structure (a dynamic product's layout can differ from the
-/// concrete one passed to it), so their slots correspond one to one.
+/// a final callee's are known. The callee's slots name the container's
+/// only where the two hold their refcounted units at the same slots (a
+/// dynamic product's layout can differ from the concrete one passed to it
+/// and still do so); a parameter of any other ownership structure, such as
+/// one that boxes fields the container stores inline, is fed nothing the
+/// caller can name.
 fn wholeMoveFeedsTakes(
+    gpa: Allocator,
     store: *const LirStore,
     layouts: *const layout_mod.Store,
     benefit_slots: *const std.AutoHashMapUnmanaged(u32, []const SlotRange),
@@ -3380,7 +3384,7 @@ fn wholeMoveFeedsTakes(
     container: LIR.LocalId,
     pieces: []const SlotRange,
     site: WholeMoveSite,
-) u64 {
+) Error!u64 {
     if (site.mask == 0) return 0;
     const stmt = store.getCFStmtImmediate(site.stmt);
     if (stmt.* != .assign_call) return 0;
@@ -3390,8 +3394,19 @@ fn wholeMoveFeedsTakes(
     const params = store.getLocalSpan(store.getProcSpecImmediate(call.proc).args);
     const param_fields = ProductFields.of(store, layouts, GuardedList.at(params, site.position)) orelse
         dismantleInvariant("ARC dismantle whole move passed a container to a parameter that is no product");
-    if (param_fields.slotCount() != ProductFields.of(store, layouts, container).?.slotCount()) {
-        dismantleInvariant("ARC dismantle whole move passed a container to a parameter of another ownership structure");
+    const container_fields = ProductFields.of(store, layouts, container).?;
+    if (param_fields.slotCount() != container_fields.slotCount()) return 0;
+    var param_rc = std.ArrayList(layout_mod.Store.RcSlot).empty;
+    defer param_rc.deinit(gpa);
+    var container_rc = std.ArrayList(layout_mod.Store.RcSlot).empty;
+    defer container_rc.deinit(gpa);
+    try param_fields.appendRcSlots(gpa, &param_rc);
+    try container_fields.appendRcSlots(gpa, &container_rc);
+    if (param_rc.items.len != container_rc.items.len) return 0;
+    std.sort.pdq(layout_mod.Store.RcSlot, param_rc.items, {}, rcSlotBefore);
+    std.sort.pdq(layout_mod.Store.RcSlot, container_rc.items, {}, rcSlotBefore);
+    for (param_rc.items, container_rc.items) |param_slot, container_slot| {
+        if (param_slot.slot != container_slot.slot) return 0;
     }
     var mask: u64 = 0;
     for (pieces, 0..) |piece, index| {
@@ -3405,6 +3420,10 @@ fn wholeMoveFeedsTakes(
         }
     }
     return mask;
+}
+
+fn rcSlotBefore(_: void, a: layout_mod.Store.RcSlot, b: layout_mod.Store.RcSlot) bool {
+    return a.slot < b.slot;
 }
 
 /// Adds the sorted disjoint `slots` to the benefit slots of `key`, recording
@@ -5449,7 +5468,7 @@ pub fn compute(
                 // the site, so a site there that feeds no take is none.
                 var feeding_move_mask: u64 = 0;
                 for (whole_move_sites.items) |*site| {
-                    const feeds = wholeMoveFeedsTakes(store, layouts, &param_benefit_slots, component_of_proc, component, local, pieces.items, site.*);
+                    const feeds = try wholeMoveFeedsTakes(gpa, store, layouts, &param_benefit_slots, component_of_proc, component, local, pieces.items, site.*);
                     if (site.owned_variant and feeds == 0) site.mask = 0;
                     feeding_move_mask |= feeds;
                 }
