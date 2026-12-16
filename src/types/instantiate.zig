@@ -813,6 +813,12 @@ pub const Instantiator = struct {
     /// the copy stands for the annotation itself, which the definition's
     /// body must fit (design.md "Polarity").
     close_bounded_row_exts: bool = false,
+    /// When set, each closed tag row is copied with a fresh extension, which
+    /// is recorded here with the closed extension it replaces: an
+    /// expected-shape copy guides construction, and a row it meets can hold
+    /// a residual tail that repeats a tag the row lists (design.md "Expected
+    /// Shape Context").
+    opened_closed_exts: ?*std.ArrayListUnmanaged(OpenedClosedExt) = null,
 
     /// A rank-1 scheme can contain quantified leaves below monomorphic
     /// structural nodes. While instantiating such a scheme, copy exactly the
@@ -1073,6 +1079,13 @@ pub const Instantiator = struct {
         /// coercion's reach (design.md "Closed Result Rows At Template
         /// Boundaries").
         defer_open,
+    };
+
+    /// A closed tag row's extension that a copy replaced with `fresh`
+    /// (`opened_closed_exts`).
+    pub const OpenedClosedExt = struct {
+        fresh: Var,
+        closed: Var,
     };
 
     /// A polarity marker this instantiation resolved open: the fresh flex
@@ -2402,6 +2415,14 @@ pub const Instantiator = struct {
                         frame.tags_range = try self.store.appendTags(machine.pending_tags.items[frame.tags_base..]);
                         machine.pending_tags.items.len = frame.tags_base;
                         frame.stage = .await_ext;
+                        if (self.opened_closed_exts) |sink| {
+                            if (self.store.resolveVarWord(frame.ext).word.kind == .empty_tag_union) {
+                                const fresh_ext = try self.store.freshFromContentWithRank(.{ .flex = Flex.init() }, self.current_rank);
+                                try sink.append(self.store.gpa, .{ .fresh = fresh_ext, .closed = frame.ext });
+                                try machine.value_stack.append(self.store.gpa, fresh_ext);
+                                continue;
+                            }
+                        }
                         // The ext is the position a polarity marker occupies,
                         // so it keeps this union's own reach.
                         self.current_reach = frame.saved_reach;

@@ -905,6 +905,9 @@ speculation_counts: SpeculationCounts = @splat(@splat(0)),
 literal_rule_counts: [2]u32 = @splat(0),
 /// Scratch for `literalTypingRuleCovers`: the literal parts still to match.
 literal_rule_pairs: std.ArrayListUnmanaged(LiteralRulePair) = .empty,
+/// Scratch for `copyExpectedShape`: the closed tag rows' extensions the copy
+/// opened, registered with the copy's other fresh variables.
+expected_shape_opened_exts: std.ArrayListUnmanaged(Instantiator.OpenedClosedExt) = .empty,
 /// Scratch for `widenedReachCopy`: one row's tags, gathered along its
 /// extension chain.
 widened_use_tags: std.ArrayListUnmanaged(types_mod.Tag) = .empty,
@@ -1860,6 +1863,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .speculation_counts = .scratch,
     .literal_rule_counts = .scratch,
     .literal_rule_pairs = .scratch,
+    .expected_shape_opened_exts = .scratch,
     .widened_use_tags = .scratch,
     .widened_kept_tail_rows = .scratch,
     .occurs_scratch = .scratch,
@@ -32439,11 +32443,27 @@ fn expectedShapeCopier(self: *Self, env: *Env) Instantiator {
     };
 }
 
+/// How an expected-shape copy treats a closed tag row of the expected type.
+const ClosedRowCopy = enum {
+    /// The copy is closed too.
+    closed,
+    /// The copy has a fresh extension, recorded in
+    /// `expected_shape_opened_exts`, that a relation may bind to a row
+    /// variable of the actual type but that must take no tag (design.md
+    /// "Expected Shape Context").
+    opened,
+};
+
 /// Copy structural checking context without creating another scheme use.
 /// The source remains the authority on dispatch obligations. In particular,
 /// neither attached constraints nor off-root scheme requirements are copied.
-fn copyExpectedShape(self: *Self, source: Var, env: *Env) Allocator.Error!Var {
+fn copyExpectedShape(self: *Self, source: Var, env: *Env, closed_rows: ClosedRowCopy) Allocator.Error!Var {
     var instantiator = self.expectedShapeCopier(env);
+    self.expected_shape_opened_exts.clearRetainingCapacity();
+    switch (closed_rows) {
+        .closed => {},
+        .opened => instantiator.opened_closed_exts = &self.expected_shape_opened_exts,
+    }
     self.var_map.clearRetainingCapacity();
     const fresh_start = self.types.len();
     const copied = try instantiator.instantiateVar(source);
@@ -32465,6 +32485,31 @@ fn registerExpectedShapeVars(self: *Self, fresh_start: u64, env: *Env) Allocator
         const rank = self.types.resolveVar(fresh_var).desc.rank;
         try env.var_pool.addVarToRank(fresh_var, rank);
         self.var_regions.setOrigin(copies, fresh_var, entry.key_ptr.*);
+    }
+    for (self.expected_shape_opened_exts.items) |opened| {
+        try env.var_pool.addVarToRank(opened.fresh, self.types.resolveVar(opened.fresh).desc.rank);
+        self.var_regions.setOrigin(copies, opened.fresh, opened.closed);
+    }
+}
+
+/// Whether an extension an `.opened` expected-shape copy gave a closed row
+/// took a tag of the actual row, which the closed row does not list.
+fn openedShapeExtTookTag(self: *Self, ext: Var) bool {
+    var current = ext;
+    while (true) {
+        const resolved = self.types.resolveVar(current);
+        switch (resolved.desc.content) {
+            .structure => |flat| switch (flat) {
+                .tag_union => |tag_union| {
+                    if (tag_union.tags.len() != 0) return true;
+                    current = tag_union.ext;
+                },
+                .empty_tag_union => return false,
+                .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record => base.invariant("type checker invariant violated: an expected tag row's extension is not a tag row", .{}),
+            },
+            .flex, .rigid, .err => return false,
+            .alias, .field_presence => base.invariant("type checker invariant violated: an expected tag row's extension is not a tag row", .{}),
+        }
     }
 }
 
@@ -32781,7 +32826,9 @@ fn projectExpectedAggregateShape(
     expected: *const Expected,
     shape_var: Var,
     env: *Env,
+    closed_rows: ClosedRowCopy,
 ) std.mem.Allocator.Error!bool {
+    defer self.expected_shape_opened_exts.clearRetainingCapacity();
     const aggregate_type = expected.aggregateType() orelse return false;
     if (aggregate_type.projected_cell and aggregate_type.record_field == null) {
         // Copying an already-copied shape would give an isomorphic fresh copy
@@ -32808,9 +32855,12 @@ fn projectExpectedAggregateShape(
                 if (expected_contains_error) break :kept false;
             }
 
-            const expected_copy = try self.copyExpectedShape(source, env);
+            const expected_copy = try self.copyExpectedShape(source, env, closed_rows);
             const result = try self.probeRelate(&probe, expected_copy, shape_var, unifyOptionsForContext(aggregate_type.context, .write_no_report));
             if (!result.isEstablished()) break :kept false;
+            for (self.expected_shape_opened_exts.items) |opened| {
+                if (self.openedShapeExtTookTag(opened.fresh)) break :kept false;
+            }
             try self.probeKeep(&probe, shape_var);
             break :kept true;
         };
@@ -32834,7 +32884,7 @@ fn seedCallResultFromContext(self: *Self, expected: *const Expected, result_var:
     // with their enclosing construction and must retain the relation.
     if (context.record_field == null and !context.projected_cell and
         !self.varResolvesToKnownType(context.var_)) return;
-    _ = try self.projectExpectedAggregateShape(expected, result_var, env);
+    _ = try self.projectExpectedAggregateShape(expected, result_var, env, .opened);
 }
 
 /// Commit a stored value's relation to a successfully projected aggregate
@@ -34214,7 +34264,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 .fields = try self.types.appendRecordFields(&.{}),
                 .ext = try self.freshUncommittedTail(env, expr_region),
             } } }, env);
-            _ = try self.projectExpectedAggregateShape(&frame.nested_expected, expr_var, env);
+            _ = try self.projectExpectedAggregateShape(&frame.nested_expected, expr_var, env, .closed);
         },
         // tags //
         .e_zero_argument_tag => |e| {
@@ -34996,7 +35046,7 @@ fn resumeListCheck(self: *Self, task: *ExprTask, state: *ListCheck, env: *Env, c
                 _ = nested_expected.aggregateType() orelse break :seed null;
                 const seed_elem_var = try self.fresh(env, expr_region);
                 const seed_list_var = try self.freshFromContent(try self.mkListContent(seed_elem_var), env, expr_region);
-                if (!try self.projectExpectedAggregateShape(nested_expected, seed_list_var, env)) break :seed null;
+                if (!try self.projectExpectedAggregateShape(nested_expected, seed_list_var, env, .closed)) break :seed null;
                 break :seed seed_elem_var;
             };
 
@@ -35128,7 +35178,7 @@ fn resumeTupleCheck(self: *Self, task: *ExprTask, state: *AggregateCheck, env: *
             const projected_tuple = try self.freshFromContent(.{ .structure = .{
                 .tuple = .{ .elems = projected_elems },
             } }, env, expr_region);
-            if (!try self.projectExpectedAggregateShape(nested_expected, projected_tuple, env)) {
+            if (!try self.projectExpectedAggregateShape(nested_expected, projected_tuple, env, .closed)) {
                 break :projected null;
             }
             break :projected projected_elems;
@@ -35432,7 +35482,7 @@ fn resumeRecordCheck(self: *Self, task: *ExprTask, state: *AggregateCheck, env: 
                 .fields = projected_fields,
                 .ext = projected_ext,
             } } }, env, expr_region);
-            if (!try self.projectExpectedAggregateShape(nested_expected, projected_record, env)) {
+            if (!try self.projectExpectedAggregateShape(nested_expected, projected_record, env, .closed)) {
                 break :projected null;
             }
             state.projected_record = projected_record;
@@ -37448,14 +37498,7 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
                     .exact,
                 );
             }
-            // A callee whose check queued dispatch requirements takes no
-            // projected result: a requirement's result row can be the
-            // residual tail of the callee's composed `?` row, and the
-            // requirement, which settles once the arguments are related,
-            // decides that tail's tags (design.md "Expected Shape Context").
-            if (state.shape_result.isEstablished() and call_arg_expr_idxs.len != 0 and
-                env.deferred_static_dispatch_constraints.len() == state.deferred_at_start)
-            {
+            if (state.shape_result.isEstablished() and call_arg_expr_idxs.len != 0) {
                 try self.seedCallResultFromContext(&frame.nested_expected, state.shape_func.ret, env);
             }
             state.phase = .args;
@@ -42178,7 +42221,7 @@ fn seedLambdaParamsFromContext(
                 const source_contains_error = try self.varReachesError(source);
                 if (source_contains_error) break :seed null;
             }
-            const expected_fn = if (contextual.record_field != null) try self.copyExpectedShape(source, env) else source;
+            const expected_fn = if (contextual.record_field != null) try self.copyExpectedShape(source, env, .closed) else source;
 
             const seed_fn_var, const seed_ret = try self.lambdaSeedSkeleton(args, env, region);
             const result = try self.probeRelate(&probe, expected_fn, seed_fn_var, unifyOptionsForContext(contextual.context, .write_no_report));

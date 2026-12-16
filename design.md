@@ -13171,19 +13171,20 @@ projected cells still relate to preserve the enclosing shape's equalities.
 Calls with no
 arguments and closed monomorphic method targets need no such guidance.
 
-A call whose callee's check queued dispatch requirements takes no projected
-result. Such a requirement learns its receiver from an argument and settles
-once the arguments are related (Call Arguments Relate In Order), and its
-result row can be the residual tail of the callee's composed `?` row, which
-may list a tag the row's heads list too (Try Return-Row Composition, Row
-Union Normalization). A projection before the arguments would split the
-expected tags between heads and tail before the requirement decides that
-tail: `describe(run(source))`, with `describe` taking `Try(U64, [Bad,
-Interrupted, Serve])` and an unannotated `run` whose `?` forwards a method's
-`[Bad, Interrupted]` into `[Bad, Serve, ..e]`, would fix `e` as
-`[Interrupted]` and then refuse the method its `Bad`. The call's result
-relates to its context through the ordinary enclosing relation once the
-requirements have settled.
+The call's projection copies each closed tag row of the expected result with
+a fresh extension, which may bind to a row variable of the actual result but
+may take no tag: an actual row with a tag the expected row does not list
+rejects the projection, as the closed row would. The actual row's own
+extension is left open, because it can be a residual tail that an argument
+decides later and that may list a tag the row's heads list too (Try
+Return-Row Composition, Row Union Normalization): a callback's error row, or
+the result row of a dispatch requirement whose receiver is an argument. A
+closed copy would split the expected tags between heads and tail before that
+tail is known: `describe(run(source))`, with `describe` taking `Try(U64,
+[Bad, Interrupted, Serve])` and an unannotated `run` whose `?` forwards a
+method's `[Bad, Interrupted]` into `[Bad, Serve, ..e]`, would fix `e` as
+`[Interrupted]` and then refuse the method its `Bad`. Whether the result row
+is closed is the owning result relation's to check.
 
 A record update carries its base variable and supplied field identity as
 borrowed context. A consuming aggregate reads the current row on demand,
