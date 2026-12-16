@@ -45285,6 +45285,7 @@ const InstantiationMark = struct {
     imported_schemes_len: usize,
     probe_links_len: usize,
     probe_link_copies_len: usize,
+    instantiated_field_kinds_len: usize,
 
     fn rollback(self: *InstantiationMark) void {
         std.debug.assert(self.check.probe_depth > 0);
@@ -45368,6 +45369,9 @@ const InstantiationMark = struct {
         }
         self.check.probe_links.shrinkRetainingCapacity(self.probe_links_len);
         self.check.probe_link_copies.shrinkRetainingCapacity(self.probe_link_copies_len);
+        // Field kind copies minted in the probe name variables the discarded
+        // probe drops.
+        self.check.instantiated_field_kinds.shrinkRetainingCapacity(self.instantiated_field_kinds_len);
         self.check.shrinkDispatchDerivationsTo(self.dispatch_derivations_len);
         self.check.nested_template_links.shrinkRetainingCapacity(self.nested_template_links_len);
         self.check.codec_derivation_frames.shrinkRetainingCapacity(self.codec_derivation_frames_len);
@@ -45443,6 +45447,7 @@ fn markInstantiations(self: *Self, mark: *InstantiationMark, env: ?*Env) void {
         .env = env,
         .probe_links_len = self.probe_links.items.len,
         .probe_link_copies_len = self.probe_link_copies.items.len,
+        .instantiated_field_kinds_len = self.instantiated_field_kinds.items.len,
         .deferred_constraints_len = if (env) |probe_env|
             probe_env.deferred_static_dispatch_constraints.items().len
         else
@@ -45508,6 +45513,10 @@ const Probe = struct {
     /// The first variable the probe created.
     first_var: Var,
     deferred_len: usize,
+    /// The length of `instantiated_field_kinds` when the probe began: an
+    /// instantiation the probe runs (a deferred-callable link included)
+    /// records copies the discarded probe drops.
+    instantiated_field_kinds_len: usize,
     /// A relation stopped at a row that repeats a label and predates the
     /// probe, and the actual operand of that relation.
     repeated_label_row: ?struct { row: Var, actual: Var } = null,
@@ -45576,6 +45585,7 @@ fn beginProbe(self: *Self, site: SpeculationSite, env: ?*Env) Probe {
         .env = env,
         .first_var = @fromBackingInt(@intCast(self.types.len())),
         .deferred_len = if (env) |probe_env| probe_env.deferred_static_dispatch_constraints.items().len else 0,
+        .instantiated_field_kinds_len = self.instantiated_field_kinds.items.len,
         .side_lists = self.probeSideLists(),
     };
 }
@@ -45662,6 +45672,7 @@ fn discardProbe(self: *Self, probe: *Probe) void {
     }
     self.probe_links.clearRetainingCapacity();
     self.probe_link_copies.clearRetainingCapacity();
+    self.instantiated_field_kinds.shrinkRetainingCapacity(probe.instantiated_field_kinds_len);
     self.probe_absorbed_defaults.clearRetainingCapacity();
     self.probe_determined_literals.clearRetainingCapacity();
     if (probe.env) |env| {
@@ -46125,11 +46136,11 @@ fn freshGeneralizedFromContent(self: *Self, content: Content, new_region: Region
 /// literal-minted field kind, and every instantiated copy of a scheme's
 /// undetermined kind (`instantiated_field_kinds`), that is still undetermined
 /// at finalize—nothing ever pinned it to either kind—to `required`, the
-/// zero-cost kind, by ordinary unification. After this sweep a MONOMORPHIC module-level type can
-/// no longer carry a literal-minted flex kind, so the read boundaries
-/// (TypeWriter rendering, checked-artifact publication, canonical-key
-/// writing) read one committed fact instead of each re-applying a
-/// flex-means-required convention.
+/// zero-cost kind, by ordinary unification. After this sweep a MONOMORPHIC
+/// module-level type can no longer carry a literal-minted flex kind, so the
+/// read boundaries (TypeWriter rendering, checked-artifact publication,
+/// canonical-key writing) read one committed fact instead of each re-applying
+/// a flex-means-required convention.
 ///
 /// A kind var whose root is GENERALIZED is skipped, permanently: it is the
 /// interior of a scheme (e.g. `mk = |v| { a: v }`), and instantiations of
@@ -57988,6 +57999,46 @@ fn finalCodecRelationInstance(
         .len = @as(u32, @intCast(self.final_codec_instance_copy_pairs.items.len)) - copies_start,
     });
     return relation;
+}
+
+test "a discarded probe drops the field kind copies its instantiations recorded" {
+    const TestEnv = @import("test/TestEnv.zig");
+    var test_env = try TestEnv.initOpen("Kinds", "mk = |v| { a: v }");
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+    const checker = &test_env.checker;
+    const defs = checker.cir.store.sliceDefs(checker.cir.all_defs);
+    try std.testing.expectEqual(@as(usize, 1), defs.len);
+    const mk_var = ModuleEnv.varFrom(defs[0]);
+    var use_env = try Env.init(std.testing.allocator, .outermost);
+    defer use_env.deinit(std.testing.allocator);
+    const recorded = checker.instantiated_field_kinds.items.len;
+
+    // An instantiating probe's mark drops them on rollback.
+    {
+        var probe = checker.beginProbe(.discarded_var_update, null);
+        var lists: InstantiationMark = undefined;
+        checker.markInstantiations(&lists, null);
+        var instantiator = checker.baseInstantiator(use_env.rank(), .fresh_flex);
+        instantiator.var_map.clearRetainingCapacity();
+        _ = try instantiator.instantiateVar(mk_var);
+        try std.testing.expectEqual(recorded + 1, checker.instantiated_field_kinds.items.len);
+        lists.rollback();
+        checker.probeDiscard(&probe);
+        try std.testing.expectEqual(recorded, checker.instantiated_field_kinds.items.len);
+    }
+
+    // A plain probe drops them too: the unifier's deferred-callable links
+    // instantiate inside one.
+    {
+        var probe = checker.beginProbe(.discarded_var_update, null);
+        var instantiator = checker.baseInstantiator(use_env.rank(), .fresh_flex);
+        instantiator.var_map.clearRetainingCapacity();
+        _ = try instantiator.instantiateVar(mk_var);
+        try std.testing.expectEqual(recorded + 1, checker.instantiated_field_kinds.items.len);
+        checker.probeDiscard(&probe);
+        try std.testing.expectEqual(recorded, checker.instantiated_field_kinds.items.len);
+    }
 }
 
 test "issue 12873: private codec copies register nested owners and preserve shared owners" {

@@ -17160,8 +17160,9 @@ fresh copy it mints of each of the scheme's undetermined kinds
 (`Instantiator.field_kind_copies`), since such a copy is the literal's kind at
 one use: `c = mk(x)` for a module constant `c` leaves the copies of `mk`'s
 literal kinds that no read pins outside every scheme, and the sweep commits
-them to `required` like the literal's own kinds. The sweep runs LAST at module (and REPL-expression)
-finalize, after `judgeOptionalFieldAccesses` and every other
+them to `required` like the literal's own kinds. A discarded probe drops the
+copies its instantiations recorded along with their variables. The sweep runs
+LAST at module (and REPL-expression) finalize, after `judgeOptionalFieldAccesses` and every other
 acceptance/rejection judgment, so it is a pure commitment of already-final
 states. A GENERALIZED kind var is skipped BY DESIGN: it is a scheme interior
 (e.g. `mk = |v| { a: v }`), and instantiations of the scheme may
