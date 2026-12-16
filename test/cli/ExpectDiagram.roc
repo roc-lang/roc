@@ -53,7 +53,8 @@ expect match find(nums, 3) {
 # nothing inside one is.
 expect nums.map(|x| x + count).len() == nums.len() + nums.len()
 
-# A value too long for the line is cut short.
+# A line too long for the output is broken into pieces, and a value too long
+# for its row is cut short.
 expect nums.map(|x| x + 1000000000000).concat(nums.map(|x| x + 2000000000000)).concat(nums.map(|x| x + 3000000000000)).len() == 1
 
 # A `?` ahead of the final expression has no diagram.

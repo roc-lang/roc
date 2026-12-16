@@ -18950,7 +18950,7 @@ fn printTestProblem(
         // location is all the excerpt would add.
         try report.setFilePosition(path, .{ .line = region_info.start_line_idx + 1, .column = region_info.start_col_idx + 1 });
         try report.document.startAnnotation(.code_block);
-        try expect_diagram.render(allocator, &report.document, src, known);
+        try expect_diagram.render(allocator, &report.document, src, known, report_config.getMaxLineWidth());
         try report.document.endAnnotation();
         if (known.detail) |detail| {
             try report.document.addLineBreak();

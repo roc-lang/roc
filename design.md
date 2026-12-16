@@ -4977,7 +4977,8 @@ is not the module that ran; the reporter then prints the failure without a
 diagram.
 
 Values are shown on one line: control characters in a rendering are escaped
-by the reporter, and a value that would run past column 100 is cut short with
+by the reporter, and a value that would run past the output's width (the
+terminal's, or the report width when there is no terminal) is cut short with
 `…` (a value always keeps at least 20 columns).
 
 #### Layout
@@ -4985,6 +4986,21 @@ by the reporter, and a value that would run past column 100 is cut short with
 Each source line of the statement is laid out independently, and a value
 belongs to the line its anchor is on. Lines lose their shared indentation and
 tabs count as four columns.
+
+A source line wider than the output is drawn as several pieces, each laid out
+as a line of its own. The reporter tokenizes the source and ranks every place
+a line may break by bracket depth first and then by how loosely the token
+there binds: after a comma, then before `|>`, `and`/`or`, a comparison, `??`,
+an additive operator, a multiplicative operator, and a `.` step of a chain.
+Text that does not fit breaks at every one of its loosest breaks, and each
+part that still does not fit breaks the same way, one indentation step
+deeper, so the pieces show the expression's structure. A chain's first step
+stays with its receiver when the two fit. Text with no break is one piece
+however wide it is. Source that never ran and spans several pieces is marked
+under each of them.
+
+A blank line follows the values of a line or piece that has more of the
+statement below it.
 
 Within a line, every value hangs from a connector at its anchor column and
 is written in the first row below the line where it touches neither the text

@@ -28,8 +28,9 @@ const Region = base.Region;
 const tokenize = parse.tokenize;
 const displayWidth = reporting.source_region.displayWidth;
 
-/// The widest a diagram row grows before its value is truncated.
-const max_row_columns: usize = 100;
+/// The columns a piece of a line too long for the output is indented past
+/// the piece it continues.
+const continuation_columns: usize = 4;
 /// The least room a value gets, however far right its anchor is.
 const min_value_columns: usize = 20;
 /// The columns a tab in the expect's source occupies.
@@ -538,12 +539,283 @@ fn indentColumns(line: []const u8) ?usize {
     return null;
 }
 
-/// Draw `diagram` over `source`, the source of the module its expect is in.
+/// A place a line too long for the output may be broken: the offset of the
+/// token the next piece begins with, and how readily the line breaks there.
+/// A line breaks at its lowest `rank`s first.
+const Break = struct {
+    offset: usize,
+    rank: u32,
+};
+
+/// The ranks within one bracket depth, loosest binding first.
+const BreakClass = enum(u32) {
+    comma,
+    pipe,
+    logical,
+    comparison,
+    default_value,
+    additive,
+    multiplicative,
+    chain,
+
+    const count: u32 = @intCast(std.enums.values(BreakClass).len);
+};
+
+/// How a token changes the bracket depth, and how readily a line breaks
+/// before it.
+const TokenBreak = struct {
+    depth: enum { opens, closes, same },
+    class: ?BreakClass,
+};
+
+fn tokenBreak(tag: tokenize.Token.Tag) TokenBreak {
+    return switch (tag) {
+        .OpPizza,
+        => .{ .depth = .same, .class = .pipe },
+        .OpAnd,
+        .OpOr,
+        => .{ .depth = .same, .class = .logical },
+        .OpNotEquals,
+        .OpGreaterThanOrEq,
+        .OpGreaterThan,
+        .OpLessThanOrEq,
+        .OpLessThan,
+        .OpEquals,
+        => .{ .depth = .same, .class = .comparison },
+        .OpDoubleQuestion,
+        => .{ .depth = .same, .class = .default_value },
+        .OpPlus,
+        .OpBinaryMinus,
+        => .{ .depth = .same, .class = .additive },
+        .OpStar,
+        .OpDoubleSlash,
+        .OpSlash,
+        .OpPercent,
+        .OpCaret,
+        => .{ .depth = .same, .class = .multiplicative },
+        .DotLowerIdent,
+        .NoSpaceDotLowerIdent,
+        .DotQuestionLowerIdent,
+        .NoSpaceDotQuestionLowerIdent,
+        => .{ .depth = .same, .class = .chain },
+        .OpenRound,
+        .NoSpaceOpenRound,
+        .OpenSquare,
+        .OpenCurly,
+        .OpenStringInterpolation,
+        => .{ .depth = .opens, .class = null },
+        .CloseRound,
+        .CloseSquare,
+        .CloseCurly,
+        .CloseStringInterpolation,
+        => .{ .depth = .closes, .class = null },
+        .EndOfFile,
+        .Float,
+        .StringStart,
+        .StringEnd,
+        .MultilineStringStart,
+        .StringPart,
+        .MalformedStringPart,
+        .SingleQuote,
+        .MalformedSingleQuote,
+        .Int,
+        .MalformedNumberBadSuffix,
+        .MalformedNumberUnicodeSuffix,
+        .MalformedNumberNoDigits,
+        .MalformedNumberNoExponentDigits,
+        .MalformedNumberMisplacedSeparator,
+        .MalformedInvalidUnicodeEscapeSequence,
+        .MalformedInvalidEscapeSequence,
+        .UpperIdent,
+        .LowerIdent,
+        .MalformedUnicodeIdent,
+        .Underscore,
+        .DotInt,
+        .NoSpaceDotInt,
+        .DotUpperIdent,
+        .NoSpaceDotUpperIdent,
+        .MalformedDotUnicodeIdent,
+        .MalformedNoSpaceDotUnicodeIdent,
+        .MalformedDotQuestionUnicodeIdent,
+        .MalformedNoSpaceDotQuestionUnicodeIdent,
+        .NamedUnderscore,
+        .MalformedNamedUnderscoreUnicode,
+        .OpaqueName,
+        .MalformedOpaqueNameUnicode,
+        .MalformedOpaqueNameWithoutName,
+        .OpAssign,
+        .OpUnaryMinus,
+        .OpBang,
+        .OpAmpersand,
+        .OpQuestion,
+        .OpBar,
+        .OpBackArrow,
+        .OpDoubleDotLessThan,
+        .OpDoubleDotEquals,
+        .OpColonEqual,
+        .OpDoubleColon,
+        .NoSpaceOpQuestion,
+        .Comma,
+        .Dot,
+        .DoubleDot,
+        .TripleDot,
+        .DotStar,
+        .OpColon,
+        .OpArrow,
+        .OpFatArrow,
+        .OpBackslash,
+        .KwApp,
+        .KwAs,
+        .KwCrash,
+        .KwDbg,
+        .KwElse,
+        .KwExpect,
+        .KwExposes,
+        .KwExposing,
+        .KwFor,
+        .KwForBang,
+        .KwGenerates,
+        .KwHas,
+        .KwHosted,
+        .KwIf,
+        .KwImplements,
+        .KwImport,
+        .KwImports,
+        .KwIn,
+        .KwInterface,
+        .KwMatch,
+        .KwModule,
+        .KwPackage,
+        .KwPackages,
+        .KwPlatform,
+        .KwProvides,
+        .KwRequires,
+        .KwReturn,
+        .KwTargets,
+        .KwVar,
+        .KwWhere,
+        .KwWhile,
+        .KwWith,
+        .KwBreak,
+        .MalformedUnknownToken,
+        => .{ .depth = .same, .class = null },
+    };
+}
+
+/// Every place `text`, read as Roc source, may be broken, in order.
+fn findBreaks(allocator: Allocator, text: []const u8) Allocator.Error![]Break {
+    var breaks = std.ArrayList(Break).empty;
+    errdefer breaks.deinit(allocator);
+
+    var env = try base.CommonEnv.init(allocator, text);
+    defer env.deinit(allocator);
+    var messages: [0]tokenize.Diagnostic = .{};
+    var tokenizer = try tokenize.Tokenizer.init(&env, allocator, text, &messages);
+    defer tokenizer.deinit(allocator);
+    try tokenizer.tokenize(allocator);
+
+    const tags = tokenizer.output.tokens.items(.tag);
+    var depth: u32 = 0;
+    var after_comma = false;
+    var previous: ?tokenize.Token.Tag = null;
+    for (tags, 0..) |tag, token_index| {
+        const offset: usize = @min(tokenizer.output.resolve(token_index).start.offset, text.len);
+        const token = tokenBreak(tag);
+        if (token.depth == .closes) depth -|= 1;
+        if (after_comma) {
+            try breaks.append(allocator, .{ .offset = offset, .rank = depth * BreakClass.count + @intFromEnum(BreakClass.comma) });
+        } else if (token.class) |class| {
+            // The name after a module's dot stays with the module.
+            if (class != .chain or previous != .UpperIdent) {
+                try breaks.append(allocator, .{ .offset = offset, .rank = depth * BreakClass.count + @intFromEnum(class) });
+            }
+        }
+        after_comma = tag == .Comma;
+        if (token.depth == .opens) depth += 1;
+        previous = tag;
+    }
+    return try breaks.toOwnedSlice(allocator);
+}
+
+/// One output line of source: `text[start..end]`, drawn from `column`.
+const Piece = struct {
+    start: usize,
+    end: usize,
+    column: usize,
+};
+
+/// Divides source lines too long for the output into pieces that fit.
+const Splitter = struct {
+    allocator: Allocator,
+    text: []const u8,
+    breaks: []const Break,
+    width: usize,
+    /// The column the line's own text begins at.
+    indent: usize,
+    pieces: *std.ArrayList(Piece),
+
+    fn fits(self: *const Splitter, start: usize, end: usize, column: usize) bool {
+        return column + sourceColumns(std.mem.trimEnd(u8, self.text[start..end], " \t\r")) <= self.width;
+    }
+
+    /// Append the pieces of `text[start..end]`, drawn from `column`. A piece
+    /// that continues it is indented `level + 1` steps past the line.
+    ///
+    /// Text that does not fit is broken at every one of its loosest breaks,
+    /// and each part that still does not fit is broken the same way, so the
+    /// pieces show the expression's structure. Text with no break is one
+    /// piece however long it is.
+    fn split(self: *Splitter, start: usize, end: usize, column: usize, level: usize) Allocator.Error!void {
+        if (self.fits(start, end, column)) return self.pieces.append(self.allocator, .{ .start = start, .end = end, .column = column });
+
+        var content = start;
+        while (content < end and (self.text[content] == ' ' or self.text[content] == '\t')) content += 1;
+
+        // The breaks strictly inside the text.
+        var first_break: usize = std.sort.upperBound(Break, self.breaks, content, struct {
+            fn order(offset: usize, item: Break) std.math.Order {
+                return std.math.order(offset, item.offset);
+            }
+        }.order);
+        var loosest: u32 = std.math.maxInt(u32);
+        var break_end = first_break;
+        while (break_end < self.breaks.len and self.breaks[break_end].offset < end) : (break_end += 1) {
+            loosest = @min(loosest, self.breaks[break_end].rank);
+        }
+        if (loosest == std.math.maxInt(u32)) return self.pieces.append(self.allocator, .{ .start = start, .end = end, .column = column });
+
+        const continuation = self.indent + continuation_columns * (level + 1);
+
+        // A chain's first step stays with what it is called on when the two
+        // fit together.
+        if (loosest % BreakClass.count == @intFromEnum(BreakClass.chain)) {
+            var first_step = first_break;
+            while (self.breaks[first_step].rank != loosest) first_step += 1;
+            var second_step = first_step + 1;
+            while (second_step < break_end and self.breaks[second_step].rank != loosest) second_step += 1;
+            if (second_step < break_end and self.fits(start, self.breaks[second_step].offset, column)) first_break = first_step + 1;
+        }
+
+        var part_start = start;
+        var part_column = column;
+        for (self.breaks[first_break..break_end]) |candidate| {
+            if (candidate.rank != loosest) continue;
+            try self.split(part_start, candidate.offset, part_column, level + 1);
+            part_start = candidate.offset;
+            part_column = continuation;
+        }
+        try self.split(part_start, end, part_column, level + 1);
+    }
+};
+
+/// Draw `diagram` over `source`, the source of the module its expect is in,
+/// for output `width` columns wide.
 pub fn render(
     allocator: Allocator,
     document: *reporting.Document,
     source: []const u8,
     diagram: Diagram,
+    width: usize,
 ) Allocator.Error!void {
     // The whole lines the statement covers.
     var first = @min(diagram.statement.start.offset, source.len);
@@ -563,6 +835,14 @@ pub fn render(
     }
     if (common_indent == std.math.maxInt(usize)) common_indent = 0;
 
+    // The breaks are only needed once a line is too long.
+    var breaks: ?[]Break = null;
+    defer if (breaks) |found| allocator.free(found);
+
+    var pieces = std.ArrayList(Piece).empty;
+    defer pieces.deinit(allocator);
+    var piece_items = std.ArrayList(Item).empty;
+    defer piece_items.deinit(allocator);
     var placements = std.ArrayList(Placement).empty;
     defer placements.deinit(allocator);
     var rows = std.ArrayList(usize).empty;
@@ -587,38 +867,78 @@ pub fn render(
         while (text_start < line_text_end and skipped_columns < common_indent) : (text_start += 1) {
             skipped_columns += if (shown[text_start] == '\t') tab_columns else 1;
         }
-        try writer.padTo(skipped_columns -| common_indent);
-        try writer.writeHighlighted(allocator, shown, runs, text_start, line_text_end);
-        try writer.endLine();
+        const line_column = skipped_columns -| common_indent;
 
-        // The items hanging from this line, with their columns.
-        const line_items_start = next_item;
-        while (next_item < diagram.items.len and diagram.items[next_item].offset - first <= line_end) next_item += 1;
-        const line_items = diagram.items[line_items_start..next_item];
+        pieces.clearRetainingCapacity();
+        if (line_column + sourceColumns(shown[text_start..line_text_end]) <= width) {
+            try pieces.append(allocator, .{ .start = text_start, .end = line_text_end, .column = line_column });
+        } else {
+            if (breaks == null) breaks = try findBreaks(allocator, shown);
+            var splitter = Splitter{
+                .allocator = allocator,
+                .text = shown,
+                .breaks = breaks.?,
+                .width = width,
+                .indent = (indentColumns(line) orelse common_indent) - common_indent,
+                .pieces = &pieces,
+            };
+            try splitter.split(text_start, line_text_end, line_column, 0);
+        }
 
-        if (line_items.len != 0) {
+        // Source that never ran and continues past the piece it began in.
+        var unreached_until: usize = 0;
+        for (pieces.items, 0..) |piece, piece_index| {
+            const is_last_piece = piece_index + 1 == pieces.items.len;
+            const piece_text_end = piece.start + std.mem.trimEnd(u8, shown[piece.start..piece.end], " \t\r").len;
+
+            try writer.padTo(piece.column);
+            try writer.writeHighlighted(allocator, shown, runs, piece.start, piece_text_end);
+            try writer.endLine();
+
+            // The items hanging from this piece.
+            piece_items.clearRetainingCapacity();
+            if (unreached_until > piece.start) {
+                try piece_items.append(allocator, .{
+                    .offset = @intCast(piece.start + first),
+                    .span_end = @intCast(unreached_until + first),
+                    .kind = .unreached,
+                    .text = "",
+                });
+            }
+            while (next_item < diagram.items.len) : (next_item += 1) {
+                const item = diagram.items[next_item];
+                const item_offset = item.offset - first;
+                if (if (is_last_piece) item_offset > line_end else item_offset >= piece.end) break;
+                try piece_items.append(allocator, item);
+            }
+            unreached_until = 0;
+            for (piece_items.items) |item| {
+                if (item.kind == .unreached and item.span_end - first > piece.end and !is_last_piece) unreached_until = item.span_end - first;
+            }
+            const line_items = piece_items.items;
+            if (line_items.len == 0) continue;
+
             placements.clearRetainingCapacity();
             for (texts.items) |text| allocator.free(text);
             texts.clearRetainingCapacity();
             try rows.resize(allocator, line_items.len);
 
-            // One walk over the line maps every item's offset to its column.
-            var column: usize = 0;
-            var walked = line_start;
+            // One walk over the piece maps every item's offset to its column.
+            var column: usize = piece.column;
+            var walked = piece.start;
             for (line_items) |item| {
-                const item_offset = @min(item.offset - first, line_text_end);
+                const item_offset = @max(walked, @min(item.offset - first, piece_text_end));
                 column += sourceColumns(shown[walked..item_offset]);
                 walked = item_offset;
-                const hang_column = column -| common_indent;
 
-                const room = @max(min_value_columns, max_row_columns -| hang_column);
+                const room = @max(min_value_columns, width -| column);
                 const text = if (displayWidth(item.text) > room) truncated: {
                     const kept = prefixWithin(item.text, room - 1);
                     break :truncated try std.mem.concat(allocator, u8, &.{ item.text[0..kept], "…" });
                 } else try allocator.dupe(u8, item.text);
                 errdefer allocator.free(text);
                 try texts.append(allocator, text);
-                try placements.append(allocator, .{ .column = hang_column, .width = displayWidth(text) });
+                try placements.append(allocator, .{ .column = column, .width = displayWidth(text) });
             }
 
             // An item with nothing to write, a later line of a region, takes
@@ -642,15 +962,15 @@ pub fn render(
                 placed_index += 1;
             }
 
-            // The connector row, directly under the source line.
+            // The connector row, directly under the source.
             for (line_items, placements.items) |item, placement| {
                 try writer.padTo(placement.column);
                 switch (item.kind) {
                     .value => try writer.write("|", .dimmed),
                     .err_site => try writer.write("^", .error_highlight),
                     .unreached => {
-                        const span_start = @min(item.offset - first, line_text_end);
-                        const span_end = @min(item.span_end - first, line_text_end);
+                        const span_start = @min(item.offset - first, piece_text_end);
+                        const span_end = @min(item.span_end - first, piece_text_end);
                         const span_columns = @max(1, sourceColumns(shown[span_start..span_end]));
                         var remaining = span_columns;
                         const tildes: [64]u8 = @splat('~');
@@ -684,6 +1004,9 @@ pub fn render(
                 }
                 try writer.endLine();
             }
+
+            // Values are set off from the source that follows them.
+            if (!is_last_piece or line_end != shown.len) try writer.endLine();
         }
 
         if (line_end == shown.len) break;
@@ -767,7 +1090,7 @@ test "decodeStrList inverts Str.inspect of a List(Str)" {
     try std.testing.expectEqual(@as(?[][]u8, null), try decodeStrList(allocator, "[\"unterminated]"));
 }
 
-fn expectRendered(source: []const u8, statement_start: u32, items: []const Item, expected: []const u8) (Allocator.Error || error{ WriteFailed, TestUnexpectedResult, TestExpectedEqual })!void {
+fn expectRendered(source: []const u8, statement_start: u32, width: usize, items: []const Item, expected: []const u8) (Allocator.Error || error{ WriteFailed, TestUnexpectedResult, TestExpectedEqual })!void {
     const allocator = std.testing.allocator;
     var report = try reporting.Report.init(allocator, "Fail", "", .runtime_error, .build);
     defer report.deinit();
@@ -781,7 +1104,7 @@ fn expectRendered(source: []const u8, statement_start: u32, items: []const Item,
         .statement = .{ .start = .{ .offset = statement_start }, .end = .{ .offset = @intCast(source.len) } },
         .items = owned_items,
         .detail = null,
-    });
+    }, width);
     try report.document.endAnnotation();
 
     var writer = std.Io.Writer.Allocating.init(allocator);
@@ -794,7 +1117,7 @@ fn expectRendered(source: []const u8, statement_start: u32, items: []const Item,
 
 test "render hangs each value under its anchor" {
     const source = "expect foo.len() == count";
-    try expectRendered(source, 0, &.{
+    try expectRendered(source, 0, 100, &.{
         .{ .offset = 7, .span_end = 7, .kind = .value, .text = "[3, 1, 2]" },
         .{ .offset = 11, .span_end = 11, .kind = .value, .text = "3" },
         .{ .offset = 17, .span_end = 17, .kind = .value, .text = "False" },
@@ -809,7 +1132,7 @@ test "render hangs each value under its anchor" {
 
 test "render diagrams each line, dedented, and marks what never ran" {
     const source = "x = 1\n\nexpect\n\t\tfoo\n\t\tand bar(1)\n";
-    try expectRendered(source[0 .. source.len - 1], 7, &.{
+    try expectRendered(source[0 .. source.len - 1], 7, 100, &.{
         .{ .offset = 16, .span_end = 16, .kind = .value, .text = "False" },
         .{ .offset = 22, .span_end = 22, .kind = .value, .text = "False" },
         .{ .offset = 26, .span_end = 32, .kind = .unreached, .text = not_evaluated_label },
@@ -818,6 +1141,7 @@ test "render diagrams each line, dedented, and marks what never ran" {
         \\        foo
         \\        |
         \\        False
+        \\
         \\        and bar(1)
         \\        |   ~~~~~~
         \\        |   (not evaluated)
@@ -825,10 +1149,60 @@ test "render diagrams each line, dedented, and marks what never ran" {
     );
 }
 
+test "render breaks a line too long for the output at its loosest breaks" {
+    const source = "expect nums.map(f).concat(other).len() == size(nums, 1) + 2";
+    try expectRendered(source, 0, 30, &.{
+        .{ .offset = 7, .span_end = 7, .kind = .value, .text = "[1]" },
+        .{ .offset = 12, .span_end = 12, .kind = .value, .text = "[2]" },
+        .{ .offset = 19, .span_end = 19, .kind = .value, .text = "[2, 3]" },
+        .{ .offset = 26, .span_end = 26, .kind = .value, .text = "[3]" },
+        .{ .offset = 33, .span_end = 33, .kind = .value, .text = "2" },
+        .{ .offset = 39, .span_end = 39, .kind = .value, .text = "False" },
+        .{ .offset = 42, .span_end = 42, .kind = .value, .text = "1" },
+        .{ .offset = 56, .span_end = 56, .kind = .value, .text = "3" },
+    },
+        \\expect nums.map(f)
+        \\       |    |
+        \\       [1]  [2]
+        \\
+        \\        .concat(other)
+        \\         |      |
+        \\         [2, 3] [3]
+        \\
+        \\        .len()
+        \\         |
+        \\         2
+        \\
+        \\    == size(nums, 1) + 2
+        \\    |  |             |
+        \\    |  1             3
+        \\    False
+    );
+}
+
+test "render carries source that never ran across the pieces of a line" {
+    const source = "expect first_check(a) and second_check(b) and third_check(c)";
+    try expectRendered(source, 0, 30, &.{
+        .{ .offset = 7, .span_end = 7, .kind = .value, .text = "False" },
+        .{ .offset = 26, .span_end = 60, .kind = .unreached, .text = "(not evaluated)" },
+    },
+        \\expect first_check(a)
+        \\       |
+        \\       False
+        \\
+        \\    and second_check(b)
+        \\        ~~~~~~~~~~~~~~~
+        \\        (not evaluated)
+        \\
+        \\    and third_check(c)
+        \\    ~~~~~~~~~~~~~~~~~~
+    );
+}
+
 test "render cuts a long value short and never wraps a row" {
     const source = "expect a == b";
     const long = "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789";
-    try expectRendered(source, 0, &.{
+    try expectRendered(source, 0, 100, &.{
         .{ .offset = 7, .span_end = 7, .kind = .value, .text = long },
         .{ .offset = 9, .span_end = 9, .kind = .value, .text = "False" },
     },
