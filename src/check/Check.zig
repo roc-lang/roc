@@ -16993,6 +16993,17 @@ fn finalizeTopLevelDemandDependencies(self: *Self) Allocator.Error!void {
     try self.retireParamsOfRejectedDispatches();
     try self.poisonErroneousValueUses();
     try self.poisonErroneousValueExprs();
+    try self.removeRetiredClosureCaptures();
+}
+
+/// A closure's capture of a binder the erroneous-use sweep retires is a use
+/// of it too: the closure's body no longer reads the binder, so constructing
+/// the closure must not read it either. Runs once, after the last sweep, so
+/// the published captures name only binders a procedure can read.
+fn removeRetiredClosureCaptures(self: *Self) Allocator.Error!void {
+    // A binder's own type is erroneous only where checking reported a problem.
+    if (self.erroneous_value_patterns.count() == 0 and self.problems.problems.items.len == 0) return;
+    try self.cir.store.removeRetiredClosureCaptures(RetiredBinders{ .checker = self });
 }
 
 /// Resolves the foreign functions a module's lookups name to their owners'
@@ -45108,11 +45119,6 @@ fn poisonErroneousValueUses(self: *Self) Allocator.Error!void {
             .region = self.cir.store.getExprRegion(entry.expr_idx),
         } });
         try self.replaceExprWithRuntimeError(entry.expr_idx, diagnostic_idx);
-    }
-    // A closure's capture of such a binder is a use too: the body no longer
-    // reads the binder, so constructing the closure must not read it either.
-    if (self.erroneous_value_patterns.count() != 0 or occurrences_may_be_poisoned) {
-        try self.cir.store.removeRetiredClosureCaptures(RetiredBinders{ .checker = self });
     }
     if (!occurrences_may_be_poisoned) return;
     for (self.nonlocal_value_lookups.items) |expr_idx| {
