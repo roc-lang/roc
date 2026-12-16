@@ -234,7 +234,11 @@ pub const Table = struct {
     spec_fns: std.ArrayList(SpecFn) = .empty,
     census: Census = .{},
 
-    const SpecFn = struct { source: Lifted.FnId, env: Env };
+    /// `procedure` is the first spec function of `source` whose signature
+    /// equals this one's as procedure identity compares it
+    /// (`Discovery.assignProcedures`): LIR lowering interns the two as one
+    /// procedure.
+    const SpecFn = struct { source: Lifted.FnId, env: Env, procedure: SpecFnId };
 
     pub fn deinit(self: *Table, allocator: Allocator) void {
         self.instances.deinit(allocator);
@@ -270,6 +274,16 @@ pub const Table = struct {
         const index = @backingInt(id);
         if (index < self.fn_count) return @fromBackingInt(index);
         return self.spec_fns.items[index - self.fn_count].source;
+    }
+
+    /// The spec function standing for the procedure `id` lowers to: the
+    /// first spec function of `id`'s source whose signature procedure
+    /// identity compares equal to `id`'s. A lifted function at its first
+    /// instance stands for itself.
+    pub fn specFnProcedure(self: *const Table, id: SpecFnId) SpecFnId {
+        const index = @backingInt(id);
+        if (index < self.fn_count) return id;
+        return self.spec_fns.items[index - self.fn_count].procedure;
     }
 
     pub fn specFnEnv(self: *const Table, id: SpecFnId) Env {
@@ -455,7 +469,8 @@ pub fn canonicalMembers(
 }
 
 /// Use information for one function at one instance
-/// (`SpecConstr.ProcedureUse`, counted per spec function).
+/// (`SpecConstr.ProcedureUse`): the uses of the procedure the spec function
+/// lowers to, counted over every spec function that stands for it.
 pub const ProcedureUse = struct {
     external_calls: usize = 0,
     /// The external call, when there is exactly one.
@@ -470,7 +485,8 @@ pub const ProcedureUse = struct {
 /// The use of every spec function, counted as SpecConstr counts uses of
 /// lifted functions (`SpecConstr.collectProcedureUsage`): in the functions the
 /// roots reach, following each direct call and function reference to the
-/// instance it names. `lifted` is SpecConstr's inventory for the lifted
+/// instance it names, and summed over the spec functions that lower to one
+/// procedure (`countPerProcedure`). `lifted` is SpecConstr's inventory for the lifted
 /// functions, which is the answer when no group has a further instance; an
 /// empty one means no use information was collected.
 pub fn procedureUsage(
@@ -553,7 +569,44 @@ pub fn procedureUsage(
         use.external_call_owner = null;
     };
     for (program_lifted.rootsView()) |root| uses[@backingInt(root.fn_id)].is_root = true;
+    try countPerProcedure(allocator, table, uses);
     return uses;
+}
+
+/// Give every used spec function the uses of the procedure it lowers to
+/// (`Table.specFnProcedure`): LIR lowering interns the spec functions that
+/// stand for one procedure as that procedure, so a call to any of them is a
+/// call to it, and a body is lowered once per call to it, whichever spec
+/// function the call names.
+fn countPerProcedure(allocator: Allocator, table: *const Table, uses: []ProcedureUse) Allocator.Error!void {
+    const totals = try allocator.alloc(ProcedureUse, uses.len);
+    defer allocator.free(totals);
+    @memset(totals, .{});
+    for (uses, 0..) |use, index| {
+        const procedure = @backingInt(table.specFnProcedure(@fromBackingInt(@as(u32, @intCast(index)))));
+        const total = &totals[procedure];
+        total.external_calls += use.external_calls;
+        total.value_refs += use.value_refs;
+        total.is_root = total.is_root or use.is_root;
+        if (use.external_calls != 0) {
+            total.external_call_expr = use.external_call_expr;
+            total.external_call_owner = use.external_call_owner;
+        }
+    }
+    for (uses, 0..) |*use, index| {
+        if (use.external_calls == 0 and use.value_refs == 0 and !use.is_root) continue;
+        const total = totals[@backingInt(table.specFnProcedure(@fromBackingInt(@as(u32, @intCast(index)))))];
+        use.external_calls = total.external_calls;
+        use.value_refs = total.value_refs;
+        use.is_root = total.is_root;
+        if (total.external_calls == 1) {
+            use.external_call_expr = total.external_call_expr;
+            use.external_call_owner = total.external_call_owner;
+        } else {
+            use.external_call_expr = null;
+            use.external_call_owner = null;
+        }
+    }
 }
 
 fn reachSpecFn(allocator: Allocator, id: SpecFnId, reached: *std.DynamicBitSetUnmanaged, pending: *std.ArrayList(SpecFnId)) Allocator.Error!void {
@@ -1053,7 +1106,10 @@ const Discovery = struct {
         const first = reps.items[0];
         if (first.env != .global) Common.invariant("a group's first instance was not an instantiation its source made");
         t.chain0[group] = .some(@backingInt(try self.occChain(first)));
-        if (reps.items.len > 1) try self.addFurtherInstances(group, reps.items);
+        if (reps.items.len > 1) {
+            try self.addFurtherInstances(group, reps.items);
+            try self.assignProcedures(group, reps.items);
+        }
 
         for (self.merges.items) |pair| {
             const kept = t.findCanon(pair[0]);
@@ -1127,7 +1183,11 @@ const Discovery = struct {
             const env: Env = @fromBackingInt(@as(u32, @intCast(t.instances.items.len)));
             const chain = try self.occChain(rep);
             try t.instances.append(self.allocator, .{ .group = group, .class = @intCast(class), .rep = rep, .chain = chain, .first_fn = first_fn });
-            for (fns) |fn_id| try t.spec_fns.append(self.allocator, .{ .source = fn_id, .env = env });
+            for (fns, 0..) |fn_id, position| try t.spec_fns.append(self.allocator, .{
+                .source = fn_id,
+                .env = env,
+                .procedure = @fromBackingInt(first_fn + @as(u32, @intCast(position))),
+            });
         }
         t.census.instance_fns += (reps.len - 1) * fns.len;
         t.census.instance_exprs += (reps.len - 1) * region.exprs.items.len;
@@ -1147,6 +1207,94 @@ const Discovery = struct {
                 try self.group_named[row.group].append(self.allocator, .{ .row = inst, .env = env });
             }
         }
+    }
+
+    /// Record, for each function of `group` at each of its further
+    /// instances, the first instance at which the function lowers to the
+    /// same procedure. Procedure identity (`proc_identity.zig`) renders a
+    /// specialization from its source and its signature: its arguments, its
+    /// result and its own captures, with erased callables compared by their
+    /// source function type only. So two instances that differ only in an
+    /// erased callable's members are one procedure, called from both
+    /// instances' call sites, and whoever counts the uses of a procedure
+    /// counts them over every spec function that stands for it.
+    fn assignProcedures(self: *Discovery, group: u32, reps: []const Occ) Allocator.Error!void {
+        const t = self.table();
+        const fns = self.program.binding_groups.group(group);
+        self.relaxed = true;
+        defer self.relaxed = false;
+        var buckets: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty;
+        defer {
+            var lists = buckets.valueIterator();
+            while (lists.next()) |list| list.deinit(self.allocator);
+            buckets.deinit(self.allocator);
+        }
+        for (fns, 0..) |fn_id, position| {
+            var lists = buckets.valueIterator();
+            while (lists.next()) |list| list.clearRetainingCapacity();
+            for (reps, 0..) |rep, class| {
+                const bucket = try buckets.getOrPut(self.allocator, try self.procedureKey(rep, fn_id, position));
+                if (!bucket.found_existing) bucket.value_ptr.* = .empty;
+                const same: ?u32 = for (bucket.value_ptr.items) |earlier| {
+                    const merges_before = self.merges.items.len;
+                    defer self.merges.shrinkRetainingCapacity(merges_before);
+                    if (try self.fnProceduresEqual(reps[earlier], rep, fn_id, position)) break earlier;
+                } else null;
+                if (same) |earlier| {
+                    const spec = t.specFn(fn_id, t.classEnv(group, @intCast(class)));
+                    t.spec_fns.items[@backingInt(spec) - t.fn_count].procedure = t.specFn(fn_id, t.classEnv(group, earlier));
+                } else {
+                    try bucket.value_ptr.append(self.allocator, @intCast(class));
+                }
+            }
+        }
+    }
+
+    /// Necessary conditions for two occurrences to give the function at
+    /// `position` one procedure: each signature type's outer constructor,
+    /// the lambdas of a callable set, an erased callable's source function
+    /// type, and how many captures the function's own member carries.
+    /// `fnProceduresEqual` decides the rest.
+    fn procedureKey(self: *Discovery, occ: Occ, fn_id: Lifted.FnId, position: usize) Allocator.Error!u64 {
+        const store = self.types();
+        const fn_ref = try self.fnSignature(try self.occChain(occ), occ.row, position);
+        const signature = store.get(fn_ref.ty).func;
+        var hash = std.hash.Wyhash.init(0);
+        for (0..signature.args.count()) |index| try self.hashProcedureKeyType(&hash, .{ .ty = store.spanItem(signature.args, index), .env = fn_ref.env });
+        try self.hashProcedureKeyType(&hash, .{ .ty = signature.ret, .env = fn_ref.env });
+        const captures = try self.ownCaptures(.{ .ty = signature.callable, .env = fn_ref.env }, self.program.lifted.getFn(fn_id).symbol);
+        std.hash.autoHash(&hash, if (captures) |own| own.span.count() else std.math.maxInt(usize));
+        return hash.final();
+    }
+
+    fn hashProcedureKeyType(self: *Discovery, hash: *std.hash.Wyhash, ref: Ref) Allocator.Error!void {
+        const resolved_ref = try self.resolved(ref);
+        const value = self.types().get(resolved_ref.ty);
+        std.hash.autoHash(hash, std.meta.activeTag(value));
+        switch (value) {
+            .lambda_set => |members| {
+                // Multiplicity of a lambda is not a discriminator: members
+                // at equivalent instantiations count once (`membersMatch`).
+                var i: usize = 0;
+                while (i < members.count()) {
+                    std.hash.autoHash(hash, self.types().memberItem(members, i).lambda);
+                    i = lambdaRunEnd(self.types(), members, i);
+                }
+            },
+            .erased => |erased| hash.update(&erased.source_fn_ty.bytes),
+            .link, .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .zst, .hole, .mono, .image => {},
+        }
+    }
+
+    /// Whether the function at `position` of the group `rep` and `other`
+    /// instantiate has signatures procedure identity renders alike. Runs
+    /// with `relaxed` set; the caller takes back the merges it records.
+    fn fnProceduresEqual(self: *Discovery, rep: Occ, other: Occ, fn_id: Lifted.FnId, position: usize) Allocator.Error!bool {
+        self.assumed.clearRetainingCapacity();
+        self.assumed_occs.clearRetainingCapacity();
+        self.pending.clearRetainingCapacity();
+        if (!try self.pushIdentityRoot(try self.occChain(rep), rep.row, try self.occChain(other), fn_id, position)) return false;
+        return try self.drain(0);
     }
 
     // Equality of occurrences as infinite types.
@@ -1264,32 +1412,43 @@ const Discovery = struct {
     /// renders: arguments, results and the function's own captures, not its
     /// own callable set.
     fn pushIdentityRoots(self: *Discovery, a: Occ, b: Occ) Allocator.Error!bool {
-        const poly_ = self.poly();
-        const row = poly_.instantiations.items[@backingInt(a.row)];
-        const scheme = poly_.schemes.items[row.group];
-        const fns = self.program.binding_groups.group(row.group);
-        const roots = poly_.fn_roots.items[scheme.fn_roots_start..][0..fns.len];
-        const store = self.types();
+        const row = self.poly().instantiations.items[@backingInt(a.row)];
         const chain_a = try self.occChain(a);
         const chain_b = try self.occChain(b);
-        for (fns, roots) |fn_id, position| {
-            const node = poly_.schemeNodes(scheme)[position];
-            const left_ref = try self.resolved(try self.chainImage(chain_a, node));
-            const right_ref = try self.resolved(try self.chainImage(chain_b, node));
-            const left = store.get(left_ref.ty).func;
-            const right = store.get(right_ref.ty).func;
-            if (!try self.pushSpanPairs(left.args, left_ref.env, right.args, right_ref.env)) return false;
-            try self.pending.append(self.allocator, .{ .{ .ty = left.ret, .env = left_ref.env }, .{ .ty = right.ret, .env = right_ref.env } });
-            const symbol = self.program.lifted.getFn(fn_id).symbol;
-            const left_captures = try self.ownCaptures(.{ .ty = left.callable, .env = left_ref.env }, symbol) orelse return false;
-            const right_captures = try self.ownCaptures(.{ .ty = right.callable, .env = right_ref.env }, symbol) orelse return false;
-            if (left_captures.span.count() != right_captures.span.count()) return false;
-            for (0..left_captures.span.count()) |index| {
-                try self.pending.append(self.allocator, .{
-                    .{ .ty = store.captureItem(left_captures.span, index).ty, .env = left_captures.env },
-                    .{ .ty = store.captureItem(right_captures.span, index).ty, .env = right_captures.env },
-                });
-            }
+        for (self.program.binding_groups.group(row.group), 0..) |fn_id, position| {
+            if (!try self.pushIdentityRoot(chain_a, a.row, chain_b, fn_id, position)) return false;
+        }
+        return true;
+    }
+
+    /// The signature of the function at `position` of the group `row`
+    /// instantiates, read through `chain`.
+    fn fnSignature(self: *Discovery, chain: Type.InstId, row: Type.InstId, position: usize) Allocator.Error!Ref {
+        const poly_ = self.poly();
+        const scheme = poly_.schemes.items[poly_.instantiations.items[@backingInt(row)].group];
+        const root = poly_.fn_roots.items[scheme.fn_roots_start + position];
+        return try self.resolved(try self.chainImage(chain, poly_.schemeNodes(scheme)[root]));
+    }
+
+    /// Push the parts of the signature of the function at `position` that
+    /// procedure identity renders, read through `chain_a` and `chain_b`.
+    fn pushIdentityRoot(self: *Discovery, chain_a: Type.InstId, row: Type.InstId, chain_b: Type.InstId, fn_id: Lifted.FnId, position: usize) Allocator.Error!bool {
+        const store = self.types();
+        const left_ref = try self.fnSignature(chain_a, row, position);
+        const right_ref = try self.fnSignature(chain_b, row, position);
+        const left = store.get(left_ref.ty).func;
+        const right = store.get(right_ref.ty).func;
+        if (!try self.pushSpanPairs(left.args, left_ref.env, right.args, right_ref.env)) return false;
+        try self.pending.append(self.allocator, .{ .{ .ty = left.ret, .env = left_ref.env }, .{ .ty = right.ret, .env = right_ref.env } });
+        const symbol = self.program.lifted.getFn(fn_id).symbol;
+        const left_captures = try self.ownCaptures(.{ .ty = left.callable, .env = left_ref.env }, symbol) orelse return false;
+        const right_captures = try self.ownCaptures(.{ .ty = right.callable, .env = right_ref.env }, symbol) orelse return false;
+        if (left_captures.span.count() != right_captures.span.count()) return false;
+        for (0..left_captures.span.count()) |index| {
+            try self.pending.append(self.allocator, .{
+                .{ .ty = store.captureItem(left_captures.span, index).ty, .env = left_captures.env },
+                .{ .ty = store.captureItem(right_captures.span, index).ty, .env = right_captures.env },
+            });
         }
         return true;
     }

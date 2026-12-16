@@ -233,6 +233,11 @@ const RenderContext = struct {
     /// When set, a "Language Reference" section is added to the sidebar and the
     /// articles are rendered as additional pages under `langref/`.
     langref: ?*const render_markdown.LangRef = null,
+    /// Sidebar and search fragments shared by every page with the same
+    /// relative path prefix. Set only while writing a package's pages, after
+    /// `single_module_at_root` is final; renders without it build the
+    /// fragments directly.
+    chrome: ?*ChromeCache = null,
 
     pub const ActiveDoc = struct {
         /// Full doc-comment string currently being walked.
@@ -535,13 +540,18 @@ pub fn renderPackageDocs(
     ctx.broken_links = broken_links_out;
     ctx.broken_links_gpa = if (broken_links_out != null) gpa else null;
     ctx.langref = langref;
+    // A single module's page is the package's root page.
+    ctx.single_module_at_root = package_docs.modules.len == 1;
+
+    var chrome = ChromeCache.init(gpa);
+    defer chrome.deinit();
+    ctx.chrome = &chrome;
 
     // Write static assets
     try writeStaticAssets(io, output_dir);
 
     if (package_docs.modules.len == 1) {
         // Single module: write module content directly to root index.html
-        ctx.single_module_at_root = true;
         const mod = &package_docs.modules[0];
         try ctx.enterModule(gpa, mod);
         try writeModulePageToDir(&ctx, gpa, io, output_dir, mod, "");
@@ -1384,25 +1394,16 @@ fn renderSidebarEntries(
 /// Render one module's sidebar entry with sibling navigation and disclosure
 /// controls. The anchor navigates to the module page, while the native
 /// `details`/`summary` toggles the member list without JavaScript.
-fn renderSidebarModuleEntry(w: Writer, ctx: *const RenderContext, gpa: Allocator, base: []const u8, mod: DocModel.ModuleDocs) (Allocator.Error || error{WriteFailed})!void {
+fn renderSidebarModuleEntry(w: Writer, ctx: *const RenderContext, gpa: Allocator, base: []const u8, module_idx: usize) (Allocator.Error || error{WriteFailed})!void {
+    const mod = ctx.package_docs.modules[module_idx];
     const is_active = if (ctx.current_module) |cur|
         std.mem.eql(u8, cur, mod.name)
     else
         false;
 
-    // Build the href prefix for entries inside this module so that clicking a
-    // sidebar entry from another module's page navigates to the correct module
-    // page (not just changes the fragment on the current page).
     var module_link_prefix = std.ArrayList(u8).empty;
     defer module_link_prefix.deinit(gpa);
-    if (ctx.single_module_at_root) {
-        if (base.len != 0) try module_link_prefix.appendSlice(gpa, base);
-    } else {
-        try module_link_prefix.appendSlice(gpa, base);
-        // module names contain only identifier characters, no escaping needed for href
-        try module_link_prefix.appendSlice(gpa, mod.name);
-        try module_link_prefix.append(gpa, '/');
-    }
+    try appendModuleLinkPrefix(gpa, &module_link_prefix, ctx, base, mod.name);
 
     try w.writeAll("                <li class=\"sidebar-entry\">\n");
     try w.writeAll("                    <a class=\"sidebar-module-link");
@@ -1427,11 +1428,92 @@ fn renderSidebarModuleEntry(w: Writer, ctx: *const RenderContext, gpa: Allocator
 
     // Sub-entries - grouped hierarchically
     try w.writeAll("                        <ul class=\"sidebar-sub-entries\">\n");
-    try renderSidebarEntries(w, gpa, mod.name, module_link_prefix.items, mod.entries, mod.builtin_derived, 0);
+    if (ctx.chrome) |chrome| {
+        const fragments = try chrome.forBase(ctx, gpa, base);
+        try w.writeAll(fragments.sidebar_entries[module_idx]);
+    } else {
+        try renderSidebarEntries(w, gpa, mod.name, module_link_prefix.items, mod.entries, mod.builtin_derived, 0);
+    }
     try w.writeAll("                        </ul>\n");
     try w.writeAll("                    </details>\n");
     try w.writeAll("                </li>\n");
 }
+
+/// Append the href prefix for entries inside module `module_name`, so that
+/// clicking a sidebar entry from another module's page navigates to the
+/// correct module page (not just changes the fragment on the current page).
+fn appendModuleLinkPrefix(
+    gpa: Allocator,
+    prefix: *std.ArrayList(u8),
+    ctx: *const RenderContext,
+    base: []const u8,
+    module_name: []const u8,
+) Allocator.Error!void {
+    try prefix.appendSlice(gpa, base);
+    if (!ctx.single_module_at_root) {
+        // module names contain only identifier characters, no escaping needed for href
+        try prefix.appendSlice(gpa, module_name);
+        try prefix.append(gpa, '/');
+    }
+}
+
+/// The sidebar's per-module entry lists and the search type-ahead rows,
+/// rendered once per relative path prefix. Both depend only on the package,
+/// the prefix and `single_module_at_root`; the current page changes only the
+/// markers around them. A site uses at most three prefixes, so pages copy
+/// these fragments instead of rebuilding entry trees and signatures.
+const ChromeCache = struct {
+    arena: collections.SingleThreadArena,
+    prefixes: std.ArrayListUnmanaged(Fragments) = .empty,
+
+    const Fragments = struct {
+        base: []const u8,
+        search_rows: []const u8,
+        /// Indexed like `PackageDocs.modules`.
+        sidebar_entries: []const []const u8,
+    };
+
+    fn init(gpa: Allocator) ChromeCache {
+        return .{ .arena = collections.SingleThreadArena.init(gpa) };
+    }
+
+    fn deinit(self: *ChromeCache) void {
+        self.arena.deinit();
+    }
+
+    fn forBase(self: *ChromeCache, ctx: *const RenderContext, gpa: Allocator, base: []const u8) (Allocator.Error || error{WriteFailed})!Fragments {
+        for (self.prefixes.items) |fragments| {
+            if (std.mem.eql(u8, fragments.base, base)) return fragments;
+        }
+        const arena = self.arena.allocator();
+        const modules = ctx.package_docs.modules;
+
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+
+        try renderSearchRows(&out.writer, ctx, gpa, base);
+        const search_rows = try arena.dupe(u8, out.written());
+
+        const sidebar_entries = try arena.alloc([]const u8, modules.len);
+        var link_prefix = std.ArrayList(u8).empty;
+        defer link_prefix.deinit(gpa);
+        for (modules, sidebar_entries) |mod, *entries| {
+            out.clearRetainingCapacity();
+            link_prefix.clearRetainingCapacity();
+            try appendModuleLinkPrefix(gpa, &link_prefix, ctx, base, mod.name);
+            try renderSidebarEntries(&out.writer, gpa, mod.name, link_prefix.items, mod.entries, mod.builtin_derived, 0);
+            entries.* = try arena.dupe(u8, out.written());
+        }
+
+        const fragments: Fragments = .{
+            .base = try arena.dupe(u8, base),
+            .search_rows = search_rows,
+            .sidebar_entries = sidebar_entries,
+        };
+        try self.prefixes.append(arena, fragments);
+        return fragments;
+    }
+};
 
 fn renderSidebar(w: Writer, ctx: *const RenderContext, gpa: Allocator, base: []const u8) (Allocator.Error || error{WriteFailed})!void {
     try w.writeAll("    <nav id=\"sidebar-nav\">\n");
@@ -1495,7 +1577,7 @@ fn renderSidebar(w: Writer, ctx: *const RenderContext, gpa: Allocator, base: []c
     // push the Language Reference section down. Everything else renders as a
     // top-level module entry.
     var rendered_builtin_group = false;
-    for (ctx.package_docs.modules) |mod| {
+    for (ctx.package_docs.modules, 0..) |mod, module_idx| {
         if (mod.builtin_derived and !rendered_builtin_group) {
             rendered_builtin_group = true;
             try w.writeAll("                <li class=\"sidebar-entry\">\n");
@@ -1505,14 +1587,14 @@ fn renderSidebar(w: Writer, ctx: *const RenderContext, gpa: Allocator, base: []c
             try w.writeAll("                    <details open>\n");
             try w.writeAll("                        <summary class=\"sidebar-module-summary\" aria-label=\"Builtin Types entries\"><span class=\"entry-toggle\" aria-hidden=\"true\"></span></summary>\n");
             try w.writeAll("                        <ul class=\"sidebar-sub-entries\">\n");
-            for (ctx.package_docs.modules) |inner| {
-                if (inner.builtin_derived) try renderSidebarModuleEntry(w, ctx, gpa, base, inner);
+            for (ctx.package_docs.modules, 0..) |inner, inner_idx| {
+                if (inner.builtin_derived) try renderSidebarModuleEntry(w, ctx, gpa, base, inner_idx);
             }
             try w.writeAll("                        </ul>\n");
             try w.writeAll("                    </details>\n");
             try w.writeAll("                </li>\n");
         } else if (!mod.builtin_derived) {
-            try renderSidebarModuleEntry(w, ctx, gpa, base, mod);
+            try renderSidebarModuleEntry(w, ctx, gpa, base, module_idx);
         }
     }
 
@@ -1571,6 +1653,15 @@ fn renderLangRefSidebar(
 }
 
 fn renderSearchEntries(w: Writer, ctx: *const RenderContext, gpa: Allocator, base: []const u8) (Allocator.Error || error{WriteFailed})!void {
+    if (ctx.chrome) |chrome| {
+        const fragments = try chrome.forBase(ctx, gpa, base);
+        try w.writeAll(fragments.search_rows);
+    } else {
+        try renderSearchRows(w, ctx, gpa, base);
+    }
+}
+
+fn renderSearchRows(w: Writer, ctx: *const RenderContext, gpa: Allocator, base: []const u8) (Allocator.Error || error{WriteFailed})!void {
     for (ctx.package_docs.modules) |mod| {
         // A type module's own type is displayed at the page top, outside the entry tree.
         if (mod.kind == .type_module) {
