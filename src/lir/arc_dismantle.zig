@@ -2870,10 +2870,16 @@ const ForwardScratch = struct {
     /// place uses.
     place_seen: std.AutoHashMapUnmanaged(u32, void) = .empty,
     place_uses: std.ArrayList(LIR.LocalId) = .empty,
+    /// One place-use query's resolved place leaders and overridden tail
+    /// carriers.
+    place_leaders: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    place_carriers: std.ArrayList(LIR.LocalId) = .empty,
 
     fn deinit(self: *ForwardScratch, gpa: Allocator) void {
         self.place_seen.deinit(gpa);
         self.place_uses.deinit(gpa);
+        self.place_leaders.deinit(gpa);
+        self.place_carriers.deinit(gpa);
         self.forwards.deinit(gpa);
         self.visited.deinit(gpa);
         self.stack.deinit(gpa);
@@ -3170,6 +3176,9 @@ const ParamEmissionPlaces = struct {
     proc: LIR.LirProcSpecId,
     root: LIR.LocalId,
     sig: arc_sig.RcSig,
+    /// The recursive tail carriers whose arguments do not outlive the
+    /// component under `sig`.
+    carriers: []const LIR.LocalId,
     gpa: Allocator,
 
     pub fn placeBindingBorrowed(self: *const ParamEmissionPlaces, local: LIR.LocalId) bool {
@@ -3211,13 +3220,7 @@ const ParamEmissionPlaces = struct {
             }
         }
         if (self.rc_local[@backingInt(local)] and self.result.take_bindings[@backingInt(local)]) return true;
-        for (self.solution.tailCallsOf(self.proc)) |*tail_call| {
-            for (0..arc_sig.tracked_param_count) |position| {
-                if (tail_call.carrier(position) != local) continue;
-                if (!tail_call.argumentOutlivesScc(position, self.sig)) return true;
-            }
-        }
-        return false;
+        return std.mem.indexOfScalar(LIR.LocalId, self.carriers, local) != null;
     }
 
     /// The leader of `local`'s ownership place in the emission, by the rule
@@ -3227,15 +3230,19 @@ const ParamEmissionPlaces = struct {
     /// read materialized later as an alias of its representative continues
     /// through that representative instead, which reaches the same
     /// overrides on the way to the parameter.
-    fn placeLeader(self: *const ParamEmissionPlaces, local: LIR.LocalId) LIR.LocalId {
+    fn placeLeader(self: *const ParamEmissionPlaces, leaders: *std.AutoHashMapUnmanaged(u32, u32), local: LIR.LocalId) Allocator.Error!LIR.LocalId {
+        const slot = try leaders.getOrPut(self.gpa, @backingInt(local));
+        if (slot.found_existing) return @fromBackingInt(slot.value_ptr.*);
         var cursor = local;
         var steps: usize = 0;
-        while (true) {
-            if (self.overridden(cursor)) return cursor;
-            cursor = self.solution.borrowSourceOf(cursor) orelse return self.solution.leaderOf(cursor);
+        const leader = while (true) {
+            if (self.overridden(cursor)) break cursor;
+            cursor = self.solution.borrowSourceOf(cursor) orelse break self.solution.leaderOf(cursor);
             steps += 1;
             if (steps > self.store.localCount()) dismantleInvariant("ARC dismantle ownership-place borrow chain contained a cycle");
-        }
+        };
+        slot.value_ptr.* = @backingInt(leader);
+        return leader;
     }
 };
 
@@ -3263,6 +3270,14 @@ fn paramPlaceUsedAfterCall(
 ) Error!bool {
     var sig = solution.sigOf(proc);
     sig.borrowed_params &= ~(arc_sig.paramBit(root_position) orelse dismantleInvariant("ARC dismantle parameter benefit beyond the tracked positions"));
+    scratch.place_carriers.clearRetainingCapacity();
+    for (solution.tailCallsOf(proc)) |*tail_call| {
+        for (0..arc_sig.tracked_param_count) |carried| {
+            const carrier = tail_call.carrier(carried) orelse continue;
+            if (!tail_call.argumentOutlivesScc(carried, sig)) try scratch.place_carriers.append(gpa, carrier);
+        }
+    }
+    scratch.place_leaders.clearRetainingCapacity();
     const places = ParamEmissionPlaces{
         .store = store,
         .solution = solution,
@@ -3271,14 +3286,16 @@ fn paramPlaceUsedAfterCall(
         .proc = proc,
         .root = root,
         .sig = sig,
+        .carriers = scratch.place_carriers.items,
         .gpa = gpa,
     };
-    const place = places.placeLeader(root);
+    const leaders = &scratch.place_leaders;
+    const place = try places.placeLeader(leaders, root);
     const call = store.getCFStmtImmediate(call_stmt).assign_call;
     const args = store.getLocalSpan(call.args);
     for (0..GuardedList.borrowLen(args)) |other| {
         if (other == position) continue;
-        if (places.placeLeader(GuardedList.at(args, other)) == place) return true;
+        if (try places.placeLeader(leaders, GuardedList.at(args, other)) == place) return true;
     }
 
     if (scratch.joins_proc != OptionalU32.some(@backingInt(proc))) {
@@ -3295,7 +3312,7 @@ fn paramPlaceUsedAfterCall(
         const facts = try stmtPlaceUses(store, cursor, &places, gpa, &scratch.place_uses);
         if (facts.uses_every_place) return true;
         for (scratch.place_uses.items) |local| {
-            if (places.placeLeader(local) == place) return true;
+            if (try places.placeLeader(leaders, local) == place) return true;
         }
         if (facts.rebinds == root) continue;
         scratch.successors.clearRetainingCapacity();
@@ -4771,7 +4788,7 @@ pub fn compute(
                         .container => |local| _ = result.containers.remove(local),
                         .owned_only_container => |local| _ = result.owned_only_containers.remove(local),
                         .benefit_slots => |entry| if (entry.previous) |previous| {
-                            param_benefit_slots.putAssumeCapacity(entry.key, previous);
+                            (param_benefit_slots.getPtr(entry.key) orelse dismantleInvariant("ARC dismantle lost a parameter's benefit slots")).* = previous;
                         } else {
                             _ = param_benefit_slots.remove(entry.key);
                         },
