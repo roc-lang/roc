@@ -1642,21 +1642,22 @@ pub fn strJoinWithC(
 
     const result = @call(.always_inline, strJoinWith, .{ roc_list_str, separator, roc_ops });
 
-    // Decref the consumed list. The list owns each element string, so when it is
-    // unique we decref the elements before freeing the backing allocation.
+    // Release the consumed list. The list owns each element string, so the
+    // release that drops the last reference decrefs the elements before
+    // freeing the backing allocation. That decision comes from the release's
+    // own decrement: two threads holding the last two references could both
+    // read a count of two ahead of releasing, and neither would tear down the
+    // elements.
     //
-    // We do this inline with direct `RocStr.decref` calls rather than handing a
+    // The element loop calls `RocStr.decref` directly rather than handing a
     // `&strDecref` callback to `RocList.decref`. Taking the address of that
     // internal builtin and calling it through a pointer is misresolved by the
     // COFF linker: the function pointer ends up aimed into `.rdata` instead of
     // `.text`, so the element loop never runs and every heap element string
-    // leaks (verified on x64win). Direct calls relocate correctly, and this
-    // mirrors `RocList.decref`'s own element-teardown logic for `List Str`.
+    // leaks (verified on x64win). Direct calls relocate correctly.
     // Full teardown is slice-correct because getAllocationElementCount(true)
-    // returns the whole backing allocation length for seamless slices. This is
-    // intentionally kept as direct RocStr.decref calls rather than a callback
-    // into RocList.decref because COFF misresolved that callback on x64win.
-    if (list.isExclusive(.Immutable, roc_ops)) {
+    // returns the whole backing allocation length for seamless slices.
+    if (list.releaseAllocation(.atomic, roc_ops)) {
         if (list.getAllocationDataPtr(roc_ops)) |source| {
             const count = list.getAllocationElementCount(true, roc_ops);
             const elems: [*]RocStr = utils.alignedPtrCast([*]RocStr, source, @src());
@@ -1665,18 +1666,8 @@ pub fn strJoinWithC(
                 elems[i].decref(roc_ops);
             }
         }
+        list.freeAllocation(@alignOf(RocStr), true, roc_ops);
     }
-    // Free the list's backing allocation. We pass elements_refcounted=true so the
-    // allocation header is located the same way it was at allocation time; the
-    // elements themselves were already decref'd above.
-    utils.decref(
-        list.getAllocationDataPtr(roc_ops),
-        list.capacity_or_alloc_ptr,
-        @alignOf(RocStr),
-        true,
-        .atomic,
-        roc_ops,
-    );
 
     return result;
 }
@@ -2009,7 +2000,9 @@ const REPLACEMENT_UTF8 = "\u{FFFD}";
 
 /// Lossy UTF-8 output of `bytes`, whose first ill-formed sequence starts at
 /// `first_error`. Returns the output length, and writes the output to `out`
-/// when it is given.
+/// when it is given. Each replacement can triple a byte, so the length
+/// saturates rather than wrapping; a saturated length is too large to
+/// allocate, so no output is ever written for it.
 fn lossyUtf8(bytes: []const u8, first_error: usize, out: ?[]u8) usize {
     if (out) |o| @memcpy(o[0..first_error], bytes[0..first_error]);
     var written = first_error;
@@ -2017,12 +2010,12 @@ fn lossyUtf8(bytes: []const u8, first_error: usize, out: ?[]u8) usize {
     while (i < bytes.len) {
         i += lossyReplacedLen(bytes, i);
         if (out) |o| @memcpy(o[written..][0..REPLACEMENT_UTF8.len], REPLACEMENT_UTF8);
-        written += REPLACEMENT_UTF8.len;
+        written +|= REPLACEMENT_UTF8.len;
 
         const rest = bytes[i..];
         const valid_len = if (validateUtf8(rest)) |err| err.index else rest.len;
         if (out) |o| @memcpy(o[written..][0..valid_len], rest[0..valid_len]);
-        written += valid_len;
+        written +|= valid_len;
         i += valid_len;
     }
     return written;
@@ -2749,7 +2742,9 @@ pub fn strEscapeAndQuote(
         if (ch == '\\' or ch == '"') extra += 1;
     }
 
-    const result_len = slice.len + extra + 2;
+    // Saturating: a string of `"` and backslashes doubles, and a saturated
+    // length is too large to allocate.
+    const result_len = slice.len +| extra +| 2;
     const small_string_size = @sizeOf(RocStr);
 
     if (result_len < small_string_size) {
