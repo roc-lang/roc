@@ -204,3 +204,29 @@ test "issue 13609: constants and var binders name their lambdas (boxy)" {
 fn expectConstantsAndVarsNames(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLirHarnessError!void {
     for (constants_and_vars_names) |expected| try expectProcNamed(lowered, expected);
 }
+
+/// A top-level destructure's lambdas are reached only by the destructure's
+/// hoisted roots, and each is named by the binder the destructure gives it.
+const destructure_source =
+    \\{ greet, punctuation } = { greet: |name| Str.concat("Hello, ", name), punctuation: "!" }
+    \\(double, base) = (|n| n * 2, 21)
+    \\
+    \\main! = |args| {
+    \\    n = args.len()
+    \\    echo!("${greet(n.to_str())}${punctuation}${double(n + base).to_str()}")
+    \\    Ok({})
+    \\}
+;
+
+test "issue 13609: a top-level destructure's lambdas are named by their binders (lss)" {
+    try harness.runLoweredInspection(destructure_source, .{ .specialization_strategy = .lss }, expectDestructureNames);
+}
+
+test "issue 13609: a top-level destructure's lambdas are named by their binders (boxy)" {
+    try harness.runLoweredInspection(destructure_source, .{ .specialization_strategy = .boxy }, expectDestructureNames);
+}
+
+fn expectDestructureNames(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLirHarnessError!void {
+    try expectProcNamed(lowered, "greet");
+    try expectProcNamed(lowered, "double");
+}
