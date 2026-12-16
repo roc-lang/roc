@@ -211,6 +211,7 @@ pub fn append(destination: *ast.Program, worker: *const ast.Program, symbol_star
     inline for (body_fields) |field| {
         try @field(destination, field).ensureUnusedCapacity(allocator, @field(worker, field).len());
     }
+    try destination.row_join_edges.ensureUnusedCapacity(allocator, worker.row_join_edges.items.len);
 
     // From this point onward no allocation, source borrowing, or failure occurs.
     inline for (body_fields) |field| {
@@ -221,6 +222,8 @@ pub fn append(destination: *ast.Program, worker: *const ast.Program, symbol_star
         }
     }
     for (literals.items) |literal| destination.string_literals.appendAssumeCapacity(literal);
+    // A join edge names Monotypes, which a shard shares with its source.
+    destination.row_join_edges.appendSliceAssumeCapacity(worker.row_join_edges.items);
     destination.setFn(prefix.source_fn, patch);
     assertMetadataAligned(destination);
 }
