@@ -825,42 +825,40 @@ fn flagLoop(exit_reads: enum { steps, done, tuple_steps, tuple_done, carried_ste
                     .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .bool } },
                     .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
                 } }, .test_fixture)
-            else
-                struct_first: {
-                    // `Bool.False` as a tuple field.
-                    const false_first = try local(&store, .bool);
-                    const build = try store.addCFStmt(.{ .assign_struct = .{
-                        .target = alias,
-                        .fields = try store.addLocalSpan(&.{ false_first, done }),
-                        .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
-                    } }, .test_fixture);
-                    break :struct_first try store.addCFStmt(.{ .assign_literal = .{
-                        .target = false_first,
-                        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .bool } },
-                        .next = build,
-                    } }, .test_fixture);
-                };
+            else struct_first: {
+                // `Bool.False` as a tuple field.
+                const false_first = try local(&store, .bool);
+                const build = try store.addCFStmt(.{ .assign_struct = .{
+                    .target = alias,
+                    .fields = try store.addLocalSpan(&.{ false_first, done }),
+                    .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
+                } }, .test_fixture);
+                break :struct_first try store.addCFStmt(.{ .assign_literal = .{
+                    .target = false_first,
+                    .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .bool } },
+                    .next = build,
+                } }, .test_fixture);
+            };
             const default_arm = if (exit_reads == .branch_alias_done)
                 try store.addCFStmt(.{ .assign_ref = .{
                     .target = alias,
                     .op = .local(done),
                     .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
                 } }, .test_fixture)
-            else
-                struct_default: {
-                    // `Bool.False` as a tuple field.
-                    const false_default = try local(&store, .bool);
-                    const build = try store.addCFStmt(.{ .assign_struct = .{
-                        .target = alias,
-                        .fields = try store.addLocalSpan(&.{ done, false_default }),
-                        .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
-                    } }, .test_fixture);
-                    break :struct_default try store.addCFStmt(.{ .assign_literal = .{
-                        .target = false_default,
-                        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .bool } },
-                        .next = build,
-                    } }, .test_fixture);
-                };
+            else struct_default: {
+                // `Bool.False` as a tuple field.
+                const false_default = try local(&store, .bool);
+                const build = try store.addCFStmt(.{ .assign_struct = .{
+                    .target = alias,
+                    .fields = try store.addLocalSpan(&.{ done, false_default }),
+                    .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
+                } }, .test_fixture);
+                break :struct_default try store.addCFStmt(.{ .assign_literal = .{
+                    .target = false_default,
+                    .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .bool } },
+                    .next = build,
+                } }, .test_fixture);
+            };
             const choose = try store.addCFStmt(.{ .switch_stmt = .{
                 .cond = state,
                 .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = first_arm }}),
