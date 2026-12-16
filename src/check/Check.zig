@@ -905,6 +905,9 @@ speculation_counts: SpeculationCounts = @splat(@splat(0)),
 literal_rule_counts: [2]u32 = @splat(0),
 /// Scratch for `literalTypingRuleCovers`: the literal parts still to match.
 literal_rule_pairs: std.ArrayListUnmanaged(LiteralRulePair) = .empty,
+/// Scratch for `copyExpectedShape`: the closed tag rows' extensions the copy
+/// opened, registered with the copy's other fresh variables.
+expected_shape_opened_exts: std.ArrayListUnmanaged(Instantiator.OpenedClosedExt) = .empty,
 /// Scratch for `widenedReachCopy`: one row's tags, gathered along its
 /// extension chain.
 widened_use_tags: std.ArrayListUnmanaged(types_mod.Tag) = .empty,
@@ -1860,6 +1863,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .speculation_counts = .scratch,
     .literal_rule_counts = .scratch,
     .literal_rule_pairs = .scratch,
+    .expected_shape_opened_exts = .scratch,
     .widened_use_tags = .scratch,
     .widened_kept_tail_rows = .scratch,
     .occurs_scratch = .scratch,
@@ -32427,6 +32431,7 @@ fn unifyMatchAltPatternBindings(
 /// An instantiator that copies expected structure into `env` through `var_map`
 /// (see `copyExpectedShape`).
 fn expectedShapeCopier(self: *Self, env: *Env) Instantiator {
+    self.expected_shape_opened_exts.clearRetainingCapacity();
     return .{
         .store = self.types,
         .idents = self.cir.getIdentStoreConst(),
@@ -32436,6 +32441,7 @@ fn expectedShapeCopier(self: *Self, env: *Env) Instantiator {
         .rank_behavior = .ignore_rank,
         .purpose = .expected_shape,
         .preserve_annotation_tag_ext = true,
+        .opened_closed_exts = &self.expected_shape_opened_exts,
     };
 }
 
@@ -32466,6 +32472,11 @@ fn registerExpectedShapeVars(self: *Self, fresh_start: u64, env: *Env) Allocator
         try env.var_pool.addVarToRank(fresh_var, rank);
         self.var_regions.setOrigin(copies, fresh_var, entry.key_ptr.*);
     }
+    for (self.expected_shape_opened_exts.items) |opened| {
+        try env.var_pool.addVarToRank(opened.fresh, self.types.resolveVar(opened.fresh).desc.rank);
+        self.var_regions.setOrigin(copies, opened.fresh, opened.closed);
+    }
+    self.expected_shape_opened_exts.clearRetainingCapacity();
 }
 
 /// Borrow an update field from the checked row. Anonymous rows need no copy;

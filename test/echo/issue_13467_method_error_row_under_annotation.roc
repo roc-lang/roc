@@ -1,6 +1,7 @@
-# An unannotated function propagates a method call's error with `?`, and also
-# returns a tag the method can fail with. An annotated local value then reads
-# its result, and the method's own error row resolves only afterwards.
+# An unannotated function propagates a method call's or a callback's error
+# with `?`, and also returns a tag that error row can hold. An annotated local
+# value or a closed annotated parameter then reads its result, and the method's
+# or callback's own error row resolves only afterwards.
 Source := { n : U64 }.{
 	read : Source -> Try(U64, [Bad, Interrupted])
 	read = |s| if s.n == 0 Err(Interrupted) else if s.n == 7 Err(Bad) else Ok(s.n)
@@ -41,9 +42,26 @@ either = |flag, source| {
 	describe(ran)
 }
 
+closed_arg : Source -> Str
+closed_arg = |source| describe(run(source))
+
+run_cb = |f| {
+	m = f({})?
+	match check(m) {
+		Ok(k) => Ok(k)
+		Err(Bad) => Err(Bad)
+		Err(Closed) => Err(Serve)
+	}
+}
+
+closed_cb : U64 -> Str
+closed_cb = |n| describe(run_cb(|{}| Source.{ n }.read()))
+
 main! = |_args| {
 	echo!(Str.join_with([0, 1, 5, 6, 7].map(|n| direct(Source.{ n })), " "))
 	echo!(Str.join_with([0, 2, 5, 6, 7].map(|n| either(Bool.False, Source.{ n })), " "))
 	echo!(Str.join_with([0, 3, 5, 7].map(|n| either(Bool.True, Source.{ n })), " "))
+	echo!(Str.join_with([0, 1, 5, 6, 7].map(|n| closed_arg(Source.{ n })), " "))
+	echo!(Str.join_with([0, 4, 5, 6, 7].map(closed_cb), " "))
 	Ok({})
 }

@@ -13146,7 +13146,17 @@ use. `copyExpectedShape` preserves the expected type's structural equalities
 and field kinds in fresh cells, flexes rigid leaves, and omits static-dispatch
 constraints and off-root scheme requirements. Every omitted requirement remains
 on its source type and is enforced by the ordinary enclosing relation and the
-actual stored-value instantiation. Shape copies never enter literal, dispatch,
+actual stored-value instantiation. A closed tag row is copied with a fresh
+extension, as an annotation's bounded row already is: the copy guides the
+tags a construction lists, and whether the row is closed is the enclosing
+relation's to check. A row the copy meets can end in a residual tail that a
+later relation resolves to tags the row's heads list again (Try Return-Row
+Composition, Row Union Normalization), so a closed copy would split the
+expected tags between heads and tail before that tail is known:
+`describe(run(source))`, with `describe` taking `Try(U64, [Bad, Interrupted,
+Serve])` and an unannotated `run` whose `?` forwards a method's `[Bad,
+Interrupted]` into `[Bad, Serve, ..e]`, would fix `e` as `[Interrupted]`
+before `run`'s argument determines the method. Shape copies never enter literal, dispatch,
 ambiguity, or evidence worklists. The copy and its projected relation belong to
 one probe, so a rejected aggregate relation retains neither the copy nor any
 partial unification. Rejection is diagnosed by the owning full-shape relation.
