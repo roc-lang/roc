@@ -26152,6 +26152,8 @@ pub fn pairCheckedPlatform(
 
     // Classify forwarding once, against the bound platform bodies.
     result.callable_eval_templates = try copyPairingColumns(CallableEvalTemplateTable, platform.callable_eval_templates, session);
+    var pairing_views = try DependencyViewIndex.init(allocator, &.{}, available_artifacts, &relations);
+    defer pairing_views.deinit(allocator);
     publishCallableEvalForwarding(
         &result.callable_eval_templates,
         &result.bodies(),
@@ -26159,9 +26161,7 @@ pub fn pairCheckedPlatform(
         &result.compile_time_roots,
         result.key,
         &result.top_level_procedure_bindings,
-        &.{},
-        available_artifacts,
-        &relations,
+        &pairing_views,
     );
 
     // A requirement lookup whose binding the app rejected produces no value,
@@ -26192,9 +26192,7 @@ pub fn pairCheckedPlatform(
                 result.key,
                 &result.top_level_procedure_bindings,
                 &result.callable_eval_templates,
-                &.{},
-                available_artifacts,
-                &relations,
+                &pairing_views,
             );
             const index = std.sort.lowerBound(CallDirectTarget, direct_targets.items, call_expr, struct {
                 fn order(key: CIR.Expr.Idx, entry: CallDirectTarget) std.math.Order {
@@ -35678,7 +35676,7 @@ pub const CheckedModuleArtifact = struct {
             // POD inline `key`/`source_hash`/`module_identity` contribute 0. Fixed at
             // compile time, independent of stored data size. Bodies are the module's
             // CIR, so no body column contributes a pointer.
-            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 241);
+            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 242);
         }
 
         /// Every field but the inline POD `key`, `source_hash`, and
@@ -39726,9 +39724,7 @@ pub fn publishFromTypedModule(
         &compile_time_roots,
         artifact_key,
         &top_level_procedure_bindings,
-        inputs.imports,
-        inputs.available_artifacts,
-        inputs.relation_artifacts,
+        &dependency_views,
     );
     try publishRetiredExprs(
         allocator,
@@ -39739,9 +39735,7 @@ pub fn publishFromTypedModule(
         &top_level_procedure_bindings,
         &callable_eval_templates,
         &compile_time_roots,
-        inputs.imports,
-        inputs.available_artifacts,
-        inputs.relation_artifacts,
+        &dependency_views,
     );
 
     var method_binding_targets = MethodBindingTargets{
