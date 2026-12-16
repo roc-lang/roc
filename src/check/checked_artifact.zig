@@ -22633,6 +22633,25 @@ fn literalRequirementTypeIdentity(
 /// Whether the scheme `key` names (a template's own, or a generalized local
 /// scope's) or one enclosing it quantifies the variable whose identity origin
 /// is `origin`.
+/// Whether `template` is the entry wrapper of the constant root of a
+/// valueless binding (`hoist_roots.Body.valueless_binding`), whose pattern
+/// `valueless_bindings` holds.
+fn entryWrapperOfValuelessBinding(
+    template: CheckedProcedureTemplate,
+    wrappers: *const EntryWrapperTable,
+    roots: *const CompileTimeRootTable,
+    valueless_bindings: *const collections.DenseMapUnmanaged(CIR.Pattern.Idx, void),
+) bool {
+    const wrapper_id = switch (template.body) {
+        .entry_wrapper => |id| id,
+        .checked_body, .intrinsic_wrapper, .unimplemented => return false,
+    };
+    const root = roots.root(wrappers.get(wrapper_id).root);
+    if (root.kind != .constant) return false;
+    const pattern = root.pattern.get() orelse return false;
+    return valueless_bindings.contains(pattern);
+}
+
 fn literalRequirementVariableIsBound(
     store: *const CheckedTypeStore,
     templates: *const CheckedProcedureTemplateTable,
@@ -23584,6 +23603,14 @@ fn publishLiteralArgumentRoots(
         if (!sealed and template.body != .entry_wrapper) {
             checkedArtifactInvariant("template {d} of {d} ({s}) was published after the dispatch scopes were sealed over {d} templates and is not a literal conversion root's entry wrapper", .{ template_index, templates.templates.items().len, @tagName(template.body), sealed_template_count });
         }
+        // A valueless binding's own constant root is never requested, so its
+        // entry wrapper's body is never lowered: its right-hand side's one
+        // evaluation is its valueless-binding root, whose wrapper holds the
+        // right-hand side's edges at that root's closed instance. The
+        // constant's wrapper quantifies the right-hand side's variables, so
+        // holding the same edges would forward their literal arguments to a
+        // scheme no caller instantiates.
+        if (entryWrapperOfValuelessBinding(template, wrappers, roots, &valueless_bindings)) continue;
         const plan_start = template.static_dispatch_plans.start;
         for (plans.template_refs.items()[plan_start..][0..template.static_dispatch_plans.len], 0..) |plan_id, i| {
             const plan = plans.plans.items()[@backingInt(plan_id)];
