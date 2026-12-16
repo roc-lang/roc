@@ -77480,8 +77480,6 @@ test "issue 12616 recursive completion and inhabitation survive interleaving and
     produced_items[1] = try graph.newNode(.{ .list = scalar });
     const other_a = try graph.newNode(.{ .box = scalar });
     const other_b = try graph.newNode(.{ .box = scalar });
-    const live_before = allocations.allocated_bytes - allocations.freed_bytes;
-    const allocations_before = allocations.allocations;
     const memos = try fixture.ctx.ensureMemos();
     try std.testing.expectEqual(.mismatch, try fixture.ctx.requestCompletionRelation(request, produced, &memos.analysis_memo));
     try std.testing.expectEqual(.unchanged, try fixture.ctx.requestCompletionRelation(other_a, other_b, &memos.analysis_memo));
@@ -77489,7 +77487,6 @@ test "issue 12616 recursive completion and inhabitation survive interleaving and
     const bytes = memos.analysis_memo.proofs.retainedPayloadBytes();
     const allocated = allocations.allocations;
     const total_allocated_bytes = allocations.allocated_bytes;
-    std.debug.print("12616 monotype: pairs={d} inhabitation_nodes={d} facts={d} payload_bytes={d} query_owned_bytes={d} query_allocations={d}; 512 A/B repetitions allocate and expand nothing\n", .{ initial.completion_pair_expansions, initial.inhabitation_node_expansions, memos.analysis_memo.proofs.proven.count(), bytes, allocations.allocated_bytes - allocations.freed_bytes - live_before, allocated - allocations_before });
     for (0..512) |_| {
         try std.testing.expect(!try fixture.ctx.resultCompletesRequest(request, produced));
         try std.testing.expect(!try fixture.ctx.resultCompletesRequest(other_a, other_b));
