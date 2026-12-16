@@ -88,6 +88,10 @@ pub const HostJob = struct {
     /// the job ran.
     digests: std.ArrayList([32]u8) = .empty,
     outcome: Outcome = .pending,
+    /// What a Mach-O host's unwind room must hold of the program's tables
+    /// beside the host's own (`PatchLink.unwindNeed`); 0 for any other
+    /// host.
+    unwind_need: u64 = 0,
     hash_ns: u64 = 0,
     lookup_ns: u64 = 0,
     copy_ns: u64 = 0,
@@ -100,6 +104,10 @@ pub const HostJob = struct {
         /// The cached record, mapped, with the host already in the output.
         hit: Hit,
         miss,
+        /// A Mach-O host was cached under the key, but its own unwind
+        /// tables, which take this much of its room, leave too little for
+        /// the program's (`unwind_need`).
+        outgrown: u64,
         /// A host input could not be read; the link reports it.
         unreadable_input: []const u8,
         failed: OutputFile.Error,
@@ -128,7 +136,7 @@ pub const HostJob = struct {
                 link_output.unmapReadOnly(hit.mapping);
                 hit.artifact.deinit();
             },
-            .pending, .hashed, .miss, .unreadable_input, .failed => {},
+            .pending, .hashed, .miss, .outgrown, .unreadable_input, .failed => {},
         }
         self.digests.deinit(self.gpa);
     }
@@ -164,7 +172,7 @@ pub const HostJob = struct {
 
     /// The host's key, from the hashed inputs, the provides' layouts and a
     /// Mach-O host's unwind room class.
-    fn keyFor(self: *HostJob, provides: []const host_prelink.Provide, unwind_class: HostPrelink.UnwindClass) [32]u8 {
+    pub fn keyFor(self: *HostJob, provides: []const host_prelink.Provide, unwind_class: HostPrelink.UnwindClass) [32]u8 {
         return host_prelink.key(.{
             .record_version = switch (self.spec.format) {
                 .elf => host_prelink.format_version,
@@ -188,11 +196,12 @@ pub const HostJob = struct {
 
     /// Look a host whose windows are sized by layouts up once the provides'
     /// layouts are known, after the job ran, with a Mach-O host's unwind
-    /// room class (0 for any other host). The host goes into the output on
-    /// a hit.
-    pub fn lookupWithLayouts(self: *HostJob, provides: []const host_prelink.Provide, unwind_class: HostPrelink.UnwindClass) void {
-        std.debug.assert(self.thread == null and self.outcome == .hashed);
-        std.debug.assert(self.spec.format == .macho or unwind_class == 0);
+    /// room class and what its room must hold of the program's tables (0
+    /// for any other host). The host goes into the output on a hit.
+    pub fn lookupWithLayouts(self: *HostJob, provides: []const host_prelink.Provide, unwind_class: HostPrelink.UnwindClass, unwind_need: u64) void {
+        std.debug.assert(self.thread == null and (self.outcome == .hashed or self.outcome == .outgrown));
+        std.debug.assert(self.spec.format == .macho or (unwind_class == 0 and unwind_need == 0));
+        self.unwind_need = unwind_need;
         self.key = self.keyFor(provides, unwind_class);
         self.lookup();
     }
@@ -239,7 +248,17 @@ pub const HostJob = struct {
         }
         const host_bytes: HostStart = switch (self.spec.format) {
             .elf => .{ .offset = host_prelink.host_offset, .bytes = (host_prelink.View.init(mapping) catch notRecord()).host() },
-            .macho => .{ .offset = 0, .bytes = (HostPrelink.View.init(mapping) catch notRecord()).segments() },
+            .macho => macho: {
+                const view = HostPrelink.View.init(mapping) catch notRecord();
+                if (view.unwindCapacity() < self.unwind_need) {
+                    const host_need = view.hostUnwindNeed();
+                    link_output.unmapReadOnly(mapping);
+                    artifact.deinit();
+                    self.outcome = .{ .outgrown = host_need };
+                    return;
+                }
+                break :macho .{ .offset = 0, .bytes = view.segments() };
+            },
             .coff => .{ .offset = 0, .bytes = (CoffHostPrelink.View.init(mapping) catch notRecord()).sections() },
         };
         self.lookup_ns = elapsed(self.std_io, lookup_started);
@@ -361,18 +380,7 @@ pub fn prelink(ctx: *CliCtx, spec: *const HostSpec, key: [32]u8, manager: ?*Cach
             try linker.link(ctx, elfLinkConfig(spec, &.{object_path}, exe_path, scratch_dir));
             break :elf try readLinkedHost(ctx, exe_path);
         },
-        .macho => macho: {
-            // The room holds the host's own unwind tables, which only a
-            // link of the host tells, and the app part of the class. The
-            // first link, with a room of the app part alone, tells them;
-            // the room does not change them, as it follows the host's code.
-            const app_part = HostPrelink.unwindClassSize(unwind_class);
-            const measured = try linkMachOHost(ctx, spec, provides, app_part, object_path, exe_path, scratch_dir);
-            const room = app_part + try HostPrelink.hostUnwindNeed(measured);
-            if (room == app_part) break :macho measured;
-            ctx.gpa.free(measured);
-            break :macho try linkMachOHost(ctx, spec, provides, room, object_path, exe_path, scratch_dir);
-        },
+        .macho => try linkMachOHost(ctx, spec, provides, HostPrelink.unwindClassSize(unwind_class), object_path, exe_path, scratch_dir),
         .coff => coff: {
             const object = try CoffHostPrelink.linkObject(ctx.gpa, arm64, provides, spec.keep);
             defer ctx.gpa.free(object);

@@ -35408,14 +35408,17 @@ the following into the room:
 The section headers of `__eh_frame` and `__unwind_info` then point into the
 room.
 
-The room is sized so every link that uses the host fits in it. It
-holds the host's own tables, which a first link of the host measures; they
-do not depend on the room, which follows the host's code. The second link
-adds an app part of a size class: 64 KiB times a power of 4. The class is
-part of the host's key. A link chooses it from an upper bound over the
-program's unit images and the support image: all of their records, and an
-`__unwind_info` entry for each of their FDEs. So a cached host serves every
-program whose bound falls in its class.
+The room's size is a class: 64 KiB times a power of 4. The class is part of
+the host's key. The room holds the host's own tables and the program's. A
+link bounds the program's tables over its unit images and the support
+image: all of their records, and an `__unwind_info` entry for each of their
+FDEs. It starts from the smallest class that holds that bound. The host's
+tables are known only once the host is linked, and they do not depend on
+the room, which follows the host's code. So the host record stores how much
+of the room they take. When they leave too little for the program's bound,
+the link moves to the class that holds both, whether the host came from the
+cache or from a fresh link. A host links once unless its own tables do not
+fit beside the program's in the first class.
 
 A Mach-O object stores an FDE's address and length as 8-byte fields. The
 linker reads a 4-byte address that carries no relocation as unsigned. An

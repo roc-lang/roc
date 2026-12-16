@@ -12365,6 +12365,30 @@ const FastDevLink = struct {
         return out;
     }
 
+    /// Link the platform's host into a record whose unwind room is of
+    /// `unwind_class`, reporting a failure. The caller owns the record.
+    fn prelinkHost(
+        self: *FastDevLink,
+        ctx: *CliCtx,
+        reporter: *progress.Reporter,
+        scratch_dir: []const u8,
+        provides: []const host_prelink.Provide,
+        unwind_class: macho_host_prelink.UnwindClass,
+        target_name: []const u8,
+    ) CliMainError![]align(16) u8 {
+        return fast_dev_link.prelink(ctx, &self.spec, self.job.key, self.job.manager, scratch_dir, provides, unwind_class) catch |err| {
+            reporter.fail();
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols => |link_err| failLink(ctx, link_err, target_name),
+                error.UnexpectedHostLayout, error.HostTooLarge, error.ReadFailed => |host_err| failed: {
+                    std.log.err("Preparing the platform's host for a dev build failed: {s}", .{@errorName(host_err)});
+                    break :failed failLink(ctx, error.LinkFailed, target_name);
+                },
+            };
+        };
+    }
+
     fn deinit(self: *FastDevLink, gpa: Allocator) void {
         self.job.deinit();
         if (!self.published) self.output.discard();
@@ -12405,24 +12429,39 @@ const FastDevLink = struct {
         // A Mach-O or COFF host's key covers the provides' kinds and layout
         // sizes, which the images tell; its lookup waits for them.
         // A Mach-O host's key also covers the class of its unwind room,
-        // which holds the program's unwind tables.
+        // which holds the host's unwind tables and the program's. The class
+        // starts as the smallest that holds the program's; a host whose own
+        // tables leave too little of that names the class that holds both.
         var provides: []const host_prelink.Provide = &.{};
+        var unwind_need: u64 = 0;
         var unwind_class: macho_host_prelink.UnwindClass = 0;
         if (self.spec.format == .macho) {
             const views = try ctx.arena.alloc(backend.dev.UnitImage.View, units.len + 1);
             views[0] = support_view;
             for (units, views[1..]) |unit, *view| view.* = unit.view;
-            unwind_class = macho_host_prelink.unwindClass(macho_patch_link.unwindNeed(views)) orelse {
+            unwind_need = macho_patch_link.unwindNeed(views);
+            unwind_class = macho_host_prelink.unwindClass(unwind_need) orelse {
                 reporter.fail();
                 return ctx.fail(.{ .dev_program_too_large = .{ .target = target_name } });
             };
         }
         if (self.spec.format == .macho or self.spec.format == .coff or self.spec.shared or self.spec.pie) {
             provides = try self.provideLayouts(ctx, support_view, units);
-            if (self.job.outcome == .hashed) self.job.lookupWithLayouts(provides, unwind_class);
+            if (self.job.outcome == .hashed) {
+                self.job.lookupWithLayouts(provides, unwind_class, unwind_need);
+                while (self.job.outcome == .outgrown) {
+                    // Each class holds more than the last, which held less
+                    // than the host's tables and the program's.
+                    unwind_class = macho_host_prelink.unwindClass(unwind_need + self.job.outcome.outgrown) orelse {
+                        reporter.fail();
+                        return ctx.fail(.{ .dev_program_too_large = .{ .target = target_name } });
+                    };
+                    self.job.lookupWithLayouts(provides, unwind_class, unwind_need);
+                }
+            }
         }
         const record_bytes: []align(16) const u8 = switch (self.job.outcome) {
-            .pending, .hashed => unreachable, // waiting joined the job, which always records an outcome, and a lookup by layouts followed
+            .pending, .hashed, .outgrown => unreachable, // waiting joined the job, which always records an outcome, and the lookups by layouts went on until a host that holds the program's tables or none
             .unreadable_input => |path| {
                 reporter.fail();
                 std.log.err("Reading the platform link input {s} failed", .{path});
@@ -12438,18 +12477,26 @@ const FastDevLink = struct {
             .hit => |hit| hit.mapping,
             .miss => miss: {
                 const started = std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
-                const record = fast_dev_link.prelink(ctx, &self.spec, self.job.key, self.job.manager, scratch_dir, provides, unwind_class) catch |err| {
-                    reporter.fail();
-                    return switch (err) {
-                        error.OutOfMemory => error.OutOfMemory,
-                        error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols => |link_err| failLink(ctx, link_err, target_name),
-                        error.UnexpectedHostLayout, error.HostTooLarge, error.ReadFailed => |host_err| failed: {
-                            std.log.err("Preparing the platform's host for a dev build failed: {s}", .{@errorName(host_err)});
-                            break :failed failLink(ctx, error.LinkFailed, target_name);
-                        },
-                    };
-                };
+                var record = try self.prelinkHost(ctx, reporter, scratch_dir, provides, unwind_class, target_name);
                 owned_record = record;
+                if (self.spec.format == .macho) {
+                    const view = macho_host_prelink.View.init(record) catch base.invariant("roc build invariant violated: a host record this build made does not read", .{});
+                    if (view.unwindCapacity() < unwind_need) {
+                        // The host's own unwind tables leave its room too
+                        // little for the program's; the class that holds
+                        // both does, as every link of the host makes the
+                        // same tables.
+                        unwind_class = macho_host_prelink.unwindClass(unwind_need + view.hostUnwindNeed()) orelse {
+                            reporter.fail();
+                            return ctx.fail(.{ .dev_program_too_large = .{ .target = target_name } });
+                        };
+                        self.job.key = self.job.keyFor(provides, unwind_class);
+                        owned_record = null;
+                        ctx.gpa.free(record);
+                        record = try self.prelinkHost(ctx, reporter, scratch_dir, provides, unwind_class, target_name);
+                        owned_record = record;
+                    }
+                }
                 const host_start: []const u8 = switch (self.spec.format) {
                     .elf => (host_prelink.View.init(record) catch base.invariant("roc build invariant violated: a host record this build made does not read", .{})).host(),
                     .macho => (macho_host_prelink.View.init(record) catch base.invariant("roc build invariant violated: a host record this build made does not read", .{})).segments(),

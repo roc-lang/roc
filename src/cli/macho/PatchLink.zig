@@ -276,9 +276,8 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     const unwind_info_offset = std.mem.alignForward(u64, eh_frame_size, 4);
     const unwind_info_size = UnwindInfo.size(host_unwind, app_fdes);
     const room_used = unwind_info_offset + unwind_info_size;
-    // The host's key named the class of `unwindNeed` of these images, and
-    // the prelink sized the room to hold it and the host's own tables
-    // (`HostPrelink.hostUnwindNeed`).
+    // The host's key named a class whose room holds `unwindNeed` of these
+    // images beside the host's own tables (`HostPrelink.View.unwindCapacity`).
     std.debug.assert(room_used <= room.size);
 
     // Import addresses and dylib bindings, now that every image has its

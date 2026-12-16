@@ -65,27 +65,28 @@ const unwind_anchor_section = "__roc_unw_anchor";
 const unwind_anchor_size = 4;
 const compact_unwind_entry_size = 32;
 
-/// The unwind room holds the host's own tables (`hostUnwindNeed`) and an
-/// app part of a size class: 64 KiB times a power of 4. A host's key names
-/// its class, the smallest whose app part holds what the program's images
-/// can need (`PatchLink.unwindNeed`), so one host serves every program up
-/// to four times the size of the smallest that needs its class.
+/// The unwind room's size is a class: 64 KiB times a power of 4. The room
+/// holds the host's own tables (`hostUnwindNeed`), and what they leave
+/// (`View.unwindCapacity`) holds the program's. A host's key names its
+/// class: the smallest whose room holds what the program's images can need
+/// (`PatchLink.unwindNeed`) beside the host's tables, so one link of the
+/// host serves every program whose need is within what its tables leave.
 pub const UnwindClass = u4;
-/// The largest class, whose 4 GiB app part is as far as a Mach-O section's
+/// The largest class, whose 4 GiB room is as far as a Mach-O section's
 /// 32-bit file offset reaches.
 pub const max_unwind_class: UnwindClass = 8;
 
-/// The app part of the room of `class`.
+/// The size of the room of `class`.
 pub fn unwindClassSize(class: UnwindClass) u64 {
     std.debug.assert(class <= max_unwind_class);
     return @as(u64, 64 << 10) << (2 * @as(u6, class));
 }
 
-/// The smallest class whose app part holds `app_need` bytes, or null when
-/// none does.
-pub fn unwindClass(app_need: u64) ?UnwindClass {
+/// The smallest class whose room holds `need` bytes, or null when none
+/// does.
+pub fn unwindClass(need: u64) ?UnwindClass {
     var class: UnwindClass = 0;
-    while (unwindClassSize(class) < app_need) {
+    while (unwindClassSize(class) < need) {
         if (class == max_unwind_class) return null;
         class += 1;
     }
@@ -364,7 +365,7 @@ const macho_platform_macos: u32 = 1;
 const macos_11: u32 = 0x000b_0000;
 
 /// The record format; bumped whenever `finish`'s output changes.
-pub const format_version: u32 = 3;
+pub const format_version: u32 = 4;
 const magic = "RHSM".*;
 
 /// One symbol the app region may import, as the host provides it.
@@ -424,6 +425,10 @@ const Trailer = extern struct {
     /// The host's `__eh_frame` records, moved to the unwind room's start.
     eh_records_offset: u64,
     eh_records_size: u64,
+    /// The unwind room, and how much of it the host's own tables take
+    /// (`hostUnwindNeed`), which can be more than the room.
+    unwind_room_size: u64,
+    host_unwind_need: u64,
     total_size: u64,
     /// BLAKE3 of the host's bytes: what identifies the host in a link's
     /// build id, whatever compiler or key produced it.
@@ -440,8 +445,8 @@ pub const FinishError = Allocator.Error || error{
 };
 
 /// Make the host executable LLD linked from `linkObject(provides, keep)` and
-/// the platform's inputs into a host record, whose unwind room must hold
-/// the host's tables and the app part of `unwind_class`.
+/// the platform's inputs into a host record, whose unwind room is the size
+/// of `unwind_class`.
 pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, keep: []const []const u8, unwind_class: UnwindClass) FinishError![]align(16) u8 {
     var parsed: Executable.Parsed = undefined;
     const image = parsed.parse(exe) catch return error.UnexpectedHostLayout;
@@ -509,9 +514,11 @@ pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, 
     // The unwind tables a patch link rebuilds in the unwind room: the
     // host's `__eh_frame` records move to the room's start, which they must
     // reach. Every link of the host moves them to the same place, so the
-    // record holds them moved.
+    // record holds them moved, and what of the room they and the host's
+    // part of `__unwind_info` leave.
     const tables = image.unwindTables() orelse return error.UnexpectedHostLayout;
-    if (tables.room.size < unwindClassSize(unwind_class) + try hostUnwindNeed(exe)) return error.UnexpectedHostLayout;
+    if (tables.room.size != unwindClassSize(unwind_class)) return error.UnexpectedHostLayout;
+    const host_unwind_need = try hostUnwindNeed(exe);
     const moved_records: []u8 = if (tables.eh_frame) |section| moved: {
         const bytes = exe[section.offset..][0..@intCast(section.size)];
         const moved = try allocator.dupe(u8, bytes[0 .. eh_frame_link.recordsEnd(bytes) orelse return error.UnexpectedHostLayout]);
@@ -625,6 +632,8 @@ pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, 
         .page_hashes_offset = page_hashes_offset,
         .eh_records_offset = eh_records_offset,
         .eh_records_size = moved_records.len,
+        .unwind_room_size = tables.room.size,
+        .host_unwind_need = host_unwind_need,
         .total_size = total,
         .host_digest = host_digest,
     };
@@ -706,6 +715,15 @@ pub const View = struct {
     /// room, where every link puts them.
     pub fn ehRecords(self: View) []const u8 {
         return self.bytes[@intCast(self.trailer.eh_records_offset)..][0..@intCast(self.trailer.eh_records_size)];
+    }
+    /// How much of the unwind room the host's own tables take.
+    pub fn hostUnwindNeed(self: View) u64 {
+        return self.trailer.host_unwind_need;
+    }
+    /// How much of the unwind room the host's own tables leave for the
+    /// program's (`PatchLink.unwindNeed`).
+    pub fn unwindCapacity(self: View) u64 {
+        return self.trailer.unwind_room_size -| self.trailer.host_unwind_need;
     }
     /// The SHA-256 of each page (`pageSize`) of `segments()`.
     pub fn pageHashes(self: View) []const [32]u8 {
