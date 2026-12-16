@@ -349,6 +349,11 @@ pub const ProgramModule = struct {
     problem_store: ?*check.problem.Store,
 };
 
+/// Module identities `ModuleOwners.init` examines, counted in tests only.
+threadlocal var test_owner_probes: usize = 0;
+/// Roots `ModuleEvaluations.init` examines, counted in tests only.
+threadlocal var test_evaluation_root_visits: usize = 0;
+
 /// Resolution from one lowered program's dense checked-module ids to the
 /// modules this finalization owns.
 ///
@@ -407,18 +412,31 @@ const ModuleOwners = struct {
         errdefer positions.deinit(allocator);
         var next_alias = try ModulePositionColumn.initFilled(allocator, modules.len);
         errdefer next_alias.deinit(allocator);
-        for (lowering_modules, 0..) |key, lowering_index| {
-            var previous: ?usize = null;
-            for (modules, 0..) |entry, index| {
-                if (!entry.module.key.digest().eql(key)) continue;
-                const module_position: ModulePosition = @fromBackingInt(@as(u32, @intCast(index)));
-                if (previous) |prior| {
-                    next_alias.set(prior, module_position);
-                } else {
-                    positions.set(lowering_index, module_position);
-                }
-                previous = index;
+        // The artifacts of each identity the lowering names, chained in
+        // module order.
+        const Chain = struct { first: ?u32 = null, last: ?u32 = null };
+        var chains = std.AutoHashMapUnmanaged([32]u8, Chain).empty;
+        defer chains.deinit(allocator);
+        try chains.ensureTotalCapacity(allocator, @intCast(lowering_modules.len));
+        for (lowering_modules) |key| {
+            if (builtin.is_test) test_owner_probes += 1;
+            const entry = chains.getOrPutAssumeCapacity(key.bytes);
+            if (!entry.found_existing) entry.value_ptr.* = .{};
+        }
+        for (modules, 0..) |entry, index| {
+            if (builtin.is_test) test_owner_probes += 1;
+            const chain = chains.getPtr(entry.module.key.digest().bytes) orelse continue;
+            if (chain.last) |prior| {
+                next_alias.set(prior, @fromBackingInt(@as(u32, @intCast(index))));
+            } else {
+                chain.first = @intCast(index);
             }
+            chain.last = @intCast(index);
+        }
+        for (lowering_modules, 0..) |key, lowering_index| {
+            if (builtin.is_test) test_owner_probes += 1;
+            const first = chains.get(key.bytes).?.first orelse continue;
+            positions.set(lowering_index, @fromBackingInt(first));
         }
         return .{ .modules = modules, .positions = positions, .next_alias = next_alias, .lowering_modules = lowering_modules };
     }
@@ -2910,16 +2928,34 @@ const ModuleEvaluations = struct {
         defer members.deinit(allocator);
         var reads = std.ArrayList(u32).empty;
         defer reads.deinit(allocator);
+        // Whether the evaluation being built already reads each other one.
+        // Only its `reads` are set, and they are cleared after it.
         const read = try allocator.alloc(bool, count);
         defer allocator.free(read);
+        @memset(read, false);
+        // The roots grouped by evaluation, ascending within each: those of
+        // evaluation `e` are `by_evaluation[starts[e]..starts[e + 1]]`.
+        const starts = try allocator.alloc(u32, count + 1);
+        defer allocator.free(starts);
+        @memset(starts, 0);
+        for (roots) |root| starts[@backingInt(of_module.get(root.module).?) + 1] += 1;
+        for (1..starts.len) |position| starts[position] += starts[position - 1];
+        const by_evaluation = try allocator.alloc(u32, roots.len);
+        defer allocator.free(by_evaluation);
+        const next = try allocator.dupe(u32, starts[0..count]);
+        defer allocator.free(next);
+        for (roots, 0..) |root, ordinal| {
+            const position = @backingInt(of_module.get(root.module).?);
+            by_evaluation[next[position]] = @intCast(ordinal);
+            next[position] += 1;
+        }
         for (modules, 0..) |_, module_index| {
             const position: u32 = @backingInt(of_module.get(module_index) orelse continue);
             members.clearRetainingCapacity();
             reads.clearRetainingCapacity();
-            @memset(read, false);
-            for (roots, 0..) |root, ordinal| {
-                if (root.module != module_index) continue;
-                try members.append(allocator, @intCast(ordinal));
+            for (by_evaluation[starts[position]..starts[position + 1]]) |ordinal| {
+                if (builtin.is_test) test_evaluation_root_visits += 1;
+                try members.append(allocator, ordinal);
                 // Every module waits for its immediate producers, which
                 // themselves wait for theirs before they can complete.
                 for (graph.deps[ordinal]) |edge| {
@@ -2938,6 +2974,7 @@ const ModuleEvaluations = struct {
                 .reads = try allocator.dupe(u32, reads.items),
             };
             modules_initialized = module_index + 1;
+            for (reads.items) |other| read[other] = false;
         }
         return .{ .allocator = allocator, .items = items, .of_module = of_module, .remaining = count };
     }
@@ -4375,19 +4412,40 @@ fn Evaluation(comptime ProgramPtr: type) type {
             defer root_ids.deinit(allocator);
             var plans = std.ArrayList(LirProgram.ConstRootPlan).empty;
             defer plans.deinit(allocator);
-            for (0..self.modules.len) |module_index| {
+            // The batch's checked roots by module, each module's in batch
+            // order, and the modules in ascending order.
+            const BatchRoot = struct {
+                module: usize,
+                position: usize,
+                ordinal: usize,
+
+                fn lessThan(_: void, a: @This(), b: @This()) bool {
+                    return if (a.module != b.module) a.module < b.module else a.position < b.position;
+                }
+            };
+            var batch_roots = std.ArrayList(BatchRoot).empty;
+            defer batch_roots.deinit(allocator);
+            for (producers, 0..) |ordinal, position| {
+                if (ordinal >= self.roots.len) continue;
+                try batch_roots.append(allocator, .{ .module = self.roots[ordinal].module, .position = position, .ordinal = ordinal });
+            }
+            std.sort.pdq(BatchRoot, batch_roots.items, {}, BatchRoot.lessThan);
+            var run_start: usize = 0;
+            while (run_start < batch_roots.items.len) {
+                const module_index = batch_roots.items[run_start].module;
+                var run_end = run_start;
+                while (run_end < batch_roots.items.len and batch_roots.items[run_end].module == module_index) : (run_end += 1) {}
                 requests.clearRetainingCapacity();
                 root_ids.clearRetainingCapacity();
                 plans.clearRetainingCapacity();
-                for (producers) |ordinal| {
-                    if (ordinal >= self.roots.len) continue;
-                    if (self.roots[ordinal].module != module_index) continue;
+                for (batch_roots.items[run_start..run_end]) |batch_root| {
+                    const ordinal = batch_root.ordinal;
                     try requests.append(allocator, self.published.by_module[module_index][self.roots[ordinal].request]);
                     try root_ids.append(allocator, self.rootId(ordinal));
                     try plans.append(allocator, self.rootPlan(ordinal));
                 }
-                if (requests.items.len == 0) continue;
                 try self.evaluateModuleRoots(module_index, requests.items, root_ids.items, plans.items);
+                run_start = run_end;
             }
             for (producers) |ordinal| {
                 if (ordinal < self.roots.len) continue;
@@ -8590,6 +8648,70 @@ test "module owners resolve a lowered program's module ids to their finalized mo
     try std.testing.expectEqual(@as(?u32, 2), owners.nextAlias(0));
     try std.testing.expectEqual(@as(?u32, null), owners.nextAlias(1));
     try std.testing.expectEqual(@as(?u32, null), owners.nextAlias(2));
+}
+
+/// Module identities `ModuleOwners.init` examines for `count` modules that a
+/// lowering carries and this finalization completes.
+fn ownerProbes(count: usize) (Allocator.Error || error{TestExpectedEqual})!usize {
+    const allocator = std.testing.allocator;
+    const keys = try allocator.alloc(checked.ModuleId, count);
+    defer allocator.free(keys);
+    const artifacts = try allocator.alloc(checked.CheckedModuleArtifact, count);
+    defer allocator.free(artifacts);
+    const modules = try allocator.alloc(ProgramModule, count);
+    defer allocator.free(modules);
+    for (keys, artifacts, modules, 0..) |*key, *artifact, *module, index| {
+        key.* = .{};
+        std.mem.writeInt(u32, key.bytes[0..4], @intCast(index + 1), .little);
+        // Only `key` is read, so the rest of each artifact stays out of this test.
+        artifact.key = .{ .bytes = key.bytes };
+        module.* = .{ .module = artifact, .problem_store = null };
+    }
+    std.mem.reverse(ProgramModule, modules);
+    test_owner_probes = 0;
+    var owners = try ModuleOwners.init(allocator, keys, modules);
+    defer owners.deinit(allocator);
+    for (0..count) |index| {
+        try std.testing.expectEqual(@as(?u32, @intCast(count - 1 - index)), owners.position(@fromBackingInt(@intCast(index))));
+    }
+    return test_owner_probes;
+}
+
+test "module owners examine each module identity a constant number of times" {
+    const small = try ownerProbes(16);
+    try std.testing.expectEqual(2 * small, try ownerProbes(32));
+    try std.testing.expectEqual(4 * small, try ownerProbes(64));
+}
+
+/// Roots `ModuleEvaluations.init` examines for `count` modules of one root each.
+fn evaluationRootVisits(count: usize) (FinalizeError || error{TestExpectedEqual})!usize {
+    const allocator = std.testing.allocator;
+    const modules = try allocator.alloc(ProgramModule, count);
+    defer allocator.free(modules); // init uses only their positions
+    const roots = try allocator.alloc(checked_root_graph.Root, count);
+    defer allocator.free(roots);
+    const deps = try allocator.alloc([]const checked_root_graph.Read, count);
+    defer allocator.free(deps);
+    for (roots, deps, 0..) |*root, *dep, index| {
+        root.module = @intCast(count - 1 - index);
+        dep.* = &.{};
+    }
+    const graph: checked_root_graph.Graph = .{ .deps = deps };
+    test_evaluation_root_visits = 0;
+    var evaluations = try ModuleEvaluations.init(allocator, modules, roots, &graph);
+    defer evaluations.deinit();
+    try std.testing.expectEqual(count, evaluations.items.len);
+    for (evaluations.items) |item| {
+        try std.testing.expectEqual(@as(usize, 1), item.members.len);
+        try std.testing.expectEqual(item.module, roots[item.members[0]].module);
+    }
+    return test_evaluation_root_visits;
+}
+
+test "module evaluations examine each root a constant number of times" {
+    const small = try evaluationRootVisits(16);
+    try std.testing.expectEqual(2 * small, try evaluationRootVisits(32));
+    try std.testing.expectEqual(4 * small, try evaluationRootVisits(64));
 }
 
 test "compile-time progress elapsed rejects unset and future timestamps" {
