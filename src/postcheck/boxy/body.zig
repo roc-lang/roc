@@ -7331,9 +7331,21 @@ pub const Builder = struct {
         const args = self.edgeArgs(edge);
         if (own >= args.len) invariant("a read of a polymorphic constant has no instance argument");
         switch (args[own]) {
-            .root => |root| switch (self.view.view.compile_time_roots.root(root).payloadFor(.boxy)) {
-                .const_node => |node| return try self.push(.{ .restore = .{ .source = .{ .module = self.module }, .node = node, .ty = ty, .root = root } }),
-                .pending, .unevaluated, .fn_value, .discarded, .expect, .runtime => {},
+            .root => |root| {
+                const instance = self.view.view.compile_time_roots.root(root);
+                // A read whose type keeps a weak variable no use fixed is
+                // open, and reads the instance at the instance's own type,
+                // which the root's sealed variables close.
+                if (instance.boxy_value) |stored| return try self.pushStoredRestore(.{ .module = self.module }, stored, ty, root);
+                switch (instance.payloadFor(.boxy)) {
+                    .const_node => |node| {
+                        if (self.program.store.isClosed(ty)) return try self.push(.{ .restore = .{ .source = .{ .module = self.module }, .node = node, .ty = ty, .root = root } });
+                        const instance_ty = try self.program.converter().convert(self.module, instance.checked_type, .{ .module = self.module, .vars = &.{}, .bound = &.{} });
+                        try self.push(.{ .retag = .{ .from = instance_ty, .to = ty } });
+                        return try self.push(.{ .restore = .{ .source = .{ .module = self.module }, .node = node, .ty = instance_ty, .root = root } });
+                    },
+                    .pending, .unevaluated, .fn_value, .discarded, .expect, .runtime => {},
+                }
             },
             .forwarded => {},
             // An instance whose variables no use fixes is a sealed root.
