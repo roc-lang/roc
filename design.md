@@ -883,7 +883,16 @@ begins a module, the local function is `scaled.f` and the lambda
 procedure, so in its place the field supplies the beginning of the name:
 `<type>.<field>`, the type named relative to its module. The lambda in
 `Pt := { x : U64, f : U64 -> U64 ?? |v| v + 1 }` on a module's first line is
-`Pt.f.lambda@1:36`. Every consumer reads these names; none derives one.
+`Pt.f.lambda@1:36`. A top-level constant is no procedure, but it supplies its
+binder as the beginning of the names inside it, as a function does: the lambda
+a constant `handler = { k = 3; |x| x + k }` evaluates to is `handler.lambda@..`.
+`var` binders and reassignments name their lambdas as declarations do. An
+expression that a compile-time root hoists out of a procedure is reached both
+in that procedure and in the root, and its procedures keep the names the
+procedure gives them. A procedure inside a top-level `expect`, a destructuring
+top-level definition, or a REPL expression has no enclosing name, and its name
+is the part after the dot alone. Every consumer reads these names; none
+derives one.
 
 Both native backends put the name in debug information as the subprogram's
 name, with the procedure's symbol as its linkage name; a procedure with no

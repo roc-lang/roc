@@ -151,3 +151,56 @@ fn expectProcNamed(lowered: *const lir.CheckedPipeline.LoweredProgram, expected:
     }
     return error.TestUnexpectedResult;
 }
+
+/// Constants' lambdas and local functions begin with the constant's name, `var` binders name
+/// their lambdas like declarations do, and a closed list of lambdas inside a
+/// function keeps the function's name whether or not it is hoisted into a
+/// compile-time root of its own.
+const constants_and_vars_source =
+    \\handler = {
+    \\    k = 3
+    \\    |x| x + k
+    \\}
+    \\
+    \\wrap = {
+    \\    double = |n| n * 2
+    \\    |x| double(x) + 1
+    \\}
+    \\
+    \\counted : List(U64) -> U64
+    \\counted = |xs| {
+    \\    var $step = |x| x + 1
+    \\    $step = |x| x + 2
+    \\    n = $step(xs.len())
+    \\    table = [|a| a + 1, |a| a * 2]
+    \\    table.map(|f| f(n)).len()
+    \\}
+    \\
+    \\main! = |args| {
+    \\    n = args.len()
+    \\    echo!((handler(n) + wrap(n) + counted([n])).to_str())
+    \\    Ok({})
+    \\}
+;
+
+const constants_and_vars_names = [_][]const u8{
+    "handler.lambda@10:5",
+    "wrap.double",
+    "wrap.lambda@15:5",
+    "counted.$step",
+    "counted.lambda@23:14",
+    "counted.lambda@23:25",
+    "counted.lambda@24:15",
+};
+
+test "issue 13609: constants and var binders name their lambdas (lss)" {
+    try harness.runLoweredInspection(constants_and_vars_source, .{ .specialization_strategy = .lss }, expectConstantsAndVarsNames);
+}
+
+test "issue 13609: constants and var binders name their lambdas (boxy)" {
+    try harness.runLoweredInspection(constants_and_vars_source, .{ .specialization_strategy = .boxy }, expectConstantsAndVarsNames);
+}
+
+fn expectConstantsAndVarsNames(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLirHarnessError!void {
+    for (constants_and_vars_names) |expected| try expectProcNamed(lowered, expected);
+}
