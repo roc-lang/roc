@@ -131,3 +131,20 @@ test "issue 13467 - a use whose annotation omits a method's tag is rejected besi
 
     try test_env.assertOneTypeError("Type Mismatch");
 }
+
+test "issue 13467 - a closed parameter whose row omits a method's tag rejects the argument" {
+    var test_env = try TestEnv.init("Repro", prelude ++
+        \\describe_narrow : Try(U64, [Bad, Serve]) -> Str
+        \\describe_narrow = |ran|
+        \\    match ran {
+        \\        Ok(v) => v.to_str()
+        \\        Err(_) => "err"
+        \\    }
+        \\
+        \\closed_arg : Source -> Str
+        \\closed_arg = |source| describe_narrow(run(source))
+    );
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeProblemMsgContains("Type Mismatch", "Try(U64, [Bad, Interrupted, Serve])");
+}
