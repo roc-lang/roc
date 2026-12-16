@@ -17424,9 +17424,22 @@ fn hoistedRootIsIntrinsicallyKept(
     root: *hoist_roots.SelectedHoistedRoot,
     concreteness: *HoistedTypeConcreteness,
 ) Allocator.Error!bool {
-    if (root.body == .pattern_validation or root.body == .valueless_binding) {
+    if (root.body == .valueless_binding) {
         root.value_kind = .discarded;
         return true;
+    }
+
+    if (root.body == .pattern_validation) {
+        root.value_kind = .discarded;
+        // A validation root evaluates its right-hand side once, with no
+        // evidence of its own. Inside a function body a type that right-hand
+        // side leaves open belongs to the function, which supplies its
+        // evidence and can give it a different value at each instance, so
+        // only a concrete right-hand side is validated once at compile time
+        // (design.md "Compile-Time Constants and Hoisted Roots"). The
+        // discarded result is never stored, so callable components are fine.
+        if (self.selectedHoistedRootIsTopLevel(root.*)) return true;
+        return try self.hoistedRootTypeIsConcrete(concreteness, .callable_binding, ModuleEnv.varFrom(root.expr));
     }
 
     const type_var = if (root.pattern.get()) |pattern|
