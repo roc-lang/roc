@@ -4878,7 +4878,10 @@ is captured and where its diagram column is anchored:
   captured; its condition and branches are.
 
 Number, character and string literals, bare tags, and lambdas are not
-captured: the source already shows their value. A captured value whose rendering is `<function>` is dropped by
+captured: the source already shows their value. Nothing inside a lambda, a
+loop, or a block that is not on the final-expression chain is captured
+either, because that code can run any number of times and one slot holds one
+value. A captured value whose rendering is `<function>` is dropped by
 the reporter, since naming a function's position tells the reader nothing.
 The same subexpression written twice is captured, and drawn, twice.
 
@@ -4902,7 +4905,11 @@ Shape Context"), so an expression whose meaning depends on the expected type
 (a record literal passed where a nominal record with defaults is expected)
 means what it meant as written. The captured name then shares the
 expression's type, the block takes that type too, and the block is erroneous
-exactly when the expression is. The expression is never the right side of a
+exactly when the expression is: wherever the checker asks whether a block's
+value is erroneous, a capture block answers for the expression it stands for
+(`blockValueExpr`), not for a use of the captured name, so a relation that
+reads the block reports and withdraws problems as if it read the expression.
+The expression is never the right side of a
 binding, so a use of a polymorphic value inside it is instantiated as it is
 anywhere else in an expression, and nothing about the binding is a
 generalization boundary, a hoisting candidate, or a binding root.

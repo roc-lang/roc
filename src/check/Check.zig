@@ -36079,6 +36079,18 @@ fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env
     return .child;
 }
 
+/// The expression whose value block `block_idx` produces: its final
+/// expression, or, for a capture block of a diagrammed `expect` (design.md
+/// "Expect Failure Diagrams"), the expression it stands for. A capture block
+/// is erroneous the way that expression is, never as a use of the name it
+/// binds the expression to.
+fn blockValueExpr(self: *const Self, block_idx: CIR.Expr.Idx) CIR.Expr.Idx {
+    const store = &self.cir.store;
+    const block = store.exprView(block_idx).e_block;
+    if (!self.cir.blockIsExpectValueCapture(block_idx)) return block.get(.final_expr);
+    return store.getStatement(store.statementAt(block.get(.stmts), 0)).s_decl.expr;
+}
+
 fn abortBlockCheck(self: *Self, state: *BlockCheck, env: *Env) void {
     defer self.releaseBlockCheck(state);
     switch (state.phase) {
@@ -39744,7 +39756,7 @@ fn operandIsErroneousValue(self: *Self, operand: CIR.Expr.Idx) Allocator.Error!b
                 if (self.erroneous_value_patterns.contains(lookup.pattern_idx)) return true;
                 current = self.binder_source_exprs.get(lookup.pattern_idx) orelse return false;
             },
-            .e_block => current = self.cir.store.exprView(current).e_block.get(.final_expr),
+            .e_block => current = self.blockValueExpr(current),
             .e_num,
             .e_frac_f32,
             .e_frac_f64,
@@ -44965,13 +44977,7 @@ fn settledCauseSources(
     scratch.clearRetainingCapacity();
     const store = &self.cir.store;
     switch (store.exprKind(expr_idx)) {
-        // A capture block of a diagrammed `expect` stands for the expression
-        // it binds, so it is erroneous the way that expression is, not as a
-        // use of the name it binds the expression to.
-        .e_block => try scratch.append(self.gpa, if (self.cir.blockIsExpectValueCapture(expr_idx))
-            store.getStatement(store.statementAt(store.exprView(expr_idx).e_block.get(.stmts), 0)).s_decl.expr
-        else
-            store.exprView(expr_idx).e_block.get(.final_expr)),
+        .e_block => try scratch.append(self.gpa, self.blockValueExpr(expr_idx)),
         .e_tuple => try scratch.appendSlice(self.gpa, store.sliceExpr(store.exprView(expr_idx).e_tuple.get(.elems))),
         .e_tag => try scratch.appendSlice(self.gpa, store.sliceExpr(store.exprView(expr_idx).e_tag.get(.args))),
         .e_nominal => try scratch.append(self.gpa, store.exprView(expr_idx).e_nominal.get(.backing_expr)),

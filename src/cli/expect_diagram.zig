@@ -767,7 +767,7 @@ test "decodeStrList inverts Str.inspect of a List(Str)" {
     try std.testing.expectEqual(@as(?[][]u8, null), try decodeStrList(allocator, "[\"unterminated]"));
 }
 
-fn expectRendered(source: []const u8, statement_start: u32, items: []const Item, expected: []const u8) !void {
+fn expectRendered(source: []const u8, statement_start: u32, items: []const Item, expected: []const u8) (Allocator.Error || error{ WriteFailed, TestUnexpectedResult, TestExpectedEqual })!void {
     const allocator = std.testing.allocator;
     var report = try reporting.Report.init(allocator, "Fail", "", .runtime_error, .build);
     defer report.deinit();

@@ -14882,10 +14882,16 @@ fn runInterpreterTestRoots(
                         break :blk message;
                     },
                 };
-                const diagram = if (err == error.ExpectErr)
-                    try expectFailureDiagram(ctx.gpa, run.env, run.root, failure_region, message)
-                else
-                    null;
+                const diagram = switch (err) {
+                    error.ExpectErr => try expectFailureDiagram(ctx.gpa, run.env, run.root, failure_region, message),
+                    error.Crash,
+                    error.DivisionByZero,
+                    error.InvalidHostedFunctionSignature,
+                    error.OutOfMemory,
+                    error.RuntimeError,
+                    error.UnsupportedHostedFunction,
+                    => null,
+                };
                 errdefer if (diagram) |owned| owned.deinit(ctx.gpa);
                 try results.append(ctx.gpa, .{
                     .result = .failed,

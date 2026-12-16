@@ -111,13 +111,7 @@ test "an instantiated method constraint fails at its instantiating use, not insi
         const stmt = env.store.getStatement(stmt_idx);
         if (stmt != .s_expect) continue;
         found_expect = true;
-        // The expect is diagrammed, so its body as written is the value its
-        // outermost capture block binds.
-        const root = env.store.getExpr(stmt.s_expect.body).e_block;
-        const root_branch = env.store.getIfBranch(env.store.sliceIfBranches(env.store.getExpr(root.final_expr).e_if.branches)[0]);
-        try std.testing.expect(env.blockIsExpectValueCapture(root_branch.cond));
-        const captured = env.store.getExpr(root_branch.cond).e_block;
-        const body = env.store.getExpr(env.store.getStatement(env.store.sliceStatements(captured.stmts)[0]).s_decl.expr);
+        const body = env.store.getExpr(stmt.s_expect.body);
         const retired = body == .e_runtime_error or
             (body == .e_call and env.store.getExpr(body.e_call.func) == .e_runtime_error);
         try std.testing.expect(retired);
