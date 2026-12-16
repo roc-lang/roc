@@ -1877,8 +1877,9 @@ fn computeOutcomeRestitution(
                         if (!valid) break;
                     },
                     .assign_call_erased => |assign_stmt| {
-                        // An erased call takes its closure's unit and its
-                        // argument records, as an all-owned direct call does.
+                        // An erased call demands its closure's unit and owns
+                        // its argument records, as an all-owned direct call
+                        // does: neither returns to the caller on this path.
                         const assign = store.stmtRow(assign_stmt.data);
                         if (!consumeOutcomeLocal(solution, active_param, &next_state.present, LIR.erasedCallOwner(assign)) or
                             !consumeOutcomeSpan(store, solution, active_param, &next_state.present, assign.args))

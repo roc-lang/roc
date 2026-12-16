@@ -29382,12 +29382,13 @@ replacement, success spends both the list and replacement item, while
 failure may restitute both untouched entry units. Ordinary borrowing reads
 continue to preserve the entry bit.
 
-An erased call (`assign_call_erased`, or `dyn.call_erased`) spends the unit
-its callee takes over, `LIR.erasedCallOwner` (the call's reuse source, or
-else its closure), and every argument record it passes, as a direct call
-whose every position is owned does: the erased ABI gives the callee no
-borrowed position. An entry parameter named in either place is spent on that
-path, and one named twice is rejected as any second consumption is. Thus
+An erased call (`assign_call_erased`, or `dyn.call_erased`) demands the unit
+of `LIR.erasedCallOwner` (the call's reuse source, or else its closure) and
+owns every argument record it passes, as a direct call whose every position
+is owned does: the erased ABI gives the callee no borrowed argument. An entry
+parameter named in either place is spent on that path whether emission moves
+its unit into the callee or the call borrows it until a later release, and
+one consumed again on the path is rejected as any second consumption is. Thus
 `List.update`, whose success path calls its function argument by an erased
 call under `.boxy`, solves the same rows as its specialized instances:
 success spends the list and the function, and the out-of-range failure
@@ -29444,8 +29445,8 @@ declarations, then one explicit discriminant read must feed a switch: a
 its layout is known only by descriptor. A descriptor read yields the same
 label-order position the callee's `dyn.tag` constructed with an immediate,
 and the caller's match switches on immediate positions only when the row is
-closed, so its switch values are exactly the callee's outcome discriminants. A join
-declaration executes only its remainder, so the walk continues there; a
+closed, so its switch values are exactly the callee's outcome discriminants.
+A join declaration executes only its remainder, so the walk continues there; a
 statement `match` over a call result declares its merge join before switching.
 Each explicit switch arm is
 matched by its integer value; the default arm denotes exactly the signature's
