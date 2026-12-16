@@ -30589,6 +30589,7 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
                         try self.markErroneous(anno_var);
                         return anno_gen_done;
                     }
+                    if (!ext_is_alias) try self.requireNominalArgRowKinds(ext_arg_vars, anno_arg_vars, env);
                     _ = try self.unify(anno_var, instantiated_var, env);
                 } else {
                     // If this external type is unresolved, can should've reported
@@ -30687,8 +30688,59 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
         try self.markErroneous(anno_var);
         return anno_gen_done;
     }
+    if (!decl_is_alias) try self.requireNominalArgRowKinds(decl_arg_vars, anno_arg_vars, env);
     _ = try self.unify(anno_var, instantiated_var, env);
     return anno_gen_done;
+}
+
+/// A nominal declaration's formal that its backing uses as a row's extension
+/// is that kind of row wherever the declaration is applied, so each argument
+/// for one must be a row of its kind. An alias needs no such check: its
+/// arguments stand in its backing, where `validateAliasRows` reads them.
+/// The argument is related to a fresh variable of the formal's kind, so a
+/// non-row argument is a type mismatch at that argument, and a variable
+/// argument takes the formal's kind.
+fn requireNominalArgRowKinds(self: *Self, formals: []const Var, args: []const Var, env: *Env) Allocator.Error!void {
+    for (formals, args) |formal, arg| {
+        const word = self.types.resolveVarWord(formal).word;
+        const kind: RowKindRequirement = if (word.requiresRecordRow()) .record else if (word.requiresTagRow()) .tag_union else continue;
+        try self.relateToRowOfKind(arg, kind, env);
+    }
+}
+
+const RowKindRequirement = enum { record, tag_union };
+
+/// Relate `var_` to a fresh variable of row kind `kind`: the unifier reports
+/// a type that is no row of that kind at `var_`, and a variable takes the
+/// kind.
+fn relateToRowOfKind(self: *Self, var_: Var, kind: RowKindRequirement, env: *Env) Allocator.Error!void {
+    const witness = try self.fresh(env, self.getRegionAt(var_));
+    switch (kind) {
+        .record => try self.types.requireRecordRow(witness),
+        .tag_union => try self.types.requireTagRow(witness),
+    }
+    _ = try self.unify(witness, var_, env);
+}
+
+/// Require the variable an annotation wrote after a row's `..` to be a row
+/// of that row's kind. A variable another row already made the other kind is
+/// related to a row of this kind, which reports the conflict there; the
+/// annotated row is then erroneous, and false is returned.
+fn requireAnnotatedRowExtKind(self: *Self, ext_var: Var, kind: RowKindRequirement, env: *Env) Allocator.Error!bool {
+    const word = self.types.resolveVarWord(ext_var).word;
+    const conflicts = switch (kind) {
+        .record => word.requiresTagRow(),
+        .tag_union => word.requiresRecordRow(),
+    };
+    if (conflicts) {
+        try self.relateToRowOfKind(ext_var, kind, env);
+        return false;
+    }
+    switch (kind) {
+        .record => try self.types.requireRecordRow(ext_var),
+        .tag_union => try self.types.requireTagRow(ext_var),
+    }
+    return true;
 }
 
 fn stepTagUnionAnnoGen(self: *Self, frame: *AnnoGenFrame, tag_union: std.meta.fieldInfo(CIR.TypeAnno, .tag_union).type, env: *Env) std.mem.Allocator.Error!TypeGenStep {
@@ -30848,7 +30900,10 @@ fn stepTagUnionAnnoGen(self: *Self, frame: *AnnoGenFrame, tag_union: std.meta.fi
         };
     };
 
-    try self.types.requireTagRow(ext_var);
+    if (!try self.requireAnnotatedRowExtKind(ext_var, .tag_union, env)) {
+        try self.markErroneous(anno_var);
+        return anno_gen_done;
+    }
     // Set the anno's type
     try self.unifyWith(
         anno_var,
@@ -30963,6 +31018,10 @@ fn stepRecordAnnoGen(self: *Self, frame: *AnnoGenFrame, rec: std.meta.fieldInfo(
         ModuleEnv.varFrom(ext_anno_idx)
     else
         try self.freshFromContent(.{ .structure = .empty_record }, env, anno_region);
+    if (rec.ext != null and !try self.requireAnnotatedRowExtKind(ext_var, .record, env)) {
+        try self.markErroneous(anno_var);
+        return anno_gen_done;
+    }
 
     // Create the type for the anno in the store
     try self.unifyWith(
@@ -31359,6 +31418,10 @@ fn stepRecordRow(self: *Self, frame: *RecordRowFrame, env: *Env, region: Region)
                             },
                         },
                         .flex, .rigid => {
+                            if (resolved.desc.flags.requires_tag_row) {
+                                return try self.failAliasRow(.record, current, env, region);
+                            }
+                            try self.types.requireRecordRow(current);
                             frame.open_tail = resolved.var_;
                             return .finished;
                         },
@@ -31452,6 +31515,9 @@ fn stepTagRow(self: *Self, frame: *TagRowFrame, env: *Env, region: Region) Alloc
                             },
                         },
                         .flex, .rigid => {
+                            if (resolved.desc.flags.requires_record_row) {
+                                return try self.failAliasRow(.tag_union, current, env, region);
+                            }
                             try self.types.requireTagRow(current);
                             frame.open_tail = resolved.var_;
                             return .finished;
@@ -32199,8 +32265,11 @@ fn stepPatternCheck(
                         // eg { name, ...rest }
                         //               ^^^^
                         //
-                        // Then capture this as the ext var
+                        // Then capture this as the ext var. The rest
+                        // binder is the record of the other fields, so it
+                        // is a record row wherever it is used.
                         _ = try self.unify(destruct_var, field_pattern_var, env);
+                        try self.relateToRowOfKind(field_pattern_var, .record, env);
                         state.mb_ext_var = field_pattern_var;
                     },
                 }

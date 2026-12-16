@@ -3177,12 +3177,51 @@ pub const Store = struct {
                 .alias => current = self.aliasBackingVarAt(resolved.desc_idx),
                 .rigid, .flex, .tag_union => {
                     if (flags.uncommitted_record_tail or flags.frozen) return;
+                    // A class required to be a record row is no tag row; the
+                    // caller reports that conflict.
+                    std.debug.assert(!flags.requires_record_row);
                     var word = resolved.word;
                     word.setFlag(.requires_tag_row, true);
                     try self.setDescWord(family, resolved.desc_idx, word);
                     return;
                 },
                 .field_presence, .err, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => return,
+            }
+        }
+    }
+
+    /// Record that a variable is a record row's extension, the record of the
+    /// other fields. Aliases are transparent; a structure already is or is not
+    /// a record, which relating it decides, so only a variable records it.
+    pub fn requireRecordRow(self: *Self, target_var: Var) Allocator.Error!void {
+        return self.requireRecordRowWith(.plain, target_var);
+    }
+
+    /// `requireRecordRow` written by the unifier (see `WriteFamily`).
+    pub fn unifierRequireRecordRow(self: *Self, target_var: Var) Allocator.Error!void {
+        return self.requireRecordRowWith(.unifier, target_var);
+    }
+
+    fn requireRecordRowWith(self: *Self, comptime family: WriteFamily, target_var: Var) Allocator.Error!void {
+        var current = target_var;
+        var remaining = self.len();
+        while (remaining > 0) : (remaining -= 1) {
+            const resolved = self.resolveVarWord(current);
+            const flags = resolved.word.flags();
+            if (flags.requires_record_row) return;
+            switch (resolved.word.kind) {
+                .alias => current = self.aliasBackingVarAt(resolved.desc_idx),
+                .rigid, .flex => {
+                    if (flags.frozen) return;
+                    // A class required to be a tag row is no record row; the
+                    // caller reports that conflict.
+                    std.debug.assert(!flags.requires_tag_row);
+                    var word = resolved.word;
+                    word.setFlag(.requires_record_row, true);
+                    try self.setDescWord(family, resolved.desc_idx, word);
+                    return;
+                },
+                .field_presence, .err, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union, .empty_tag_union => return,
             }
         }
     }
@@ -4505,6 +4544,10 @@ pub const Store = struct {
             (a_flags.annotation_tag_ext or b_flags.annotation_tag_ext);
         flags.bounded_row_ext = a_flags.bounded_row_ext or b_flags.bounded_row_ext;
         flags.requires_tag_row = a_flags.requires_tag_row or b_flags.requires_tag_row;
+        // Only a variable needs the record row requirement: structure states
+        // its own kind.
+        flags.requires_record_row = (merged_kind == .flex or merged_kind == .rigid) and
+            (a_flags.requires_record_row or b_flags.requires_record_row);
         flags.host_fixed_row = a_flags.host_fixed_row or b_flags.host_fixed_row;
         // A rejected dispatch edge is a fact about the constraint callable's
         // equivalence class, so merging two classes rejects the result if

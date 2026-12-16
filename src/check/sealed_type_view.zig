@@ -442,10 +442,14 @@ pub const SealedTypeView = struct {
     }
 
     /// The row default of the variable `var_` whose content is `content`,
-    /// from the row-tail positions publication reached it through.
+    /// from the row-tail positions publication reached it through. A
+    /// variable required to be a record row is one wherever it is reached,
+    /// such as a nominal type's argument for a formal its backing extends a
+    /// record with.
     fn rowDefault(self: SealedTypeView, var_: Var, content: types.Content) ?RowDefault {
         const var_facts = self.facts(var_);
-        const candidate: ?RowDefault = if (var_facts.record_tail) .empty_record else if (var_facts.tag_tail) .empty_tag_union else null;
+        const record_row = var_facts.record_tail or self.env.types.resolveVarWord(var_).word.requiresRecordRow();
+        const candidate: ?RowDefault = if (record_row) .empty_record else if (var_facts.tag_tail) .empty_tag_union else null;
         return checked_artifact.checkedRowDefaultForContent(self.env, content, candidate);
     }
 };

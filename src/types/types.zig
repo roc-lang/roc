@@ -190,7 +190,13 @@ pub const DescriptorFlags = packed struct(u16) {
     /// This class occurs as a tag row's suffix, including when another
     /// position of a scheme names the same variable as an ordinary value.
     requires_tag_row: bool = false,
-    _padding: u1 = 0,
+    /// This class occurs as a record row's suffix (a `..rest` the program
+    /// wrote, in an annotation, a type declaration or a record pattern),
+    /// including when another position names the same variable as an
+    /// ordinary value: wherever it stands, it is the record of the other
+    /// fields (design.md "Row Kinds"). A class never requires both kinds of
+    /// row. Copies carry it, and a merge keeps it if either side had it.
+    requires_record_row: bool = false,
 
     /// The flags a copy of this class carries: those that describe its type.
     /// The others record what happened to this class itself—a rejection, a
@@ -210,6 +216,7 @@ pub const DescriptorFlags = packed struct(u16) {
             .annotation_tag_union = self.annotation_tag_union,
             .uncommitted_tag_tail = self.uncommitted_tag_tail,
             .requires_tag_row = self.requires_tag_row,
+            .requires_record_row = self.requires_record_row,
         };
     }
 
@@ -317,6 +324,10 @@ pub const Descriptor = struct {
             return if (self.kind == .flex) self.bits.flexBits().tail == .tag else self.bits.otherBits().requires_tag_row;
         }
 
+        pub fn requiresRecordRow(self: Word) bool {
+            return self.bits.requires_record_row;
+        }
+
         /// Whether either generalization mark is set.
         pub fn marked(self: Word) bool {
             return self.generalizing or self.rank_adjusted;
@@ -333,13 +344,13 @@ pub const Descriptor = struct {
     };
 
     /// A stored descriptor's flags, packed by kind (design.md "Descriptor
-    /// Words"). Seven flags are meaningful on every kind and keep their own
+    /// Words"). Eight flags are meaningful on every kind and keep their own
     /// bits. The remaining bits mean one thing on a flex and another on
     /// every other kind: a flex's uncommitted record tail marks and literal
     /// marker, and the other kinds' empty-tag-union, host-row and
     /// annotated-union marks. A flag that has no bit on a kind is false on
     /// it: setting it there is a compiler bug (`pack`).
-    pub const FlagBits = packed struct(u12) {
+    pub const FlagBits = packed struct(u13) {
         frozen: bool = false,
         static_dispatch_rejected: bool = false,
         default_decided: bool = false,
@@ -347,6 +358,7 @@ pub const Descriptor = struct {
         bounded_row_ext: bool = false,
         deferred_callable: bool = false,
         annotation_tag_ext: bool = false,
+        requires_record_row: bool = false,
         /// `FlexBits` on a flex, `OtherBits` on every other kind.
         by_kind: u5 = 0,
 
@@ -402,6 +414,7 @@ pub const Descriptor = struct {
         pub fn pack(kind: ContentKind, flags: DescriptorFlags, literal: Flex.Literal) FlagBits {
             std.debug.assert(kind == .flex or !flags.flexOnly());
             std.debug.assert(kind != .flex or !flags.nonFlexOnly());
+            std.debug.assert(!(flags.requires_record_row and flags.requires_tag_row));
             return .{
                 .frozen = flags.frozen,
                 .static_dispatch_rejected = flags.static_dispatch_rejected,
@@ -410,6 +423,7 @@ pub const Descriptor = struct {
                 .bounded_row_ext = flags.bounded_row_ext,
                 .deferred_callable = flags.deferred_callable,
                 .annotation_tag_ext = flags.annotation_tag_ext,
+                .requires_record_row = flags.requires_record_row,
                 .by_kind = if (kind == .flex) @bitCast(FlexBits{
                     .tail = FlexBits.Tail.of(flags),
                     .literal = literal,
@@ -433,6 +447,7 @@ pub const Descriptor = struct {
                 .bounded_row_ext = self.bounded_row_ext,
                 .deferred_callable = self.deferred_callable,
                 .annotation_tag_ext = self.annotation_tag_ext,
+                .requires_record_row = self.requires_record_row,
             };
             if (kind == .flex) {
                 const flex = self.flexBits();
@@ -794,7 +809,7 @@ pub const ContentKind = enum(u4) {
 ///
 /// Keeping track of ranks makes type inference faster.
 ///
-pub const Rank = enum(u14) {
+pub const Rank = enum(u13) {
     /// When the corresponding type is generic, like in `List.len`.
     generalized = 0,
     outermost = 1,
@@ -803,7 +818,7 @@ pub const Rank = enum(u14) {
     /// own (`VarPool.pushRank`): the scope is checked at this rank and not
     /// generalized, after the module reports that its definitions nest too
     /// deeply.
-    deepest = std.math.maxInt(u14),
+    deepest = std.math.maxInt(u13),
     _,
 
     /// Get the lowest rank
@@ -2097,16 +2112,14 @@ const FlagDomain = enum { every_kind, flex_only, non_flex_only };
 
 fn flagDomain(comptime flag: std.meta.FieldEnum(DescriptorFlags)) FlagDomain {
     return switch (flag) {
-        .frozen, .static_dispatch_rejected, .default_decided, .nominal_backing_structure, .bounded_row_ext, .deferred_callable, .annotation_tag_ext, .requires_tag_row => .every_kind,
+        .frozen, .static_dispatch_rejected, .default_decided, .nominal_backing_structure, .bounded_row_ext, .deferred_callable, .annotation_tag_ext, .requires_tag_row, .requires_record_row => .every_kind,
         .uncommitted_record_tail, .uncommitted_copy, .record_pattern_tail => .flex_only,
         .host_fixed_row, .compared_plain, .annotation_tag_union, .uncommitted_tag_tail => .non_flex_only,
-        ._padding => unreachable, // the padding is no flag
     };
 }
 
 test "a descriptor word keeps each flag alone on every kind it applies to" {
     inline for (@typeInfo(DescriptorFlags).@"struct".field_names) |field_name| {
-        if (comptime std.mem.eql(u8, field_name, "_padding")) continue;
         const flag = @field(std.meta.FieldEnum(DescriptorFlags), field_name);
         for (std.enums.values(ContentKind)) |kind| {
             const applies = switch (flagDomain(flag)) {
@@ -2139,8 +2152,7 @@ test "a descriptor word keeps every flag its kind holds at once" {
     for (std.enums.values(ContentKind)) |kind| {
         var all: DescriptorFlags = .{};
         inline for (@typeInfo(DescriptorFlags).@"struct".field_names) |field_name| {
-            if (comptime std.mem.eql(u8, field_name, "_padding")) continue;
-            const flag = @field(std.meta.FieldEnum(DescriptorFlags), field_name);
+                const flag = @field(std.meta.FieldEnum(DescriptorFlags), field_name);
             const applies = switch (flagDomain(flag)) {
                 .every_kind => true,
                 .flex_only => kind == .flex,
@@ -2148,8 +2160,10 @@ test "a descriptor word keeps every flag its kind holds at once" {
             };
             if (applies) @field(all, field_name) = true;
         }
-        // A flex cannot be both a record tail and a tag tail.
+        // A flex cannot be both a record tail and a tag tail, and no class
+        // requires both kinds of row.
         if (kind == .flex) all.requires_tag_row = false;
+        all.requires_record_row = false;
         const literal: Flex.Literal = if (kind == .flex) .quote else .none;
         const word = Descriptor.Word.init(kind, all, literal, Rank.deepest);
         try std.testing.expectEqual(all, word.flags());
@@ -2162,7 +2176,6 @@ test "a descriptor word keeps every flag its kind holds at once" {
 test "a write's flags keep only those the new kind holds" {
     var flags: DescriptorFlags = .{};
     inline for (@typeInfo(DescriptorFlags).@"struct".field_names) |field_name| {
-        if (comptime std.mem.eql(u8, field_name, "_padding")) continue;
         @field(flags, field_name) = true;
     }
     const on_flex = flags.forKind(.flex);
