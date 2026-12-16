@@ -13922,21 +13922,21 @@ const Lowerer = struct {
                 };
                 if (task.kind == .tuple and target_len != self.types.span(task.source_span).len) Common.invariant("tuple boundary saw different arities");
                 // A record or tuple whose fields are all zero-sized has a
-                // zero-sized layout: its fields convert into zero-sized
-                // locals, and the target is assigned the zero-sized value.
-                const target_is_zst = self.isZstLocal(task.target);
-                frame.locals = try self.allocator.alloc(LIR.LocalId, target_len);
-                for (frame.locals, 0..) |*local, i| {
-                    local.* = try self.addLocalForLayout(if (target_is_zst) .zst else self.localFieldLayout(task.target, @intCast(i)));
+                // zero-sized layout, and so does any source converting into
+                // it: there is no field to convert.
+                if (self.isZstLocal(task.target)) {
+                    if (!self.isZstLocal(task.source)) {
+                        Common.invariant("fields boundary tried to store non-zero-sized source into zero-sized target");
+                    }
+                    return .{ .ret = try self.assignZst(where, task.target, task.next) };
                 }
-                frame.current = if (target_is_zst)
-                    try self.assignZst(where, task.target, task.next)
-                else
-                    try self.result.store.addCFStmt(.{ .assign_struct = .{
-                        .target = task.target,
-                        .fields = try self.result.store.addLocalSpan(frame.locals),
-                        .next = task.next,
-                    } }, where.glue());
+                frame.locals = try self.allocator.alloc(LIR.LocalId, target_len);
+                for (frame.locals, 0..) |*local, i| local.* = try self.addLocalForLayout(self.localFieldLayout(task.target, @intCast(i)));
+                frame.current = try self.result.store.addCFStmt(.{ .assign_struct = .{
+                    .target = task.target,
+                    .fields = try self.result.store.addLocalSpan(frame.locals),
+                    .next = task.next,
+                } }, where.glue());
                 frame.index = target_len;
             },
             // A field converted into its target local; read it from the source.
