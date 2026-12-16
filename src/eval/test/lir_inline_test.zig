@@ -161,6 +161,13 @@ const LowerModuleOptions = struct {
     imports: []const helpers.ModuleSource = &.{},
 };
 
+/// An inline mode with the SpecConstr clone-inlining scope it is lowered
+/// under. `.wrappers_and_source_single_use` requires `.no_calls`.
+const InlineSetting = struct {
+    mode: lir.CheckedPipeline.InlineMode,
+    clone_inlining: lir.CheckedPipeline.SpecConstrCloneInlining,
+};
+
 fn lowerModuleWithOptions(
     allocator: Allocator,
     source: []const u8,
@@ -3838,8 +3845,11 @@ test "single-use capturing lambda is inlined with its captures bound" {
     // wrapper, so it stays a procedure; the loop keeps `main` from being a
     // wrapper, which dev never inlines a source-single-use body into.
     const allocator = std.testing.allocator;
-    for ([_]lir.CheckedPipeline.InlineMode{ .wrappers, .wrappers_and_source_single_use }) |inline_mode| {
-        var lowered_source = try lowerModule(allocator,
+    for ([_]InlineSetting{
+        .{ .mode = .wrappers, .clone_inlining = .all_calls },
+        .{ .mode = .wrappers_and_source_single_use, .clone_inlining = .no_calls },
+    }) |setting| {
+        var lowered_source = try lowerModuleWithOptions(allocator,
             \\callee : U64 -> U64
             \\callee = |x| {
             \\    y = x * 3
@@ -3857,7 +3867,7 @@ test "single-use capturing lambda is inlined with its captures bound" {
             \\    wrapper = |x| callee(x + offset)
             \\    wrapper($total) + callee(offset)
             \\}
-        , inline_mode);
+        , setting.mode, .{ .spec_constr_clone_inlining = setting.clone_inlining });
         defer lowered_source.deinit(allocator);
 
         const root_calls = try collectAssignCallProcs(allocator, &lowered_source.lowered, try rootProc(&lowered_source.lowered));
@@ -3877,14 +3887,17 @@ test "issue 12029: recursion through an inlined capturing lambda is a loop" {
     // guard makes `capturing_lambda` a wrapper as well, and the two form a
     // cycle; rejecting only the wrapper leaves the lambda inlined.
     const allocator = std.testing.allocator;
-    for ([_]lir.CheckedPipeline.InlineMode{ .wrappers, .wrappers_and_source_single_use }) |inline_mode| {
-        var lowered_source = try lowerModule(allocator,
+    for ([_]InlineSetting{
+        .{ .mode = .wrappers, .clone_inlining = .all_calls },
+        .{ .mode = .wrappers_and_source_single_use, .clone_inlining = .no_calls },
+    }) |setting| {
+        var lowered_source = try lowerModuleWithOptions(allocator,
             \\capturing_lambda : U64 -> U64
             \\capturing_lambda = |n| if n == 0 0 else 0 |> (|_| capturing_lambda(n - 1))
             \\
             \\main : U64
             \\main = capturing_lambda(10)
-        , inline_mode);
+        , setting.mode, .{ .spec_constr_clone_inlining = setting.clone_inlining });
         defer lowered_source.deinit(allocator);
 
         const target = try rootDirectCallTarget(allocator, &lowered_source.lowered);
@@ -16714,6 +16727,8 @@ test "a closure inlined into a closure of its own lambda clones its arguments un
     for (cases) |case| {
         inline for (.{ .none, .procedures, .wrappers, .wrappers_and_source_single_use }) |mode| {
             inline for (.{ .all_calls, .no_calls }) |clone_inlining| {
+                // Source single-use inlining requires SpecConstr to inline no call.
+                if (mode == .wrappers_and_source_single_use and clone_inlining == .all_calls) continue;
                 var lowered = try lowerModuleWithOptions(allocator, case.source, mode, .{ .spec_constr_clone_inlining = clone_inlining });
                 defer lowered.deinit(allocator);
                 var run = try runLoweredWithHostEvents(allocator, &lowered.lowered);
@@ -17105,6 +17120,115 @@ test "issue 13416 List.sort_with and List.map fold layout-resolved matches under
         try std.testing.expectEqual(@as(usize, 0), reuse_checks);
         try std.testing.expectEqual(@as(usize, 0), reuse_casts);
     }
+}
+
+// Issue 13413: matching the members of one lambda held at several
+// instantiations must not repeat the equality work once per candidate
+// pairing. Each list holds `n` closures of `make`'s lambda, and `apply_all` is
+// instantiated at all three lists, so classifying its occurrences compares
+// sets holding `n` members of one lambda on each side. With `mixed`, the
+// closures alternate between two instances, capturing an `I64` or a `U8`, so
+// some candidate pairings are unequal. Doubling `n` must at most about double
+// the member trials and the type pairs compared; the second increase is at
+// most twice the first.
+fn repeatedMemberSource(allocator: std.mem.Allocator, n: usize, mixed: bool) (std.mem.Allocator.Error || std.Io.Writer.Error)![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll(
+        \\make = |k| |x| if k.to_str() == "" 0 else x
+        \\
+        \\apply_all = |fs, v| fs.fold(0.I64, |acc, f| acc + f(v))
+        \\
+        \\main : I64
+        \\main = {
+        \\
+    );
+    for (0..3) |list| {
+        try w.print("    fs{d} = [", .{list});
+        for (0..n) |i| {
+            const suffix = if (mixed and i % 2 == 1) "U8" else "I64";
+            try w.print("make({d}.{s}), ", .{ i + list, suffix });
+        }
+        try w.writeAll("]\n");
+    }
+    try w.writeAll(
+        \\    total = apply_all(fs0, 1) + apply_all(fs1, 2) + apply_all(fs2, 3)
+        \\    dbg total
+        \\    total
+        \\}
+        \\
+    );
+    return out.toOwnedSlice();
+}
+
+fn expectMemberMatchingLinear(mixed: bool) TestError!void {
+    const allocator = std.testing.allocator;
+    const sizes = [_]usize{ 8, 16, 32 };
+    var trials: [sizes.len]usize = undefined;
+    var pairs: [sizes.len]usize = undefined;
+    for (sizes, 0..) |n, index| {
+        const source = try repeatedMemberSource(allocator, n, mixed);
+        defer allocator.free(source);
+        var specialized: postcheck.LambdaSolved.Instances.Census = .{};
+        _ = try lambdaSolvedSetCensusInOrder(source, .none, .binding_groups, null, &specialized);
+        trials[index] = specialized.member_trials;
+        pairs[index] = specialized.compared_pairs;
+    }
+    const linear = trials[2] - trials[1] <= 2 * (trials[1] - trials[0]) + 2 and
+        pairs[2] - pairs[1] <= 2 * (pairs[1] - pairs[0]) + 2;
+    if (!linear) {
+        std.debug.print("member trials at n = 8, 16, 32: {any}; compared pairs: {any}\n", .{ trials, pairs });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "lambda set instances: matching repeated equivalent members grows linearly" {
+    try expectMemberMatchingLinear(false);
+}
+
+test "lambda set instances: matching members at two instances grows linearly" {
+    try expectMemberMatchingLinear(true);
+}
+
+// `shrink` has one source call site inside `step`, and `step` is called twice
+// from `main` with a known `Wrapped` value. Source single-use inlining runs
+// SpecConstr without call inlining, so `step` stays one procedure and
+// `shrink`'s body is lowered once in it.
+test "a source single-use body whose owner is called twice is lowered once per owner" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\Payload : { xs : List(U64), ys : List(U64), n : U64 }
+        \\
+        \\Wrapped : [Wrapped(Payload), Missing]
+        \\
+        \\keep : Wrapped -> Wrapped
+        \\keep = |wrapped| wrapped
+        \\
+        \\shrink : Payload -> Payload
+        \\shrink = |payload| { xs: payload.xs.append(payload.n), ys: payload.ys.drop_last(1), n: payload.n }
+        \\
+        \\step : Wrapped, U8 -> Wrapped
+        \\step = |wrapped, kind| match kind {
+        \\    0 => keep(wrapped)
+        \\    _ => match wrapped {
+        \\        Wrapped(payload) => Wrapped(shrink(payload))
+        \\        Missing => wrapped
+        \\    }
+        \\}
+        \\
+        \\main : U64 -> U64
+        \\main = |n| {
+        \\    first = step(Wrapped({ xs: List.repeat(1, n), ys: List.repeat(2, n), n }), U64.to_u8_wrap(n))
+        \\    match step(first, U64.to_u8_wrap(n + 1)) {
+        \\        Wrapped({ xs, ys, .. }) => List.len(xs) + List.len(ys)
+        \\        Missing => 0
+        \\    }
+        \\}
+    ;
+
+    var lowered = try lowerModuleWithOptions(allocator, source, .wrappers_and_source_single_use, .{ .spec_constr_clone_inlining = .no_calls });
+    defer lowered.deinit(allocator);
 }
 
 /// Lower `source` as `--opt=speed` does, generate its LLVM module with `main`

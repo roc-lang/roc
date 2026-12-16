@@ -63,6 +63,7 @@ const CacheManager = @import("cache_manager.zig").CacheManager;
 const package_source = @import("package_source.zig");
 const compiler_platforms = @import("compiler_platforms.zig");
 const package_resolution = @import("package_resolution.zig");
+const cache_config = @import("cache_config.zig");
 const package_identity = @import("package_identity.zig");
 const watch_inputs = @import("watch_inputs.zig");
 const module_discovery = @import("module_discovery.zig");
@@ -145,28 +146,21 @@ fn freeConstSlice(gpa: Allocator, s: []const u8) void {
 /// - Linux/macOS: ~/.cache/roc/packages/ (respects XDG_CACHE_HOME if set)
 /// - Windows: %LOCALAPPDATA%\roc\packages\
 pub fn packagesCacheDir(fs: CoreCtx, allocator: Allocator) error{ OutOfMemory, NoCacheDir }![]const u8 {
-    if (try optionalEnvVar(fs, allocator, "XDG_CACHE_HOME")) |xdg_cache| {
+    if (try cache_config.nonEmptyEnvVar(fs, allocator, "XDG_CACHE_HOME")) |xdg_cache| {
         defer allocator.free(xdg_cache);
         return std.fs.path.join(allocator, &.{ xdg_cache, "roc", "packages" });
     }
     if (comptime builtin.os.tag == .windows) {
-        if (try optionalEnvVar(fs, allocator, "LOCALAPPDATA")) |local_app_data| {
+        if (try cache_config.nonEmptyEnvVar(fs, allocator, "LOCALAPPDATA")) |local_app_data| {
             defer allocator.free(local_app_data);
             return std.fs.path.join(allocator, &.{ local_app_data, "roc", "packages" });
         }
     }
-    if (try optionalEnvVar(fs, allocator, "HOME")) |home| {
+    if (try cache_config.nonEmptyEnvVar(fs, allocator, "HOME")) |home| {
         defer allocator.free(home);
         return std.fs.path.join(allocator, &.{ home, ".cache", "roc", "packages" });
     }
     return error.NoCacheDir;
-}
-
-fn optionalEnvVar(fs: CoreCtx, allocator: Allocator, key: []const u8) Allocator.Error!?[]const u8 {
-    return fs.getEnvVar(key, allocator) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.EnvironmentVariableMissing => null,
-    };
 }
 
 // Rooted path + normalization helper
@@ -242,7 +236,9 @@ pub const BuildEnv = struct {
     /// The lowering of the module objects a `.boxy` compile-time evaluation
     /// links against.
     boxy_object_lowering: ?@import("coordinator.zig").BoxyObjectLowering = null,
-    /// Let a caller declare a test plan from prepared artifacts before CTFE.
+    /// Leave `finishCheckedProgram` to the caller of `compileDiscovered`, so
+    /// it can declare a test plan from prepared artifacts first, or time and
+    /// sample finishing the checked program as a phase of its own.
     defer_post_check: bool = false,
     // Cache manager for compiled modules
     cache_manager: ?*CacheManager = null,
@@ -925,6 +921,7 @@ pub const BuildEnv = struct {
             "Module Outside Package",
             "This module is not inside the source directory of the package that supplies its dependencies.",
             .runtime_error,
+            .build,
         );
         errdefer report.deinit();
         try report.document.addText("Module: ");
@@ -1587,7 +1584,7 @@ pub const BuildEnv = struct {
         const source_read = self.readSourceFile(file_abs) catch |err| {
             const report = blk: switch (err) {
                 error.FileNotFound => {
-                    var report = try Report.initWithPath(self.gpa, "File Not Found", "I could not find the file ", file_abs, ".", .fatal);
+                    var report = try Report.initWithPath(self.gpa, "File Not Found", "I could not find the file ", file_abs, ".", .fatal, .build);
                     try report.document.addText("Make sure the file exists and you do not have any typos in its name or path.");
                     break :blk report;
                 },
@@ -1597,7 +1594,7 @@ pub const BuildEnv = struct {
                 error.OutOfMemory,
                 error.StreamTooLong,
                 => {
-                    var other_report = try Report.initWithPath(self.gpa, "Could Not Read File", "I could not read the file ", file_abs, ".", .fatal);
+                    var other_report = try Report.initWithPath(self.gpa, "Could Not Read File", "I could not read the file ", file_abs, ".", .fatal, .build);
                     try other_report.document.addText("I did get the following error: ");
                     try other_report.addErrorMessage(@errorName(err));
                     try other_report.document.addText("Make sure the file can be read.");
@@ -2139,7 +2136,7 @@ pub const BuildEnv = struct {
     }
 
     fn emitWorkspaceReport(self: *BuildEnv, title: []const u8, msg: []const u8) Allocator.Error!void {
-        const rep = try Report.init(self.gpa, title, msg, .runtime_error);
+        const rep = try Report.init(self.gpa, title, msg, .runtime_error, .build);
         // Route through OrderedSink with a stable fully-qualified identity so it participates in ordering.
         // We use "workspace:root" as the fq module identity.
         try self.sink.emitReport("workspace", "root", rep);
@@ -2187,6 +2184,7 @@ pub const BuildEnv = struct {
             "Absolute Platform Path",
             "Absolute paths are not allowed for platform specifications.",
             .runtime_error,
+            .source,
         );
         errdefer report.deinit();
         try report.document.addText("    ");
@@ -2245,7 +2243,7 @@ pub const BuildEnv = struct {
         );
         defer self.gpa.free(headline);
 
-        var report = try Report.init(self.gpa, "Missing Files Directory", headline, .runtime_error);
+        var report = try Report.init(self.gpa, "Missing Files Directory", headline, .runtime_error, .build);
         try report.document.addText("Platform: ");
         try report.document.addAnnotated(platform_source_path, .path);
         try report.document.addLineBreak();
@@ -2269,7 +2267,7 @@ pub const BuildEnv = struct {
         );
         defer self.gpa.free(headline);
 
-        var report = try Report.init(self.gpa, "Missing Target File", headline, .runtime_error);
+        var report = try Report.init(self.gpa, "Missing Target File", headline, .runtime_error, .build);
         try report.document.addText("Platform: ");
         try report.document.addAnnotated(platform_source_path, .path);
         try report.document.addLineBreak();
@@ -3683,7 +3681,7 @@ pub const BuildEnv = struct {
         region: base.Region,
         config: reporting.ReportingConfig,
     ) Allocator.Error!void {
-        var report = try Report.init(self.gpa, "`dbg` in Optimized Build", "", .warning);
+        var report = try Report.init(self.gpa, "`dbg` in Optimized Build", "", .warning, .source);
         defer report.deinit();
 
         try report.headline.addReflowingText("This optimized build was compiled from a ");
@@ -4771,4 +4769,21 @@ test "findModuleByQualifiedNameInPackage strictly preserves shorthand identity a
     coord.app_package_name = "app";
     const null_pkg_res = env.findModuleByQualifiedNameInPackage(null, "dep.RealModule");
     try std.testing.expect(null_pkg_res == null);
+}
+
+/// Environment for the empty-variable cache tests: every cache variable is
+/// set but empty, except HOME.
+fn emptyCacheEnvVar(_: ?*anyopaque, _: std.Io, key: []const u8, allocator: Allocator) CoreCtx.GetEnvVarError![]u8 {
+    if (std.mem.eql(u8, key, "HOME")) return allocator.dupe(u8, "/home/user");
+    return allocator.dupe(u8, "");
+}
+
+test "packagesCacheDir treats empty environment variables as unset" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = CoreCtx.testing(std.testing.allocator, arena.allocator());
+    ctx.vtable.getEnvVar = &emptyCacheEnvVar;
+    const dir = try packagesCacheDir(ctx, arena.allocator());
+    try std.testing.expectEqualStrings("/home/user/.cache/roc/packages", dir);
 }

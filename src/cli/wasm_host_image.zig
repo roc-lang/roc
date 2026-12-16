@@ -26,6 +26,7 @@
 //! settled only after checking. A miss converts on the main thread when the
 //! link needs the image.
 const std = @import("std");
+const base = @import("base");
 const build_options = @import("build_options");
 const compile = @import("compile");
 const backend = @import("backend");
@@ -216,7 +217,9 @@ pub const ImageJob = struct {
     }
 
     /// The record filed under `key`, mapped: a miss when there is none or
-    /// it does not read as an image this compiler wrote.
+    /// it is not the length its header records. The key names the image, so
+    /// the record is one; only Debug builds check that (design.md "Cache
+    /// storage").
     fn lookup(self: *ImageJob, key: [32]u8) Lookup {
         const manager = self.manager orelse return .miss;
         var artifact = manager.acquireFamily(.prelinked_host, key, scope) orelse return .miss;
@@ -228,12 +231,13 @@ pub const ImageJob = struct {
             artifact.deinit();
             return .miss;
         };
-        _ = WasmUnitImage.View.init(mapping) catch {
+        if (!WasmUnitImage.View.lengthMatches(mapping)) {
             link_output.unmapReadOnly(mapping);
-            manager.rejectEntry(.checked, .prelinked_host, key, scope, artifact.stamp(), "it is not a wasm unit image", .{});
+            manager.rejectEntry(.checked, .prelinked_host, key, scope, artifact.stamp(), "the length it records is not its length of {d} bytes", .{mapping.len});
             artifact.deinit();
             return .miss;
-        };
+        }
+        _ = WasmUnitImage.View.init(mapping) catch base.invariant("the wasm host image cache entry for key {x} is not an image this compiler wrote", .{&key});
         return .{ .hit = .{ .artifact = artifact, .mapping = mapping } };
     }
 };
