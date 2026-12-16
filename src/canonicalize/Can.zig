@@ -258,6 +258,11 @@ expect_context: ExpectContext = .none,
 /// (zero outside any `expect`). A var whose declaring scope's index is below
 /// this was declared outside that `expect`, so the body cannot reassign it.
 expect_scope_floor: u32 = 0,
+/// The capture state of the top-level `expect` whose body is being
+/// canonicalized, if any (design.md "Expect Failure Diagrams").
+expect_capture: ?*ExpectCapture = null,
+/// Numbers the temporaries a diagrammed `expect` binds.
+expect_capture_tmp_counter: u32 = 0,
 scopes: std.ArrayList(Scope) = .empty,
 /// Identifier bindings of every open scope, each scope's listed from its
 /// `Scope.ident_head`.
@@ -505,6 +510,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .in_statement_position = .lexical,
     .expect_context = .lexical,
     .expect_scope_floor = .lexical,
+    .expect_capture = .lexical,
+    .expect_capture_tmp_counter = .keyed,
     .scopes = .lexical,
     .ident_bindings = .lexical,
     .alias_bindings = .lexical,
@@ -4348,6 +4355,7 @@ const SavedExpectState = struct {
     expect_context: ExpectContext,
     loop_depth: u32,
     expect_scope_floor: u32,
+    expect_capture: ?*ExpectCapture,
 };
 
 /// Begin canonicalizing an `expect` body. Loops enclosing the `expect` are not
@@ -4360,7 +4368,9 @@ fn enterExpect(self: *Self, context: ExpectContext) SavedExpectState {
         .expect_context = self.expect_context,
         .loop_depth = self.loop_depth,
         .expect_scope_floor = self.expect_scope_floor,
+        .expect_capture = self.expect_capture,
     };
+    self.expect_capture = null;
     self.expect_context = context;
     self.loop_depth = 0;
     self.expect_scope_floor = @intCast(self.scopes.items.len);
@@ -4371,6 +4381,7 @@ fn exitExpect(self: *Self, saved: SavedExpectState) void {
     self.expect_context = saved.expect_context;
     self.loop_depth = saved.loop_depth;
     self.expect_scope_floor = saved.expect_scope_floor;
+    self.expect_capture = saved.expect_capture;
 }
 
 /// The diagnostic for reassigning `pattern_idx`, a var declared outside the
@@ -4392,6 +4403,556 @@ fn breakWithoutLoopDiagnostic(self: *const Self, region: Region) Diagnostic {
         Diagnostic{ .break_outside_loop = .{ .region = region } };
 }
 
+/// What canonicalizing a marked source expression of a diagrammed `expect`
+/// adds to it. Every marked expression is a candidate for a captured value.
+const ExpectCapturePosition = struct {
+    /// The expression continues the expect's final-expression chain: a block
+    /// continues with its final expression, an `if` or `match` with each of
+    /// its branches.
+    chain: bool = false,
+    /// The expression runs on only some paths, so a slot records whether
+    /// control entered it.
+    conditional: bool = false,
+};
+
+/// The capture state of one top-level `expect` (design.md "Expect Failure
+/// Diagrams").
+///
+/// The expect's final expression is rewritten so that each intermediate value
+/// is also written to a slot: a `var` declared ahead of the body, holding
+/// `Err({})` until its expression runs and `Ok(value)` afterwards. A passing
+/// expect only writes slots. A failing one renders them with `Str.inspect`
+/// into the message of an `e_expect_err`, from which the test reporter draws
+/// the diagram.
+const ExpectCapture = struct {
+    /// The marked source expressions not yet canonicalized.
+    positions: std.AutoHashMapUnmanaged(AST.Expr.Idx, ExpectCapturePosition) = .empty,
+    /// The var pattern of each slot, in slot order.
+    slots: std.ArrayList(Pattern.Idx) = .empty,
+    /// This expect's records in node order. Their statement is filled in
+    /// once it exists.
+    records: std.ArrayList(ModuleEnv.ExpectCapture) = .empty,
+    /// The expression the diagram shows: the last expression of the
+    /// final-expression chain that canonicalization reached.
+    final_region: Region,
+
+    fn deinit(self: *ExpectCapture, gpa: std.mem.Allocator) void {
+        self.positions.deinit(gpa);
+        self.slots.deinit(gpa);
+        self.records.deinit(gpa);
+    }
+};
+
+/// The value capture `enterExpectCapturePosition` planned for an expression.
+const ExpectValueCapture = struct {
+    /// The token the value's diagram line hangs from.
+    anchor: Region,
+    /// Set for a construction (a list, tuple, record, tag application or
+    /// interpolated string): the slot count before its parts were
+    /// canonicalized. A construction whose parts added no slot is a literal,
+    /// which the diagram does not repeat.
+    slots_before: ?usize = null,
+};
+
+const ExprFinishExpectCaptureWork = struct {
+    capture: *ExpectCapture,
+    /// The whole source expression.
+    source_region: Region,
+    value: ?ExpectValueCapture,
+    conditional: bool,
+};
+
+/// Begin capturing the intermediate values of the top-level `expect` whose
+/// body is `body`. Called after `enterExpect`, whose `exitExpect` restores
+/// the capture state this replaces. The caller ends it with
+/// `finishExpectCaptureRoot`, `recordExpectCaptures` and
+/// `destroyExpectCapture`.
+fn beginExpectCapture(self: *Self, body: AST.Expr.Idx) std.mem.Allocator.Error!*ExpectCapture {
+    const capture = try self.env.gpa.create(ExpectCapture);
+    errdefer self.env.gpa.destroy(capture);
+    capture.* = .{
+        .final_region = self.parse_ir.tokenizedRegionToRegion(self.parse_ir.store.getExpr(body).to_tokenized_region()),
+    };
+    errdefer capture.deinit(self.env.gpa);
+    try capture.positions.put(self.env.gpa, body, .{ .chain = true });
+    self.expect_capture = capture;
+    return capture;
+}
+
+fn destroyExpectCapture(self: *Self, capture: *ExpectCapture) void {
+    capture.deinit(self.env.gpa);
+    self.env.gpa.destroy(capture);
+}
+
+/// File the records of a canonicalized top-level `expect` under its statement.
+fn recordExpectCaptures(self: *Self, capture: *const ExpectCapture, stmt_idx: Statement.Idx) std.mem.Allocator.Error!void {
+    for (capture.records.items) |record| {
+        var filed = record;
+        filed.expect_stmt = @backingInt(stmt_idx);
+        try self.env.recordExpectCapture(filed);
+    }
+}
+
+fn markExpectCapturePosition(self: *Self, capture: *ExpectCapture, expr: AST.Expr.Idx, position: ExpectCapturePosition) std.mem.Allocator.Error!void {
+    try capture.positions.put(self.env.gpa, expr, position);
+}
+
+/// The anchor of a value named by `token`: the name without the `.` a
+/// qualified or attached name's token begins with.
+fn expectCaptureNameAnchor(self: *Self, token: Token.Idx) Region {
+    const region = self.parse_ir.tokens.resolve(token);
+    const text = self.env.getSource(region);
+    if (text.len > 1 and text[0] == '.') {
+        return .{ .start = .{ .offset = region.start.offset + 1 }, .end = region.end };
+    }
+    return region;
+}
+
+/// The anchor of a delimited construction: its opening delimiter when it
+/// fits on one line, its closing delimiter otherwise, so that the diagram of
+/// a construction's last line shows the whole value.
+fn expectCaptureDelimiterAnchor(self: *Self, region: Region) Region {
+    const text = self.env.getSource(region);
+    if (std.mem.indexOfScalar(u8, text, '\n') == null or region.end.offset == region.start.offset) {
+        return .{ .start = region.start, .end = .{ .offset = @min(region.start.offset + 1, region.end.offset) } };
+    }
+    return .{ .start = .{ .offset = region.end.offset - 1 }, .end = region.end };
+}
+
+/// The anchor of a call: the callee's name when it has one, and otherwise
+/// the callee expression's first character.
+fn expectCaptureCalleeAnchor(self: *Self, callee: AST.Expr.Idx) Region {
+    const ast_callee = self.parse_ir.store.getExpr(callee);
+    switch (ast_callee) {
+        .ident => |ident| return self.expectCaptureNameAnchor(ident.token),
+        .tag => |tag| return self.expectCaptureNameAnchor(tag.token),
+        else => {
+            const region = self.parse_ir.tokenizedRegionToRegion(ast_callee.to_tokenized_region());
+            return .{ .start = region.start, .end = .{ .offset = @min(region.start.offset + 1, region.end.offset) } };
+        },
+    }
+}
+
+/// Plan the capture of a marked source expression about to be canonicalized,
+/// and mark the parts of it that are captured in turn. Returns null when
+/// canonicalizing the expression adds nothing to it.
+fn enterExpectCapturePosition(
+    self: *Self,
+    capture: *ExpectCapture,
+    expr: AST.Expr,
+    position: ExpectCapturePosition,
+) std.mem.Allocator.Error!?ExprFinishExpectCaptureWork {
+    const source_region = self.parse_ir.tokenizedRegionToRegion(expr.to_tokenized_region());
+    var conditional = position.conditional;
+
+    const value: ?ExpectValueCapture = value: {
+        // Parentheses are not an expression of their own.
+        if (expr == .tuple) {
+            const items = self.parse_ir.store.exprSlice(expr.tuple.items);
+            if (items.len == 1) {
+                try self.markExpectCapturePosition(capture, items[0], position);
+                conditional = false;
+                break :value null;
+            }
+        }
+        if (position.chain) {
+            capture.final_region = source_region;
+            switch (expr) {
+                .block => |block| {
+                    const statements = self.parse_ir.store.statementSlice(block.statements);
+                    if (statements.len != 0) {
+                        const last = self.parse_ir.store.getStatement(statements[statements.len - 1]);
+                        if (last == .expr) try self.markExpectCapturePosition(capture, last.expr.expr, .{ .chain = true });
+                    }
+                    break :value null;
+                },
+                .if_then_else => |if_expr| {
+                    try self.markExpectCapturePosition(capture, if_expr.condition, .{});
+                    try self.markExpectCapturePosition(capture, if_expr.then, .{ .chain = true, .conditional = true });
+                    try self.markExpectCapturePosition(capture, if_expr.@"else", .{ .chain = true, .conditional = true });
+                    break :value null;
+                },
+                .match => |match| {
+                    try self.markExpectCapturePosition(capture, match.expr, .{});
+                    for (self.parse_ir.store.matchBranchSlice(match.branches)) |branch_idx| {
+                        const branch = self.parse_ir.store.getBranch(branch_idx);
+                        try self.markExpectCapturePosition(capture, branch.body, .{ .chain = true, .conditional = true });
+                    }
+                    break :value null;
+                },
+                else => {},
+            }
+        }
+        break :value try self.planExpectValueCapture(capture, expr, source_region);
+    };
+
+    if (value == null and !conditional) return null;
+    return .{
+        .capture = capture,
+        .source_region = source_region,
+        .value = value,
+        .conditional = conditional,
+    };
+}
+
+/// Decide whether a source expression's value is captured, and mark its
+/// parts. Literals and functions have no value worth showing; lambdas, loops
+/// and nested blocks are not entered, because their contents can run any
+/// number of times.
+fn planExpectValueCapture(
+    self: *Self,
+    capture: *ExpectCapture,
+    expr: AST.Expr,
+    source_region: Region,
+) std.mem.Allocator.Error!?ExpectValueCapture {
+    switch (expr) {
+        .ident => |ident| return .{ .anchor = self.expectCaptureNameAnchor(ident.token) },
+        inline .string, .multiline_string, .typed_string, .typed_multiline_string => |string| {
+            for (self.parse_ir.store.exprSlice(string.parts)) |part| {
+                if (self.parse_ir.store.getExpr(part) != .string_part) try self.markExpectCapturePosition(capture, part, .{});
+            }
+            return .{
+                .anchor = .{ .start = source_region.start, .end = .{ .offset = @min(source_region.start.offset + 1, source_region.end.offset) } },
+                .slots_before = capture.slots.items.len,
+            };
+        },
+        inline .list, .tuple => |collection| {
+            for (self.parse_ir.store.exprSlice(collection.items)) |item| try self.markExpectCapturePosition(capture, item, .{});
+            return .{ .anchor = self.expectCaptureDelimiterAnchor(source_region), .slots_before = capture.slots.items.len };
+        },
+        .record => |record| {
+            if (record.ext) |ext| try self.markExpectCapturePosition(capture, ext, .{});
+            for (self.parse_ir.store.recordFieldSlice(record.fields)) |field_idx| {
+                const field = self.parse_ir.store.getRecordField(field_idx);
+                if (field.value.asSupplied()) |supplied| try self.markExpectCapturePosition(capture, supplied, .{});
+            }
+            return .{ .anchor = self.expectCaptureDelimiterAnchor(source_region), .slots_before = capture.slots.items.len };
+        },
+        .apply => |apply| {
+            for (self.parse_ir.store.exprSlice(apply.args)) |arg| try self.markExpectCapturePosition(capture, arg, .{});
+            const anchor = self.expectCaptureCalleeAnchor(apply.@"fn");
+            if (self.parse_ir.store.getExpr(apply.@"fn") == .tag) {
+                return .{ .anchor = anchor, .slots_before = capture.slots.items.len };
+            }
+            return .{ .anchor = anchor };
+        },
+        .method_call => |call| {
+            try self.markExpectCapturePosition(capture, call.receiver, .{});
+            for (self.parse_ir.store.exprSlice(call.args)) |arg| try self.markExpectCapturePosition(capture, arg, .{});
+            return .{ .anchor = self.expectCaptureNameAnchor(call.method_token) };
+        },
+        .field_access => |access| {
+            try self.markExpectCapturePosition(capture, access.receiver, .{});
+            const segments = self.parse_ir.store.fieldAccessSegmentSlice(access.segments);
+            if (segments.len == 0) return null;
+            return .{ .anchor = self.expectCaptureNameAnchor(segments[segments.len - 1].field_token) };
+        },
+        .tuple_access => |access| {
+            try self.markExpectCapturePosition(capture, access.expr, .{});
+            return .{ .anchor = self.expectCaptureNameAnchor(access.elem_token) };
+        },
+        .arrow_call => |arrow| {
+            try self.markExpectCapturePosition(capture, arrow.left, .{});
+            switch (self.parse_ir.store.getExpr(arrow.right)) {
+                .apply => |apply| {
+                    for (self.parse_ir.store.exprSlice(apply.args)) |arg| try self.markExpectCapturePosition(capture, arg, .{});
+                    return .{ .anchor = self.expectCaptureCalleeAnchor(apply.@"fn") };
+                },
+                .method_call => |call| {
+                    for (self.parse_ir.store.exprSlice(call.args)) |arg| try self.markExpectCapturePosition(capture, arg, .{});
+                    return .{ .anchor = self.expectCaptureNameAnchor(call.method_token) };
+                },
+                else => return .{ .anchor = self.expectCaptureCalleeAnchor(arrow.right) },
+            }
+        },
+        .bin_op => |bin_op| {
+            const operator = self.parse_ir.tokens.tokenTag(bin_op.operator);
+            try self.markExpectCapturePosition(capture, bin_op.left, .{});
+            try self.markExpectCapturePosition(capture, bin_op.right, .{
+                .conditional = operator == .OpAnd or operator == .OpOr,
+            });
+            return .{ .anchor = self.parse_ir.tokens.resolve(bin_op.operator) };
+        },
+        .unary_op => |unary| {
+            try self.markExpectCapturePosition(capture, unary.expr, .{});
+            return .{ .anchor = self.parse_ir.tokens.resolve(unary.operator) };
+        },
+        .suffix_single_question => |unary| {
+            try self.markExpectCapturePosition(capture, unary.expr, .{});
+            return null;
+        },
+        .if_then_else => |if_expr| {
+            try self.markExpectCapturePosition(capture, if_expr.condition, .{});
+            try self.markExpectCapturePosition(capture, if_expr.then, .{ .conditional = true });
+            try self.markExpectCapturePosition(capture, if_expr.@"else", .{ .conditional = true });
+            return .{ .anchor = self.parse_ir.tokens.resolve(expr.to_tokenized_region().start) };
+        },
+        .match => |match| {
+            try self.markExpectCapturePosition(capture, match.expr, .{});
+            for (self.parse_ir.store.matchBranchSlice(match.branches)) |branch_idx| {
+                const branch = self.parse_ir.store.getBranch(branch_idx);
+                try self.markExpectCapturePosition(capture, branch.body, .{ .conditional = true });
+            }
+            return .{ .anchor = self.parse_ir.tokens.resolve(expr.to_tokenized_region().start) };
+        },
+        .int,
+        .frac,
+        .typed_int,
+        .typed_frac,
+        .single_quote,
+        .string_part,
+        .tag,
+        .lambda,
+        .record_updater,
+        .if_without_else,
+        .dbg,
+        .crash,
+        .record_builder,
+        .nominal_record,
+        .nominal_apply,
+        .ellipsis,
+        .@"break",
+        .@"return",
+        .block,
+        .for_expr,
+        .malformed,
+        => return null,
+    }
+}
+
+/// Add a slot to a diagrammed `expect`, returning its index.
+fn addExpectCaptureSlot(self: *Self, capture: *ExpectCapture, region: Region) std.mem.Allocator.Error!u32 {
+    var name_buf: [40]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, "#expect_slot_{d}", .{self.expect_capture_tmp_counter}) catch unreachable; // the prefix plus at most 10 digits of a u32 fits in 40 bytes
+    self.expect_capture_tmp_counter += 1;
+    const ident = try self.env.insertIdent(Ident.for_text(name));
+    const pattern_idx = try self.env.addPattern(Pattern{ .var_assign = .{ .ident = ident } }, region);
+    const slot: u32 = @intCast(capture.slots.items.len);
+    try capture.slots.append(self.env.gpa, pattern_idx);
+    return slot;
+}
+
+/// `$slot = Ok(value)`, as a statement whose region is `region`.
+fn addExpectCaptureSlotWrite(
+    self: *Self,
+    capture: *const ExpectCapture,
+    slot: u32,
+    value: Expr.Idx,
+    region: Region,
+) std.mem.Allocator.Error!Statement.Idx {
+    const args_start = self.env.store.scratchExprTop();
+    try self.env.store.addScratchExpr(value);
+    const args = try self.env.store.exprSpanFrom(args_start);
+    const ok = try self.addTryTagExpr(try self.resolveTryNominalTarget(), self.env.idents.ok, args, region);
+    return try self.env.addStatement(Statement{ .s_reassign = .{
+        .pattern_idx = capture.slots.items[slot],
+        .expr = ok,
+    } }, region);
+}
+
+/// Wrap a canonicalized marked expression in what its position planned.
+fn finishExpectCapture(
+    self: *Self,
+    state: ExprFinishExpectCaptureWork,
+    canonicalized: CanonicalizedExpr,
+) std.mem.Allocator.Error!Expr.Idx {
+    const capture = state.capture;
+    const region = state.source_region;
+    var expr_idx = canonicalized.idx;
+
+    // An expression that never finishes, or that canonicalization rejected,
+    // has no value to capture.
+    const has_value = !canonicalized.diverges and self.env.store.exprKind(expr_idx) != .e_runtime_error;
+
+    if (state.value) |value| {
+        const is_literal = if (value.slots_before) |before| capture.slots.items.len == before else false;
+        if (has_value and !is_literal) {
+            // `{ #value = <expr>; $slot = Ok(#value); #value }`
+            const slot = try self.addExpectCaptureSlot(capture, region);
+            var name_buf: [40]u8 = undefined;
+            const name = std.fmt.bufPrint(&name_buf, "#expect_value_{d}", .{slot}) catch unreachable; // the prefix plus at most 10 digits of a u32 fits in 40 bytes
+            const value_ident = try self.env.insertIdent(Ident.for_text(name));
+            const value_pattern = try self.env.addPattern(Pattern{ .assign = .{ .ident = value_ident } }, region);
+
+            const stmts_top = self.env.store.scratchTop("statements");
+            const decl = try self.env.addStatement(Statement{ .s_decl = .{
+                .pattern = value_pattern,
+                .expr = expr_idx,
+                .anno = null,
+            } }, region);
+            try self.env.store.addScratchStatement(decl);
+            const written = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{ .pattern_idx = value_pattern } }, region);
+            try self.env.store.addScratchStatement(try self.addExpectCaptureSlotWrite(capture, slot, written, value.anchor));
+            const stmts = try self.env.store.statementSpanFrom(stmts_top);
+            const result = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{ .pattern_idx = value_pattern } }, region);
+            expr_idx = try self.env.addExpr(CIR.Expr{ .e_block = .{
+                .stmts = stmts,
+                .final_expr = result,
+            } }, region);
+            try capture.records.append(self.env.gpa, .{
+                .expect_stmt = 0,
+                .node_idx = @backingInt(ModuleEnv.nodeIdxFrom(expr_idx)),
+                .kind = @backingInt(ModuleEnv.ExpectCapture.Kind.value),
+                .slot = slot,
+                .anchor_start = value.anchor.start.offset,
+                .anchor_end = value.anchor.end.offset,
+                .region_start = region.start.offset,
+                .region_end = region.end.offset,
+            });
+        }
+    }
+
+    if (state.conditional) {
+        // `{ $slot = Ok({}); <expr> }`
+        const slot = try self.addExpectCaptureSlot(capture, region);
+        const stmts_top = self.env.store.scratchTop("statements");
+        const entered = try self.env.addExpr(CIR.Expr{ .e_empty_record = .{} }, region);
+        try self.env.store.addScratchStatement(try self.addExpectCaptureSlotWrite(capture, slot, entered, region));
+        const stmts = try self.env.store.statementSpanFrom(stmts_top);
+        expr_idx = try self.env.addExpr(CIR.Expr{ .e_block = .{
+            .stmts = stmts,
+            .final_expr = expr_idx,
+        } }, region);
+        try capture.records.append(self.env.gpa, .{
+            .expect_stmt = 0,
+            .node_idx = @backingInt(ModuleEnv.nodeIdxFrom(expr_idx)),
+            .kind = @backingInt(ModuleEnv.ExpectCapture.Kind.region),
+            .slot = slot,
+            .anchor_start = region.start.offset,
+            .anchor_end = region.end.offset,
+            .region_start = region.start.offset,
+            .region_end = region.end.offset,
+        });
+    }
+
+    return expr_idx;
+}
+
+/// A call to the compiler-owned `Str.inspect`.
+fn addStrInspectCall(self: *Self, operand: Expr.Idx, region: Region) std.mem.Allocator.Error!Expr.Idx {
+    const inspect_ident = try self.env.insertIdent(Ident.for_text("inspect"));
+    const callee = if (self.builtin_auto_imported_types.get(self.env.idents.str)) |str_info| blk: {
+        const str_stmt = str_info.statement_idx orelse
+            base.invariant("compiler invariant violated: auto-imported builtin type Str has no declaration", .{});
+        const type_node = str_info.env.getExposedNodeIndexByStatementIdx(str_stmt) orelse
+            base.invariant("compiler invariant violated: auto-imported builtin type Str has no exposed node", .{});
+        break :blk try self.canonicalizedExternalAssociatedLookup(
+            try self.getOrCreateCompilerBuiltinAutoImport(),
+            type_node,
+            self.env.idents.str,
+            inspect_ident,
+            region,
+        );
+    } else blk: {
+        // Builtin.roc refers to its own Str declaration.
+        const builtin_ident = try self.env.insertIdent(Ident.for_text("Builtin"));
+        const owner_path = self.moduleParserTypePathForSegments(&.{ builtin_ident, self.env.idents.str }) orelse
+            base.invariant("compiler invariant violated: Builtin.roc has no Builtin.Str type path", .{});
+        const qualified = try self.insertQualifiedIdent("Builtin.Str", "inspect");
+        const pattern = (try self.lookupOrCreateAssocValuePattern(owner_path, inspect_ident, qualified, region)) orelse
+            base.invariant("compiler invariant violated: Builtin.roc has no Builtin.Str.inspect value", .{});
+        break :blk try self.canonicalizedAssociatedLookup(owner_path, inspect_ident, pattern, region);
+    };
+    const args_start = self.env.store.scratchExprTop();
+    try self.env.store.addScratchExpr(operand);
+    const args = try self.env.store.exprSpanFrom(args_start);
+    return self.env.addExpr(.{ .e_call = .{
+        .func = callee.idx,
+        .args = args,
+        .called_via = .apply,
+    } }, region);
+}
+
+/// The failure of a diagrammed `expect` at one site: an `e_expect_err` whose
+/// message lists the rendering of every slot that exists so far, followed by
+/// the rendering of `payload` when the site has one. A slot created later
+/// belongs to an expression that cannot have finished when control is here.
+fn addExpectCaptureReport(
+    self: *Self,
+    capture: *ExpectCapture,
+    kind: ModuleEnv.ExpectCapture.Kind,
+    payload: ?Expr.Idx,
+    region: Region,
+) std.mem.Allocator.Error!Expr.Idx {
+    const elems_start = self.env.store.scratchExprTop();
+    for (capture.slots.items) |slot_pattern| {
+        const slot_value = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{ .pattern_idx = slot_pattern } }, region);
+        try self.env.store.addScratchExpr(try self.addStrInspectCall(slot_value, region));
+    }
+    if (payload) |payload_expr| try self.env.store.addScratchExpr(try self.addStrInspectCall(payload_expr, region));
+    const elems = try self.env.store.exprSpanFrom(elems_start);
+    const renderings = try self.env.addExpr(CIR.Expr{ .e_list = .{ .elems = elems } }, region);
+
+    const report = try self.env.addExpr(CIR.Expr{ .e_expect_err = .{
+        .expr = renderings,
+        .snippet = try self.env.insertString(self.env.getSource(region)),
+    } }, region);
+    try capture.records.append(self.env.gpa, .{
+        .expect_stmt = 0,
+        .node_idx = @backingInt(ModuleEnv.nodeIdxFrom(report)),
+        .kind = @backingInt(kind),
+        .slot = @intCast(capture.slots.items.len),
+        .anchor_start = region.start.offset,
+        .anchor_end = region.end.offset,
+        .region_start = region.start.offset,
+        .region_end = region.end.offset,
+    });
+    return report;
+}
+
+/// Complete a diagrammed `expect`: declare its slots ahead of the body, and
+/// fail with the capture report when the body is `False`. An expect that
+/// captured nothing keeps its body as written.
+///
+/// ```roc
+/// {
+///     var $slot_0 = Err({})
+///     ...
+///     <body> or <capture report>
+/// }
+/// ```
+fn finishExpectCaptureRoot(self: *Self, capture: *ExpectCapture, body: Expr.Idx) std.mem.Allocator.Error!Expr.Idx {
+    if (capture.slots.items.len == 0) return body;
+    const region = capture.final_region;
+    const body_region = self.env.store.getExprRegion(body);
+
+    const report = try self.addExpectCaptureReport(capture, .root_site, null, region);
+
+    const stmts_top = self.env.store.scratchTop("statements");
+    const try_target = try self.resolveTryNominalTarget();
+    for (capture.slots.items) |slot_pattern| {
+        const slot_region = self.env.store.getPatternRegion(slot_pattern);
+        const args_start = self.env.store.scratchExprTop();
+        try self.env.store.addScratchExpr(try self.env.addExpr(CIR.Expr{ .e_empty_record = .{} }, slot_region));
+        const args = try self.env.store.exprSpanFrom(args_start);
+        const not_reached = try self.addTryTagExpr(try_target, self.env.idents.err, args, slot_region);
+        try self.env.store.addScratchStatement(try self.env.addStatement(Statement{ .s_var = .{
+            .pattern_idx = slot_pattern,
+            .expr = not_reached,
+            .anno = null,
+        } }, slot_region));
+    }
+    const stmts = try self.env.store.statementSpanFrom(stmts_top);
+
+    const if_scratch_top = self.env.store.scratchIfBranchTop();
+    const if_branch_idx = try self.env.addIfBranch(Expr.IfBranch{
+        .cond = body,
+        .body = try self.addBoolTagExpr(self.env.idents.true_tag, body_region),
+    }, body_region);
+    try self.env.store.addScratchIfBranch(if_branch_idx);
+    const branches = try self.env.store.ifBranchSpanFrom(if_scratch_top);
+    const passed_or_report = try self.env.addExpr(Expr{ .e_if = .{
+        .branches = branches,
+        .final_else = report,
+        .origin = .short_circuit_or,
+    } }, body_region);
+
+    return try self.env.addExpr(CIR.Expr{ .e_block = .{
+        .stmts = stmts,
+        .final_expr = passed_or_report,
+    } }, body_region);
+}
+
 /// Canonicalize an `expect` written directly inside an associated block.
 ///
 /// A module-visible type's associated block is part of the module's top-level
@@ -4403,16 +4964,26 @@ fn breakWithoutLoopDiagnostic(self: *const Self, region: Region) Diagnostic {
 fn canonicalizeAssociatedExpectNow(self: *Self, work: AssociatedExpectWork) std.mem.Allocator.Error!void {
     const saved_expect = self.enterExpect(if (work.owner_is_module_visible) .top_level else .@"inline");
     defer self.exitExpect(saved_expect);
+    const capture = if (work.owner_is_module_visible) try self.beginExpectCapture(work.expect.body) else null;
+    defer if (capture) |owned| self.destroyExpectCapture(owned);
 
     const body = try self.canonicalizeExpr(work.expect.body);
-    try self.finishAssociatedExpect(work, body);
+    try self.finishAssociatedExpect(work, body, capture);
 }
 
-fn finishAssociatedExpect(self: *Self, work: AssociatedExpectWork, body: CanonicalizedExpr) std.mem.Allocator.Error!void {
+fn finishAssociatedExpect(
+    self: *Self,
+    work: AssociatedExpectWork,
+    canonicalized: CanonicalizedExpr,
+    capture: ?*ExpectCapture,
+) std.mem.Allocator.Error!void {
     const region = self.parse_ir.tokenizedRegionToRegion(work.expect.region);
+    var body = canonicalized;
+    if (capture) |active| body.idx = try self.finishExpectCaptureRoot(active, body.idx);
     const stmt_idx = try self.env.addStatement(Statement{ .s_expect = .{
         .body = body.idx,
     } }, region);
+    if (capture) |active| try self.recordExpectCaptures(active, stmt_idx);
 
     if (work.owner_is_module_visible) {
         try self.env.store.addScratchStatement(stmt_idx);
@@ -5062,15 +5633,19 @@ pub fn canonicalizeFile(
 
                 const saved_expect = self.enterExpect(.top_level);
                 defer self.exitExpect(saved_expect);
+                const capture = try self.beginExpectCapture(e.body);
+                defer self.destroyExpectCapture(capture);
 
                 // Canonicalize the expect expression
                 const can_expect = try self.canonicalizeExpr(e.body);
+                const expect_body = try self.finishExpectCaptureRoot(capture, can_expect.idx);
 
                 // Create expect statement
                 const expect_stmt = Statement{ .s_expect = .{
-                    .body = can_expect.idx,
+                    .body = expect_body,
                 } };
                 const expect_stmt_idx = try self.env.addStatement(expect_stmt, region);
+                try self.recordExpectCaptures(capture, expect_stmt_idx);
                 try self.env.store.addScratchStatement(expect_stmt_idx);
             },
             .@"for" => |for_stmt| {
@@ -9691,10 +10266,13 @@ fn addTryErrBranchValue(
     region: Region,
 ) std.mem.Allocator.Error!Expr.Idx {
     return switch (self.expect_context) {
-        .top_level => try self.env.addExpr(CIR.Expr{ .e_expect_err = .{
-            .expr = payload_expr,
-            .snippet = try self.env.insertString(self.env.getSource(region)),
-        } }, region),
+        .top_level => if (self.expect_capture) |capture|
+            try self.addExpectCaptureReport(capture, .try_site, payload_expr, region)
+        else
+            try self.env.addExpr(CIR.Expr{ .e_expect_err = .{
+                .expr = payload_expr,
+                .snippet = try self.env.insertString(self.env.getSource(region)),
+            } }, region),
         .@"inline" => try self.env.pushMalformed(Expr.Idx, Diagnostic{ .control_flow_in_expect = .{
             .region = region,
             .kind = .try_suffix,
@@ -11709,6 +12287,22 @@ fn runExprKernel(
             const idx = parse_work.idx;
             current_result_target = parse_work.target;
             const expr = self.parse_ir.store.getExpr(idx);
+            if (self.expect_capture) |capture| {
+                if (!parse_work.capture_entered) {
+                    if (capture.positions.fetchRemove(idx)) |position| {
+                        if (try self.enterExpectCapturePosition(capture, expr, position.value)) |finish| {
+                            try stacks.push(.finish_expect_capture, frame_allocator, finish);
+                            try stacks.push(.parse, frame_allocator, .{
+                                .idx = idx,
+                                .target = .scratch,
+                                .loop_body = parse_work.loop_body,
+                                .capture_entered = true,
+                            });
+                            continue :expr_kernel_loop .dispatch;
+                        }
+                    }
+                }
+            }
             if (parse_work.loop_body and expr != .block) {
                 // A loop body written as a single expression is that one
                 // statement, in a block whose final expression is `{}`.
@@ -12805,9 +13399,12 @@ fn runExprKernel(
                 .expect_body => |expect_work| {
                     const saved_expect = self.enterExpect(if (expect_work.owner_is_module_visible) .top_level else .@"inline");
                     errdefer self.exitExpect(saved_expect);
+                    const capture = if (expect_work.owner_is_module_visible) try self.beginExpectCapture(expect_work.expect.body) else null;
+                    errdefer if (capture) |owned| self.destroyExpectCapture(owned);
                     try stacks.push(.finish_associated_expect, frame_allocator, .{
                         .work = expect_work,
                         .saved_expect = saved_expect,
+                        .capture = capture,
                     });
                     try stacks.push(.parse, frame_allocator, .{ .idx = expect_work.expect.body, .target = .scratch });
                 },
@@ -12822,12 +13419,13 @@ fn runExprKernel(
         },
         .finish_associated_expect => {
             const state = stacks.take(.finish_associated_expect);
+            defer if (state.capture) |owned| self.destroyExpectCapture(owned);
             self.exitExpect(state.saved_expect);
 
             const result_start = child_slots.items.len - 1;
             const body = child_slots.items[result_start].expr;
             child_slots.shrinkRetainingCapacity(result_start);
-            try self.finishAssociatedExpect(state.work, body);
+            try self.finishAssociatedExpect(state.work, body, state.capture);
             try stacks.push(.associated_next, frame_allocator, state.work.state);
 
             continue :expr_kernel_loop .dispatch;
@@ -13724,6 +14322,16 @@ fn runExprKernel(
             const diverges = anyChildDiverges(child_slice);
             child_slots.shrinkRetainingCapacity(result_start);
             try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = expr_idx, .free_vars = free_vars_span, .diverges = diverges });
+
+            continue :expr_kernel_loop .dispatch;
+        },
+        .finish_expect_capture => {
+            const state = stacks.take(.finish_expect_capture);
+            const result_start = child_slots.items.len - 1;
+            var captured = child_slots.items[result_start].expr;
+            child_slots.shrinkRetainingCapacity(result_start);
+            captured.idx = try self.finishExpectCapture(state, captured);
+            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, captured);
 
             continue :expr_kernel_loop .dispatch;
         },
@@ -17039,6 +17647,7 @@ const ExprKernelLabel = enum {
     associated_exit,
     finish_associated_decl_body,
     finish_associated_expect,
+    finish_expect_capture,
     block_next,
     finish_block,
     finish_statement_list,
@@ -17103,6 +17712,9 @@ const ExprParseWork = struct {
     /// The expression is a loop body, which only includes statements: every
     /// line of it, including the last, is canonicalized as a statement.
     loop_body: bool = false,
+    /// The expression's position in a diagrammed `expect` is already entered:
+    /// this work canonicalizes the expression itself.
+    capture_entered: bool = false,
 };
 
 const ExprChildSlot = struct {
@@ -17135,6 +17747,8 @@ fn storeExprKernelOutput(
 const ExprFinishAssociatedExpectWork = struct {
     work: AssociatedExpectWork,
     saved_expect: SavedExpectState,
+    /// The expect's capture state, owned by this work, when it is a test root.
+    capture: ?*ExpectCapture,
 };
 
 const ExprFinishAssociatedDeclBodyWork = struct {
@@ -17557,6 +18171,7 @@ fn exprKernelPayload(comptime label: ExprKernelLabel) type {
         .associated_exit => *AssociatedItemsState,
         .finish_associated_decl_body => ExprFinishAssociatedDeclBodyWork,
         .finish_associated_expect => ExprFinishAssociatedExpectWork,
+        .finish_expect_capture => ExprFinishExpectCaptureWork,
         .block_next => ExprBlockNextWork,
         .finish_block => ExprFinishBlockWork,
         .finish_statement_list => ExprFinishStatementListWork,
@@ -17642,10 +18257,13 @@ const ExprKernelWork = struct {
                     continue;
                 },
                 .finish_associated_expect => {
-                    can.exitExpect(self.take(.finish_associated_expect).saved_expect);
+                    const finish = self.take(.finish_associated_expect);
+                    can.exitExpect(finish.saved_expect);
+                    if (finish.capture) |owned| can.destroyExpectCapture(owned);
                     continue;
                 },
                 .parse,
+                .finish_expect_capture,
                 .block_next,
                 .finish_block,
                 .finish_statement_list,
