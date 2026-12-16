@@ -40221,6 +40221,7 @@ fn isSliceField(comptime FT: type) bool {
 /// every field is byte-identical (incl. padding) after relocation. Validates the
 /// per-field serialize/deserialize wiring for any POD element shape.
 fn expectAllSliceStoreRoundTrips(comptime Store: type) artifact_serialize.TestError!void {
+    @setEvalBranchQuota(4000);
     const gpa = std.testing.allocator;
     var store: Store = .{};
     inline for (@typeInfo(Store).@"struct".field_names) |field_name| {
@@ -41059,8 +41060,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0xAE, 0x0C, 0x4B, 0xAA, 0xF9, 0xD5, 0x04, 0xF3, 0x73, 0x3A, 0x37, 0x50, 0xDE, 0x94, 0x98, 0x7F,
-        0xC9, 0x9F, 0x31, 0x5D, 0x36, 0x9E, 0x30, 0x7B, 0xDA, 0x97, 0x82, 0xF9, 0x97, 0x28, 0xF4, 0xE3,
+        0x38, 0x37, 0x0A, 0xD9, 0xC6, 0x26, 0x1E, 0x5F, 0x97, 0x1C, 0x2D, 0xB5, 0xDC, 0xBB, 0xF6, 0x19,
+        0xC5, 0xE1, 0x4F, 0x03, 0xBA, 0x4A, 0x03, 0x28, 0x1F, 0x34, 0xAB, 0xB5, 0x72, 0x1D, 0xEF, 0x90,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }
@@ -41084,13 +41085,13 @@ test "closed direct evidence excludes specialization-dependent nested recipes" {
         .{ .dispatcher_ty = callable_ty, .resolution = .{ .direct = evidence_0 } },
         .{ .dispatcher_ty = callable_ty, .resolution = .{ .direct = evidence_1 } },
     };
-    const procedure_target = static_dispatch.MethodTarget{
+    const procedure_target = static_dispatch.StoredMethodTarget{
         .module_idx = 0,
         .def_idx = def_0,
         .kind = .{ .procedure = .{ .proc = undefined, .template = undefined } },
         .callable_ty = callable_ty,
     };
-    const local_target = static_dispatch.MethodTarget{
+    const local_target = static_dispatch.StoredMethodTarget{
         .module_idx = 0,
         .def_idx = def_1,
         .kind = .{ .local_proc = .{
@@ -41100,7 +41101,7 @@ test "closed direct evidence excludes specialization-dependent nested recipes" {
         } },
         .callable_ty = callable_ty,
     };
-    var nodes = [_]static_dispatch.EvidenceNode{
+    var nodes = [_]static_dispatch.StoredEvidenceNode{
         .{ .target = procedure_target, .instantiation = .monomorphic, .nested = .{ .resolved = .{} } },
         .{ .target = procedure_target, .instantiation = .monomorphic, .nested = .from_callable },
         .{ .target = procedure_target, .instantiation = .monomorphic, .nested = .{ .resolved = .{ .start = 0, .len = 1 } } },
@@ -41140,7 +41141,7 @@ test "template dispatch classification separates direct calls from graph relatio
     const plan_2 = testIndexId(static_dispatch.StaticDispatchPlanId, 2);
     const plan_3 = testIndexId(static_dispatch.StaticDispatchPlanId, 3);
 
-    var evidence_nodes = [_]static_dispatch.EvidenceNode{
+    var evidence_nodes = [_]static_dispatch.StoredEvidenceNode{
         .{
             .target = .{
                 .module_idx = 0,
