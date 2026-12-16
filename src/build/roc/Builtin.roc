@@ -3339,6 +3339,7 @@ Builtin :: [].{
 		# thunk is the value of a block (`step: { || ... }`): a lambda that supplies
 		# a block's value is not generalized on its own, so the thunk's result has
 		# exactly the closed type of this field and compiles to a fixed layout,
+		# the thunk has no type variables of its own for a construction to fill,
 		# and as part of the record's value it is the packing a loop's step slot
 		# receives (design.md "Loop Step Slots").
 		len_if_known : Try(U64, [Unknown]),
