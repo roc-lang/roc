@@ -232,7 +232,7 @@ pub const HostJob = struct {
         // of this format; only Debug builds check that (design.md "Cache
         // storage"). The host's bytes the output begins with: an ELF
         // record holds the host after its header page, a Mach-O record's
-        // host leads up to its signature, a COFF record's up to its symbol
+        // host leads, a COFF record's up to its symbol
         // table.
         const length_matches = switch (self.spec.format) {
             .elf => host_prelink.View.lengthMatches(mapping),
@@ -413,7 +413,7 @@ fn linkMachOHost(ctx: *CliCtx, spec: *const HostSpec, provides: []const host_pre
     // the app imports it.
     var extra_args: std.ArrayList([]const u8) = .empty;
     defer extra_args.deinit(ctx.gpa);
-    try extra_args.appendSlice(ctx.gpa, &.{ "-headerpad", headerpad_arg, "-S", "-no_fixup_chains", "-adhoc_codesign" });
+    try extra_args.appendSlice(ctx.gpa, &.{ "-headerpad", headerpad_arg, "-S", "-no_fixup_chains", "-no_adhoc_codesign" });
     for (spec.keep) |name| {
         try extra_args.append(ctx.gpa, "-U");
         try extra_args.append(ctx.gpa, try std.fmt.allocPrint(ctx.arena, "_{s}", .{name}));

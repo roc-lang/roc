@@ -49,9 +49,13 @@ pub fn trampolineSize(arm64: bool) u64 {
 pub fn pageSize(arm64: bool) u64 {
     return if (arm64) 0x4000 else 0x1000;
 }
-/// The load commands a patch link adds: the text segment with one section,
-/// the data segment with two, the debug segment with three.
-pub const app_load_commands: u32 = (72 + 80) + (72 + 2 * 80) + (72 + 3 * 80);
+/// The segment commands a patch link adds: the text segment with one
+/// section, the data segment with two, the debug segment with three.
+pub const app_segment_commands: u32 = (72 + 80) + (72 + 2 * 80) + (72 + 3 * 80);
+/// The load commands a patch link adds: the app's segments, and the code
+/// signature's, which the host leaves to the patch link, as only the output
+/// is signed and the link of the host would hash every page for nothing.
+pub const app_load_commands: u32 = app_segment_commands + @sizeOf(macho.linkedit_data_command);
 /// Room reserved in the host's load commands for them.
 pub const headerpad: u32 = 0x1000;
 
@@ -365,7 +369,7 @@ const macho_platform_macos: u32 = 1;
 const macos_11: u32 = 0x000b_0000;
 
 /// The record format; bumped whenever `finish`'s output changes.
-pub const format_version: u32 = 4;
+pub const format_version: u32 = 5;
 const magic = "RHSM".*;
 
 /// One symbol the app region may import, as the host provides it.
@@ -399,7 +403,7 @@ pub const ProvideRecord = extern struct {
 const Trailer = extern struct {
     magic: [4]u8,
     version: u32,
-    /// The host's bytes: the file up to its code signature.
+    /// The host's bytes: the whole file, which carries no code signature.
     host_size: u64,
     /// Where `__LINKEDIT` starts in the host, which is where its mapped
     /// segments end.
@@ -450,16 +454,15 @@ pub const FinishError = Allocator.Error || error{
 pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, keep: []const []const u8, unwind_class: UnwindClass) FinishError![]align(16) u8 {
     var parsed: Executable.Parsed = undefined;
     const image = parsed.parse(exe) catch return error.UnexpectedHostLayout;
-    const signature = image.code_signature orelse return error.UnexpectedHostLayout;
+    if (image.code_signature != null) return error.UnexpectedHostLayout;
     if (image.first_content < image.commands_end + app_load_commands) return error.UnexpectedHostLayout;
-    if (@as(u64, signature.dataoff) + signature.datasize != exe.len) return error.UnexpectedHostLayout;
     if (image.chained_fixups or image.dyld_info == null or image.symtab == null or image.dysymtab == null) return error.UnexpectedHostLayout;
-    const host_size: u64 = signature.dataoff;
+    const host_size: u64 = exe.len;
     const page_size = pageSize(image.arm64);
     const trampoline_size = trampolineSize(image.arm64);
     const linkedit = image.segments[image.linkedit];
     if (linkedit.fileoff % page_size != 0 or linkedit.fileoff > host_size) return error.UnexpectedHostLayout;
-    // Every __LINKEDIT piece lies before the signature.
+    // Every __LINKEDIT piece lies within the file.
     if (image.linkeditEnd() > host_size) return error.UnexpectedHostLayout;
     const text = image.segments[image.text];
 
@@ -688,7 +691,7 @@ pub const View = struct {
         if (trailer.eh_records_offset + trailer.eh_records_size > trailer_offset) return error.InvalidRecord;
     }
 
-    /// The host executable's bytes up to its code signature.
+    /// The host executable's bytes.
     pub fn host(self: View) []const u8 {
         return self.bytes[0..@intCast(self.trailer.host_size)];
     }

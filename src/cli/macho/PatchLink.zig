@@ -1127,13 +1127,14 @@ const Layout = struct {
 };
 
 /// The three segment commands the link adds before `__LINKEDIT`'s.
-const inserted_commands: u32 = HostPrelink.app_load_commands;
+const inserted_commands: u32 = HostPrelink.app_segment_commands;
 
 /// Rewrite the host's load commands for the output: the app's segments
-/// inserted before `__LINKEDIT`, and every `__LINKEDIT` reference moved.
+/// inserted before `__LINKEDIT`, every `__LINKEDIT` reference moved, and
+/// the code signature's command appended.
 fn rewriteLoadCommands(out: []u8, exe: HostPrelink.Executable, layout: Layout) void {
     const linkedit_command = exe.segments[exe.linkedit].command_offset;
-    std.debug.assert(exe.commands_end + inserted_commands <= exe.first_content);
+    std.debug.assert(exe.commands_end + HostPrelink.app_load_commands <= exe.first_content);
     const moved = out[linkedit_command..exe.commands_end];
     @memmove(out[linkedit_command + inserted_commands ..][0..moved.len], moved);
     var at: usize = linkedit_command;
@@ -1185,11 +1186,15 @@ fn rewriteLoadCommands(out: []u8, exe: HostPrelink.Executable, layout: Layout) v
         const command = shift.of(data.command_offset);
         std.mem.writeInt(u32, out[command + 8 ..][0..4], if (data.datasize == 0) 0 else @intCast(layout.data_in_code_offset), .little);
     }
-    const signature = shift.of(exe.code_signature.?.command_offset);
-    std.mem.writeInt(u32, out[signature + 8 ..][0..4], @intCast(layout.signature_offset), .little);
-    std.mem.writeInt(u32, out[signature + 12 ..][0..4], @intCast(layout.signature_size), .little);
-    std.mem.writeInt(u32, out[16..20], exe.header.ncmds + 3, .little);
-    std.mem.writeInt(u32, out[20..24], exe.header.sizeofcmds + inserted_commands, .little);
+    const signature: macho.linkedit_data_command = .{
+        .cmd = .CODE_SIGNATURE,
+        .cmdsize = @sizeOf(macho.linkedit_data_command),
+        .dataoff = @intCast(layout.signature_offset),
+        .datasize = @intCast(layout.signature_size),
+    };
+    @memcpy(out[exe.commands_end + inserted_commands ..][0..@sizeOf(macho.linkedit_data_command)], std.mem.asBytes(&signature));
+    std.mem.writeInt(u32, out[16..20], exe.header.ncmds + 4, .little);
+    std.mem.writeInt(u32, out[20..24], exe.header.sizeofcmds + HostPrelink.app_load_commands, .little);
 }
 
 /// Write the debug information's segment command. The segment is unmapped,
