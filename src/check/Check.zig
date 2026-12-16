@@ -800,7 +800,8 @@ checking_immediate_callee: bool = false,
 /// `checkExprRepl` checks, which no enclosing expression consumes. An expression-position
 /// function generalizes only here or as a binding's right-hand side: every
 /// other consumer (a call or method operand, a receiver, a condition, the
-/// value of a block, conditional, match, or lambda body) uses the value's
+/// value of a block, conditional, match, or lambda body, a mutable `var`'s
+/// initializer or reassigned value) uses the value's
 /// own type, so a generalized lambda there would leak its quantified
 /// variables into the enclosing expression's type (design.md "Value
 /// Bindings Generalize By Expression").
