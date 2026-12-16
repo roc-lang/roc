@@ -1746,17 +1746,16 @@ const TypeTable = struct {
     /// opens at different arguments (which convert to different structures).
     open_ctx: u32 = 0,
     next_open_ctx: u32 = 0,
-    /// Stable open-context ids keyed by open identity (declaration + resolved
-    /// args), so the same concrete backing opened at multiple use sites shares
-    /// one context and its per-open entries deduplicate (a monotonic counter
-    /// would mint duplicate anonymous structs that the ABI emitter can't
-    /// reconcile).
+    /// Stable open-context ids keyed by open identity (see `OpenCtxEntry`), so
+    /// the same concrete backing opened at multiple use sites shares one
+    /// context and its per-open entries deduplicate (a monotonic counter would
+    /// mint duplicate anonymous structs that the ABI emitter can't reconcile).
     open_ctxs: std.ArrayList(OpenCtxEntry) = .empty,
     /// Per-open memo (keyed by open ctx + checked type) providing dedup for
     /// non-nominal declaration-space types while `var_map` is bypassed.
     open_memo: std.AutoHashMap(OpenMemoKey, u64),
     /// Nominal backings currently being opened, so a recursive backing
-    /// reference to the same (declaration, args) resolves to the in-progress
+    /// reference to the same open identity resolves to the in-progress
     /// type-table entry instead of opening forever.
     active_opens: std.ArrayList(ActiveOpen) = .empty,
     gpa: std.mem.Allocator,
@@ -1828,14 +1827,23 @@ const TypeTable = struct {
     };
 
     const ActiveOpen = struct {
-        decl: NominalDeclIdentity,
-        arg_keys: []const TypeTableKey,
+        ctx: u32,
         entry_idx: u64,
     };
 
+    /// The identity of a backing opening: the declaration, its application's
+    /// args resolved through the bindings active where it is opened, and the
+    /// context those args are read in. An arg resolves to a checked type in
+    /// the declaration space of the enclosing backing, so one that still
+    /// mentions a bound formal (`{ a : p0 }` in `N0(p0) := Try({ a : p0 }, Str)`)
+    /// means a different type under each instantiation of that enclosing
+    /// backing; `scope` is then the enclosing open's context, which pins those
+    /// bindings. Args that mention no bound formal mean the same type wherever
+    /// they appear, so their `scope` is 0 and every use site shares the open.
     const OpenCtxEntry = struct {
         decl: NominalDeclIdentity,
         arg_keys: []const TypeTableKey,
+        scope: u32,
         ctx: u32,
     };
 
@@ -1867,7 +1875,6 @@ const TypeTable = struct {
         self.var_map.deinit();
         self.template_bindings.deinit();
         self.open_memo.deinit();
-        for (self.active_opens.items) |open| self.gpa.free(open.arg_keys);
         self.active_opens.deinit(self.gpa);
         for (self.open_ctxs.items) |entry| self.gpa.free(entry.arg_keys);
         self.open_ctxs.deinit(self.gpa);
@@ -1875,26 +1882,43 @@ const TypeTable = struct {
         self.box_wrappers.deinit(self.gpa);
     }
 
-    /// Find or assign a stable open-context id for an open identity.
+    /// Find or assign the stable open-context id for opening the backing of
+    /// `nominal` (an application of `lookup`'s declaration) under the active
+    /// bindings. See `OpenCtxEntry` for what identifies an open.
     fn ctxForOpen(
         self: *TypeTable,
-        decl: NominalDeclIdentity,
-        arg_keys: []const TypeTableKey,
+        artifact: *const CheckedArtifact.CheckedModuleArtifact,
+        nominal: CheckedArtifact.CheckedNominalType,
+        lookup: NominalDeclarationLookup,
     ) Allocator.Error!u32 {
+        const decl = lookup.identity();
+        const arg_keys = try self.gpa.alloc(TypeTableKey, nominal.args.len);
+        var owned = false;
+        defer if (!owned) self.gpa.free(arg_keys);
+        var scope: u32 = 0;
+        for (nominal.args, arg_keys) |arg, *arg_key| {
+            const resolved = try self.substituteFormal(artifact, arg);
+            arg_key.* = .{ .artifact_key = resolved.artifact.key, .checked_type = resolved.checked_type };
+            if (scope == 0 and self.template_bindings.count() != 0 and try self.mentionsBoundFormal(resolved.artifact, resolved.checked_type)) {
+                scope = self.open_ctx;
+            }
+        }
         for (self.open_ctxs.items) |entry| {
+            if (entry.scope != scope) continue;
             if (!entry.decl.eql(decl)) continue;
             if (!typeTableKeysEqual(entry.arg_keys, arg_keys)) continue;
             return entry.ctx;
         }
+        try self.open_ctxs.ensureUnusedCapacity(self.gpa, 1);
         self.next_open_ctx += 1;
         const ctx = self.next_open_ctx;
-        const owned = try self.gpa.dupe(TypeTableKey, arg_keys);
-        errdefer self.gpa.free(owned);
-        try self.open_ctxs.append(self.gpa, .{
+        self.open_ctxs.appendAssumeCapacity(.{
             .decl = decl,
-            .arg_keys = owned,
+            .arg_keys = arg_keys,
+            .scope = scope,
             .ctx = ctx,
         });
+        owned = true;
         return ctx;
     }
 
@@ -2284,26 +2308,19 @@ const TypeTable = struct {
     /// If a checked type is a non-builtin nominal application with a resolvable
     /// declaration, return the identity (declaration + resolved args) used to
     /// detect recursive backing references during opening. Caller owns arg_keys.
-    fn nominalOpenIdentity(
+    /// The open-context id of a user-declared nominal application's backing
+    /// opening, or null for any other type.
+    fn nominalOpenCtx(
         self: *TypeTable,
         artifact: *const CheckedArtifact.CheckedModuleArtifact,
         checked_type: CheckedArtifact.CheckedTypeId,
-    ) Allocator.Error!?struct { decl: NominalDeclIdentity, arg_keys: []TypeTableKey } {
+    ) Allocator.Error!?u32 {
         const payload = checkedTypePayload(artifact, checked_type);
         if (payload != .nominal) return null;
         const nominal = payload.nominal;
         if (nominal.builtin != null) return null;
         const lookup = self.nominalDeclarationFor(artifact, nominal) orelse return null;
-        const arg_keys = try self.gpa.alloc(TypeTableKey, nominal.args.len);
-        errdefer self.gpa.free(arg_keys);
-        for (nominal.args, arg_keys) |arg, *arg_key| {
-            const resolved = try self.substituteFormal(artifact, arg);
-            arg_key.* = .{ .artifact_key = resolved.artifact.key, .checked_type = resolved.checked_type };
-        }
-        return .{
-            .decl = lookup.identity(),
-            .arg_keys = arg_keys,
-        };
+        return try self.ctxForOpen(artifact, nominal, lookup);
     }
 
     fn freeEntry(self: *TypeTable, entry: CollectedTypeInfo) void {
@@ -2559,16 +2576,12 @@ const TypeTable = struct {
             return error.UnresolvedByValue;
         }
 
-        // A recursive backing reference to a nominal currently being opened (same
-        // declaration + resolved args) resolves to that open's in-progress entry.
-        const open_identity = try self.nominalOpenIdentity(artifact, checked_type);
-        var open_arg_keys: ?[]TypeTableKey = if (open_identity) |ident| ident.arg_keys else null;
-        defer if (open_arg_keys) |keys| self.gpa.free(keys);
-        if (open_identity) |ident| {
+        // A recursive backing reference to a nominal currently being opened
+        // (same open identity) resolves to that open's in-progress entry.
+        const nominal_ctx = try self.nominalOpenCtx(artifact, checked_type);
+        if (nominal_ctx) |ctx| {
             for (self.active_opens.items) |open| {
-                if (!open.decl.eql(ident.decl)) continue;
-                if (!typeTableKeysEqual(open.arg_keys, ident.arg_keys)) continue;
-                return open.entry_idx;
+                if (open.ctx == ctx) return open.entry_idx;
             }
         }
 
@@ -2599,21 +2612,11 @@ const TypeTable = struct {
             break :idx reserved;
         };
 
-        // Register this nominal as an active open (transferring ownership of
-        // arg_keys) so its backing's recursive references resolve to `idx`.
-        var pushed_open = false;
-        if (open_identity) |ident| {
-            try self.active_opens.append(self.gpa, .{
-                .decl = ident.decl,
-                .arg_keys = ident.arg_keys,
-                .entry_idx = idx,
-            });
-            open_arg_keys = null; // ownership moved to active_opens
-            pushed_open = true;
-        }
-        defer if (pushed_open) {
-            const popped = self.active_opens.pop().?;
-            self.gpa.free(popped.arg_keys);
+        // Register this nominal as an active open so its backing's recursive
+        // references resolve to `idx`.
+        if (nominal_ctx) |ctx| try self.active_opens.append(self.gpa, .{ .ctx = ctx, .entry_idx = idx });
+        defer if (nominal_ctx != null) {
+            _ = self.active_opens.pop();
         };
 
         const repr: CollectedTypeRepr = switch (position) {
@@ -3726,15 +3729,9 @@ const TypeTable = struct {
             const formals = decl.formalArgs(&lookup.artifact.checked_types);
             if (formals.len != nominal.args.len) glueInvariant("nominal application arity disagreed with its declaration in glue backing opening", .{});
 
-            // Resolve the application's args through the CURRENT (outer)
-            // bindings before this open's bindings shadow anything, giving the
-            // open its concrete identity.
-            const resolved_arg_keys = try self.gpa.alloc(TypeTableKey, nominal.args.len);
-            defer self.gpa.free(resolved_arg_keys);
-            for (nominal.args, resolved_arg_keys) |arg, *arg_key| {
-                const resolved = try self.substituteFormal(artifact, arg);
-                arg_key.* = .{ .artifact_key = resolved.artifact.key, .checked_type = resolved.checked_type };
-            }
+            // Identify the open through the CURRENT (outer) bindings, before
+            // this open's bindings shadow anything.
+            const ctx = try self.ctxForOpen(artifact, nominal, lookup);
 
             const saved = try self.gpa.alloc(?BoundSource, formals.len);
             defer self.gpa.free(saved);
@@ -3768,7 +3765,7 @@ const TypeTable = struct {
             }
 
             const prev_ctx = self.open_ctx;
-            self.open_ctx = try self.ctxForOpen(lookup.identity(), resolved_arg_keys);
+            self.open_ctx = ctx;
             defer self.open_ctx = prev_ctx;
 
             // The backing may itself be a formal (`Wrapper(a) := a`), which the
@@ -5873,43 +5870,15 @@ test "glue platform schema lock rejects field rename addition and type mutation"
     }
 }
 
-fn issue13715OkPayload(table: *const TypeTable, root: u64) u64 {
-    const repr = table.entries.items[@intCast(root)].repr;
-    for (repr.tag_union.tags) |tag| {
-        if (std.mem.eql(u8, tag.name, "Ok")) return tag.payload_ids[0];
-    }
-    unreachable;
-}
-
-// Repro for https://github.com/roc-lang/roc/issues/13715: a generic nominal
-// whose backing applies another generic nominal to a composite argument
-// mentioning its parameter. `N0({})` and `N0(F64)` have different `Ok`
-// payloads (`{ a : {} }` and `{ a : F64 }`), so each gets its own glue entry,
-// and both get their own committed layouts.
-test "issue 13715: nested generic nominal with a composite argument is converted per instantiation" {
+/// Builds a single-file platform, registers each provided export's signature
+/// with one `TypeTable` the way `rocGlueInner` does, attaches committed
+/// layouts, and hands the table and the exports' result entries to `checkTable`.
+fn expectGlueTypeTable(source: []const u8, comptime checkTable: fn (table: *const TypeTable, results: []const u64) anyerror!void) !void {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "main.roc", .data =
-        \\platform "repro"
-        \\    requires { unused : {} -> {} }
-        \\    exposes []
-        \\    packages {}
-        \\    provides {
-        \\        "entry_0": entry_0,
-        \\        "entry_1": entry_1,
-        \\    }
-        \\    targets: {}
-        \\
-        \\N0(p0) := Try({ a : p0 }, Str)
-        \\
-        \\entry_0 : {} -> N0({})
-        \\entry_0 = |_| N0.(Ok({ a: {} }))
-        \\
-        \\entry_1 : {} -> N0(F64)
-        \\entry_1 = |_| N0.(Ok({ a: 2.5 }))
-    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.roc", .data = source });
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(cwd);
     const path = try tmp.dir.realPathFileAlloc(io, "main.roc", gpa);
@@ -5934,23 +5903,155 @@ test "issue 13715: nested generic nominal with a composite argument is converted
     }
     const artifact = platform orelse return error.TestUnexpectedResult;
     const exports = artifact.provided_exports.exports.items();
-    try std.testing.expectEqual(@as(usize, 2), exports.len);
 
     var table = TypeTable.init(gpa, &artifacts);
     defer table.deinit();
-    var results: [2]u64 = undefined;
-    for (exports, &results) |provided, *result| {
+    const results = try gpa.alloc(u64, exports.len);
+    defer gpa.free(results);
+    for (exports, results) |provided, *result| {
         table.boundary_value_name = artifact.canonical_names.exportNameText(provided.procedure.source_name);
-        const signature = try table.providedProcedureSignature(artifact, provided.procedure.checked_type);
-        defer gpa.free(signature.arg_ids);
+        const signature = table.providedProcedureSignature(artifact, provided.procedure.checked_type) catch |err| {
+            if (table.unresolved_error) |msg| std.debug.print("{s}\n", .{msg});
+            return err;
+        };
+        gpa.free(signature.arg_ids);
         result.* = signature.ret_id;
     }
     table.boundary_value_name = null;
-
-    // `{ a : {} }` and `{ a : F64 }` are different types.
-    try std.testing.expect(issue13715OkPayload(&table, results[0]) != issue13715OkPayload(&table, results[1]));
-
     try table.attachAbiLayouts(&env);
-    const payload_1 = table.entries.items[@intCast(issue13715OkPayload(&table, results[1]))];
-    try std.testing.expectEqual(@as(u64, 8), payload_1.abi.?.size_align.size64);
+    try checkTable(&table, results);
+}
+
+fn issue13715Payload(table: *const TypeTable, root: u64, tag_name: []const u8) u64 {
+    for (table.entries.items[@intCast(root)].repr.tag_union.tags) |tag| {
+        if (std.mem.eql(u8, tag.name, tag_name)) return tag.payload_ids[0];
+    }
+    unreachable;
+}
+
+// https://github.com/roc-lang/roc/issues/13715: a generic nominal whose
+// backing applies another generic nominal to a composite argument that
+// mentions its own parameter. Each instantiation of the outer nominal is a
+// different type all the way down.
+test "issue 13715: nested generic nominal with a composite argument is converted per instantiation" {
+    // `N0({})` and `N0(F64)` have different `Ok` payloads (`{ a : {} }` and
+    // `{ a : F64 }`), so each gets its own glue entry and committed layout.
+    try expectGlueTypeTable(
+        \\platform "repro"
+        \\    requires { unused : {} -> {} }
+        \\    exposes []
+        \\    packages {}
+        \\    provides {
+        \\        "entry_0": entry_0,
+        \\        "entry_1": entry_1,
+        \\    }
+        \\    targets: {}
+        \\
+        \\N0(p0) := Try({ a : p0 }, Str)
+        \\
+        \\entry_0 : {} -> N0({})
+        \\entry_0 = |_| N0.(Ok({ a: {} }))
+        \\
+        \\entry_1 : {} -> N0(F64)
+        \\entry_1 = |_| N0.(Ok({ a: 2.5 }))
+    , struct {
+        fn check(table: *const TypeTable, results: []const u64) !void {
+            const payload_0 = issue13715Payload(table, results[0], "Ok");
+            const payload_1 = issue13715Payload(table, results[1], "Ok");
+            try std.testing.expect(payload_0 != payload_1);
+            try std.testing.expectEqual(@as(u64, 0), table.entries.items[@intCast(payload_0)].abi.?.size_align.size64);
+            try std.testing.expectEqual(@as(u64, 8), table.entries.items[@intCast(payload_1)].abi.?.size_align.size64);
+        }
+    }.check);
+
+    // A tag union argument mentioning the parameter.
+    try expectGlueTypeTable(
+        \\platform "repro"
+        \\    requires { unused : {} -> {} }
+        \\    exposes []
+        \\    packages {}
+        \\    provides {
+        \\        "entry_0": entry_0,
+        \\        "entry_1": entry_1,
+        \\    }
+        \\    targets: {}
+        \\
+        \\N0(p0) := Try(U64, [G(p0), D])
+        \\
+        \\entry_0 : {} -> N0(U8)
+        \\entry_0 = |_| N0.(Err(G(1)))
+        \\
+        \\entry_1 : {} -> N0(Str)
+        \\entry_1 = |_| N0.(Err(G("x")))
+    , struct {
+        fn check(table: *const TypeTable, results: []const u64) !void {
+            const g_0 = issue13715Payload(table, issue13715Payload(table, results[0], "Err"), "G");
+            const g_1 = issue13715Payload(table, issue13715Payload(table, results[1], "Err"), "G");
+            try std.testing.expect(table.entries.items[@intCast(g_0)].repr == .u8_);
+            try std.testing.expect(table.entries.items[@intCast(g_1)].repr == .str_);
+        }
+    }.check);
+
+    // `Box(U8)` and `Box(Str)` share a layout, so conflating them corrupts
+    // the generated element type without tripping any layout check.
+    try expectGlueTypeTable(
+        \\platform "repro"
+        \\    requires { unused : {} -> {} }
+        \\    exposes []
+        \\    packages {}
+        \\    provides {
+        \\        "entry_0": entry_0,
+        \\        "entry_1": entry_1,
+        \\    }
+        \\    targets: {}
+        \\
+        \\N0(p0) := List(p0)
+        \\N1(p0) := N0(Box(p0))
+        \\
+        \\entry_0 : {} -> N1(U8)
+        \\entry_0 = |_| N1.(N0.([]))
+        \\
+        \\entry_1 : {} -> N1(Str)
+        \\entry_1 = |_| N1.(N0.([]))
+    , struct {
+        fn check(table: *const TypeTable, results: []const u64) !void {
+            var boxed: [2]CollectedTypeRepr = undefined;
+            for (results, &boxed) |root, *repr| {
+                const elem = table.entries.items[@intCast(root)].repr.list.elem_id;
+                repr.* = table.entries.items[@intCast(table.entries.items[@intCast(elem)].repr.box.inner_id)].repr;
+            }
+            try std.testing.expect(boxed[0] == .u8_);
+            try std.testing.expect(boxed[1] == .str_);
+        }
+    }.check);
+
+    // Opening `N1(N1(p1))` inside `N2`, itself inside `N1(N2(...))`, reaches
+    // the same declaration-space arguments as the enclosing `N1` open that is
+    // still in progress. It is a different instantiation, so it is converted
+    // rather than reusing that unfinished entry.
+    try expectGlueTypeTable(
+        \\platform "repro"
+        \\    requires { unused : {} -> {} }
+        \\    exposes []
+        \\    packages {}
+        \\    provides { "entry_0": entry_0 }
+        \\    targets: {}
+        \\
+        \\N1(p0) := Try(Try(p0, p0), I32)
+        \\N2(p0, p1) := Try(N1(U8), N1(N1(p1)))
+        \\
+        \\entry_0 : {} -> N1(N2(U64, U64))
+        \\entry_0 = |_| N1.(Err(7))
+    , struct {
+        fn check(table: *const TypeTable, results: []const u64) !void {
+            // N1(N2(U64, U64)) -> Ok: Try(N2, N2) -> Ok: N2(U64, U64)
+            // -> Err: N1(N1(U64)) -> Ok: Try(N1(U64), N1(U64)) -> Ok: N1(U64)
+            // -> Ok: Try(U64, U64) -> Ok: U64
+            var entry = results[0];
+            for ([_][]const u8{ "Ok", "Ok", "Err", "Ok", "Ok", "Ok", "Ok" }) |tag| {
+                entry = issue13715Payload(table, entry, tag);
+            }
+            try std.testing.expect(table.entries.items[@intCast(entry)].repr == .u64_);
+        }
+    }.check);
 }
