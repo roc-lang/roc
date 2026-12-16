@@ -37,7 +37,7 @@ const type_mismatch_source =
     \\}
 ;
 
-fn expectUndefinedNameLowers(strategy: base.SpecializationStrategy) !void {
+fn expectUndefinedNameLowers(strategy: base.SpecializationStrategy) harness.LowerToLirHarnessError!void {
     try harness.expectLowersToLirWithOptions(undefined_name_source, .{
         .allow_user_errors = true,
         .expected_report_title = "Name Not In Scope",
@@ -45,7 +45,7 @@ fn expectUndefinedNameLowers(strategy: base.SpecializationStrategy) !void {
     });
 }
 
-fn expectTypeMismatchLowers(strategy: base.SpecializationStrategy) !void {
+fn expectTypeMismatchLowers(strategy: base.SpecializationStrategy) harness.LowerToLirHarnessError!void {
     try harness.expectLowersToLirWithOptions(type_mismatch_source, .{
         .allow_user_errors = true,
         .expected_report_title = "Type Mismatch",
