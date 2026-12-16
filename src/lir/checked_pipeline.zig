@@ -2441,6 +2441,7 @@ fn finishLoweredOutput(
         defer if (guarded_reads) |*set| set.deinit(allocator);
         _ = try ScopedGvn.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, if (guarded_reads) |*set| set else null);
         scoped_gvn_scope.end();
+        PassDump.program(&lowered.lir_result, "after_scoped_gvn");
     }
     if (target.sink_pure) {
         var sink_pure_scope = PassStepScope.begin(target.timing, .sink_pure);
@@ -2448,6 +2449,7 @@ fn finishLoweredOutput(
         defer if (guarded_reads) |*set| set.deinit(allocator);
         _ = try SinkPure.run(allocator, &lowered.lir_result.store, if (guarded_reads) |*set| set else null);
         sink_pure_scope.end();
+        PassDump.program(&lowered.lir_result, "after_sink_pure");
     }
     // Every erased call names the allocation root its closure's unit belongs
     // to, reached through the representation-transparent aliases of the
@@ -2533,6 +2535,7 @@ fn finishLoweredOutput(
     if (target.timing) |timing| timing.addArcParallel(arc_metrics.?.*);
     if (arc_detail) |*detail| target.timing.?.addArc(detail);
     arc_timing_scope.end();
+    PassDump.program(&lowered.lir_result, "after_arc");
 
     // Which function parameters never outlive their call, and the callables
     // built in their caller's frame for them (design.md "Frame Callables").

@@ -30486,7 +30486,11 @@ and the receiver copies a list only it uses: `a2 = push_a(s, 3)` followed by a
 read of `s.b` appends to a copy of `s.a`. Each such statement is a whole-move
 site, and its mask is the container's fields with no later observation on any
 path: no field read, no mention of a borrowed read's forest or of a lent
-result, no other whole use. The mask comes from the same backward observation
+result, no other whole use. The mask also leaves out every field another
+operand of the same statement reads through such a borrow: `build(s, s.a, 0)`
+lends `s.a` to the callee beside `s`, so the container keeps its own unit of
+`s.a` while the callee runs, and the callee's unit is never the only one that
+borrow relies on, while `s.b`, which nothing else reads, is still given up. The mask comes from the same backward observation
 solution that demotes takes, so a site in a loop that does not re-run the
 container's definition observes itself and gives nothing up, and a field read
 again after the call stays shared, as it must. A container with no
@@ -30510,8 +30514,11 @@ retain.
 Emission applies a site only where it actually retains: the container is in
 the path state with every field, the call does not replace the frame, no
 outcome receipt covers the position, and no other operand of the statement
-lends the same value, since the callee could release its unit of a field while
-that operand still reads it. Emission then pays the ordinary whole retain,
+borrows from the container through an extra anchor of a borrow with several
+lenders (see Borrows Beyond One Lender). Dismantle analysis follows each
+borrow's solved lender chain, so it cannot name the fields such a borrow
+reads, and the callee could release its unit of one while that operand still
+reads it. Emission then pays the ordinary whole retain,
 releases the masked fields from the container's own unit before the receiver
 runs (after a struct site's store and its retain, since the struct runs no
 code), and continues with the remaining fields as the container's residual.
