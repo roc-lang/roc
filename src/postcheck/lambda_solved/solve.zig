@@ -8462,15 +8462,12 @@ test "issue 12616 compatibility retains interleaved recursive proofs across unre
     try types.set(b, .{ .tuple = try types.addSpan(&.{ right_leaf, b }) });
     const c = try types.add(.{ .box = left_leaf });
     const d = try types.add(.{ .box = left_leaf });
-    const live_before = allocations.allocated_bytes - allocations.freed_bytes;
-    const allocations_before = allocations.allocations;
     try std.testing.expect(try solver.typesCompatible(a, b));
     try std.testing.expect(try solver.typesCompatible(c, d));
     const initial = counters.compatibility_pairs;
     const bytes = solver.compatibility_proofs.retainedPayloadBytes();
     const allocated = allocations.allocations;
     const total_allocated_bytes = allocations.allocated_bytes;
-    std.debug.print("12616 lambda solved: pairs={d} facts={d} payload_bytes={d} query_owned_bytes={d} query_allocations={d}; 512 A/B repetitions allocate and expand nothing\n", .{ initial, solver.compatibility_proofs.proven.count(), bytes, allocations.allocated_bytes - allocations.freed_bytes - live_before, allocated - allocations_before });
     for (0..512) |_| {
         try std.testing.expect(try solver.typesCompatible(a, b));
         try std.testing.expect(try solver.typesCompatible(c, d));
