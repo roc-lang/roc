@@ -22998,11 +22998,7 @@ fn generateForClauseAliasApplication(
             try self.markErroneous(anno_var);
             return;
         },
-        .flex, .rigid, .field_presence, .structure => {
-            std.debug.assert(false);
-            try self.markErroneous(anno_var);
-            return;
-        },
+        .flex, .rigid, .field_presence, .structure => base.invariant("check invariant violated: a for-clause alias declaration resolves to an alias or an error", .{}),
     };
 
     const num_expected_args = self.types.sliceAliasArgs(decl_alias).len;
@@ -31545,7 +31541,7 @@ fn setBuiltinTypeContent(
     defer trace.end();
 
     switch (anno_builtin_type) {
-        .u8, .u16, .u32, .u64, .u128, .i8, .i16, .i32, .i64, .i128, .f32, .f64, .dec => {
+        inline .u8, .u16, .u32, .u64, .u128, .i8, .i16, .i32, .i64, .i128, .f32, .f64, .dec => |number| {
             // Number types take no type arguments.
             if (anno_args.len != 0) {
                 _ = try self.problems.appendProblem(.{ .type_apply_mismatch_arities = .{
@@ -31558,23 +31554,7 @@ fn setBuiltinTypeContent(
                 return;
             }
 
-            const num_kind: CIR.NumKind = switch (anno_builtin_type) {
-                .u8 => .u8,
-                .u16 => .u16,
-                .u32 => .u32,
-                .u64 => .u64,
-                .u128 => .u128,
-                .i8 => .i8,
-                .i16 => .i16,
-                .i32 => .i32,
-                .i64 => .i64,
-                .i128 => .i128,
-                .f32 => .f32,
-                .f64 => .f64,
-                .dec => .dec,
-                .list, .box, .num => unreachable,
-            };
-            try self.unifyWith(anno_var, try self.mkNumberTypeContent(num_kind), env);
+            try self.unifyWith(anno_var, try self.mkNumberTypeContent(@field(CIR.NumKind, @tagName(number))), env);
         },
         .list => {
             // Then check arity
