@@ -18787,19 +18787,24 @@ test "RC specialization: owned-only field take demands an owned variant" {
     try testing.expectEqual(@as(usize, 1), f.countRc(field, .incref));
 }
 
-test "RC specialization: only a forward at its parameter's last use passes on an owned-variant benefit" {
-    for ([_]bool{ true, false }) |last_use| {
-        try expectForwardBenefitAtLastUse(last_use);
+const ForwardAfter = enum { nothing, taken_field, other_field };
+
+test "RC specialization: a forward passes on an owned-variant benefit only where its callee can take the field uniquely" {
+    for ([_]ForwardAfter{ .nothing, .taken_field, .other_field }) |after| {
+        try expectForwardBenefit(after);
     }
 }
 
-/// `leaf(p)` takes field 0 of its borrowed pair in an owned variant. With
-/// `last_use`, `fwd(q) = leaf(q)` forwards its pair at its last use, so a
-/// caller passing a dying pair demands owned variants of both. Without it,
-/// `fwd(q) = { n = leaf(q); r = q.1; read(r) }` reads field 1 after the
-/// call: an owned `fwd` would retain the pair there and hand `leaf` a shared
-/// unit, so no variant gains anything and none is emitted.
-fn expectForwardBenefitAtLastUse(last_use: bool) (Allocator.Error || ResourceError || ArcTest.ExpectError)!void {
+/// `leaf(p)` takes field 0 of its borrowed pair in an owned variant, and
+/// `fwd(q)` passes its pair to `leaf`. With `.nothing` that call is the
+/// pair's last use, so a caller passing a dying pair demands owned variants
+/// of both. With `.taken_field`, `fwd` reads field 0 afterwards: an owned
+/// `fwd` must keep that field, so `leaf` would receive a shared unit of it,
+/// no variant gains anything, and none is emitted. With `.other_field`,
+/// `fwd` reads field 1 afterwards: an owned `fwd` releases its unit of
+/// field 0 before the call (a whole move), so `leaf`'s owned variant takes
+/// the only unit and both variants are emitted.
+fn expectForwardBenefit(after: ForwardAfter) (Allocator.Error || ResourceError || ArcTest.ExpectError)!void {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
 
@@ -18826,7 +18831,7 @@ fn expectForwardBenefitAtLastUse(last_use: bool) (Allocator.Error || ResourceErr
     const fwd_result = try f.local(.i64);
     const fwd_field = try f.local(f.list_i64);
     const fwd_read_result = try f.local(.i64);
-    const fwd_after = if (last_use)
+    const fwd_after = if (after == .nothing)
         try f.ret(fwd_result)
     else blk: {
         const fwd_ret = try f.ret(fwd_read_result);
@@ -18836,7 +18841,7 @@ fn expectForwardBenefitAtLastUse(last_use: bool) (Allocator.Error || ResourceErr
             .args = try f.span(&.{fwd_field}),
             .next = fwd_ret,
         } }, .test_fixture);
-        break :blk try f.assignRefField(fwd_field, fwd_param, 1, fwd_read_call);
+        break :blk try f.assignRefField(fwd_field, fwd_param, if (after == .taken_field) 0 else 1, fwd_read_call);
     };
     const fwd_call = try f.store.addCFStmt(.{ .assign_call = .{
         .target = fwd_result,
@@ -18865,9 +18870,10 @@ fn expectForwardBenefitAtLastUse(last_use: bool) (Allocator.Error || ResourceErr
     const base_proc_count = f.store.procSpecCount();
     _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
 
+    const variants: usize = if (after == .taken_field) 0 else 2;
     try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(fwd).rc_borrowed_params & 1);
-    try testing.expectEqual(base_proc_count + @as(usize, if (last_use) 2 else 0), f.store.procSpecCount());
-    try f.expectRc(pair, 0, if (last_use) 0 else 1, 0);
+    try testing.expectEqual(base_proc_count + variants, f.store.procSpecCount());
+    try f.expectRc(pair, 0, if (variants == 0) 1 else 0, 0);
 }
 
 test "RC specialization: a whole move whose early release feeds its callee's take demands an owned variant" {

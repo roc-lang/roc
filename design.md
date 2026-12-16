@@ -30245,8 +30245,13 @@ field and the container keeps its own. A field of the container's unit that
 nothing observes after that statement is dead there, but left to the
 container's ordinary release it stays shared until the container's last read,
 and the receiver copies a list only it uses: `a2 = push_a(s, 3)` followed by a
-read of `s.b` appends to a copy of `s.a`. Each such statement is a whole-move
-site, and its mask is the container's fields with no later observation on any
+read of `s.b` appends to a copy of `s.a`. A borrowed call position whose
+callee's owned variant takes a field receives the container the same way in
+that variant: where a site there commits, ARC demands the owned variant at the
+call, retains the container whole for it, and releases the masked fields
+first. Such a site commits only where its mask feeds the variant's take (see
+below), since otherwise the variant would gain nothing. Each such statement is
+a whole-move site, and its mask is the container's fields with no later observation on any
 path: no field read, no mention of a borrowed read's forest or of a lent
 result, no other whole use. The mask comes from the same backward observation
 solution that demotes takes, so a site in a loop that does not re-run the
