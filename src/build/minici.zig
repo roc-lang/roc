@@ -330,6 +330,11 @@ const jobs = [_]Job{
         .placement = .primary_host,
         .skip_reason = if (builtin.os.tag == .linux) null else "needs Valgrind on a Linux host (see ci/check_str_eq_same_allocation.sh)\n",
     },
+    .{
+        .name = "run-check-record-consumer-copies",
+        .placement = .primary_host,
+        .skip_reason = if (builtin.os.tag == .linux) null else "needs gdb on a Linux host (see ci/check_record_consumer_copies.sh)\n",
+    },
     .{ .name = "run-check-snapshots" },
     // Builds its own ReleaseSafe shim: the archive it checks is the one a
     // release ships, and everything `build-ci` builds is Debug.

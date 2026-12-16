@@ -1806,16 +1806,15 @@ fn markStrMatchDefinitions(store: *const LirStore, defined: anytype, span: LIR.S
     };
 }
 
-/// Whether every local in `chain` has exactly one read across the proc.
+/// Whether every local in `chain` has exactly one read in `reads`, the
+/// read counts of the procedure's reachable statements.
 ///
 /// This is the soundness guard for fusing a call with the statement that
 /// consumes its result: the result is aliased or consumed exactly once, each
 /// alias feeds the next link exactly once, and the final value is the matched
 /// consumer's only reader. Any extra read means the fusion would orphan a
 /// still-live local, so both fusion passes must ask exactly this question.
-pub fn chainIsSingleUse(store: *LirStore, proc_body: CFStmtId, chain: []const LocalId) Allocator.Error!bool {
-    var reads = try countReachableReads(store, proc_body);
-    defer reads.deinit();
+pub fn chainIsSingleUse(reads: *const ReadCounts, chain: []const LocalId) bool {
     for (chain) |local| {
         if (reads.get(local) != 1) return false;
     }
@@ -2067,6 +2066,17 @@ pub fn cloneCallVariant(
 /// The fusion drops the call-result local and the aliases between it and the
 /// consumer, so it fires only when every one of those locals has exactly
 /// one read in the procedure (`chainIsSingleUse`).
+///
+/// Each procedure takes one walk. At its first match the walk starts
+/// counting reads, beginning with every statement it has already visited,
+/// and it records each match. Once every reachable statement is counted, the
+/// recorded matches whose chains pass `chainIsSingleUse` are fused in walk
+/// order. Fusing after the walk gives each match the answer it would get at
+/// its own turn: a fusion rewrites only its own call statement, which no
+/// other match's alias chain or consumer can pass through, and the fused
+/// call reads the call's arguments and the consumer's leading argument
+/// exactly as the call and the consumer did, so the only counts a fusion
+/// changes are its own chain's.
 pub fn CallResultFusion(comptime Spec: type) type {
     return struct {
         const Self = @This();
@@ -2082,9 +2092,22 @@ pub fn CallResultFusion(comptime Spec: type) type {
             next: CFStmtId,
         };
 
+        /// A match recorded during a procedure's walk, fused after it.
+        const Site = struct {
+            call_stmt: CFStmtId,
+            consumer: Match,
+            /// This site's call result and aliases, in `chains`.
+            chain_start: u32,
+            chain_end: u32,
+        };
+
         store: *LirStore,
         state: Spec.State,
         variants: std.AutoHashMap(Spec.VariantKey, LIR.LirProcSpecId),
+        scratch: AnalysisScratch,
+        sites: std.ArrayList(Site) = .empty,
+        chains: std.ArrayList(LocalId) = .empty,
+        args: std.ArrayList(LocalId) = .empty,
 
         /// Rewrite every admitted procedure in the store.
         pub fn run(store: *LirStore, state: Spec.State) Allocator.Error!void {
@@ -2092,8 +2115,13 @@ pub fn CallResultFusion(comptime Spec: type) type {
                 .store = store,
                 .state = state,
                 .variants = std.AutoHashMap(Spec.VariantKey, LIR.LirProcSpecId).init(store.allocator),
+                .scratch = AnalysisScratch.init(store.allocator),
             };
             defer pass.variants.deinit();
+            defer pass.scratch.deinit();
+            defer pass.sites.deinit(store.allocator);
+            defer pass.chains.deinit(store.allocator);
+            defer pass.args.deinit(store.allocator);
 
             const proc_count = store.procSpecCount();
             for (0..proc_count) |proc_index| {
@@ -2107,16 +2135,43 @@ pub fn CallResultFusion(comptime Spec: type) type {
 
         fn transformProc(self: *Self, proc_id: LIR.LirProcSpecId) Allocator.Error!bool {
             const body = rewritableProcBody(self.store, proc_id) orelse return false;
-            var stmts = try ReachableStmts.init(self.store, body);
-            defer stmts.deinit();
+            self.sites.clearRetainingCapacity();
+            self.chains.clearRetainingCapacity();
+
+            var reads: ?ReadCounts = null;
+            defer if (reads) |*counts| counts.deinit();
+            {
+                var stmts = try ReachableStmts.initWithScratch(self.store, body, &self.scratch);
+                defer stmts.deinit();
+                while (try stmts.next()) |stmt_id| {
+                    if (reads) |*counts| try self.countStmtReads(counts, stmt_id);
+                    if (!try self.recordSite(stmt_id)) continue;
+                    if (reads == null) {
+                        reads = try self.scratch.acquireCounts();
+                        var visited = stmts.visited.keyIterator();
+                        while (visited.next()) |visited_id| try self.countStmtReads(&reads.?, visited_id.*);
+                    }
+                }
+            }
+
             var rewrote = false;
-            while (try stmts.next()) |stmt_id| {
-                if (try self.rewriteAt(body, stmt_id)) rewrote = true;
+            for (self.sites.items) |site| {
+                if (!chainIsSingleUse(&reads.?, self.chains.items[site.chain_start..site.chain_end])) continue;
+                try self.fuse(site);
+                rewrote = true;
             }
             return rewrote;
         }
 
-        fn rewriteAt(self: *Self, proc_body: CFStmtId, call_stmt_id: CFStmtId) Allocator.Error!bool {
+        fn countStmtReads(self: *Self, counts: *ReadCounts, stmt_id: CFStmtId) Allocator.Error!void {
+            forEachStmtRead(self.store, self.store.getCFStmt(stmt_id), counts, noteReachableRead);
+            if (counts.failure) |err| return err;
+        }
+
+        /// Record `call_stmt_id` as a site if it is a call the spec can fuse
+        /// with its consumer; whether its chain is single-use is decided
+        /// once the whole procedure has been counted.
+        fn recordSite(self: *Self, call_stmt_id: CFStmtId) Allocator.Error!bool {
             const call_stmt_node = self.store.getCFStmtImmediate(call_stmt_id);
             if (call_stmt_node.* != .assign_call) return false;
             const call = call_stmt_node.assign_call;
@@ -2128,35 +2183,43 @@ pub fn CallResultFusion(comptime Spec: type) type {
             if (callee.body == .none or callee.hosted.get() != null or callee.abi != .roc) return false;
             if (callee.ret_layout != result_layout) return false;
 
-            var chain = std.ArrayList(LocalId).empty;
-            defer chain.deinit(self.store.allocator);
-            const forwarded = try forwardLocalAliasChainInto(self.store, self.store.allocator, call.target, call.next, &chain);
-            const consumer = Spec.match(self.state, self.store, call, result_layout, forwarded) orelse return false;
+            const chain_start: u32 = @intCast(self.chains.items.len);
+            const forwarded = try forwardLocalAliasChainInto(self.store, self.store.allocator, call.target, call.next, &self.chains);
+            const consumer = Spec.match(self.state, self.store, call, result_layout, forwarded) orelse {
+                self.chains.shrinkRetainingCapacity(chain_start);
+                return false;
+            };
+            try self.sites.append(self.store.allocator, .{
+                .call_stmt = call_stmt_id,
+                .consumer = consumer,
+                .chain_start = chain_start,
+                .chain_end = @intCast(self.chains.items.len),
+            });
+            return true;
+        }
 
-            if (!try chainIsSingleUse(self.store, proc_body, chain.items)) return false;
+        fn fuse(self: *Self, site: Site) Allocator.Error!void {
+            const call = self.store.getCFStmtImmediate(site.call_stmt).assign_call;
+            const variant_proc = try self.variant(site.consumer.key);
 
-            const variant_proc = try self.variant(consumer.key);
-
-            var args = std.ArrayList(LocalId).empty;
-            defer args.deinit(self.store.allocator);
-            try args.append(self.store.allocator, consumer.leading_arg);
+            self.args.clearRetainingCapacity();
+            try self.args.append(self.store.allocator, site.consumer.leading_arg);
             const call_args = self.store.getLocalSpan(call.args);
             for (0..call_args.len) |index| {
-                try args.append(self.store.allocator, GuardedList.at(call_args, index));
+                try self.args.append(self.store.allocator, GuardedList.at(call_args, index));
             }
 
-            var origin = self.store.stmtOrigin(call_stmt_id);
+            var origin = self.store.stmtOrigin(site.call_stmt);
             origin.kind = Spec.origin_kind;
-            try self.store.replaceCFStmt(call_stmt_id, .{ .assign_call = .{
-                .target = consumer.target,
+            try self.store.replaceCFStmt(site.call_stmt, .{ .assign_call = .{
+                .target = site.consumer.target,
                 .proc = variant_proc,
-                .args = try self.store.addLocalSpan(args.items),
+                .args = try self.store.addLocalSpan(self.args.items),
                 .extra = try self.store.addOptionalStmtRow(LIR.CallExtra, .{
                     .is_cold = self.store.stmtRowOrDefault(call.extra).is_cold,
                 }),
-                .next = consumer.next,
+                .next = site.consumer.next,
             } }, origin);
-            return true;
         }
 
         fn variant(self: *Self, key: Spec.VariantKey) Allocator.Error!LIR.LirProcSpecId {
@@ -3270,6 +3333,12 @@ test "subtree clone bridges renamed parameters before an external join" {
     try testing.expectEqual(external_id, store.getCFStmtImmediate(bridge.next).jump.target);
 }
 
+fn testChainIsSingleUse(store: *LirStore, proc_body: CFStmtId, chain: []const LocalId) Allocator.Error!bool {
+    var reads = try countReachableReads(store, proc_body);
+    defer reads.deinit();
+    return chainIsSingleUse(&reads, chain);
+}
+
 test "chainIsSingleUse rejects an extra read of any link" {
     // The soundness guard both fusion passes depend on: a chain link read more
     // than once means the fusion would orphan a still-live local. Each case
@@ -3290,7 +3359,7 @@ test "chainIsSingleUse rejects an extra read of any link" {
     } }, .test_fixture);
 
     // `a` is read once (by the alias) and `b` once (by the return).
-    try std.testing.expect(try chainIsSingleUse(&store, alias, &.{ a, b }));
+    try std.testing.expect(try testChainIsSingleUse(&store, alias, &.{ a, b }));
 
     // A second read of the head link refuses the chain.
     const extra_head = try store.addCFStmt(.{ .assign_ref = .{
@@ -3298,7 +3367,7 @@ test "chainIsSingleUse rejects an extra read of any link" {
         .op = .local(a),
         .next = alias,
     } }, .test_fixture);
-    try std.testing.expect(!try chainIsSingleUse(&store, extra_head, &.{ a, b }));
+    try std.testing.expect(!try testChainIsSingleUse(&store, extra_head, &.{ a, b }));
 
     // A second read of the tail link refuses it just the same.
     const extra_tail = try store.addCFStmt(.{ .assign_ref = .{
@@ -3306,11 +3375,11 @@ test "chainIsSingleUse rejects an extra read of any link" {
         .op = .local(b),
         .next = alias,
     } }, .test_fixture);
-    try std.testing.expect(!try chainIsSingleUse(&store, extra_tail, &.{ a, b }));
+    try std.testing.expect(!try testChainIsSingleUse(&store, extra_tail, &.{ a, b }));
 
     // A local with no reads at all is not "exactly one" either.
     const unread = try store.addLocal(.{ .layout_idx = .str });
-    try std.testing.expect(!try chainIsSingleUse(&store, alias, &.{unread}));
+    try std.testing.expect(!try testChainIsSingleUse(&store, alias, &.{unread}));
 }
 
 test "rewritableProcBody refuses procs whose body is not the compiler's to clone" {
