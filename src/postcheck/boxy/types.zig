@@ -1828,17 +1828,29 @@ pub const Converter = struct {
         };
     }
 
+    /// The numeric default `sealedScheme` seals `variable` (of `module`)
+    /// to, or null when it seals to anything else.
+    pub fn numericDefault(self: Converter, module: ModuleIndex, variable: checked.CheckedTypeId) Allocator.Error!?TypeId {
+        return switch (self.modules.get(module).types().payload(variable)) {
+            .flex, .rigid => |payload| try self.sealNumericDefault(payload),
+            .pending, .field_kind, .err, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union => null,
+        };
+    }
+
+    fn sealNumericDefault(self: Converter, variable: checked.CheckedTypeVariable) Allocator.Error!?TypeId {
+        const phase = variable.numeric_default_phase orelse return null;
+        const target = checked.literal_defaulting.defaultTargetForPhase(phase) orelse
+            invariant("a checking-finalized numeric variable reached Boxy lowering unresolved");
+        return switch (target) {
+            .dec => try self.store.primitive(.dec),
+            .str => try self.store.primitive(.str),
+        };
+    }
+
     /// A variable the converting scope does not bind: it seals to its row
     /// default or its numeric default (`CheckedTypePayload.variableSealsToRowDefault`).
     fn sealVariable(self: Converter, variable: checked.CheckedTypeVariable) Allocator.Error!TypeId {
-        if (variable.numeric_default_phase) |phase| {
-            const target = checked.literal_defaulting.defaultTargetForPhase(phase) orelse
-                invariant("a checking-finalized numeric variable reached Boxy lowering unresolved");
-            return switch (target) {
-                .dec => try self.store.primitive(.dec),
-                .str => try self.store.primitive(.str),
-            };
-        }
+        if (try self.sealNumericDefault(variable)) |numeric| return numeric;
         if (variable.row_default) |row_default| return switch (row_default) {
             .empty_record => try self.store.emptyRecord(),
             .empty_tag_union => try self.store.emptyTagUnion(),
