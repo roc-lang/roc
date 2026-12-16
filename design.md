@@ -15292,8 +15292,10 @@ occurrence. Occurrences whose relation fails, or would make the row
 anonymously recursive, are a type error.
 
 A chain can repeat a label only when a row's tail is shared with a type that
-is not unified with the row itself; `?` composition's residual tails are the
-producer today, and any future record composition would be another. Ordinary
+is not unified with the row itself; `?` composition's residual tails are one
+producer, a nominal backing opened with a row argument that its declaration
+extends (`T([B(U8)])` with `T(r) := [A([B, ..r])]`) is another, and any future
+record composition would be a third. Ordinary
 unification never introduces a repeat, because relating two rows partitions
 their labels.
 
@@ -18407,7 +18409,13 @@ Other solved-graph mutations:
   can contain an invalid row. A tag row whose open tail also ends a record row
   is invalid content: a row variable is one kind of row, and a variable that
   is only ever a row's tail (a rigid written as both `{ ..a }` and `[A, ..a]`)
-  is never unified with either row's structure. Alias declarations, which no
+  is never unified with either row's structure. A nominal application keeps
+  its backing closed, yet publication opens the backing of every application
+  it publishes, so the walk also opens the backing of each application it
+  reaches whose declaration puts labels in front of a type variable
+  (`validateSettledNominalBackings`): `T([B(U8)])` with
+  `T(r) := [A([B, ..r])]` builds `[B, ..[B(U8)]]`, a conflicting tag, and the
+  application becomes `err`. Alias declarations, which no
   value reaches, apply the same rule in `validateAliasRows`.
 - `omitRowLabels` (`setVarContent`)—policy: Row Union Normalization
   (above). Rewrites the row part holding an outer copy of a repeated label to

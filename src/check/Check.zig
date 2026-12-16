@@ -10676,6 +10676,13 @@ fn validateSettledNominalBackings(
                 },
                 .alias, .flex, .rigid, .field_presence, .err => continue,
             };
+            // A label can repeat only where an argument supplies one: an
+            // argument that is a variable, or a row with no labels, leaves
+            // the opened rows as the declaration wrote them.
+            const args_supply_labels = for (self.types.sliceNominalArgs(nominal)) |arg| {
+                if (self.rowHasLabels(arg)) break true;
+            } else false;
+            if (!args_supply_labels) continue;
             const decl_idx = self.types.lookupNominalDecl(nominal) orelse continue;
             if (!try self.nominalBackingExtendsVariableRow(decl_idx, &extends_cache)) continue;
 
@@ -10822,6 +10829,31 @@ fn validateSettledNominalBackings(
                 try invalid_rows.append(self.gpa, entry.owner);
                 break;
             }
+        }
+    }
+}
+
+/// Whether `var_` is a tag or record row with at least one label along its
+/// extension chain.
+fn rowHasLabels(self: *Self, var_: Var) bool {
+    var current = var_;
+    var guard = types_mod.debug.IterationGuard.init("rowHasLabels");
+    while (true) {
+        guard.tick();
+        switch (self.types.resolveVar(current).desc.content) {
+            .alias => |alias| current = self.types.getAliasBackingVar(alias),
+            .structure => |flat_type| switch (flat_type) {
+                .tag_union => |tag_union| {
+                    if (tag_union.tags.len() != 0) return true;
+                    current = tag_union.ext;
+                },
+                .record => |record| {
+                    if (record.fields.len() != 0) return true;
+                    current = record.ext;
+                },
+                .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => return false,
+            },
+            .flex, .rigid, .field_presence, .err => return false,
         }
     }
 }
