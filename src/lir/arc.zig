@@ -16791,7 +16791,7 @@ const MutationCrossingFixture = struct {
         } }, .test_fixture);
         const index_assign = try f.assignI64(index, 0, get);
         const list_assign = try f.assignList(list, &.{s}, index_assign);
-        const body = try f.assignStr(s, "s", list_assign);
+        const body = try f.assignFreshStr(s, list_assign);
         const proc = try f.addProc(&.{}, body, f.list_str);
         return .{ .{ .list = list, .elem = elem, .grown = grown }, proc };
     }
