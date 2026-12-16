@@ -30671,7 +30671,8 @@ or source names:
   `R(a) = F(a)`, gives the receiver a retained unit of every field, dismantles
   `D` before the receiver runs, and leaves `R'(a) = F(a) - D`
 - dismantling a residual `S` emits one field read and release for every
-  `f in S`, then leaves `R'(a) = empty`
+  `f in S`, then leaves `R'(a) = empty`; a struct with `S = F(a)` still holds
+  every stored unit, so its release is the one whole release of `a`
 - rebinding a name first settles its exact residual state; it cannot silently
   replace a nonempty `R(a)`
 
