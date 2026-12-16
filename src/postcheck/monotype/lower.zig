@@ -53425,7 +53425,9 @@ const BodyContext = struct {
             // lexical binder entries into its local-procedure declaration
             // contexts and trip the one-context-per-binder invariant.
             const saved_binders = try self.enterFreshBinderEnvironment(self.view.bodies.nodeCount());
+            const previous_evidence = self.enterDefaultRootEvidence();
             defer {
+                self.evidence = previous_evidence;
                 self.restoreBinderEnvironment(saved_binders);
                 self.in_default_expr = previous_in_default_expr;
                 self.instantiation.deinit();
@@ -53459,11 +53461,26 @@ const BodyContext = struct {
         const saved_binders = try self.enterFreshBinderEnvironment(declaring_view.bodies.nodeCount());
         const previous_in_default_expr = self.in_default_expr;
         self.in_default_expr = true;
+        const previous_evidence = self.enterDefaultRootEvidence();
         defer {
+            self.evidence = previous_evidence;
             self.in_default_expr = previous_in_default_expr;
             self.restoreBinderEnvironment(saved_binders);
         }
         return try self.lowerExprAtTypeCell(ExprSite.read(default_expr), field_cell);
+    }
+
+    /// A default expression is a root outside every procedure template, with
+    /// no enclosing scheme (design.md "Defaulted Fields"): its nested sites
+    /// sit at the root lexical scope, and its dispatch evidence is chain-free.
+    /// Materializing it inside a generalized local function of the consuming
+    /// body therefore lowers it under an empty root frame rather than that
+    /// function's frame. Returns the consuming body's chain for the caller to
+    /// restore.
+    fn enterDefaultRootEvidence(self: *BodyContext) EvidenceChain {
+        const previous = self.evidence;
+        self.evidence = rootEvidence(self.owner_template, &.{});
+        return previous;
     }
 
     /// The explicit `??` identity carried by a field in `record_ty`.
