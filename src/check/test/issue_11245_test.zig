@@ -139,7 +139,7 @@ test "issue 11245 - pure annotation rejects an effectful argument reached throug
     var test_env = try TestEnv.init("Test", src);
     defer test_env.deinit();
 
-    try test_env.assertHasTypeError("Type Mismatch");
+    try test_env.assertHasTypeError("Effectful Function Annotated As Pure");
 }
 
 test "issue 11245 - a let-bound scheme's own function parameter stays effect-polymorphic per use" {

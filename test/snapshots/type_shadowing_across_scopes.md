@@ -148,9 +148,9 @@ MALFORMED TYPE - type_shadowing_across_scopes.md:9:21:9:28
 			(annotated symbol-unqualified "data")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_data")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "type_shadowing_across_scopes.md") (start 4 16) (end 4 20) (annotation error) (line-text "processData = |data|"))))
 	(report
