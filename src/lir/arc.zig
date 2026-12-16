@@ -7410,6 +7410,25 @@ const Inserter = struct {
                 const return_borrows_param = same_unit and callee_sig.ret_mode == .borrowed and (callee_sig.ret_lenders & bit) != 0;
                 const seed_can_reach_check = if (callee) |direct| self.procParamCanUseUniqueSeed(direct, position) else false;
                 const seeds_unique_param = can_transfer and unique_demand and same_unit and seed_can_reach_check and self.isLocalUniqueHere(local);
+                // A container read again after the call still gives the
+                // owned variant the only unit of the fields nothing reads
+                // afterwards, where dismantling committed a whole move: it
+                // retains the whole value for the callee and releases those
+                // fields from its own unit first.
+                if (enables_field_take and !can_transfer and !requires_tail_transfer and !shares_other_operand and tail_call == null) {
+                    if (call_stmt) |stmt_id| {
+                        if (try self.wholeMoveResidual(owned, stmt_id, position, span, local)) |release| {
+                            demanded.borrowed_params &= ~bit;
+                            if (return_borrows_param) {
+                                demanded.ret_mode = .owned;
+                                demanded.ret_lenders = 0;
+                            }
+                            try self.retain_arg_scratch.append(self.lane_allocator, local);
+                            try self.moved_residual_scratch.append(self.lane_allocator, release);
+                            continue;
+                        }
+                    }
+                }
                 if (!can_transfer and !requires_tail_transfer) continue;
                 if (!return_borrows_param and !seeds_unique_param and !enables_field_take and !requires_tail_transfer) continue;
                 demanded.borrowed_params &= ~bit;

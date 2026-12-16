@@ -1797,13 +1797,17 @@ const ReadKind = struct {
 };
 
 /// A statement that gives a receiver one unit of every field of the
-/// container being solved: an owned direct-call position, or an owned
-/// same-value binding (at position zero).
+/// container being solved: an owned direct-call position, a borrowed one
+/// whose callee's owned variant takes a field, or an owned same-value
+/// binding (at position zero).
 const WholeMoveSite = struct {
     stmt: LIR.CFStmtId,
     /// The statement after it.
     next: LIR.CFStmtId,
     position: u8,
+    /// The position is borrowed: only the callee's owned variant, which ARC
+    /// demands at this site, receives the container.
+    owned_variant: bool = false,
     /// The container's fields nothing observes after the statement.
     mask: u64 = 0,
 };
@@ -1823,12 +1827,14 @@ fn namesContainer(analysis: *const Analysis, local: LIR.LocalId, view: bool, ope
 
 /// The whole move `stmt_id` makes of the container `local`, if any: a direct
 /// call that receives it under an owned parameter of the callee's solved
-/// signature, when exactly one argument names the container, or an owned
-/// same-value binding of it.
+/// signature, or under a borrowed one whose owned variant takes a field
+/// (`param_benefits`), when exactly one argument names the container, or an
+/// owned same-value binding of it.
 fn wholeMoveSite(
     store: *const LirStore,
     solution: *const arc_solve.Solution,
     analysis: *const Analysis,
+    param_benefits: []const arc_sig.ParamMask,
     local: LIR.LocalId,
     view: bool,
     stmt_id: LIR.CFStmtId,
@@ -1864,8 +1870,9 @@ fn wholeMoveSite(
         const arg = GuardedList.at(args, position);
         if (!namesContainer(analysis, local, view, arg)) continue;
         if (found != null or position >= arc_sig.tracked_param_count) return null;
-        if (sig.paramMode(position) != .owned) return null;
-        found = .{ .stmt = stmt_id, .next = stmt.next, .position = @intCast(position) };
+        const owned_variant = sig.paramMode(position) != .owned;
+        if (owned_variant and (solution.isPinnedProc(stmt.proc) or (param_benefits[@backingInt(stmt.proc)] & arc_sig.paramBit(position).?) == 0)) return null;
+        found = .{ .stmt = stmt_id, .next = stmt.next, .position = @intCast(position), .owned_variant = owned_variant };
     }
     return found;
 }
@@ -5015,7 +5022,7 @@ pub fn compute(
                 whole_move_sites.clearRetainingCapacity();
                 if (union_root == null) {
                     for (candidate.whole_uses.items) |stmt| {
-                        if (wholeMoveSite(store, solution, &analysis, local, entry.view, stmt)) |site| try whole_move_sites.append(gpa, site);
+                        if (wholeMoveSite(store, solution, &analysis, operand_benefits, local, entry.view, stmt)) |site| try whole_move_sites.append(gpa, site);
                     }
                 }
                 // A read of the container's scalar bytes observes no stored
@@ -5412,6 +5419,17 @@ pub fn compute(
                     }
                     if (!declined_any) break :attempt solved_mask;
                 };
+                // A whole move into a callee position whose owned emission
+                // takes a slot the move releases early leaves the callee
+                // that slot's only unit. A borrowed position receives the
+                // container only in its owned variant, which ARC demands at
+                // the site, so a site there that feeds no take is none.
+                var feeding_move_mask: u64 = 0;
+                for (whole_move_sites.items) |*site| {
+                    const feeds = wholeMoveFeedsTakes(store, layouts, &param_benefit_slots, component_of_proc, component, local, pieces.items, site.*);
+                    if (site.owned_variant and feeds == 0) site.mask = 0;
+                    feeding_move_mask |= feeds;
+                }
                 var whole_move_mask: u64 = 0;
                 for (whole_move_sites.items) |site| whole_move_mask |= site.mask;
                 if (taken_mask == 0 and whole_move_mask == 0) continue;
@@ -5432,13 +5450,6 @@ pub fn compute(
                     !result.take_bindings[candidate_index]
                 else
                     solution.isBorrowed(activation_root) and union_root == null;
-                // A whole move into a callee position whose owned emission
-                // takes a slot the move releases early leaves the callee
-                // that slot's only unit.
-                var feeding_move_mask: u64 = 0;
-                for (whole_move_sites.items) |site| {
-                    feeding_move_mask |= wholeMoveFeedsTakes(store, layouts, &param_benefit_slots, component_of_proc, component, local, pieces.items, site);
-                }
                 // A container nothing takes from dismantles for its whole
                 // moves alone only when it holds its unit in every emission
                 // or one of those moves feeds a callee's take: a borrowed
