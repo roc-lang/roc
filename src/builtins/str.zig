@@ -1662,21 +1662,22 @@ pub fn strJoinWithC(
 
     const result = @call(.always_inline, strJoinWith, .{ roc_list_str, separator, roc_ops });
 
-    // Decref the consumed list. The list owns each element string, so when it is
-    // unique we decref the elements before freeing the backing allocation.
+    // Release the consumed list. The list owns each element string, so the
+    // release that drops the last reference decrefs the elements before
+    // freeing the backing allocation. That decision comes from the release's
+    // own decrement: two threads holding the last two references could both
+    // read a count of two ahead of releasing, and neither would tear down the
+    // elements.
     //
-    // We do this inline with direct `RocStr.decref` calls rather than handing a
+    // The element loop calls `RocStr.decref` directly rather than handing a
     // `&strDecref` callback to `RocList.decref`. Taking the address of that
     // internal builtin and calling it through a pointer is misresolved by the
     // COFF linker: the function pointer ends up aimed into `.rdata` instead of
     // `.text`, so the element loop never runs and every heap element string
-    // leaks (verified on x64win). Direct calls relocate correctly, and this
-    // mirrors `RocList.decref`'s own element-teardown logic for `List Str`.
+    // leaks (verified on x64win). Direct calls relocate correctly.
     // Full teardown is slice-correct because getAllocationElementCount(true)
-    // returns the whole backing allocation length for seamless slices. This is
-    // intentionally kept as direct RocStr.decref calls rather than a callback
-    // into RocList.decref because COFF misresolved that callback on x64win.
-    if (list.isExclusive(.Immutable, roc_ops)) {
+    // returns the whole backing allocation length for seamless slices.
+    if (list.releaseAllocation(.atomic, roc_ops)) {
         if (list.getAllocationDataPtr(roc_ops)) |source| {
             const count = list.getAllocationElementCount(true, roc_ops);
             const elems: [*]RocStr = utils.alignedPtrCast([*]RocStr, source, @src());
@@ -1685,18 +1686,8 @@ pub fn strJoinWithC(
                 elems[i].decref(roc_ops);
             }
         }
+        list.freeAllocation(@alignOf(RocStr), true, roc_ops);
     }
-    // Free the list's backing allocation. We pass elements_refcounted=true so the
-    // allocation header is located the same way it was at allocation time; the
-    // elements themselves were already decref'd above.
-    utils.decref(
-        list.getAllocationDataPtr(roc_ops),
-        list.capacity_or_alloc_ptr,
-        @alignOf(RocStr),
-        true,
-        .atomic,
-        roc_ops,
-    );
 
     return result;
 }
