@@ -2182,8 +2182,8 @@ fn computeOutcomeRestitution(
                         // its argument records, as an all-owned direct call
                         // does: neither returns to the caller on this path.
                         const assign = store.stmtRow(assign_stmt.data);
-                        if (!consumeOutcomeLocal(solution, active_param, &next_state.present, LIR.erasedCallOwner(assign)) or
-                            !consumeOutcomeSpan(store, solution, active_param, &next_state.present, assign.args))
+                        if (!active.consume(&next_state.present, LIR.erasedCallOwner(assign)) or
+                            !active.consumeSpan(store, &next_state.present, assign.args))
                         {
                             valid = false;
                             break;
@@ -2305,11 +2305,11 @@ fn computeOutcomeRestitution(
                             },
                             .call_erased => {
                                 const call = op.call_erased;
-                                if (!consumeOutcomeLocal(solution, active_param, &next_state.present, LIR.erasedCallOwner(call))) {
+                                if (!active.consume(&next_state.present, LIR.erasedCallOwner(call))) {
                                     valid = false;
                                     break;
                                 }
-                                if (call.args) |args| if (!consumeOutcomeLocal(solution, active_param, &next_state.present, args)) {
+                                if (call.args) |args| if (!active.consume(&next_state.present, args)) {
                                     valid = false;
                                     break;
                                 };
