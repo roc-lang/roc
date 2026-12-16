@@ -31939,7 +31939,8 @@ construction at that position, no reader of its group may be live on entry to
 a statement that writes overlapping result bytes (another result local's
 definition or one of its parts', a `ret` of a local the result storage does
 not hold, or a frame-replacing call), the construction itself excepted
-because it leaves its operands in place, and no reader of overlapping result
+because it leaves its operands in place (not another definition of the same
+result local), and no reader of overlapping result
 bytes may be live on entry to a statement that writes the owner's group, nor,
 when the owner is a procedure parameter the prologue unpacks into the result
 storage, on entry to the procedure. Locals that share the result storage are
@@ -31954,14 +31955,15 @@ and dynamic descriptor adaptations are not inline-storage views.
 
 A procedure whose fast function returns its result through the leading result
 pointer defines a returned local directly in that storage when the local has
-the result's layout, has one definition, is no part or view of another local,
-and its definition is followed only by reference counting statements and the
-`ret` of it. That is the structural tail form a call returning its result has
-(see "Tail Return Continuations"), and the form a construction of the result
-has, so the callee writes the caller's result, the construction builds it in
-place together with its parts, and the `ret` copies nothing. The result
-pointer names caller storage no argument names, and such a local is live only
-from its definition to its return, so no other write of the storage, a
+the result's layout, is no part or view of another local, and each of its
+definitions (one per branch of an `if` or `match` whose result the procedure
+returns) is followed only by reference counting statements and the `ret` of
+it. That is the structural tail form a call returning its result has (see
+"Tail Return Continuations"), and the form a construction of the result has,
+so the callee writes the caller's result, the construction builds it in place
+together with its parts, and the `ret` copies nothing. The result pointer
+names caller storage no argument names, and such a local is live only from
+each definition to its return, so no other write of the storage, a
 frame-replacing call's or another returned local's, happens while it is
 live.
 

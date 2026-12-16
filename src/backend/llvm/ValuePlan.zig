@@ -738,7 +738,7 @@ const ValueAccesses = struct { start: u32, end: u32, definition: ?u32 = null };
 
 const ViewState = enum { untracked, candidate, pending, visiting, resolved, parameter };
 const no_member = std.math.maxInt(u32);
-const PartCandidate = struct { target: LocalId, part: LocalId, offset: u32 };
+const PartCandidate = struct { target: LocalId, part: LocalId, offset: u32, stmt: CFStmtId };
 const CarryCandidate = struct { target: LocalId, value: LocalId };
 /// A statement that writes the caller's result storage other than by defining
 /// a local placed there: a `ret` of `returned` (which writes nothing when
@@ -1017,11 +1017,11 @@ pub fn plan(
             .assign_struct => |assign| {
                 const fields = store.getLocalSpan(assign.fields);
                 for (0..fields.len) |i| {
-                    try self.notePartCandidate(assign.target, GuardedList.at(fields, i), .{ .field = @intCast(i) }, ops);
+                    try self.notePartCandidate(id, assign.target, GuardedList.at(fields, i), .{ .field = @intCast(i) }, ops);
                 }
             },
             .assign_tag => |assign| if (assign.payload) |payload| {
-                try self.notePartCandidate(assign.target, payload, .{ .payload = assign.discriminant }, ops);
+                try self.notePartCandidate(id, assign.target, payload, .{ .payload = assign.discriminant }, ops);
             },
             .assign_literal => |assign| switch (assign.value) {
                 .str_literal => |literal| try self.noteStrLiteralDef(assign.target, literal, null),
@@ -1168,11 +1168,11 @@ fn returnedDefinition(store: *const LirStore, stmt: lir.LIR.CFStmt) ?LocalId {
     }
 }
 
-fn notePartCandidate(self: *Self, target: LocalId, part: LocalId, construction: Construction, ops: anytype) Allocator.Error!void {
+fn notePartCandidate(self: *Self, stmt: CFStmtId, target: LocalId, part: LocalId, construction: Construction, ops: anytype) Allocator.Error!void {
     const offset = ops.partOffset(target, part, construction) orelse return;
     self.view_states.items[@backingInt(target)] = .candidate;
     self.view_states.items[@backingInt(part)] = .candidate;
-    try self.part_candidates.append(self.allocator, .{ .target = target, .part = part, .offset = offset });
+    try self.part_candidates.append(self.allocator, .{ .target = target, .part = part, .offset = offset, .stmt = stmt });
 }
 
 fn noteDeferredCaptures(self: *Self, store: *const LirStore, source: LocalId, steps: lir.LIR.StrMatchStepSpan) Allocator.Error!void {
@@ -1289,16 +1289,45 @@ fn planMemory(self: *Self, store: *const LirStore, stack: *StackPlan, params: Lo
     self.placeResultParts(stack, entry, ops);
 }
 
-/// Define each returned local in the caller's result storage. Its one
-/// definition is followed only by reference counting and the `ret` of it, so
-/// it is live nowhere another result local, or a part of one, is written: any
-/// path through such a write returns that other local first. Parts of a result
-/// local are written inside it, as for any storage owner.
+/// Define each returned local in the caller's result storage, and leave in
+/// `result_candidates` only the locals placed there, once each. Every
+/// definition of such a local is followed only by reference counting and the
+/// `ret` of it, as in each branch of an `if` whose result the procedure
+/// returns, so it is live nowhere another result local, or a part of one, is
+/// written: any path through such a write returns that other local first.
+/// Parts of a result local are written inside it, as for any storage owner.
 fn placeResults(self: *Self, stack: *const StackPlan) void {
-    for (self.result_candidates.items) |local| {
-        if (self.place(local) != .slot or !self.singleDefinitionMemory(stack, local)) continue;
+    const candidates = self.result_candidates.items;
+    std.mem.sortUnstable(LocalId, candidates, {}, localLessThan);
+    var placed: usize = 0;
+    var run_start: usize = 0;
+    while (run_start < candidates.len) {
+        const local = candidates[run_start];
+        var run_end = run_start + 1;
+        while (run_end < candidates.len and candidates[run_end] == local) run_end += 1;
+        defer run_start = run_end;
+        // Each returned definition recorded the local once.
+        if (self.place(local) != .slot or !self.returnedMemory(stack, local, run_end - run_start)) continue;
         self.places.items[@backingInt(local)] = .result;
+        candidates[placed] = local;
+        placed += 1;
     }
+    self.result_candidates.shrinkRetainingCapacity(placed);
+}
+
+fn localLessThan(_: void, a: LocalId, b: LocalId) bool {
+    return @backingInt(a) < @backingInt(b);
+}
+
+/// Whether `local` is a memory local, never replaced or captured lazily and
+/// not a parameter, that has exactly `returned_definitions` definitions, all
+/// of them returned.
+fn returnedMemory(self: *const Self, stack: *const StackPlan, local: LocalId, returned_definitions: usize) bool {
+    if (self.rep(local) != .memory or self.isDeferredCapture(local)) return false;
+    if (self.view_states.items[@backingInt(local)] == .parameter) return false;
+    const index = stack.localIndex(local) orelse return false;
+    const value = stack.values.items[index];
+    return value.definitions == returned_definitions and !value.mutable;
 }
 
 /// Define construction operands in place, inside the storage their record or
@@ -1445,7 +1474,7 @@ fn placeCarry(self: *Self, stack: *StackPlan, entry: u32, target: LocalId, value
     switch (self.place(target)) {
         .slot, .carried => {},
         .parameter, .view, .part => return,
-        .result => unreachable, // a result has a single definition, never a whole-value write like this one
+        .result => unreachable, // every definition of a result is returned right after it, never a whole-value write like this one
     }
     const root = self.storageRoot(target);
     if (root == value) return;
@@ -1505,7 +1534,7 @@ fn placeResultParts(self: *Self, stack: *StackPlan, entry: u32, ops: anytype) vo
         const end = start + ops.slotSize(owner);
         if (end > ops.slotSize(target) or !self.carryable(stack, owner)) continue;
         if (self.view_states.items[@backingInt(owner)] == .parameter and self.resultBytesLiveIn(stack, accesses, start, end, entry, ops)) continue;
-        if (self.resultWritesInterfere(stack, accesses, target, owner, start, ops)) continue;
+        if (self.resultWritesInterfere(stack, accesses, target, self.indexes.nodeOf(candidate.stmt).?, owner, start, ops)) continue;
         if (self.ownerWritesInterfere(stack, accesses, owner, start, ops)) continue;
 
         var cursor = @backingInt(owner);
@@ -1525,8 +1554,9 @@ fn placeResultParts(self: *Self, stack: *StackPlan, entry: u32, ops: anytype) vo
 
 /// Whether a member of `owner`'s group, whose bytes would start at `start` in
 /// the result storage, is live on entry to a statement that writes result
-/// bytes they would overlap, other than `target`'s own definition.
-fn resultWritesInterfere(self: *const Self, stack: *const StackPlan, accesses: []const StackPlan.Access, target: LocalId, owner: LocalId, start: u32, ops: anytype) bool {
+/// bytes they would overlap, other than the definition of `target` at node
+/// `construction`, which leaves the owner's bytes in place.
+fn resultWritesInterfere(self: *const Self, stack: *const StackPlan, accesses: []const StackPlan.Access, target: LocalId, construction: u32, owner: LocalId, start: u32, ops: anytype) bool {
     const end = start + ops.slotSize(owner);
     for (self.result_candidates.items) |result| {
         if (self.place(result) != .result) continue;
@@ -1538,12 +1568,12 @@ fn resultWritesInterfere(self: *const Self, stack: *const StackPlan, accesses: [
                 .view => continue,
                 .slot, .parameter => unreachable, // a result's group holds the result, its views, and what is placed inside it
             }
-            if (local == target) continue;
             const offset = self.storageOffset(local);
             if (offset >= end or start >= offset + ops.slotSize(local)) continue;
             const span = self.value_accesses.items[stack.localIndex(local).?];
             for (accesses[span.start..span.end]) |access| {
-                if (access.write and self.groupLiveIn(stack, accesses, owner, access.node)) return true;
+                if (!access.write or (local == target and access.node == construction)) continue;
+                if (self.groupLiveIn(stack, accesses, owner, access.node)) return true;
             }
         }
     }
@@ -2559,4 +2589,95 @@ test "issue 13472 a self-recursive procedure's parameter returned through an ali
     try std.testing.expect(value_plan.place(loop.wrapped) == .result);
     try std.testing.expectEqual(View{ .source = loop.wrapped, .offset = 0 }, value_plan.place(loop.param).part);
     try std.testing.expectEqual(View{ .source = loop.wrapped, .offset = 0 }, value_plan.place(loop.alias).view);
+}
+
+/// Test fixture: `branches(input, done)` returns a record built in each branch
+/// of a switch, from call results the branches or the code before the switch
+/// compute from `input`.
+const BranchReturns = struct {
+    store: LirStore,
+    input: LocalId,
+    done: LocalId,
+    first: LocalId,
+    second: LocalId,
+    wrapped: LocalId,
+
+    const Shape = enum {
+        /// Each branch calls, then returns its call's result wrapped.
+        one_operand_per_branch,
+        /// Both calls come first, and the branches wrap both results in
+        /// opposite orders.
+        swapped_operands,
+    };
+
+    fn init(gpa: Allocator) Allocator.Error!BranchReturns {
+        var store = LirStore.init(gpa);
+        errdefer store.deinit();
+        return .{
+            .input = try store.addLocal(.{ .layout_idx = .str }),
+            .done = try store.addLocal(.{ .layout_idx = .bool }),
+            .first = try store.addLocal(.{ .layout_idx = .str }),
+            .second = try store.addLocal(.{ .layout_idx = .str }),
+            .wrapped = try store.addLocal(.{ .layout_idx = .str }),
+            .store = store,
+        };
+    }
+
+    fn deinit(self: *BranchReturns) void {
+        self.store.deinit();
+    }
+
+    fn plan(self: *BranchReturns, value_plan: *Self, shape: Shape) Allocator.Error!void {
+        const store = &self.store;
+        const callee_param = try store.addLocal(.{ .layout_idx = .str });
+        const callee = try store.addProcSpec(.{ .name = .fromRaw(1), .identity = lir.LIR.ProcIdentity.forTest(1), .args = try store.addLocalSpan(&.{callee_param}), .ret_layout = .str }, .none);
+        const args = try store.addLocalSpan(&.{self.input});
+        const ret_first = try store.addCFStmt(.{ .ret = .{ .value = self.wrapped } }, .test_fixture);
+        const ret_second = try store.addCFStmt(.{ .ret = .{ .value = self.wrapped } }, .test_fixture);
+        const body = switch (shape) {
+            .one_operand_per_branch => blk: {
+                const wrap_first = try store.addCFStmt(.{ .assign_struct = .{ .target = self.wrapped, .fields = try store.addLocalSpan(&.{self.first}), .next = ret_first } }, .test_fixture);
+                const wrap_second = try store.addCFStmt(.{ .assign_struct = .{ .target = self.wrapped, .fields = try store.addLocalSpan(&.{self.second}), .next = ret_second } }, .test_fixture);
+                const call_first = try store.addCFStmt(.{ .assign_call = .{ .target = self.first, .proc = callee, .args = args, .next = wrap_first } }, .test_fixture);
+                const call_second = try store.addCFStmt(.{ .assign_call = .{ .target = self.second, .proc = callee, .args = args, .next = wrap_second } }, .test_fixture);
+                break :blk try store.addCFStmt(.{ .switch_stmt = .{ .cond = self.done, .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = call_first }}), .default_branch = call_second } }, .test_fixture);
+            },
+            .swapped_operands => blk: {
+                const wrap_in_order = try store.addCFStmt(.{ .assign_struct = .{ .target = self.wrapped, .fields = try store.addLocalSpan(&.{ self.first, self.second }), .next = ret_first } }, .test_fixture);
+                const wrap_swapped = try store.addCFStmt(.{ .assign_struct = .{ .target = self.wrapped, .fields = try store.addLocalSpan(&.{ self.second, self.first }), .next = ret_second } }, .test_fixture);
+                const branch = try store.addCFStmt(.{ .switch_stmt = .{ .cond = self.done, .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = wrap_in_order }}), .default_branch = wrap_swapped } }, .test_fixture);
+                const call_second = try store.addCFStmt(.{ .assign_call = .{ .target = self.second, .proc = callee, .args = args, .next = branch } }, .test_fixture);
+                break :blk try store.addCFStmt(.{ .assign_call = .{ .target = self.first, .proc = callee, .args = args, .next = call_second } }, .test_fixture);
+            },
+        };
+        const params = try store.addLocalSpan(&.{ self.input, self.done });
+        const frame = try store.addLocalSpan(&.{ self.first, self.second, self.wrapped });
+        try value_plan.plan(store, params, frame, body, TestOps{ .store = store, .parts = true, .result_storage = true });
+    }
+};
+
+test "issue 13472 a result each branch defines and returns lives in the caller's result storage with its operands" {
+    const gpa = std.testing.allocator;
+    var branches = try BranchReturns.init(gpa);
+    defer branches.deinit();
+    var value_plan = Self.init(gpa);
+    defer value_plan.deinit();
+    try branches.plan(&value_plan, .one_operand_per_branch);
+    try std.testing.expect(value_plan.place(branches.wrapped) == .result);
+    try std.testing.expectEqual(View{ .source = branches.wrapped, .offset = 0 }, value_plan.place(branches.first).part);
+    try std.testing.expectEqual(View{ .source = branches.wrapped, .offset = 0 }, value_plan.place(branches.second).part);
+}
+
+test "issue 13472 an operand another definition of its result reads elsewhere keeps its own slot" {
+    const gpa = std.testing.allocator;
+    var branches = try BranchReturns.init(gpa);
+    defer branches.deinit();
+    var value_plan = Self.init(gpa);
+    defer value_plan.deinit();
+    try branches.plan(&value_plan, .swapped_operands);
+    // Each branch's definition writes the first bytes of the result while it
+    // still reads the operand the other branch would keep there.
+    try std.testing.expect(value_plan.place(branches.wrapped) == .result);
+    try std.testing.expect(value_plan.place(branches.first) == .slot);
+    try std.testing.expect(value_plan.place(branches.second) == .slot);
 }
