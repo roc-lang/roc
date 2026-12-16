@@ -1221,8 +1221,6 @@ not_polymorphic = |x| {
 				(s-let
 					(p-assign (ident "inner"))
 					(e-closure
-						(captures
-							(capture (ident "x")))
 						(e-lambda
 							(args
 								(p-underscore))
@@ -1262,8 +1260,6 @@ not_polymorphic = |x| {
 				(s-let
 					(p-assign (ident "inner"))
 					(e-closure
-						(captures
-							(capture (ident "x")))
 						(e-lambda
 							(args
 								(p-underscore))

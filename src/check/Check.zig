@@ -998,7 +998,8 @@ implicit_parse_mode: ImplicitParseMode = .validate,
 implicit_parse_requests: std.ArrayListUnmanaged(ImplicitParseRequest) = .empty,
 /// Local binders checking retires every use of: a lookup of one becomes a
 /// runtime error, so a closure's capture of one reads nothing
-/// (`removeRetiredClosureCaptures`).
+/// (`removeRetiredClosureCaptures`). Judged once, after the last erroneous-use
+/// sweep, because each sweep can still retire the uses of more binders.
 retired_use_binders: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
 /// Tracks bindings whose defining expression is known erroneous and whose
 /// subsequent local lookups must therefore become explicit runtime errors.
