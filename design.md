@@ -31877,6 +31877,22 @@ interferes with nothing, which is how the write itself, and a value that
 copies the owner's current bytes (a loop parameter passed along unchanged
 through an alias), become no-ops.
 
+An operand of a returned construction that the result storage holds (see
+below) and that still has a slot of its own after parts and carried values
+are placed, such as a loop parameter the loop's exit returns as `Ok(phase)`,
+moves into the caller's result storage at its offset in the construction,
+with its whole storage group, so neither building the result nor returning
+it copies the operand. Unlike a part, it may have many definitions and live
+across the whole procedure, so it is checked against the result storage as
+one region that every result local shares: the operand must be an immutable
+memory local outside deferred captures that is not a procedure parameter, no
+reader of its group may be live on entry to a statement that writes
+overlapping result bytes (another result local's definition or one of its
+parts', a `ret` of a local the result storage does not hold, or a
+frame-replacing call), the construction itself excepted because it leaves its
+operands in place, and no reader of overlapping result bytes may be live on
+entry to a statement that writes the operand's group.
+
 An ordinary indirect fast-call parameter with no body writes can use the
 caller's storage directly. Tail-group parameters keep their snapshots because
 frame-replacing calls overwrite shared argument storage. This changes neither

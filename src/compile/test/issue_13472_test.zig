@@ -44,8 +44,9 @@ const speed_options: harness.LirLoweringOptions = .{
     .prove_ranges = true,
 };
 
-/// A function definition in textual IR, with its name as it appears after `@`.
-const Function = struct { name: []const u8, body: []const u8 };
+/// A function definition in textual IR, with its name as it appears after
+/// `@` and its parameter list.
+const Function = struct { name: []const u8, params: []const u8, body: []const u8 };
 
 fn fastFunctions(gpa: std.mem.Allocator, ir: []const u8) std.mem.Allocator.Error![]Function {
     var functions: std.ArrayList(Function) = .empty;
@@ -57,7 +58,7 @@ fn fastFunctions(gpa: std.mem.Allocator, ir: []const u8) std.mem.Allocator.Error
         const name_end = name_start + std.mem.findScalar(u8, rest[name_start..], '(').?;
         const body_start = std.mem.findScalar(u8, rest, '{').?;
         const body_end = body_start + std.mem.find(u8, rest[body_start..], "\n}").?;
-        const function = Function{ .name = rest[name_start..name_end], .body = rest[body_start..body_end] };
+        const function = Function{ .name = rest[name_start..name_end], .params = rest[name_end..body_start], .body = rest[body_start..body_end] };
         rest = rest[body_end..];
         if (!std.mem.endsWith(u8, std.mem.trim(u8, function.name, "\""), ".fast")) continue;
         try functions.append(gpa, function);
@@ -98,6 +99,17 @@ fn passedToLoad(body: []const u8, load_call: []const u8, operand: []const u8) bo
         }
     }
     return false;
+}
+
+/// The operand of the parameter through which `function` writes its result,
+/// if it has one.
+fn resultPointer(function: Function) ?[]const u8 {
+    const sret = std.mem.find(u8, function.params, "sret(") orelse return null;
+    const after = function.params[sret..];
+    const type_end = std.mem.find(u8, after, ") ") orelse return null;
+    const operand = after[type_end + 2 ..];
+    const operand_end = std.mem.findAny(u8, operand, ",)") orelse return null;
+    return operand[0..operand_end];
 }
 
 const Copy = struct { dst: []const u8, src: []const u8 };
@@ -184,4 +196,64 @@ test "issue 13472: load's Ok payload reaches walk's next phase slot in one copy"
     // iteration reads `phase` from. Copying it into a temporary first and then
     // copying the temporary into the phase slot moves the same 520 bytes twice.
     try harness.runLoweredInspection(app_body, speed_options, expectLoadPayloadCopiedOnce);
+}
+
+/// Counts, in every procedure that calls `load` and loops, each copy of one
+/// of its own stack slots into its result pointer: `walk`'s exit returning
+/// `Ok(phase)` copies `phase` from the slot the loop keeps it in.
+fn expectPhaseReturnedInPlace(
+    lowered: *const lir.CheckedPipeline.LoweredProgram,
+) harness.LowerToLirHarnessError!void {
+    const gpa = std.testing.allocator;
+    var codegen = llvm_codegen.MonoLlvmCodeGen.initForLinkedObject(gpa, &lowered.lir_result.store, builtin.target);
+    defer codegen.deinit();
+    codegen.layout_store = &lowered.lir_result.layouts;
+
+    var ir: std.Io.Writer.Allocating = .init(gpa);
+    defer ir.deinit();
+    codegen.printEntrypointModule("issue_13472", &.{}, &ir.writer) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.TestUnexpectedResult,
+    };
+
+    const functions = try fastFunctions(gpa, ir.written());
+    defer gpa.free(functions);
+
+    var load: ?Function = null;
+    for (functions) |function| {
+        if (!callsItself(function)) continue;
+        try std.testing.expect(load == null);
+        load = function;
+    }
+    const load_name = (load orelse return error.TestUnexpectedResult).name;
+    var call_buf: [256]u8 = undefined;
+    const load_call = std.fmt.bufPrint(&call_buf, "call fastcc void @{s}(", .{load_name}) catch return error.TestUnexpectedResult;
+
+    var loops: usize = 0;
+    var copies_out: usize = 0;
+    for (functions) |function| {
+        if (std.mem.eql(u8, function.name, load_name)) continue;
+        if (std.mem.find(u8, function.body, load_call) == null) continue;
+        // The loop's header merges `n` from the entry and the back edge.
+        if (std.mem.find(u8, function.body, " = phi ") == null) continue;
+        loops += 1;
+        const result = resultPointer(function) orelse return error.TestUnexpectedResult;
+        var lines = std.mem.splitScalar(u8, function.body, '\n');
+        while (lines.next()) |line| {
+            const copy = copyOn(line) orelse continue;
+            if (!std.mem.eql(u8, copy.dst, result) or !isAlloca(function.body, copy.src)) continue;
+            std.debug.print("{s}: slot {s} is copied into the result pointer {s}\n", .{ function.name, copy.src, result });
+            copies_out += 1;
+        }
+    }
+    try std.testing.expect(loops > 0);
+    try std.testing.expectEqual(@as(usize, 0), copies_out);
+}
+
+test "issue 13472: walk's loop returns Ok(phase) without copying phase out of its slot" {
+    // At `--opt=speed`, `walk` runs as a loop that keeps `phase` in a stack
+    // slot and, on exit, builds `Ok(phase)` in the caller's result storage,
+    // copying `phase` there. Keeping `phase` in the result storage for the
+    // whole loop makes that copy unnecessary.
+    try harness.runLoweredInspection(app_body, speed_options, expectPhaseReturnedInPlace);
 }
