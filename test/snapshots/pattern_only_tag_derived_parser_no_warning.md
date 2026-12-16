@@ -140,10 +140,10 @@ NO CHANGE
 				(p-assign (ident "_args")))
 			(e-block
 				(s-expr
-					(e-call (constraint-fn-var 352)
+					(e-call (constraint-fn-var 326)
 						(e-lookup-local
 							(p-assign (ident "echo!")))
-						(e-call (constraint-fn-var 351)
+						(e-call (constraint-fn-var 325)
 							(e-lookup-local
 								(p-assign (ident "describe")))
 							(e-string
