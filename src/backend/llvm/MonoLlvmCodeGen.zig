@@ -4140,6 +4140,11 @@ pub const MonoLlvmCodeGen = struct {
         count: usize = 0,
         has_loop: bool = false,
         opaque_call: bool = false,
+        /// Statements that call out of the body to do work, other than
+        /// refcount helpers and direct calls (`callees`): runtime-calling
+        /// low-level operations, allocating list literals, erased and
+        /// dynamic calls, closure packing, and diagnostic calls.
+        operations: usize = 0,
         application_entry: bool = false,
         callees: std.ArrayList(LirProcSpecId) = .empty,
     };
@@ -4179,8 +4184,9 @@ pub const MonoLlvmCodeGen = struct {
     /// each expand into a compare-and-branch pair, looks far larger to it
     /// than its LIR is. Two shapes are inlined everywhere, because their
     /// per-call cost in their callers' loops exceeds the work they do: a
-    /// wrapper (no loop, few statements) and a leaf (moderate size, no loop,
-    /// no calls). Larger, looping, or runtime-calling bodies remain ordinary
+    /// wrapper (no loop, few statements, at most one call other than
+    /// refcount helpers) and a leaf (moderate size, no loop, no calls).
+    /// Larger, looping, or runtime-calling bodies remain ordinary
     /// calls, so LLVM can simplify them before deciding whether to duplicate
     /// them into their callers. That is a speed policy: a size build selects
     /// nothing and leaves every decision to LLVM's size cost model, and an
@@ -4227,6 +4233,9 @@ pub const MonoLlvmCodeGen = struct {
             calls: bool = false,
             /// Whether the body or any always-inline callee contains a loop.
             has_loop: bool = false,
+            /// Calls left once every always-inline callee is expanded,
+            /// other than refcount helpers, saturating.
+            operations: usize = 0,
         };
         const expansions = try self.allocator.alloc(Expansion, procs.len);
         defer self.allocator.free(expansions);
@@ -4243,6 +4252,7 @@ pub const MonoLlvmCodeGen = struct {
                 .size = shapes[root].count,
                 .calls = shapes[root].opaque_call,
                 .has_loop = shapes[root].has_loop,
+                .operations = shapes[root].operations,
             };
             try stack.append(self.allocator, .{ .proc = root, .next_callee = 0 });
             while (stack.items.len > 0) {
@@ -4253,6 +4263,7 @@ pub const MonoLlvmCodeGen = struct {
                     const callee_proc = procs[callee];
                     if (callee_proc.body == .none or callee_proc.is_static_initializer) {
                         expansions[frame.proc].calls = true;
+                        expansions[frame.proc].operations +|= 1;
                         frame.next_callee += 1;
                         continue;
                     }
@@ -4263,20 +4274,26 @@ pub const MonoLlvmCodeGen = struct {
                                 .size = shapes[callee].count,
                                 .calls = shapes[callee].opaque_call,
                                 .has_loop = shapes[callee].has_loop,
+                                .operations = shapes[callee].operations,
                             };
                             try stack.append(self.allocator, .{ .proc = callee, .next_callee = 0 });
                             continue;
                         },
                         // A call back into a proc still being expanded is a
                         // cycle, which no amount of inlining removes.
-                        .active => expansions[frame.proc].calls = true,
+                        .active => {
+                            expansions[frame.proc].calls = true;
+                            expansions[frame.proc].operations +|= 1;
+                        },
                         .done => {
                             if (self.inline_everywhere.items[callee]) {
                                 expansions[frame.proc].size +|= expansions[callee].size;
                                 expansions[frame.proc].calls = expansions[frame.proc].calls or expansions[callee].calls;
                                 expansions[frame.proc].has_loop = expansions[frame.proc].has_loop or expansions[callee].has_loop;
+                                expansions[frame.proc].operations +|= expansions[callee].operations;
                             } else {
                                 expansions[frame.proc].calls = true;
+                                expansions[frame.proc].operations +|= 1;
                             }
                         },
                     }
@@ -4290,8 +4307,11 @@ pub const MonoLlvmCodeGen = struct {
                 // A wrapper, like a leaf, is judged by its expanded body, so
                 // each of its call sites duplicates at most
                 // `max_wrapper_inline_stmts` statements even when it calls
-                // always-inline callees several times.
-                const wrapper = expansion.size <= max_wrapper_inline_stmts and !expansion.has_loop;
+                // always-inline callees several times. It wraps one
+                // operation: a body that makes several calls does work
+                // that outweighs a call into it, so LLVM's cost model,
+                // which sees how often it is called, decides it.
+                const wrapper = expansion.size <= max_wrapper_inline_stmts and !expansion.has_loop and expansion.operations <= 1;
                 // An application entry's single ABI-wrapper caller can inline
                 // it after simplification. Forcing transitive leaves in early
                 // pessimizes that code; retain the original direct-leaf rule.
@@ -4866,6 +4886,10 @@ pub const MonoLlvmCodeGen = struct {
                 .debug,
                 .expect,
                 .expect_err,
+                => {
+                    shape.opaque_call = true;
+                    shape.operations += 1;
+                },
                 .incref,
                 .decref,
                 .decref_if_initialized,
@@ -4873,9 +4897,11 @@ pub const MonoLlvmCodeGen = struct {
                 => shape.opaque_call = true,
                 .assign_low_level => |assign| if (self.lowLevelEmitsCall(assign)) {
                     shape.opaque_call = true;
+                    shape.operations += 1;
                 },
                 .assign_list => |list| if (self.assignListEmitsCall(list)) {
                     shape.opaque_call = true;
+                    shape.operations += 1;
                 },
                 .init_uninitialized,
                 .assign_ref,
@@ -18123,6 +18149,8 @@ test "only loop-free, call-free helpers qualify as always-inline leaves" {
     // Issue #13325: each level is small on its own, but expands to two copies
     // of the level below: 2 statements, then 7, 17 and 37, past the wrapper
     // budget. A level that stays a call is not expanded into its callers.
+    // Each copy of the runtime wrapper is a call, so from the first level up
+    // a level wraps two calls and is no wrapper.
     var doubling_chain: [4]LirProcSpecId = undefined;
     doubling_chain[0] = runtime_wrapper;
     for (doubling_chain[1..], doubling_chain[0 .. doubling_chain.len - 1]) |*level, below| {
@@ -18149,8 +18177,8 @@ test "only loop-free, call-free helpers qualify as always-inline leaves" {
     try std.testing.expect(!codegen.inlineEverywhere(calling_decref));
     try std.testing.expect(codegen.inlineEverywhere(runtime_wrapper));
     try std.testing.expect(!codegen.inlineEverywhere(over_runtime_wrapper));
-    try std.testing.expect(codegen.inlineEverywhere(doubling_chain[1]));
-    try std.testing.expect(codegen.inlineEverywhere(doubling_chain[2]));
+    try std.testing.expect(!codegen.inlineEverywhere(doubling_chain[1]));
+    try std.testing.expect(!codegen.inlineEverywhere(doubling_chain[2]));
     try std.testing.expect(!codegen.inlineEverywhere(doubling_chain[3]));
 
     const entrypoints = [_]MonoLlvmCodeGen.Entrypoint{
