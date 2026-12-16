@@ -36,7 +36,15 @@ const block_source =
     \\
 ;
 
-fn expectChecksCleanly(file_name: []const u8, source: []const u8, strategy: base.SpecializationStrategy) !void {
+const Issue13749TestError = compile_build.InitError ||
+    compile_build.BuildRootError ||
+    std.Io.Dir.RealPathFileAllocError ||
+    std.Io.Dir.WriteFileError ||
+    error{TestExpectedEqual};
+
+/// Check `source` as `file_name` under `strategy` and assert that no error is
+/// reported.
+fn expectChecksCleanly(file_name: []const u8, source: []const u8, strategy: base.SpecializationStrategy) Issue13749TestError!void {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
