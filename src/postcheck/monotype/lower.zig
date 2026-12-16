@@ -6310,6 +6310,22 @@ fn inlineLiteralUsesStaticData(view: ModuleView, expr: CIR.Expr.Idx) bool {
     };
 }
 
+/// Whether `expr` is a value-form expression its body keeps whose lists are
+/// parts of it (`inline_literal_parts`): one with a constructor spine, as a
+/// restored constant has one (`staticDataPartRootFor`). A list's items are
+/// no spine, since SpecConstr has no symbolic list shape to read a part
+/// through, and a part has no parts of its own.
+fn inlineLiteralHasParts(view: ModuleView, expr: CIR.Expr.Idx) bool {
+    if (!view.compile_time_roots.isInlineLiteral(expr)) return false;
+    var current = expr;
+    while (true) switch (view.bodies.exprDataKind(current)) {
+        .block => current = view.bodies.exprDataOf(current, .block).final_expr,
+        .list, .empty_list => return false,
+        .nominal, .tuple, .record, .tag => return true,
+        .numeral, .str, .str_segment, .zero_argument_tag, .empty_record, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .match_, .if_, .call, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => Common.invariant("a value-form expression read from static data is not a list or construction"),
+    };
+}
+
 /// The storage a value-form expression its body keeps needs: a string's
 /// backing for a string literal, possibly inside nominal wrappers, and an
 /// aggregate otherwise.
@@ -24222,10 +24238,19 @@ const BodyContext = struct {
     /// value is discarded, so the root has nothing to restore there; the
     /// statement lowers its original expression, keeping its failure in place.
     in_place_statement_expr: ?ExprSite = null,
-    /// A value-form expression its body keeps whose own value is being
-    /// lowered as its static data candidate's initializer
+    /// A value-form expression its body keeps, or a part of one, whose own
+    /// value is being lowered as its static data candidate's initializer
     /// (`InlineLiteralTask`). The step that lowers the value consumes it.
     inline_literal_inner: ?ExprSite = null,
+    /// Whether a value-form expression its body keeps with a constructor
+    /// spine (`inlineLiteralHasParts`) is having its initializer lowered,
+    /// outside any part of it. Each non-empty list in that initializer is a
+    /// part of the expression and lowers as its own nested candidate
+    /// (`inlineLiteralSite`), so a constructor-specialization read of that
+    /// part names its static data instead of rebuilding it on the heap, as a
+    /// restored constant's parts do (`static_data_part_root`). A part's own
+    /// initializer has no parts.
+    inline_literal_parts: bool = false,
     /// Generated local for the top-level constant root currently being
     /// restored. Recursive references to that exact checked const identity
     /// consume this local so the restored value becomes an explicit recursive
@@ -30027,10 +30052,6 @@ const BodyContext = struct {
         node_uninhabited_scratch: NodeUninhabitedScan.Evaluation.Scratch = .{},
         pattern_uninhabited_scratch: PatternUninhabitedScan.Evaluation.Scratch = .{},
 
-        /// The chunk-directory span past which a released map gives up its
-        /// pages instead of keeping them for the next body.
-        const retained_chunks = 256;
-
         fn deinit(self: *Memos, allocator: Allocator) void {
             self.explicit_binding_memo.deinit(allocator);
             self.analysis_memo.deinit(allocator);
@@ -30062,9 +30083,7 @@ const BodyContext = struct {
         self.memos = null;
         const builder = self.builder;
         const allocator = builder.allocator;
-        // A pooled map keeps the pages of a body-sized key range, not every
-        // page any body ever touched.
-        memos.explicit_binding_memo.clearRetainingAtMost(allocator, Memos.retained_chunks);
+        memos.explicit_binding_memo.clearRetainingCapacity();
         memos.analysis_memo.proofs.resetForReuse(allocator);
         memos.analysis_memo.dependencies.clearRetainingCapacity();
         memos.analysis_memo.entries.clearRetainingCapacity();
@@ -39085,19 +39104,23 @@ const BodyContext = struct {
             ty: Type.TypeId,
             own,
         },
+        /// The enclosing initializer's `inline_literal_inner` and
+        /// `inline_literal_parts`, restored once this value is lowered.
+        enclosing_inner: ?ExprSite = null,
+        enclosing_parts: bool = false,
     };
 
-    /// Whether `expr_id` is a value-form expression its body keeps that is
-    /// read as a static data candidate here, rather than built in place: its
-    /// value has a part a restored constant reads from static data
-    /// (`inlineLiteralUsesStaticData`), and it is not the value its own
-    /// candidate's initializer is lowering.
+    /// Whether `expr_id` is read as a static data candidate here, rather
+    /// than built in place, and is not the value its own candidate's
+    /// initializer is lowering: a value-form expression its body keeps
+    /// whose value has a part a restored constant reads from static data
+    /// (`inlineLiteralUsesStaticData`), or a non-empty list that is a part
+    /// of one (`inline_literal_parts`).
     fn inlineLiteralSite(self: *BodyContext, expr_id: ExprSite) bool {
         const node = exprSourceNode(self.view, expr_id) orelse return false;
-        if (!self.view.compile_time_roots.isInlineLiteral(node)) return false;
-        if (!inlineLiteralUsesStaticData(self.view, node)) return false;
         if (self.inline_literal_inner) |inner| if (inner == expr_id) return false;
-        return true;
+        if (self.view.compile_time_roots.isInlineLiteral(node)) return inlineLiteralUsesStaticData(self.view, node);
+        return self.inline_literal_parts and self.view.bodies.exprDataKind(node) == .list;
     }
 
     /// The static data candidate of a value-form expression its body keeps
@@ -39109,14 +39132,18 @@ const BodyContext = struct {
     fn stepInlineLiteral(self: *BodyContext, frame: *LowerFrame, task: *InlineLiteralTask, input: ?LowerResult) Allocator.Error!LowerStep {
         if (frame.cursor == 0) {
             frame.cursor = 1;
+            task.enclosing_inner = self.inline_literal_inner;
+            task.enclosing_parts = self.inline_literal_parts;
             self.inline_literal_inner = task.expr;
+            self.inline_literal_parts = inlineLiteralHasParts(self.view, exprSourceNode(self.view, task.expr).?);
             return switch (task.inner) {
                 .cell => |cell| requestLowerTask(self, .{ .cell_inner = .{ .expr = task.expr, .cell = cell.cell, .expected_node = cell.expected_node } }),
                 .ty => |ty| requestLowerTask(self, .{ .type_inner = .{ .expr = task.expr, .ty = ty } }),
                 .own => requestLowerTask(self, .{ .expr_inner = .{ .expr = task.expr } }),
             };
         }
-        self.inline_literal_inner = null;
+        self.inline_literal_inner = task.enclosing_inner;
+        self.inline_literal_parts = task.enclosing_parts;
         const lowered = input.?.exprValue();
         const node = exprSourceNode(self.view, task.expr).?;
         const cell = self.exprTypeCell(lowered);
