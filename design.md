@@ -35344,8 +35344,10 @@ unslid address and every reference across the host boundary is
 page-relative or rebased; the app region must lie within 4 GiB of the
 host's text, LLD's own limit for arm64 code, and a program beyond it is the
 reported dev-program-too-large error. An x86_64 Mach-O host has 4 KiB
-segment pages where an arm64 one has 16 KiB (`HostPrelink.pageSize`), and
-is linked with an ad hoc signature as an arm64 one is by default.
+segment pages where an arm64 one has 16 KiB (`HostPrelink.pageSize`). The
+host is linked without a signature, as only the output runs: the prelink
+files the host's page hashes itself, and the patch link adds the
+signature's load command after the app's segments.
 
 An ELF link of an AArch64 program binary places its two segments on 64 KiB
 boundaries, which load under a kernel of 4, 16 or 64 KiB pages, as LLD's
@@ -35385,6 +35387,114 @@ page down the file. Regions with no virtual extent have no PE section header:
 Windows rejects empty mapped sections. Headers and symbols share dense section
 numbers for the remaining regions, including zero-fill-only regions, without
 changing their image-relative placement.
+
+## Unwind Tables
+
+Every piece of native code the compiler produces or links describes its
+frames to the platform's unwinder. Frame pointers alone are not enough:
+C++ exceptions and Rust panics that cross Roc frames, backtraces taken
+inside a host callback, and profilers that unwind with DWARF all read unwind
+tables, and stop at the first frame that has none. On Windows the tables
+are function table entries with their unwind information (see "Fast Dev
+Link" and the composed images of "Hot Loading For Default Dev-Shim Runs").
+Everywhere else they are DWARF call frame information in the `.eh_frame`
+format.
+
+The dev backend records each function's frame state at every instruction
+boundary where it changes: where the call frame address (CFA) is computed
+from, and where the frame pointer, the return address and the callee-saved
+registers are saved. The prologue's records come from the frame builder as
+it emits each instruction. The epilogue's records, and those of every call
+that replaces the frame, come from the code that tears the frame down. One
+encoder (`backend/dev/object/eh_frame.zig`) turns them into an FDE whose rows
+are exact at every instruction, for every function the backend emits,
+including the reference-counting helpers it emits without names. ELF
+objects carry an `.eh_frame` section. Mach-O objects carry `__eh_frame`.
+
+A unit image carries its frames as an `eh_frame` region in one form,
+whatever object it came from (`eh_frame.normalize`):
+- one CIE shape per instruction set;
+- every FDE's address is a 4-byte PC-relative field, and that field is a patch
+  site into the image's block, naming the atom that holds the FDE's code;
+- a Mach-O object's compact unwind entries become FDEs too.
+
+The dev backend encodes the records of a unit image's object in that form
+directly (`UnitImage.addNormalizedEhFrame`), so only objects read from bytes
+are normalized. The FDE sites end the image's sites, and the image's header
+counts them.
+
+Its fields are relative to themselves, so an x86_64 patch site in the region
+takes no instruction-length bias. A link of unit images
+(`cli/eh_frame_link.zig`) keeps the FDEs of the atoms it places and the CIEs
+they use, and packs them. It fills each kept FDE's address as it copies the
+record, and learns there each FDE's code address and place, which is all an
+index of the FDEs needs, so no link reads back records it wrote. The support
+image keeps the frames of the Zig-compiled support objects the same way.
+
+An ELF fast dev link writes the host's `.eh_frame` records, moved to their
+new place, followed by every placed image's kept records and a terminator.
+It then writes an `.eh_frame_hdr` holding the binary-search table over all
+of their FDEs, and points `PT_GNU_EH_FRAME` at it, which is how unwinders
+find frames in an executable binary. The prelink records where the host's
+`.eh_frame`, `.eh_frame_hdr` and `PT_GNU_EH_FRAME` are, so the patch link
+repoints them. It also records the length of the host's records, their
+PC-relative pointers and the host's FDEs sorted by code address, so a link
+moves the host's records and indexes them without reading them.
+
+On macOS the unwinder finds frames only through the executable binary's
+`__TEXT,__unwind_info` and `__TEXT,__eh_frame`. A fast dev link places the
+app's code in its own segment after the host's, and the linker that
+prelinks the host fixes the size of `__TEXT`. So the prelink reserves a
+file-backed room in `__TEXT` (`__roc_unwind`), which the linker places
+just before the host's `__unwind_info` and `__eh_frame`. The patch link writes
+the following into the room:
+- the host's `__eh_frame` records, moved, which the host record holds
+  already moved, as every link moves them to the room's start;
+- every placed image's kept records;
+- a rebuilt `__unwind_info` (`cli/macho/UnwindInfo.zig`), which keeps the
+  host's pages with their offsets moved, and adds pages of its own that
+  give each app function a DWARF-mode entry naming its FDE.
+
+The section headers of `__eh_frame` and `__unwind_info` then point into the
+room.
+
+The room's size is a class: 64 KiB times a power of 4. The class is part of
+the host's key. The room holds the host's own tables and the program's.
+What the program reaches does not depend on the host, since an import
+resolves to an image's export before the host's symbol. So a link reaches
+the program and plans the records it keeps before it looks the host up,
+and binds the imports no image defines once the host is known. The
+program's tables are then exactly its kept records and an `__unwind_info`
+entry for each of their FDEs. The link starts from the smallest class that
+holds them. The host's
+tables are known only once the host is linked, and they do not depend on
+the room, which follows the host's code. So the host record stores how much
+of the room they take. When they leave too little for the program's tables,
+the link moves to the class that holds both, whether the host came from the
+cache or from a fresh link. A host links once unless its own tables do not
+fit beside the program's in the first class.
+
+A Mach-O object stores an FDE's address and length as 8-byte fields. The
+linker reads a 4-byte address that carries no relocation as unsigned. An
+FDE that follows its code holds a negative distance, so a 4-byte field would
+name an address past the object's end.
+
+An image the machine-code shim loads into a running process (a run image)
+carries its kept records after its code, as a section `FrameRegistration`
+registers with the process's unwinder when the image is loaded. It is
+deregistered when the shim destroys the loaded image, including a program a
+hot reload retires. Which registration entry point a process has depends on
+how it was linked, so the shim looks the candidates up weakly and uses the
+one it finds. Compiled code the compiler runs inside its own process is
+not registered: nothing unwinds through it except the compiler's own crash
+handling, which walks frame pointers (see "Compile-Time Constants").
+
+The native objects Roc's own build compiles for programs are built with
+LLVM and asynchronous unwind tables: the builtins object, the Boxy runtime
+object, the machine-code shim and the interpreter shim. Zig's self-hosted
+backend omits `.eh_frame` from a stripped object, so those objects never use
+it. The interpreter's hosted-call trampoline is assembly, and states its
+frame with CFI directives, or SEH directives on Windows.
 
 ## Watch Mode For Check And Test
 
