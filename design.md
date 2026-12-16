@@ -29636,9 +29636,10 @@ An erased call (`assign_call_erased`, or `dyn.call_erased`) demands the unit
 of `LIR.erasedCallOwner` (the call's reuse source, or else its closure) and
 owns every argument record it passes, as a direct call whose every position
 is owned does: the erased ABI gives the callee no borrowed argument. An entry
-parameter named in either place is spent on that path whether emission moves
-its unit into the callee or the call borrows it until a later release, and
-one consumed again on the path is rejected as any second consumption is. Thus
+parameter named in either place, directly or through its same-value bindings,
+is spent on that path whether emission moves its unit into the callee or the
+call borrows it until a later release, and one consumed again on the path is
+rejected as any second consumption is. Thus
 `List.update`, whose success path calls its function argument by an erased
 call under `.boxy`, solves the same rows as its specialized instances:
 success spends the list and the function, and the out-of-range failure
