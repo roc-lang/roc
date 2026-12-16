@@ -23967,19 +23967,28 @@ fn customGlueOneTagHeapPayloadAlias(io: std.Io, allocator: Allocator, env: *cons
             "pub const AnswerFrames = RocListWith(Frame, false);",
             "pub const Boxed = *Frame;",
             "pub const BoxedFramed = *Frame;",
+            "pub const Events = RocListWith(Event, false);",
+            "pub const EventsHappened = RocListWith(Event, false);",
         },
         .c = &.{
             "typedef RocList Answer;",
             "typedef RocList AnswerFrames;",
             "typedef Frame* Boxed;",
             "typedef Frame* BoxedFramed;",
+            "typedef RocList Events;",
+            "typedef RocList EventsHappened;",
         },
         .rust = &.{
             "pub type Answer = RocListWith<Frame, false>;",
             "pub type AnswerFrames = RocListWith<Frame, false>;",
             "pub type Boxed = *mut Frame;",
             "pub type BoxedFramed = *mut Frame;",
+            "pub type Events = RocListWith<Event, false>;",
+            "pub type EventsHappened = RocListWith<Event, false>;",
         },
+        // A union reached through a List gets a plain alias of the List,
+        // without the union's payload and tag helper aliases.
+        .absent = &.{ "EventsPayload", "EventsTag" },
     });
 }
 
