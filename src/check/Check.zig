@@ -62418,7 +62418,9 @@ fn finalizeLiteralDispatchResolutions(self: *Self) Allocator.Error!void {
     // A rejected literal expression is erroneous like the source of any
     // other rejected dispatch: it becomes a runtime error, so no checked body
     // holds a literal whose value its type cannot have.
-    for (failed_exprs.items) |expr_idx| try self.markErroneousValueExpr(expr_idx);
+    for (failed_exprs.items) |expr_idx| {
+        if (!self.erroneous_value_exprs.contains(expr_idx)) try self.markErroneousValueExpr(expr_idx);
+    }
     // Equivalent literals may have one owner. Sort only the failure worklist
     // so a large rejected destructure is not invalidated once per literal.
     std.mem.sort(CIR.Node.Idx, failed_pattern_owners.items, {}, struct {
