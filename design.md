@@ -31961,26 +31961,22 @@ value is spilled before a call.
 
 Scalar locals may also be resident. An immutable, single-definition, unaliased
 local whose runtime representation is a 64-bit integer, a pointer, Dec, or a
-128-bit integer stays in callee-saved general registers (a register pair for 128
-bits), or as the immediate it was bound to, from its definition through the
+128-bit integer stays in callee-saved general registers (a register pair for
+128 bits), or as the immediate it was bound to, from its definition through the
 stack plan's live range that the definition starts. Its planned slot remains its
 home. Residency lasts only within a straight-line run: a statement continues the
 run only when its one plan successor is its own `next` and nothing else reaches
-that successor; a frame-replacing call never continues it. A statement that ends
-the run writes home every resident that may be read after it, and drops them all
-once emitted; a branch environment capture writes home and drops every resident.
-Callee-saved registers survive calls, so calls write nothing home. Temporaries
-take caller-saved registers first. When none is free, one resident that the
-current statement has not read is written home and its register is reused;
-failing that, one the statement has read is written home and its registers are
-reused, and its `resident` location reads the home slot until the statement
-ends. A lookup of a resident yields a `resident` location: consumers copy its
-registers or ask for its home, never free or write them, and read them only
-after their last temporary allocation, so the instruction-selection budget below
-holds whatever is resident. Narrower integers and booleans are never resident,
-because their consumers rely on the extension that a sized home load performs.
-The live ranges and positions come from the same stack plan solve; residency
-adds no analysis of its own.
+that successor. A statement that ends the run writes home every resident that
+may be read after it, and drops them all once emitted; a branch environment
+capture writes home and drops every resident. Callee-saved registers survive
+calls, so calls write nothing home. Temporaries take caller-saved registers first.
+When none is free, one resident that the current statement has not read is
+written home and its register is reused. A lookup of a resident yields a
+`resident` location: consumers copy its registers or ask for its home, and never
+free or write them. Narrower integers and booleans are never resident, because
+their consumers rely on the extension that a sized home load performs. The live
+ranges and positions come from the same stack plan solve; residency adds no
+analysis of its own.
 
 The number of simultaneously live instruction-selection temporaries must be
 bounded by the emitted operation, never by source or layout nesting depth.

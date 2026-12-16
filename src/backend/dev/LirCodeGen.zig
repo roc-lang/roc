@@ -1034,11 +1034,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 pair: struct { low: GeneralReg, high: GeneralReg },
                 imm64: i64,
                 imm128: Immediate128,
-                /// Written home and released partway through the statement
-                /// that read it, to free registers for a temporary: its home
-                /// slot holds it for the rest of that statement, after which
-                /// it is no longer resident.
-                home: ResidentWidth,
             };
 
             const Resident = struct {
@@ -1053,9 +1048,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 /// The home slot already holds the value.
                 stored: bool,
                 /// A location naming it was handed out while emitting the
-                /// current statement, so reclaiming its registers for a
-                /// temporary leaves it readable at home until the statement
-                /// ends.
+                /// current statement, so its registers cannot be reclaimed
+                /// for a temporary until the statement ends.
                 read_in_stmt: bool,
             };
 
@@ -8613,15 +8607,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try self.codegen.emitStoreStack(widths.wide64_width, dest_offset, pair.low);
                         try self.codegen.emitStoreStack(widths.wide64_width, dest_offset + 8, pair.high);
                     },
-                    // The `.general_reg` case allocates before it reads its
-                    // register, so it gets a copy.
-                    .reg => {
-                        const reg = try self.ensureInGeneralReg(loc);
-                        defer self.codegen.freeGeneral(reg);
-                        try self.storeWideScalarToStackOffset(dest_offset, .{ .general_reg = reg }, signedness);
-                    },
+                    // The `.general_reg` case only reads its register.
+                    .reg => |reg| try self.storeWideScalarToStackOffset(dest_offset, .{ .general_reg = reg }, signedness),
                     .imm64, .imm128 => residentImmediateLocation(),
-                    .home => try self.storeWideScalarToStackOffset(dest_offset, self.residentHomeLocation(key), signedness),
                 },
                 .float_reg,
                 .vector_reg,
@@ -11102,10 +11090,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try self.emitSignExtendHighReg(high_reg, low_reg, signedness);
                     },
                     .imm64, .imm128 => residentImmediateLocation(),
-                    .home => {
-                        self.freeGenerals(.{ low_reg, high_reg });
-                        return self.getI128Parts(self.residentHomeLocation(key), signedness);
-                    },
                 },
                 .immediate_i64 => |val| {
                     // Sign-extend to 128 bits
@@ -15727,7 +15711,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     // Only the low word, as for `.stack_i128`.
                     .pair => |pair| try self.emitMovRegReg(widths.scalar_width, target_reg, pair.low),
                     .imm64, .imm128 => residentImmediateLocation(),
-                    .home => try self.moveToReg(self.residentHomeLocation(key), target_reg),
                 },
                 .immediate_i64 => |val| {
                     try self.emitLoadImm(widths.scalar_width, target_reg, val);
@@ -15837,12 +15820,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return switch (arg_loc) {
                 .stack_i128 => true,
                 .immediate_i128 => |imm| immediateI128NeedsWideAbi(imm.get()),
-                .resident => |key| switch (self.residentValue(key)) {
-                    .pair => true,
-                    .reg => false,
-                    .home => |width| width == .pair,
-                    .imm64, .imm128 => residentImmediateLocation(),
-                },
+                .resident => |key| self.residentValue(key) == .pair,
                 .general_reg,
                 .float_reg,
                 .vector_reg,
@@ -15956,7 +15934,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         if (num_regs > 1) try self.emitStore(widths.wide64_width, stack_ptr, stack_offset + 8, pair.high);
                     },
                     .imm64, .imm128 => residentImmediateLocation(),
-                    .home => try self.spillArgToStack(self.residentHomeLocation(key), arg_layout, stack_offset, num_regs),
                 },
                 .float_reg, .vector_reg, .immediate_f32, .immediate_f64, .noreturn => {
                     if (arg_layout == .f32) {
@@ -16419,14 +16396,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         /// A statement that ends its block leaves no residents behind.
         fn endStmtResidency(self: *Self) void {
-            if (self.residency.ends_block) {
-                self.dropAllResidents();
-            } else {
-                var i: usize = 0;
-                while (i < self.residency.residents.items.len) {
-                    if (self.residency.residents.items[i].value == .home) self.dropResidentAt(i) else i += 1;
-                }
-            }
+            if (self.residency.ends_block) self.dropAllResidents();
             self.residency.ends_block = false;
             self.residency.adopting = false;
         }
@@ -16498,7 +16468,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const source = r.residents.items[r.find(source_key).?].value;
                     switch (source) {
                         .imm64, .imm128 => residentImmediateLocation(),
-                        .home => return self.adoptResident(local, self.residentHomeLocation(source_key)),
                         .reg => |src| {
                             if (width != .word) return false;
                             const home = self.allocResidentReg() orelse return false;
@@ -16539,7 +16508,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .reg, .pair => .{ .resident = resident.key },
                 .imm64 => |imm| .{ .immediate_i64 = imm },
                 .imm128 => |imm| .{ .immediate_i128 = imm },
-                .home => self.local_locations.get(resident.key).?,
             };
         }
 
@@ -16574,7 +16542,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 },
                 .imm64 => |imm| try self.copyBytesToStackOffset(offset, .{ .immediate_i64 = imm }, 8),
                 .imm128 => |imm| try self.copyBytesToStackOffset(offset, .{ .immediate_i128 = imm }, 16),
-                .home => base.invariant("LirCodeGen invariant violated: resident local key {d} was released before being written home", .{resident.key}),
             }
             self.residency.residents.items[index].stored = true;
         }
@@ -16589,7 +16556,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             switch (resident.value) {
                 .reg => |reg| self.codegen.freeGeneral(reg),
                 .pair => |pair| self.freeGenerals(.{ pair.low, pair.high }),
-                .imm64, .imm128, .home => {},
+                .imm64, .imm128 => {},
             }
         }
 
@@ -16615,49 +16582,20 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return self.local_locations.get(key).?;
         }
 
-        /// Free registers held by a resident local by writing it home.
-        /// One the statement being emitted has not read is released; failing
-        /// that, one it has read stays readable at home until the statement
-        /// ends. Every consumer of a `resident` location reads its registers
-        /// only after its last temporary allocation, so this never takes a
-        /// register out from under a read. Returns whether it freed any.
+        /// Free a register held by a resident local that the statement being
+        /// emitted has not read, by writing it home. Returns whether it did.
         fn evictResident(self: *Self) Allocator.Error!bool {
             for (self.residency.residents.items, 0..) |resident, i| {
                 if (resident.read_in_stmt) continue;
                 switch (resident.value) {
                     .reg, .pair => {},
-                    .imm64, .imm128, .home => continue,
+                    .imm64, .imm128 => continue,
                 }
                 try self.storeResidentAt(i);
                 self.dropResidentAt(i);
                 return true;
             }
-            for (self.residency.residents.items, 0..) |resident, i| {
-                switch (resident.value) {
-                    .reg, .pair => {},
-                    .imm64, .imm128, .home => continue,
-                }
-                try self.storeResidentAt(i);
-                const width: ResidentWidth = switch (resident.value) {
-                    .reg => |reg| blk: {
-                        self.codegen.freeGeneral(reg);
-                        break :blk .word;
-                    },
-                    .pair => |pair| blk: {
-                        self.freeGenerals(.{ pair.low, pair.high });
-                        break :blk .pair;
-                    },
-                    .imm64, .imm128, .home => continue,
-                };
-                self.residency.residents.items[i].value = .{ .home = width };
-                return true;
-            }
             return false;
-        }
-
-        /// The home slot of a resident local that has been written there.
-        fn residentHomeLocation(self: *const Self, key: u32) ValueLocation {
-            return self.local_locations.get(key).?;
         }
 
         /// Spill every persistent vector local at a control-flow or call ABI
@@ -16873,10 +16811,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         // Only the low 64 bits, as for `.stack_i128`.
                         .pair => |pair| try self.emitMovRegReg(widths.wide64_width, reg, pair.low),
                         .imm64, .imm128 => residentImmediateLocation(),
-                        .home => {
-                            self.codegen.freeGeneral(reg);
-                            return self.ensureInGeneralReg(self.residentHomeLocation(key));
-                        },
                     }
                     return reg;
                 },
@@ -17544,15 +17478,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try self.emitStoreToPtr(widths.wide64_width, pair.low, ptr_reg, 0);
                         try self.emitStoreToPtr(widths.wide64_width, pair.high, ptr_reg, 8);
                     },
-                    // The `.general_reg` case allocates before it reads its
-                    // register, so it gets a copy.
-                    .reg => {
-                        const reg = try self.ensureInGeneralReg(loc);
-                        defer self.codegen.freeGeneral(reg);
-                        try self.storeI128ToMem(ptr_reg, .{ .general_reg = reg });
-                    },
+                    .reg => |reg| try self.storeI128ToMem(ptr_reg, .{ .general_reg = reg }),
                     .imm64, .imm128 => unexpectedLocation("storeI128ToMem", loc),
-                    .home => try self.storeI128ToMem(ptr_reg, self.residentHomeLocation(key)),
                 },
                 .float_reg, .vector_reg, .list_stack, .immediate_f32, .immediate_f64, .noreturn => {
                     unexpectedLocation("storeI128ToMem", loc);
@@ -17663,7 +17590,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             try self.codegen.emitStoreStack(widths.wide64_width, dest_offset + 8, pair.high);
                         },
                         .imm64, .imm128 => residentImmediateLocation(),
-                        .home => try self.copyBytesToStackOffset(dest_offset, self.residentHomeLocation(key), size),
                     }
                     return;
                 },
@@ -20608,10 +20534,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         const bytes: u32 = switch (self.residentValue(key)) {
                             .reg => 8,
                             .pair => 16,
-                            .home => |width| switch (width) {
-                                .word => 8,
-                                .pair => 16,
-                            },
                             .imm64, .imm128 => residentImmediateLocation(),
                         };
                         try self.copyBytesToStackOffset(slot, info.loc, bytes);
@@ -20773,10 +20695,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 },
                 .resident => |key| switch (self.residentValue(key)) {
                     .reg => |reg| try self.emitStore(widths.word_width, frame_ptr, slot, reg),
-                    .home => {
-                        try self.codegen.emitLoadStack(widths.word_width, scratch_reg, stableLocationStackOffset(self.residentHomeLocation(key)));
-                        try self.emitStore(widths.word_width, frame_ptr, slot, scratch_reg);
-                    },
                     .pair, .imm64, .imm128 => unexpectedLocation("freezeCallArg", info.loc),
                 },
                 .immediate_i64 => |val| {
@@ -21435,12 +21353,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                             try self.emitMovRegReg(widths.wide64_width, ret_reg_0, pair.low);
                                             try self.emitMovRegReg(widths.wide64_width, ret_reg_1, pair.high);
                                         },
-                                        .home => |width| {
-                                            if (width != .pair) unexpectedLocation("i128 return", loc);
-                                            const home_offset = stableLocationStackOffset(self.residentHomeLocation(key));
-                                            try self.codegen.emitLoadStack(widths.wide64_width, ret_reg_0, home_offset);
-                                            try self.codegen.emitLoadStack(widths.wide64_width, ret_reg_1, home_offset + 8);
-                                        },
                                         .reg, .imm64, .imm128 => unexpectedLocation("i128 return", loc),
                                     },
                                     .general_reg,
@@ -21560,12 +21472,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                             try self.emitMovRegReg(widths.wide64_width, ret_reg_0, pair.low);
                                             try self.emitMovRegReg(widths.wide64_width, ret_reg_1, pair.high);
                                         },
-                                        .home => |width| {
-                                            if (width != .pair) unexpectedLocation("i128 return", loc);
-                                            const home_offset = stableLocationStackOffset(self.residentHomeLocation(key));
-                                            try self.codegen.emitLoadStack(widths.wide64_width, ret_reg_0, home_offset);
-                                            try self.codegen.emitLoadStack(widths.wide64_width, ret_reg_1, home_offset + 8);
-                                        },
                                         .reg, .imm64, .imm128 => unexpectedLocation("i128 return", loc),
                                     },
                                     .general_reg,
@@ -21681,7 +21587,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 },
                 .resident => |key| switch (self.residentValue(key)) {
                     .reg => |reg| try self.codegen.emit.movRegReg(widths.word_width, ret_reg, reg),
-                    .home => try self.moveOneRegToReturn(self.residentHomeLocation(key)),
                     .pair, .imm64, .imm128 => unexpectedLocation("moveOneRegToReturn", loc),
                 },
                 .stack => |s| {
