@@ -764,6 +764,7 @@ fn readLineSimple(outlive: Allocator, std_io: std.Io, prompt: []const u8, out: *
 
     // Read until newline or EOF
     var line_buffer = std.ArrayList(u8).empty;
+    errdefer line_buffer.deinit(outlive);
     var read_buffer: [1]u8 = undefined;
 
     while (true) {
@@ -871,7 +872,11 @@ fn helper(self: *ReplLine, outlive: Allocator, std_io: std.Io, prompt: []const u
     while (true) : ({
         try out.flush();
     }) {
-        const new_bytes = try in.readStreaming(std_io, &.{&read_buf});
+        const new_bytes = in.readStreaming(std_io, &.{&read_buf}) catch |err| switch (err) {
+            // The terminal closed its input (for example, a hung-up session).
+            error.EndOfStream => return .eof,
+            else => |read_error| return read_error,
+        };
         if (new_bytes == 0) continue;
 
         events.clearRetainingCapacity();
@@ -1821,4 +1826,33 @@ test "History: multiline command split" {
     try testing.expectEqualStrings("line A", history.entries.items[0]);
     try testing.expectEqualStrings("line B", history.entries.items[1]);
     try testing.expectEqualStrings("line C", history.entries.items[2]);
+}
+
+// When appending to the line buffer fails partway through a line,
+// `readLineSimple` must return `error.OutOfMemory` without leaking the bytes
+// it has already buffered.
+test "readLineSimple frees its partial line when appending fails" {
+    const test_io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const line = "a line long enough to make the line buffer grow more than once\n";
+    try tmp.dir.writeFile(test_io, .{ .sub_path = "input.txt", .data = line });
+    const input = try tmp.dir.openFile(test_io, "input.txt", .{});
+    defer input.close(test_io);
+
+    // The first allocation succeeds; every growth after it fails.
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{
+        .fail_index = 1,
+        .resize_fail_index = 0,
+    });
+
+    var out_buffer: [64]u8 = undefined;
+    var out = std.Io.Writer.fixed(&out_buffer);
+
+    try testing.expectError(
+        error.OutOfMemory,
+        readLineSimple(failing.allocator(), test_io, "", &out, input),
+    );
 }
