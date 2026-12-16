@@ -14848,9 +14848,13 @@ before then would reject that `Try`, whose backing also has `Err`.
 
 So each exhaustiveness analysis first asks whether a pending method choice
 (the same set the free-payload rule above consults,
-`Check.appendPendingMethodChoiceSignatures`) reaches a row the analysis would
-close (`Check.exhaustivenessAwaitsMethodChoice`). When one does, the site
-closes nothing and reports nothing yet. It records itself
+`Check.appendPendingMethodChoiceSignatures`) can still change it
+(`Check.exhaustivenessAwaitsMethodChoice`): the choice reaches a row the
+analysis would close, or, when the analysis leaves values uncovered, a
+payload variable the free-payload rule left open only because that choice
+reaches it, so that once the choice is made the variable may be free and the
+alternative empty. When one can, the site closes nothing and reports nothing
+yet. It records itself
 (`Check.postponed_exhaustiveness`, by the rank it was checked at) and records
 a provisional pending diagnostic, so compile-time evaluation and hoisting
 treat it as a site that may need deciding, exactly as they treat a
@@ -14864,12 +14868,13 @@ first point that owns it (`Check.judgePostponedExhaustiveness`):
 
 - A value generalization boundary, after its method choices are made and
   before it generalizes (`judgePendingAccessesAtBoundary`), judges each site
-  at its rank or deeper. A row a still-pending choice decides keeps the site
-  waiting when the row is at an enclosing rank, which this boundary does
-  not quantify. When this boundary quantifies the row, the site is judged
-  now and closes it: the choice stays pending into the scheme as a `where`
-  requirement, so the requirement's result is the patterns' row, as it is
-  for `f = |s| { Ok(n) = s.get() ... }`.
+  at its rank or deeper. A row or payload variable a still-pending choice
+  decides keeps the site waiting when it is at an enclosing rank, which this
+  boundary does not quantify. When this boundary quantifies it, the site is
+  judged now: the choice stays pending into the scheme as a `where`
+  requirement, so a row closes to the patterns' row, as it does for
+  `f = |s| { Ok(n) = s.get() ... }`, and a payload variable the requirement
+  reaches is not free.
 - The module's final pass, once literal defaulting and every method choice
   the module makes are done and before plain-type method decisions, judges
   every site that remains.

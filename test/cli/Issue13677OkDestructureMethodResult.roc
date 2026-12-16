@@ -20,6 +20,11 @@ local_first_byte = |_| {
     n
 }
 
+local_ones = |_| {
+    Ok(ones) = "1,2".split_on(",").map_try(|_| Ok(1.U8))
+    ones
+}
+
 parse_ones = |suffix| {
     Ok(ones) = "1,2".concat(suffix).split_on(",").map_try(|_| Ok(1.U8))
     ones
@@ -29,4 +34,5 @@ expect ids == [1234.U64, 5678, 9012]
 expect ids_again == [1234.U64, 5678, 9012]
 expect first_byte == 49
 expect local_first_byte({}) == 49
+expect local_ones({}) == [1, 1]
 expect parse_ones(",3") == [1, 1, 1]

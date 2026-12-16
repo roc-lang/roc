@@ -39331,6 +39331,8 @@ fn judgeMatchExhaustiveness(self: *Self, expr_idx: CIR.Expr.Idx, env: *Env, judg
     // more. A `?` match covers both of its alternatives by construction,
     // and its `Err` branch forwards whatever the value holds.
     var closed_free_payloads = match.is_try_suffix;
+    var awaiting_payloads: std.ArrayListUnmanaged(Var) = .empty;
+    defer awaiting_payloads.deinit(self.gpa);
     const result = while (true) {
         const attempt = exhaustive.checkMatch(
             &self.exhaustiveness_arena,
@@ -39365,10 +39367,10 @@ fn judgeMatchExhaustiveness(self: *Self, expr_idx: CIR.Expr.Idx, env: *Env, judg
                 try branch_patterns.append(self.gpa, self.cir.store.getMatchBranchPattern(branch_pattern_idx).pattern);
             }
         }
-        if (!try self.closeFreeUncoveredPayloadVars(branch_patterns.items, env, match_region)) break attempt;
+        if (!try self.closeFreeUncoveredPayloadVars(branch_patterns.items, env, match_region, &awaiting_payloads)) break attempt;
     };
 
-    if (try self.exhaustivenessAwaitsMethodChoice(result.ext_vars_to_close, cond_var, judgment, env)) {
+    if (try self.exhaustivenessAwaitsMethodChoice(result, awaiting_payloads.items, cond_var, judgment, env)) {
         if (judgment == .at_site) {
             try self.postponed_exhaustiveness.append(self.gpa, .{
                 .site = .{ .match = expr_idx },
@@ -40993,7 +40995,7 @@ fn scrutineeConstructedTags(self: *Self, expr: CIR.Expr.Idx) Allocator.Error!?[]
 /// whether any closed (design.md "Free Payload Variables Close Per Use").
 /// Called for a match or destructure the exhaustiveness analysis found not
 /// exhaustive.
-fn closeFreeUncoveredPayloadVars(self: *Self, patterns: []const CIR.Pattern.Idx, env: *Env, region: Region) Allocator.Error!bool {
+fn closeFreeUncoveredPayloadVars(self: *Self, patterns: []const CIR.Pattern.Idx, env: *Env, region: Region, awaiting: *std.ArrayListUnmanaged(Var)) Allocator.Error!bool {
     // The type of each tag pattern, nested ones included, is the union it
     // tests. A pattern that binds or ignores a value tests nothing.
     var tested_unions: std.ArrayListUnmanaged(Var) = .empty;
@@ -41037,7 +41039,7 @@ fn closeFreeUncoveredPayloadVars(self: *Self, patterns: []const CIR.Pattern.Idx,
         }
     }
     if (tested_unions.items.len == 0) return false;
-    return try self.closeFreePayloadVars(tested_unions.items, tested_tags.items, env, region);
+    return try self.closeFreePayloadVars(tested_unions.items, tested_tags.items, env, region, awaiting);
 }
 
 /// Close the free payload variables of each alternative of a scrutinee's
@@ -41047,7 +41049,7 @@ fn closeFreeNeverConstructedPayloadVars(self: *Self, value_var: Var, constructed
     var constructed: std.ArrayListUnmanaged(exhaustive.ExcludedTag) = .empty;
     defer constructed.deinit(self.gpa);
     for (constructed_tags) |name| try constructed.append(self.gpa, .{ .union_var = value_var, .name = name });
-    _ = try self.closeFreePayloadVars(&.{value_var}, constructed.items, env, region);
+    _ = try self.closeFreePayloadVars(&.{value_var}, constructed.items, env, region, null);
 }
 
 /// Append the signature of every pending method choice that can decide a
@@ -41121,7 +41123,9 @@ fn pendingMethodReceivers(self: *Self) Allocator.Error![]const Var {
 
 /// Close each free payload variable of an alternative of `unions` that
 /// `excluded` does not name to the empty tag union, and return whether any
-/// closed.
+/// closed. A candidate that only a pending method choice keeps from being
+/// free goes to `awaiting`, when given: once that choice is made, it may be
+/// free after all.
 ///
 /// A constructor whose
 /// payload type is an unconstrained flex variable can only hold a value no one
@@ -41134,7 +41138,7 @@ fn pendingMethodReceivers(self: *Self) Allocator.Error![]const Var {
 /// parked generated-codec relation (a method choice decides it). A rigid
 /// variable is an enclosing annotation's, so it is never free. Closing a free
 /// variable decides this use's own instance of it.
-fn closeFreePayloadVars(self: *Self, unions: []const Var, excluded: []const exhaustive.ExcludedTag, env: *Env, region: Region) Allocator.Error!bool {
+fn closeFreePayloadVars(self: *Self, unions: []const Var, excluded: []const exhaustive.ExcludedTag, env: *Env, region: Region, awaiting: ?*std.ArrayListUnmanaged(Var)) Allocator.Error!bool {
     self.tested_payload_vars.clearRetainingCapacity();
     {
         var arena = base.SingleThreadArena.init(self.gpa);
@@ -41177,10 +41181,14 @@ fn closeFreePayloadVars(self: *Self, unions: []const Var, excluded: []const exha
             }
         }
     }
-    try self.appendPendingMethodChoiceSignatures(unions, env, &signature_vars);
     var bound: collections.DenseMapUnmanaged(Var, void) = .empty;
     defer bound.deinit(self.gpa);
     try self.collectReachedVars(signature_vars.items, &bound);
+    signature_vars.clearRetainingCapacity();
+    try self.appendPendingMethodChoiceSignatures(unions, env, &signature_vars);
+    var decided: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer decided.deinit(self.gpa);
+    try self.collectReachedVars(signature_vars.items, &decided);
 
     var closed_any = false;
     for (self.tested_payload_vars.items) |payload_var| {
@@ -41192,6 +41200,10 @@ fn closeFreePayloadVars(self: *Self, unions: []const Var, excluded: []const exha
         };
         if (!unconstrained) continue;
         if (bound.contains(resolved.var_)) continue;
+        if (decided.contains(resolved.var_)) {
+            if (awaiting) |list| try list.append(self.gpa, resolved.var_);
+            continue;
+        }
         const empty = try self.freshFromContent(.{ .structure = .empty_tag_union }, env, region);
         _ = try self.unify(resolved.var_, empty, env);
         closed_any = true;
@@ -41270,14 +41282,17 @@ const ExhaustivenessVerdict = enum {
     waiting,
 };
 
-/// Whether a pending method choice still decides one of the rows an
-/// exhaustiveness analysis of `scrutinee` would close, in a way `judgment`
-/// must wait for. Closing such a row would decide, from the patterns alone, a
-/// type the method's signature decides (design.md "Exhaustiveness Waits For
-/// Pending Method Choices").
+/// Whether a pending method choice can still change an exhaustiveness
+/// analysis's `result` of `scrutinee`, in a way `judgment` must wait for: it
+/// decides a row the analysis would close, or, when the analysis leaves
+/// values uncovered, a payload variable that only that choice kept from
+/// closing (`awaiting_payloads`). Deciding either from the patterns alone
+/// would decide a type the method's signature decides (design.md
+/// "Exhaustiveness Waits For Pending Method Choices").
 fn exhaustivenessAwaitsMethodChoice(
     self: *Self,
-    rows_to_close: []const Var,
+    result: exhaustive.CheckResult,
+    awaiting_payloads: []const Var,
     scrutinee: Var,
     judgment: ExhaustivenessJudgment,
     env: *Env,
@@ -41286,7 +41301,10 @@ fn exhaustivenessAwaitsMethodChoice(
         .settled, .module_end => return false,
         .at_site, .boundary => {},
     }
-    if (rows_to_close.len == 0) return false;
+    if (!result.is_exhaustive) {
+        for (awaiting_payloads) |payload| if (self.methodChoiceKeepsWaiting(payload, judgment, env)) return true;
+    }
+    if (result.ext_vars_to_close.len == 0) return false;
     var signature_vars: std.ArrayListUnmanaged(Var) = .empty;
     defer signature_vars.deinit(self.gpa);
     try self.appendPendingMethodChoiceSignatures(&.{scrutinee}, env, &signature_vars);
@@ -41294,17 +41312,25 @@ fn exhaustivenessAwaitsMethodChoice(
     var decided: collections.DenseMapUnmanaged(Var, void) = .empty;
     defer decided.deinit(self.gpa);
     try self.collectReachedVars(signature_vars.items, &decided);
-    for (rows_to_close) |row| {
+    for (result.ext_vars_to_close) |row| {
         const resolved = self.types.resolveVar(row);
-        if (!decided.contains(resolved.var_)) continue;
-        switch (judgment) {
-            .at_site => return true,
-            .boundary => if (!env.var_pool.generalizesInnermostScope() or
-                @backingInt(resolved.desc.rank) < @backingInt(env.rank())) return true,
-            .settled, .module_end => unreachable,
-        }
+        if (decided.contains(resolved.var_) and self.methodChoiceKeepsWaiting(resolved.var_, judgment, env)) return true;
     }
     return false;
+}
+
+/// Whether a judgment waits for the pending method choice that decides
+/// `decided`. The site's own check always waits. A boundary decides what it
+/// quantifies, since a choice still pending there stays pending into the
+/// scheme as a `where` requirement; a variable at an enclosing rank waits for
+/// the boundary that owns it.
+fn methodChoiceKeepsWaiting(self: *Self, decided: Var, judgment: ExhaustivenessJudgment, env: *Env) bool {
+    return switch (judgment) {
+        .at_site => true,
+        .boundary => !env.var_pool.generalizesInnermostScope() or
+            @backingInt(self.types.resolveVar(decided).desc.rank) < @backingInt(env.rank()),
+        .settled, .module_end => false,
+    };
 }
 
 /// Judge one pattern in an irrefutable binding position against its
@@ -41322,7 +41348,6 @@ fn judgePatternExhaustiveness(
     region: Region,
     judgment: ExhaustivenessJudgment,
 ) std.mem.Allocator.Error!ExhaustivenessVerdict {
-    std.debug.assert(try self.patternNeedsExhaustiveness(pattern_idx));
     std.debug.assert((judgment == .settled) == (value_expr_idx == null));
     const source: ProblemStore.ExhaustivenessSiteSource = .{ .destructure_pattern = pattern_idx };
 
@@ -41342,6 +41367,8 @@ fn judgePatternExhaustiveness(
     // free payload variables of those alternatives and is analyzed once
     // more.
     var closed_free_payloads = value_expr_idx == null;
+    var awaiting_payloads: std.ArrayListUnmanaged(Var) = .empty;
+    defer awaiting_payloads.deinit(self.gpa);
     const result = while (true) {
         const attempt = exhaustive.checkDestructure(
             &self.exhaustiveness_arena,
@@ -41367,11 +41394,11 @@ fn judgePatternExhaustiveness(
         };
         if (attempt.is_exhaustive or closed_free_payloads) break attempt;
         closed_free_payloads = true;
-        if (!try self.closeFreeUncoveredPayloadVars(&.{pattern_idx}, env, region)) break attempt;
+        if (!try self.closeFreeUncoveredPayloadVars(&.{pattern_idx}, env, region, &awaiting_payloads)) break attempt;
     };
 
     const empirical_region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(pattern_idx));
-    if (try self.exhaustivenessAwaitsMethodChoice(result.ext_vars_to_close, value_var, judgment, env)) {
+    if (try self.exhaustivenessAwaitsMethodChoice(result, awaiting_payloads.items, value_var, judgment, env)) {
         if (judgment == .at_site) {
             try self.postponed_exhaustiveness.append(self.gpa, .{
                 .site = .{ .destructure = .{ .pattern = pattern_idx, .value_expr = value_expr_idx.?, .value_var = value_var } },
