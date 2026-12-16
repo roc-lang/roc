@@ -41605,9 +41605,13 @@ const BodyContext = struct {
             // other evidence takes the declared required default, and a row
             // tail nothing widened takes its row default, in an immutable
             // view; the relation below then applies that exact choice to
-            // the live const-use graph before any body emits.
+            // the live const-use graph before any body emits. The choice is
+            // made at the use's type: a name a top-level destructuring of a
+            // polymorphic constant binds is generalized, and each use reads
+            // it at its own type (design.md "Polymorphic Constants"), while
+            // a weak constant's every use has the constant's one type.
             .eval_template => try self.graph.specializationChoiceTypeViewForNode(
-                try self.instNode(entry.checked_type),
+                try self.instNode(checked_ty),
             ),
             .reserved => Common.invariant("reserved hoisted const template reached Monotype type selection"),
             .unimplemented => Common.invariant("declaration with no implementation reached hoisted const type selection"),
