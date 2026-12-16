@@ -45109,11 +45109,27 @@ fn poisonErroneousValueUses(self: *Self) Allocator.Error!void {
         } });
         try self.replaceExprWithRuntimeError(entry.expr_idx, diagnostic_idx);
     }
+    // A closure's capture of such a binder is a use too: the body no longer
+    // reads the binder, so constructing the closure must not read it either.
+    if (self.erroneous_value_patterns.count() != 0 or occurrences_may_be_poisoned) {
+        try self.cir.store.removeRetiredClosureCaptures(RetiredBinders{ .checker = self });
+    }
     if (!occurrences_may_be_poisoned) return;
     for (self.nonlocal_value_lookups.items) |expr_idx| {
         try self.retireErroneousLookupOccurrence(expr_idx);
     }
 }
+
+/// The binders whose every use the erroneous-use sweep retires: a binder that
+/// binds nothing, or one whose own type is erroneous.
+const RetiredBinders = struct {
+    checker: *Self,
+
+    pub fn retiresCapture(self: RetiredBinders, pattern: CIR.Pattern.Idx) bool {
+        return self.checker.erroneous_value_patterns.contains(pattern) or
+            self.checker.types.resolveVar(ModuleEnv.varFrom(pattern)).desc.content == .err;
+    }
+};
 
 /// Retire each `for` loop whose iterable was rejected after the loop was
 /// checked. Its `iter` and `next` plans were resolved against the iterable's
