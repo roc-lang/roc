@@ -13146,17 +13146,7 @@ use. `copyExpectedShape` preserves the expected type's structural equalities
 and field kinds in fresh cells, flexes rigid leaves, and omits static-dispatch
 constraints and off-root scheme requirements. Every omitted requirement remains
 on its source type and is enforced by the ordinary enclosing relation and the
-actual stored-value instantiation. A closed tag row is copied with a fresh
-extension, as an annotation's bounded row already is: the copy guides the
-tags a construction lists, and whether the row is closed is the enclosing
-relation's to check. A row the copy meets can end in a residual tail that a
-later relation resolves to tags the row's heads list again (Try Return-Row
-Composition, Row Union Normalization), so a closed copy would split the
-expected tags between heads and tail before that tail is known:
-`describe(run(source))`, with `describe` taking `Try(U64, [Bad, Interrupted,
-Serve])` and an unannotated `run` whose `?` forwards a method's `[Bad,
-Interrupted]` into `[Bad, Serve, ..e]`, would fix `e` as `[Interrupted]`
-before `run`'s argument determines the method. Shape copies never enter literal, dispatch,
+actual stored-value instantiation. Shape copies never enter literal, dispatch,
 ambiguity, or evidence worklists. The copy and its projected relation belong to
 one probe, so a rejected aggregate relation retains neither the copy nor any
 partial unification. Rejection is diagnosed by the owning full-shape relation.
@@ -13180,6 +13170,20 @@ would be an unconstrained flex. Such leaves allocate no copy or probe;
 projected cells still relate to preserve the enclosing shape's equalities.
 Calls with no
 arguments and closed monomorphic method targets need no such guidance.
+
+A call whose callee's check queued dispatch requirements takes no projected
+result. Such a requirement learns its receiver from an argument and settles
+once the arguments are related (Call Arguments Relate In Order), and its
+result row can be the residual tail of the callee's composed `?` row, which
+may list a tag the row's heads list too (Try Return-Row Composition, Row
+Union Normalization). A projection before the arguments would split the
+expected tags between heads and tail before the requirement decides that
+tail: `describe(run(source))`, with `describe` taking `Try(U64, [Bad,
+Interrupted, Serve])` and an unannotated `run` whose `?` forwards a method's
+`[Bad, Interrupted]` into `[Bad, Serve, ..e]`, would fix `e` as
+`[Interrupted]` and then refuse the method its `Bad`. The call's result
+relates to its context through the ordinary enclosing relation once the
+requirements have settled.
 
 A record update carries its base variable and supplied field identity as
 borrowed context. A consuming aggregate reads the current row on demand,
