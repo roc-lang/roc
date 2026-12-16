@@ -2646,8 +2646,11 @@ test "issue 13523: compile-time request scheduling walks a shared call chain onc
     }
 }
 
+/// The ways a growth test's work or its timing comparison fails.
+const GrowthTestError = Allocator.Error || error{ TestUnexpectedResult, TestExpectedEqual, WorkGrewSuperlinearly };
+
 /// The fastest of three timings of `work(size)`, in nanoseconds.
-fn fastestGrowthRunNs(comptime work: anytype, size: u32) !u64 {
+fn fastestGrowthRunNs(comptime work: fn (u32) GrowthTestError!void, size: u32) GrowthTestError!u64 {
     if (!builtin.is_test) unreachable; // test scaffolding: only test blocks call this
     var fastest: u64 = std.math.maxInt(u64);
     for (0..3) |_| {
@@ -2662,7 +2665,7 @@ fn fastestGrowthRunNs(comptime work: anytype, size: u32) !u64 {
 /// Fail when eight times the input took more than twenty times as long:
 /// work that grows with the input's square takes about sixty-four times as
 /// long.
-fn expectLinearGrowth(comptime label: []const u8, comptime work: anytype, small: u32) !void {
+fn expectLinearGrowth(comptime label: []const u8, comptime work: fn (u32) GrowthTestError!void, small: u32) GrowthTestError!void {
     if (!builtin.is_test) unreachable; // test scaffolding: only test blocks call this
     const small_ns = try fastestGrowthRunNs(work, small);
     const large_ns = try fastestGrowthRunNs(work, small * 8);
@@ -2674,7 +2677,7 @@ fn expectLinearGrowth(comptime label: []const u8, comptime work: anytype, small:
 
 /// Order `group_count` independent two-request cycles, all ready at once,
 /// and check that they come out smallest group first, then by index.
-fn orderIndependentCycles(group_count: u32) !void {
+fn orderIndependentCycles(group_count: u32) GrowthTestError!void {
     if (!builtin.is_test) unreachable; // test scaffolding: only test blocks call this
     const gpa = std.testing.allocator;
     const request_count = 2 * group_count;
@@ -2713,7 +2716,7 @@ test "issue 13523: picking among ready cyclic groups does not rescan every group
 
 /// Build an exported constant table of `count` rows, whose definition order
 /// and constant order differ, then find every row by each key.
-fn lookUpExportedConstRows(count: u32) !void {
+fn lookUpExportedConstRows(count: u32) GrowthTestError!void {
     if (!builtin.is_test) unreachable; // test scaffolding: only test blocks call this
     const gpa = std.testing.allocator;
     const digest = testCheckedModuleKey(9).digest();
@@ -2755,7 +2758,7 @@ test "issue 13523: exported constant rows are found without a scan" {
 
 /// Index `count` import views, some named by more than one list, and find
 /// every one by key.
-fn lookUpDependencyViews(count: u32) !void {
+fn lookUpDependencyViews(count: u32) GrowthTestError!void {
     if (!builtin.is_test) unreachable; // test scaffolding: only test blocks call this
     const gpa = std.testing.allocator;
     // The index reads only a view's key.
@@ -2768,9 +2771,10 @@ fn lookUpDependencyViews(count: u32) !void {
         relation.* = undefined;
         view.key = .{};
         std.mem.writeInt(u32, view.key.bytes[0..4], @intCast(i *% 7919), .little);
-        // Every other relation names an available view's key again.
+        // Every other relation names an available view's key again; the
+        // rest set a high bit no available view's key has.
         relation.key = .{};
-        std.mem.writeInt(u32, relation.key.bytes[0..4], @intCast(if (i % 2 == 0) i *% 7919 else count + i), .little);
+        std.mem.writeInt(u32, relation.key.bytes[0..4], @intCast(if (i % 2 == 0) i *% 7919 else 0x8000_0000 | i), .little);
     }
     var index = try DependencyViewIndex.init(gpa, &.{}, available, relations);
     defer index.deinit(gpa);
@@ -2794,6 +2798,7 @@ test "issue 13523: method lookup searches only the views that can declare the ow
     defer names.deinit();
     const count = 64;
     // Candidate selection reads a view's identity and method registry.
+    const empty_registry: static_dispatch.MethodRegistry = .{};
     var views: [count]ImportedModuleView = undefined;
     var pointers: [count]*const ImportedModuleView = undefined;
     var owners: [count]canonical.ModuleIdentityId = undefined;
@@ -2802,7 +2807,7 @@ test "issue 13523: method lookup searches only the views that can declare the ow
         view.module_identity = undefined;
         view.module_identity.stable_hash = @splat(0);
         view.module_identity.stable_hash[0] = @intCast(i);
-        view.method_registry = .{};
+        view.method_registry = &empty_registry;
         pointer.* = view;
         owner.* = try names.internModuleIdentity(&view.module_identity.stable_hash);
     }
