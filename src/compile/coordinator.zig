@@ -5705,7 +5705,7 @@ pub const Coordinator = struct {
         std.debug.assert(current_env.fileDependenciesSettled());
         if (!resolvedDirectImportsHaveCheckedOutput(current_env, imported_artifacts)) return false;
         const cache_key = self.checkedModuleCacheKey(current_env, imported_artifacts, platform_requirement_context, explicit_roots, mod.validation) catch {
-            manager.stats.recordMiss();
+            manager.recordMissFor(.checked);
             return false;
         };
 
@@ -5733,7 +5733,7 @@ pub const Coordinator = struct {
         if (!manager.config.enabled) return false;
 
         const entries_dir = self.cache_entry_dirs.checked orelse {
-            manager.stats.recordMiss();
+            manager.recordMissFor(.checked);
             return false;
         };
 
@@ -5775,7 +5775,7 @@ pub const Coordinator = struct {
         const old_had_artifact = mod.checkedArtifact() != null;
         const source = if (old_had_artifact)
             module_alloc.dupe(u8, current_env.common.source) catch {
-                manager.stats.recordInvalidation();
+                manager.recordInvalidationFor(.checked);
                 return false;
             }
         else
@@ -5786,7 +5786,7 @@ pub const Coordinator = struct {
         const serialized_ptr: *ModuleEnv.Serialized = @ptrCast(@alignCast(env_buffer.ptr));
         if (base.checks_cache_contents) serialized_ptr.validate(env_buffer.len) catch coordinatorInvariant("a checked cache entry's module environment fails validation", .{});
         const cached_env = module_alloc.create(ModuleEnv) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         cached_env.* = serialized_ptr.deserializeInPlace(
@@ -5797,7 +5797,7 @@ pub const Coordinator = struct {
             .sealed,
         ) catch {
             module_alloc.destroy(cached_env);
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         var cached_env_owned = true;
@@ -5812,7 +5812,7 @@ pub const Coordinator = struct {
         // Restore the environment's runtime interner and method tables for
         // import checking and diagnostics. The checked columns remain frozen.
         check.TypedCIR.prepareRuntimeEnv(module_alloc, cached_env) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         // Identical modules in different packages share this entry, so the
@@ -5826,38 +5826,38 @@ pub const Coordinator = struct {
             artifact_serialized.validateLayout(artifact_buffer.len) catch coordinatorInvariant("a checked cache entry's artifact body fails validation", .{});
         }
         const cached_reports = loadCachedReports(null, bodies.reports_body) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
 
         // Reserve everything publication needs, so nothing after the artifact
         // takes ownership of the entry and source can fail.
         const artifact_ptr = module_alloc.create(CheckedModuleArtifact) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         var artifact_ptr_owned = true;
         defer if (artifact_ptr_owned) module_alloc.destroy(artifact_ptr);
         if (old_had_artifact) {
             self.retired_checked_artifacts.ensureUnusedCapacity(self.gpa, 1) catch {
-                manager.stats.recordInvalidation();
+                manager.recordInvalidationFor(.checked);
                 return false;
             };
         }
         self.checked_artifact_index.ensureUnusedCapacity(1) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         const semantic = &(mod.semantic orelse
             coordinatorInvariant("checked cache install for module '{s}' without semantic state", .{mod.name}));
         const sealed_keys = check.CheckedArtifact.SealedTypeKeys.create(module_alloc, self.roc_ctx.std_io, cached_env) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         var sealed_keys_owned = true;
         defer if (sealed_keys_owned) sealed_keys.destroy();
         const synthesized_keys = check.CheckedArtifact.SynthesizedTypeKeys.create(module_alloc, self.roc_ctx.std_io, @intCast(artifact_serialized.checked_types.roots.len)) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         var synthesized_keys_owned = true;
@@ -5868,7 +5868,7 @@ pub const Coordinator = struct {
             cached_env,
             artifact_serialized.checked_procedure_templates.promoted.deserialize(@intFromPtr(artifact_buffer.ptr)),
         ) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         var body_analyses_owned = true;
@@ -7693,7 +7693,7 @@ pub const Coordinator = struct {
             .canonicalized_cache_hits = self.canonicalized_cache_hits,
             .canonicalized_cache_misses = self.canonicalized_cache_misses,
             .canonicalized_cache_stores = if (self.cache_manager) |manager|
-                @intCast(manager.stats.canonicalized_stores)
+                manager.canonicalized_stores.load(.monotonic)
             else
                 0,
             .modules_compiled = self.modules_compiled,
@@ -11671,9 +11671,11 @@ test "canonicalized module cache hits every module on a second compile and produ
     try std.testing.expect(first.build.canonicalized_cache_misses > 0);
     try std.testing.expect(first.cache.canonicalized_stores > 0);
     try std.testing.expectEqual(@as(u64, 0), first.cache.canonicalized_store_failures);
+    try std.testing.expectEqual(first.cache.canonicalized_stores, first.build.canonicalized_cache_stores);
 
     var second = try compileAppFacts(allocator, cache_dir, app_path);
     defer second.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 0), second.build.canonicalized_cache_stores);
 
     // Every module the first build canonicalized is loaded from the cache the
     // second time, and nothing is canonicalized again.
@@ -15482,4 +15484,68 @@ test "aborting compile-time preparation joins submitted tasks and drops queued p
     try std.testing.expectEqual(@as(usize, 0), objects.programs.items.len);
     try std.testing.expectEqual(@as(usize, 0), objects.program_ids.count());
     try std.testing.expectEqual(@as(usize, 0), objects.program_completions.items.len);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13519
+// The coordinator thread's checked-cache lookup records its miss in the
+// manager's stats, which worker threads update concurrently. The miss must be
+// recorded under `stats_mutex`, so while another thread holds that mutex the
+// lookup's miss cannot land.
+test "a checked cache miss records its stats under the manager's stats mutex" {
+    if (comptime !threads_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var coord = try Coordinator.init(
+        allocator,
+        .single_threaded,
+        1,
+        roc_target.RocTarget.detectNative(),
+        undefined,
+        "test",
+        null,
+        CoreCtx.os(allocator, allocator, io),
+        .lss,
+    );
+    defer coord.deinit();
+    var manager = CacheManager.init(allocator, .{ .enabled = true }, coord.roc_ctx);
+    defer manager.deinit();
+    coord.cache_manager = &manager;
+    defer coord.cache_manager = null;
+    // No checked entries directory: the lookup is a miss before it reads any
+    // module state.
+    try std.testing.expect(coord.cache_entry_dirs.checked == null);
+
+    const Lookup = struct {
+        coord: *Coordinator,
+        installed: bool = true,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            var pkg: PackageState = undefined;
+            var mod: ModuleState = undefined;
+            var env: ModuleEnv = undefined;
+            var context: checked_cache_entry.Context = undefined;
+            self.installed = self.coord.installCachedCheckedArtifact(&pkg, &mod, checkedModuleCacheTestKey(1), &env, &context);
+            self.done.store(true, .release);
+        }
+    };
+
+    manager.stats_mutex.lockUncancelable(io);
+    var locked = true;
+    defer if (locked) manager.stats_mutex.unlock(io);
+    var lookup = Lookup{ .coord = &coord };
+    const thread = try std.Thread.spawn(.{}, Lookup.run, .{&lookup});
+    // A lookup that records without the mutex finishes while it is held.
+    var waited_ms: usize = 0;
+    while (!lookup.done.load(.acquire) and waited_ms < 250) : (waited_ms += 1) {
+        std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+    }
+    const misses_while_locked = @atomicLoad(u64, &manager.stats.misses, .acquire);
+    manager.stats_mutex.unlock(io);
+    locked = false;
+    thread.join();
+
+    try std.testing.expectEqual(@as(u64, 0), misses_while_locked);
+    try std.testing.expect(!lookup.installed);
+    try std.testing.expectEqual(@as(u64, 1), manager.stats.misses);
 }
