@@ -50031,6 +50031,18 @@ const BodyContext = struct {
     /// `use_expr` instantiates: the use of the bound name for a
     /// destructuring scheme alias's lookup lowered at that use, and the
     /// lookup itself otherwise.
+    /// The checked edge of use `use_expr` of this body: a destructured alias
+    /// use's, or, for the base use of the hoisted pattern root this body is
+    /// the wrapper of, the root's own (`checked.LiteralEdge.pattern_base`).
+    fn useEdge(self: *const BodyContext, use_expr: CIR.Expr.Idx) checked.LiteralEdge {
+        const expr = self.constUseEdgeExpr(use_expr);
+        if (!self.in_default_expr and moduleBytesEqual(self.owner_template.artifact.bytes, self.view.key.bytes)) {
+            const template = self.view.templates.get(self.owner_template.template);
+            if (checked.patternBaseEdgeRoot(self.view.compile_time_roots, self.view.entry_wrappers, template, expr)) |root| return .{ .pattern_base = root };
+        }
+        return .{ .use = expr };
+    }
+
     fn constUseEdgeExpr(self: *const BodyContext, use_expr: CIR.Expr.Idx) CIR.Expr.Idx {
         if (self.destructured_alias_use) |alias_use| if (alias_use.lookup == use_expr) return alias_use.use;
         return use_expr;
@@ -50336,7 +50348,7 @@ const BodyContext = struct {
                 callable_eval.template,
                 request_fn_node,
                 edge.vector,
-                .{ .use = site_expr },
+                self.useEdge(site_expr),
                 .named,
             );
         }
@@ -50622,7 +50634,7 @@ const BodyContext = struct {
             .reserved => Common.invariant("reserved checked const template reached Monotype"),
             .eval_template => |eval| blk: {
                 try self.constrainTypeToMono(requested_ty, ty);
-                break :blk try self.lowerConstEvalTemplateUse(store_view, eval, const_use.const_ref, ty, null, null, use_evidence, .{ .use = self.constUseEdgeExpr(use_expr) });
+                break :blk try self.lowerConstEvalTemplateUse(store_view, eval, const_use.const_ref, ty, null, null, use_evidence, self.useEdge(use_expr));
             },
             .unimplemented => |declaration| blk: {
                 try self.constrainTypeToMono(requested_ty, ty);
@@ -50687,7 +50699,7 @@ const BodyContext = struct {
                     null,
                     null,
                     use_evidence,
-                    .{ .use = self.constUseEdgeExpr(use_expr) },
+                    self.useEdge(use_expr),
                 );
             },
             .unimplemented => |declaration| blk: {

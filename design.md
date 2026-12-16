@@ -23999,7 +23999,14 @@ the name, a callable binding when the name is a function, supplies them from
 its evidence under both strategies. Every name the destructuring binds has
 such a root, and each root's body matches the same base expression, so that
 body's evidence is resolved against no one name's parameters: the lookup's
-requirements resolve from the root's instantiation (`from_callable`).
+requirements resolve from the root's instantiation (`from_callable`). For the
+same reason the lookup is an edge of each root's body of its own
+(`LiteralEdge.pattern_base`, naming the root), never one edge the roots share:
+each root's scheme quantifies only its own name's variables, so the instance
+of the looked-up constant that `(a, b) = v` reads is forwarded from `a`'s
+scheme in `a`'s root and from `b`'s in `b`'s, and a variable of the lookup's
+type that a root's name does not mention seals there. A destructure's
+validation root matches the same base expression and holds its own edge too.
 `test/cli/ImportedGenericTopLevelAlias.roc` runs both forms.
 
 A call through a forwarding alias is a direct call. Monotype enters the

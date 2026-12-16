@@ -177,6 +177,8 @@ pub const Task = union(enum) {
     restore_env: types.Env,
     /// Leave a destructured alias use (`Builder.destructured_use`).
     restore_destructured_use: ?DestructuredUse,
+    /// Leave a hoisted pattern root's base use (`Builder.pattern_base`).
+    restore_pattern_base: ?PatternBase,
     /// Lower the forwarded lookup `expr` of a generalized scheme alias, in
     /// the alias's scope, at the function type `ty` of the alias's use
     /// (`Builder.lowerAliasUse`).
@@ -641,6 +643,10 @@ const RootThunkKey = struct { module: ModuleIndex, root: checked.ComptimeRootId 
 /// binds (`Builder.destructured_use`).
 const DestructuredUse = struct { module: ModuleIndex, lookup: ExprId, use: ExprId };
 
+/// A hoisted pattern root's base use, whose edge is the root's own
+/// (`checked.LiteralEdge.pattern_base`).
+const PatternBase = struct { module: ModuleIndex, lookup: ExprId, root: checked.ComptimeRootId };
+
 /// The lowering state a literal chain restores once its tasks have run.
 const SavedScope = struct {
     module: ModuleIndex,
@@ -735,6 +741,11 @@ pub const Builder = struct {
     /// of a name it binds: its lookup is instantiated at that use, whose
     /// edge checking recorded (design.md "Polymorphic Constants").
     destructured_use: ?DestructuredUse = null,
+    /// While lowering a hoisted pattern root's base expression: a use there
+    /// is the root's own edge, as every root matching the same base
+    /// expression instantiates it at its own types (design.md "Polymorphic
+    /// Constants").
+    pattern_base: ?PatternBase = null,
     /// While lowering a literal thunk's or literal argument root's chain:
     /// how many of the scopes in reach lie outside its frames. An edge argument or
     /// dictionary naming a scope outside them is one the chain never reads.
@@ -3825,6 +3836,7 @@ pub const Builder = struct {
             .read_binder => |binder| try self.pushValue(self.binders.get(binder) orelse invariant("a destructured alias's declaration did not bind the binder its use reads")),
             .restore_env => |saved| self.env = saved,
             .restore_destructured_use => |saved| self.destructured_use = saved,
+            .restore_pattern_base => |saved| self.pattern_base = saved,
             .forwarded_lookup => |lookup| if (self.hole == null) {
                 try self.pushValue(try self.localOf(lookup.ty, .frame));
             } else {
@@ -5217,6 +5229,8 @@ pub const Builder = struct {
         try self.push(.{ .restore_region = self.region });
         self.region = self.nodeRegion(@backingInt(scrutinee_pattern));
         try self.push(.{ .root_pattern_match = root_id });
+        try self.push(.{ .restore_pattern_base = self.pattern_base });
+        self.pattern_base = .{ .module = self.module, .lookup = base_expr, .root = root_id };
         try self.push(.{ .own_expr = base_expr });
     }
 
@@ -5393,7 +5407,7 @@ pub const Builder = struct {
                         .str_segment, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a literal literal_requirement's literal is not a literal expression"),
                     };
                 },
-                .node, .use, .requirement, .canonical => {
+                .node, .use, .pattern_base, .requirement, .canonical => {
                     literal_requirements = try self.enterEdge(literal_requirement.edge);
                     index = literal_requirement.callee_requirement;
                 },
@@ -5519,6 +5533,14 @@ pub const Builder = struct {
                 try self.enterDerivedFrame(callee, bound);
                 const worker = self.program.worker(callee).*;
                 return if (worker.literal_scopes.len == 0) &.{} else worker.literal_scopes[0];
+            },
+            // A hoisted pattern root's base use, at the root's own types.
+            .pattern_base => |root| {
+                const saved = self.pattern_base;
+                defer self.pattern_base = saved;
+                const lookup = edge.useExpr(self.view.view.compile_time_roots);
+                self.pattern_base = .{ .module = self.module, .lookup = lookup, .root = root };
+                return try self.enterEdge(.{ .use = lookup });
             },
             .use => |expr| {
                 // A use of a name a destructuring scheme alias binds
@@ -7281,6 +7303,9 @@ pub const Builder = struct {
     fn useEdge(self: *const Builder, expr: ExprId) checked.LiteralEdge {
         if (self.destructured_use) |destructured| {
             if (destructured.module == self.module and destructured.lookup == expr) return .{ .use = destructured.use };
+        }
+        if (self.pattern_base) |pattern_base| {
+            if (pattern_base.module == self.module and pattern_base.lookup == expr) return .{ .pattern_base = pattern_base.root };
         }
         return .{ .use = expr };
     }
@@ -9521,7 +9546,7 @@ pub const Builder = struct {
     fn edgeArgs(self: *const Builder, edge: checked.LiteralEdge) []const checked.LiteralArgSource {
         const mapped: checked.LiteralEdge = switch (edge) {
             .use => |expr| self.useEdge(expr),
-            .literal, .node, .requirement, .canonical => edge,
+            .literal, .node, .pattern_base, .requirement, .canonical => edge,
         };
         return self.view.view.checked_procedure_templates.literalEdgeArgs(mapped);
     }

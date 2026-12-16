@@ -376,7 +376,7 @@ pub const Walker = struct {
         const callee = self.edgeCallee(module, argument.edge);
         const own_frame = if (callee) |key| key.module == wrapper.module and key.template == wrapper.template else false;
         if (own_frame) switch (argument.edge) {
-            .use, .node => {
+            .use, .node, .pattern_base => {
                 for (self.modules[module].checked_procedure_templates.literalEdgeArgs(argument.edge)) |arg| switch (arg) {
                     .root => |id| try self.readRoot(module, id),
                     .forwarded, .unbound => {},
@@ -467,8 +467,8 @@ pub const Walker = struct {
                 },
                 .local_proc, .structural => null,
             },
-            .use => |expr| blk: {
-                const ref_id = artifact.resolved_value_refs.lookupIdByExpr(expr) orelse break :blk null;
+            .use, .pattern_base => blk: {
+                const ref_id = artifact.resolved_value_refs.lookupIdByExpr(edge.useExpr(artifact.compile_time_roots)) orelse break :blk null;
                 break :blk switch (artifact.resolved_value_refs.ref(ref_id)) {
                     .top_level_const, .imported_const => |const_use| self.constWrapper(const_use),
                     .selected_hoisted_const => |selected| self.constWrapper(selected.const_use),
@@ -648,8 +648,8 @@ pub const Walker = struct {
                 .callable_binding => |binding| try self.readCallableBinding(binding),
                 .local_proc, .structural => {},
             },
-            .use => |expr| {
-                const ref_id = artifact.resolved_value_refs.lookupIdByExpr(expr) orelse return;
+            .use, .pattern_base => {
+                const ref_id = artifact.resolved_value_refs.lookupIdByExpr(edge.useExpr(artifact.compile_time_roots)) orelse return;
                 try self.walkRef(artifact.resolved_value_refs.ref(ref_id));
             },
             .requirement => |requirement| try self.pushTemplate(artifact.checked_procedure_templates.templateRef(artifact.key.digest(), requirement.template)),
