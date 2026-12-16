@@ -4883,7 +4883,13 @@ the reporter, since naming a function's position tells the reader nothing.
 The same subexpression written twice is captured, and drawn, twice.
 
 The slot patterns and captured-value declarations have synthetic names
-beginning with `#`, which no source identifier can spell.
+beginning with `#`, which no source identifier can spell. A capture block has
+the region of the expression it stands for, the block and `if` that replace
+the body have the body's region, and each capture report has the region its
+failure is reported at. Every other node the rewrite makes has the empty
+region at the start of the file, so a query by source position (the language
+server's hover, go to definition, rename) never lands on a node that is not
+written in the source.
 
 #### Checking
 

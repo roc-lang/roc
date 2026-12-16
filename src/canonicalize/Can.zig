@@ -4729,25 +4729,25 @@ fn planExpectValueCapture(
 }
 
 /// Add a slot to a diagrammed `expect`, returning its index.
-fn addExpectCaptureSlot(self: *Self, capture: *ExpectCapture, region: Region) std.mem.Allocator.Error!u32 {
+fn addExpectCaptureSlot(self: *Self, capture: *ExpectCapture) std.mem.Allocator.Error!u32 {
     var name_buf: [40]u8 = undefined;
     const name = std.fmt.bufPrint(&name_buf, "#expect_slot_{d}", .{self.expect_capture_tmp_counter}) catch unreachable; // the prefix plus at most 10 digits of a u32 fits in 40 bytes
     self.expect_capture_tmp_counter += 1;
     const ident = try self.env.insertIdent(Ident.for_text(name));
-    const pattern_idx = try self.env.addPattern(Pattern{ .var_assign = .{ .ident = ident } }, region);
+    const pattern_idx = try self.env.addPattern(Pattern{ .var_assign = .{ .ident = ident } }, Region.zero());
     const slot: u32 = @intCast(capture.slots.items.len);
     try capture.slots.append(self.env.gpa, pattern_idx);
     return slot;
 }
 
-/// `$slot = Ok(value)`, as a statement whose region is `region`.
+/// `$slot = Ok(value)`.
 fn addExpectCaptureSlotWrite(
     self: *Self,
     capture: *const ExpectCapture,
     slot: u32,
     value: Expr.Idx,
-    region: Region,
 ) std.mem.Allocator.Error!Statement.Idx {
+    const region = Region.zero();
     const args_start = self.env.store.scratchExprTop();
     try self.env.store.addScratchExpr(value);
     const args = try self.env.store.exprSpanFrom(args_start);
@@ -4759,6 +4759,10 @@ fn addExpectCaptureSlotWrite(
 }
 
 /// Wrap a canonicalized marked expression in what its position planned.
+///
+/// The block stands for the expression and has its region. Every other node
+/// made here has the empty region at the start of the file: none of them is
+/// written in the source, so no query by source position may find one.
 fn finishExpectCapture(
     self: *Self,
     state: ExprFinishExpectCaptureWork,
@@ -4776,23 +4780,23 @@ fn finishExpectCapture(
         const is_literal = if (value.slots_before) |before| capture.slots.items.len == before else false;
         if (has_value and !is_literal) {
             // `{ #value = <expr>; $slot = Ok(#value); #value }`
-            const slot = try self.addExpectCaptureSlot(capture, region);
+            const slot = try self.addExpectCaptureSlot(capture);
             var name_buf: [40]u8 = undefined;
             const name = std.fmt.bufPrint(&name_buf, "#expect_value_{d}", .{slot}) catch unreachable; // the prefix plus at most 10 digits of a u32 fits in 40 bytes
             const value_ident = try self.env.insertIdent(Ident.for_text(name));
-            const value_pattern = try self.env.addPattern(Pattern{ .assign = .{ .ident = value_ident } }, region);
+            const value_pattern = try self.env.addPattern(Pattern{ .assign = .{ .ident = value_ident } }, Region.zero());
 
             const stmts_top = self.env.store.scratchTop("statements");
             const decl = try self.env.addStatement(Statement{ .s_decl = .{
                 .pattern = value_pattern,
                 .expr = expr_idx,
                 .anno = null,
-            } }, region);
+            } }, Region.zero());
             try self.env.store.addScratchStatement(decl);
-            const written = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{ .pattern_idx = value_pattern } }, region);
-            try self.env.store.addScratchStatement(try self.addExpectCaptureSlotWrite(capture, slot, written, region));
+            const written = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{ .pattern_idx = value_pattern } }, Region.zero());
+            try self.env.store.addScratchStatement(try self.addExpectCaptureSlotWrite(capture, slot, written));
             const stmts = try self.env.store.statementSpanFrom(stmts_top);
-            const result = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{ .pattern_idx = value_pattern } }, region);
+            const result = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{ .pattern_idx = value_pattern } }, Region.zero());
             expr_idx = try self.env.addExpr(CIR.Expr{ .e_block = .{
                 .stmts = stmts,
                 .final_expr = result,
@@ -4812,10 +4816,10 @@ fn finishExpectCapture(
 
     if (state.conditional) {
         // `{ $slot = Ok({}); <expr> }`
-        const slot = try self.addExpectCaptureSlot(capture, region);
+        const slot = try self.addExpectCaptureSlot(capture);
         const stmts_top = self.env.store.scratchTop("statements");
-        const entered = try self.env.addExpr(CIR.Expr{ .e_empty_record = .{} }, region);
-        try self.env.store.addScratchStatement(try self.addExpectCaptureSlotWrite(capture, slot, entered, region));
+        const entered = try self.env.addExpr(CIR.Expr{ .e_empty_record = .{} }, Region.zero());
+        try self.env.store.addScratchStatement(try self.addExpectCaptureSlotWrite(capture, slot, entered));
         const stmts = try self.env.store.statementSpanFrom(stmts_top);
         expr_idx = try self.env.addExpr(CIR.Expr{ .e_block = .{
             .stmts = stmts,
@@ -4885,12 +4889,12 @@ fn addExpectCaptureReport(
 ) std.mem.Allocator.Error!Expr.Idx {
     const elems_start = self.env.store.scratchExprTop();
     for (capture.slots.items) |slot_pattern| {
-        const slot_value = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{ .pattern_idx = slot_pattern } }, region);
-        try self.env.store.addScratchExpr(try self.addStrInspectCall(slot_value, region));
+        const slot_value = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{ .pattern_idx = slot_pattern } }, Region.zero());
+        try self.env.store.addScratchExpr(try self.addStrInspectCall(slot_value, Region.zero()));
     }
-    if (payload) |payload_expr| try self.env.store.addScratchExpr(try self.addStrInspectCall(payload_expr, region));
+    if (payload) |payload_expr| try self.env.store.addScratchExpr(try self.addStrInspectCall(payload_expr, Region.zero()));
     const elems = try self.env.store.exprSpanFrom(elems_start);
-    const renderings = try self.env.addExpr(CIR.Expr{ .e_list = .{ .elems = elems } }, region);
+    const renderings = try self.env.addExpr(CIR.Expr{ .e_list = .{ .elems = elems } }, Region.zero());
 
     const report = try self.env.addExpr(CIR.Expr{ .e_expect_err = .{
         .expr = renderings,
@@ -4930,8 +4934,8 @@ fn finishExpectCaptureRoot(self: *Self, capture: *ExpectCapture, body: Expr.Idx,
 
     const stmts_top = self.env.store.scratchTop("statements");
     const try_target = try self.resolveTryNominalTarget();
+    const slot_region = Region.zero();
     for (capture.slots.items) |slot_pattern| {
-        const slot_region = self.env.store.getPatternRegion(slot_pattern);
         const args_start = self.env.store.scratchExprTop();
         try self.env.store.addScratchExpr(try self.env.addExpr(CIR.Expr{ .e_empty_record = .{} }, slot_region));
         const args = try self.env.store.exprSpanFrom(args_start);
@@ -4947,7 +4951,7 @@ fn finishExpectCaptureRoot(self: *Self, capture: *ExpectCapture, body: Expr.Idx,
     const if_scratch_top = self.env.store.scratchIfBranchTop();
     const if_branch_idx = try self.env.addIfBranch(Expr.IfBranch{
         .cond = body,
-        .body = try self.addBoolTagExpr(self.env.idents.true_tag, body_region),
+        .body = try self.addBoolTagExpr(self.env.idents.true_tag, Region.zero()),
     }, body_region);
     try self.env.store.addScratchIfBranch(if_branch_idx);
     const branches = try self.env.store.ifBranchSpanFrom(if_scratch_top);
