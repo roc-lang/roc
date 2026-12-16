@@ -195,7 +195,8 @@ pub const DescriptorFlags = packed struct(u16) {
     /// including when another position names the same variable as an
     /// ordinary value: wherever it stands, it is the record of the other
     /// fields (design.md "Row Kinds"). A class never requires both kinds of
-    /// row. Copies carry it, and a merge keeps it if either side had it.
+    /// row. Copies carry it, and a merge into a variable keeps it if either
+    /// side had it; structure states its own kind.
     requires_record_row: bool = false,
 
     /// The flags a copy of this class carries: those that describe its type.
@@ -2152,7 +2153,7 @@ test "a descriptor word keeps every flag its kind holds at once" {
     for (std.enums.values(ContentKind)) |kind| {
         var all: DescriptorFlags = .{};
         inline for (@typeInfo(DescriptorFlags).@"struct".field_names) |field_name| {
-                const flag = @field(std.meta.FieldEnum(DescriptorFlags), field_name);
+            const flag = @field(std.meta.FieldEnum(DescriptorFlags), field_name);
             const applies = switch (flagDomain(flag)) {
                 .every_kind => true,
                 .flex_only => kind == .flex,

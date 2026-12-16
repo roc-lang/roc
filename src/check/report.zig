@@ -4406,9 +4406,7 @@ pub const ReportBuilder = struct {
         return report;
     }
 
-    /// Build a report for a derived parser or encoder requested for a record
-    /// whose row is still open in its definition's type.
-    /// What a row variable of `kind` stands for, and the type it must be.
+    /// What a row variable of `kind` stands for.
     fn rowKindRest(kind: problem_mod.RowKind) []const u8 {
         return switch (kind) {
             .record => "the rest of a record's fields",
@@ -4424,8 +4422,7 @@ pub const ReportBuilder = struct {
     }
 
     /// Explain that a row variable can only be a row of its kind, after a
-    /// mismatch it refused.
-    /// When the relation already settled the variable to a type of its kind,
+    /// mismatch it refused. When the relation already settled the variable to a type of its kind,
     /// the types shown say everything, and nothing is added.
     fn appendRowKindRefusal(self: *Self, report: *Report, refusal: problem_mod.RowKindRefusal) Allocator.Error!void {
         switch (self.snapshots.?.getContent(refusal.variable)) {
@@ -4494,6 +4491,8 @@ pub const ReportBuilder = struct {
         return report;
     }
 
+    /// Build a report for a derived parser or encoder requested for a record
+    /// whose row is still open in its definition's type.
     fn buildDerivedCodecOpenRecordReport(
         self: *Self,
         data: DerivedCodecOpenRecord,

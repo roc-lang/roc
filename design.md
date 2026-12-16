@@ -15278,7 +15278,7 @@ same variable also stands as an ordinary type, such as the `r` of
 `{ a : I64, ..r }, r -> I64` or a rest binder's own type. The checker records
 it on the variable's class (`DescriptorFlags.requires_record_row`,
 `DescriptorFlags.requires_tag_row`); instantiation and import copies carry
-both, and a merge keeps either.
+both, and a merge into a variable keeps either.
 
 The unifier enforces the kind before relating a class that carries it
 (`Unifier.checkRecordRowKind`, `Unifier.checkTagRowKind`): a record row's
