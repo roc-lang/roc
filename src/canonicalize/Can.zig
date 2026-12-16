@@ -4937,7 +4937,8 @@ fn finishExpectCaptureRoot(self: *Self, capture: *ExpectCapture, body: Expr.Idx,
     const slot_region = Region.zero();
     for (capture.slots.items) |slot_pattern| {
         const args_start = self.env.store.scratchExprTop();
-        try self.env.store.addScratchExpr(try self.env.addExpr(CIR.Expr{ .e_empty_record = .{} }, slot_region));
+        const unit = try self.env.addExpr(CIR.Expr{ .e_empty_record = .{} }, slot_region);
+        try self.env.store.addScratchExpr(unit);
         const args = try self.env.store.exprSpanFrom(args_start);
         const not_reached = try self.addTryTagExpr(try_target, self.env.idents.err, args, slot_region);
         const slot_decl = try self.env.addStatement(Statement{ .s_var = .{
@@ -4950,7 +4951,7 @@ fn finishExpectCaptureRoot(self: *Self, capture: *ExpectCapture, body: Expr.Idx,
             .expect_stmt = 0,
             .node_idx = @backingInt(ModuleEnv.nodeIdxFrom(slot_decl)),
             .kind = @backingInt(ModuleEnv.ExpectCapture.Kind.slot_decl),
-            .slot = 0,
+            .slot = @backingInt(unit),
             .anchor_start = 0,
             .anchor_end = 0,
             .region_start = 0,

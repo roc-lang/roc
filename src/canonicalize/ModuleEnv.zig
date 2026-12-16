@@ -868,7 +868,9 @@ pub const ExpectCapture = extern struct {
     kind: u32,
     /// For a `value` or `region`, the capture slot it writes. For a
     /// `try_site` or `root_site`, how many slots its failure message lists:
-    /// the slots that exist when control can reach it.
+    /// the slots that exist when control can reach it. For a `slot_decl`,
+    /// the `{}` expression inside its initial value, which the checker turns
+    /// the declaration into when it rejects the slot's type.
     slot: u32,
     /// Where a `value`'s diagram line hangs: the token that names it.
     anchor_start: u32,
@@ -4915,13 +4917,14 @@ pub fn blockIsExpectValueCapture(self: *const Self, expr_idx: CIR.Expr.Idx) bool
     return capture.kindOf() == .value;
 }
 
-/// Whether statement `stmt_idx` declares a capture slot of a diagrammed
-/// `expect`.
-pub fn statementIsExpectSlotDecl(self: *const Self, stmt_idx: CIR.Statement.Idx) bool {
+/// When statement `stmt_idx` declares a capture slot of a diagrammed
+/// `expect`, the `{}` expression inside the slot's initial value.
+pub fn expectSlotDeclUnit(self: *const Self, stmt_idx: CIR.Statement.Idx) ?CIR.Expr.Idx {
     const captures = self.expect_captures.items();
-    if (captures.len == 0) return false;
-    const capture = findSortedByNode(ExpectCapture, captures, @backingInt(nodeIdxFrom(stmt_idx))) orelse return false;
-    return capture.kindOf() == .slot_decl;
+    if (captures.len == 0) return null;
+    const capture = findSortedByNode(ExpectCapture, captures, @backingInt(nodeIdxFrom(stmt_idx))) orelse return null;
+    if (capture.kindOf() != .slot_decl) return null;
+    return @fromBackingInt(capture.slot);
 }
 
 /// The capture records of top-level `expect` statement `stmt_idx`, in node

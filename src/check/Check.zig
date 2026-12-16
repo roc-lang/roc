@@ -586,8 +586,8 @@ local_binding_roots: std.ArrayListUnmanaged(LocalBindingRoot) = .empty,
 /// Every capture slot declaration of a diagrammed `expect`
 /// (`ModuleEnv.statementIsExpectSlotDecl`), in solve order. A slot binds no
 /// source name, so it is no binding root: a cycle in a captured value's type
-/// is reported at the source that makes it. A slot whose type that rejection
-/// made erroneous is retired with its uses, as a rejected local root is.
+/// is reported at the source that makes it. A slot whose solved type is
+/// erroneous is retired by `retireErroneousExpectSlots`.
 expect_slot_decls: std.ArrayListUnmanaged(LocalBindingRoot) = .empty,
 /// The name of the enclosing function, if known.
 /// Used to provide better error messages when type checking lambda arguments.
@@ -11047,13 +11047,6 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
     }
     for (rejected.items) |var_| {
         try self.types.setVarContent(var_, .err);
-    }
-    for (self.expect_slot_decls.items) |slot| {
-        if (!try self.varReachesError(ModuleEnv.varFrom(slot.pattern))) continue;
-        const initialized = slot.initialized.?;
-        try self.erroneous_value_exprs.put(self.gpa, initialized.expr, {});
-        try self.erroneous_statements.put(self.gpa, initialized.statement, .some(initialized.expr));
-        try self.poisonPatternBindings(slot.pattern);
     }
 }
 
@@ -36746,7 +36739,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             // `var` statements are binding roots too (they never
             // generalize, but their type can still be made cyclic), except
             // the capture slots of a diagrammed `expect`.
-            const roots = if (self.cir.statementIsExpectSlotDecl(stmt_idx)) &self.expect_slot_decls else &self.local_binding_roots;
+            const roots = if (self.cir.expectSlotDeclUnit(stmt_idx) != null) &self.expect_slot_decls else &self.local_binding_roots;
             try roots.append(self.gpa, .{ .pattern = var_stmt.pattern_idx, .initialized = .{ .statement = stmt_idx, .expr = var_stmt.expr } });
             return .done;
         },
@@ -45254,7 +45247,31 @@ fn retireErroneousLookupOccurrence(self: *Self, expr_idx: CIR.Expr.Idx) Allocato
     try self.replaceExprWithRuntimeError(expr_idx, diagnostic_idx);
 }
 
+/// Retire every capture slot of a diagrammed `expect` whose solved type is
+/// erroneous. The captured expression that gave the slot that type is itself
+/// erroneous and crashes where it is evaluated, so the slot only has to stop
+/// existing: its declaration becomes the empty statement `{}`, which leaves
+/// everything the expect evaluates before the crash in place, and every use
+/// of the slot becomes a runtime error.
+fn retireErroneousExpectSlots(self: *Self) Allocator.Error!void {
+    for (self.expect_slot_decls.items) |slot| {
+        const statement = slot.initialized.?.statement;
+        if (self.cir.store.statementKind(statement) != .s_var) continue;
+        if (!try self.varReachesError(ModuleEnv.varFrom(slot.pattern))) continue;
+        try self.poisonPatternBindings(slot.pattern);
+        var work: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+        defer work.deinit(self.gpa);
+        try self.visitStatementChildren(statement, KeptOperandInvalidationVisitor{ .checker = self, .work = &work, .kept = &.{} });
+        var next: usize = 0;
+        while (next < work.items.len) : (next += 1) {
+            try self.markHoistInvalidatedExprChildren(work.items[next], &work);
+        }
+        self.cir.store.replaceExpectSlotDeclWithExprStatement(statement, self.cir.expectSlotDeclUnit(statement).?);
+    }
+}
+
 fn poisonErroneousValueExprs(self: *Self) Allocator.Error!void {
+    try self.retireErroneousExpectSlots();
     try self.retireForLoopsOverLateRejectedIterables();
 
     var rejected_defs = self.rejected_destructure_defs.iterator();

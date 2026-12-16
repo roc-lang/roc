@@ -4937,6 +4937,15 @@ root: an infinite or anonymously recursive type in a captured value is
 reported at the source expression that makes it, exactly as it is for an
 expect that is not diagrammed.
 
+A slot's type is its captured value's type, so a rejection that reaches the
+value's type after the slot write was checked (a cycle found by the settled
+walk, say) leaves the slot's type erroneous. The erroneous-value sweep retires
+such a slot: its declaration becomes the empty statement `{}` and every use of
+it becomes a runtime error. The captured expression is itself erroneous and
+crashes where it is evaluated, so an expect with a compile error still
+evaluates exactly what it evaluates without diagrams: everything before the
+erroneous expression, and nothing after it.
+
 The capture report of the whole expect (`root_site`) carries the expect
 statement's region. Each `?` report (`try_site`) carries the region of its
 `?` expression, which is always strictly inside the statement. A failure's
