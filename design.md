@@ -1338,8 +1338,8 @@ through their Roc backings, whose entries are a `List`. `Box(item)` declares
 exactly when `item` does, as a user wrapper `Wrapped(a) := [W(a)]` does.
 `Try(Str, Box([]))` therefore needs no `Err` branch, and an `Err` branch on it
 is unmatchable. Closing free payload variables reads the same declaration, so
-a free `_` in the `Box(_)` payload of an alternative a use leaves uncovered or
-never constructs closes to `[]` exactly as the `_` of any other wrapper's
+a free `_` in the `Box(_)` payload of an alternative a use leaves uncovered
+closes to `[]` exactly as the `_` of any other wrapper's
 payload does (Free Payload Variables Close Per Use). Nothing constructs or matches a
 `ProvidedByCompiler` tag; post-check stages take these types' representations
 from the compiler, not from the declaration, and Monotype's own
@@ -3737,8 +3737,12 @@ plan records. The builtin reads the parts before it returns, so every
 concatenation in the procedure reuses the same frame bytes.
 
 A speed build marks two kinds of procedure `alwaysinline`: a wrapper, a
-loop-free body of a few statements, and a leaf, a moderate loop-free body
-that emits no calls. Both are judged by the body LLVM emits, with always-inline
+loop-free body of a few statements around at most one call (refcount helper
+calls aside), and a leaf, a moderate loop-free body that emits no calls. A
+small body that makes several calls, such as one that calls a function
+value, renders a value and joins strings, does work that outweighs a call
+into it; it stays an `inlinehint` call, so LLVM's cost model, which sees how
+many sites call it, decides whether to copy it into each. Both are judged by the body LLVM emits, with always-inline
 callees expanded, so a chain of small procedures that each call the next
 several times is not a chain of wrappers: each call site of a wrapper
 duplicates at most a few expanded statements. A leaf emits no calls only when
@@ -11720,7 +11724,8 @@ the solved inline analyzer; the analyzer does not rescan the whole program or
 reconstruct uses from emitted code. Lambda Solved does not change the lifted
 expression graph, so function ids and use counts remain exact across that
 boundary. When a group has a further instance, uses are counted per function
-at each instance instead ("Lambda Set Instances").
+at each instance instead, and summed over the instances that lower to one
+procedure ("Lambda Set Instances").
 
 The solved inline plan admits functions with exactly one non-cold external
 direct call and no function-value or root uses. A single call-site proof
@@ -14781,7 +14786,8 @@ only when the variable is free at the use:
 - Otherwise the checker reads each tag union a tag pattern of the match or
   destructure tests, nested tag patterns included. A pattern that binds or
   ignores a value tests nothing. For every alternative of each such union
-  that no tag pattern of that union names, the unconstrained flex variables
+  that no tag pattern of that union names, other than a root alternative the
+  scrutinee never constructs (below), the unconstrained flex variables
   that make the alternative's payload empty under the constructor-payload
   policy (Potential Inhabitedness Queries) are the candidates
   (`collectAlternativePayloadBlockers`). An alternative a pattern names is
@@ -14826,17 +14832,22 @@ When the scrutinee's value expression is itself a tag construction (through
 blocks, conditionals, matches and nominal wrappers), the tags it constructs
 are a fact about that scrutinee alone: a root constructor it never constructs
 needs no branch (`exhaustive.checkMatch`'s `scrutinee_constructed_tags`).
-Such a constructor holds no value here, so before the analysis its payload
-variables close exactly as an uncovered alternative's do, and only when free
-(`Check.closeFreeNeverConstructedPayloadVars`): `Ok(y) = Err({})` gives `y`
-the type `[]`. A payload variable that is not free is left alone, since it
-may be shared with anything, such as a parameter bound by the pattern for it.
-In `f = |n| match Oops { Oops => n, Zero(p) => p }` the type of `p` is the
-type of `n`, `f` is `a -> a`, and the `Zero` branch is reported by
-Pattern-Only Tags.
+Since the analysis needs nothing decided about such a constructor, its payload
+variables are never closed by the match or destructure, even when the
+analysis finds the match not exhaustive for another reason. They may be shared
+with anything: a parameter, a local in scope, the match's result, or a later
+use of a variable the pattern binds, and a use relates none of those until
+after the match is checked. The variable keeps whatever the rest of the
+definition infers for it, so the result never depends on statement order. In
+`f = |n| match Oops { Oops => n, Zero(p) => p }` the type of `p` is the type
+of `n`, `f` is `a -> a`, and the `Zero` branch is reported by Pattern-Only
+Tags. In `{ e = [] _ = match Link { Link => e, Add(k) => [k] } lst(e) }`
+with `lst : List(I64) -> U64`, `k` is an `I64`. In `Ok(y) = Err({})` the type
+of `y` is whatever its uses make it, and a variable still unconstrained at
+final graph sealing becomes `[]` there.
 
 The accepted and rejected sides are pinned by the `issue 13236` and
-`issue 13237` tests in `src/check/test/repros_test.zig`, the inferred-hole
+`issue 13237` and `issue 13466` tests in `src/check/test/repros_test.zig`, the inferred-hole
 tests in `src/check/test/exhaustiveness_test.zig` and
 `src/check/test/issue_11248_test.zig`, and run by
 `test/cli/Issue13237AllOkErrorRow.roc` and
@@ -15856,8 +15867,20 @@ in `Leaf("a") == e` the literal takes `e`'s named type, while
 whose literal row is then decided as the plain union and rejects the named
 argument (and likewise `{ id: 1 }.is_eq(one)`).
 
-A requirement a row variable holds is a method call on the value: its
-method takes the value as its first argument. A derived `map`, `map!`, parser
+A requirement a row variable holds is about the value, and records which
+value it is about, so its method can have any shape a `where` clause allows,
+as for a type variable: `r.encoder_for : fmt -> (r, st -> Try(st, []))`
+requires the record ending in `..r` to have an encoder, though the method
+takes the format first. In the method's signature, `r` standing alone is the
+value, while a record or tag union that ends in `..r` still ends in the row
+variable: `r.merge : r, { id : U64, ..r } -> r` takes the value and a record
+with its fields. A body's method call on the value is held as such a
+requirement when its method takes the value as its first argument. When the
+annotation states a requirement of that method about that value, the
+annotation answers the call whatever its method's shape, a derivable one
+included: `encode : { id : Str, ..r } -> Str where [r.Json.Encodable([])]`
+encodes `r` with the encoder each caller supplies, a plain record's derived
+one or a nominal type's own. A derived `map`, `map!`, parser
 or encoder is not held: its derivation decides the row it is derived over
 exactly, closing what it reads (`closeTagRowsForDerivation`), so it is decided
 where it is; a requirement such a derivation leaves on a row variable, about
@@ -18151,7 +18174,9 @@ Other solved-graph mutations:
   related to it, each `where` requirement on a row variable the annotation
   writes as an extension is replaced, on that rigid, by one requirement per
   record or tag union ending in it, whose signature is a copy with that value
-  where the variable was (`Store.setVarContent` on the annotation's own
+  where the variable stands alone (a record or tag union in the signature
+  that ends in the variable still ends in it), and which records the value it
+  is about (`Store.setVarContent` on the annotation's own
   rigid). Tests pin the accepted side (a call on the annotated value checks
   against the clause, and each use decides it) and the rejected side (a body
   method call the clause lacks is reported against the annotation).
@@ -18273,11 +18298,11 @@ Other solved-graph mutations:
   Checking Effects And Const Roots. The immutable boundary formulas are solved
   together before any positive result is written; dispatch-call dependencies
   are checked by ordinary unification, not by a later graph repair.
-- `closeFreePayloadVars` (`closeFreeUncoveredPayloadVars`, `closeFreeNeverConstructedPayloadVars`)—policy: Free Payload Variables Close Per Use
+- `closeFreePayloadVars` (`closeFreeUncoveredPayloadVars`)—policy: Free Payload Variables Close Per Use
   (above). A probe of which payload variables are free at the use, among
   those of the alternatives a non-exhaustive match's or destructure's tag
-  patterns leave uncovered and those of the root alternatives a constructing
-  scrutinee never constructs, gates an ordinary unification of each with a
+  patterns leave uncovered (never a root alternative a constructing scrutinee
+  never constructs), gates an ordinary unification of each with a
   fresh empty tag union. It introduces no redirect rule and writes nothing outside
   unification. The accepted side (an `Ok`-only match on an all-`Ok`
   function's result, and on a local holding it) and the rejected side (an
@@ -25974,10 +25999,24 @@ instance). A lambda held once on each side compares directly; otherwise each
 candidate pairing is a trial, compared to completion under the assumptions
 already made, and a failed trial takes back everything it assumed. Any other
 difference fails the whole comparison, so equality is exact: the assumed
-pairs are a bisimulation. To avoid comparing every distinct callback passed
-to a method with every earlier one, discovery indexes occurrences by their
-scheme nodes' outer constructors and distinct lambda symbols. Those must
-agree for equal occurrences; a matching index key never establishes equality.
+pairs are a bisimulation. So that no occurrence is compared with every
+earlier instance, discovery first keys each occurrence by its scheme nodes'
+outer constructors and distinct lambda symbols, which equal occurrences share.
+An occurrence whose key no earlier one has is an instance of its own. The
+instances of one key are sorted into a decision tree by where they differ.
+When an occurrence equals none of the instances at a leaf, discovery walks it
+and the leaf's first instance in step, as the comparison does, to the nearest
+pair of parts that differ locally, entering a lambda's members only where
+each side holds that lambda once. The path to that pair splits the leaf: an
+occurrence reads a label along the path (what each part on it holds apart
+from its children, with a run of one lambda's members read as the set of
+what they read), and equal occurrences read equal labels, so an occurrence is
+compared only with the instances under its own label, and an occurrence
+whose label is new there is a new instance without comparison. Instances no
+path tells apart stay at one leaf and are compared in turn. Neither the key
+nor a label decides equality: the comparison does. Labels are read with
+explicit frame storage, and test builds check every group's instances against
+comparing each occurrence with every earlier instance of its key.
 While one group's occurrences are classified, comparisons reuse each other's
 proofs. A pair of types an earlier successful comparison related is equal,
 so a later comparison skips it. A failed trial's members are unequal whatever
@@ -26034,7 +26073,17 @@ it by content. Solved Inline decides per spec function. SpecConstr's
 procedure-use inventory counts uses per lifted function, which is the answer
 when no group has a further instance; otherwise `Instances.procedureUsage`
 counts uses per spec function, following each reference to the instance it
-names.
+names, and gives each spec function the uses of the procedure it lowers to.
+Instances that differ only where procedure identity does not look, such as
+the members of an erased callable among a function's arguments, lower the
+function to one procedure, which Direct LIR interns once and every such
+instance's calls reach. So when a group gets further instances, discovery
+also records for each of its functions at each further instance the first
+instance whose signature (arguments, result and the function's own captures)
+compares equal under the comparison procedure identity makes
+(`Table.specFnProcedure`), and the uses of those spec functions are summed.
+A function passed a different boxed closure at each of many call sites is
+then one procedure with many calls, not many single-use bodies.
 
 The developer-only `ROC_LAMBDA_SOLVE_STATS` diagnostic reports, per solve,
 generalized groups, scheme nodes, instantiations and the images expanded,
@@ -31001,12 +31050,15 @@ thread rely on it. Single-thread releases use plain loads and stores and
 follow the same decrement-then-decide shape, so the compiled helpers, the
 interpreter, and the dynamic-value walker share one definition.
 
-A uniqueness check that gates an in-place update reads the count with a
-relaxed atomic load, in the builtins (`loadRefcountForUniqueness`) and in the
+A uniqueness check that gates an in-place update reads the count with an
+acquire atomic load, in the builtins (`loadRefcountForUniqueness`) and in the
 checks backends emit inline. Another thread holding a reference may be
-decrementing the count during the read. A result of one means no other
-thread holds a reference, and the release ordering of that thread's
-decrement has already placed its accesses before the update.
+decrementing the count during the read. A result of one means every other
+thread has released its reference, and the acquire load synchronizes with
+those releasing decrements, so the accesses those threads made through their
+references happen before the update. A relaxed load would observe the count
+without that edge, leaving the other thread's reads racing with the update.
+On x86 the acquire load is a plain load.
 
 The concurrent-release tests in `src/builtins/atomic_rc_test.zig` run in the
 builtins module tests and, under ThreadSanitizer, in
@@ -31508,6 +31560,19 @@ update in a chain, and of every update in a loop whose entry value is proven
 unique. The in-place branch is present at every opt level, as it is for the
 sorts and `List.keep_if`.
 
+`Dict.update` applies the same protocol to the entry it finds. It locates the
+key with the lookup that threads the dictionary's data through its result
+rather than reading the value, prepares the entries list, and asks
+`list_owned_unique` once. A reusable list moves the entry out of its slot, so
+the updater receives the stored value as its only owner and can mutate a
+refcounted value in place; a shared list reads the value instead. The updater
+is called once on either path, and the same answer then picks how its result
+is stored: a new value is moved into the vacated slot or written by the
+checked set, and a removal of a moved-out entry moves the last entry into the
+vacated slot and cuts the length with `list_set_len_unsafe`, so nothing is
+released twice. A shared list removes through the ordinary swap and
+`List.drop_last`.
+
 `List.keep_if` compacts a unique list with the same two moves: an item the
 predicate rejects is moved out and released at once, and each kept item moves
 down into the lowest emptied slot. That leaves the slots past the kept ones
@@ -31911,6 +31976,19 @@ frame-replacing calls overwrite shared argument storage. This changes neither
 the logical ownership of arguments nor explicit ARC operations. Heap-unboxing
 and dynamic descriptor adaptations are not inline-storage views.
 
+A procedure whose fast function returns its result through the leading result
+pointer defines a returned local directly in that storage when the local has
+the result's layout, has one definition, is no part or view of another local,
+and its definition is followed only by reference counting statements and the
+`ret` of it. That is the structural tail form a call returning its result has
+(see "Tail Return Continuations"), and the form a construction of the result
+has, so the callee writes the caller's result, the construction builds it in
+place together with its parts, and the `ret` copies nothing. The result
+pointer names caller storage no argument names, and such a local is live only
+from its definition to its return, so no other write of the storage, a
+frame-replacing call's or another returned local's, happens while it is
+live.
+
 Immediately before emitting a procedure's body, the LLVM backend plans how each
 of the procedure's LIR locals is represented (`src/backend/llvm/ValuePlan.zig`).
 The plan is LLVM-specific preparation: it runs only inside the LLVM backend's
@@ -31925,8 +32003,9 @@ are reset from the procedure's own inventory when the body finishes, including
 on allocation failure, so specializations that reuse a `LocalId` never observe
 each other's plans.
 
-A local is either `memory`, an address in a borrowed parameter, an immutable
-view, or its own fixed-size entry-block slot, or SSA, a sequence of LLVM values.
+A local is either `memory`, an address in a borrowed parameter, the caller's
+result storage, an immutable view, or its own fixed-size entry-block slot, or
+SSA, a sequence of LLVM values.
 Only a layout with a scalar carrier can be SSA: Bool as `i1`, an integer as `iN`, Dec as `i128`, F32 and F64,
 and a SIMD vector as its LLVM vector type. Strings, lists, boxes, pointers,
 records, tag unions, and callables stay in memory, because their consumers (RC
