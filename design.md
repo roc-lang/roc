@@ -15837,8 +15837,9 @@ requirements that joins one (an annotation's implicitly open result row, as
 in `g : U64 -> [T]` with `g = |n| if n == 0 1 + 2 else T`) hands each to the
 value it is about at that join (`unify.releaseHeldIntoBoundedRow`), which
 decides it against the plain type exactly as when the value meets the
-bounded row first. A requirement keeps the expression it was first held with as the place its
-failure is reported: for one a use copied from a scheme, that use.
+bounded row first. A requirement keeps the expression it was first held
+with as the place its failure is reported: for one a use copied from a
+scheme, that use.
 
 An operator and an explicit method call differ in one way that comes from
 the operator, not from the method: `==` relates both operands to one type, so
