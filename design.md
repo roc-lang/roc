@@ -24007,6 +24007,11 @@ of the looked-up constant that `(a, b) = v` reads is forwarded from `a`'s
 scheme in `a`'s root and from `b`'s in `b`'s, and a variable of the lookup's
 type that a root's name does not mention seals there. A destructure's
 validation root matches the same base expression and holds its own edge too.
+A destructure whose binding did not generalize (a weak one, per "Value Bindings
+Generalize By Expression") quantifies nothing, so every variable of its roots'
+edges seals there. A use of a name the destructure binds instantiates the
+lookup even when the name's own scheme has no variable, at the declaration's
+own types.
 `test/cli/ImportedGenericTopLevelAlias.roc` runs both forms.
 
 A call through a forwarding alias is a direct call. Monotype enters the
