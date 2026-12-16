@@ -26,16 +26,26 @@ machine has already been configured with `afl-system-config`.
 
 ## Building
 
-Fuzz executables are linked as roc-compiler-fuzz's scheduled job links them:
+This command builds the parser fuzzer with system AFL++ on Linux.
 
 ```sh
 zig build -Dfuzz -Doptimize=ReleaseSafe -Dtarget=native-native-gnu -Dsystem-afl build-fuzz-parse
 ```
 
 On Linux, system AFL++ needs the gnu target because its `afl-compiler-rt.o` is
-built against glibc. `-Dsystem-afl=false` builds AFL++ from source instead.
-PR CI links `fuzz-tokenize`, `fuzz-parse` and `fuzz-format` this way; the
-nightly `fuzz-link` job in `.github/workflows/ci_zig.yml` links every target.
+built against glibc. PR CI links `fuzz-tokenize`, `fuzz-parse` and `fuzz-format`
+this way. The nightly `fuzz-link` job links every target.
+
+On x86_64 Linux, use the following command to match the roc-compiler-fuzz
+release. Zig builds the pinned AFL++ sources and statically links both the
+fuzzer and the tools in `zig-out/AFLplusplus/bin` with musl.
+
+```sh
+zig build -Dfuzz -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl -Dsystem-afl=false build-fuzz-parse
+```
+
+If you need to load a shared library as a custom mutator, use the system
+AFL++ build. Static musl executables cannot load shared libraries at runtime.
 
 ## Corpus replay
 
@@ -113,13 +123,13 @@ reachable:
   per-iteration cache directory, and asserts after each step that the warm
   cached build produces identical reports, lowered LIR procedures, static data
   values, and frozen static data as a cold `--no-cache` build.
-- `fuzz-cache-decode` dispatches on its first byte across the compiler's binary
-  and text persistence decoders (checked-module and pairing envelopes,
-  canonicalized parse-stage records, `CacheModule`, Boxy object cache, source
-  import inventory, package resolution sidecars, `roc install` manifests, cached
-  test outcomes, base58/unbundle streams, `LirImage`, `UnitImage`, `UnitPieces`,
-  `RunImage`, and cache artifact framing), requiring clean error/null rejection
-  without crashes, panics, or leaks on arbitrary bytes.
+- `fuzz-cache-decode` dispatches on its first byte across the binary and text
+  persistence decoders that must reject arbitrary bytes (`CacheModule`, package
+  resolution sidecars, `roc install` manifests, base58/unbundle streams,
+  `LirImage`, `RunImage`, and cache artifact framing), requiring clean
+  error/null rejection without crashes, panics, or leaks. Cache entries past
+  their length framing are read as written, so their decoders are not fuzzed
+  (design.md "Cache storage").
 - `fuzz-eval` generates well-typed multi-module Roc programs and a pure root
   expression gated on a runtime `dbg` seed barrier (preventing compile-time
   constant folding), lowers them across every `(strategy, opt)` combination
