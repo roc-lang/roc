@@ -29823,18 +29823,19 @@ the caller's takes are solved, so takes are solved one call-graph component at
 a time, callees first, and each component outputs its parameter benefits
 (its parameter containers, projected containers rooted at its parameters,
 complete field and tag payload reads of its parameters, and forwarding to beneficial callee
-positions) before any caller is solved. Procedures sharing statements form one
+positions) before any caller is solved. A forward passes a benefit on only at
+its argument's last use: the call must be the last use of the parameter's
+ownership place on every path, by the same place-use definition ARC's variant
+admission applies (`stmtPlaceUses`, shared by both), and no other operand of
+the call may name that place. Where the place is used again, an owned caller
+emission retains it at the call and hands the callee a shared unit, so the
+caller's owned variant would differ from its base only in where it releases
+the parameter. Procedures sharing statements form one
 node of that graph. A benefit once recorded keeps classifying its positions
 as consuming operands. A recursive component whose own new benefits make a
 further refcounted argument a consuming operand retracts its committed plans
 and solves again; the consuming operands only grow, so this terminates, and a
-non-recursive component solves once. A component's publication can own a
-callee parameter the signature solve borrowed (a total take, a whole forward,
-an exported benefit). The signature solve demands, and so owns, a parameter
-passed itself or through a pure alias to a position its callee owns; before a
-component is solved, that demand is applied again against the final callee
-signatures, to a fixpoint within the component, so its candidates are solved
-under the signatures it keeps.
+non-recursive component solves once.
 Admission of those mandatory owned variants uses the same definition-sensitive
 ownership-place query as complete payload transfers: scalar shell reads and
 uses after an explicit rebind do not retain the argument's old stored units.
@@ -30259,10 +30260,16 @@ field, and a container whose pieces fill the mask treats every site as read
 again. Sites are solved for struct containers, held views and projected
 containers alike. A tag union's payload view has none. A container nothing
 takes from commits a plan for its sites alone only when it holds its unit in
-every emission: a borrowed parameter would otherwise earn an owned variant
-whose one difference is where a retained unit is released. A parameter its
-signature owns holds its unit in every emission, even though its binding
-stays solved borrowed. A fresh struct
+every emission, or when one of its sites feeds a take: a borrowed parameter
+would otherwise earn an owned variant whose one difference is where a
+retained unit is released. Each parameter position records the slots of its
+layout whose units an emission owning it takes: the pieces its own plan
+takes, the pieces its sites release early into a callee position that takes
+them, and, through a whole forward at the parameter's last use, what that
+callee position takes. A site feeds a take when the callee is solved in an
+earlier component and some piece its mask releases overlaps those slots of
+the receiving position; the receiver then holds the only unit of a field it
+takes, which is what the owned variant exists for. A fresh struct
 that stores the container whole is a site too, at the field holding it: the
 aggregate owns what it stores, so the field is an owned position, whether
 lowering stores the container itself or an owned binding of it. Low-level
