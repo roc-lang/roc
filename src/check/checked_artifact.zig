@@ -17742,7 +17742,19 @@ const EvidencePass = struct {
         if (self.module_index.nodeKind(site_key) != .expr) return;
         const source_node = site_key;
 
-        if (self.value_use_by_node.get(source_node)) |record_idx| {
+        const use_record = self.value_use_by_node.get(source_node);
+        // A use of a name a destructuring scheme alias binds lowers the
+        // declaration's lookup at that use, so it carries the lookup's
+        // instantiation even when the name's own scheme has no variable and
+        // checking recorded no instantiation of it.
+        if (use_record == null) switch (rec.ref) {
+            .pattern_binder, .local_value => |binding| if (self.module_index.destructuredAliasDecl(binding.binder) != null) {
+                try self.destructured_uses.append(self.allocator, .{ .key = site_key, .formals_start = 0, .formals_len = 0 });
+            },
+            .local_param, .local_mutable_version, .local_proc, .selected_hoisted_const, .top_level_const, .imported_const, .top_level_proc, .imported_proc, .hosted_proc, .platform_required_declaration, .platform_required_checked_error, .platform_required_const, .platform_required_proc, .promoted_top_level_proc => {},
+        };
+
+        if (use_record) |record_idx| {
             // A use of a name a destructuring scheme alias binds
             // instantiates the name's scheme; the declaration's lookup is
             // instantiated there through those variables (design.md
@@ -23493,7 +23505,9 @@ fn publishLiteralArgumentRoots(
             };
             const lookup_ref = self.resolved_value_refs.lookupIdByExpr(lookup) orelse return null;
             const inner = try self.useInstantiation(self.resolved_value_refs.get(lookup_ref)) orelse return null;
-            const actuals = self.plans.siteSubstitution(record.expr) orelse return null;
+            // A name whose scheme has no variable is read at the
+            // declaration's own types.
+            const actuals: []const CheckedTypeId = if (formals.len == 0) &.{} else self.plans.siteSubstitution(record.expr) orelse return null;
             if (actuals.len != formals.len) checkedArtifactInvariant("a destructured use's substitution differs from its name's scheme", .{});
             var substitution = CheckedTypeSubstitution.init(self.allocator, formals, actuals);
             defer substitution.deinit();
@@ -23680,6 +23694,43 @@ fn publishLiteralArgumentRoots(
         });
     }
 
+    // The entry wrappers of hoisted pattern roots whose binding's type
+    // checking did not generalize: a top-level destructure whose base
+    // expression is no lookup, or a local one whose type mentions no
+    // variable of an enclosing function's scheme. Such a binding is weak
+    // (design.md "Value Bindings Generalize By Expression"): a type that
+    // held a generalized variable would itself be generalized, so every
+    // variable of its one type is weak, and its wrapper quantifies none an
+    // edge of its body could forward; a variable no use fixed seals at the
+    // edge. The roots of every name a destructure binds share the edges of
+    // its base expression, so every one of them classifies those edges
+    // alike.
+    var weak_pattern_templates = try std.DynamicBitSetUnmanaged.initEmpty(allocator, template_count);
+    defer weak_pattern_templates.deinit(allocator);
+    for (templates.templates.items()[0..template_count], 0..) |template, template_index| {
+        const wrapper_id = switch (template.body) {
+            .entry_wrapper => |id| id,
+            .checked_body, .intrinsic_wrapper, .unimplemented => continue,
+        };
+        const root = roots.root(wrappers.get(wrapper_id).root);
+        switch (root.hoisted_body orelse continue) {
+            .pattern_extraction, .pattern_validation => {},
+            .expr, .pattern_error, .valueless_binding => continue,
+        }
+        const generalized = if (root.source_pattern.get()) |pattern|
+            module.typeStoreConst().resolveVar(ModuleEnv.varFrom(pattern)).desc.rank == .generalized
+        else
+            false;
+        if (!generalized) weak_pattern_templates.set(template_index);
+    }
+    const quantifyingScope = struct {
+        fn get(weak: *const std.DynamicBitSetUnmanaged, scope: ?ScopeKey) ?ScopeKey {
+            const key = scope orelse return null;
+            if (key.scope == null) if (key.template) |template| if (weak.isSet(template)) return null;
+            return key;
+        }
+    }.get;
+
     // Instantiation of each edge's callee literal requirements, to a fixpoint.
     const ArgBuild = union(enum) { root: u32, forwarded: u32, unbound };
     var edge_args = std.ArrayListUnmanaged(std.ArrayListUnmanaged(ArgBuild)).empty;
@@ -23839,7 +23890,7 @@ fn publishLiteralArgumentRoots(
                 // whose every variable is decided at the edge: its root
                 // converts the literal at the type those variables seal to.
                 const instance: ?LiteralRequirementInstance = if (try store.rootContainsIdentityVariables(instantiated))
-                    try literalRequirementInstance(store, &identity_orderer, templates, edge.scope, instantiated)
+                    try literalRequirementInstance(store, &identity_orderer, templates, quantifyingScope(&weak_pattern_templates, edge.scope), instantiated)
                 else
                     null;
                 const constant_instance = obligation.site.kind == .constant_instance;
@@ -23955,7 +24006,7 @@ fn publishLiteralArgumentRoots(
                         .literal => 0,
                         .node => |id| @backingInt(id),
                         .use => |use_expr| @backingInt(use_expr),
-                                .pattern_base => |root| @backingInt(root),
+                        .pattern_base => |root| @backingInt(root),
                         .requirement => |requirement| requirement.requires_idx,
                         .canonical => |wrapper| @backingInt(wrapper),
                     };
