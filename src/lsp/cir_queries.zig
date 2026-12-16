@@ -497,39 +497,51 @@ const FindFieldAccessReceiverContext = struct {
     }
 };
 
-/// Context for finding the expression whose region ends exactly at a target offset.
-/// Unlike FindTypeContext (which finds the smallest containing region), this finds
-/// the **largest** expression ending at the target offset. This is used for
-/// dot-completion: `expr.` where `dot_offset` equals the exclusive end of `expr`'s
-/// region. Selecting the largest match ensures we get the outermost expression
-/// (e.g., the full call in `func().`) rather than a child whose end coincides.
-const FindExprEndingAtContext = struct {
+/// Context for finding the receiver of the access whose dot is at a given
+/// offset. The access is the node the document's build produced for that dot.
+const FindAccessReceiverContext = struct {
     store: *const NodeStore,
-    target_offset: u32,
-    best_size: u32 = 0,
-    result: ?TypeAtOffsetResult = null,
+    dot_offset: u32,
+    result: ?types.Var = null,
 
     /// Pre-visit callback for expressions.
-    fn visitExprPre(ctx: *FindExprEndingAtContext, expr_idx: CIR.Expr.Idx, _: CIR.Expr) VisitAction {
-        const region = ctx.store.getExprRegion(expr_idx);
-
-        // We only care about expressions whose region ends exactly at the target.
-        if (region.end.offset != ctx.target_offset) {
-            // If the region ends before the target, no child can match either.
-            if (region.end.offset < ctx.target_offset) return .skip_children;
-            return .continue_traversal;
+    fn visitExprPre(ctx: *FindAccessReceiverContext, expr_idx: CIR.Expr.Idx, expr: CIR.Expr) VisitAction {
+        switch (expr) {
+            // An access with nothing after its dot: a runtime error written
+            // in source that ends with the dot and evaluates its receiver.
+            .e_runtime_error => |runtime_error| {
+                const operands = ctx.store.sliceExpr(runtime_error.evaluated);
+                if (operands.len != 1) return .continue_traversal;
+                if (ctx.store.getExprRegion(expr_idx).end.offset != ctx.dot_offset + 1) return .continue_traversal;
+                ctx.result = ModuleEnv.varFrom(operands[0]);
+                return .stop;
+            },
+            // A segment's region starts at its dot.
+            .e_field_access => |field_access| {
+                var position: u32 = 0;
+                while (position < field_access.segments.len) : (position += 1) {
+                    const segment_idx = ctx.store.fieldAccessSegmentAt(field_access.segments, position);
+                    if (ctx.store.getFieldAccessSegmentRegion(segment_idx).start.offset != ctx.dot_offset) continue;
+                    ctx.result = fieldAccessSegmentReceiverVar(ctx.store, field_access.receiver, field_access.segments, position);
+                    return .stop;
+                }
+            },
+            // A method name's region starts right after its dot.
+            inline .e_method_call, .e_dispatch_call => |call| {
+                if (call.method_name_region.start.offset == ctx.dot_offset + 1) {
+                    ctx.result = ModuleEnv.varFrom(call.receiver);
+                    return .stop;
+                }
+            },
+            .e_tuple_access => |tuple_access| {
+                const tuple_region = ctx.store.getExprRegion(tuple_access.tuple);
+                if (tuple_region.end.offset == ctx.dot_offset and ctx.store.getExprRegion(expr_idx).start.offset == tuple_region.start.offset) {
+                    ctx.result = ModuleEnv.varFrom(tuple_access.tuple);
+                    return .stop;
+                }
+            },
+            .e_num, .e_frac_f32, .e_frac_f64, .e_dec, .e_dec_small, .e_num_from_numeral, .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_str, .e_bytes_literal, .e_lookup_local, .e_lookup_external, .e_deferred_import_ref, .e_lookup_associated_local, .e_lookup_associated, .e_lookup_associated_resolved, .e_lookup_required, .e_list, .e_empty_list, .e_tuple, .e_match, .e_if, .e_call, .e_record, .e_empty_record, .e_block, .e_tag, .e_nominal, .e_nominal_external, .e_zero_argument_tag, .e_closure, .e_lambda, .e_binop, .e_unary_minus, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_method_call, .e_type_dispatch_call, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_anno_only, .e_derived_method, .e_return, .e_break, .e_for, .e_hosted_lambda, .e_run_low_level => {},
         }
-
-        // Among matches, keep the largest (outermost) region.
-        const size = regionSize(region);
-        if (size >= ctx.best_size) {
-            ctx.best_size = size;
-            ctx.result = .{
-                .type_var = ModuleEnv.varFrom(expr_idx),
-                .region = region,
-            };
-        }
-
         return .continue_traversal;
     }
 };
@@ -1554,20 +1566,21 @@ pub fn findFieldAccessReceiverTypeVar(module_env: *ModuleEnv, offset: u32) ?type
     return ctx.result;
 }
 
-/// Find the outermost expression whose region ends exactly at `offset`.
+/// The type of the receiver of the access whose dot is at `dot_offset`, as
+/// the build of this module checked it.
 ///
-/// This is designed for dot-completion (`expr.`): the dot position equals
-/// the exclusive end of the preceding expression's region. By selecting
-/// the largest matching region we get the full expression (e.g. the call
-/// in `func().`) rather than a child that happens to share the same end.
-pub fn findExprEndingAt(module_env: *ModuleEnv, offset: u32) ?TypeAtOffsetResult {
-    var ctx = FindExprEndingAtContext{
+/// The access is whichever node the build produced for that dot: an access
+/// with nothing after the dot (`value.`), a record field path segment
+/// (`value.na`), a method call (`value.na()`), or a tuple access (`pair.0`).
+/// Null when the build has no access at that dot.
+pub fn findAccessReceiverTypeVar(module_env: *ModuleEnv, dot_offset: u32) ?types.Var {
+    var ctx = FindAccessReceiverContext{
         .store = &module_env.store,
-        .target_offset = offset,
+        .dot_offset = dot_offset,
     };
 
-    var visitor = CirVisitor(FindExprEndingAtContext).init(&ctx, .{
-        .visit_expr_pre = FindExprEndingAtContext.visitExprPre,
+    var visitor = CirVisitor(FindAccessReceiverContext).init(&ctx, .{
+        .visit_expr_pre = FindAccessReceiverContext.visitExprPre,
     });
 
     // Walk all top-level definitions

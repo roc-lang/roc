@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const protocol = @import("../protocol.zig");
 const semantic_tokens = @import("../semantic_tokens.zig");
 const position = @import("../position.zig");
+const syntax = @import("../syntax.zig");
 
 /// Returns the semantic tokens handler for the LSP.
 pub fn handler(comptime ServerType: type) type {
@@ -35,7 +36,10 @@ pub fn handler(comptime ServerType: type) type {
                 return try ServerType.sendError(self, id, .request_failed, "document not found");
             };
 
-            const checked_module = try self.syntax_checker.getCheckedModuleForDocument(params.textDocument.uri, doc.text);
+            const checked_module = self.syntax_checker.getCheckedModuleForDocument(params.textDocument.uri, doc.text) catch |err| blk: {
+                std.log.err("semantic tokens: checking the document failed: {s}", .{try syntax.queryFailureName(err)});
+                break :blk null;
+            };
             defer if (checked_module) |module| module.deinit();
 
             const tokens = if (checked_module) |module|

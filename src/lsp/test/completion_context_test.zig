@@ -11,7 +11,7 @@ test "completion context detects after_value_dot for lowercase identifier" {
     const source = "main = my_var.";
     const context = completion_context.detectCompletionContext(source, 0, 14);
     if (std.meta.activeTag(context) != .after_value_dot) return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings("my_var", context.after_value_dot.access_chain);
+    try std.testing.expectEqual(@as(u32, 13), context.after_value_dot.dot_offset);
 }
 
 test "completion context detects after_module_dot for uppercase identifier" {
@@ -21,11 +21,11 @@ test "completion context detects after_module_dot for uppercase identifier" {
     try std.testing.expectEqualStrings("Str", context.after_module_dot);
 }
 
-test "completion context detects after_receiver_dot for chained call" {
+test "completion context detects after_value_dot for chained call" {
     const source = "main = val.func().";
     const context = completion_context.detectCompletionContext(source, 0, 18);
-    if (std.meta.activeTag(context) != .after_receiver_dot) return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u32, 17), context.after_receiver_dot.dot_offset);
+    if (std.meta.activeTag(context) != .after_value_dot) return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 17), context.after_value_dot.dot_offset);
 }
 
 test "completion context detects expression context" {
