@@ -1264,17 +1264,6 @@ fn createInstallModule(b: *std.Build, roc_modules: modules.RocModules) *std.Buil
     });
 }
 
-/// The CLI's cached test-outcome file codec (`src/cli/test_outcome_file.zig`)
-/// as a standalone module so fuzzers can exercise `parse` without pulling the CLI.
-fn createTestOutcomeFileModule(b: *std.Build, roc_modules: modules.RocModules) *std.Build.Module {
-    return b.createModule(.{
-        .root_source_file = b.path("src/cli/test_outcome_file.zig"),
-        .imports = &.{
-            .{ .name = "base", .module = roc_modules.base },
-        },
-    });
-}
-
 /// Link into `exe` the table of Boxy unit entries it carries: the table a
 /// Debug host tool builds when `embed` is set, an empty table otherwise. The
 /// table is an object of its own; `exe`'s compilation waits for it, so
@@ -2259,6 +2248,7 @@ pub fn build(b: *std.Build) void {
     const run_check_match_extension_codegen_step = b.step("run-check-match-extension-codegen", "Check the pinned instruction counts for the match-extension loop");
     const run_check_baseline_codegen_step = b.step("run-check-baseline-codegen", "Check that v1 targets emit no instruction above the architecture baseline");
     const run_check_str_eq_same_allocation_step = b.step("run-check-str-eq-same-allocation", "Check that comparing a string against itself does not read its bytes");
+    const run_check_record_consumer_copies_step = b.step("run-check-record-consumer-copies", "Check that a record costs the same copies whether its consumer is applied to it or passed down to it");
     const build_snapshot_tool_step = b.step("build-snapshot-tool", "Build the snapshot tool");
     const build_valgrind_step = b.step("build-valgrind", "Build roc and the snapshot tool, and copy the native str and int test hosts into the checkout, for the CI Valgrind job");
     const run_check_snapshots_step = b.step("run-check-snapshots", "Regenerate snapshots and fail if tracked snapshots changed");
@@ -3086,6 +3076,11 @@ pub fn build(b: *std.Build) void {
     run_str_eq_same_allocation_check.setCwd(test_fixtures.cachedRoot(&.{build_test_hosts_step}));
     run_str_eq_same_allocation_check.step.dependOn(build_test_hosts_step);
     run_check_str_eq_same_allocation_step.dependOn(&run_str_eq_same_allocation_check.step);
+
+    const run_record_consumer_copies_check = b.addSystemCommand(&.{ "bash", "ci/check_record_consumer_copies.sh" });
+    run_record_consumer_copies_check.addFileArg(fixture_roc);
+    run_record_consumer_copies_check.setCwd(test_fixtures.cachedRoot(&.{}));
+    run_check_record_consumer_copies_step.dependOn(&run_record_consumer_copies_check.step);
 
     // Glue ABI locks compile the generated bindings themselves. Zig is checked
     // for every native architecture/OS plus wasm, C is checked against the
@@ -6042,7 +6037,6 @@ fn addFuzzLane(
     fuzz_obj.root_module.addImport("compiled_builtins", compiled_builtins_module);
     fuzz_obj.root_module.addImport("lowering_policy", createLoweringPolicyModule(b, roc_modules));
     fuzz_obj.root_module.addImport("cli_install", createInstallModule(b, roc_modules));
-    fuzz_obj.root_module.addImport("test_outcome_file", createTestOutcomeFileModule(b, roc_modules));
     fuzz_obj.step.dependOn(&write_compiled_builtins.step);
     add_tracy(b, roc_modules.build_options, fuzz_obj, target, false, tracy);
 
