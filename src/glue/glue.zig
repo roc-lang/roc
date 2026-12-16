@@ -1793,6 +1793,10 @@ const TypeTable = struct {
     const BoundSource = struct {
         artifact: *const CheckedArtifact.CheckedModuleArtifact,
         checked_type: CheckedArtifact.CheckedTypeId,
+        /// For a formal binding, the context of the backing opening that
+        /// established it: the context its argument is read in. 0 for a
+        /// binding made outside any opening.
+        bound_in: u32 = 0,
     };
 
     const BoundRecordField = struct {
@@ -1834,12 +1838,12 @@ const TypeTable = struct {
     /// The identity of a backing opening: the declaration, its application's
     /// args resolved through the bindings active where it is opened, and the
     /// context those args are read in. An arg resolves to a checked type in
-    /// the declaration space of the enclosing backing, so one that still
-    /// mentions a bound formal (`{ a : p0 }` in `N0(p0) := Try({ a : p0 }, Str)`)
-    /// means a different type under each instantiation of that enclosing
-    /// backing; `scope` is then the enclosing open's context, which pins those
-    /// bindings. Args that mention no bound formal mean the same type wherever
-    /// they appear, so their `scope` is 0 and every use site shares the open.
+    /// some declaration's space, so one that still mentions a bound formal
+    /// (`{ a : p0 }` in `N0(p0) := Try({ a : p0 }, Str)`) means a different
+    /// type under each instantiation of that declaration; `scope` is then the
+    /// context of the opening that bound the formal, which pins its meaning.
+    /// Args that mention no bound formal mean the same type wherever they
+    /// appear, so their `scope` is 0 and every use site shares the open.
     const OpenCtxEntry = struct {
         decl: NominalDeclIdentity,
         arg_keys: []const TypeTableKey,
@@ -1899,8 +1903,8 @@ const TypeTable = struct {
         for (nominal.args, arg_keys) |arg, *arg_key| {
             const resolved = try self.substituteFormal(artifact, arg);
             arg_key.* = .{ .artifact_key = resolved.artifact.key, .checked_type = resolved.checked_type };
-            if (scope == 0 and self.template_bindings.count() != 0 and try self.mentionsBoundFormal(resolved.artifact, resolved.checked_type)) {
-                scope = self.open_ctx;
+            if (scope == 0 and self.template_bindings.count() != 0) {
+                if (try self.boundFormalScope(resolved.artifact, resolved.checked_type)) |bound_in| scope = bound_in;
             }
         }
         for (self.open_ctxs.items) |entry| {
@@ -2305,9 +2309,6 @@ const TypeTable = struct {
         try buf.append(self.gpa, ']');
     }
 
-    /// If a checked type is a non-builtin nominal application with a resolvable
-    /// declaration, return the identity (declaration + resolved args) used to
-    /// detect recursive backing references during opening. Caller owns arg_keys.
     /// The open-context id of a user-declared nominal application's backing
     /// opening, or null for any other type.
     fn nominalOpenCtx(
@@ -2462,7 +2463,7 @@ const TypeTable = struct {
         // with the formal sealed to zero size. Such a root is only ever a
         // stored callable's argument or result, and `convertFunc` answers the
         // error by leaving the callable's signature opaque.
-        if (self.template_bindings.count() != 0 and try self.mentionsBoundFormal(src.artifact, src.checked_type)) {
+        if (self.template_bindings.count() != 0 and try self.boundFormalScope(src.artifact, src.checked_type) != null) {
             return error.UnresolvedByValue;
         }
         const idx = self.getOrInsert(src.artifact, src.checked_type, .by_value) catch |err| switch (err) {
@@ -2481,66 +2482,68 @@ const TypeTable = struct {
         return idx;
     }
 
-    /// True when a checked type contains, anywhere inside it, a type variable
-    /// that the active nominal backing opening binds to an argument. The type
-    /// itself is checked after formal substitution, so only nested mentions
-    /// matter.
-    fn mentionsBoundFormal(
+    /// When a checked type contains, anywhere inside it, a type variable that
+    /// an active nominal backing opening binds to an argument, the context of
+    /// the opening that bound the first one found; null when it contains none.
+    /// A type lies in one declaration's space, so every formal it mentions was
+    /// bound by the same opening. The type itself is checked after formal
+    /// substitution, so only nested mentions matter.
+    fn boundFormalScope(
         self: *TypeTable,
         artifact: *const CheckedArtifact.CheckedModuleArtifact,
         checked_type: CheckedArtifact.CheckedTypeId,
-    ) Allocator.Error!bool {
+    ) Allocator.Error!?u32 {
         var visited = std.AutoHashMap(TypeTableKey, void).init(self.gpa);
         defer visited.deinit();
-        return self.mentionsBoundFormalInner(artifact, checked_type, &visited);
+        return self.boundFormalScopeInner(artifact, checked_type, &visited);
     }
 
-    fn mentionsBoundFormalInner(
+    fn boundFormalScopeInner(
         self: *TypeTable,
         artifact: *const CheckedArtifact.CheckedModuleArtifact,
         checked_type: CheckedArtifact.CheckedTypeId,
         visited: *std.AutoHashMap(TypeTableKey, void),
-    ) Allocator.Error!bool {
+    ) Allocator.Error!?u32 {
         const key = TypeTableKey{ .artifact_key = artifact.key, .checked_type = checked_type };
-        if (visited.contains(key)) return false;
+        if (visited.contains(key)) return null;
         try visited.put(key, {});
         switch (checkedTypePayload(artifact, checked_type)) {
-            .pending, .field_kind, .err, .empty_record, .empty_tag_union => return false,
-            .flex, .rigid => return self.template_bindings.contains(key),
-            .alias => |alias| return self.mentionsBoundFormalInner(artifact, alias.backing, visited),
+            .pending, .field_kind, .err, .empty_record, .empty_tag_union => return null,
+            .flex, .rigid => return if (self.template_bindings.get(key)) |binding| binding.bound_in else null,
+            .alias => |alias| return self.boundFormalScopeInner(artifact, alias.backing, visited),
             .record => |record| {
                 for (0..record.fields.len()) |field_index| {
                     const field = record.fields.get(field_index);
-                    if (try self.mentionsBoundFormalInner(artifact, field.ty, visited)) return true;
+                    if (try self.boundFormalScopeInner(artifact, field.ty, visited)) |scope| return scope;
                 }
-                return self.mentionsBoundFormalInner(artifact, record.ext, visited);
+                return self.boundFormalScopeInner(artifact, record.ext, visited);
             },
             .tuple => |items| {
                 for (items) |item| {
-                    if (try self.mentionsBoundFormalInner(artifact, item, visited)) return true;
+                    if (try self.boundFormalScopeInner(artifact, item, visited)) |scope| return scope;
                 }
-                return false;
+                return null;
             },
             .nominal => |nominal| {
                 for (nominal.args) |arg| {
-                    if (try self.mentionsBoundFormalInner(artifact, arg, visited)) return true;
+                    if (try self.boundFormalScopeInner(artifact, arg, visited)) |scope| return scope;
                 }
-                return false;
+                return null;
             },
             .function => |func| {
                 for (func.args) |arg| {
-                    if (try self.mentionsBoundFormalInner(artifact, arg, visited)) return true;
+                    if (try self.boundFormalScopeInner(artifact, arg, visited)) |scope| return scope;
                 }
-                return self.mentionsBoundFormalInner(artifact, func.ret, visited);
+                return self.boundFormalScopeInner(artifact, func.ret, visited);
             },
             .tag_union => |tag_union| {
                 for (0..tag_union.tags.len()) |tag_index| {
                     const tag = tag_union.tags.get(tag_index);
                     for (tag.args) |arg| {
-                        if (try self.mentionsBoundFormalInner(artifact, arg, visited)) return true;
+                        if (try self.boundFormalScopeInner(artifact, arg, visited)) |scope| return scope;
                     }
                 }
-                return self.mentionsBoundFormalInner(artifact, tag_union.ext, visited);
+                return self.boundFormalScopeInner(artifact, tag_union.ext, visited);
             },
         }
     }
@@ -3749,7 +3752,7 @@ const TypeTable = struct {
                 }
                 is_bound.* = true;
                 slot.* = self.template_bindings.get(fkey);
-                try self.template_bindings.put(fkey, .{ .artifact = artifact, .checked_type = arg });
+                try self.template_bindings.put(fkey, .{ .artifact = artifact, .checked_type = arg, .bound_in = ctx });
             }
             defer {
                 for (formals, saved, bound_formals) |formal, slot, is_bound| {
@@ -6022,6 +6025,42 @@ test "issue 13715: nested generic nominal with a composite argument is converted
             }
             try std.testing.expect(boxed[0] == .u8_);
             try std.testing.expect(boxed[1] == .str_);
+        }
+    }.check);
+
+    // A recursive nominal opened at a composite argument: its backing's
+    // recursive reference reads that argument in the outer opening's context,
+    // so it is the same open and resolves to the entry in progress.
+    try expectGlueTypeTable(
+        \\platform "repro"
+        \\    requires { unused : {} -> {} }
+        \\    exposes []
+        \\    packages {}
+        \\    provides {
+        \\        "entry_0": entry_0,
+        \\        "entry_1": entry_1,
+        \\    }
+        \\    targets: {}
+        \\
+        \\T(a) := [L(a), N(Box(T(a)))]
+        \\N0(p0) := T({ a : p0 })
+        \\
+        \\entry_0 : {} -> N0(U8)
+        \\entry_0 = |_| N0.(T.(L({ a: 1 })))
+        \\
+        \\entry_1 : {} -> N0(Str)
+        \\entry_1 = |_| N0.(T.(L({ a: "x" })))
+    , struct {
+        fn check(table: *const TypeTable, results: []const u64) !void {
+            for (results) |root| {
+                const node = issue13715Payload(table, root, "N");
+                const inner = table.entries.items[@intCast(node)].repr.box.inner_id;
+                try std.testing.expectEqual(node, issue13715Payload(table, inner, "N"));
+            }
+            const field_0 = table.entries.items[@intCast(issue13715Payload(table, results[0], "L"))].repr.record.fields[0].type_id;
+            const field_1 = table.entries.items[@intCast(issue13715Payload(table, results[1], "L"))].repr.record.fields[0].type_id;
+            try std.testing.expect(table.entries.items[@intCast(field_0)].repr == .u8_);
+            try std.testing.expect(table.entries.items[@intCast(field_1)].repr == .str_);
         }
     }.check);
 
