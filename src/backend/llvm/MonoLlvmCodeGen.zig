@@ -6002,11 +6002,16 @@ pub const MonoLlvmCodeGen = struct {
         try self.zeroUnwritten(storage, written[0..written_len]);
     }
 
-    /// For a tag union field at `offset` in `base`, whose bytes up to its
-    /// discriminant are already written, rewrite the discriminant together
-    /// with the padding after it as one store (see `discriminantStoreWidth`),
-    /// and return how many of the field's bytes are now written. Any other
-    /// field returns its data size unchanged.
+    /// For a tag union struct field or tag payload at `offset` in `base`,
+    /// whose bytes up to its discriminant are already written, rewrite the
+    /// discriminant together with the padding after it as one store (see
+    /// `discriminantStoreWidth`), and return how many of the field's bytes are
+    /// now written. Any other field returns its data size unchanged. The
+    /// bytes after a tag union's discriminant are never written by its
+    /// constructor or by a procedure returning it, so copying them into an
+    /// enclosing value would leave undefined bytes there, and LLVM may fold a
+    /// check of the enclosing value's discriminant into a wider compare that
+    /// reads them.
     fn widenFieldDiscriminant(self: *MonoLlvmCodeGen, base: LlvmBuilder.Value, offset: u32, field_layout: layout.Idx) Error!u32 {
         const data_size = self.layoutDataSize(field_layout);
         const lay = self.layoutValue(field_layout);
@@ -6036,12 +6041,12 @@ pub const MonoLlvmCodeGen = struct {
         var written_len: usize = 0;
         if (payload) |payload_local| {
             const payload_layout = self.tagPayloadLayout(storage.layout_idx, discriminant);
-            const payload_size = self.layoutByteSize(payload_layout);
+            const payload_size = self.layoutDataSize(payload_layout);
             if (payload_size > 0) {
                 if (!self.definedInPlace(payload_local, target, 0)) {
                     try self.storeLocalToMemory(storage.ptr, payload_local, payload_size, self.alignmentForLayout(payload_layout));
                 }
-                written[written_len] = .{ .start = 0, .end = payload_size };
+                written[written_len] = .{ .start = 0, .end = try self.widenFieldDiscriminant(storage.ptr, 0, payload_layout) };
                 written_len += 1;
             }
         }
@@ -6175,7 +6180,7 @@ pub const MonoLlvmCodeGen = struct {
         try self.zeroBytes(dst, layout_size);
         if (payload) |payload_local| {
             const payload_layout = self.tagPayloadLayout(tag_layout, discriminant);
-            const payload_size = self.layoutByteSize(payload_layout);
+            const payload_size = self.layoutDataSize(payload_layout);
             if (payload_size > 0) {
                 try self.storeLocalToMemory(dst, payload_local, payload_size, self.alignmentForLayout(payload_layout));
             }
