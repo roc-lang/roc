@@ -11565,10 +11565,13 @@ pub const Builder = struct {
                 if (try self.declareDirectLocalProc(decl.expr)) return;
                 // A recursive value's binders get slots before its value is
                 // built, which the callables in the value capture, and the
-                // slots are filled once the value is bound.
+                // slots are filled once the value is bound. A value that
+                // diverges binds nothing, so its slots are never filled.
                 if (self.bodies().declIsRecursive(stmt_id)) {
                     try self.allocRecursiveSlots(decl.pattern);
-                    try self.push(.{ .fill_recursive_slots = decl.pattern });
+                    if (!try self.bodies().exprDiverges(decl.expr, self.inlineExpectMode())) {
+                        try self.push(.{ .fill_recursive_slots = decl.pattern });
+                    }
                 }
                 // A scheme alias with a generalized scheme binds nothing:
                 // each use lowers its right-hand side at the use's
