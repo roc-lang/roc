@@ -60,10 +60,14 @@ pub const RocList = extern struct {
         return capacity << capacity_shift;
     }
 
-    /// The largest capacity a list of zero-sized items records. Such a list
-    /// holds no allocation, so its capacity is a count alone, bounded only by
-    /// what the capacity word encodes.
-    pub const max_zero_sized_capacity: usize = std.math.maxInt(usize) >> capacity_shift;
+    /// The largest capacity, and the largest length, a list of zero-sized
+    /// items records. Such a list holds no allocation, so its capacity is a
+    /// count alone, bounded only by what the capacity word encodes.
+    pub const max_zero_sized_capacity: usize = utils.maxCollectionLen(0);
+
+    comptime {
+        std.debug.assert(max_zero_sized_capacity == std.math.maxInt(usize) >> capacity_shift);
+    }
 
     pub inline fn encodeCapacity(capacity: usize) usize {
         return encodeCapacityGeneric(usize, capacity);
@@ -131,10 +135,20 @@ pub const RocList = extern struct {
     /// A list of `length` zero-sized items whose capacity is `capacity`, or
     /// `length` when that is larger. Such a list holds no allocation, so its
     /// data pointer is null and its capacity is a count alone, bounded by
-    /// `max_zero_sized_capacity`.
+    /// `max_zero_sized_capacity`. Callers that grow a length check it with
+    /// `checkedZeroSizedLen` first.
     pub fn zeroSized(length: usize, capacity: u64) RocList {
-        const bounded: usize = @intCast(@min(capacity, max_zero_sized_capacity));
-        return .{ .bytes = null, .length = length, .capacity_or_alloc_ptr = encodeCapacity(@max(bounded, length)) };
+        std.debug.assert(length <= max_zero_sized_capacity);
+        const bounded: usize = @intCast(@min(@max(capacity, length), max_zero_sized_capacity));
+        return .{ .bytes = null, .length = length, .capacity_or_alloc_ptr = encodeCapacity(bounded) };
+    }
+
+    /// `length` as the length of a list of zero-sized items, crashing when it
+    /// exceeds `max_zero_sized_capacity`, as any other collection too large
+    /// for its capacity word does.
+    pub fn checkedZeroSizedLen(length: u64, roc_ops: *RocOps) usize {
+        if (length > max_zero_sized_capacity) utils.crashAllocationTooLarge(roc_ops);
+        return @intCast(length);
     }
 
     /// The list of `length` zero-sized items an operation makes of this list
@@ -974,9 +988,13 @@ pub fn listCopyRangeWithin(
     const dest_index: usize = @intCast(dest_index_u64);
     const src_index: usize = @intCast(src_index_u64);
     const count: usize = @intCast(count_u64);
-    if (count == 0 or element_width == 0 or dest_index == src_index) return list;
+    // A list of zero-sized elements has no allocation, so it is already unique.
+    if (element_width == 0) return list;
 
+    // The no-op paths still return a unique list, as the op's `result_unique`
+    // claim (`base/LowLevel.zig`) requires.
     const output = list.makeUnique(alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops);
+    if (count == 0 or dest_index == src_index) return output;
     const base = output.bytes.?;
 
     if (elements_refcounted) {
@@ -1128,7 +1146,12 @@ pub fn listAppendSublist(
     roc_ops: *RocOps,
 ) callconv(.c) RocList {
     const count: usize = @intCast(len_u64);
-    if (count == 0) return list;
+    if (count == 0) {
+        // Appending nothing still returns a unique list, as the op's
+        // `result_unique` claim (`base/LowLevel.zig`) requires.
+        if (update_mode == .InPlace) return list;
+        return list.makeUnique(alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops);
+    }
     const original_len = list.len();
     const start: usize = @intCast(start_u64);
 
@@ -1209,7 +1232,12 @@ pub fn listAppendLeBytes(
     roc_ops: *RocOps,
 ) callconv(.c) RocList {
     const count: usize = @intCast(count_u64);
-    if (count == 0) return list;
+    if (count == 0) {
+        // Appending nothing still returns a unique list, as the op's
+        // `result_unique` claim (`base/LowLevel.zig`) requires.
+        if (update_mode == .InPlace) return list;
+        return list.makeUnique(alignment, 1, false, null, @ptrCast(&utils.rcNone), null, @ptrCast(&utils.rcNone), roc_ops);
+    }
     const original_len = list.len();
 
     // A unique list with a full word of spare capacity takes one unaligned
@@ -1403,16 +1431,8 @@ pub fn listSwap(
     copy: CopyFallbackFn,
     roc_ops: *RocOps,
 ) callconv(.c) RocList {
-    // Early exit to avoid swapping the same element.
-    if (index_1 == index_2)
-        return list;
-
-    const size = @as(u64, @intCast(list.len()));
-    if (index_1 == index_2 or index_1 >= size or index_2 >= size) {
-        // Either one index was out of bounds, or both indices were the same; just return
-        return list;
-    }
-
+    // Every path returns a unique list, including the no-op ones below, as the
+    // op's `result_unique` claim (`base/LowLevel.zig`) requires.
     const newList = blk: {
         if (update_mode == .InPlace) {
             break :blk list;
@@ -1429,6 +1449,12 @@ pub fn listSwap(
             );
         }
     };
+
+    const size = @as(u64, @intCast(newList.len()));
+    if (index_1 == index_2 or index_1 >= size or index_2 >= size) {
+        // Either one index was out of bounds, or both indices were the same.
+        return newList;
+    }
 
     const source_ptr = @as([*]u8, @ptrCast(newList.bytes));
 
@@ -1852,10 +1878,8 @@ pub fn listReverse(
     copy: CopyFallbackFn,
     roc_ops: *RocOps,
 ) callconv(.c) RocList {
-    if (list.len() <= 1) {
-        return list;
-    }
-
+    // A list too short to reorder still returns a unique list, as the op's
+    // `result_unique` claim (`base/LowLevel.zig`) requires.
     const new_list = if (update_mode == .InPlace)
         list
     else
@@ -1869,6 +1893,7 @@ pub fn listReverse(
             dec,
             roc_ops,
         );
+    if (new_list.len() <= 1) return new_list;
 
     if (new_list.bytes) |source_ptr| {
         var lo: usize = 0;
@@ -2437,6 +2462,20 @@ test "RocList capacity operations" {
     const capacity = list.getCapacity();
     try std.testing.expect(capacity >= list.len());
     try std.testing.expect(capacity >= 2);
+}
+
+test "RocList zeroSized holds the largest length its capacity word encodes" {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+
+    const largest = RocList.max_zero_sized_capacity;
+    const list = RocList.zeroSized(RocList.checkedZeroSizedLen(largest, test_env.getOps()), 0);
+    try std.testing.expectEqual(largest, list.len());
+    try std.testing.expectEqual(largest, list.getCapacity());
+
+    const reserved = list.zeroSizedReserving(std.math.maxInt(u64));
+    try std.testing.expectEqual(largest, reserved.len());
+    try std.testing.expectEqual(largest, reserved.getCapacity());
 }
 
 test "RocList equality operations" {

@@ -20,8 +20,16 @@ parse_user("{\"name\": \"Sam\", \"age\": 30}") # Ok({ name: "Sam", age: 30 })
 
 parse_user("{\"name\": \"Sam\"}") # Err(InvalidJson("Missing field: age"))
 
-parse_user("{\"name\": 5}") # Err(InvalidJson("Invalid JSON"))
+parse_user("{\"name\": 5}") # Err(InvalidJson("Expected a string, but found a number"))
+
+parse_user("{\"name\": \"Sam\",") # Err(InvalidJson("Invalid JSON"))
 ```
+
+When the input is valid JSON but doesn't fit the type, the message says what the type expected and what the
+input had in its place. A number the type can't hold names the type and the number, as in
+`"Expected a U8, but found the number 300"`, and a tuple read from an array of the wrong length gives
+both lengths, as in `"Expected a list of 2 items, but found a list of 3 items"`. Malformed JSON gets a
+syntax error instead, such as `"Invalid JSON"` or `"unterminated string"`.
 
 The parser is determined entirely by the type. Here, since `parse_user` returns a record with a `name : Str` field
 and an `age : U64` field, `Json.parse` expects a JSON object with a string field named `"name"` and a numeric field
