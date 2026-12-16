@@ -41,6 +41,9 @@ scratch_idents: base.Scratch(base.Ident.Idx),
 scratch_nodes: std.ArrayList(Node.Idx),
 /// Worklist of `recordDestructuredValueNames`, kept with its capacity.
 destructured_patterns: std.ArrayList(AST.Pattern.Idx),
+/// Field labels of the record pattern `recordDestructuredValueNames` is
+/// visiting, kept with its capacity.
+destructured_field_labels: collections.DenseMap(base.Ident.Idx, void),
 /// Worklist of `recordTypeDependenciesFromAnnoWorklist`, kept with its capacity.
 type_dependency_pending: std.ArrayList(TypeDependencyWalkItem),
 /// Text of the import path being interned, kept with its capacity.
@@ -158,6 +161,7 @@ pub fn init(tokens: TokenizedBuffer, gpa: std.mem.Allocator) std.mem.Allocator.E
         .scratch_idents = scratch_idents,
         .scratch_nodes = .empty,
         .destructured_patterns = .empty,
+        .destructured_field_labels = .init(gpa),
         .type_dependency_pending = .empty,
         .import_path = .empty,
         .diagnostics = .empty,
@@ -172,6 +176,7 @@ pub fn deinit(parser: *Parser) void {
     parser.scratch_idents.deinit();
     parser.scratch_nodes.deinit(parser.gpa);
     parser.destructured_patterns.deinit(parser.gpa);
+    parser.destructured_field_labels.deinit();
     parser.type_dependency_pending.deinit(parser.gpa);
     parser.import_path.deinit(parser.gpa);
     parser.scope_pending_annos.deinit(parser.gpa);
@@ -693,6 +698,10 @@ fn recordValueDecl(
 /// the declaration declares, so that each resolves like a plainly named
 /// declaration when referenced ahead of it.
 ///
+/// A record pattern field whose label an earlier field of the same pattern
+/// already has is a duplicate field, which binds nothing: canonicalization
+/// reports it and drops it with every name its sub-pattern would bind.
+///
 /// The walk is an explicit worklist (zero-recursion policy).
 fn recordDestructuredValueNames(
     self: *Parser,
@@ -711,8 +720,15 @@ fn recordDestructuredValueNames(
                 try pending.append(self.gpa, p.pattern);
             },
             .record => |p| {
+                const labels = &self.destructured_field_labels;
+                labels.clearRetainingCapacity();
                 for (self.store.patternRecordFieldSlice(p.fields)) |field_idx| {
                     const field = self.store.getPatternRecordField(field_idx);
+                    if (field.name) |name| {
+                        if (self.tok_buf.resolveIdentifier(name)) |label| {
+                            if ((try labels.getOrPut(label)).found_existing) continue;
+                        }
+                    }
                     if (field.value) |value| {
                         try pending.append(self.gpa, value);
                     } else if (field.name) |name| {
