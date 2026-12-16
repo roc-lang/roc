@@ -8503,6 +8503,14 @@ const Inserter = struct {
     fn dismantleContainer(self: *Inserter, local: LIR.LocalId, container: arc_dismantle.Container, residual_mask: u64, extent: ReleaseExtent, cause: RcCause, next: LIR.CFStmtId) ResourceError!LIR.CFStmtId {
         if ((residual_mask & ~container.full_mask) != 0) arcInvariant("ARC residual release exceeded its committed aggregate field domain");
         if (container.payload_view) |view| return try self.dismantleUnion(local, container, view, residual_mask, extent, cause, next);
+        // A path that took nothing still holds every stored unit, which one
+        // whole release covers exactly.
+        if (residual_mask == container.full_mask) return try self.store.addCFStmt(.{ .decref = .{
+            .value = local,
+            .rc = try self.store.addRcHelperRef(self.rcHelperForLocal(.decref, local)),
+            .atomicity = self.rcAtomicity(local),
+            .next = next,
+        } }, self.rcOrigin(cause, .decref, local));
         return try self.releaseResidualFields(local, local, container, residual_mask, cause, next);
     }
 
