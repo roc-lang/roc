@@ -13796,20 +13796,17 @@ const Builder = struct {
                     try items.add(child);
                     break :blk null;
                 },
-                .list => |list| switch (list.items) {
-                    .empty => true,
-                    .nodes => |children| blk: {
-                        // An item stored as the item before it adds nothing
-                        // to the conjunction: a list of copies of one value
-                        // names it once per item.
-                        var previous: ?checked.ConstNodeId = null;
-                        for (children) |child| {
-                            if (previous == child) continue;
-                            previous = child;
-                            try items.add(child);
-                        }
-                        break :blk null;
-                    },
+                .list => |list| blk: {
+                    // An item stored as the item before it adds nothing
+                    // to the conjunction: a list of copies of one value
+                    // names it once per item.
+                    var previous: ?checked.ConstNodeId = null;
+                    for (list.items) |child| {
+                        if (previous == child) continue;
+                        previous = child;
+                        try items.add(child);
+                    }
+                    break :blk null;
                 },
                 .tuple,
                 .record,
@@ -18811,10 +18808,7 @@ fn constNodeRestoresAsLeaf(value: checked.ConstValue) bool {
         // datum (`restoredImagePart`).
         .image => true,
         .pending, .crash, .checked_error => true,
-        .list => |list| switch (list.items) {
-            .nodes => false,
-            .empty => true,
-        },
+        .list => |list| list.items.len == 0,
         .box, .tuple, .record, .tag, .nominal, .fn_value => false,
     };
 }
@@ -51346,10 +51340,9 @@ const BodyContext = struct {
             .boxy_fn => Common.invariant("a function value a `.boxy` compilation stored reached Monotype"),
             // A part holding no function is its own static datum.
             .image => false,
-            .list => |list| switch (list.items) {
-                .nodes => |items| items.len != 0,
-                .empty => list.capacity != list.items.len(),
-            },
+            // A list with room for an item has an allocation; one with
+            // none restores as the empty literal.
+            .list => |list| list.capacity != 0,
             .box => true,
             .pending, .tuple, .record, .crash, .checked_error, .tag, .nominal, .fn_value => false,
         };
@@ -51570,14 +51563,11 @@ const BodyContext = struct {
         switch (value) {
             .boxy_fn => Common.invariant("a function value a `.boxy` compilation stored reached Monotype"),
             .image => Common.invariant("a stored image reached a ConstStore node restore"),
-            .list => |list| switch (list.items) {
-                .nodes => |items| {
-                    const element_node = try self.graph.listElementNode(request_node);
-                    frame.children = items;
-                    frame.child_nodes = try self.allocator.alloc(NodeId, items.len);
-                    @memset(frame.child_nodes, element_node);
-                },
-                .empty => {},
+            .list => |list| if (list.items.len != 0) {
+                const element_node = try self.graph.listElementNode(request_node);
+                frame.children = list.items;
+                frame.child_nodes = try self.allocator.alloc(NodeId, list.items.len);
+                @memset(frame.child_nodes, element_node);
             },
             .box => |payload| {
                 frame.single_child = payload;
@@ -51662,15 +51652,12 @@ const BodyContext = struct {
                         store_view.const_store.strBytes(str),
                     ) },
                     .list => |list| list: {
-                        const items: BodyExprData = switch (list.items) {
-                            .nodes => .{ .list = try self.addExprSpan(lowered_children) },
-                            .empty => .{ .list = try self.addExprSpan(&.{}) },
-                        };
-                        const spare = list.capacity - list.items.len();
+                        const items: BodyExprData = .{ .list = try self.addExprSpan(lowered_children) };
+                        const spare = list.capacity - list.items.len;
                         if (spare == 0) break :list items;
                         break :list try constListWithSpareCapacity(
                             self,
-                            if (list.items == .empty) null else try self.addExprWithTypeCell(cell, items),
+                            if (list.items.len == 0) null else try self.addExprWithTypeCell(cell, items),
                             spare,
                         );
                     },
@@ -73961,10 +73948,7 @@ fn beginConstRestoreNode(
         .boxy_fn => Common.invariant("a function value a `.boxy` compilation stored reached Monotype"),
         .image => Common.invariant("a stored image reached a ConstStore node restore"),
         .box => |payload| frame.single_child = payload,
-        .list => |list| switch (list.items) {
-            .nodes => |items| frame.children = items,
-            .empty => {},
-        },
+        .list => |list| frame.children = list.items,
         .tuple => |items| {
             if (tupleItemTypes(restorer.typeStore(), ty).len != items.len) Common.invariant("ConstStore tuple length differs from checked type");
             frame.children = items;
@@ -74061,15 +74045,12 @@ fn constRestoreData(
             .args = try restorer.addExprSpan(lowered),
         } },
         .list => |list| blk: {
-            const items: BodyExprData = switch (list.items) {
-                .nodes => .{ .list = try restorer.addExprSpan(lowered) },
-                .empty => .{ .list = try restorer.addExprSpan(&.{}) },
-            };
-            const spare = list.capacity - list.items.len();
+            const items: BodyExprData = .{ .list = try restorer.addExprSpan(lowered) };
+            const spare = list.capacity - list.items.len;
             if (spare == 0) break :blk items;
             break :blk try constListWithSpareCapacity(
                 restorer,
-                if (list.items == .empty) null else try restorer.addExpr(.{ .ty = frame.ty, .data = items }),
+                if (list.items.len == 0) null else try restorer.addExpr(.{ .ty = frame.ty, .data = items }),
                 spare,
             );
         },

@@ -7616,20 +7616,17 @@ pub const Builder = struct {
                     .list => |elem| elem,
                     .primitive, .empty_record, .record, .tuple, .tag_union, .box, .nominal, .function, .variable => invariant("a stored list restored at a non-List type"),
                 };
-                switch (list.items) {
-                    .nodes => |nodes| {
-                        try self.push(.{ .remember_static_part = key });
-                        try self.push(.{ .finish_static_list = .{ .ty = raw_ty, .count = @intCast(nodes.len), .capacity = list.capacity } });
-                        try self.tasks.ensureUnusedCapacity(self.allocator, nodes.len);
-                        var index = nodes.len;
-                        while (index > 0) {
-                            index -= 1;
-                            self.tasks.appendAssumeCapacity(.{ .restore_part = .{ .source = source, .node = nodes[index], .ty = elem } });
-                        }
-                    },
-                    // An empty list of an open type (a part of a capture of
-                    // a polymorphic function) is frozen from its node.
-                    .empty => try self.pushStoredDataPart(source, node, raw_ty),
+                // An empty list, whose type may be open (a part of a
+                // capture of a polymorphic function), is frozen from its
+                // node.
+                if (list.items.len == 0) return try self.pushStoredDataPart(source, node, raw_ty);
+                try self.push(.{ .remember_static_part = key });
+                try self.push(.{ .finish_static_list = .{ .ty = raw_ty, .count = @intCast(list.items.len), .capacity = list.capacity } });
+                try self.tasks.ensureUnusedCapacity(self.allocator, list.items.len);
+                var index = list.items.len;
+                while (index > 0) {
+                    index -= 1;
+                    self.tasks.appendAssumeCapacity(.{ .restore_part = .{ .source = source, .node = list.items[index], .ty = elem } });
                 }
             },
         }

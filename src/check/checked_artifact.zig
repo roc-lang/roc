@@ -40848,8 +40848,8 @@ test "CheckedModuleArtifact.Serialized: round-trip preserves POD identity and su
     // an empty default container, which still serializes/relocates correctly.
     var const_store_src = ConstStore.init(gpa);
     defer const_store_src.deinit();
-    const c0 = try const_store_src.append(.{ .list = .{ .items = .empty, .capacity = 7 } });
-    const c1 = try const_store_src.append(.{ .list = .{ .items = .empty, .capacity = 3 } });
+    const c0 = try const_store_src.append(.{ .list = .{ .items = &.{}, .capacity = 7 } });
+    const c1 = try const_store_src.append(.{ .list = .{ .items = &.{}, .capacity = 3 } });
 
     var checked_types_src = CheckedTypeStore{};
     defer checked_types_src.deinit(gpa);
