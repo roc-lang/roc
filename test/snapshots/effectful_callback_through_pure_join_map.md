@@ -248,7 +248,29 @@ NO CHANGE
 			(e-if
 				(if-branches
 					(if-branch
-						(e-runtime-error (tag "erroneous_value_expr"))
+						(e-block
+							(s-let
+								(p-assign (ident "#expect_value_4"))
+								(e-call (constraint-fn-var 440)
+									(e-lookup-external
+										(builtin))
+									(e-runtime-error (tag "erroneous_value_expr"))
+									(e-list
+										(elems
+											(e-string
+												(e-literal (string "a")))
+											(e-string
+												(e-literal (string "a")))))))
+							(s-reassign
+								(p-var-assign (ident "#expect_slot_4"))
+								(e-nominal-external
+									(builtin)
+									(e-tag (name "Ok")
+										(args
+											(e-lookup-local
+												(p-assign (ident "#expect_value_4")))))))
+							(e-lookup-local
+								(p-assign (ident "#expect_value_4"))))
 						(e-nominal-external
 							(builtin)
 							(e-tag (name "True")))))
@@ -256,23 +278,23 @@ NO CHANGE
 					(e-expect-err (snippet "expect apply(["a"], [pure_one, shout!]) |> List.is_eq(["a", "a"])")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 458)
+								(e-call (constraint-fn-var 454)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 461)
+								(e-call (constraint-fn-var 457)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 464)
+								(e-call (constraint-fn-var 460)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2"))))
-								(e-call (constraint-fn-var 467)
+								(e-call (constraint-fn-var 463)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_3"))))
-								(e-call (constraint-fn-var 471)
+								(e-call (constraint-fn-var 467)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_4"))))))))))))

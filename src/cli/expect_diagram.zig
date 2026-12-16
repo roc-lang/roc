@@ -329,7 +329,7 @@ fn appendUnreached(
     var labeled = false;
     var line_start = start;
     while (line_start < end) {
-        const line_end = if (std.mem.indexOfScalarPos(u8, source[0..end], line_start, '\n')) |newline| newline else end;
+        const line_end = if (std.mem.findScalarPos(u8, source[0..end], line_start, '\n')) |newline| newline else end;
         var piece_start = line_start;
         var piece_end = line_end;
         while (piece_start < piece_end and std.ascii.isWhitespace(source[piece_start])) piece_start += 1;
@@ -461,8 +461,8 @@ fn highlight(allocator: Allocator, text: []const u8) Allocator.Error![]Highlight
 /// Color the comments in `text[start..end]`, which holds no tokens.
 fn appendCommentRuns(allocator: Allocator, runs: *std.ArrayList(Highlight), text: []const u8, start: usize, end: usize) Allocator.Error!void {
     var index = start;
-    while (std.mem.indexOfScalarPos(u8, text[0..end], index, '#')) |hash| {
-        const line_end = std.mem.indexOfScalarPos(u8, text[0..end], hash, '\n') orelse end;
+    while (std.mem.findScalarPos(u8, text[0..end], index, '#')) |hash| {
+        const line_end = std.mem.findScalarPos(u8, text[0..end], hash, '\n') orelse end;
         try runs.append(allocator, .{ .start = hash, .end = line_end, .annotation = .comment });
         index = line_end;
     }
@@ -506,7 +506,7 @@ const LineWriter = struct {
     }
 
     fn writeExpanded(self: *LineWriter, allocator: Allocator, expanded: *std.ArrayList(u8), text: []const u8, annotation: ?reporting.Annotation) Allocator.Error!void {
-        if (std.mem.indexOfScalar(u8, text, '\t') == null) return self.write(text, annotation);
+        if (std.mem.findScalar(u8, text, '\t') == null) return self.write(text, annotation);
         expanded.clearRetainingCapacity();
         for (text) |byte| {
             if (byte == '\t') try expanded.appendNTimes(allocator, ' ', tab_columns) else try expanded.append(allocator, byte);
@@ -577,7 +577,7 @@ pub fn render(
     var next_item: usize = 0;
     var line_start: usize = 0;
     while (line_start <= shown.len) {
-        const line_end = std.mem.indexOfScalarPos(u8, shown, line_start, '\n') orelse shown.len;
+        const line_end = std.mem.findScalarPos(u8, shown, line_start, '\n') orelse shown.len;
         const line = std.mem.trimEnd(u8, shown[line_start..line_end], "\r");
         const line_text_end = line_start + line.len;
 
