@@ -3539,6 +3539,55 @@ test "single-use block helper with statements is inlined" {
     , "wrapper", true);
 }
 
+test "issue 13627 a function called with a different closure at each site stays out of line" {
+    // Repro for https://github.com/roc-lang/roc/issues/13627.
+    // `show` is called at three sites, each passing a boxed record whose
+    // `read` is a lambda no other site passes. Every instance of `show` has
+    // one call, but the program calls `show` three times, so its body must
+    // stay a procedure rather than be copied into `main` at every site.
+    const source =
+        \\Err := [Missing(Str), Wrong(Str, I64), Short(U64)]
+        \\
+        \\Prep : { sql : Str, read : List(Str) -> Try(U64, Err) }
+        \\
+        \\reader : Str -> (List(Str) -> Try(U64, Err))
+        \\reader = |tag| |rows| if rows.len() > 1000 Err(Err.Missing(tag)) else Ok(rows.len())
+        \\
+        \\show : Str, Box(Prep) -> Str
+        \\show = |label, bp| {
+        \\    p = Box.unbox(bp)
+        \\    match (p.read)([label]) {
+        \\        Ok(_) => "#${label} ${p.sql}"
+        \\        Err(e) => "#${label} ${Str.inspect(e)}"
+        \\    }
+        \\}
+        \\
+        \\q0 : I64 -> Box(Prep)
+        \\q0 = |n| Box.box({ sql: "a ${n.to_str()}", read: |rows| reader("t0")(rows) })
+        \\
+        \\q1 : I64 -> Box(Prep)
+        \\q1 = |n| Box.box({ sql: "b ${n.to_str()}", read: |rows| reader("t1")(rows) })
+        \\
+        \\q2 : I64 -> Box(Prep)
+        \\q2 = |n| Box.box({ sql: "c ${n.to_str()}", read: |rows| reader("t2")(rows) })
+        \\
+        \\main : I64 -> Str
+        \\main = |n| Str.concat(Str.concat(show("q0", q0(n)), show("q1", q1(n))), show("q2", q2(n)))
+    ;
+    try expectInlinePlanDecision(source, "show", false);
+
+    // With inlining enabled, `show` keeps every procedure it has without it.
+    const allocator = std.testing.allocator;
+    var not_inlined = try lowerModuleWithProcDebugNames(allocator, source, .none);
+    defer not_inlined.deinit(allocator);
+    const show_procs = countProcsNamed(&not_inlined.lowered.lir_result.store, "show");
+    try std.testing.expect(show_procs > 0);
+
+    var inlined = try lowerModuleWithProcDebugNames(allocator, source, .wrappers);
+    defer inlined.deinit(allocator);
+    try std.testing.expectEqual(show_procs, countProcsNamed(&inlined.lowered.lir_result.store, "show"));
+}
+
 test "multi-use block helper with statements is not inlined" {
     try expectInlinePlanDecision(
         \\helper : List(U64), U64 -> List(U64)
@@ -17116,6 +17165,75 @@ test "issue 13416 List.sort_with and List.map fold layout-resolved matches under
         try std.testing.expectEqual(@as(usize, 0), reuse_checks);
         try std.testing.expectEqual(@as(usize, 0), reuse_casts);
     }
+}
+
+// Issue 13413: matching the members of one lambda held at several
+// instantiations must not repeat the equality work once per candidate
+// pairing. Each list holds `n` closures of `make`'s lambda, and `apply_all` is
+// instantiated at all three lists, so classifying its occurrences compares
+// sets holding `n` members of one lambda on each side. With `mixed`, the
+// closures alternate between two instances, capturing an `I64` or a `U8`, so
+// some candidate pairings are unequal. Doubling `n` must at most about double
+// the member trials and the type pairs compared; the second increase is at
+// most twice the first.
+fn repeatedMemberSource(allocator: std.mem.Allocator, n: usize, mixed: bool) (std.mem.Allocator.Error || std.Io.Writer.Error)![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll(
+        \\make = |k| |x| if k.to_str() == "" 0 else x
+        \\
+        \\apply_all = |fs, v| fs.fold(0.I64, |acc, f| acc + f(v))
+        \\
+        \\main : I64
+        \\main = {
+        \\
+    );
+    for (0..3) |list| {
+        try w.print("    fs{d} = [", .{list});
+        for (0..n) |i| {
+            const suffix = if (mixed and i % 2 == 1) "U8" else "I64";
+            try w.print("make({d}.{s}), ", .{ i + list, suffix });
+        }
+        try w.writeAll("]\n");
+    }
+    try w.writeAll(
+        \\    total = apply_all(fs0, 1) + apply_all(fs1, 2) + apply_all(fs2, 3)
+        \\    dbg total
+        \\    total
+        \\}
+        \\
+    );
+    return out.toOwnedSlice();
+}
+
+fn expectMemberMatchingLinear(mixed: bool) TestError!void {
+    const allocator = std.testing.allocator;
+    const sizes = [_]usize{ 8, 16, 32 };
+    var trials: [sizes.len]usize = undefined;
+    var pairs: [sizes.len]usize = undefined;
+    for (sizes, 0..) |n, index| {
+        const source = try repeatedMemberSource(allocator, n, mixed);
+        defer allocator.free(source);
+        var specialized: postcheck.LambdaSolved.Instances.Census = .{};
+        _ = try lambdaSolvedSetCensusInOrder(source, .none, .binding_groups, null, &specialized);
+        trials[index] = specialized.member_trials;
+        pairs[index] = specialized.compared_pairs;
+    }
+    const linear = trials[2] - trials[1] <= 2 * (trials[1] - trials[0]) + 2 and
+        pairs[2] - pairs[1] <= 2 * (pairs[1] - pairs[0]) + 2;
+    if (!linear) {
+        std.debug.print("member trials at n = 8, 16, 32: {any}; compared pairs: {any}\n", .{ trials, pairs });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "lambda set instances: matching repeated equivalent members grows linearly" {
+    try expectMemberMatchingLinear(false);
+}
+
+test "lambda set instances: matching members at two instances grows linearly" {
+    try expectMemberMatchingLinear(true);
 }
 
 // `shrink` has one source call site inside `step`, and `step` is called twice
