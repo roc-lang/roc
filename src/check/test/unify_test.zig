@@ -3217,7 +3217,7 @@ test "unify - numeral literal with unchanged facts keeps the receiver's requirem
         .fn_name = from_numeral,
         .fn_var = try types.freshFromContent(try env.mkFuncPure(&.{argument}, result_var)),
         .origin = .{ .from_literal = .numeral },
-        .numeral = try types.appendNumeralInfo(facts),
+        .extra = .ofNumeral(try types.appendNumeralInfo(facts)),
     };
     const comparison = types_mod.StaticDispatchConstraint{
         .fn_name = is_eq,
@@ -3228,7 +3228,7 @@ test "unify - numeral literal with unchanged facts keeps the receiver's requirem
         .fn_name = from_numeral,
         .fn_var = try types.freshFromContent(try env.mkFuncPure(&.{argument}, result_var)),
         .origin = .{ .from_literal = .numeral },
-        .numeral = try types.appendNumeralInfo(facts),
+        .extra = .ofNumeral(try types.appendNumeralInfo(facts)),
     };
 
     const receiver_range = try types.appendStaticDispatchConstraints(&.{ retained_numeral, comparison });
@@ -3507,7 +3507,7 @@ test "unify - rigid with from_numeral flex retains constraints on resolved rigid
         .fn_name = try env.module_env.getIdentStore().insert(env.module_env.gpa, Ident.for_text("to_str")),
         .fn_var = to_str_fn,
         .origin = .{ .from_literal = .numeral },
-        .numeral = try env.module_env.types.appendNumeralInfo(types_mod.NumeralInfo.testOnlyInt(12345, false, base.Region.zero())),
+        .extra = .ofNumeral(try env.module_env.types.appendNumeralInfo(types_mod.NumeralInfo.testOnlyInt(12345, false, base.Region.zero()))),
     };
     const constraints = try env.module_env.types.appendStaticDispatchConstraints(&[_]types_mod.StaticDispatchConstraint{to_str_constraint});
 

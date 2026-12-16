@@ -5538,10 +5538,10 @@ fn mergeStaticDispatchConstraintMetadata(
         const retained_info = store.constraintNumeralInfo(retained).?;
         const merged_info = types_mod.NumeralInfo.merged(other_info, retained_info);
         if (!std.meta.eql(merged_info, retained_info)) {
-            merged.numeral = if (std.meta.eql(merged_info, other_info))
-                other.numeral
+            merged.extra = .ofNumeral(if (std.meta.eql(merged_info, other_info))
+                other.numeralIdx()
             else
-                try store.appendNumeralInfo(merged_info);
+                try store.appendNumeralInfo(merged_info));
         }
     }
 
@@ -5551,8 +5551,8 @@ fn mergeStaticDispatchConstraintMetadata(
     if (merged.provenance.intro_expr == .none) {
         merged.provenance.intro_expr = other.provenance.intro_expr;
     }
-    if (merged.interpolation == .none) {
-        merged.interpolation = other.interpolation;
+    if (merged.origin.literalKind() == .interpolation and merged.interpolationIdx() == .none) {
+        merged.extra = .ofInterpolation(other.interpolationIdx());
     }
     return merged;
 }
@@ -5927,7 +5927,7 @@ fn literalConversionAbsorbs(store: *const types_mod.Store, retained: StaticDispa
         if (!std.meta.eql(merged, retained_info)) return false;
     }
     if (retained.provenance.intro_expr == .none and joining.provenance.intro_expr != .none) return false;
-    return retained.interpolation != .none or joining.interpolation == .none;
+    return retained.interpolationIdx() != .none or joining.interpolationIdx() == .none;
 }
 
 /// An entry that reappears further along its row's extension chain.
