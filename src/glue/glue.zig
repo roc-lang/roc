@@ -5884,7 +5884,7 @@ test "glue platform schema lock rejects field rename addition and type mutation"
 /// Builds a single-file platform, registers each provided export's signature
 /// with one `TypeTable` the way `rocGlueInner` does, attaches committed
 /// layouts, and hands the table and the exports' result entries to `checkTable`.
-fn expectGlueTypeTable(source: []const u8, comptime checkTable: fn (table: *const TypeTable, results: []const u64) anyerror!void) !void {
+fn expectGlueTypeTable(source: []const u8, comptime checkTable: fn (table: *const TypeTable, results: []const u64) anyerror!void) anyerror!void {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -5966,7 +5966,7 @@ test "issue 13715: record argument mentioning the parameter is converted per ins
         \\entry_1 : {} -> N0(F64)
         \\entry_1 = |_| N0.(Ok({ a: 2.5 }))
     , struct {
-        fn check(table: *const TypeTable, results: []const u64) !void {
+        fn check(table: *const TypeTable, results: []const u64) anyerror!void {
             const payload_0 = issue13715Payload(table, results[0], "Ok");
             const payload_1 = issue13715Payload(table, results[1], "Ok");
             try std.testing.expect(payload_0 != payload_1);
@@ -5997,7 +5997,7 @@ test "issue 13715: tag union argument mentioning the parameter is converted per 
         \\entry_1 : {} -> N0(Str)
         \\entry_1 = |_| N0.(Err(G("x")))
     , struct {
-        fn check(table: *const TypeTable, results: []const u64) !void {
+        fn check(table: *const TypeTable, results: []const u64) anyerror!void {
             const g_0 = issue13715Payload(table, issue13715Payload(table, results[0], "Err"), "G");
             const g_1 = issue13715Payload(table, issue13715Payload(table, results[1], "Err"), "G");
             try std.testing.expect(table.entries.items[@intCast(g_0)].repr == .u8_);
@@ -6029,7 +6029,7 @@ test "issue 13715: boxed argument mentioning the parameter is converted per inst
         \\entry_1 : {} -> N1(Str)
         \\entry_1 = |_| N1.(N0.([]))
     , struct {
-        fn check(table: *const TypeTable, results: []const u64) !void {
+        fn check(table: *const TypeTable, results: []const u64) anyerror!void {
             var boxed: [2]CollectedTypeRepr = undefined;
             for (results, &boxed) |root, *repr| {
                 const elem = table.entries.items[@intCast(root)].repr.list.elem_id;
@@ -6065,7 +6065,7 @@ test "issue 13715: recursive nominal opened at a composite argument reuses its e
         \\entry_1 : {} -> N0(Str)
         \\entry_1 = |_| N0.(T.(L({ a: "x" })))
     , struct {
-        fn check(table: *const TypeTable, results: []const u64) !void {
+        fn check(table: *const TypeTable, results: []const u64) anyerror!void {
             for (results) |root| {
                 const node = issue13715Payload(table, root, "N");
                 const inner = table.entries.items[@intCast(node)].repr.box.inner_id;
@@ -6098,7 +6098,7 @@ test "issue 13715: nested reopen of a nominal in progress is a different instant
         \\entry_0 : {} -> N1(N2(U64, U64))
         \\entry_0 = |_| N1.(Err(7))
     , struct {
-        fn check(table: *const TypeTable, results: []const u64) !void {
+        fn check(table: *const TypeTable, results: []const u64) anyerror!void {
             // N1(N2(U64, U64)) -> Ok: Try(N2, N2) -> Ok: N2(U64, U64)
             // -> Err: N1(N1(U64)) -> Ok: Try(N1(U64), N1(U64)) -> Ok: N1(U64)
             // -> Ok: Try(U64, U64) -> Ok: U64
