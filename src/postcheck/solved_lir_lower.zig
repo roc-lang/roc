@@ -13921,13 +13921,22 @@ const Lowerer = struct {
                     .tag_union, .callable, .callable_to_erased => unreachable, // fields boundaries are built only for record, tuple, and capture_record kinds
                 };
                 if (task.kind == .tuple and target_len != self.types.span(task.source_span).len) Common.invariant("tuple boundary saw different arities");
+                // A record or tuple whose fields are all zero-sized has a
+                // zero-sized layout: its fields convert into zero-sized
+                // locals, and the target is assigned the zero-sized value.
+                const target_is_zst = self.isZstLocal(task.target);
                 frame.locals = try self.allocator.alloc(LIR.LocalId, target_len);
-                for (frame.locals, 0..) |*local, i| local.* = try self.addLocalForLayout(self.localFieldLayout(task.target, @intCast(i)));
-                frame.current = try self.result.store.addCFStmt(.{ .assign_struct = .{
-                    .target = task.target,
-                    .fields = try self.result.store.addLocalSpan(frame.locals),
-                    .next = task.next,
-                } }, where.glue());
+                for (frame.locals, 0..) |*local, i| {
+                    local.* = try self.addLocalForLayout(if (target_is_zst) .zst else self.localFieldLayout(task.target, @intCast(i)));
+                }
+                frame.current = if (target_is_zst)
+                    try self.assignZst(where, task.target, task.next)
+                else
+                    try self.result.store.addCFStmt(.{ .assign_struct = .{
+                        .target = task.target,
+                        .fields = try self.result.store.addLocalSpan(frame.locals),
+                        .next = task.next,
+                    } }, where.glue());
                 frame.index = target_len;
             },
             // A field converted into its target local; read it from the source.
@@ -13971,7 +13980,7 @@ const Lowerer = struct {
             .tag_union, .callable, .callable_to_erased => unreachable, // fields boundaries are built only for record, tuple, and capture_record kinds
         }
         frame.source_index = @intCast(source_index);
-        frame.layout_idx = self.localFieldLayout(task.source, frame.source_index);
+        frame.layout_idx = if (self.isZstLocal(task.source)) layout.Idx.zst else self.localFieldLayout(task.source, frame.source_index);
         frame.first = try self.addLocalForLayout(frame.layout_idx);
         frame.cursor = 1;
         return .{ .call = .{ .into_storage = .{ .target = frame.locals[i], .target_ty = target_ty, .source = frame.first, .source_ty = source_ty, .next = frame.current } } };
