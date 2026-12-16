@@ -112,3 +112,42 @@ fn expectLocalFunctionNames(lowered: *const lir.CheckedPipeline.LoweredProgram) 
         try std.testing.expect(found);
     }
 }
+
+/// A defaulted field's expression has no enclosing procedure, so its lambda
+/// is named after the type and the field.
+const defaulted_field_source =
+    \\Pt := { x : U64, f : U64 -> U64 ?? |v| v + 1 }
+    \\
+    \\main! = |args| {
+    \\    n = args.len()
+    \\    p : Pt
+    \\    p = { x: n }
+    \\    echo!((p.f)(n).to_str())
+    \\    Ok({})
+    \\}
+;
+
+test "issue 13609: a defaulted field's lambda is named after its type and field (lss)" {
+    try harness.runLoweredInspection(defaulted_field_source, .{ .specialization_strategy = .lss }, expectDefaultedFieldName);
+}
+
+test "issue 13609: a defaulted field's lambda is named after its type and field (boxy)" {
+    try harness.runLoweredInspection(defaulted_field_source, .{ .specialization_strategy = .boxy }, expectDefaultedFieldName);
+}
+
+fn expectDefaultedFieldName(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLirHarnessError!void {
+    try expectProcNamed(lowered, "Pt.f.lambda@8:36");
+}
+
+fn expectProcNamed(lowered: *const lir.CheckedPipeline.LoweredProgram, expected: []const u8) harness.LowerToLirHarnessError!void {
+    const store = &lowered.lir_result.store;
+    for (0..store.getProcSpecs().len) |index| {
+        const name = store.procDebugName(@fromBackingInt(@intCast(index))) orelse continue;
+        if (std.mem.eql(u8, name, expected)) return;
+    }
+    std.debug.print("no procedure named `{s}`; procedure debug names:\n", .{expected});
+    for (0..store.getProcSpecs().len) |index| {
+        std.debug.print("  {d}: {s}\n", .{ index, store.procDebugName(@fromBackingInt(@intCast(index))) orelse "(none)" });
+    }
+    return error.TestUnexpectedResult;
+}

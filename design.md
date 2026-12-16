@@ -879,7 +879,11 @@ scaled = |xs, k| {
 ```
 
 begins a module, the local function is `scaled.f` and the lambda
-`scaled.lambda@3:12`. Every consumer reads these names; none derives one.
+`scaled.lambda@3:12`. A defaulted field's expression has no enclosing
+procedure, so in its place the field supplies the beginning of the name:
+`<type>.<field>`, the type named relative to its module. The lambda in
+`Pt := { x : U64, f : U64 -> U64 ?? |v| v + 1 }` on a module's first line is
+`Pt.f.lambda@1:36`. Every consumer reads these names; none derives one.
 
 Both native backends put the name in debug information as the subprogram's
 name, with the procedure's symbol as its linkage name; a procedure with no

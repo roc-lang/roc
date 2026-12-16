@@ -6,6 +6,7 @@
 //! the same static data.
 
 const std = @import("std");
+const base = @import("base");
 const build_options = @import("build_options");
 const collections = @import("collections");
 const check = @import("check");
@@ -101,6 +102,19 @@ fn buildWithCacheAtTarget(gpa: std.mem.Allocator, cache_dir: []const u8, app_pat
 /// the app's package, so their expects are the build's discovery-only roots,
 /// and the runtime program carries internal static data.
 fn buildWithCacheAndTests(gpa: std.mem.Allocator, cache_dir: []const u8, app_path: []const u8, target: lir.CheckedPipeline.TargetConfig, program_tests: bool) BuildError!Built {
+    return buildWithCacheCollectingNames(gpa, cache_dir, app_path, target, program_tests, null);
+}
+
+/// `buildWithCacheAndTests`, also appending to `debug_names` each runtime
+/// procedure's debug name that it has, one per line.
+fn buildWithCacheCollectingNames(
+    gpa: std.mem.Allocator,
+    cache_dir: []const u8,
+    app_path: []const u8,
+    target: lir.CheckedPipeline.TargetConfig,
+    program_tests: bool,
+    debug_names: ?*std.ArrayList(u8),
+) BuildError!Built {
     var stderr_capture: StderrCapture = .{ .gpa = gpa };
     defer stderr_capture.bytes.deinit(gpa);
     var roc_ctx = CoreCtx.os(gpa, gpa, std.testing.io);
@@ -157,6 +171,10 @@ fn buildWithCacheAndTests(gpa: std.mem.Allocator, cache_dir: []const u8, app_pat
     for (0..result.store.procSpecCount()) |index| {
         try lir.DebugPrint.writeProc(gpa, &result.store, &result.layouts, @fromBackingInt(@intCast(index)), &out.writer);
         try out.writer.writeByte('\n');
+        if (debug_names) |collected| {
+            const name = result.store.procDebugName(@fromBackingInt(@intCast(index))) orelse continue;
+            try collected.print(gpa, "{s}\n", .{name});
+        }
     }
     for (result.static_data_values.items, 0..) |value, index| {
         try out.writer.print("static s{d} layout={d} initializer={?d}\n", .{ index, @backingInt(value.layout_idx), if (value.initializer.get()) |proc| @backingInt(proc) else null });
@@ -1017,4 +1035,63 @@ test "a closure restored from an imported module stores its captures again" {
         \\    stored = make("a captured string long enough to live on the heap")
         \\}
     );
+}
+
+// https://github.com/roc-lang/roc/issues/13609
+test "issue 13609: a lambda a constant holds keeps its source name whether evaluated or read from the cache" {
+    if (is_freestanding) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "cache");
+    try tmp.dir.createDirPath(io, "app/.roc_echo_platform");
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/.roc_echo_platform/main.roc", .data = platform_main });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/.roc_echo_platform/Echo.roc", .data = platform_echo });
+    // `add_seven` is a compile-time constant holding the lambda `make_adder`
+    // returns, and `Pt`'s defaulted field holds a lambda of its own.
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/main.roc", .data =
+        \\app [main!] { pf: platform "./.roc_echo_platform/main.roc" }
+        \\import pf.Echo
+        \\make_adder : U64 -> (U64 -> U64)
+        \\make_adder = |offset| |value| value + offset
+        \\add_seven = make_adder(7)
+        \\Pt := { x : U64, f : U64 -> U64 ?? |v| v + 1 }
+        \\main! = |args| {
+        \\    p : Pt
+        \\    p = { x: List.len(args) }
+        \\    Echo.line!(Str.inspect(add_seven((p.f)(p.x))))
+        \\    Ok({})
+        \\}
+    });
+    const cache = try tmp.dir.realPathFileAlloc(io, "cache", gpa);
+    defer gpa.free(cache);
+    const app = try tmp.dir.realPathFileAlloc(io, "app/main.roc", gpa);
+    defer gpa.free(app);
+
+    for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
+        const target: lir.CheckedPipeline.TargetConfig = .{ .specialization_strategy = strategy };
+        var cold_names = std.ArrayList(u8).empty;
+        defer cold_names.deinit(gpa);
+        const cold = try buildWithCacheCollectingNames(gpa, cache, app, target, false, &cold_names);
+        defer gpa.free(cold.program);
+        var warm_names = std.ArrayList(u8).empty;
+        defer warm_names.deinit(gpa);
+        const warm = try buildWithCacheCollectingNames(gpa, cache, app, target, false, &warm_names);
+        defer gpa.free(warm.program);
+        try std.testing.expect(warm.cache_hits > 0);
+        // `add_seven`'s value was stored, and the warm build read it back.
+        try std.testing.expect(switch (strategy) {
+            .lss => warm.lss_functions > 0,
+            .boxy => warm.boxy_functions > 0,
+        });
+        for ([_][]const u8{ cold_names.items, warm_names.items }) |names| {
+            for ([_][]const u8{ "make_adder.lambda@4:23\n", "Pt.f.lambda@6:36\n" }) |expected| {
+                if (std.mem.indexOf(u8, names, expected) == null) {
+                    std.debug.print("{s}: no procedure named {s}procedure debug names:\n{s}", .{ @tagName(strategy), expected, names });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+    }
 }

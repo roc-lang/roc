@@ -18998,9 +18998,9 @@ pub const NestedProcSite = struct {
     /// the name of the nearest enclosing procedure that has a name of its
     /// own, a dot, and then the binder a local function is declared with or,
     /// for a lambda bound to no name, `lambda@<line>:<column>` of the lambda.
-    /// A site a defaulted field's expression owns has no enclosing procedure,
-    /// so its name is the part after the dot alone. `fromTemplates` names
-    /// every site it records.
+    /// A site a defaulted field's expression owns, with no named procedure
+    /// between them, begins with that field's `<type>.<field>` instead.
+    /// `fromTemplates` names every site it records.
     source_name: collections.OptionalId(canonical.ExportNameId) = .none,
 };
 
@@ -19964,8 +19964,9 @@ const NestedProcSiteBuilder = struct {
     const SourceNameParent = union(enum) {
         template: canonical.CheckedProcedureTemplateId,
         site: u32,
-        /// A defaulted field's expression, which no procedure encloses.
-        none,
+        /// A defaulted field's expression, which no procedure encloses: the
+        /// name begins with the field's (`nameProcedures`).
+        default_root: CIR.Expr.Idx,
     };
 
     const LocalProcUse = struct {
@@ -20424,7 +20425,7 @@ const NestedProcSiteBuilder = struct {
                 .{ .site = @backingInt(site) }
             else switch (owner) {
                 .template => |template| .{ .template = template.template },
-                .default_root => .none,
+                .default_root => |root| .{ .default_root = root },
             }),
             .var_ => |var_| {
                 try self.pushPattern(var_.pattern, owner);
@@ -20471,17 +20472,21 @@ const NestedProcSiteBuilder = struct {
         self.endChildren(children);
     }
 
-    /// A procedure `nameProcedures` names: a site, or a template.
+    /// A procedure `nameProcedures` names (a site, or a template), or the
+    /// defaulted field a parentless site's name begins with, by that field's
+    /// name: `<type>.<field>`.
     const NamedProc = union(enum) {
         site: u32,
         template: u32,
+        default_field: canonical.ExportNameId,
     };
 
     /// Give every recorded site, and every promoted local procedure's
     /// template, its source name (`NestedProcSite.source_name`,
     /// `PromotedProcedureTemplateEntry.source_name`). A name begins with its
     /// parent's: the nearest procedure enclosing it that a declaration binds
-    /// to a name, or else its owner's template. A site's parent is found from
+    /// to a name, or else its owner's template, or for a defaulted field's
+    /// expression `<type>.<field>`. A site's parent is found from
     /// its enclosing site's, which is recorded before it. Names are then
     /// given by walking each unnamed chain up to a named procedure and naming
     /// it back down, so every parent is named before its children.
@@ -20508,6 +20513,9 @@ const NestedProcSiteBuilder = struct {
             named_template_set.set(index);
         }
 
+        var default_fields = DefaultFieldNames{};
+        defer default_fields.deinit(self.allocator);
+
         // Each site's binder, when a declaration binds it to a name, and its
         // parent.
         const site_binders = try self.allocator.alloc(?CIR.Pattern.Idx, sites.len);
@@ -20522,7 +20530,7 @@ const NestedProcSiteBuilder = struct {
                 self.namedParentOfSite(@backingInt(enclosing), site_binders, site_parents)
             else switch (site.owner) {
                 .template => |template| .{ .template = @backingInt(template.template) },
-                .default_root => null,
+                .default_root => |root| .{ .default_field = try default_fields.name(self, names, root) },
             };
         }
 
@@ -20537,17 +20545,19 @@ const NestedProcSiteBuilder = struct {
                 const named = switch (proc) {
                     .site => |site| site_names[site] != null,
                     .template => |template| named_template_set.isSet(template),
+                    .default_field => true,
                 };
                 if (named) break;
                 try chain.append(self.allocator, proc);
-                current = self.namedParent(proc, &promoted_patterns, site_binders, site_parents);
+                current = try self.namedParent(proc, &promoted_patterns, site_binders, site_parents, names, &default_fields);
             }
             while (chain.pop()) |proc| {
                 text.clearRetainingCapacity();
-                if (self.namedParent(proc, &promoted_patterns, site_binders, site_parents)) |parent| {
+                if (try self.namedParent(proc, &promoted_patterns, site_binders, site_parents, names, &default_fields)) |parent| {
                     const parent_name = switch (parent) {
                         .site => |site| site_names[site],
                         .template => |template| template_names[template],
+                        .default_field => |name| name,
                     };
                     if (parent_name) |name| {
                         try text.appendSlice(self.allocator, names.exportNameText(name));
@@ -20568,6 +20578,7 @@ const NestedProcSiteBuilder = struct {
                         template_names[template] = try names.internExportName(text.items);
                         named_template_set.set(template);
                     },
+                    .default_field => checkedArtifactInvariant("a defaulted field joined a chain of procedures to name", .{}),
                 }
             }
         }
@@ -20583,16 +20594,18 @@ const NestedProcSiteBuilder = struct {
         return if (site_binders[site] != null) .{ .site = site } else site_parents[site];
     }
 
-    /// `proc`'s parent (`nameProcedures`), or null when no procedure
-    /// encloses it. Of templates, only a promoted local procedure's has a
-    /// parent.
+    /// `proc`'s parent (`nameProcedures`), or null when it has none: a
+    /// template other than a promoted local procedure's, or a defaulted
+    /// field.
     fn namedParent(
         self: *const NestedProcSiteBuilder,
         proc: NamedProc,
         promoted_patterns: *const std.AutoHashMapUnmanaged(u32, CIR.Pattern.Idx),
         site_binders: []const ?CIR.Pattern.Idx,
         site_parents: []const ?NamedProc,
-    ) ?NamedProc {
+        names: *canonical.CanonicalNameStore,
+        default_fields: *DefaultFieldNames,
+    ) Allocator.Error!?NamedProc {
         return switch (proc) {
             .site => |site| site_parents[site],
             .template => |template| {
@@ -20602,11 +20615,62 @@ const NestedProcSiteBuilder = struct {
                 return switch (declared_in) {
                     .site => |site| self.namedParentOfSite(site, site_binders, site_parents),
                     .template => |owner| .{ .template = @backingInt(owner) },
-                    .none => null,
+                    .default_root => |root| .{ .default_field = try default_fields.name(self, names, root) },
                 };
             },
+            .default_field => null,
         };
     }
+
+    /// Each defaulted field's name, `<type>.<field>`, by its default
+    /// expression, for the names of the procedures in that expression. The
+    /// module's nominal declarations are read the first time a name is
+    /// needed, and each name is interned the first time it is needed.
+    const DefaultFieldNames = struct {
+        fields: std.AutoHashMapUnmanaged(CIR.Expr.Idx, Field) = .empty,
+        read: bool = false,
+
+        const Field = struct {
+            type_name: Ident.Idx,
+            field_name: Ident.Idx,
+            interned: ?canonical.ExportNameId = null,
+        };
+
+        fn deinit(self: *DefaultFieldNames, allocator: Allocator) void {
+            self.fields.deinit(allocator);
+        }
+
+        fn name(
+            self: *DefaultFieldNames,
+            builder: *const NestedProcSiteBuilder,
+            names: *canonical.CanonicalNameStore,
+            default: CIR.Expr.Idx,
+        ) Allocator.Error!canonical.ExportNameId {
+            const env = builder.bodies.env;
+            if (!self.read) {
+                self.read = true;
+                for ([_]CIR.Statement.Span{ env.type_decls, env.forward_type_decls }) |span| {
+                    for (env.store.sliceStatements(span)) |statement| {
+                        const fields = can.default_omissions.backingRecordFields(env, statement) orelse continue;
+                        const header = env.store.getTypeHeader(env.store.getStatement(statement).s_nominal_decl.header);
+                        for (env.store.sliceAnnoRecordFields(fields)) |field_id| {
+                            const field = env.store.getAnnoRecordField(field_id);
+                            const expr = field.default_value orelse continue;
+                            try self.fields.put(builder.allocator, expr, .{ .type_name = header.relative_name, .field_name = field.name });
+                        }
+                    }
+                }
+            }
+            const field = self.fields.getPtr(default) orelse
+                checkedArtifactInvariant("a defaulted field's expression belonged to no nominal declaration's field", .{});
+            if (field.interned) |interned| return interned;
+            var text = std.ArrayList(u8).empty;
+            defer text.deinit(builder.allocator);
+            try text.print(builder.allocator, "{s}.{s}", .{ env.common.idents.getText(field.type_name), env.common.idents.getText(field.field_name) });
+            field.interned = try names.internExportName(text.items);
+            return field.interned.?;
+        }
+    };
 
     fn binderText(self: *const NestedProcSiteBuilder, binder: CIR.Pattern.Idx) []const u8 {
         const pattern = self.bodies.env.store.getPattern(binder);

@@ -14662,10 +14662,10 @@ const Builder = struct {
         } });
         const symbol = self.symbols.fresh();
         const site = source_ctx.view.nested_proc_sites.sites.items()[@backingInt(nested.site)];
-        std.debug.assert(switch (site.owner) {
+        if (!switch (site.owner) {
             .template => |owner| nested.default_root == null and names.procedureTemplateRefEql(owner, nested.owner),
             .default_root => nested.default_root != null,
-        });
+        }) Common.invariant("a nested procedure's checked site belonged to another owner");
         try self.registerDraftProcDebugName(
             source_ctx.draft,
             symbol,
