@@ -1,8 +1,10 @@
 //! Regression tests for https://github.com/roc-lang/roc/issues/13676.
 //!
-//! A top-level tuple that pairs a polymorphic top-level constant with an
-//! undefined name reports `Name Not In Scope` for the undefined name, and the
-//! program still lowers through boxy lowering to a checked crash.
+//! A top-level value that pairs a polymorphic top-level constant with an
+//! undefined name always crashes, so it binds nothing and its right-hand side
+//! is evaluated once by a valueless-binding root. Each program reports
+//! `Name Not In Scope` once and lowers through boxy lowering, which reads the
+//! constant's instance at that root's closed type.
 
 const harness = @import("lower_to_lir_harness.zig");
 
