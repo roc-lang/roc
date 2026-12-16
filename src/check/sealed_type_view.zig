@@ -1244,3 +1244,11 @@ test "sealed type view renders published types: a row variable ending both a rec
         \\f = |_| ""
     , &.{"Type Mismatch"});
 }
+
+test "sealed type view publishes a nominal whose backing applies a number type to arguments" {
+    // Number types take no type arguments. Checking rejects the application,
+    // and publication accepts the rejected declaration.
+    try expectViewRendersPublishedTypesAfterErrors(
+        \\Foo := [Val(I64(U8))]
+    , &.{"Too Many Args"});
+}
