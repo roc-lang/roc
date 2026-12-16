@@ -1588,6 +1588,7 @@ pub fn parseCheckModule(
         auto_imported_types,
         builtin_ctx,
     );
+    errdefer checker.deinit();
     checker.fixupTypeWriter();
     for (executable_roots) |root| {
         const root_def_idx = czer.explicitRootDefByName(root.name) orelse base.invariant("eval helper invariant violated: explicit executable root `{s}` was not found", .{root.name});
@@ -1599,7 +1600,6 @@ pub fn parseCheckModule(
             },
         }
     }
-    errdefer checker.deinit();
     var check_timer = try StageTimer.start();
     try checker.checkFile();
     const check_elapsed = check_timer.read();
@@ -3293,11 +3293,6 @@ pub fn lirInterpreterTranscript(allocator: Allocator, lowered: *const LoweredPro
     defer allocator.free(arg_layouts);
 
     var outcome: InterpreterOutcome = undefined;
-    var outcome_owned = true;
-    errdefer if (outcome_owned) switch (outcome) {
-        .output => |bytes| allocator.free(bytes),
-        .aborted => |aborted| if (aborted.message) |msg| allocator.free(msg),
-    };
     if (interp.eval(.{ .proc_id = lowered.mainProc(), .arg_layouts = arg_layouts })) |result| {
         const ret_layout = lowered.view.store.getProcSpecImmediate(lowered.mainProc()).ret_layout;
         outcome = .{ .output = try InspectedRun.copyReturnedRocStr(
@@ -3321,6 +3316,11 @@ pub fn lirInterpreterTranscript(allocator: Allocator, lowered: *const LoweredPro
         },
         error.UnsupportedHostedFunction, error.InvalidHostedFunctionSignature => base.invariant("eval helper invariant violated: interpreter transcript evaluation reported {s}", .{@errorName(err)}),
     }
+    var outcome_owned = true;
+    errdefer if (outcome_owned) switch (outcome) {
+        .output => |bytes| allocator.free(bytes),
+        .aborted => |aborted| if (aborted.message) |msg| allocator.free(msg),
+    };
 
     var dbg_list = std.ArrayList([]u8).empty;
     errdefer {
