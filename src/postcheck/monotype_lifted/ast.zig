@@ -2846,10 +2846,10 @@ pub const BindingGroups = struct {
     /// Per function, alongside `first_order`: whether no tag row occurs in
     /// any of those types either.
     row_free: std.DynamicBitSetUnmanaged = .{},
-    /// Per function whose own types hold a tag row and no function type:
-    /// each distinct such type that holds a tag row, once. Function `f`'s are
-    /// `row_types[row_type_starts[f]..row_type_starts[f + 1]]`; every other
-    /// function's span is empty.
+    /// Per function with a Roc body whose own types hold no function type:
+    /// each distinct one of those types that holds a tag row, once.
+    /// Function `f`'s are `row_types[row_type_starts[f]..row_type_starts[f + 1]]`;
+    /// every other function's span is empty.
     row_types: []Type.TypeId = &.{},
     row_type_starts: []u32 = &.{},
 
