@@ -1904,7 +1904,7 @@ pub const MonoLlvmCodeGen = struct {
 
         var attrs: LlvmBuilder.FunctionAttributes.Wip = .{};
         defer attrs.deinit(builder);
-        try self.addGeneratedFunctionStackProbeAttrs(&attrs);
+        try self.addGeneratedFunctionAttrs(&attrs);
         try attrs.addFnAttr(.cold, builder);
         try attrs.addFnAttr(.@"noinline", builder);
         // The helper ends in `emitCrashTerminator`, so it never returns; saying
@@ -1981,7 +1981,7 @@ pub const MonoLlvmCodeGen = struct {
         }
         var attrs_wip: LlvmBuilder.FunctionAttributes.Wip = .{};
         defer attrs_wip.deinit(builder);
-        try self.addGeneratedFunctionStackProbeAttrs(&attrs_wip);
+        try self.addGeneratedFunctionAttrs(&attrs_wip);
         try self.addInliningAttrs(&attrs_wip, proc_id);
         // The erased ABI's unused host pointer and the argument pack are
         // distinct objects. The return slot can point into a reused allocation.
@@ -2317,6 +2317,10 @@ pub const MonoLlvmCodeGen = struct {
                 const function = builder.addFunction(fn_ty, name, .default) catch return error.OutOfMemory;
                 function.setLinkage(.internal, builder);
                 function.setCallConv(self.fastCallConv(proc), builder);
+                var attrs: LlvmBuilder.FunctionAttributes.Wip = .{};
+                defer attrs.deinit(builder);
+                try self.addUnwindTableAttr(&attrs);
+                function.setAttributes(attrs.finish(builder) catch return error.OutOfMemory, builder);
                 self.tail_drivers.append(self.allocator, .{ .group = proc.tail_group.get().?, .ret_layout = proc.ret_layout, .function = function }) catch return error.OutOfMemory;
                 break :blk &self.tail_drivers.items[self.tail_drivers.items.len - 1];
             };
@@ -2648,7 +2652,7 @@ pub const MonoLlvmCodeGen = struct {
         const func = builder.addFunction(fn_ty, try self.fastProcFunctionName(builder, proc_id, proc), .default) catch return error.OutOfMemory;
         func.setLinkage(if (proc.linked or proc.exported) .external else .internal, builder);
         func.setCallConv(self.fastCallConv(proc), builder);
-        try self.addGeneratedFunctionStackProbeAttrs(&attrs_wip);
+        try self.addGeneratedFunctionAttrs(&attrs_wip);
         try self.addInliningAttrs(&attrs_wip, proc_id);
         if (self.enable_default_platform_runtime) {
             try attrs_wip.addFnAttr(.{ .string = .{
@@ -2815,11 +2819,35 @@ pub const MonoLlvmCodeGen = struct {
         try self.finishCurrentWipFunction();
     }
 
-    fn addGeneratedFunctionStackProbeAttrs(
+    /// Every function this backend defines carries an asynchronous unwind
+    /// table on native targets, so debuggers, crash reporters and sampling
+    /// profilers can unwind through Roc code from any instruction, including
+    /// from inside a prologue or epilogue. Without it, LLVM leaves out the
+    /// unwind entry of any function it proves cannot unwind, such as a
+    /// reference-counting helper that only calls builtins. The attribute adds
+    /// unwind metadata and asks for no instructions, but having an unwind entry
+    /// constrains two LLVM choices: on Apple x86-64, a function without a frame
+    /// pointer stores outgoing stack arguments instead of pushing them, and the
+    /// machine outliner (which runs when optimizing for size) outlines
+    /// different instruction sequences from it.
+    /// WebAssembly has no native stack to unwind.
+    fn addUnwindTableAttr(
         self: *MonoLlvmCodeGen,
         attrs: *LlvmBuilder.FunctionAttributes.Wip,
     ) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
+        if (self.target.cpu.arch.isWasm()) return;
+        try attrs.addFnAttr(.{ .uwtable = .async }, builder);
+    }
+
+    /// The unwind table and stack probe attributes of a function this backend
+    /// defines from LIR.
+    fn addGeneratedFunctionAttrs(
+        self: *MonoLlvmCodeGen,
+        attrs: *LlvmBuilder.FunctionAttributes.Wip,
+    ) Error!void {
+        const builder = self.builder orelse return error.CompilationFailed;
+        try self.addUnwindTableAttr(attrs);
         if (self.target.cpu.arch != .x86_64 and self.target.cpu.arch != .aarch64) return;
 
         if (self.target.os.tag != .windows) {
@@ -3375,7 +3403,7 @@ pub const MonoLlvmCodeGen = struct {
         const wrapper_name = try self.exportedFunctionName(builder, symbol_name);
         const wrapper = builder.addFunction(wrapper_ty, wrapper_name, .default) catch return error.OutOfMemory;
         wrapper.setLinkage(.external, builder);
-        try self.addGeneratedFunctionStackProbeAttrs(&attrs_wip);
+        try self.addGeneratedFunctionAttrs(&attrs_wip);
         wrapper.setAttributes(attrs_wip.finish(builder) catch return error.OutOfMemory, builder);
         self.configureExportCallConv(wrapper, builder);
 
@@ -3483,7 +3511,7 @@ pub const MonoLlvmCodeGen = struct {
         wrapper.setLinkage(.external, builder);
         var attrs_wip: LlvmBuilder.FunctionAttributes.Wip = .{};
         defer attrs_wip.deinit(builder);
-        try self.addGeneratedFunctionStackProbeAttrs(&attrs_wip);
+        try self.addGeneratedFunctionAttrs(&attrs_wip);
         wrapper.setAttributes(attrs_wip.finish(builder) catch return error.OutOfMemory, builder);
         self.configureExportCallConv(wrapper, builder);
 
@@ -14080,7 +14108,7 @@ pub const MonoLlvmCodeGen = struct {
         }
         var attrs: LlvmBuilder.FunctionAttributes.Wip = .{};
         defer attrs.deinit(builder);
-        try self.addGeneratedFunctionStackProbeAttrs(&attrs);
+        try self.addGeneratedFunctionAttrs(&attrs);
         switch (helper_key.op) {
             .incref => {},
             .decref, .free, .host_drop, .decref_queued => {
@@ -16146,6 +16174,7 @@ pub const MonoLlvmCodeGen = struct {
         {
             var attrs_wip: LlvmBuilder.FunctionAttributes.Wip = .{};
             defer attrs_wip.deinit(builder);
+            try self.addUnwindTableAttr(&attrs_wip);
             try attrs_wip.addFnAttr(.@"noinline", builder);
             try attrs_wip.addFnAttr(.cold, builder);
             func.setAttributes(attrs_wip.finish(builder) catch return error.OutOfMemory, builder);

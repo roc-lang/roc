@@ -47,6 +47,15 @@ pub const loop_break_release_test = TestSpec{
     .description = "Regression test: a stream left with break is released at the loop exit (issue #12266)",
 };
 
+/// The host walks the stack from a hosted call with call frame information
+/// alone, through the Roc frames that made the call, back to its own call
+/// into Roc: every function the backends emit has an unwind entry.
+pub const unwind_through_roc_test = TestSpec{
+    .roc_file = "test/fx/unwind_through_roc.roc",
+    .io_spec = "1>unwound through Roc to the host",
+    .description = "Call frame information covers every Roc frame between the host's call into Roc and a hosted call",
+};
+
 /// A value one successor of a branch never reads is released where that
 /// successor begins: an `if` arm, the exit of a `for` over a list, and the
 /// exit of a `while` whose body held the last use.
