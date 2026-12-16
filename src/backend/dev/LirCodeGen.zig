@@ -1019,6 +1019,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             ends_block: bool = false,
             /// The stack plan position of the statement being emitted.
             position: u32 = 0,
+            /// The statement being emitted has branched or looped internally,
+            /// so a write emitted from here on runs on only some of its paths.
+            branched: bool = false,
 
             const StmtFacts = struct {
                 position: u32,
@@ -3092,14 +3095,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             // test src_reg, src_reg (sets SF if high bit is 1)
                             try self.codegen.emit.testRegReg(.w64, src_reg, src_reg);
                             // JS .large
-                            const large_patch = try self.codegen.emitCondJump(.sign);
+                            const large_patch = try self.emitCondJump(.sign);
 
                             // Small path: value fits in i64
                             if (is_f32)
                                 try self.codegen.emit.cvtsi2ssRegReg(.w64, freg, src_reg)
                             else
                                 try self.codegen.emit.cvtsi2sdRegReg(.w64, freg, src_reg);
-                            const done_patch = try self.codegen.emitJump();
+                            const done_patch = try self.emitJump();
 
                             // .large:
                             try self.codegen.patchJump(large_patch, self.codegen.currentOffset());
@@ -5803,7 +5806,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
             try self.codegen.emitMoveV128(result, rhs.reg);
             var done_patches: [16]usize = undefined;
-            const default_done = try self.codegen.emitJump();
+            const default_done = try self.emitJump();
             for (0..16) |shift| {
                 try self.codegen.patchJump(case_patches[shift], self.codegen.currentOffset());
                 if (shift == 0) {
@@ -5822,7 +5825,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try self.codegen.emit.simdThreeReg(0x6E000000 | (@as(u32, @intCast(shift)) << 11), result, lhs.reg, rhs.reg);
                     },
                 }
-                done_patches[shift] = try self.codegen.emitJump();
+                done_patches[shift] = try self.emitJump();
             }
             const done = self.codegen.currentOffset();
             try self.codegen.patchJump(default_done, done);
@@ -6673,7 +6676,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitCmpImm(widths.word_width, count, 0);
             const zero_count_patch = try self.emitJumpIfEqual();
             try self.emitCmpImm(widths.word_width, count, kind.laneBits());
-            const out_of_range_patch = try self.codegen.emitCondJump(condCode(.above_or_equal));
+            const out_of_range_patch = try self.emitCondJump(condCode(.above_or_equal));
 
             const wide_kind: builtins.simd.Kind = if (kind == .i16x8) .i32x4 else .i64x2;
             try self.emitSimdWiden(result, vector.reg, kind, false, protected);
@@ -6741,7 +6744,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 },
             }
             self.codegen.freeFloat(high);
-            const normal_done = try self.codegen.emitJump();
+            const normal_done = try self.emitJump();
 
             try self.codegen.patchJump(out_of_range_patch, self.codegen.currentOffset());
             switch (isa) {
@@ -6752,7 +6755,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try self.codegen.emit.simdThreeReg(0x6E201C00, result, result, result);
                 },
             }
-            const range_done = try self.codegen.emitJump();
+            const range_done = try self.emitJump();
 
             try self.codegen.patchJump(zero_count_patch, self.codegen.currentOffset());
             try self.codegen.emitMoveV128(result, vector.reg);
@@ -6928,7 +6931,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitLoadImm(widths.wide64_width, product_high, 0);
             try self.emitLoadImm(widths.word_width, count, 64);
 
-            const loop = self.codegen.currentOffset();
+            const loop = try self.loopHead();
             try self.emitShiftImm(.shr, widths.wide64_width, scratch, product_low, 63);
             try self.emitShiftImm(.shl, widths.wide64_width, product_high, product_high, 1);
             try self.codegen.emitOr(widths.wide64_width, product_high, product_high, scratch);
@@ -8460,7 +8463,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
             try self.emitLoadImm(widths.scalar_width, infinity_reg, @bitCast(infinity_bits));
             try self.emitCmpReg(widths.scalar_width, masked_reg, infinity_reg);
-            const not_nan_patch = try self.codegen.emitCondJump(condCode(.below_or_equal));
+            const not_nan_patch = try self.emitCondJump(condCode(.below_or_equal));
             try self.emitLoadImm(widths.scalar_width, bits_reg, @bitCast(normalized_nan_bits));
             try self.codegen.patchJump(not_nan_patch, self.codegen.currentOffset());
         }
@@ -9230,9 +9233,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         }
 
                         try self.emitCmpImm(widths.scalar_width, sign_check_reg, 0);
-                        const same_sign_patch = try self.codegen.emitCondJump(condCode(.greater_or_equal));
+                        const same_sign_patch = try self.emitCondJump(condCode(.greater_or_equal));
                         try self.codegen.emitAdd(widths.scalar_width, result_reg, result_reg, divisor_reg);
-                        const done_patch = try self.codegen.emitJump();
+                        const done_patch = try self.emitJump();
 
                         const skip_adjust_offset = self.codegen.currentOffset();
                         try self.codegen.patchJump(same_sign_patch, skip_adjust_offset);
@@ -9441,8 +9444,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         }
 
         fn emitCrashOnCond(self: *Self, cond: Condition, message: []const u8) Allocator.Error!void {
-            const crash_patch = try self.codegen.emitCondJump(cond);
-            const done_patch = try self.codegen.emitJump();
+            const crash_patch = try self.emitCondJump(cond);
+            const done_patch = try self.emitJump();
             try self.codegen.patchJump(crash_patch, self.codegen.currentOffset());
             try self.emitRocCrash(message);
             try self.emitTrap();
@@ -9477,7 +9480,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitCmpRegImm64(widths.scalar_width, rhs_reg, -1);
             const rhs_not_neg_one = try self.emitJumpIfNotEqual();
             try self.emitLoadImm(widths.scalar_width, result_reg, 0);
-            const done_patch = try self.codegen.emitJump();
+            const done_patch = try self.emitJump();
             const normal_offset = self.codegen.currentOffset();
             try self.codegen.patchJump(lhs_not_lowest, normal_offset);
             try self.codegen.patchJump(rhs_not_neg_one, normal_offset);
@@ -10610,7 +10613,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
             try self.emitLoadImm(widths.wide64_width, result_low, 0);
             try self.emitLoadImm(widths.wide64_width, result_high, 0);
-            const done_patch = try self.codegen.emitJump();
+            const done_patch = try self.emitJump();
 
             const normal_offset = self.codegen.currentOffset();
             try self.codegen.patchJump(lhs_low_not_zero, normal_offset);
@@ -13015,11 +13018,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 switch (isa) {
                     .aarch64 => {
                         try self.codegen.emit.cmpRegImm12(.w64, len_reg, 0);
-                        break :blk try self.codegen.emitCondJump(.mi);
+                        break :blk try self.emitCondJump(.mi);
                     },
                     .x86_64 => {
                         try self.codegen.emit.testRegReg(.w64, len_reg, len_reg);
-                        break :blk try self.codegen.emitCondJump(.sign);
+                        break :blk try self.emitCondJump(.sign);
                     },
                 }
             };
@@ -13402,7 +13405,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             payload_reg,
                             count_slot,
                         );
-                        try done_patches.append(self.allocator, try self.codegen.emitJump());
+                        try done_patches.append(self.allocator, try self.emitJump());
                         try self.codegen.patchJump(skip_patch, self.codegen.currentOffset());
                     }
 
@@ -13447,7 +13450,16 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
 
             const helper_region_start = self.codegen.currentOffset();
+            // The statement being emitted jumps over the helper's body, so
+            // the jump does not split its paths.
             const skip_jump = try self.codegen.emitJump();
+
+            // The helper is a separate function: the enclosing statement's
+            // residents are not its own to write home or evict.
+            var helper_residency: Residency = .init(self.allocator);
+            defer helper_residency.deinit(self.allocator);
+            std.mem.swap(Residency, &self.residency, &helper_residency);
+            errdefer std.mem.swap(Residency, &self.residency, &helper_residency);
 
             const saved_stack_offset = self.codegen.stack_offset;
             const saved_callee_saved_used = self.codegen.callee_saved_used;
@@ -13599,6 +13611,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.codegen.free_float = saved_free_float;
             self.ret_ptr_slot = saved_ret_ptr_slot;
             self.uses_caller_stack_arg_base = saved_uses_caller_stack_arg_base;
+            std.mem.swap(Residency, &self.residency, &helper_residency);
 
             try self.codegen.patchJump(skip_jump, self.codegen.currentOffset());
             try self.code_regions.append(self.allocator, .{
@@ -14657,7 +14670,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try self.codegen.emit.pcRelAddrSequence(tail_call_target_reg, .IP0, 0, 0, false);
                         try self.pending_proc_addrs.append(self.allocator, .{ .instr_offset = anchor, .target_proc = call.proc });
                     }
-                    try self.tail_exit_patches.append(self.allocator, try self.codegen.emitJump());
+                    try self.tail_exit_patches.append(self.allocator, try self.emitJump());
                 },
                 .x86_64 => {
                     // Restore the callee-saved registers through the shared
@@ -15519,9 +15532,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         ///
         /// RETURNS: The patch location (where the displacement bytes are) for later patching.
         fn emitJumpIfNotEqual(self: *Self) Allocator.Error!usize {
+            try self.beforeInternalControlFlow();
             switch (isa) {
                 .aarch64 => {
-                    return self.codegen.emitCondJump(.ne);
+                    return self.emitCondJump(.ne);
                 },
                 .x86_64 => {
                     // JNE (jump if not equal) with placeholder offset
@@ -15538,7 +15552,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn emitJumpIfEqual(self: *Self) Allocator.Error!usize {
             switch (isa) {
                 .aarch64 => {
-                    return self.codegen.emitCondJump(.eq);
+                    return self.emitCondJump(.eq);
                 },
                 .x86_64 => {
                     // JE (jump if equal) with placeholder offset
@@ -16368,11 +16382,47 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return (self.vector_local_mask & floatRegMask(reg)) != 0;
         }
 
+        /// Emit an unconditional jump to be patched later.
+        fn emitJump(self: *Self) Allocator.Error!usize {
+            try self.beforeInternalControlFlow();
+            return self.codegen.emitJump();
+        }
+
+        /// Emit a conditional jump to be patched later.
+        fn emitCondJump(self: *Self, cond: anytype) Allocator.Error!usize {
+            try self.beforeInternalControlFlow();
+            return self.codegen.emitCondJump(cond);
+        }
+
+        /// The offset of a loop head that a later jump returns to.
+        fn loopHead(self: *Self) Allocator.Error!usize {
+            try self.beforeInternalControlFlow();
+            return self.codegen.currentOffset();
+        }
+
+        /// Write home every resident held in registers before the statement
+        /// being emitted first branches or loops. Every later point of the
+        /// statement then finds each of them at home on every path, so an
+        /// eviction there frees registers without a write that only some
+        /// paths would run. Writes only registers, so flags a pending
+        /// conditional jump tests survive.
+        fn beforeInternalControlFlow(self: *Self) Allocator.Error!void {
+            const r = &self.residency;
+            if (r.branched) return;
+            r.branched = true;
+            for (r.residents.items, 0..) |resident, index| switch (resident.value) {
+                .reg, .pair => try self.storeResidentAt(index),
+                .imm64, .imm128, .home => {},
+            };
+        }
+
         /// Take a callee-saved register for a resident local, if one is free.
         /// Temporaries take caller-saved registers first, so residents use
         /// registers instruction selection rarely needs.
         fn allocResidentReg(self: *Self) ?GeneralReg {
-            const available = self.codegen.callee_saved_available;
+            // A frame-replacing call addresses the caller's stack arguments
+            // through this register, so no resident takes it.
+            const available = self.codegen.callee_saved_available & ~generalRegBit(caller_stack_arg_base_reg);
             if (available == 0) return null;
             const bit: u5 = @intCast(@ctz(available));
             self.codegen.callee_saved_available &= ~(@as(u32, 1) << bit);
@@ -16409,10 +16459,20 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
             r.ends_block = facts.ends_block;
             r.adopting = !facts.ends_block;
+            r.branched = false;
             if (facts.ends_block) {
-                for (r.residents.items, 0..) |resident, index| {
+                var index: usize = 0;
+                while (index < r.residents.items.len) {
+                    const resident = r.residents.items[index];
                     const dead_after = resident.only_range and resident.end <= facts.position + 1;
-                    if (!dead_after) try self.storeResidentAt(index);
+                    if (dead_after or resident.stored) {
+                        index += 1;
+                    } else {
+                        // Writing an immediate may take a temporary, whose
+                        // eviction reorders the residents.
+                        try self.storeResidentAt(index);
+                        index = 0;
+                    }
                 }
             }
         }
@@ -16429,6 +16489,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
             self.residency.ends_block = false;
             self.residency.adopting = false;
+            self.residency.branched = false;
         }
 
         /// Keep `value_loc`, the value of `local`'s only definition, resident
@@ -16462,7 +16523,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 },
                 .general_reg => |reg| switch (width) {
                     .word => blk: {
-                        if (isCalleeSavedGeneral(reg)) break :blk .{ .reg = reg };
+                        if (isCalleeSavedGeneral(reg) and reg != caller_stack_arg_base_reg) break :blk .{ .reg = reg };
                         const home = self.allocResidentReg() orelse return false;
                         try self.emitMovRegReg(widths.wide64_width, home, reg);
                         self.codegen.freeGeneral(reg);
@@ -16559,7 +16620,32 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         /// Write the resident at `index` to its home slot unless it is there.
         fn storeResidentAt(self: *Self, index: usize) Allocator.Error!void {
-            const resident = &self.residency.residents.items[index];
+            const resident = self.residency.residents.items[index];
+            if (resident.stored) return;
+            try self.writeResidentHome(resident);
+            // Writing an immediate may take a temporary, whose eviction
+            // reorders the residents; it never evicts an immediate.
+            const now = self.residency.find(resident.key).?;
+            self.residency.residents.items[now].stored = true;
+        }
+
+        /// The home slot of the resident at `index`, written first if it does
+        /// not hold the value yet. Once the statement being emitted has
+        /// branched, the write runs on only some of its paths, so it serves
+        /// only the reads that follow it there and the resident is not marked
+        /// as stored.
+        fn residentHomeAt(self: *Self, index: usize) Allocator.Error!ValueLocation {
+            const resident = self.residency.residents.items[index];
+            if (self.residency.branched) {
+                try self.writeResidentHome(resident);
+            } else {
+                try self.storeResidentAt(index);
+            }
+            return self.local_locations.get(resident.key).?;
+        }
+
+        /// Write `resident` to its home slot unless it is there.
+        fn writeResidentHome(self: *Self, resident: Residency.Resident) Allocator.Error!void {
             if (resident.stored) return;
             const home = self.local_locations.get(resident.key) orelse base.invariant(
                 "LirCodeGen invariant violated: resident local key {d} has no home slot",
@@ -16576,11 +16662,20 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .imm128 => |imm| try self.copyBytesToStackOffset(offset, .{ .immediate_i128 = imm }, 16),
                 .home => base.invariant("LirCodeGen invariant violated: resident local key {d} was released before being written home", .{resident.key}),
             }
-            self.residency.residents.items[index].stored = true;
         }
 
         fn storeAllResidents(self: *Self) Allocator.Error!void {
-            for (0..self.residency.residents.items.len) |i| try self.storeResidentAt(i);
+            var index: usize = 0;
+            while (index < self.residency.residents.items.len) {
+                if (self.residency.residents.items[index].stored) {
+                    index += 1;
+                } else {
+                    // Writing an immediate may take a temporary, whose
+                    // eviction reorders the residents.
+                    try self.storeResidentAt(index);
+                    index = 0;
+                }
+            }
         }
 
         /// Release the resident at `index` without writing it home.
@@ -16611,8 +16706,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 "LirCodeGen invariant violated: resident location for local key {d} outlived its residency",
                 .{key},
             );
-            try self.storeResidentAt(index);
-            return self.local_locations.get(key).?;
+            return self.residentHomeAt(index);
         }
 
         /// Free registers held by a resident local by writing it home.
@@ -16620,10 +16714,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// that, one it has read stays readable at home until the statement
         /// ends. Every consumer of a `resident` location reads its registers
         /// only after its last temporary allocation, so this never takes a
-        /// register out from under a read. Returns whether it freed any.
+        /// register out from under a read. Once the statement has branched,
+        /// only a resident already at home on every path is chosen, so no
+        /// path reads a home that only another path wrote. Returns whether
+        /// it freed any.
         fn evictResident(self: *Self) Allocator.Error!bool {
+            const branched = self.residency.branched;
             for (self.residency.residents.items, 0..) |resident, i| {
-                if (resident.read_in_stmt) continue;
+                if (resident.read_in_stmt or (branched and !resident.stored)) continue;
                 switch (resident.value) {
                     .reg, .pair => {},
                     .imm64, .imm128, .home => continue,
@@ -16633,6 +16731,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 return true;
             }
             for (self.residency.residents.items, 0..) |resident, i| {
+                if (branched and !resident.stored) continue;
                 switch (resident.value) {
                     .reg, .pair => {},
                     .imm64, .imm128, .home => continue,
@@ -17897,7 +17996,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .x86_64 => {
                     if (dst != a) try self.codegen.emit.movRegReg(width, dst, a);
                     try self.codegen.emit.subRegReg(width, dst, b);
-                    const patch_loc = try self.codegen.emitCondJump(.above_or_equal);
+                    const patch_loc = try self.emitCondJump(.above_or_equal);
                     try self.codegen.emit.xorRegReg(width, dst, dst);
                     try self.codegen.patchJump(patch_loc, self.codegen.currentOffset());
                 },
@@ -18079,7 +18178,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitLoadImm(widths.word_width, dst, dst_offset);
             try self.codegen.emitAdd(widths.word_width, dst, dst, dst_base);
             try self.emitLoadImm(widths.word_width, count, size / target_ptr_size);
-            const loop = self.codegen.currentOffset();
+            const loop = try self.loopHead();
             try self.emitLoad(widths.word_width, temp_reg, src, 0);
             try self.emitStore(widths.word_width, dst, 0, temp_reg);
             try self.emitAddImm(widths.word_width, src, src, target_ptr_size);
@@ -18119,7 +18218,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 try self.emitLoadImm(widths.word_width, dst, offset);
                 try self.codegen.emitAdd(widths.word_width, dst, dst, base_reg);
                 try self.emitLoadImm(widths.word_width, count, size / target_ptr_size);
-                const loop = self.codegen.currentOffset();
+                const loop = try self.loopHead();
                 try self.emitStore(widths.word_width, dst, 0, value);
                 try self.emitAddImm(widths.word_width, dst, dst, target_ptr_size);
                 try self.emitSubImm(widths.word_width, count, count, 1);
@@ -18305,7 +18404,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// The frame offset of a stack-resident local's stable slot.
         fn localSlot(self: *Self, local: LocalId) Allocator.Error!i32 {
             // Consumers that address a local's slot read it from memory.
-            if (self.residency.find(localKey(local))) |index| try self.storeResidentAt(index);
+            if (self.residency.find(localKey(local))) |index| _ = try self.residentHomeAt(index);
             const loc = self.local_locations.get(localKey(local)) orelse base.invariant(
                 "LIR/codegen invariant violated: local {d} has no location",
                 .{@backingInt(local)},
@@ -18494,12 +18593,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// nominal, which shares its backing's layout (`compiled.backing`).
         /// `kind` is scratch.
         fn emitDescBacking(self: *Self, desc: GeneralReg, kind: GeneralReg) Allocator.Error!void {
-            const loop = self.codegen.currentOffset();
+            const loop = try self.loopHead();
             try self.emitLoadW8(kind, desc, desc_kind_offset);
             try self.emitCmpImm(widths.word_width, kind, @backingInt(boxy_runtime.Kind.nominal));
-            const exit = try self.codegen.emitCondJump(condCode(.not_equal));
+            const exit = try self.emitCondJump(condCode(.not_equal));
             try self.emitLoad(widths.word_width, desc, desc, desc_child_offset);
-            try self.codegen.patchJump(try self.codegen.emitJump(), loop);
+            try self.codegen.patchJump(try self.emitJump(), loop);
             try self.codegen.patchJump(exit, self.codegen.currentOffset());
         }
 
@@ -18513,49 +18612,49 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn emitSizedCopy(self: *Self, size: GeneralReg, src: GeneralReg, dst: GeneralReg, scratch: GeneralReg, other: *std.ArrayList(usize), done: *std.ArrayList(usize)) Allocator.Error!void {
             const value = size;
             try self.emitCmpImm(widths.word_width, size, 8);
-            const to_8 = try self.codegen.emitCondJump(condCode(.equal));
-            const to_16 = try self.codegen.emitCondJump(condCode(.above));
+            const to_8 = try self.emitCondJump(condCode(.equal));
+            const to_16 = try self.emitCondJump(condCode(.above));
             try self.emitCmpImm(widths.word_width, size, 4);
-            const to_4 = try self.codegen.emitCondJump(condCode(.equal));
-            try other.append(self.allocator, try self.codegen.emitCondJump(condCode(.above)));
+            const to_4 = try self.emitCondJump(condCode(.equal));
+            try other.append(self.allocator, try self.emitCondJump(condCode(.above)));
             try self.emitCmpImm(widths.word_width, size, 2);
-            const to_2 = try self.codegen.emitCondJump(condCode(.equal));
-            try other.append(self.allocator, try self.codegen.emitCondJump(condCode(.above)));
+            const to_2 = try self.emitCondJump(condCode(.equal));
+            try other.append(self.allocator, try self.emitCondJump(condCode(.above)));
             try self.emitCmpImm(widths.word_width, size, 0);
-            try done.append(self.allocator, try self.codegen.emitCondJump(condCode(.equal)));
+            try done.append(self.allocator, try self.emitCondJump(condCode(.equal)));
             try self.emitLoadW8(value, src, 0);
             try self.emitStoreW8(dst, 0, value);
-            try done.append(self.allocator, try self.codegen.emitJump());
+            try done.append(self.allocator, try self.emitJump());
             try self.codegen.patchJump(to_2, self.codegen.currentOffset());
             try self.emitLoadW16(value, src, 0);
             try self.emitStoreW16(dst, 0, value);
-            try done.append(self.allocator, try self.codegen.emitJump());
+            try done.append(self.allocator, try self.emitJump());
             try self.codegen.patchJump(to_4, self.codegen.currentOffset());
             try self.emitLoad(.w32, value, src, 0);
             try self.emitStore(.w32, dst, 0, value);
-            try done.append(self.allocator, try self.codegen.emitJump());
+            try done.append(self.allocator, try self.emitJump());
             try self.codegen.patchJump(to_8, self.codegen.currentOffset());
             try self.emitLoad(widths.wide64_width, value, src, 0);
             try self.emitStore(widths.wide64_width, dst, 0, value);
-            try done.append(self.allocator, try self.codegen.emitJump());
+            try done.append(self.allocator, try self.emitJump());
             try self.codegen.patchJump(to_16, self.codegen.currentOffset());
             try self.emitCmpImm(widths.word_width, size, 16);
-            const to_24 = try self.codegen.emitCondJump(condCode(.not_equal));
+            const to_24 = try self.emitCondJump(condCode(.not_equal));
             try self.emitLoad(widths.wide64_width, value, src, 0);
             try self.emitLoad(widths.wide64_width, scratch, src, 8);
             try self.emitStore(widths.wide64_width, dst, 0, value);
             try self.emitStore(widths.wide64_width, dst, 8, scratch);
-            try done.append(self.allocator, try self.codegen.emitJump());
+            try done.append(self.allocator, try self.emitJump());
             try self.codegen.patchJump(to_24, self.codegen.currentOffset());
             try self.emitCmpImm(widths.word_width, size, 24);
-            try other.append(self.allocator, try self.codegen.emitCondJump(condCode(.not_equal)));
+            try other.append(self.allocator, try self.emitCondJump(condCode(.not_equal)));
             try self.emitLoad(widths.wide64_width, value, src, 0);
             try self.emitLoad(widths.wide64_width, scratch, src, 8);
             try self.emitLoad(widths.wide64_width, src, src, 16);
             try self.emitStore(widths.wide64_width, dst, 0, value);
             try self.emitStore(widths.wide64_width, dst, 8, scratch);
             try self.emitStore(widths.wide64_width, dst, 16, src);
-            try done.append(self.allocator, try self.codegen.emitJump());
+            try done.append(self.allocator, try self.emitJump());
         }
 
         /// Copy a value's bytes from `src` into `dst` through `desc`
@@ -18600,14 +18699,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 try self.emitLoad(widths.word_width, size, frame_ptr, try self.localSlot(item.elem_desc));
                 try self.emitLoad(.w32, size, size, desc_size_offset);
                 try self.emitCmpImm(widths.word_width, size, 0);
-                zero_sized = try self.codegen.emitCondJump(condCode(.equal));
+                zero_sized = try self.emitCondJump(condCode(.equal));
                 try self.emitBytesAddress(item.list, address);
                 try self.emitLoad(widths.word_width, address, address, list_bytes_offset);
                 try self.emitLoad(widths.wide64_width, index, frame_ptr, try self.localSlot(item.index));
                 try self.codegen.emitMul(widths.word_width, index, index, size);
                 try self.codegen.emitAdd(widths.word_width, address, address, index);
             }
-            const done = try self.codegen.emitJump();
+            const done = try self.emitJump();
             try self.codegen.patchJump(zero_sized, self.codegen.currentOffset());
             {
                 var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
@@ -18641,11 +18740,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 try self.emitLoad(widths.word_width, size, frame_ptr, try self.localSlot(elem_desc));
                 try self.emitLoad(.w32, size, size, desc_size_offset);
                 try self.emitCmpImm(widths.word_width, size, 0);
-                try done.append(self.allocator, try self.codegen.emitCondJump(condCode(.equal)));
+                try done.append(self.allocator, try self.emitCondJump(condCode(.equal)));
                 try self.emitBytesAddress(list, from);
                 try self.emitLoad(widths.word_width, from, from, list_bytes_offset);
                 try self.emitCmpImm(widths.word_width, from, 0);
-                try done.append(self.allocator, try self.codegen.emitCondJump(condCode(.equal)));
+                try done.append(self.allocator, try self.emitCondJump(condCode(.equal)));
                 try self.emitBytesAddress(index, to);
                 try self.emitLoad(widths.wide64_width, to, to, 0);
                 try self.codegen.emitMul(widths.word_width, to, to, size);
@@ -18691,7 +18790,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 try self.emitLoad(widths.word_width, size, frame_ptr, try self.localSlot(elem_desc));
                 try self.emitLoad(.w32, size, size, desc_size_offset);
                 try self.emitCmpImm(widths.word_width, size, 0);
-                zero_sized = try self.codegen.emitCondJump(condCode(.equal));
+                zero_sized = try self.emitCondJump(condCode(.equal));
                 try self.emitBytesAddress(list, to);
                 if (index) |index_local| {
                     try self.emitBytesAddress(index_local, from);
@@ -18722,7 +18821,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitLoad(widths.word_width, bytes, from, list_bytes_offset);
             try self.emitLoad(widths.word_width, len, from, list_len_offset);
             try self.emitLoad(widths.word_width, from, from, list_capacity_offset);
-            const written = try self.codegen.emitJump();
+            const written = try self.emitJump();
             try self.codegen.patchJump(zero_sized, self.codegen.currentOffset());
             try self.emitBytesAddress(list, from);
             try self.emitLoad(widths.word_width, bytes, from, list_bytes_offset);
@@ -18773,12 +18872,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 try self.emitLoad(widths.word_width, temp, entry, field_desc_offset);
                 try self.emitLoadW8(temp, temp, desc_kind_offset);
                 try self.emitCmpImm(widths.word_width, temp, @backingInt(boxy_runtime.Kind.recursive_box));
-                boxed = try self.codegen.emitCondJump(condCode(.equal));
+                boxed = try self.emitCondJump(condCode(.equal));
                 try self.emitLoad(.w32, temp, entry, field_offset_offset);
                 try self.emitBytesAddress(base_local, address);
                 try self.codegen.emitAdd(widths.word_width, address, address, temp);
             }
-            const done = try self.codegen.emitJump();
+            const done = try self.emitJump();
             try self.codegen.patchJump(boxed, self.codegen.currentOffset());
             {
                 var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
@@ -18812,18 +18911,18 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 try self.codegen.emitAdd(widths.word_width, at, at, value);
                 try self.emitLoad(.w32, desc, desc, desc_discriminant_size_offset);
                 try self.emitCmpImm(widths.word_width, desc, 2);
-                const wide = try self.codegen.emitCondJump(condCode(.above));
-                const two = try self.codegen.emitCondJump(condCode(.equal));
+                const wide = try self.emitCondJump(condCode(.above));
+                const two = try self.emitCondJump(condCode(.equal));
                 try self.emitCmpImm(widths.word_width, desc, 1);
-                const one = try self.codegen.emitCondJump(condCode(.equal));
+                const one = try self.emitCondJump(condCode(.equal));
                 try self.codegen.emitLoadImm(value, 0);
-                try done.append(self.allocator, try self.codegen.emitJump());
+                try done.append(self.allocator, try self.emitJump());
                 try self.codegen.patchJump(one, self.codegen.currentOffset());
                 try self.emitLoadW8(value, at, 0);
-                try done.append(self.allocator, try self.codegen.emitJump());
+                try done.append(self.allocator, try self.emitJump());
                 try self.codegen.patchJump(two, self.codegen.currentOffset());
                 try self.emitLoadW16(value, at, 0);
-                try done.append(self.allocator, try self.codegen.emitJump());
+                try done.append(self.allocator, try self.emitJump());
                 try self.codegen.patchJump(wide, self.codegen.currentOffset());
                 try self.emitLoad(.w32, value, at, 0);
             }
@@ -18854,7 +18953,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitLoadImm(widths.word_width, mask, desc_contains_refcounted_mask);
             try self.codegen.emitAnd(widths.word_width, flags, flags, mask);
             try self.emitCmpImm(widths.word_width, flags, 0);
-            return self.codegen.emitCondJump(condCode(.equal));
+            return self.emitCondJump(condCode(.equal));
         }
 
         fn generateDynIncref(self: *Self, local: LocalId, count: u32) Allocator.Error!void {
@@ -18986,14 +19085,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
             // Lower the stack pointer by `total`, touching each page it crosses.
             const page: i32 = @intCast(lir.LIR.stack_probe_page_size);
-            const loop = self.codegen.currentOffset();
+            const loop = try self.loopHead();
             try self.emitCmpImm(widths.word_width, total, page);
-            const tail = try self.codegen.emitCondJump(condCode(.below));
+            const tail = try self.emitCondJump(condCode(.below));
             try self.emitSubStackPtr(@intCast(page));
             try self.emitLoad(widths.word_width, field, stack_ptr, 0);
             try self.emitLoadImm(widths.word_width, field, page);
             try self.codegen.emitSub(widths.word_width, total, total, field);
-            const back = try self.codegen.emitJump();
+            const back = try self.emitJump();
             try self.codegen.patchJump(back, loop);
             try self.codegen.patchJump(tail, self.codegen.currentOffset());
             switch (isa) {
@@ -21965,7 +22064,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         // Every predecessor of a shared statement ends its
                         // block, so nothing is resident here.
                         std.debug.assert(self.residency.residents.items.len == 0);
-                        const patch = try self.codegen.emitJump();
+                        const patch = try self.emitJump();
                         try self.codegen.patchJump(patch, stmt_location);
                         continue;
                     }
@@ -22331,7 +22430,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 try self.spillAllVectorLocals();
                                 try self.generateDynResultReturn(result, r.value);
                                 try self.emitFreeCarry();
-                                const patch = try self.codegen.emitJump();
+                                const patch = try self.emitJump();
                                 try self.early_return_patches.append(self.allocator, patch);
                                 continue;
                             }
@@ -22361,7 +22460,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 try self.emitFreeCarry();
                                 try self.moveToReturnRegisterWithLayout(preserved_return_loc, ret_layout);
                             }
-                            const patch = try self.codegen.emitJump();
+                            const patch = try self.emitJump();
                             try self.early_return_patches.append(self.allocator, patch);
                         },
 
@@ -22504,7 +22603,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 .rc = dec.rc,
                                 .atomicity = dec.atomicity,
                             });
-                            const done_patch = try self.codegen.emitJump();
+                            const done_patch = try self.emitJump();
                             const successor_offset = self.codegen.currentOffset();
                             try self.codegen.patchJump(skip_patch, successor_offset);
                             try self.codegen.patchJump(done_patch, successor_offset);
@@ -22561,7 +22660,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
                 .join_body => |c| {
                     self.current_stmt_id = c.owner;
-                    const skip_join_body_patch = try self.codegen.emitJump();
+                    const skip_join_body_patch = try self.emitJump();
                     const join_location = self.codegen.currentOffset();
                     try work.append(wa, .{ .join_patch = .{
                         .owner = c.owner,
@@ -22600,7 +22699,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .switch_branch_after => |c| {
                     const state = &self.stmt_states.items[c.state].switch_n;
                     self.current_stmt_id = state.owner;
-                    const end_patch = try self.codegen.emitJump();
+                    const end_patch = try self.emitJump();
                     try self.cf_patches.append(self.allocator, end_patch);
                     try self.codegen.patchJump(c.skip_patch, self.codegen.currentOffset());
                     state.index += 1;
@@ -22634,7 +22733,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .switch1_after_branch => |state_index| {
                     const state = &self.stmt_states.items[state_index].switch1;
                     self.current_stmt_id = state.owner;
-                    state.end_patch = try self.codegen.emitJump();
+                    state.end_patch = try self.emitJump();
                     try self.codegen.patchJump(state.else_patch, self.codegen.currentOffset());
                     self.restoreStmtEnv(&state.switch_env);
                     try work.append(wa, .{ .switch1_end = state_index });
@@ -22652,7 +22751,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .str_match_after_match => |state_index| {
                     const state = &self.stmt_states.items[state_index].str_match;
                     self.current_stmt_id = state.owner;
-                    state.end_patch = try self.codegen.emitJump();
+                    state.end_patch = try self.emitJump();
                     const miss_offset = self.codegen.currentOffset();
                     for (self.cf_patches.items[state.miss_patches..]) |patch| {
                         try self.codegen.patchJump(patch, miss_offset);
@@ -22690,7 +22789,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .str_match_set_after_arm => |state_index| {
                     const state = &self.stmt_states.items[state_index].str_match_set;
                     self.current_stmt_id = state.owner;
-                    const end_patch = try self.codegen.emitJump();
+                    const end_patch = try self.emitJump();
                     const next_arm_offset = self.codegen.currentOffset();
                     const miss_patches = state.end_patches + state.index;
                     for (self.cf_patches.items[miss_patches..]) |patch| {
@@ -22869,7 +22968,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try self.emitMovRegReg(widths.word_width, cursor_reg, ret_reg_0);
                     for (live, 0..) |reg, i| try self.emitLoad(widths.word_width, reg, frame_ptr, spill + @as(i32, @intCast(i * target_ptr_size)));
                     try self.emitCmpReg(widths.word_width, cursor_reg, source.len);
-                    try miss_patches.append(self.allocator, try self.codegen.emitCondJump(condCode(.equal)));
+                    try miss_patches.append(self.allocator, try self.emitCondJump(condCode(.equal)));
                 } else try self.emitFindDelimiter(source.bytes, source.len, cursor_reg, delimiter, miss_patches);
 
                 if (capture_offsets[step_i]) |capture_offset| {
@@ -22884,7 +22983,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             switch (str_match.end) {
                 .exact => {
                     try self.emitCmpReg(widths.word_width, cursor_reg, source.len);
-                    try miss_patches.append(self.allocator, try self.codegen.emitCondJump(condCode(.not_equal)));
+                    try miss_patches.append(self.allocator, try self.emitCondJump(condCode(.not_equal)));
                 },
                 .tail => {},
             }
@@ -22913,7 +23012,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitLoadImm(widths.word_width, tmp_reg, str_small_bit);
             try self.codegen.emitAnd(widths.word_width, tmp_reg, tmp_reg, len_reg);
             try self.emitCmpImm(widths.word_width, tmp_reg, 0);
-            const small_patch = try self.codegen.emitCondJump(condCode(.not_equal));
+            const small_patch = try self.emitCondJump(condCode(.not_equal));
 
             try self.emitLoad(widths.word_width, bytes_reg, frame_ptr, source_offset + str_bytes_offset);
             try self.emitLoadImm(widths.word_width, source_is_small_reg, 0);
@@ -22921,16 +23020,16 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitLoadImm(widths.word_width, tmp_reg, seamless_slice_tag);
             try self.codegen.emitAnd(widths.word_width, tmp_reg, tmp_reg, source_alloc_reg);
             try self.emitCmpImm(widths.word_width, tmp_reg, 0);
-            const already_slice_patch = try self.codegen.emitCondJump(condCode(.not_equal));
+            const already_slice_patch = try self.emitCondJump(condCode(.not_equal));
             try self.emitMovRegReg(widths.word_width, source_alloc_reg, bytes_reg);
             try self.emitLoadImm(widths.word_width, tmp_reg, seamless_slice_tag);
             try self.codegen.emitOr(widths.word_width, source_alloc_reg, source_alloc_reg, tmp_reg);
-            const alloc_done_patch = try self.codegen.emitJump();
+            const alloc_done_patch = try self.emitJump();
             const already_slice_offset = self.codegen.currentOffset();
             try self.codegen.patchJump(already_slice_patch, already_slice_offset);
             const alloc_done_offset = self.codegen.currentOffset();
             try self.codegen.patchJump(alloc_done_patch, alloc_done_offset);
-            const shape_done_patch = try self.codegen.emitJump();
+            const shape_done_patch = try self.emitJump();
 
             const small_offset = self.codegen.currentOffset();
             try self.codegen.patchJump(small_patch, small_offset);
@@ -22960,12 +23059,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
             try self.emitLoadImm(widths.word_width, needed_reg, @bitCast(@as(u64, @intCast(needed))));
             try self.emitCmpReg(widths.word_width, len_reg, needed_reg);
-            try miss_patches.append(self.allocator, try self.codegen.emitCondJump(condCode(.below)));
+            try miss_patches.append(self.allocator, try self.emitCondJump(condCode(.below)));
 
             try self.emitMovRegReg(widths.word_width, limit_reg, len_reg);
             try self.codegen.emitSub(widths.word_width, limit_reg, limit_reg, needed_reg);
             try self.emitCmpReg(widths.word_width, cursor_reg, limit_reg);
-            try miss_patches.append(self.allocator, try self.codegen.emitCondJump(condCode(.above)));
+            try miss_patches.append(self.allocator, try self.emitCondJump(condCode(.above)));
         }
 
         fn emitFindDelimiter(
@@ -22988,15 +23087,15 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
                 try self.emitLoadImm(widths.word_width, needed_reg, @bitCast(@as(u64, @intCast(delimiter.len))));
                 try self.emitCmpReg(widths.word_width, len_reg, needed_reg);
-                try miss_patches.append(self.allocator, try self.codegen.emitCondJump(condCode(.below)));
+                try miss_patches.append(self.allocator, try self.emitCondJump(condCode(.below)));
 
                 try self.emitMovRegReg(widths.word_width, limit_reg, len_reg);
                 try self.codegen.emitSub(widths.word_width, limit_reg, limit_reg, needed_reg);
             }
 
-            const loop_start = self.codegen.currentOffset();
+            const loop_start = try self.loopHead();
             try self.emitCmpReg(widths.word_width, cursor_reg, limit_reg);
-            try miss_patches.append(self.allocator, try self.codegen.emitCondJump(condCode(.above)));
+            try miss_patches.append(self.allocator, try self.emitCondJump(condCode(.above)));
 
             try self.emitMovRegReg(widths.word_width, candidate_reg, bytes_reg);
             try self.codegen.emitAdd(widths.word_width, candidate_reg, candidate_reg, cursor_reg);
@@ -23007,20 +23106,20 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
                 try self.emitLoadW8(loaded_reg, candidate_reg, 0);
                 try self.emitCmpImm(widths.word_width, loaded_reg, delimiter[0]);
-                break :blk try self.codegen.emitCondJump(condCode(.not_equal));
+                break :blk try self.emitCondJump(condCode(.not_equal));
             };
 
             var partial_mismatches: std.ArrayList(usize) = .empty;
             defer partial_mismatches.deinit(self.allocator);
             if (delimiter.len > 1) try self.emitCompareLiteralAtPtr(candidate_reg, delimiter, &partial_mismatches);
 
-            const found_patch = try self.codegen.emitJump();
+            const found_patch = try self.emitJump();
 
             const retry_offset = self.codegen.currentOffset();
             try self.codegen.patchJump(retry_patch, retry_offset);
             for (partial_mismatches.items) |patch| try self.codegen.patchJump(patch, retry_offset);
             try self.emitAddUsizeImm(cursor_reg, cursor_reg, 1);
-            const back_patch = try self.codegen.emitJump();
+            const back_patch = try self.emitJump();
             try self.codegen.patchJump(back_patch, loop_start);
 
             const found_offset = self.codegen.currentOffset();
@@ -23067,7 +23166,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 }
                 try self.emitLoadImm(widths.word_width, expected_reg, @bitCast(expected));
                 try self.emitCmpReg(widths.word_width, loaded_reg, expected_reg);
-                try mismatch_patches.append(self.allocator, try self.codegen.emitCondJump(condCode(.not_equal)));
+                try mismatch_patches.append(self.allocator, try self.emitCondJump(condCode(.not_equal)));
 
                 offset += chunk_len;
             }
@@ -23089,10 +23188,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.codegen.emitSub(widths.word_width, capture_len_reg, capture_len_reg, start_reg);
 
             try self.emitCmpImm(widths.word_width, source_is_small_reg, 0);
-            const heap_patch = try self.codegen.emitCondJump(condCode(.equal));
+            const heap_patch = try self.emitCondJump(condCode(.equal));
 
             try self.emitStoreSmallStrCapture(dest_offset, source_bytes_reg, start_reg, capture_len_reg);
-            const done_patch = try self.codegen.emitJump();
+            const done_patch = try self.emitJump();
 
             const heap_offset = self.codegen.currentOffset();
             try self.codegen.patchJump(heap_patch, heap_offset);
@@ -23122,15 +23221,15 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitLeaStack(dst_cur_reg, dest_offset);
             try self.emitMovRegReg(widths.word_width, remaining_reg, capture_len_reg);
 
-            const loop_start = self.codegen.currentOffset();
+            const loop_start = try self.loopHead();
             try self.emitCmpImm(widths.word_width, remaining_reg, 0);
-            const done_patch = try self.codegen.emitCondJump(condCode(.equal));
+            const done_patch = try self.emitCondJump(condCode(.equal));
             try self.emitLoadW8(byte_reg, src_cur_reg, 0);
             try self.emitStoreW8(dst_cur_reg, 0, byte_reg);
             try self.emitAddUsizeImm(src_cur_reg, src_cur_reg, 1);
             try self.emitAddUsizeImm(dst_cur_reg, dst_cur_reg, 1);
             try self.emitSubImm(widths.word_width, remaining_reg, remaining_reg, 1);
-            const back_patch = try self.codegen.emitJump();
+            const back_patch = try self.emitJump();
             try self.codegen.patchJump(back_patch, loop_start);
 
             const done_offset = self.codegen.currentOffset();
@@ -24325,9 +24424,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// Emit a jump placeholder (will be patched later).
         /// Returns the patch location for use with patchJump.
         fn emitJumpPlaceholder(self: *Self) Allocator.Error!usize {
+            try self.beforeInternalControlFlow();
             switch (isa) {
                 .aarch64 => {
-                    return try self.codegen.emitJump();
+                    return try self.emitJump();
                 },
                 .x86_64 => {
                     const patch_loc = self.codegen.currentOffset() + 1; // after E9 opcode
