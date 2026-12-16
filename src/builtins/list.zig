@@ -1943,13 +1943,18 @@ pub fn listConcat(
     // Returning a shared allocation here would let ARC treat it as freshly
     // owned and hand a later op a static in-place path into memory someone else
     // is reading.
+    //
+    // An empty list_a whose own allocation can hold list_b's elements is not
+    // dropped: it is the receiver of `List.with_capacity(n).concat(xs)`, and
+    // the result keeps the capacity it reserved. The general path below
+    // copies list_b into that allocation.
     if (list_a.isEmpty()) {
         if (list_b.isEmpty()) {
             // Both are empty, return list_a and clean up list_b
             list_b.decref(alignment, element_width, elements_refcounted, dec_context, dec, roc_ops);
             return list_a.makeUnique(alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops);
-        } else {
-            // list_a is empty, list_b has elements - return list_b
+        } else if (list_a.getCapacity() < list_b.len() or !list_a.canReuseAllocation(update_mode_a, roc_ops)) {
+            // list_a has no reusable room for list_b's elements - return list_b
             // list_a might still need decref if it has capacity
             list_a.decref(alignment, element_width, elements_refcounted, dec_context, dec, roc_ops);
             return list_b.makeUnique(alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops);
@@ -1981,6 +1986,9 @@ pub fn listConcat(
 
     const total_length: usize = list_a.len() + list_b.len();
 
+    // Past the checks above, list_b is non-empty and list_a either is
+    // non-empty or has an allocation with room for list_b's elements, so
+    // every list read below has non-null bytes.
     if (use_a_path) {
         var resized_list_a = list_a.reallocate(
             alignment,
@@ -1996,8 +2004,8 @@ pub fn listConcat(
         );
         resized_list_a.length = total_length;
 
-        const source_a = resized_list_a.bytes orelse unreachable; // both lists are non-empty past the isEmpty checks above, and non-empty lists have non-null bytes
-        const source_b = list_b.bytes orelse unreachable; // both lists are non-empty past the isEmpty checks above, and non-empty lists have non-null bytes
+        const source_a = resized_list_a.bytes orelse unreachable; // see the note above `use_a_path`
+        const source_b = list_b.bytes orelse unreachable; // see the note above `use_a_path`
 
         // Use @memmove instead of @memcpy to handle potential aliasing
         const dest_slice = source_a[(list_a.len() * element_width)..(total_length * element_width)];
@@ -2022,8 +2030,8 @@ pub fn listConcat(
         );
         resized_list_b.length = total_length;
 
-        const source_a = list_a.bytes orelse unreachable; // both lists are non-empty past the isEmpty checks above, and non-empty lists have non-null bytes
-        const source_b = resized_list_b.bytes orelse unreachable; // both lists are non-empty past the isEmpty checks above, and non-empty lists have non-null bytes
+        const source_a = list_a.bytes orelse unreachable; // see the note above `use_a_path`
+        const source_b = resized_list_b.bytes orelse unreachable; // see the note above `use_a_path`
 
         // This is a bit special, we need to first copy the elements of list_b to the end,
         // then copy the elements of list_a to the beginning.
@@ -2049,9 +2057,9 @@ pub fn listConcat(
         total_length;
     const output = RocList.allocateWithCapacity(alignment, total_length, output_capacity, element_width, elements_refcounted, roc_ops);
 
-    const target = output.bytes orelse unreachable; // total_length is nonzero because both lists are non-empty past the isEmpty checks above
-    const source_a = list_a.bytes orelse unreachable; // both lists are non-empty past the isEmpty checks above, and non-empty lists have non-null bytes
-    const source_b = list_b.bytes orelse unreachable; // both lists are non-empty past the isEmpty checks above, and non-empty lists have non-null bytes
+    const target = output.bytes orelse unreachable; // total_length is nonzero because list_b is non-empty past the isEmpty checks above
+    const source_a = list_a.bytes orelse unreachable; // see the note above `use_a_path`
+    const source_b = list_b.bytes orelse unreachable; // see the note above `use_a_path`
 
     @memcpy(target[0..(list_a.len() * element_width)], source_a[0..(list_a.len() * element_width)]);
     @memcpy(target[(list_a.len() * element_width)..(total_length * element_width)], source_b[0..(list_b.len() * element_width)]);
@@ -2273,6 +2281,76 @@ test "listConcat prepending onto a unique full list takes a geometric growth ste
     defer concatted.decref(@alignOf(u64), @sizeOf(u64), false, null, rcNone, test_env.getOps());
     try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3, 4, 5 }, concatted.elements(u64).?[0..concatted.len()]);
     try std.testing.expectEqual(utils.geometricGrowth(3, @sizeOf(u64)), concatted.getCapacity());
+}
+
+// `List.with_capacity(n).concat(xs)` keeps the receiver's reserved capacity `n`
+// rather than producing a list with only the capacity of `xs`.
+test "listConcat onto an empty unique list with reserved capacity keeps that capacity" {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+
+    const reserved: u64 = 1000;
+    const list_a = listWithCapacity(reserved, @alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
+    try std.testing.expectEqual(@as(usize, reserved), list_a.getCapacity());
+
+    const shared_b = RocList.fromSlice(u8, ([_]u8{ 7, 7 })[0..], false, test_env.getOps());
+    shared_b.incref(1, false, test_env.getOps());
+    defer shared_b.decref(@alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
+
+    const concatted = listConcat(list_a, shared_b, @alignOf(u8), @sizeOf(u8), false, null, rcNone, null, rcNone, .Immutable, .Immutable, test_env.getOps());
+    defer concatted.decref(@alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
+    try std.testing.expectEqualSlices(u8, &.{ 7, 7 }, concatted.elements(u8).?[0..concatted.len()]);
+    try std.testing.expectEqual(@as(usize, reserved), concatted.getCapacity());
+}
+
+test "listConcat of a unique list onto an empty list with reserved capacity keeps the receiver's allocation" {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+
+    const reserved: u64 = 64;
+    const list_a = listWithCapacity(reserved, @alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
+    const receiver_bytes = list_a.bytes;
+
+    const list_b = RocList.fromSlice(u8, ([_]u8{ 1, 2, 3 })[0..], false, test_env.getOps());
+
+    const concatted = listConcat(list_a, list_b, @alignOf(u8), @sizeOf(u8), false, null, rcNone, null, rcNone, .Immutable, .Immutable, test_env.getOps());
+    defer concatted.decref(@alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, concatted.elements(u8).?[0..concatted.len()]);
+    try std.testing.expectEqual(receiver_bytes, concatted.bytes);
+    try std.testing.expectEqual(@as(usize, reserved), concatted.getCapacity());
+}
+
+test "listConcat onto an empty list without room for the other list returns the other list" {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+
+    const list_a = listWithCapacity(2, @alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
+
+    const list_b = RocList.fromSlice(u8, ([_]u8{ 1, 2, 3 })[0..], false, test_env.getOps());
+    const other_bytes = list_b.bytes;
+
+    const concatted = listConcat(list_a, list_b, @alignOf(u8), @sizeOf(u8), false, null, rcNone, null, rcNone, .Immutable, .Immutable, test_env.getOps());
+    defer concatted.decref(@alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, concatted.elements(u8).?[0..concatted.len()]);
+    try std.testing.expectEqual(other_bytes, concatted.bytes);
+}
+
+test "listConcat onto a shared empty list with reserved capacity leaves that list alone" {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+
+    const shared_a = listWithCapacity(64, @alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
+    shared_a.incref(1, false, test_env.getOps());
+    defer shared_a.decref(@alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
+
+    const list_b = RocList.fromSlice(u8, ([_]u8{ 1, 2, 3 })[0..], false, test_env.getOps());
+    const other_bytes = list_b.bytes;
+
+    const concatted = listConcat(shared_a, list_b, @alignOf(u8), @sizeOf(u8), false, null, rcNone, null, rcNone, .Immutable, .Immutable, test_env.getOps());
+    defer concatted.decref(@alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, concatted.elements(u8).?[0..concatted.len()]);
+    try std.testing.expectEqual(other_bytes, concatted.bytes);
+    try std.testing.expectEqual(@as(usize, 0), shared_a.len());
 }
 
 test "listConcat refcounted seamless slice releases backing allocation when reused" {

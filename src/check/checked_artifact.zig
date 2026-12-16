@@ -15732,6 +15732,7 @@ const EvidencePass = struct {
                 if (call.resolution != .pending) continue;
                 const step = try self.resolveVarObligation(
                     self.types.resolveVar(forwarded.dispatcher_var).var_,
+                    self.types.resolveVar(forwarded.dispatcher_var).var_,
                     call.method,
                     null,
                     forwarded.evidence_var,
@@ -16061,7 +16062,7 @@ const EvidencePass = struct {
             try self.evidence_params_pool.append(self.allocator, .{
                 .callable_contracts = .{ .start = contract_start, .len = @intCast(param.callable_contracts.len) },
                 .method = try self.names.internMethodIdent(idents, param.constraint.fn_name),
-                .dispatcher_ty = self.checked_types.rootForSourceVar(self.module, if (source == .open_row_value) self.openRowValueOf(param.constraint) orelse param.dispatcher_var else param.dispatcher_var) orelse
+                .dispatcher_ty = self.checked_types.rootForSourceVar(self.module, if (source == .open_row_value) param.constraint.openRowValue().? else param.dispatcher_var) orelse
                     checkedArtifactInvariant("checked evidence parameter dispatcher type was not published", .{}),
                 .callable_ty = self.checked_types.rootForSourceVar(self.module, param.constraint.fn_var) orelse
                     checkedArtifactInvariant("checked evidence parameter callable type was not published", .{}),
@@ -16173,6 +16174,7 @@ const EvidencePass = struct {
         self: *EvidencePass,
         chain: []const ChainLevel,
         dispatcher_root: Var,
+        called_value: Var,
         method: canonical.MethodNameId,
         constraint_fn_var: ?Var,
     ) Allocator.Error!?struct {
@@ -16181,7 +16183,7 @@ const EvidencePass = struct {
         callable_contract: ?u32 = null,
     } {
         for (chain, 0..) |level, depth| {
-            if (try self.paramIndexFor(level, dispatcher_root, method, constraint_fn_var)) |match| {
+            if (try self.paramIndexFor(level, dispatcher_root, called_value, method, constraint_fn_var)) |match| {
                 return .{
                     .index = .{ .depth = @intCast(depth), .index = @intCast(match.index) },
                     .callable_relation = match.callable_relation,
@@ -16235,6 +16237,7 @@ const EvidencePass = struct {
         self: *EvidencePass,
         level: ChainLevel,
         dispatcher_root: Var,
+        called_value: Var,
         method: canonical.MethodNameId,
         constraint_fn_var: ?Var,
     ) Allocator.Error!?struct {
@@ -16258,12 +16261,8 @@ const EvidencePass = struct {
             if (try self.names.internMethodIdent(idents, param.constraint.fn_name) != method) continue;
             // A row variable holds one requirement per record or tag union
             // ending in it; the relation's own value names which.
-            if (param.constraint.receiver == .open_row_value) {
-                if (constraint_fn_var) |fn_var| {
-                    const stated = self.openRowValueOf(param.constraint) orelse continue;
-                    const called = self.openRowValueOfCallable(fn_var) orelse continue;
-                    if (self.types.resolveVar(stated).var_ != self.types.resolveVar(called).var_) continue;
-                }
+            if (param.constraint.openRowValue()) |stated| {
+                if (constraint_fn_var != null and self.types.resolveVar(stated).var_ != self.types.resolveVar(called_value).var_) continue;
             }
             if (same_method_fallback == null) same_method_fallback = @intCast(k);
             if (constraint_fn_root) |fn_root| {
@@ -16595,9 +16594,9 @@ const EvidencePass = struct {
                         .root_default => if (try self.rootDefaultObligation(flex.constraints, dispatcher_ty, method, structural_kind, constraint_fn_var)) |step| return step,
                         .defer_resolution, .commit => {},
                     }
-                    return self.resolveVarObligation(resolved.var_, method, structural_kind, constraint_fn_var, chain, policy);
+                    return self.resolveVarObligation(resolved.var_, resolved.var_, method, structural_kind, constraint_fn_var, chain, policy);
                 },
-                .rigid => return self.resolveVarObligation(resolved.var_, method, structural_kind, constraint_fn_var, chain, policy),
+                .rigid => return self.resolveVarObligation(resolved.var_, resolved.var_, method, structural_kind, constraint_fn_var, chain, policy),
                 // A transparent alias dispatches exactly as its backing does
                 // (design.md "Type Alias Invariant"), including a backing that
                 // is a where-constrained variable. `dispatcher_ty` stays the
@@ -16612,7 +16611,7 @@ const EvidencePass = struct {
                     // holds the requirement (design.md "Methods On Open Rows").
                     switch (flat) {
                         .record, .tag_union => if (self.openRowOfStructure(resolved.var_)) |row| {
-                            return self.resolveVarObligation(row, method, structural_kind, constraint_fn_var, chain, policy);
+                            return self.resolveVarObligation(row, resolved.var_, method, structural_kind, constraint_fn_var, chain, policy);
                         },
                         .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => {},
                     }
@@ -16691,16 +16690,19 @@ const EvidencePass = struct {
         };
     }
 
+    /// `called_value` is the value the relation dispatches on: `dispatcher_root`
+    /// itself, or the record or tag union whose row ends in it.
     fn resolveVarObligation(
         self: *EvidencePass,
         dispatcher_root: Var,
+        called_value: Var,
         method: canonical.MethodNameId,
         structural_kind: ?static_dispatch.StructuralKind,
         constraint_fn_var: ?Var,
         chain: []const ChainLevel,
         policy: UnpinnedPolicy,
     ) Allocator.Error!ObligationStep {
-        if (try self.chainParamIndex(chain, dispatcher_root, method, constraint_fn_var)) |match| {
+        if (try self.chainParamIndex(chain, dispatcher_root, called_value, method, constraint_fn_var)) |match| {
             const independent_callable = match.callable_relation != .exact;
             const owner = chain[match.index.depth].params[match.index.index].published_index orelse
                 checkedArtifactInvariant("forwarded evidence owner was not published", .{});
@@ -17516,21 +17518,6 @@ const EvidencePass = struct {
         return evidence;
     }
 
-    /// The record or tag union a requirement a row variable holds is about:
-    /// its method's first argument.
-    fn openRowValueOf(self: *EvidencePass, constraint: types.StaticDispatchConstraint) ?Var {
-        return self.openRowValueOfCallable(constraint.fn_var);
-    }
-
-    /// The value a method callable is called on: its first argument; null
-    /// for an erroneous signature.
-    fn openRowValueOfCallable(self: *EvidencePass, fn_var: Var) ?Var {
-        const func = self.types.resolveThroughAliases(fn_var).desc.content.unwrapFunc() orelse return null;
-        const args = self.types.sliceVars(func.args);
-        if (args.len == 0) return null;
-        return args[0];
-    }
-
     /// The row variable a record's or tag union's row ends in, when that row
     /// is still open: a rigid, or a flex that is not an uncommitted record
     /// tail or an annotation's implicitly opened row.
@@ -17571,11 +17558,12 @@ const EvidencePass = struct {
         // exactly like an unpaired receiver.
         const fresh_fn = self.pairForResolved(pairs, fn_root) orelse param.constraint.fn_var;
         // A requirement a row variable holds is about the record or tag union
-        // that row ends: at this use, the value its method's copy is called on
-        // (design.md "Methods On Open Rows").
-        if (param.constraint.receiver == .open_row_value) {
-            const func = self.types.resolveThroughAliases(fresh_fn).desc.content.unwrapFunc() orelse unreachable; // a requirement's method variable is a function type
-            return try self.evidenceContext(param, self.types.sliceVars(func.args)[0], fresh_fn);
+        // that row ends: at this use, that value's copy, which is paired like
+        // a callable, so an unpaired value is shared with the use (design.md
+        // "Methods On Open Rows").
+        if (param.constraint.openRowValue()) |value| {
+            const fresh_value = self.pairForResolved(pairs, self.types.resolveVar(value).var_) orelse value;
+            return try self.evidenceContext(param, fresh_value, fresh_fn);
         }
         return try self.evidenceContext(param, fresh_dispatcher, fresh_fn);
     }
