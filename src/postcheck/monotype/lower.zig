@@ -50031,10 +50031,6 @@ const BodyContext = struct {
         task.saved = null;
     }
 
-    /// The expression whose literal edge a read of a constant at lookup
-    /// `use_expr` instantiates: the use of the bound name for a
-    /// destructuring scheme alias's lookup lowered at that use, and the
-    /// lookup itself otherwise.
     /// The checked edge of use `use_expr` of this body: a destructured alias
     /// use's, or, for the base use of the hoisted pattern root this body is
     /// the wrapper of, the root's own (`checked.LiteralEdge.pattern_base`).
@@ -50047,6 +50043,10 @@ const BodyContext = struct {
         return .{ .use = expr };
     }
 
+    /// The expression whose literal edge a read of a constant at lookup
+    /// `use_expr` instantiates: the use of the bound name for a
+    /// destructuring scheme alias's lookup lowered at that use, and the
+    /// lookup itself otherwise.
     fn constUseEdgeExpr(self: *const BodyContext, use_expr: CIR.Expr.Idx) CIR.Expr.Idx {
         if (self.destructured_alias_use) |alias_use| if (alias_use.lookup == use_expr) return alias_use.use;
         return use_expr;

@@ -23702,9 +23702,9 @@ fn publishLiteralArgumentRoots(
     // held a generalized variable would itself be generalized, so every
     // variable of its one type is weak, and its wrapper quantifies none an
     // edge of its body could forward; a variable no use fixed seals at the
-    // edge. The roots of every name a destructure binds share the edges of
-    // its base expression, so every one of them classifies those edges
-    // alike.
+    // edge. The roots of every name a destructure binds share the edges
+    // inside its base expression, and the names generalize together, so
+    // every one of those roots classifies those edges alike.
     var weak_pattern_templates = try std.DynamicBitSetUnmanaged.initEmpty(allocator, template_count);
     defer weak_pattern_templates.deinit(allocator);
     for (templates.templates.items()[0..template_count], 0..) |template, template_index| {
