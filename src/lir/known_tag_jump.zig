@@ -371,8 +371,11 @@ const Analysis = struct {
     /// over every definition the exit reaches. A walk can reach a read before
     /// a definition that widens what it reads, so the walk repeats until no
     /// definition widens any local, and only its last round, which reads
-    /// against the complete union, can report nothing. Each repeat widens a
-    /// local within a finite lattice, so the walk terminates.
+    /// against the complete union, can report nothing. Each repeat strictly
+    /// widens some local's difference. A per-field difference comes only from
+    /// a struct definition and nests no deeper than the struct layouts of the
+    /// locals it describes, and a struct cannot hold itself by value, so each
+    /// local can widen only finitely often and the walk terminates.
     fn exitObserves(
         self: *Analysis,
         exit_body: CFStmtId,
@@ -476,8 +479,9 @@ const Analysis = struct {
 /// How a local's value on the threaded path differs from the original path.
 const Difference = union(enum) {
     whole,
-    /// A struct built in the exit; per field, how it differs, or null when the
-    /// field is the same.
+    /// A struct built in the exit, joined over every definition the walk
+    /// reached; per field, how it differs, or null when the field is the same
+    /// on every path.
     fields: []const ?Difference,
 };
 
