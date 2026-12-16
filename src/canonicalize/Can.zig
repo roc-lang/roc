@@ -4790,7 +4790,7 @@ fn finishExpectCapture(
             } }, region);
             try self.env.store.addScratchStatement(decl);
             const written = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{ .pattern_idx = value_pattern } }, region);
-            try self.env.store.addScratchStatement(try self.addExpectCaptureSlotWrite(capture, slot, written, value.anchor));
+            try self.env.store.addScratchStatement(try self.addExpectCaptureSlotWrite(capture, slot, written, region));
             const stmts = try self.env.store.statementSpanFrom(stmts_top);
             const result = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{ .pattern_idx = value_pattern } }, region);
             expr_idx = try self.env.addExpr(CIR.Expr{ .e_block = .{

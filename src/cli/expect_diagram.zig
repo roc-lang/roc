@@ -766,3 +766,75 @@ test "decodeStrList inverts Str.inspect of a List(Str)" {
     try std.testing.expectEqual(@as(usize, 0), empty.len);
     try std.testing.expectEqual(@as(?[][]u8, null), try decodeStrList(allocator, "[\"unterminated]"));
 }
+
+fn expectRendered(source: []const u8, statement_start: u32, items: []const Item, expected: []const u8) !void {
+    const allocator = std.testing.allocator;
+    var report = try reporting.Report.init(allocator, "Fail", "", .runtime_error, .build);
+    defer report.deinit();
+    try report.setFilePosition("Test.roc", .{ .line = 1, .column = 1 });
+
+    const owned_items = try allocator.alloc(Item, items.len);
+    defer allocator.free(owned_items);
+    @memcpy(owned_items, items);
+    try report.document.startAnnotation(.code_block);
+    try render(allocator, &report.document, source, .{
+        .statement = .{ .start = .{ .offset = statement_start }, .end = .{ .offset = @intCast(source.len) } },
+        .items = owned_items,
+        .detail = null,
+    });
+    try report.document.endAnnotation();
+
+    var writer = std.Io.Writer.Allocating.init(allocator);
+    defer writer.deinit();
+    try reporting.renderReportToPlain(&report, &writer.writer, reporting.ReportingConfig.initMarkdown());
+    const written = writer.written();
+    const body_start = (std.mem.find(u8, written, "\n\n") orelse return error.TestUnexpectedResult) + 2;
+    try std.testing.expectEqualStrings(expected, std.mem.trimEnd(u8, written[body_start..], "\n"));
+}
+
+test "render hangs each value under its anchor" {
+    const source = "expect foo.len() == count";
+    try expectRendered(source, 0, &.{
+        .{ .offset = 7, .span_end = 7, .kind = .value, .text = "[3, 1, 2]" },
+        .{ .offset = 11, .span_end = 11, .kind = .value, .text = "3" },
+        .{ .offset = 17, .span_end = 17, .kind = .value, .text = "False" },
+        .{ .offset = 20, .span_end = 20, .kind = .value, .text = "2" },
+    },
+        \\expect foo.len() == count
+        \\       |   |     |  |
+        \\       |   3     |  2
+        \\       [3, 1, 2] False
+    );
+}
+
+test "render diagrams each line, dedented, and marks what never ran" {
+    const source = "x = 1\n\nexpect\n\t\tfoo\n\t\tand bar(1)\n";
+    try expectRendered(source[0 .. source.len - 1], 7, &.{
+        .{ .offset = 16, .span_end = 16, .kind = .value, .text = "False" },
+        .{ .offset = 22, .span_end = 22, .kind = .value, .text = "False" },
+        .{ .offset = 26, .span_end = 32, .kind = .unreached, .text = not_evaluated_label },
+    },
+        \\expect
+        \\        foo
+        \\        |
+        \\        False
+        \\        and bar(1)
+        \\        |   ~~~~~~
+        \\        |   (not evaluated)
+        \\        False
+    );
+}
+
+test "render cuts a long value short and never wraps a row" {
+    const source = "expect a == b";
+    const long = "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789";
+    try expectRendered(source, 0, &.{
+        .{ .offset = 7, .span_end = 7, .kind = .value, .text = long },
+        .{ .offset = 9, .span_end = 9, .kind = .value, .text = "False" },
+    },
+        \\expect a == b
+        \\       | |
+        \\       | False
+        \\       01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901…
+    );
+}

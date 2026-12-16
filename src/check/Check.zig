@@ -35965,7 +35965,7 @@ fn resumeNominalCheck(self: *Self, task: *ExprTask, state: *NominalCheck, env: *
 // block //
 
 const BlockCheck = struct {
-    phase: enum { start, statements, final_expr } = .start,
+    phase: enum { start, capture_value, statements, final_expr } = .start,
     hoist_scope: HoistLexicalScope = undefined,
     statements: BlockStatementsCheck = undefined,
     saved_call_position: CallPositionFlags = undefined,
@@ -35982,13 +35982,48 @@ fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env
         slot.* = acquired;
         break :blk acquired;
     };
+    // The effects of the statement child that just finished, if one did.
+    var resumed_statement_fx = child_does_fx;
 
     switch (state.phase) {
         .start => {
             state.hoist_scope = try self.beginHoistLexicalScope();
             state.statements.init(&nested_expected.forStatement());
-            if (self.cir.blockIsExpectValueCapture(frame.expr_idx)) state.statements.capture_expected = nested_expected.*;
+            if (self.cir.blockIsExpectValueCapture(frame.expr_idx)) {
+                // A capture block of a diagrammed `expect` stands where the
+                // expression its first statement binds was written (design.md
+                // "Expect Failure Diagrams"). That expression is checked as
+                // the block's own value, in the block's position and against
+                // everything the position expects, never as the right side
+                // of a binding.
+                const decl_idx = self.cir.store.statementAt(block.stmts, 0);
+                const decl = self.cir.store.getStatement(decl_idx).s_decl;
+                try self.setVarRank(ModuleEnv.varFrom(decl_idx), env);
+                _ = try self.checkPattern(decl.pattern, .{ .row_openness = .closed, .failure_owner = ModuleEnv.nodeIdxFrom(decl_idx) }, env);
+                state.phase = .capture_value;
+                state.saved_call_position = self.scopeChildCallPosition(frame.is_call_arg, frame.is_immediate_callee, true);
+                child_request.* = .{ .expr = decl.expr, .expected = nested_expected.* };
+                return .child;
+            }
             state.phase = .statements;
+        },
+        .capture_value => {
+            self.restoreCallPosition(state.saved_call_position);
+            task.does_fx = task.does_fx.with(child_does_fx.?);
+            const decl_idx = self.cir.store.statementAt(block.stmts, 0);
+            const decl = self.cir.store.getStatement(decl_idx).s_decl;
+            const pattern_var = ModuleEnv.varFrom(decl.pattern);
+            if (self.erroneous_value_exprs.contains(decl.expr)) {
+                try self.markErroneousValuePattern(decl.pattern);
+            } else {
+                try self.recordBinderSources(decl.pattern, decl.expr, false);
+            }
+            // The name is the value itself, so the two share one type.
+            _ = try self.unify(pattern_var, ModuleEnv.varFrom(decl.expr), env);
+            _ = try self.unify(ModuleEnv.varFrom(decl_idx), pattern_var, env);
+            state.statements.offset = 1;
+            state.phase = .statements;
+            resumed_statement_fx = null;
         },
         .statements => {},
         .final_expr => {
@@ -35997,7 +36032,13 @@ fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env
 
             // If the block diverges (has a return/crash), use a flex var for
             // the block's type since the final expression is unreachable
-            if (state.statements.diverges) {
+            if (self.cir.blockIsExpectValueCapture(frame.expr_idx)) {
+                // The block has the type of the expression it stands for,
+                // and is erroneous exactly when that expression is.
+                const captured = self.cir.store.getStatement(self.cir.store.statementAt(block.stmts, 0)).s_decl.expr;
+                _ = try self.unify(expr_var, ModuleEnv.varFrom(captured), env);
+                if (self.erroneous_value_exprs.contains(captured)) try self.markErroneousValueExpr(frame.expr_idx);
+            } else if (state.statements.diverges) {
                 try self.unifyWith(expr_var, .{ .flex = Flex.init() }, env);
             } else if (self.branchValueIsErroneous(block.final_expr)) {
                 // An erroneous final value is retired on its own, like an
@@ -36017,8 +36058,8 @@ fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env
     }
 
     // Check all statements in the block
-    const statement_step = if (state.phase == .statements and child_does_fx != null)
-        try self.resumeBlockStatements(&state.statements, block.stmts, env, child_does_fx.?, child_request)
+    const statement_step = if (state.phase == .statements and resumed_statement_fx != null)
+        try self.resumeBlockStatements(&state.statements, block.stmts, env, resumed_statement_fx.?, child_request)
     else
         try self.stepBlockStatements(&state.statements, block.stmts, env, child_request);
     if (statement_step == .child) return .child;
@@ -36043,7 +36084,7 @@ fn abortBlockCheck(self: *Self, state: *BlockCheck, env: *Env) void {
     switch (state.phase) {
         .start => return,
         .statements => self.abortBlockStatements(&state.statements, env),
-        .final_expr => self.restoreCallPosition(state.saved_call_position),
+        .capture_value, .final_expr => self.restoreCallPosition(state.saved_call_position),
     }
     self.endHoistLexicalScope(state.hoist_scope);
 }
@@ -36063,11 +36104,6 @@ const BlockStatementsCheck = struct {
     diverges: bool = false,
     offset: u32 = 0,
     current: ?StatementCheck = null,
-    /// The expectation of a capture block's own value, which its first
-    /// statement binds (design.md "Expect Failure Diagrams"). The block stands
-    /// where that value's source expression was written, so the expression
-    /// is checked against everything its position expects of it.
-    capture_expected: ?Expected = null,
 
     fn init(self: *BlockStatementsCheck, expected: *const Expected) void {
         self.* = .{ .expected = expected.* };
@@ -36151,9 +36187,7 @@ fn stepBlockStatements(self: *Self, state: *BlockStatementsCheck, statements: CI
         state.current = .{
             .stmt_idx = stmt_idx,
             .stmt = stmt,
-            .statement_expected = if (state.offset == 0 and state.capture_expected != null)
-                state.capture_expected.?
-            else if (state.diverges)
+            .statement_expected = if (state.diverges)
                 base_statement_expected.suppressHoistSelection()
             else
                 base_statement_expected,

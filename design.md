@@ -4887,16 +4887,27 @@ beginning with `#`, which no source identifier can spell.
 
 #### Checking
 
-A capture block must check exactly as the expression it stands for. One rule
-makes that so: when the checker starts a block recorded as a value capture
-(`ModuleEnv.blockIsExpectValueCapture`), it checks the block's first statement
-against the block's own expectation ("Expected Shape Context"). Without it,
-an expression whose meaning depends on the expected type, such as a record
-literal passed where a nominal record with defaults is expected, would check
-as an anonymous declaration and then fail to unify.
+A capture block must check exactly as the expression it stands for. The
+checker therefore does not check a block recorded as a value capture
+(`ModuleEnv.blockIsExpectValueCapture`) as a block that begins with a
+declaration. It checks the captured expression as the block's own value: in
+the block's call position and against the block's own expectation ("Expected
+Shape Context"), so an expression whose meaning depends on the expected type
+(a record literal passed where a nominal record with defaults is expected)
+means what it meant as written. The captured name then shares the
+expression's type, the block takes that type too, and the block is erroneous
+exactly when the expression is. The expression is never the right side of a
+binding, so a use of a polymorphic value inside it is instantiated as it is
+anywhere else in an expression, and nothing about the binding is a
+generalization boundary, a hoisting candidate, or a binding root.
 
-The captured-value declaration is an ordinary `s_decl` and generalizes like
-one. The slot write and the block's final lookup use it at one type each.
+The rest of the block (the slot write and the final use of the name) is
+checked as ordinary statements. Both use the name at the one type it has.
+
+The `if` that joins the body to the capture report has origin
+`expect_capture` and is likewise transparent: its type is the body's, and the
+`expect` statement relates that type to `Bool`, so a body that is not a
+`Bool` is reported as the expect's requirement.
 
 #### Capture records
 

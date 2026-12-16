@@ -193,6 +193,7 @@ comptime {
         std.testing.refAllDecls(cli_problem);
         std.testing.refAllDecls(link_artifacts);
         std.testing.refAllDecls(test_outcome_file);
+        std.testing.refAllDecls(expect_diagram);
         std.testing.refAllDecls(@import("builder.zig"));
         std.testing.refAllDecls(@import("host_symbols.zig"));
         std.testing.refAllDecls(host_prelink);

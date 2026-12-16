@@ -88,60 +88,148 @@ expect {
 (can-ir
 	(s-expect
 		(e-block
-			(s-let
-				(p-assign (ident "rec"))
-				(e-record
-					(fields
-						(field (name "func1")
-							(e-lambda
-								(args
-									(p-assign (ident "x")))
-								(e-dispatch-call (method "plus") (constraint-fn-var 244)
-									(receiver
-										(e-lookup-local
-											(p-assign (ident "x"))))
-									(args
-										(e-num (value "3"))))))
-						(field (name "func2")
-							(e-lambda
-								(args
-									(p-assign (ident "x"))
-									(p-assign (ident "y")))
-								(e-dispatch-call (method "plus") (constraint-fn-var 253)
-									(receiver
-										(e-lookup-local
-											(p-assign (ident "x"))))
-									(args
-										(e-lookup-local
-											(p-assign (ident "y"))))))))))
-			(s-let
-				(p-assign (ident "result1"))
-				(e-call (constraint-fn-var 259)
-					(e-field-access
-						(receiver
-							(e-lookup-local
-								(p-assign (ident "rec"))))
-						(segments
-							(segment (name "func1") (mode "required"))))
-					(e-num (value "2"))))
-			(s-let
-				(p-assign (ident "result2"))
-				(e-call (constraint-fn-var 261)
-					(e-field-access
-						(receiver
-							(e-lookup-local
-								(p-assign (ident "rec"))))
-						(segments
-							(segment (name "func2") (mode "required"))))
-					(e-num (value "2"))
-					(e-num (value "3"))))
-			(e-method-eq (negated "false")
-				(lhs
-					(e-lookup-local
-						(p-assign (ident "result1"))))
-				(rhs
-					(e-lookup-local
-						(p-assign (ident "result2"))))))))
+			(s-var
+				(p-var-assign (ident "#expect_slot_0"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(s-var
+				(p-var-assign (ident "#expect_slot_1"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(s-var
+				(p-var-assign (ident "#expect_slot_2"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(e-if
+				(if-branches
+					(if-branch
+						(e-block
+							(s-let
+								(p-assign (ident "rec"))
+								(e-record
+									(fields
+										(field (name "func1")
+											(e-lambda
+												(args
+													(p-assign (ident "x")))
+												(e-dispatch-call (method "plus") (constraint-fn-var 308)
+													(receiver
+														(e-lookup-local
+															(p-assign (ident "x"))))
+													(args
+														(e-num (value "3"))))))
+										(field (name "func2")
+											(e-lambda
+												(args
+													(p-assign (ident "x"))
+													(p-assign (ident "y")))
+												(e-dispatch-call (method "plus") (constraint-fn-var 317)
+													(receiver
+														(e-lookup-local
+															(p-assign (ident "x"))))
+													(args
+														(e-lookup-local
+															(p-assign (ident "y"))))))))))
+							(s-let
+								(p-assign (ident "result1"))
+								(e-call (constraint-fn-var 323)
+									(e-field-access
+										(receiver
+											(e-lookup-local
+												(p-assign (ident "rec"))))
+										(segments
+											(segment (name "func1") (mode "required"))))
+									(e-num (value "2"))))
+							(s-let
+								(p-assign (ident "result2"))
+								(e-call (constraint-fn-var 325)
+									(e-field-access
+										(receiver
+											(e-lookup-local
+												(p-assign (ident "rec"))))
+										(segments
+											(segment (name "func2") (mode "required"))))
+									(e-num (value "2"))
+									(e-num (value "3"))))
+							(e-block
+								(s-let
+									(p-assign (ident "#expect_value_2"))
+									(e-method-eq (negated "false")
+										(lhs
+											(e-block
+												(s-let
+													(p-assign (ident "#expect_value_0"))
+													(e-lookup-local
+														(p-assign (ident "result1"))))
+												(s-reassign
+													(p-var-assign (ident "#expect_slot_0"))
+													(e-nominal-external
+														(builtin)
+														(e-tag (name "Ok")
+															(args
+																(e-lookup-local
+																	(p-assign (ident "#expect_value_0")))))))
+												(e-lookup-local
+													(p-assign (ident "#expect_value_0")))))
+										(rhs
+											(e-block
+												(s-let
+													(p-assign (ident "#expect_value_1"))
+													(e-lookup-local
+														(p-assign (ident "result2"))))
+												(s-reassign
+													(p-var-assign (ident "#expect_slot_1"))
+													(e-nominal-external
+														(builtin)
+														(e-tag (name "Ok")
+															(args
+																(e-lookup-local
+																	(p-assign (ident "#expect_value_1")))))))
+												(e-lookup-local
+													(p-assign (ident "#expect_value_1")))))))
+								(s-reassign
+									(p-var-assign (ident "#expect_slot_2"))
+									(e-nominal-external
+										(builtin)
+										(e-tag (name "Ok")
+											(args
+												(e-lookup-local
+													(p-assign (ident "#expect_value_2")))))))
+								(e-lookup-local
+									(p-assign (ident "#expect_value_2")))))
+						(e-nominal-external
+							(builtin)
+							(e-tag (name "True")))))
+				(if-else
+					(e-expect-err (snippet "expect {
+	rec = { func1: |x| x + 3, func2: |x, y| x + y }
+	result1 = 2 |> (rec.func1)
+	result2 = 2 |> (rec.func2)(3)
+	result1 == result2
+}")
+						(e-list
+							(elems
+								(e-call (constraint-fn-var 350)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-local
+										(p-var-assign (ident "#expect_slot_0"))))
+								(e-call (constraint-fn-var 353)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-local
+										(p-var-assign (ident "#expect_slot_1"))))
+								(e-call (constraint-fn-var 357)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-local
+										(p-var-assign (ident "#expect_slot_2"))))))))))))
 ~~~
 # TYPES
 ~~~clojure

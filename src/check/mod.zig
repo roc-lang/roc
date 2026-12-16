@@ -214,6 +214,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_12309_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12489_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12553_test.zig"));
+    std.testing.refAllDecls(@import("test/expect_capture_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12586_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13007_test.zig"));
     std.testing.refAllDecls(@import("test/generic_derived_codec_forwarding_test.zig"));
