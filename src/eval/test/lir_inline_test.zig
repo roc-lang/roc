@@ -3539,6 +3539,55 @@ test "single-use block helper with statements is inlined" {
     , "wrapper", true);
 }
 
+test "issue 13627 a function called with a different closure at each site stays out of line" {
+    // Repro for https://github.com/roc-lang/roc/issues/13627.
+    // `show` is called at three sites, each passing a boxed record whose
+    // `read` is a lambda no other site passes. Every instance of `show` has
+    // one call, but the program calls `show` three times, so its body must
+    // stay a procedure rather than be copied into `main` at every site.
+    const source =
+        \\Err := [Missing(Str), Wrong(Str, I64), Short(U64)]
+        \\
+        \\Prep : { sql : Str, read : List(Str) -> Try(U64, Err) }
+        \\
+        \\reader : Str -> (List(Str) -> Try(U64, Err))
+        \\reader = |tag| |rows| if rows.len() > 1000 Err(Err.Missing(tag)) else Ok(rows.len())
+        \\
+        \\show : Str, Box(Prep) -> Str
+        \\show = |label, bp| {
+        \\    p = Box.unbox(bp)
+        \\    match (p.read)([label]) {
+        \\        Ok(_) => "#${label} ${p.sql}"
+        \\        Err(e) => "#${label} ${Str.inspect(e)}"
+        \\    }
+        \\}
+        \\
+        \\q0 : I64 -> Box(Prep)
+        \\q0 = |n| Box.box({ sql: "a ${n.to_str()}", read: |rows| reader("t0")(rows) })
+        \\
+        \\q1 : I64 -> Box(Prep)
+        \\q1 = |n| Box.box({ sql: "b ${n.to_str()}", read: |rows| reader("t1")(rows) })
+        \\
+        \\q2 : I64 -> Box(Prep)
+        \\q2 = |n| Box.box({ sql: "c ${n.to_str()}", read: |rows| reader("t2")(rows) })
+        \\
+        \\main : I64 -> Str
+        \\main = |n| Str.concat(Str.concat(show("q0", q0(n)), show("q1", q1(n))), show("q2", q2(n)))
+    ;
+    try expectInlinePlanDecision(source, "show", false);
+
+    // With inlining enabled, `show` keeps every procedure it has without it.
+    const allocator = std.testing.allocator;
+    var not_inlined = try lowerModuleWithProcDebugNames(allocator, source, .none);
+    defer not_inlined.deinit(allocator);
+    const show_procs = countProcsNamed(&not_inlined.lowered.lir_result.store, "show");
+    try std.testing.expect(show_procs > 0);
+
+    var inlined = try lowerModuleWithProcDebugNames(allocator, source, .wrappers);
+    defer inlined.deinit(allocator);
+    try std.testing.expectEqual(show_procs, countProcsNamed(&inlined.lowered.lir_result.store, "show"));
+}
+
 test "multi-use block helper with statements is not inlined" {
     try expectInlinePlanDecision(
         \\helper : List(U64), U64 -> List(U64)
