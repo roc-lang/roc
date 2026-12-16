@@ -7123,7 +7123,7 @@ it is decided; Decided Variables).
 
 An expression-position function generalizes only where its consumer
 instantiates it: a binding's right-hand side, or a stored-value construction
-edge (a list item, tuple element, record field, record update field, tag
+edge (a list item, tuple item, record field, record update field, tag
 payload, or nominal backing, which `storedValueVar` instantiates). The
 checker marks those positions explicitly (`checking_instantiated_value`), and
 a closure's lambda takes the closure's position. A lambda anywhere else (a

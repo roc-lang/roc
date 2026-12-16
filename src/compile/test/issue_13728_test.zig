@@ -8,7 +8,12 @@ const roc_target = @import("roc_target");
 const compile_build = @import("../compile_build.zig");
 const BuildEnv = compile_build.BuildEnv;
 
-fn expectBuildReportsErrors(source: []const u8) !void {
+const ExpectError = compile_build.InitError ||
+    std.Io.Dir.WriteFileError ||
+    std.Io.Dir.RealPathFileAllocError ||
+    error{TestUnexpectedResult};
+
+fn expectBuildReportsErrors(source: []const u8) ExpectError!void {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 

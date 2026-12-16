@@ -793,10 +793,11 @@ checking_call_arg: bool = false,
 /// in its body remain strict dependencies of the surrounding value.
 checking_immediate_callee: bool = false,
 /// True when checking a value its consumer instantiates: a stored value at a
-/// construction edge (a list item, tuple element, record field, record
-/// update field, tag payload, or nominal backing), whose `storedValueVar`
-/// instantiates its scheme, or the lambda of a closure that is itself a
-/// binding's right-hand side or such a stored value. An expression-position
+/// construction edge (a list item, tuple item, record field, record update
+/// field, tag payload, or nominal backing), whose `storedValueVar`
+/// instantiates its scheme; the lambda of a closure that is itself a
+/// binding's right-hand side or such a stored value; or the root expression
+/// `checkExprRepl` checks, which no enclosing expression consumes. An expression-position
 /// function generalizes only here or as a binding's right-hand side: every
 /// other consumer (a call or method operand, a receiver, a condition, the
 /// value of a block, conditional, match, or lambda body) uses the value's
@@ -23061,7 +23062,9 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
     try env.var_pool.pushRank();
     std.debug.assert(env.rank() == .outermost);
 
-    // Check the expr
+    // Check the expr. No enclosing expression consumes the root, so a
+    // function there generalizes as a binding's right-hand side does.
+    self.checking_instantiated_value = true;
     _ = try self.checkExpr(expr_idx, &env, &Expected.none());
 
     try self.finalizeTypes(&env, .{ .repl_expr = expr_idx });
