@@ -67,6 +67,8 @@ const boxy_runtime = @import("boxy_runtime");
 const BoxyListOp = boxy_runtime.compiled.ListOp;
 const BoxyListOpRequest = boxy_runtime.compiled.ListOpRequest;
 const coff = @import("object/coff.zig");
+const eh_frame = @import("object/eh_frame.zig");
+const FrameBuilder = @import("FrameBuilder.zig");
 
 const StaticStringData = @import("StaticStringData.zig");
 
@@ -574,6 +576,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         /// Generated callable ranges with Windows unwind metadata.
         unwind_functions: std.ArrayListUnmanaged(coff.FunctionInfo),
+        /// The frame marks of every recorded function, each function's run
+        /// (`coff.FunctionInfo.marks_start`) with offsets from its start.
+        unwind_marks: std.ArrayListUnmanaged(eh_frame.FrameMark),
+        /// Frame marks of the functions still being generated, at offsets
+        /// into the code buffer; each function takes its own run when it is
+        /// recorded (`commitFrameMarks`). Functions compiled partway through
+        /// another's body finish first, so the runs nest.
+        frame_marks: FrameBuilder.FrameMarks,
 
         /// Worklist of RC helpers awaiting compilation. RC helpers are compiled
         /// iteratively from this worklist (never via recursion): a helper body
@@ -1255,6 +1265,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .compiled_rc_helper_log = .empty,
                 .shifted_rc_helpers = .empty,
                 .unwind_functions = .empty,
+                .unwind_marks = .empty,
+                .frame_marks = .{},
                 .rc_helper_worklist = std.ArrayList(RcHelperVariant).empty,
                 .rc_helper_scheduled = std.AutoHashMap(u64, void).init(allocator),
                 .pending_rc_addrs = std.ArrayList(PendingRcRef).empty,
@@ -1334,6 +1346,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             for (self.owned_symbol_names.items) |name| self.allocator.free(name);
             self.owned_symbol_names.deinit(self.allocator);
             self.unwind_functions.deinit(self.allocator);
+            self.unwind_marks.deinit(self.allocator);
+            self.frame_marks.deinit(self.allocator);
             self.rc_helper_worklist.deinit(self.allocator);
             self.rc_helper_scheduled.deinit();
             self.pending_rc_addrs.deinit(self.allocator);
@@ -1395,6 +1409,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             for (self.owned_symbol_names.items) |name| self.allocator.free(name);
             self.owned_symbol_names.clearRetainingCapacity();
             self.unwind_functions.clearRetainingCapacity();
+            self.unwind_marks.clearRetainingCapacity();
+            self.frame_marks.list.clearRetainingCapacity();
             self.rc_helper_worklist.clearRetainingCapacity();
             self.rc_helper_scheduled.clearRetainingCapacity();
             self.pending_rc_addrs.clearRetainingCapacity();
@@ -1434,26 +1450,27 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         /// The fields `resetFragmentLane` returns to their initial state.
         const fragment_lane_reset_fields = [_][]const u8{
-            "codegen",                      "static_data_symbols",       "literal_symbols",            "builtin_symbols",
-            "hosted_symbols",               "local_locations",           "stack_alloca_slots",         "local_location_undo",
-            "vector_local_by_reg",          "vector_local_mask",         "current_proc_args",          "stmt_locations",
-            "line_entries",                 "failure_sites",             "last_call_return_offset",    "proc_registry",
-            "compiled_rc_helpers",          "compiled_rc_helper_log",    "shifted_rc_helpers",         "unwind_functions",
-            "rc_helper_worklist",           "rc_helper_scheduled",       "pending_rc_addrs",           "pending_rc_calls",
-            "compiling_rc_helpers",         "pending_calls",             "pending_proc_addrs",         "code_regions",
-            "code_refs",                    "spliced_helper_offsets",    "spliced_proc_starts",        "assembled_proc_sources",
-            "join_point_jumps",             "join_jump_records",         "join_point_params",          "spare_proc_scope",
-            "in_proc_scope",                "internal_call_patches",     "internal_addr_patches",      "early_return_patches",
-            "tail_exit_patches",            "stmt_states",               "cf_patches",                 "interchangeable_layouts",
-            "interchange_seen",             "interchange_pending",       "prologue_scratch",           "abi_arena",
-            "current_proc_arg_pop",         "caller_drives_slot",        "current_dyn_result",         "proc_has_dyn_region",
-            "carry_slot",                   "pending_cell_slot",         "early_return_result_slot",   "early_return_ret_layout",
-            "current_proc_name",            "current_proc_frame_locals", "current_stmt_id",            "pending_overflow_result_target",
-            "precomputed_overflow_results", "ret_ptr_slot",              "uses_caller_stack_arg_base", "message_pool",
-            "rc_queue_slot",                "message_pool_index",        "message_pool_runs",          "pending_message_addrs",
-            "message_pool_placed_len",      "image_finished",            "fragment_mode",              "fragment_source_mode",
-            "fragment_context",             "assembled_symbolic_refs",   "owned_symbol_names",         "scratch_arg_locs",
-            "scratch_arg_infos",            "scratch_pass_by_ptr",       "scratch_param_num_regs",
+            "codegen",                    "static_data_symbols",            "literal_symbols",              "builtin_symbols",
+            "hosted_symbols",             "local_locations",                "stack_alloca_slots",           "local_location_undo",
+            "vector_local_by_reg",        "vector_local_mask",              "current_proc_args",            "stmt_locations",
+            "line_entries",               "failure_sites",                  "last_call_return_offset",      "proc_registry",
+            "compiled_rc_helpers",        "compiled_rc_helper_log",         "shifted_rc_helpers",           "unwind_functions",
+            "unwind_marks",               "frame_marks",                    "rc_helper_worklist",           "rc_helper_scheduled",
+            "pending_rc_addrs",           "pending_rc_calls",               "compiling_rc_helpers",         "pending_calls",
+            "pending_proc_addrs",         "code_regions",                   "code_refs",                    "spliced_helper_offsets",
+            "spliced_proc_starts",        "assembled_proc_sources",         "join_point_jumps",             "join_jump_records",
+            "join_point_params",          "spare_proc_scope",               "in_proc_scope",                "internal_call_patches",
+            "internal_addr_patches",      "early_return_patches",           "tail_exit_patches",            "stmt_states",
+            "cf_patches",                 "interchangeable_layouts",        "interchange_seen",             "interchange_pending",
+            "prologue_scratch",           "abi_arena",                      "current_proc_arg_pop",         "caller_drives_slot",
+            "current_dyn_result",         "proc_has_dyn_region",            "carry_slot",                   "pending_cell_slot",
+            "early_return_result_slot",   "early_return_ret_layout",        "current_proc_name",            "current_proc_frame_locals",
+            "current_stmt_id",            "pending_overflow_result_target", "precomputed_overflow_results", "ret_ptr_slot",
+            "uses_caller_stack_arg_base", "message_pool",                   "rc_queue_slot",                "message_pool_index",
+            "message_pool_runs",          "pending_message_addrs",          "message_pool_placed_len",      "image_finished",
+            "fragment_mode",              "fragment_source_mode",           "fragment_context",             "assembled_symbolic_refs",
+            "owned_symbol_names",         "scratch_arg_locs",               "scratch_arg_infos",            "scratch_pass_by_ptr",
+            "scratch_param_num_regs",
         };
 
         comptime {
@@ -1569,6 +1586,53 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return prologue_size;
         }
 
+        /// A function's run of `unwind_marks`.
+        const MarkRun = struct { start: u32 = 0, len: u32 = 0 };
+
+        /// Move the frame marks of the function just generated from
+        /// `frame_marks` to `unwind_marks`, as offsets from the function's
+        /// start, and return their run. The body's marks, from index
+        /// `marks_before` up to `prologue_marks_start`, were recorded where
+        /// the body was before its `prologue_size`-byte prologue went in
+        /// front of it at `body_start`; the prologue's marks, from
+        /// `prologue_marks_start` on, where the prologue was emitted, at
+        /// `prologue_origin`.
+        fn commitFrameMarks(
+            self: *Self,
+            marks_before: usize,
+            prologue_marks_start: usize,
+            body_start: usize,
+            prologue_origin: usize,
+            prologue_size: usize,
+        ) Allocator.Error!MarkRun {
+            const pending = self.frame_marks.list.items;
+            const run: MarkRun = .{ .start = @intCast(self.unwind_marks.items.len), .len = @intCast(pending.len - marks_before) };
+            try self.unwind_marks.ensureUnusedCapacity(self.allocator, run.len);
+            for (pending[prologue_marks_start..]) |mark| {
+                std.debug.assert(mark.offset >= prologue_origin and mark.offset <= prologue_origin + prologue_size);
+                self.unwind_marks.appendAssumeCapacity(.{ .offset = @intCast(mark.offset - prologue_origin), .state = mark.state });
+            }
+            for (pending[marks_before..prologue_marks_start]) |mark| {
+                std.debug.assert(mark.offset >= body_start);
+                self.unwind_marks.appendAssumeCapacity(.{ .offset = @intCast(mark.offset - body_start + prologue_size), .state = mark.state });
+            }
+            self.frame_marks.list.shrinkRetainingCapacity(marks_before);
+            return run;
+        }
+
+        /// Append the frame marks an assembled region's frame carries, whose
+        /// offsets already count from the function's start.
+        fn appendAssembledMarks(self: *Self, marks: []const eh_frame.FrameMark) Allocator.Error!MarkRun {
+            const run: MarkRun = .{ .start = @intCast(self.unwind_marks.items.len), .len = @intCast(marks.len) };
+            try self.unwind_marks.appendSlice(self.allocator, marks);
+            return run;
+        }
+
+        /// The recorded functions' frame marks.
+        pub fn getUnwindMarks(self: *const Self) []const eh_frame.FrameMark {
+            return self.unwind_marks.items;
+        }
+
         fn recordUnwindFunction(
             self: *Self,
             start_offset: usize,
@@ -1579,9 +1643,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             callee_saved_mask: u32,
             epilogue_offset: u32,
             uses_frame_pointer: bool,
+            marks: MarkRun,
         ) Allocator.Error!void {
             if (start_offset == end_offset) return;
             try self.unwind_functions.append(self.allocator, .{
+                .marks_start = marks.start,
+                .marks_len = marks.len,
                 .start_offset = @intCast(start_offset),
                 .end_offset = @intCast(end_offset),
                 .prologue_size = prologue_size,
@@ -1685,6 +1752,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             // Track where the body starts (prologue will be prepended before this)
             const body_start = self.codegen.currentOffset();
             const relocs_before = self.codegen.relocations.items.len;
+            const marks_before = self.frame_marks.list.items.len;
 
             // Reserve argument registers so they don't get allocated for temporaries
             // X0/RDI = result pointer
@@ -1730,6 +1798,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .x86_64 => @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE),
                 };
                 var builder = CodeGen.DeferredFrameBuilder.init();
+                builder.setMarks(&self.frame_marks, self.allocator);
                 builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                 builder.setStackSize(actual_locals);
                 try builder.emitEpilogue(&self.codegen.emit);
@@ -1741,18 +1810,20 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             // move it in front.
             const prologue_start = body_start;
             const prologue_at = self.codegen.currentOffset();
+            const prologue_marks_start = self.frame_marks.list.items.len;
             var root_stack_alloc: u32 = 0;
             var root_frame_size: u32 = 0;
             switch (isa) {
                 .x86_64 => {
                     const actual_locals_x86: u32 = @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE);
-                    try self.codegen.emitPrologueWithAlloc(actual_locals_x86);
+                    try self.codegen.emitPrologueWithAllocAndStackProbe(actual_locals_x86, false, &self.frame_marks);
                     root_stack_alloc = actual_locals_x86;
                     root_frame_size = actual_locals_x86;
                 },
                 .aarch64 => {
                     const actual_locals: u32 = @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE);
                     var frame_builder = CodeGen.DeferredFrameBuilder.init();
+                    frame_builder.setMarks(&self.frame_marks, self.allocator);
                     frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                     frame_builder.setStackSize(actual_locals);
                     _ = try frame_builder.emitPrologue(&self.codegen.emit);
@@ -1793,6 +1864,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 self.codegen.callee_saved_used,
                 @intCast(final_epilogue - prologue_start),
                 true,
+                try self.commitFrameMarks(marks_before, prologue_marks_start, body_start, prologue_at, prologue_size),
             );
             try self.maybeDrainRcHelpers();
             try self.finishImage();
@@ -8594,7 +8666,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             // The 16-byte prefix ending in the refcount word,
                             // then the payload with any hot-reload header.
                             const capture_size: u32 = if (assign.capture_layout.get()) |layout_idx| self.getLayoutSize(layout_idx) else 0;
-                            const payload_size = builtins.erased_callable.payloadSize(self.erased_capture_prefix + capture_size);
+                            const payload_size = builtins.erased_callable.payloadSizeFor(target_ptr_size, self.erased_capture_prefix + capture_size);
                             const size: u32 = @intCast(builtins.erased_callable.payload_alignment + payload_size);
                             try self.stack_alloca_slots.put(s.target, self.codegen.allocStackSlot(size));
                         }
@@ -13225,6 +13297,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
             const body_start = self.codegen.currentOffset();
             const relocs_before = self.codegen.relocations.items.len;
+
+            const marks_before = self.frame_marks.list.items.len;
             try self.recordCompiledRcHelper(cache_key, body_start);
 
             errdefer {
@@ -13279,6 +13353,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .x86_64 => @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE),
                 };
                 var builder = CodeGen.DeferredFrameBuilder.init();
+                builder.setMarks(&self.frame_marks, self.allocator);
                 builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                 builder.setStackSize(actual_locals);
                 try builder.emitEpilogue(&self.codegen.emit);
@@ -13291,17 +13366,19 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             // move it in front.
             const final_offset = body_start;
             const prologue_at = self.codegen.currentOffset();
+            const prologue_marks_start = self.frame_marks.list.items.len;
             const helper_stack_alloc: u32 = switch (isa) {
                 .x86_64 => @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE),
                 .aarch64 => @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE),
             };
             const helper_frame_size: u32 = switch (isa) {
                 .x86_64 => blk: {
-                    try self.codegen.emitPrologueWithAlloc(helper_stack_alloc);
+                    try self.codegen.emitPrologueWithAllocAndStackProbe(helper_stack_alloc, false, &self.frame_marks);
                     break :blk helper_stack_alloc;
                 },
                 .aarch64 => blk: {
                     var frame_builder = CodeGen.DeferredFrameBuilder.init();
+                    frame_builder.setMarks(&self.frame_marks, self.allocator);
                     frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                     frame_builder.setStackSize(helper_stack_alloc);
                     _ = try frame_builder.emitPrologue(&self.codegen.emit);
@@ -13338,6 +13415,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 helper_callee_saved_mask,
                 helper_epilogue_offset,
                 true,
+                try self.commitFrameMarks(marks_before, prologue_marks_start, body_start, prologue_at, prologue_size),
             );
 
             self.codegen.stack_offset = saved_stack_offset;
@@ -14416,6 +14494,16 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         // before the block moves over them.
                         try self.codegen.emit.movRegMem(.w64, .R10, .RBP, 8);
                         try self.codegen.emit.movRegMem(.w64, .RAX, .RBP, 0);
+                        // From here the caller's frame pointer is in rax
+                        // (DWARF 0) and the return address in r10 (DWARF 10);
+                        // the shared exit restored the callee-saved registers.
+                        try self.frame_marks.note(self.allocator, self.codegen.currentOffset(), .{
+                            .cfa_base = .fp,
+                            .cfa_offset = 16,
+                            .fp = .{ .reg = 0 },
+                            .ra = .{ .reg = 10 },
+                            .callee_saved = false,
+                        });
                         var remaining = callee_pop;
                         while (remaining > 0) {
                             remaining -= 8;
@@ -14426,12 +14514,16 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try self.codegen.emit.movMemReg(.w64, .RSP, 0, .R10);
                         try self.codegen.emit.movRegReg(.w64, .RBP, .RAX);
                     }
+                    // The frame is gone: the stack is as the callee's entry
+                    // expects it, the return address on top.
+                    try self.frame_marks.note(self.allocator, self.codegen.currentOffset(), FrameBuilder.unframedState(.x86_64, 8));
                     if (proc.code_start.get()) |code_start| {
                         try self.emitInternalCodeAddress(.{ .proc = proc.id }, code_start, tail_call_target_reg);
                     } else {
                         try self.emitPendingProcAddress(call.proc, tail_call_target_reg);
                     }
                     try self.codegen.emit.jmpReg(tail_call_target_reg);
+                    try self.frame_marks.note(self.allocator, self.codegen.currentOffset(), FrameBuilder.framedState(.x86_64, 0));
                 },
             }
         }
@@ -18337,7 +18429,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try self.codegen.emitAnd(widths.word_width, total, total, field);
                     try self.emitAddImm(widths.word_width, total, total, prefix);
                     try self.emitStore(widths.word_width, frame_ptr, self.localSlot(local), total);
-                    try self.emitAddImm(widths.word_width, total, total, @intCast(builtins.erased_callable.capture_offset + self.erased_capture_prefix));
+                    try self.emitAddImm(widths.word_width, total, total, @intCast(builtins.erased_callable.captureOffset(target_ptr_size) + self.erased_capture_prefix));
                     try self.emitLoad(.w32, field, desc_reg, desc_size_offset);
                     try self.codegen.emitAdd(widths.word_width, total, total, field);
                     continue;
@@ -19377,6 +19469,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const body_start = self.codegen.currentOffset();
             const relocs_before = self.codegen.relocations.items.len;
 
+            const marks_before = self.frame_marks.list.items.len;
+
             // Keep this proc unresolved while generating its body. Recursive self-calls
             // then use the same pending-call path as any other forward proc call, and
             // get patched once the final prologue start is known.
@@ -19490,6 +19584,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .x86_64 => @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE),
                 };
                 var builder = CodeGen.DeferredFrameBuilder.init();
+                builder.setMarks(&self.frame_marks, self.allocator);
                 builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                 builder.setStackSize(actual_locals);
                 builder.setStackProbeRequired(stack_probe_required);
@@ -19507,6 +19602,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .x86_64 => @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE),
                 };
                 var builder = CodeGen.DeferredFrameBuilder.init();
+                builder.setMarks(&self.frame_marks, self.allocator);
                 builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                 builder.setStackSize(actual_locals);
                 switch (isa) {
@@ -19529,17 +19625,19 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 // move it in front.
                 const prologue_start = body_start;
                 const prologue_at = self.codegen.currentOffset();
+                const prologue_marks_start = self.frame_marks.list.items.len;
                 const actual_locals: u32 = switch (isa) {
                     .x86_64 => @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE),
                     .aarch64 => @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE),
                 };
                 const frame_size: u32 = switch (isa) {
                     .x86_64 => blk: {
-                        try self.codegen.emitPrologueWithAllocAndStackProbe(actual_locals, stack_probe_required);
+                        try self.codegen.emitPrologueWithAllocAndStackProbe(actual_locals, stack_probe_required, &self.frame_marks);
                         break :blk actual_locals;
                     },
                     .aarch64 => blk: {
                         var frame_builder = CodeGen.DeferredFrameBuilder.init();
+                        frame_builder.setMarks(&self.frame_marks, self.allocator);
                         frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                         frame_builder.setStackSize(actual_locals);
                         frame_builder.setStackProbeRequired(stack_probe_required);
@@ -19627,6 +19725,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     self.codegen.callee_saved_used,
                     @intCast(final_epilogue - prologue_start),
                     true,
+                    try self.commitFrameMarks(marks_before, prologue_marks_start, body_start, prologue_at, prologue_size),
                 );
             }
 
@@ -22894,6 +22993,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             var frame_size: u32 = 0;
             var callee_saved_mask: u32 = 0;
             var epilogue_offset: u32 = 0;
+            var marks: MarkRun = .{};
 
             // Incoming C-ABI pieces that arrive on the caller's stack. On
             // x86_64 they are copied in the body ([rbp + fixed offset]); on
@@ -22922,6 +23022,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const body_start = self.codegen.currentOffset();
                     const relocs_before = self.codegen.relocations.items.len;
 
+                    const marks_before = self.frame_marks.list.items.len;
+
                     if (self.generation_mode.internalEntrypoints()) {
                         // The compiler and the shim call the wrapper with the
                         // (ret_ptr, args_ptr) convention.
@@ -22939,6 +23041,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const actual_locals: u32 = @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE);
                     {
                         var builder = CodeGen.DeferredFrameBuilder.init();
+                        builder.setMarks(&self.frame_marks, self.allocator);
                         builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                         builder.setStackSize(actual_locals);
                         try builder.emitEpilogue(&self.codegen.emit);
@@ -22951,8 +23054,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     self.codegen.emit.buf.shrinkRetainingCapacity(body_start);
 
                     const prologue_start = self.codegen.currentOffset();
+                    const prologue_marks_start = self.frame_marks.list.items.len;
                     {
                         var frame_builder = CodeGen.DeferredFrameBuilder.init();
+                        frame_builder.setMarks(&self.frame_marks, self.allocator);
                         frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                         frame_builder.setStackSize(actual_locals);
                         _ = try frame_builder.emitPrologue(&self.codegen.emit);
@@ -22961,6 +23066,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try self.emitEntryIncomingStackCopies(incoming_stack_copies.items, @intCast(frame_size));
                     const prologue_size_val = self.codegen.currentOffset() - prologue_start;
                     prologue_size = @intCast(prologue_size_val);
+                    marks = try self.commitFrameMarks(marks_before, prologue_marks_start, body_start, prologue_start, prologue_size_val);
                     stack_alloc = actual_locals;
                     callee_saved_mask = self.codegen.callee_saved_used;
 
@@ -23005,6 +23111,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const body_start = self.codegen.currentOffset();
                     const relocs_before = self.codegen.relocations.items.len;
 
+                    const marks_before = self.frame_marks.list.items.len;
+
                     if (self.generation_mode.internalEntrypoints()) {
                         // The compiler and the shim call the wrapper with the
                         // (ret_ptr, args_ptr) convention.
@@ -23027,6 +23135,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const actual_locals_x86: u32 = @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE);
                     {
                         var builder = CodeGen.DeferredFrameBuilder.init();
+                        builder.setMarks(&self.frame_marks, self.allocator);
                         builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                         builder.setStackSize(actual_locals_x86);
                         try builder.emitEpilogue(&self.codegen.emit);
@@ -23037,10 +23146,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     // move it in front.
                     const prologue_start_x86 = body_start;
                     const prologue_at = self.codegen.currentOffset();
-                    try self.codegen.emitPrologueWithAlloc(actual_locals_x86);
+                    const prologue_marks_start = self.frame_marks.list.items.len;
+                    try self.codegen.emitPrologueWithAllocAndStackProbe(actual_locals_x86, false, &self.frame_marks);
                     const prologue_size_x86 = try self.placeDeferredPrologue(body_start, prologue_at);
 
                     prologue_size = @intCast(prologue_size_x86);
+                    marks = try self.commitFrameMarks(marks_before, prologue_marks_start, body_start, prologue_at, prologue_size_x86);
                     stack_alloc = actual_locals_x86;
                     frame_size = actual_locals_x86;
                     callee_saved_mask = self.codegen.callee_saved_used;
@@ -23081,6 +23192,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 callee_saved_mask,
                 epilogue_offset,
                 true,
+                marks,
             );
             try self.code_regions.append(self.allocator, .{
                 .start = func_start,
@@ -23802,6 +23914,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     frame_info.callee_saved_mask,
                     frame_info.epilogue_offset,
                     frame_info.uses_frame_pointer,
+                    try self.appendAssembledMarks(frame_info.marks),
                 );
             }
             try self.code_regions.append(self.allocator, .{ .start = start, .end = end, .entry = entry, .kind = kind });
@@ -24288,7 +24401,7 @@ test "issue 13186: x64mac inline expect site survives unit image construction" {
         &symbols,
         codegen.codegen.relocations.items,
         &.{},
-        &.{},
+        .{},
         null,
         false,
     );
@@ -24323,10 +24436,10 @@ test "x86_64 expect sites are zero-extended 32-bit fields in every object format
 
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
-        const image = try writer.indexedImageObject(arena.allocator(), target, code, .{}, 0, &symbols, codegen.codegen.relocations.items, &.{}, &.{}, null, false);
+        const image = try writer.indexedImageObject(arena.allocator(), target, code, .{}, 0, &symbols, codegen.codegen.relocations.items, &.{}, .{}, null, false);
         var encoded: std.ArrayList(u8) = .empty;
         defer encoded.deinit(allocator);
-        try writer.generateIndexedObjectFileWithDebug(allocator, target, code, .{}, 0, &symbols, codegen.codegen.relocations.items, &.{}, &.{}, null, &encoded);
+        try writer.generateIndexedObjectFileWithDebug(allocator, target, code, .{}, 0, &symbols, codegen.codegen.relocations.items, &.{}, .{}, null, &encoded);
         try std.testing.expectEqual(@as(usize, 2), image.relocs.len);
         for (image.relocs, [_]u64{ 1, 7 }, [_]i64{ 0, std.math.maxInt(u32) }) |reloc, offset, addend| {
             try std.testing.expectEqual(UnitImage.RelocKind.abs32, reloc.kind);
