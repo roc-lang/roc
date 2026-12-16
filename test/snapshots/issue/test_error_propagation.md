@@ -37,13 +37,23 @@ TYPE MISMATCH - test_error_propagation.md:6:9:6:15
 		(document
 			(source-region (file "test_error_propagation.md") (start 6 9) (end 6 15) (annotation error) (line-text "value = \"test\""))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "GoodAlias")
-			(annotation-end))))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or another type with a")
+			(reflow " ")
+			(annotated code "from_quote")
+			(reflow " ")
+			(reflow "method."))))
 ~~~
 # TOKENS
 ~~~zig

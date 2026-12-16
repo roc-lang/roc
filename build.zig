@@ -625,10 +625,14 @@ fn debugBuildsWithSha(target: ResolvedTarget) bool {
 /// jobs recompiled the tools and most test binaries instead of reusing them.
 /// ci/tidy.zig bans compiling for `b.graph.host` for that reason.
 ///
-/// Other architectures keep the detected CPU, as the default target does.
+/// Other architectures keep the detected CPU with the floor `withSha256Floor`
+/// adds, as the default target does. On aarch64 the floor is what lets the
+/// tools hash at all, and it does not depend on detection finding the `sha2`
+/// extension: Zig's detection on Windows reports a generic CPU without it even
+/// on CPUs that have it.
 fn hostToolTarget(b: *std.Build, optimize: OptimizeMode) ResolvedTarget {
-    if (builtin.target.cpu.arch != .x86_64) return b.graph.host;
-    return withSha256Floor(b, b.resolveTargetQuery(.{ .cpu_model = .baseline }), optimize);
+    const query: std.Target.Query = if (builtin.target.cpu.arch == .x86_64) .{ .cpu_model = .baseline } else .{};
+    return withSha256Floor(b, b.resolveTargetQuery(query), optimize);
 }
 
 /// Raise an aarch64 compiler target's CPU floor to include the SHA-256
@@ -1256,17 +1260,6 @@ fn createInstallModule(b: *std.Build, roc_modules: modules.RocModules) *std.Buil
             .{ .name = "base", .module = roc_modules.base },
             .{ .name = "ctx", .module = roc_modules.ctx },
             .{ .name = "unbundle", .module = roc_modules.unbundle },
-        },
-    });
-}
-
-/// The CLI's cached test-outcome file codec (`src/cli/test_outcome_file.zig`)
-/// as a standalone module so fuzzers can exercise `parse` without pulling the CLI.
-fn createTestOutcomeFileModule(b: *std.Build, roc_modules: modules.RocModules) *std.Build.Module {
-    return b.createModule(.{
-        .root_source_file = b.path("src/cli/test_outcome_file.zig"),
-        .imports = &.{
-            .{ .name = "base", .module = roc_modules.base },
         },
     });
 }
@@ -2176,6 +2169,17 @@ const wasm_static_lib_carts = [_]WasmStaticLibCart{
     .{ .app = "issue_12782_i128_narrow_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_12782_i128_narrow_static_lib_app.wasm", .run_args = &.{ "--expected", "u8=Ok(3) u16=Ok(3) i8=Ok(3) i16=Ok(3) u32=Ok(3) i64=Ok(3) neg_u8=Err(OutOfRange) neg_i8=Ok(-3) big_u8=Err(OutOfRange) big_u16=Ok(300) un_u8=Ok(3) un_i16=Ok(3)" } },
     .{ .app = "issue_12782_i128_narrow_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_12782_i128_narrow_v1_static_lib_app.wasm", .target = "wasm32v1", .run_args = &.{ "--expected", "u8=Ok(3) u16=Ok(3) i8=Ok(3) i16=Ok(3) u32=Ok(3) i64=Ok(3) neg_u8=Err(OutOfRange) neg_i8=Ok(-3) big_u8=Err(OutOfRange) big_u16=Ok(300) un_u8=Ok(3) un_i16=Ok(3)" } },
     .{ .app = "issue_12782_i128_narrow_static_lib_app.roc", .options = &.{"--opt=size"}, .output = "issue_12782_i128_narrow_size_static_lib_app.wasm", .run_args = &.{ "--expected", "u8=Ok(3) u16=Ok(3) i8=Ok(3) i16=Ok(3) u32=Ok(3) i64=Ok(3) neg_u8=Err(OutOfRange) neg_i8=Ok(-3) big_u8=Err(OutOfRange) big_u16=Ok(300) un_u8=Ok(3) un_i16=Ok(3)" } },
+    // A string pattern that misses on its second delimiter leaves the value
+    // the next branch binds intact (#13426).
+    .{ .app = "issue_13426_str_match_miss_capture_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_13426_str_match_miss_capture_static_lib_app.wasm", .run_args = &.{ "--expected", "1 2" } },
+    .{ .app = "issue_13426_str_match_miss_capture_static_lib_app.roc", .options = &.{ "--opt=dev", "--specialize=no" }, .output = "issue_13426_str_match_miss_capture_boxy_static_lib_app.wasm", .run_args = &.{ "--expected", "1 2" } },
+    .{ .app = "issue_13426_str_match_miss_capture_static_lib_app.roc", .options = &.{"--opt=speed"}, .output = "issue_13426_str_match_miss_capture_speed_static_lib_app.wasm", .run_args = &.{ "--expected", "1 2" } },
+    // 128-bit division by constants and Dec multiplication by literals give the general results.
+    .{ .app = "issue_13120_constant_division_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_13120_constant_division_static_lib_app.wasm", .run_args = &.{ "--expected", "8560023612464098840356332485011982093 -47563564989796574423723 -2467113629631771880881254 306601077135995524505870214127947545914 100545767844800574170399395428677235505 -46929946535769473459149627193122369783" } },
+    .{ .app = "issue_13120_constant_division_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_13120_constant_division_v1_static_lib_app.wasm", .target = "wasm32v1", .run_args = &.{ "--expected", "8560023612464098840356332485011982093 -47563564989796574423723 -2467113629631771880881254 306601077135995524505870214127947545914 100545767844800574170399395428677235505 -46929946535769473459149627193122369783" } },
+    .{ .app = "issue_13120_constant_division_static_lib_app.roc", .options = &.{"--opt=speed"}, .output = "issue_13120_constant_division_speed_static_lib_app.wasm", .run_args = &.{ "--expected", "8560023612464098840356332485011982093 -47563564989796574423723 -2467113629631771880881254 306601077135995524505870214127947545914 100545767844800574170399395428677235505 -46929946535769473459149627193122369783" } },
+    .{ .app = "issue_13120_dec_literal_bounds_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_13120_dec_literal_bounds_static_lib_app.wasm", .run_args = &.{ "--expected", "3402823669209384634633746074317682114 -3402823669209384634633746074317682114 3402823669209384634633746074317682115 -3402823669209384634633746074317682115 -34028236692093846346337460743176821145 34028236692093846346337460743176821145 -34028236692093846346337460743176821147 34028236692093846346337460743176821147 170141183460469231731687303715884 -170141183460469231731687303715884 0 0 1 170141183460469231731687303715884105726 -170141183460469231731687303715884105726 340282366920938463463374607431722661 -340282366920938463463374607431722661 340282366920938463463374607431846118 -340282366920938463463374607431846118" } },
+    .{ .app = "issue_13120_dec_literal_bounds_static_lib_app.roc", .options = &.{"--opt=speed"}, .output = "issue_13120_dec_literal_bounds_speed_static_lib_app.wasm", .run_args = &.{ "--expected", "3402823669209384634633746074317682114 -3402823669209384634633746074317682114 3402823669209384634633746074317682115 -3402823669209384634633746074317682115 -34028236692093846346337460743176821145 34028236692093846346337460743176821145 -34028236692093846346337460743176821147 34028236692093846346337460743176821147 170141183460469231731687303715884 -170141183460469231731687303715884 0 0 1 170141183460469231731687303715884105726 -170141183460469231731687303715884105726 340282366920938463463374607431722661 -340282366920938463463374607431722661 340282366920938463463374607431846118 -340282366920938463463374607431846118" } },
     .{ .app = "issue_13017_empty_utf8_concat_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_13017_empty_utf8_concat_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced" } },
     .{ .app = "str_to_utf8_shapes_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "str_to_utf8_shapes_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced" } },
     .{ .app = "str_to_utf8_shapes_static_lib_app.roc", .options = &.{"--opt=speed"}, .output = "str_to_utf8_shapes_speed_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced" } },
@@ -2188,6 +2192,13 @@ const wasm_static_lib_carts = [_]WasmStaticLibCart{
     .{ .app = "issue_13020_empty_view_releases_source_static_lib_app.roc", .options = &.{"--opt=speed"}, .output = "issue_13020_empty_view_releases_source_speed_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--max-allocs", "2" } },
     .{ .app = "drop_last_in_place_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "drop_last_in_place_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--max-allocs", "2" } },
     .{ .app = "drop_last_in_place_static_lib_app.roc", .options = &.{"--opt=speed"}, .output = "drop_last_in_place_speed_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--max-allocs", "2" } },
+    // Removing and reinserting a key in a dictionary held by one box reuses
+    // its lists. Each round allocates only `edit`'s boxes (two per round in
+    // dev and size, which keep `edit` a call); copying the entries on every
+    // reinsert would add at least one allocation per round.
+    .{ .app = "dict_remove_reinsert_box_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "dict_remove_reinsert_box_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--max-allocs", "480" } },
+    .{ .app = "dict_remove_reinsert_box_static_lib_app.roc", .options = &.{"--opt=size"}, .output = "dict_remove_reinsert_box_size_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--max-allocs", "480" } },
+    .{ .app = "dict_remove_reinsert_box_static_lib_app.roc", .options = &.{"--opt=speed"}, .output = "dict_remove_reinsert_box_speed_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--max-allocs", "260" } },
     .{ .app = "list_rest_patterns_static_lib_app.roc", .options = &.{ "--opt=dev", "--specialize=yes" }, .output = "list_rest_patterns_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--max-allocs", "4" } },
     .{ .app = "list_rest_patterns_static_lib_app.roc", .options = &.{"--opt=speed"}, .output = "list_rest_patterns_speed_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--max-allocs", "4" } },
     .{ .app = "release_excess_capacity_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "release_excess_capacity_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced" } },
@@ -2237,6 +2248,7 @@ pub fn build(b: *std.Build) void {
     const run_check_match_extension_codegen_step = b.step("run-check-match-extension-codegen", "Check the pinned instruction counts for the match-extension loop");
     const run_check_baseline_codegen_step = b.step("run-check-baseline-codegen", "Check that v1 targets emit no instruction above the architecture baseline");
     const run_check_str_eq_same_allocation_step = b.step("run-check-str-eq-same-allocation", "Check that comparing a string against itself does not read its bytes");
+    const run_check_record_consumer_copies_step = b.step("run-check-record-consumer-copies", "Check that a record costs the same copies whether its consumer is applied to it or passed down to it");
     const build_snapshot_tool_step = b.step("build-snapshot-tool", "Build the snapshot tool");
     const build_valgrind_step = b.step("build-valgrind", "Build roc and the snapshot tool, and copy the native str and int test hosts into the checkout, for the CI Valgrind job");
     const run_check_snapshots_step = b.step("run-check-snapshots", "Regenerate snapshots and fail if tracked snapshots changed");
@@ -3064,6 +3076,11 @@ pub fn build(b: *std.Build) void {
     run_str_eq_same_allocation_check.setCwd(test_fixtures.cachedRoot(&.{build_test_hosts_step}));
     run_str_eq_same_allocation_check.step.dependOn(build_test_hosts_step);
     run_check_str_eq_same_allocation_step.dependOn(&run_str_eq_same_allocation_check.step);
+
+    const run_record_consumer_copies_check = b.addSystemCommand(&.{ "bash", "ci/check_record_consumer_copies.sh" });
+    run_record_consumer_copies_check.addFileArg(fixture_roc);
+    run_record_consumer_copies_check.setCwd(test_fixtures.cachedRoot(&.{}));
+    run_check_record_consumer_copies_step.dependOn(&run_record_consumer_copies_check.step);
 
     // Glue ABI locks compile the generated bindings themselves. Zig is checked
     // for every native architecture/OS plus wasm, C is checked against the
@@ -6020,7 +6037,6 @@ fn addFuzzLane(
     fuzz_obj.root_module.addImport("compiled_builtins", compiled_builtins_module);
     fuzz_obj.root_module.addImport("lowering_policy", createLoweringPolicyModule(b, roc_modules));
     fuzz_obj.root_module.addImport("cli_install", createInstallModule(b, roc_modules));
-    fuzz_obj.root_module.addImport("test_outcome_file", createTestOutcomeFileModule(b, roc_modules));
     fuzz_obj.step.dependOn(&write_compiled_builtins.step);
     add_tracy(b, roc_modules.build_options, fuzz_obj, target, false, tracy);
 
@@ -6121,8 +6137,11 @@ fn addVendoredAfl(b: *std.Build, target: ResolvedTarget) ?VendoredAfl {
     compiler_rt.root_module.addIncludePath(afl_src.path("include"));
     compiler_rt.root_module.addIncludePath(afl_src.path("instrumentation"));
 
-    // The tools run on the build host, whatever the fuzz target is. Their
-    // sources and flags follow AFL++'s GNUmakefile (without Python and zlib).
+    // The musl release ships these tools alongside the fuzzers. Using the
+    // host ABI on a glibc runner would make the bundle depend on its loader.
+    const tool_target = if (target.result.abi.isMusl()) target else hostToolTarget(b, .fast);
+
+    // The tools' sources and flags follow AFL++'s GNUmakefile (without Python and zlib).
     const tools = b.step("build-afl-tools", "Build the AFL++ command line tools into zig-out/AFLplusplus/bin");
     const bin_dir = "AFLplusplus/bin";
     const tool_flags: []const []const u8 = &.{
@@ -6156,7 +6175,7 @@ fn addVendoredAfl(b: *std.Build, target: ResolvedTarget) ?VendoredAfl {
         const tool = b.addExecutable(.{
             .name = spec.name,
             .root_module = b.createModule(.{
-                .target = hostToolTarget(b, .fast),
+                .target = tool_target,
                 .optimize = .fast,
                 .link_libc = true,
             }),
