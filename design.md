@@ -4828,9 +4828,8 @@ expression becomes a block that binds its value, stores it, and yields it:
 ```
 
 A source region that runs only conditionally (the right operand of `and` or
-`or`, an `if` or `match` branch, and the payload of an applied tag, which is
-conditional on nothing but shares the mechanism) also owns a slot, set to
-`Ok({})` when control enters the region. A slot still holding `Err({})` when
+`or`, and an `if` or `match` branch) also owns a slot, set to `Ok({})` when
+control enters the region. A slot still holding `Err({})` when
 the expect fails means its expression never ran, which the diagram shows as
 `(not evaluated)` over a `~~~~` underline of the largest unreached region.
 
@@ -4840,16 +4839,21 @@ The expect's body becomes:
 {
     var $#expect_slot_0 = Err({})
     ...
-    <body> or <capture report>
+    if <body> True else <capture report>
 }
 ```
 
 where the capture report is an `e_expect_err` whose message expression is the
-list `[Str.inspect($#expect_slot_0), ...]`. The `or` is an `e_if` with origin
-`short_circuit_or`, so a passing expect never renders anything: its only cost
-is storing the values. A `?` inside the final expression reports the same
+list `[Str.inspect($#expect_slot_0), ...]`. A passing expect never renders
+anything: its only cost is storing the values. The `if` has origin
+`expect_capture`: it stands for the body, so the checker gives it the body's
+type and checks no `Bool` relation of its own, leaving the `expect` statement
+to require a `Bool` body exactly as it does for an expect that is not
+diagrammed. A `?` inside the final expression reports the same
 list, limited to the slots created before it, followed by the rendering of the
-`Err` payload; slots created later belong to code that cannot have run.
+`Err` payload; slots created later belong to code that cannot have run. A `?`
+in a statement ahead of the final expression has nothing of the final
+expression to show, so it keeps the plain `e_expect_err` over its payload.
 
 A capture block whose expression diverges, or is a runtime error node, is left
 as written.
@@ -4865,14 +4869,16 @@ is captured and where its diagram column is anchored:
 - A `|>` or `->` pipeline step: the called name after the arrow, the same
   place an ordinary call to it anchors.
 - A binary or unary operator: the operator.
-- A list, tuple, record or interpolated string: its opening delimiter when it
-  fits on one line, otherwise its closing delimiter, so a multi-line literal's
-  value hangs under its last line.
-- `if` and `match` in final position are not themselves captured; their
-  condition and branches are.
+- A list, tuple or record: its opening delimiter when it fits on one line,
+  otherwise its closing delimiter, so a multi-line literal's value hangs
+  under its last line. A string: its opening quote. An applied tag: the tag.
+  Each of these is captured only when something inside it is, because
+  otherwise the source already shows its value.
+- An `if` or `match`: its keyword. One in final position is not itself
+  captured; its condition and branches are.
 
-Literals with no subexpressions are not captured: the source already shows
-their value. A captured value whose rendering is `<function>` is dropped by
+Number, character and string literals, bare tags, and lambdas are not
+captured: the source already shows their value. A captured value whose rendering is `<function>` is dropped by
 the reporter, since naming a function's position tells the reader nothing.
 The same subexpression written twice is captured, and drawn, twice.
 

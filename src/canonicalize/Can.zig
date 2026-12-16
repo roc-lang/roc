@@ -4432,9 +4432,13 @@ const ExpectCapture = struct {
     /// This expect's records in node order. Their statement is filled in
     /// once it exists.
     records: std.ArrayList(ModuleEnv.ExpectCapture) = .empty,
-    /// The expression the diagram shows: the last expression of the
-    /// final-expression chain that canonicalization reached.
+    /// The expression the diagram shows. It is the body until
+    /// `final_reached`.
     final_region: Region,
+    /// Whether canonicalization has entered the final expression. A block's
+    /// final expression is the last thing in it, so everything this expect
+    /// canonicalizes from then on is inside the final expression.
+    final_reached: bool = false,
 
     fn deinit(self: *ExpectCapture, gpa: std.mem.Allocator) void {
         self.positions.deinit(gpa);
@@ -4556,7 +4560,11 @@ fn enterExpectCapturePosition(
             }
         }
         if (position.chain) {
-            capture.final_region = source_region;
+            // The branches of a final `if` or `match` are part of it.
+            if (!capture.final_reached and expr != .block) {
+                capture.final_region = source_region;
+                capture.final_reached = true;
+            }
             switch (expr) {
                 .block => |block| {
                     const statements = self.parse_ir.store.statementSlice(block.statements);
@@ -4909,7 +4917,7 @@ fn addExpectCaptureReport(
 /// {
 ///     var $slot_0 = Err({})
 ///     ...
-///     <body> or <capture report>
+///     if <body> True else <capture report>
 /// }
 /// ```
 fn finishExpectCaptureRoot(self: *Self, capture: *ExpectCapture, body: Expr.Idx, statement_region: Region) std.mem.Allocator.Error!Expr.Idx {
@@ -4946,7 +4954,7 @@ fn finishExpectCaptureRoot(self: *Self, capture: *ExpectCapture, body: Expr.Idx,
     const passed_or_report = try self.env.addExpr(Expr{ .e_if = .{
         .branches = branches,
         .final_else = report,
-        .origin = .short_circuit_or,
+        .origin = .expect_capture,
     } }, body_region);
 
     return try self.env.addExpr(CIR.Expr{ .e_block = .{
@@ -10268,8 +10276,9 @@ fn addTryErrBranchValue(
     region: Region,
 ) std.mem.Allocator.Error!Expr.Idx {
     return switch (self.expect_context) {
-        .top_level => if (self.expect_capture) |capture|
-            try self.addExpectCaptureReport(capture, .try_site, payload_expr, region, region)
+        // A `?` ahead of the final expression has nothing of it to show.
+        .top_level => if (self.expect_capture != null and self.expect_capture.?.final_reached)
+            try self.addExpectCaptureReport(self.expect_capture.?, .try_site, payload_expr, region, region)
         else
             try self.env.addExpr(CIR.Expr{ .e_expect_err = .{
                 .expr = payload_expr,

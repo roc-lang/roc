@@ -214,9 +214,8 @@ pub fn plan(
     const site = failing orelse return null;
     const final = root orelse return null;
     const site_kind = site.kindOf();
-    // A `?` in a statement ahead of the final expression has nothing of the
-    // final expression to show.
-    if (site_kind == .try_site and (site.region_start < final.region_start or site.region_end > final.region_end)) return null;
+    // Only a `?` inside the final expression reports captures.
+    std.debug.assert(site.region_start >= final.region_start and site.region_end <= final.region_end);
 
     const site_expr: CIR.Expr.Idx = @fromBackingInt(@intCast(site.node_idx));
     const snippet = env.getString(env.store.exprView(site_expr).e_expect_err.get(.snippet));

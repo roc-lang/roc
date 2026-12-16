@@ -7255,6 +7255,8 @@ fn conditionOutcome(
             .e_if => |conditional| blk: {
                 if (conditional.origin == .source) continue;
                 const branch = self.cir.store.getIfBranch(self.cir.store.sliceIfBranches(conditional.branches)[0]);
+                // A diagrammed expect's body is the condition.
+                if (conditional.origin == .expect_capture) break :blk branch.cond;
                 if (frame.phase == .start) break :blk branch.cond;
                 const rhs = if (conditional.origin == .short_circuit_and) branch.body else conditional.final_else;
                 const lhs = memo.get(branch.cond).?;
@@ -38777,6 +38779,11 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                     state.phase = .schedule_first_body;
                     continue;
                 }
+                if (if_.origin == .expect_capture) {
+                    // The `expect` statement relates its body to `Bool`.
+                    state.phase = .schedule_first_body;
+                    continue;
+                }
                 const result = try self.checkBoolOperand(first_branch.cond, frame.expr_region, .if_condition, env);
                 if (if_.origin == .source and result.isEstablished()) {
                     try self.warnIfComptimeConditionalExpr(first_branch.cond, .if_condition, expected);
@@ -38798,6 +38805,10 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                             .binop_expr = if_expr_idx,
                         } }, env);
                     }
+                    state.phase = .schedule_final_else;
+                    continue;
+                }
+                if (if_.origin == .expect_capture) {
                     state.phase = .schedule_final_else;
                     continue;
                 }
@@ -38917,6 +38928,16 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                     // The operator's value is a `Bool` whatever its operands
                     // are; whoever consumes it owns that relation.
                     _ = try self.unify(ModuleEnv.varFrom(if_expr_idx), try self.freshBool(env, frame.expr_region), env);
+                    return .done;
+                }
+                if (if_.origin == .expect_capture) {
+                    // The `if` stands for the expect's body, its condition.
+                    const body = self.cir.store.getIfBranch(branches[0]).cond;
+                    const body_var = if (try self.operandIsErroneousValue(body))
+                        try self.fresh(env, frame.expr_region)
+                    else
+                        ModuleEnv.varFrom(body);
+                    _ = try self.unify(ModuleEnv.varFrom(if_expr_idx), body_var, env);
                     return .done;
                 }
                 if (expected.branch_result) |expected_ret| {
@@ -39438,6 +39459,7 @@ fn shortCircuitOperator(origin: CIR.Expr.IfOrigin) ?problem.Context.BinopContext
         .source => null,
         .short_circuit_and => .@"and",
         .short_circuit_or => .@"or",
+        .expect_capture => null,
     };
 }
 

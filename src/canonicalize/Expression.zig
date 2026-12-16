@@ -751,6 +751,13 @@ pub const Expr = union(enum) {
         /// `lhs or rhs`: the branch condition is `lhs` and the final else is
         /// `rhs`.
         short_circuit_or,
+        /// The body of a diagrammed top-level `expect` (design.md "Expect
+        /// Failure Diagrams"): the branch condition is the body as written,
+        /// the branch body is `True`, and the final else is the capture
+        /// report, which fails the expect. The `if` stands for the body, so
+        /// its type is the condition's and the `expect` statement owns the
+        /// requirement that it is a `Bool`.
+        expect_capture,
     };
 
     pub const IfBranch = struct {
