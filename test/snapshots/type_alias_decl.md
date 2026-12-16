@@ -93,9 +93,9 @@ UNUSED VARIABLE - type_alias_decl.md:39:5:39:10
 			(annotated symbol-unqualified "person")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_person")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "type_alias_decl.md") (start 36 5) (end 36 11) (annotation error) (line-text "    person = { name: \"Alice\", age: 30 }"))))
 	(report
@@ -107,9 +107,9 @@ UNUSED VARIABLE - type_alias_decl.md:39:5:39:10
 			(annotated symbol-unqualified "color")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_color")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "type_alias_decl.md") (start 39 5) (end 39 10) (annotation error) (line-text "    color = Red")))))
 ~~~

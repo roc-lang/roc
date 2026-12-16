@@ -119,8 +119,6 @@ pub const Step = union(enum) {
     /// The rest slice of a list pattern: everything between `front` fixed
     /// elements and `back` fixed elements.
     list_rest: struct { front: u32, back: u32 },
-    /// The backing value of a nominal pattern (PR 9849 boundary rules).
-    nominal_backing,
     /// Capture `index` of a string-set arm with the given shape key.
     str_capture: struct { shape: u32, index: u32 },
     /// The record minus the fields its record pattern destructures.
@@ -358,10 +356,9 @@ pub fn Compiler(comptime Ctx: type) type {
                     .list_elem_front => |i| .{ .parent = parent.idx(), .tag = 4, .a = i, .b = 0 },
                     .list_elem_back => |i| .{ .parent = parent.idx(), .tag = 5, .a = i, .b = 0 },
                     .list_rest => |r| .{ .parent = parent.idx(), .tag = 6, .a = r.front, .b = r.back },
-                    .nominal_backing => .{ .parent = parent.idx(), .tag = 7, .a = 0, .b = 0 },
-                    .str_capture => |c| .{ .parent = parent.idx(), .tag = 8, .a = c.shape, .b = c.index },
-                    .record_rest => .{ .parent = parent.idx(), .tag = 9, .a = 0, .b = 0 },
-                    .retype => |key| .{ .parent = parent.idx(), .tag = 10, .a = key, .b = 0 },
+                    .str_capture => |c| .{ .parent = parent.idx(), .tag = 7, .a = c.shape, .b = c.index },
+                    .record_rest => .{ .parent = parent.idx(), .tag = 8, .a = 0, .b = 0 },
+                    .retype => |key| .{ .parent = parent.idx(), .tag = 9, .a = key, .b = 0 },
                 };
             }
 
@@ -434,9 +431,11 @@ pub fn Compiler(comptime Ctx: type) type {
                         },
                         .record, .tuple => try pending.append(self.arena, .{ .field = .{ .occ = current.occ, .ty = current.ty, .pat = current.pat, .index = 0 } }),
                         .nominal => {
+                            // A nominal value is its backing value, so the
+                            // backing pattern tests the same occurrence as a
+                            // bare pattern on the nominal does.
                             const sub = try self.ctx.nominalInner(current.pat, current.ty);
-                            const child = try self.intern(current.occ, .nominal_backing, sub.ty);
-                            try pending.append(self.arena, .{ .pattern = .{ .occ = child, .ty = sub.ty, .pat = sub.pat } });
+                            try pending.append(self.arena, .{ .pattern = .{ .occ = current.occ, .ty = sub.ty, .pat = sub.pat } });
                         },
                         .list => {
                             const view = self.ctx.listView(current.pat);
@@ -796,7 +795,7 @@ pub fn Compiler(comptime Ctx: type) type {
                             switch (seg.kind) {
                                 .leaves => task.acc = try self.buildLeaves(seg_rows, task.acc, task.miss),
                                 .rest_row => |info| return .{ .push = try self.restRowFrame(info.occ, seg_rows[0], task.acc, task.miss) },
-                                .group => |info| return .{ .push = try self.groupFrame(info.occ, info.ty, info.kind, seg_rows, task.acc, task.miss) },
+                                .group => |info| return .{ .push = try self.groupFrame(info, seg_rows, task.acc, task.miss) },
                             }
                         }
                         return .{ .ret = task.acc orelse try self.missTree(task.miss) };
@@ -862,9 +861,23 @@ pub fn Compiler(comptime Ctx: type) type {
                 /// optionally ending in an unguarded (terminal) leaf.
                 leaves,
                 /// A multiway test group on one occurrence.
-                group: struct { occ: OccId, ty: TypeId, kind: TestKind },
+                group: GroupInfo,
                 /// A single rest-pattern list row.
                 rest_row: struct { occ: OccId, ty: TypeId },
+            };
+
+            const GroupInfo = struct {
+                occ: OccId,
+                ty: TypeId,
+                kind: TestKind,
+                /// For a `.str_set` group, each row's shape key and
+                /// specialized row, computed while splitting the run.
+                str_rows: ?StrRows = null,
+            };
+
+            const StrRows = struct {
+                keys: []const u128,
+                specs: []const Row,
             };
 
             fn partition(self: *Builder, rows: []const Row) Ctx.LowerError![]const Segment {
@@ -902,10 +915,88 @@ pub fn Compiler(comptime Ctx: type) type {
                     // column, or its guard) continues with the rows after it.
                     const run = if (kind == .guard_lit) 1 else self.runLength(rows[i..], col.occ, kind);
                     std.debug.assert(run > 0);
+                    if (kind == .str_set) {
+                        try self.appendStrSetGroups(&segments, rows, i, i + run, col);
+                        i += run;
+                        continue;
+                    }
                     try segments.append(self.arena, .{ .start = i, .end = i + run, .kind = .{ .group = .{ .occ = col.occ, .ty = col.ty, .kind = kind } } });
                     i += run;
                 }
                 return segments.items;
+            }
+
+            /// Split the string-test run `rows[start..end]` into groups. String
+            /// shapes overlap (`"ab"` matches both `"a${_}"` and `"${_}b"`),
+            /// and a `str_match_set` takes only its first matching arm, so
+            /// once a row whose string test passed fails later (its guard,
+            /// another column, or a refutable capture), matching must go on
+            /// with the rows after it, including those whose shapes come
+            /// later in the set. Such a row therefore ends its group whenever
+            /// a later row of its group could match the same string with
+            /// another shape; the rows after it form the next group, reached
+            /// through the group's exit. Rows of the same shape merge into
+            /// one arm in source order and retry each other directly, and two
+            /// different string literals never match the same string, so
+            /// neither needs a split.
+            fn appendStrSetGroups(self: *Builder, segments: *std.ArrayList(Segment), rows: []const Row, start: usize, end: usize, col: Col) Ctx.LowerError!void {
+                const n = end - start;
+                const keys = try self.arena.alloc(u128, n);
+                const specs = try self.arena.alloc(Row, n);
+                const is_lit = try self.arena.alloc(bool, n);
+                for (rows[start..end], keys, specs, is_lit) |row, *key, *spec, *lit| {
+                    const row_col = colAt(row, col.occ).?;
+                    key.* = try self.ctx.ctorKey(row_col.pat, row_col.ty);
+                    spec.* = try self.specStrRow(row, row_col, @truncate(key.*));
+                    lit.* = self.ctx.patKind(row_col.pat) == .str_lit;
+                }
+
+                // Walking up from the end of the run, the state describes the
+                // rows below in the same group (a later group is reached
+                // through the exit anyway): `pattern_after` says one has an
+                // interpolation pattern, `shape_after` is the shape of the row
+                // just below, and `mixed_after` says they have more than one
+                // shape.
+                const ends_group = try self.arena.alloc(bool, n);
+                var pattern_after = false;
+                var any_after = false;
+                var mixed_after = false;
+                var shape_after: u128 = 0;
+                var k = n;
+                while (k > 0) {
+                    k -= 1;
+                    const can_fail = specs[k].guard != null or specs[k].cols.len != 0;
+                    const overlapped = if (is_lit[k])
+                        pattern_after
+                    else
+                        any_after and (mixed_after or shape_after != keys[k]);
+                    ends_group[k] = can_fail and overlapped;
+                    if (ends_group[k]) {
+                        pattern_after = false;
+                        any_after = false;
+                        mixed_after = false;
+                    }
+                    if (any_after and shape_after != keys[k]) mixed_after = true;
+                    any_after = true;
+                    shape_after = keys[k];
+                    if (!is_lit[k]) pattern_after = true;
+                }
+
+                var group_start: usize = 0;
+                for (ends_group, 0..) |ends, idx| {
+                    if (!ends and idx + 1 != n) continue;
+                    try segments.append(self.arena, .{
+                        .start = start + group_start,
+                        .end = start + idx + 1,
+                        .kind = .{ .group = .{
+                            .occ = col.occ,
+                            .ty = col.ty,
+                            .kind = .str_set,
+                            .str_rows = .{ .keys = keys[group_start .. idx + 1], .specs = specs[group_start .. idx + 1] },
+                        } },
+                    });
+                    group_start = idx + 1;
+                }
             }
 
             /// Build a run of leaf and guard rows in front of `below`, the
@@ -990,7 +1081,10 @@ pub fn Compiler(comptime Ctx: type) type {
                 return try self.mk(.{ .exit_join = .{ .id = exit_id, .cont = state.cont, .inner = inner } });
             }
 
-            fn groupFrame(self: *Builder, occ: OccId, occ_ty: TypeId, kind: TestKind, rows: []const Row, below: ?*Tree, miss: Miss) Ctx.LowerError!CompileFrame {
+            fn groupFrame(self: *Builder, info: GroupInfo, rows: []const Row, below: ?*Tree, miss: Miss) Ctx.LowerError!CompileFrame {
+                const occ = info.occ;
+                const occ_ty = info.ty;
+                const kind = info.kind;
                 // Arm collection preserves first-appearance order; rows with
                 // the same constructor identity merge into one arm in source
                 // order, which is what makes guard fallthrough inside an arm
@@ -1001,9 +1095,9 @@ pub fn Compiler(comptime Ctx: type) type {
                 var arm_rows: std.ArrayList(std.ArrayList(Row)) = .empty;
                 var key_index: std.AutoHashMap(u128, usize) = .init(self.arena);
 
-                for (rows) |row| {
+                for (rows, 0..) |row, row_index| {
                     const col = colAt(row, occ).?;
-                    const key = try self.ctx.ctorKey(col.pat, col.ty);
+                    const key = if (info.str_rows) |str_rows| str_rows.keys[row_index] else try self.ctx.ctorKey(col.pat, col.ty);
                     const gop = try key_index.getOrPut(key);
                     if (!gop.found_existing) {
                         gop.value_ptr.* = arm_keys.items.len;
@@ -1014,7 +1108,7 @@ pub fn Compiler(comptime Ctx: type) type {
                     const spec = switch (kind) {
                         .tag, .tag_name, .callable => try self.specTagRow(row, col, kind),
                         .int_switch, .eq_chain, .guard_lit => try self.specLiteralRow(row, col),
-                        .str_set => try self.specStrRow(row, col, @truncate(key)),
+                        .str_set => info.str_rows.?.specs[row_index],
                         .list_len => try self.specListRow(row, col, .{ .exact = @truncate(key) }),
                     };
                     try arm_rows.items[gop.value_ptr.*].append(self.arena, spec);
@@ -1097,7 +1191,7 @@ pub fn Compiler(comptime Ctx: type) type {
         /// joinJump(JoinPointId) CFStmtId
         /// addExitJoin(id, body, remainder) CFStmtId      // empty params
         /// failTerminal() CFStmtId                        // per checker verdict
-        /// lirLocalForOcc(step: Step, ty, parent: ?LirLocal) LirLocal
+        /// lirLocalForOcc(step: Step, ty) LirLocal
         /// lirLocalDiscriminant/lirLocalU64() LirLocal
         /// isZstLirLocal(LirLocal) bool
         /// defineZst(target, next) CFStmtId
@@ -1109,7 +1203,6 @@ pub fn Compiler(comptime Ctx: type) type {
         /// readListElemFront(target, source, index, next) CFStmtId
         /// readListElemBack(target, source, len_local, back, next) CFStmtId
         /// readListRest(target, source, len_local, front, back, next) CFStmtId
-        /// readNominalBacking(target, backing_ty, source, nominal_ty, next) CFStmtId
         /// readRecordRest(target, rest_ty, source, record_ty, next) CFStmtId
         /// readRetype(target, ty, source, source_ty, next) CFStmtId
         /// tagNameTest(source, ty, pat, on_match, on_miss) CFStmtId
@@ -1444,7 +1537,6 @@ pub fn Compiler(comptime Ctx: type) type {
                         .tag_payload,
                         .callable_payload,
                         .list_elem_front,
-                        .nominal_backing,
                         .str_capture,
                         .record_rest,
                         .retype,
@@ -1501,7 +1593,7 @@ pub fn Compiler(comptime Ctx: type) type {
                         .list_elem_back => |j| return .{ .list_len = .{ .occ = entry.parent, .min_len = j } },
                         .list_rest => |r| return .{ .list_len = .{ .occ = entry.parent, .min_len = @as(u64, r.front) + r.back } },
                         .str_capture => |c| return .{ .str_arm = .{ .occ = entry.parent, .shape = c.shape } },
-                        .root, .field, .nominal_backing, .record_rest, .retype => walk = entry.parent,
+                        .root, .field, .record_rest, .retype => walk = entry.parent,
                     }
                 }
                 return .top;
@@ -1600,11 +1692,7 @@ pub fn Compiler(comptime Ctx: type) type {
                     // string arm, which registers them before entering the
                     // subtree; reaching here for one is a compiler bug.
                     std.debug.assert(entry.step != .str_capture);
-                    // Parents materialize before children (interning order),
-                    // so the parent's value local is already available for
-                    // layout-derived allocations (callable payloads).
-                    const parent = if (occ == .root) null else env.locals.get(entry.parent).?.value;
-                    locals.value = try self.ctx.lirLocalForOcc(entry.step, entry.ty, parent);
+                    locals.value = try self.ctx.lirLocalForOcc(entry.step, entry.ty);
                     try extractions.append(self.arena, .{ .occ = occ, .what = .value });
                 }
                 if (use.disc and locals.disc == null) {
@@ -1656,7 +1744,6 @@ pub fn Compiler(comptime Ctx: type) type {
                                 .list_elem_front => |index| try self.ctx.readListElemFront(target, parent, index, current),
                                 .list_elem_back => |back| try self.ctx.readListElemBack(target, parent, self.lenLocal(env, entry.parent), back, current),
                                 .list_rest => |r| try self.ctx.readListRest(target, parent, self.lenLocal(env, entry.parent), r.front, r.back, current),
-                                .nominal_backing => try self.ctx.readNominalBacking(target, entry.ty, parent, self.occEntry(entry.parent).ty, current),
                                 .record_rest => try self.ctx.readRecordRest(target, entry.ty, parent, self.occEntry(entry.parent).ty, current),
                                 .retype => try self.ctx.readRetype(target, entry.ty, parent, self.occEntry(entry.parent).ty, current),
                                 .str_capture => unreachable, // registered by the string arm
@@ -2364,46 +2451,133 @@ test "string arms with identical shapes merge and retry on guard failure" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // match { "${a}!" if g => 0, "${b}!" => 1, "x" => 2, _ => 3 }
-    const ctx = MockCtx{
-        .pats = &.{
-            .{ .str_pattern = .{ .shape = 7, .captures = &.{0xA} } },
-            .{ .str_pattern = .{ .shape = 7, .captures = &.{0xB} } },
-            .{ .str_lit = 3 },
-            .wildcard,
-            // capture binds (ids 4/5 unused; captures reference pat ids 10/11 below)
-        },
-        .variant_counts = &.{},
-    };
-    // Extend pats with capture bind patterns at ids 0xA and 0xB.
+    // match { "${a}!" if g => 0, "${b}!" => 1, _ => 2 }
     var pats: [12]MockPat = undefined;
-    for (ctx.pats, 0..) |p, i| pats[i] = p;
-    pats[4] = .wildcard;
-    pats[5] = .wildcard;
-    pats[6] = .wildcard;
-    pats[7] = .wildcard;
-    pats[8] = .wildcard;
-    pats[9] = .wildcard;
+    pats[0] = .{ .str_pattern = .{ .shape = 7, .captures = &.{0xA} } };
+    pats[1] = .{ .str_pattern = .{ .shape = 7, .captures = &.{0xB} } };
+    pats[2] = .wildcard;
+    for (3..10) |i| pats[i] = .wildcard;
     pats[0xA] = .{ .bind = 100 };
     pats[0xB] = .{ .bind = 101 };
-    const full_ctx = MockCtx{ .pats = &pats, .variant_counts = &.{} };
+    const ctx = MockCtx{ .pats = &pats, .variant_counts = &.{} };
 
-    var branches = mockBranches(4, .{ 0, 1, 2, 3 });
+    var branches = mockBranches(3, .{ 0, 1, 2 });
     branches[0].guard = 55;
-    const result = try buildMock(arena, full_ctx, 0, &branches);
+    const result = try buildMock(arena, ctx, 0, &branches);
 
     const node = result.tree.test_;
     try std.testing.expectEqual(TestKind.str_set, node.kind);
-    try std.testing.expectEqual(@as(usize, 2), node.arms.len);
-    // First arm: shape 7; rows 0 (guarded) then 1 merged in order.
+    try std.testing.expectEqual(@as(usize, 1), node.arms.len);
+    // Rows 0 (guarded) then 1 merged in order.
     const first_arm = node.arms[0].subtree.guard;
     try std.testing.expectEqual(@as(u32, 0), first_arm.branch_index);
     try std.testing.expectEqual(@as(u32, 1), first_arm.otherwise.leaf.branch_index);
     try std.testing.expectEqual(@as(usize, 1), first_arm.otherwise.leaf.binds.len);
     try std.testing.expectEqual(@as(u32, 101), first_arm.otherwise.leaf.binds[0].local);
-    // Guard failure retries the SAME arm's later row—not the group default.
-    try std.testing.expectEqual(@as(u32, 2), node.arms[1].subtree.leaf.branch_index);
+    try std.testing.expectEqual(@as(u32, 2), node.default.?.leaf.branch_index);
+}
+
+test "a string row that can fail after its test ends the group when a later shape overlaps" {
+    var arena_state = base.SingleThreadArena.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // match { "a${_}" if g => 0, "${_}b" => 1, "a${_}" => 2, _ => 3 }
+    // "ab" matches both shapes, so a false guard on row 0 must try row 1
+    // before row 2: row 0 tests alone, and rows 1 and 2 form the next group.
+    const ctx = MockCtx{
+        .pats = &.{
+            .{ .str_pattern = .{ .shape = 7, .captures = &.{null} } },
+            .{ .str_pattern = .{ .shape = 8, .captures = &.{null} } },
+            .{ .str_pattern = .{ .shape = 7, .captures = &.{null} } },
+            .wildcard,
+        },
+    };
+    var branches = mockBranches(4, .{ 0, 1, 2, 3 });
+    branches[0].guard = 55;
+    const result = try buildMock(arena, ctx, 0, &branches);
+
+    // Both the guard failure and the first test's miss reach the second
+    // group through one exit join.
+    const join = result.tree.exit_join;
+    const first = join.inner.test_;
+    try std.testing.expectEqual(TestKind.str_set, first.kind);
+    try std.testing.expectEqual(@as(usize, 1), first.arms.len);
+    const guard = first.arms[0].subtree.guard;
+    try std.testing.expectEqual(@as(u32, 0), guard.branch_index);
+    try std.testing.expectEqual(join.id, guard.otherwise.exit_);
+    try std.testing.expectEqual(join.id, first.default.?.exit_);
+
+    const second = join.cont.test_;
+    try std.testing.expectEqual(TestKind.str_set, second.kind);
+    try std.testing.expectEqual(@as(usize, 2), second.arms.len);
+    try std.testing.expectEqual(@as(u32, 1), second.arms[0].subtree.leaf.branch_index);
+    try std.testing.expectEqual(@as(u32, 2), second.arms[1].subtree.leaf.branch_index);
+    try std.testing.expectEqual(@as(u32, 3), second.default.?.leaf.branch_index);
+}
+
+test "a fallible string literal row keeps its group when only literals follow" {
+    var arena_state = base.SingleThreadArena.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // match { "x" if g => 0, "y" => 1, "x" => 2, _ => 3 }: different string
+    // literals never match the same string, so one group holds all three,
+    // and the guarded "x" retries the later "x" directly.
+    const ctx = MockCtx{
+        .pats = &.{
+            .{ .str_lit = 1 },
+            .{ .str_lit = 2 },
+            .{ .str_lit = 1 },
+            .wildcard,
+        },
+    };
+    var branches = mockBranches(4, .{ 0, 1, 2, 3 });
+    branches[0].guard = 55;
+    const result = try buildMock(arena, ctx, 0, &branches);
+
+    const node = result.tree.test_;
+    try std.testing.expectEqual(TestKind.str_set, node.kind);
+    try std.testing.expectEqual(@as(usize, 2), node.arms.len);
+    const x_arm = node.arms[0].subtree.guard;
+    try std.testing.expectEqual(@as(u32, 0), x_arm.branch_index);
+    try std.testing.expectEqual(@as(u32, 2), x_arm.otherwise.leaf.branch_index);
+    try std.testing.expectEqual(@as(u32, 1), node.arms[1].subtree.leaf.branch_index);
     try std.testing.expectEqual(@as(u32, 3), node.default.?.leaf.branch_index);
+}
+
+test "a string row's split considers only the rows of its own group" {
+    var arena_state = base.SingleThreadArena.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // match { "x" if g => 0, "y" if h => 1, "a${_}" => 2, _ => 3 }: "y" can
+    // fail and "a${_}" may match it too, so "y" ends its group. "x" stays in
+    // that group: below it there only "y" remains, and "a${_}" is tested
+    // after the group's exit anyway.
+    const ctx = MockCtx{
+        .pats = &.{
+            .{ .str_lit = 1 },
+            .{ .str_lit = 2 },
+            .{ .str_pattern = .{ .shape = 7, .captures = &.{null} } },
+            .wildcard,
+        },
+    };
+    var branches = mockBranches(4, .{ 0, 1, 2, 3 });
+    branches[0].guard = 55;
+    branches[1].guard = 56;
+    const result = try buildMock(arena, ctx, 0, &branches);
+
+    const join = result.tree.exit_join;
+    const first = join.inner.test_;
+    try std.testing.expectEqual(@as(usize, 2), first.arms.len);
+    try std.testing.expectEqual(join.id, first.arms[0].subtree.guard.otherwise.exit_);
+    try std.testing.expectEqual(join.id, first.arms[1].subtree.guard.otherwise.exit_);
+    try std.testing.expectEqual(join.id, first.default.?.exit_);
+    const second = join.cont.test_;
+    try std.testing.expectEqual(@as(usize, 1), second.arms.len);
+    try std.testing.expectEqual(@as(u32, 2), second.arms[0].subtree.leaf.branch_index);
+    try std.testing.expectEqual(@as(u32, 3), second.default.?.leaf.branch_index);
 }
 
 test "list exact lengths bucket into one length test with rest row below" {
