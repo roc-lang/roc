@@ -15286,24 +15286,26 @@ variable relates only to a record, the empty record, or a variable that is no
 tag row; a tag row's variable relates only to a tag union, the empty tag
 union, or a variable that is no record row. A literal's type is a number or a
 string and never a row, so a flex that is still a literal's type is no row of
-either kind. Anything else is a type mismatch at the relation, where the
-program wrote the non-row, and its recovery is the ordinary one for a
-rejected relation.
+either kind. `unify.rowKindEnd` is that one definition of a row of each kind,
+which the checker's own kind checks below read too. Anything else is a type
+mismatch at the relation, where the program wrote the non-row, and its
+recovery is the ordinary one for a rejected relation. The unifier keeps the
+variable whose kind refused it (`TypeMismatch.row_kind_refusal`), and the
+report says what that variable stands for and so what it can only be.
 
 Three sources give a variable its kind:
 
 - An annotated row's extension (`Check.requireAnnotatedRowExtKind`). A
-  variable another row of the same annotation or declaration already made the
-  other kind is related to a row of this kind, which reports the conflict
-  there, and the row annotation is erroneous; a declaration whose backing is
-  then erroneous is invalid, as for any malformed backing.
-- A record pattern's rest binder, which is related to a fresh record row
-  variable.
+  variable another row already made the other kind is reported there
+  (`row_kind_conflict`), and the row annotation is erroneous; a declaration
+  whose backing is then erroneous is invalid, as for any malformed backing.
+- A record pattern's rest binder.
 - A nominal application (`Check.requireNominalArgRowKinds`). The arguments of
   a nominal type are substituted for its formals rather than related to them,
-  so each argument for a formal of a row kind is related to a fresh variable
-  of that kind: `T(U8)` for `T(b) := { x : U8, ..b }` is a type mismatch at
-  `U8`, and a variable argument takes the kind. An alias needs no such
+  so each argument for a formal of a row kind is checked against that kind:
+  `T(U8)` for `T(b) := { x : U8, ..b }` is reported at `U8`
+  (`row_kind_type_argument`) and the argument is erroneous, and a variable
+  argument takes the kind. An alias needs no such
   relation: its arguments stand in its backing, where `validateAliasRows`
   reads them, and a record row there whose tail is a tag-row variable, or the
   reverse, fails that validation.

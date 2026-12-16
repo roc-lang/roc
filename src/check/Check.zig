@@ -9556,6 +9556,7 @@ fn appendTypeMismatch(
         .method_conflict = method_conflict,
         .local_type_escape = unifier.localTypeEscapeCause(&unify_env, expected, actual),
         .record_tail_refusal = self.unify_scratch.record_tail_refusal,
+        .row_kind_refusal = try unifier.snapshotRowKindRefusal(&unify_env),
         .tag_tail_closing = self.failedTagTailClosing(),
     } });
     try self.decideStrConversion(
@@ -30589,7 +30590,7 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
                         try self.markErroneous(anno_var);
                         return anno_gen_done;
                     }
-                    if (!ext_is_alias) try self.requireNominalArgRowKinds(ext_ref.local_var, anno_arg_vars, env);
+                    if (!ext_is_alias) try self.requireNominalArgRowKinds(ext_ref.local_var, ext_name, anno_arg_vars);
                     _ = try self.unify(anno_var, instantiated_var, env);
                 } else {
                     // If this external type is unresolved, can should've reported
@@ -30688,56 +30689,67 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
         try self.markErroneous(anno_var);
         return anno_gen_done;
     }
-    if (!decl_is_alias) try self.requireNominalArgRowKinds(decl_var, anno_arg_vars, env);
+    if (!decl_is_alias) try self.requireNominalArgRowKinds(decl_var, decl_name, anno_arg_vars);
     _ = try self.unify(anno_var, instantiated_var, env);
     return anno_gen_done;
 }
 
 /// A nominal declaration's formal that its backing uses as a row's extension
 /// is that kind of row wherever the declaration is applied, so each argument
-/// for one must be a row of its kind. An alias needs no such check: its
-/// arguments stand in its backing, where `validateAliasRows` reads them.
-/// The argument is related to a fresh variable of the formal's kind, so a
-/// non-row argument is a type mismatch at that argument, and a variable
-/// argument takes the formal's kind. `decl_var` is the declaration's
-/// template, whose arguments are its formals; they are read again for each
-/// argument, because relating one appends to the store holding them.
-fn requireNominalArgRowKinds(self: *Self, decl_var: Var, args: []const Var, env: *Env) Allocator.Error!void {
+/// for one must be a row of its kind (design.md "Row Kinds"). An alias needs
+/// no such check: its arguments stand in its backing, where
+/// `validateAliasRows` reads them. An argument that is no row of the kind is
+/// reported and erroneous; a variable argument takes the kind. `decl_var` is
+/// the declaration's template, whose arguments are its formals; they are
+/// read again for each argument, because reporting one appends to the store
+/// holding them.
+fn requireNominalArgRowKinds(self: *Self, decl_var: Var, type_name: Ident.Idx, args: []const Var) Allocator.Error!void {
     for (args, 0..) |arg, index| {
         const decl_nominal = self.types.resolveVar(decl_var).desc.content.structure.nominal_type;
         const formal = self.types.nominalDeclaredArgs(decl_nominal)[index];
         const word = self.types.resolveVarWord(formal).word;
-        const kind: RowKindRequirement = if (word.requiresRecordRow()) .record else if (word.requiresTagRow()) .tag_union else continue;
-        try self.relateToRowOfKind(arg, kind, env);
+        const kind: problem.RowKind = if (word.requiresRecordRow()) .record else if (word.requiresTagRow()) .tag_union else continue;
+        const end = unifier.rowKindEnd(self.types, self.types.resolveVarWord(arg), kind) orelse {
+            _ = try self.problems.appendProblem(.{ .row_kind_type_argument = .{
+                .region = self.getRegionAt(arg),
+                .type_name = type_name,
+                .argument = try self.snapshotVarForError(arg),
+                .kind = kind,
+            } });
+            try self.markErroneous(arg);
+            continue;
+        };
+        try self.requireRowKindAt(end, kind);
     }
 }
 
-const RowKindRequirement = enum { record, tag_union };
-
-/// Relate `var_` to a fresh variable of row kind `kind`: the unifier reports
-/// a type that is no row of that kind at `var_`, and a variable takes the
-/// kind.
-fn relateToRowOfKind(self: *Self, var_: Var, kind: RowKindRequirement, env: *Env) Allocator.Error!void {
-    const witness = try self.fresh(env, self.getRegionAt(var_));
-    switch (kind) {
-        .record => try self.types.requireRecordRow(witness),
-        .tag_union => try self.types.requireTagRow(witness),
+/// Give the class a row of kind `kind` ends in (`unifier.rowKindEnd`) that
+/// kind, when it is a variable: structure states its own kind.
+fn requireRowKindAt(self: *Self, end: types_mod.Store.ResolvedVarWord, kind: problem.RowKind) Allocator.Error!void {
+    switch (end.word.kind) {
+        .flex, .rigid => switch (kind) {
+            .record => try self.types.requireRecordRow(end.var_),
+            .tag_union => try self.types.requireTagRow(end.var_),
+        },
+        .alias, .field_presence, .err, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union, .empty_tag_union => {},
     }
-    _ = try self.unify(witness, var_, env);
 }
 
 /// Require the variable an annotation wrote after a row's `..` to be a row
 /// of that row's kind. A variable another row already made the other kind is
-/// related to a row of this kind, which reports the conflict there; the
-/// annotated row is then erroneous, and false is returned.
-fn requireAnnotatedRowExtKind(self: *Self, ext_var: Var, kind: RowKindRequirement, env: *Env) Allocator.Error!bool {
+/// reported, and false is returned: the annotated row is then erroneous.
+fn requireAnnotatedRowExtKind(self: *Self, ext_var: Var, kind: problem.RowKind) Allocator.Error!bool {
     const word = self.types.resolveVarWord(ext_var).word;
     const conflicts = switch (kind) {
         .record => word.requiresTagRow(),
         .tag_union => word.requiresRecordRow(),
     };
     if (conflicts) {
-        try self.relateToRowOfKind(ext_var, kind, env);
+        _ = try self.problems.appendProblem(.{ .row_kind_conflict = .{
+            .region = self.getRegionAt(ext_var),
+            .variable = try self.snapshotVarForError(ext_var),
+            .kind = kind,
+        } });
         return false;
     }
     switch (kind) {
@@ -30904,7 +30916,7 @@ fn stepTagUnionAnnoGen(self: *Self, frame: *AnnoGenFrame, tag_union: std.meta.fi
         };
     };
 
-    if (!try self.requireAnnotatedRowExtKind(ext_var, .tag_union, env)) {
+    if (!try self.requireAnnotatedRowExtKind(ext_var, .tag_union)) {
         try self.markErroneous(anno_var);
         return anno_gen_done;
     }
@@ -31022,7 +31034,7 @@ fn stepRecordAnnoGen(self: *Self, frame: *AnnoGenFrame, rec: std.meta.fieldInfo(
         ModuleEnv.varFrom(ext_anno_idx)
     else
         try self.freshFromContent(.{ .structure = .empty_record }, env, anno_region);
-    if (rec.ext != null and !try self.requireAnnotatedRowExtKind(ext_var, .record, env)) {
+    if (rec.ext != null and !try self.requireAnnotatedRowExtKind(ext_var, .record)) {
         try self.markErroneous(anno_var);
         return anno_gen_done;
     }
@@ -32273,7 +32285,15 @@ fn stepPatternCheck(
                         // binder is the record of the other fields, so it
                         // is a record row wherever it is used.
                         _ = try self.unify(destruct_var, field_pattern_var, env);
-                        try self.relateToRowOfKind(field_pattern_var, .record, env);
+                        if (unifier.rowKindEnd(self.types, self.types.resolveVarWord(field_pattern_var), .record)) |rest_end| {
+                            try self.requireRowKindAt(rest_end, .record);
+                        } else {
+                            // Relating it to a record row variable reports
+                            // the binder's type as no record.
+                            const witness = try self.fresh(env, self.getRegionAt(field_pattern_var));
+                            try self.types.requireRecordRow(witness);
+                            _ = try self.unify(witness, field_pattern_var, env);
+                        }
                         state.mb_ext_var = field_pattern_var;
                     },
                 }
@@ -39710,8 +39730,11 @@ fn relateBranchPatternToScrutinee(
     if (result.isAccepted()) return;
     state.pattern_relation_rejected = true;
     // The report renders the pattern's type, which states each literal's
-    // requirements once the literal has them.
+    // requirements once the literal has them. Settling them relates other
+    // types, so the row kind that refused this relation is kept across it.
+    const row_kind_refusal = self.unify_scratch.row_kind_refusal;
     try self.settlePendingPatternLiterals(env);
+    self.unify_scratch.row_kind_refusal = row_kind_refusal;
     _ = try self.appendTypeMismatch(state.ptrn_target_var, pattern_var, self.mismatchContext(ctx, pattern_var));
 }
 

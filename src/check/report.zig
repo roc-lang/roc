@@ -183,6 +183,8 @@ pub const ReportBuilder = struct {
     /// explains that conflict at the context's region instead of comparing the
     /// operands, whose difference it would not show.
     method_conflict: ?MethodConflict = null,
+    /// The row variable whose kind refused the type mismatch being reported.
+    row_kind_refusal: ?problem_mod.RowKindRefusal = null,
     /// When the current mismatch refused a use's record a field its function
     /// built it without, the report explains that refusal, so the generic
     /// missing-field hint is left out.
@@ -255,6 +257,7 @@ pub const ReportBuilder = struct {
         self.typo_suggestions.clearRetainingCapacity();
         self.record_pattern_hint = null;
         self.method_conflict = null;
+        self.row_kind_refusal = null;
         self.record_gained_field = false;
         self.mismatch_leaf = null;
         self.effectful_body = null;
@@ -684,6 +687,8 @@ pub const ReportBuilder = struct {
             try report.document.addCodeBlock(expected_type_str);
         }
 
+        if (self.row_kind_refusal) |refusal| try self.appendRowKindRefusal(&report, refusal);
+
         // Print static hints
         for (hints, 0..) |hint, i| {
             if (i == 0) try report.document.addLineBreak();
@@ -1021,6 +1026,7 @@ pub const ReportBuilder = struct {
                     if (mismatch.leaf) |leaf| return self.buildInterpolationTieReport(tie, leaf);
                 }
                 self.method_conflict = mismatch.method_conflict;
+                self.row_kind_refusal = mismatch.row_kind_refusal;
                 self.record_gained_field = if (mismatch.record_tail_refusal) |refusal| refusal == .added_field else false;
                 if (mismatch.leaf) |leaf| self.mismatch_leaf = .{ .root = mismatch.types, .leaf = leaf };
                 self.effectful_body = mismatch.effectful_body;
@@ -1185,6 +1191,8 @@ pub const ReportBuilder = struct {
             .optional_access_of_required_field => |data| return self.buildOptionalAccessOfRequiredFieldReport(data),
             .derived_parser_error_row => |data| return self.buildDerivedParserErrorRowReport(data),
             .derived_codec_open_record => |data| return self.buildDerivedCodecOpenRecordReport(data),
+            .row_kind_type_argument => |data| return self.buildRowKindTypeArgumentReport(data),
+            .row_kind_conflict => |data| return self.buildRowKindConflictReport(data),
             .unset_of_required_field => |data| return self.buildUnsetOfRequiredFieldReport(data),
             .unset_of_defaulted_field => |data| return self.buildUnsetOfDefaultedFieldReport(data),
             .effectful_default_value => |data| return self.buildEffectfulDefaultValueReport(data),
@@ -4400,6 +4408,92 @@ pub const ReportBuilder = struct {
 
     /// Build a report for a derived parser or encoder requested for a record
     /// whose row is still open in its definition's type.
+    /// What a row variable of `kind` stands for, and the type it must be.
+    fn rowKindRest(kind: problem_mod.RowKind) []const u8 {
+        return switch (kind) {
+            .record => "the rest of a record's fields",
+            .tag_union => "the rest of a tag union's tags",
+        };
+    }
+
+    fn rowKindTypeName(kind: problem_mod.RowKind) []const u8 {
+        return switch (kind) {
+            .record => "record",
+            .tag_union => "tag union",
+        };
+    }
+
+    /// Explain that a row variable can only be a row of its kind, after a
+    /// mismatch it refused.
+    /// When the relation already settled the variable to a type of its kind,
+    /// the types shown say everything, and nothing is added.
+    fn appendRowKindRefusal(self: *Self, report: *Report, refusal: problem_mod.RowKindRefusal) Allocator.Error!void {
+        switch (self.snapshots.?.getContent(refusal.variable)) {
+            .flex, .rigid => {},
+            .alias, .structure, .recursive, .err => return,
+        }
+        const variable = try report.addOwnedString(try self.getFormattedString(refusal.variable));
+        try report.document.addLineBreaks(2);
+        try D.renderSlice(&.{
+            D.bytes(variable).withAnnotation(.inline_code),
+            D.bytes("stands for"),
+            D.bytes(rowKindRest(refusal.kind)),
+            D.bytes(", so it can only be a").withNoPrecedingSpace(),
+            D.bytes(rowKindTypeName(refusal.kind)),
+            D.bytes("type."),
+        }, self, report);
+    }
+
+    fn buildRowKindTypeArgumentReport(self: *Self, data: problem_mod.RowKindTypeArgument) Allocator.Error!Report {
+        const type_name = if (self.import_mapping.get(data.type_name)) |display_ident| display_ident else data.type_name;
+        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error, .source);
+        errdefer report.deinit();
+        try D.renderSliceInto(&.{D.bytes("This type argument can't be used here.")}, self, &report, &report.headline);
+        try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
+        try report.document.addLineBreak();
+        const argument = try report.addOwnedString(try self.getFormattedString(data.argument));
+        const type_name_text = try report.addOwnedString(self.module_env.getIdent(type_name));
+        try D.renderSlice(&.{
+            D.bytes(type_name_text).withAnnotation(.inline_code),
+            D.bytes("uses this argument as"),
+            D.bytes(rowKindRest(data.kind)),
+            D.bytes(", so it has to be a").withNoPrecedingSpace(),
+            D.bytes(rowKindTypeName(data.kind)),
+            D.bytes("type."),
+            D.bytes(argument).withAnnotation(.inline_code),
+            D.bytes("is not a"),
+            D.bytes(rowKindTypeName(data.kind)),
+            D.bytes("type."),
+        }, self, &report);
+        return report;
+    }
+
+    fn buildRowKindConflictReport(self: *Self, data: problem_mod.RowKindConflict) Allocator.Error!Report {
+        const other_kind: problem_mod.RowKind = switch (data.kind) {
+            .record => .tag_union,
+            .tag_union => .record,
+        };
+        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error, .source);
+        errdefer report.deinit();
+        const variable = try report.addOwnedString(try self.getFormattedString(data.variable));
+        try D.renderSliceInto(&.{
+            D.bytes(variable).withAnnotation(.inline_code),
+            D.bytes("can't be the rest of both a tag union and a record."),
+        }, self, &report, &report.headline);
+        try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
+        try report.document.addLineBreak();
+        try D.renderSlice(&.{
+            D.bytes("It is already used as"),
+            D.bytes(rowKindRest(other_kind)),
+            D.bytes(", so it can't also be").withNoPrecedingSpace(),
+            D.bytes(switch (data.kind) {
+                .record => "the rest of this record's fields.",
+                .tag_union => "the rest of this tag union's tags.",
+            }),
+        }, self, &report);
+        return report;
+    }
+
     fn buildDerivedCodecOpenRecordReport(
         self: *Self,
         data: DerivedCodecOpenRecord,
