@@ -4940,11 +4940,22 @@ fn finishExpectCaptureRoot(self: *Self, capture: *ExpectCapture, body: Expr.Idx,
         try self.env.store.addScratchExpr(try self.env.addExpr(CIR.Expr{ .e_empty_record = .{} }, slot_region));
         const args = try self.env.store.exprSpanFrom(args_start);
         const not_reached = try self.addTryTagExpr(try_target, self.env.idents.err, args, slot_region);
-        try self.env.store.addScratchStatement(try self.env.addStatement(Statement{ .s_var = .{
+        const slot_decl = try self.env.addStatement(Statement{ .s_var = .{
             .pattern_idx = slot_pattern,
             .expr = not_reached,
             .anno = null,
-        } }, slot_region));
+        } }, slot_region);
+        try self.env.store.addScratchStatement(slot_decl);
+        try capture.records.append(self.env.gpa, .{
+            .expect_stmt = 0,
+            .node_idx = @backingInt(ModuleEnv.nodeIdxFrom(slot_decl)),
+            .kind = @backingInt(ModuleEnv.ExpectCapture.Kind.slot_decl),
+            .slot = 0,
+            .anchor_start = 0,
+            .anchor_end = 0,
+            .region_start = 0,
+            .region_end = 0,
+        });
     }
     const stmts = try self.env.store.statementSpanFrom(stmts_top);
 

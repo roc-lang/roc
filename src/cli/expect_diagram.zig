@@ -202,7 +202,7 @@ pub fn plan(
     for (all_captures) |capture| {
         if (capture.expect_stmt != raw_stmt) continue;
         switch (capture.kindOf()) {
-            .value, .region => continue,
+            .value, .region, .slot_decl => continue,
             .root_site => root = capture,
             .try_site => {},
         }
@@ -252,7 +252,7 @@ pub fn plan(
         const capture = all_captures[index];
         if (capture.expect_stmt != raw_stmt or capture.slot >= slot_count) continue;
         switch (capture.kindOf()) {
-            .root_site, .try_site => continue,
+            .root_site, .try_site, .slot_decl => continue,
             .value => {
                 const value = slotValue(renderings[capture.slot]) orelse continue;
                 if (std.mem.eql(u8, value, "<function>")) continue;

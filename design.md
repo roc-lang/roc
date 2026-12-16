@@ -4926,9 +4926,16 @@ The `if` that joins the body to the capture report has origin
 
 `ModuleEnv.expect_captures` is a side table, sorted by CIR node, with one
 record per capture: the expect statement, the node, the kind (`value`,
-`region`, `try_site`, `root_site`), the slot, the anchor range, and the source
-range the capture covers. The records of one expect are contiguous. They are
-serialized with the module, so a cached module still diagrams.
+`region`, `try_site`, `root_site`, `slot_decl`), the slot, the anchor range,
+and the source range the capture covers. The records of one expect are
+contiguous. They are serialized with the module, so a cached module still
+diagrams.
+
+A `slot_decl` record marks the `var` statement that declares a capture slot.
+The slot binds no source name, so the checker does not treat it as a binding
+root: an infinite or anonymously recursive type in a captured value is
+reported at the source expression that makes it, exactly as it is for an
+expect that is not diagrammed.
 
 The capture report of the whole expect (`root_site`) carries the expect
 statement's region. Each `?` report (`try_site`) carries the region of its

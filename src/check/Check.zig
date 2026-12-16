@@ -582,6 +582,13 @@ local_value_processing_ptrns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, voi
 /// local binding's type reaches is reported at that binding
 /// (`rejectSettledInfiniteTypes`).
 local_binding_roots: std.ArrayListUnmanaged(LocalBindingRoot) = .empty,
+
+/// Every capture slot declaration of a diagrammed `expect`
+/// (`ModuleEnv.statementIsExpectSlotDecl`), in solve order. A slot binds no
+/// source name, so it is no binding root: a cycle in a captured value's type
+/// is reported at the source that makes it. A slot whose type that rejection
+/// made erroneous is retired with its uses, as a rejected local root is.
+expect_slot_decls: std.ArrayListUnmanaged(LocalBindingRoot) = .empty,
 /// The name of the enclosing function, if known.
 /// Used to provide better error messages when type checking lambda arguments.
 enclosing_func_name: ?Ident.Idx = null,
@@ -2021,6 +2028,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .local_processing_ptrns = .lexical,
     .local_value_processing_ptrns = .lexical,
     .local_binding_roots = .settled,
+    .expect_slot_decls = .settled,
     .enclosing_func_name = .lexical,
     .type_writer = .input,
     .canonical_key_writer = .input,
@@ -11039,6 +11047,13 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
     }
     for (rejected.items) |var_| {
         try self.types.setVarContent(var_, .err);
+    }
+    for (self.expect_slot_decls.items) |slot| {
+        if (!try self.varReachesError(ModuleEnv.varFrom(slot.pattern))) continue;
+        const initialized = slot.initialized.?;
+        try self.erroneous_value_exprs.put(self.gpa, initialized.expr, {});
+        try self.erroneous_statements.put(self.gpa, initialized.statement, .some(initialized.expr));
+        try self.poisonPatternBindings(slot.pattern);
     }
 }
 
@@ -36729,8 +36744,10 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             }
 
             // `var` statements are binding roots too (they never
-            // generalize, but their type can still be made cyclic).
-            try self.local_binding_roots.append(self.gpa, .{ .pattern = var_stmt.pattern_idx, .initialized = .{ .statement = stmt_idx, .expr = var_stmt.expr } });
+            // generalize, but their type can still be made cyclic), except
+            // the capture slots of a diagrammed `expect`.
+            const roots = if (self.cir.statementIsExpectSlotDecl(stmt_idx)) &self.expect_slot_decls else &self.local_binding_roots;
+            try roots.append(self.gpa, .{ .pattern = var_stmt.pattern_idx, .initialized = .{ .statement = stmt_idx, .expr = var_stmt.expr } });
             return .done;
         },
         .s_reassign => |reassign| {

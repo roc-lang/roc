@@ -53,6 +53,7 @@ fn expectCaptures(source: []const u8, expected: Captures, expected_anchors: []co
             .region => found.region += 1,
             .try_site => found.try_site += 1,
             .root_site => found.root_site += 1,
+            .slot_decl => continue,
         }
         if (expected_anchors.len == 0) continue;
         try testing.expect(anchor_index < expected_anchors.len);

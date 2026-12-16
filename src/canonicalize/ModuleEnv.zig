@@ -862,7 +862,8 @@ pub const ExpectCapture = extern struct {
     /// The top-level `s_expect` statement the record belongs to.
     expect_stmt: u32,
     /// The node the record describes: the capture block of a `value` or
-    /// `region`, the `e_expect_err` of a `try_site` or `root_site`.
+    /// `region`, the `e_expect_err` of a `try_site` or `root_site`, the
+    /// statement of a `slot_decl`.
     node_idx: u32,
     kind: u32,
     /// For a `value` or `region`, the capture slot it writes. For a
@@ -891,6 +892,9 @@ pub const ExpectCapture = extern struct {
         try_site,
         /// The final expression evaluating to `False`.
         root_site,
+        /// The `s_var` statement that declares one capture slot. It binds no
+        /// source name, so it is not a binding root of the program.
+        slot_decl,
     };
 
     /// Decode the record's kind.
@@ -4909,6 +4913,15 @@ pub fn blockIsExpectValueCapture(self: *const Self, expr_idx: CIR.Expr.Idx) bool
     if (captures.len == 0) return false;
     const capture = findSortedByNode(ExpectCapture, captures, @backingInt(nodeIdxFrom(expr_idx))) orelse return false;
     return capture.kindOf() == .value;
+}
+
+/// Whether statement `stmt_idx` declares a capture slot of a diagrammed
+/// `expect`.
+pub fn statementIsExpectSlotDecl(self: *const Self, stmt_idx: CIR.Statement.Idx) bool {
+    const captures = self.expect_captures.items();
+    if (captures.len == 0) return false;
+    const capture = findSortedByNode(ExpectCapture, captures, @backingInt(nodeIdxFrom(stmt_idx))) orelse return false;
+    return capture.kindOf() == .slot_decl;
 }
 
 /// The capture records of top-level `expect` statement `stmt_idx`, in node
