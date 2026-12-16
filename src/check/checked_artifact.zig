@@ -23694,8 +23694,8 @@ fn publishLiteralArgumentRoots(
         });
     }
 
-    // The entry wrappers of hoisted pattern roots whose binding's type
-    // checking did not generalize: a top-level destructure whose base
+    // An edge of the entry wrapper of a hoisted pattern root whose binding's
+    // type checking did not generalize: a top-level destructure whose base
     // expression is no lookup, or a local one whose type mentions no
     // variable of an enclosing function's scheme. Such a binding is weak
     // (design.md "Value Bindings Generalize By Expression"): a type that
@@ -23705,31 +23705,30 @@ fn publishLiteralArgumentRoots(
     // edge. The roots of every name a destructure binds share the edges
     // inside its base expression, and the names generalize together, so
     // every one of those roots classifies those edges alike.
-    var weak_pattern_templates = try std.DynamicBitSetUnmanaged.initEmpty(allocator, template_count);
-    defer weak_pattern_templates.deinit(allocator);
-    for (templates.templates.items()[0..template_count], 0..) |template, template_index| {
-        const wrapper_id = switch (template.body) {
-            .entry_wrapper => |id| id,
-            .checked_body, .intrinsic_wrapper, .unimplemented => continue,
-        };
-        const root = roots.root(wrappers.get(wrapper_id).root);
-        switch (root.hoisted_body orelse continue) {
-            .pattern_extraction, .pattern_validation => {},
-            .expr, .pattern_error, .valueless_binding => continue,
-        }
-        const generalized = if (root.source_pattern.get()) |pattern|
-            module.typeStoreConst().resolveVar(ModuleEnv.varFrom(pattern)).desc.rank == .generalized
-        else
-            false;
-        if (!generalized) weak_pattern_templates.set(template_index);
-    }
-    const quantifyingScope = struct {
-        fn get(weak: *const std.DynamicBitSetUnmanaged, scope: ?ScopeKey) ?ScopeKey {
+    const QuantifyingScope = struct {
+        module: TypedCIR.Module,
+        roots: *const CompileTimeRootTable,
+        wrappers: *const EntryWrapperTable,
+        templates: *const CheckedProcedureTemplateTable,
+
+        fn get(self: @This(), scope: ?ScopeKey) ?ScopeKey {
             const key = scope orelse return null;
-            if (key.scope == null) if (key.template) |template| if (weak.isSet(template)) return null;
-            return key;
+            if (key.scope != null) return key;
+            const template = key.template orelse return key;
+            const wrapper_id = switch (self.templates.templates.items()[template].body) {
+                .entry_wrapper => |id| id,
+                .checked_body, .intrinsic_wrapper, .unimplemented => return key,
+            };
+            const root = self.roots.root(self.wrappers.get(wrapper_id).root);
+            switch (root.hoisted_body orelse return key) {
+                .pattern_extraction, .pattern_validation => {},
+                .expr, .pattern_error, .valueless_binding => return key,
+            }
+            const pattern = root.source_pattern.get() orelse return null;
+            return if (self.module.typeStoreConst().resolveVar(ModuleEnv.varFrom(pattern)).desc.rank == .generalized) key else null;
         }
-    }.get;
+    };
+    const quantifying_scope: QuantifyingScope = .{ .module = module, .roots = roots, .wrappers = wrappers, .templates = templates };
 
     // Instantiation of each edge's callee literal requirements, to a fixpoint.
     const ArgBuild = union(enum) { root: u32, forwarded: u32, unbound };
@@ -23890,7 +23889,7 @@ fn publishLiteralArgumentRoots(
                 // whose every variable is decided at the edge: its root
                 // converts the literal at the type those variables seal to.
                 const instance: ?LiteralRequirementInstance = if (try store.rootContainsIdentityVariables(instantiated))
-                    try literalRequirementInstance(store, &identity_orderer, templates, quantifyingScope(&weak_pattern_templates, edge.scope), instantiated)
+                    try literalRequirementInstance(store, &identity_orderer, templates, quantifying_scope.get(edge.scope), instantiated)
                 else
                     null;
                 const constant_instance = obligation.site.kind == .constant_instance;
@@ -40442,6 +40441,9 @@ fn isSliceField(comptime FT: type) bool {
 /// every field is byte-identical (incl. padding) after relocation. Validates the
 /// per-field serialize/deserialize wiring for any POD element shape.
 fn expectAllSliceStoreRoundTrips(comptime Store: type) artifact_serialize.TestError!void {
+    // One reflection step per field of the widest store, the procedure
+    // template table.
+    @setEvalBranchQuota(2000);
     const gpa = std.testing.allocator;
     var store: Store = .{};
     inline for (@typeInfo(Store).@"struct".field_names) |field_name| {
