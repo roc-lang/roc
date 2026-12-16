@@ -84,12 +84,25 @@ parse_user("{}") # Err(InvalidJson("Missing field: email"))
 This works anywhere a value can appear, not just in record fields. For example, a `List(Try(I64, [Null]))`
 parses `[1, null, 3]` as `[Ok(1), Err(Null), Ok(3)]`.
 
-By design, `[Missing]` and `[Null]` are never treated as the same thing. A `Try(Str, [Missing])` field
-doesn't accept `null`, and a `Try(Str, [Null])` field doesn't accept being left out. Keeping them apart
-means encoding gives back what parsing read: `Json.to_str` writes `Err(Null)` as `null` and leaves out a
-field holding `Err(Missing)`. If `null` parsed as `Err(Missing)`, encoding that value would silently
-drop the field, which matters to programs where "set to `null`" and "not mentioned" mean different things
-(such as a request that updates only the fields it mentions).
+By design, `[Missing]` and `[Null]` are never treated as the same thing. A `Try(Str, [Null])` field
+doesn't accept being left out, as the last example shows, and a `Try(Str, [Missing])` field doesn't
+accept `null`:
+
+```roc
+parse_user : Str -> Try({ nickname : Try(Str, [Missing]) }, [InvalidJson(Str)])
+parse_user = |json| Json.parse(json)
+
+parse_user("{}") # Ok({ nickname: Err(Missing) })
+parse_user("{\"nickname\": null}") # Err(InvalidJson("Invalid JSON"))
+```
+
+Optional and defaulted fields don't accept `null` either. For them too, `null` is a value, and leaving
+the field out is what makes it absent.
+
+Keeping the two apart means encoding gives back what parsing read: `Json.to_str` writes `Err(Null)` as
+`null` and leaves out a field holding `Err(Missing)`. If `null` parsed as `Err(Missing)`, encoding that
+value would silently drop the field. That matters to programs where "set to `null`" and "not mentioned"
+mean different things, such as a request that updates only the fields it mentions.
 
 When a field might be either absent or `null`, nest one `Try` inside the other:
 
