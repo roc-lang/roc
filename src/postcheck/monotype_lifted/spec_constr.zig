@@ -20497,7 +20497,7 @@ fn movedBodyReachForTest(moved_keeps_reference: bool) (Allocator.Error || error{
     // The callee's body moves to its call site; it calls `first` again only
     // when the move keeps that reference.
     const call_expr = bodies[1];
-    program.setExprData(call_expr, if (moved_keeps_reference) .{ .call_proc = .{
+    try program.setExprData(call_expr, if (moved_keeps_reference) .{ .call_proc = .{
         .callee = .{ .lifted = first },
         .args = Ast.Span(Ast.ExprId).empty(),
     } } else .unit);
