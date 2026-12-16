@@ -198,6 +198,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_12899_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12011_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13751_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13766_test.zig"));
     std.testing.refAllDecls(@import("test/row_kind_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12013_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12014_test.zig"));

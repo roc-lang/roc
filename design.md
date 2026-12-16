@@ -15317,6 +15317,15 @@ as a record's tail. A bare `T` for that `T(b)` leaves its argument a variable
 only the kind constrains, and that variable seals to the empty record, so
 lowering converts `T`'s backing to a closed record.
 
+Row kinds are a typing rule declared here, with tests pinning both the
+accepted and the rejected side (src/check/test/row_kind_test.zig). Recording
+a kind writes only the class's flag, never its content or its links, and the
+unifier enforces the flag on every later relation, so it adds no Rewrite
+Inventory entry (Solver-Mutating Rewrites). Publication's reach walker treats
+a variable required to be a record row as a record tail, so one also reached
+as a tag tail is the same compiler invariant violation as one reached as both
+kinds of tail.
+
 ### Row Union Normalization
 
 A tag union or record row denotes the union of its labels. When a label occurs more than

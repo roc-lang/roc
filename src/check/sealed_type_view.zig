@@ -893,7 +893,11 @@ const ReachWalker = struct {
             .empty_record => var_facts.record_tail = true,
             .empty_tag_union => var_facts.tag_tail = true,
         }
-        if (std.debug.runtime_safety and var_facts.record_tail and var_facts.tag_tail and
+        // A variable required to be a record row has the empty record as its
+        // default wherever it is reached (`SealedTypeView.rowDefault`), so it
+        // is a record tail here too.
+        const record_row = var_facts.record_tail or resolved.word.requiresRecordRow();
+        if (std.debug.runtime_safety and record_row and var_facts.tag_tail and
             checked_artifact.checkedRowDefaultForContent(self.env, self.env.types.resolveVar(var_).desc.content, .empty_record) != null)
         {
             invariant("checked row variable {d} received incompatible defaults", .{@backingInt(resolved.var_)});
