@@ -4469,6 +4469,8 @@ fn demandMutationCrossingBorrows(solver: *Solver, updates: *BindingUpdates, bind
         if (!candidate) return any;
         var places = try EdgeRows.build(allocator, binding.leader.len, binding.leader);
         defer places.deinit(allocator);
+        var further = try FurtherAnchorRows.build(allocator, binding);
+        defer further.deinit(allocator);
         var order: ?UseOrder = null;
         defer if (order) |*active| active.deinit();
         var order_proc: u32 = 0;
@@ -4492,13 +4494,7 @@ fn demandMutationCrossingBorrows(solver: *Solver, updates: *BindingUpdates, bind
                         try pinned_members.append(allocator, member);
                     }
                 }
-                var extras = binding.extras.iterator();
-                while (extras.next()) |entry| {
-                    const range = entry.value_ptr.*;
-                    for (binding.extra_items.items[range.start..][0..range.len]) |extra| {
-                        if (extra == lender) try pinned_members.append(allocator, entry.key_ptr.*);
-                    }
-                }
+                try pinned_members.appendSlice(allocator, further.row(lender));
                 lender = solver.alias_source[lender].get() orelse break;
                 if (binding.borrowed.isSet(lender)) break;
             }
@@ -4523,6 +4519,48 @@ fn demandMutationCrossingBorrows(solver: *Solver, updates: *BindingUpdates, bind
         try updateBindings(solver, updates, binding, demanded.items);
     }
 }
+
+/// The borrowed locals with several anchors, listed under each anchor
+/// beyond their `leader`: the members of other places that also read an
+/// anchor's allocation.
+const FurtherAnchorRows = struct {
+    offsets: []u32,
+    borrowers: []u32,
+
+    fn build(allocator: Allocator, binding: *const BindingResult) Allocator.Error!FurtherAnchorRows {
+        if (binding.extras.count() == 0) return .{ .offsets = &.{}, .borrowers = &.{} };
+        const offsets = try allocator.alloc(u32, binding.leader.len + 1);
+        errdefer allocator.free(offsets);
+        @memset(offsets, 0);
+        var entries = binding.extras.iterator();
+        while (entries.next()) |entry| {
+            for (binding.extrasOf(entry.key_ptr.*)) |anchor| offsets[anchor + 1] += 1;
+        }
+        for (1..offsets.len) |index| offsets[index] += offsets[index - 1];
+        const borrowers = try allocator.alloc(u32, offsets[binding.leader.len]);
+        errdefer allocator.free(borrowers);
+        const fill = try allocator.dupe(u32, offsets[0..binding.leader.len]);
+        defer allocator.free(fill);
+        entries = binding.extras.iterator();
+        while (entries.next()) |entry| {
+            for (binding.extrasOf(entry.key_ptr.*)) |anchor| {
+                borrowers[fill[anchor]] = entry.key_ptr.*;
+                fill[anchor] += 1;
+            }
+        }
+        return .{ .offsets = offsets, .borrowers = borrowers };
+    }
+
+    fn deinit(self: *FurtherAnchorRows, allocator: Allocator) void {
+        allocator.free(self.offsets);
+        allocator.free(self.borrowers);
+    }
+
+    fn row(self: *const FurtherAnchorRows, anchor: u32) []const u32 {
+        if (self.offsets.len == 0) return &.{};
+        return self.borrowers[self.offsets[anchor]..self.offsets[anchor + 1]];
+    }
+};
 
 /// Whether `consumed` is owned and it, or an owned local its pure alias
 /// chain leads back to, is in `anchors`.
