@@ -22986,7 +22986,9 @@ fn generateForClauseAliasApplication(
     self: *Self,
     anno_var: Var,
     decl_var: Var,
+    anno_name: Ident.Idx,
     anno_arg_vars: []const Var,
+    anno_region: Region,
     env: *Env,
 ) std.mem.Allocator.Error!void {
     const decl_resolved = self.types.resolveVar(decl_var).desc.content;
@@ -23002,6 +23004,18 @@ fn generateForClauseAliasApplication(
             return;
         },
     };
+
+    const num_expected_args = self.types.sliceAliasArgs(decl_alias).len;
+    if (anno_arg_vars.len != num_expected_args) {
+        _ = try self.problems.appendProblem(.{ .type_apply_mismatch_arities = .{
+            .type_name = anno_name,
+            .region = anno_region,
+            .num_expected_args = @intCast(num_expected_args),
+            .num_actual_args = @intCast(anno_arg_vars.len),
+        } });
+        try self.markErroneous(anno_var);
+        return;
+    }
 
     try self.unifyWith(
         anno_var,
@@ -30449,7 +30463,7 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
                 if (self.isForClauseAliasStatement(local.decl_idx)) {
                     // The annotation joins a variable every reference shares.
                     self.annotation_generation_is_retainable = false;
-                    try self.generateForClauseAliasApplication(anno_var, decl_var, anno_arg_vars, env);
+                    try self.generateForClauseAliasApplication(anno_var, decl_var, a.name, anno_arg_vars, anno_region, env);
                     return anno_gen_done;
                 }
 

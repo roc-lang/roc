@@ -1,4 +1,4 @@
-//! Regression tests for issue 13761.
+//! Regression tests for issues 13761 and 13763.
 
 const TestEnv = @import("./TestEnv.zig");
 
@@ -23,6 +23,41 @@ test "issue 13761: a builtin number type applied to an argument in a nominal dec
         \\Foo := [Val(I64(U8))]
     ;
     var test_env = try TestEnv.init("Foo", source);
+    defer test_env.deinit();
+    try test_env.assertOneTypeError("Too Many Args");
+}
+
+// https://github.com/roc-lang/roc/issues/13763
+//
+// A platform's `requires` for-clause alias, like `Model` in
+// `[Model : m] for main : U8`, takes no type arguments either.
+
+test "issue 13763: a requires for-clause alias applied to an argument in a value annotation reports too many args" {
+    const source =
+        \\platform ""
+        \\    requires { [Model : m] for main : U8 }
+        \\    exposes []
+        \\    packages {}
+        \\    provides {}
+        \\
+        \\X : Model(U8)
+    ;
+    var test_env = try TestEnv.init("Platform", source);
+    defer test_env.deinit();
+    try test_env.assertOneTypeError("Too Many Args");
+}
+
+test "issue 13763: a requires for-clause alias applied to an argument in a nominal declaration reports too many args" {
+    const source =
+        \\platform ""
+        \\    requires { [Model : m] for main : U8 }
+        \\    exposes []
+        \\    packages {}
+        \\    provides {}
+        \\
+        \\X := [A(Model(U8))]
+    ;
+    var test_env = try TestEnv.init("Platform", source);
     defer test_env.deinit();
     try test_env.assertOneTypeError("Too Many Args");
 }
