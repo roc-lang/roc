@@ -127,4 +127,5 @@ test "eval tests" {
     std.testing.refAllDecls(@import("runtime_host.zig"));
     std.testing.refAllDecls(@import("test/boxy_dyn_lir_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13546_test.zig"));
+    std.testing.refAllDecls(@import("test/boxy_adapt_invariant_test.zig"));
 }

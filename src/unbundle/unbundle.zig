@@ -11,6 +11,7 @@ const private_file_permissions: std.Io.Dir.Permissions = if (@hasDecl(std.Io.Dir
 const base58 = @import("base58");
 const zstd = std.compress.zstd;
 const format = @import("format.zig");
+const tar = @import("tar.zig");
 
 // Constants
 const TAR_EXTENSION = format.TAR_EXTENSION;
@@ -379,6 +380,23 @@ pub fn pathHasUnbundleErr(path: []const u8) ?PathValidationError {
     return .{ .path = path, .reason = reason };
 }
 
+/// Whether `name` is a single file name, with no directory part, that the
+/// archive path rules accept, so that every supported OS can create it as a
+/// file inside a given directory.
+pub fn isPortableFileName(name: []const u8) bool {
+    if (std.mem.findAny(u8, name, "/\\") != null) return false;
+    return pathInvalidReason(name) == null;
+}
+
+test "isPortableFileName accepts only single portable file names" {
+    for ([_][]const u8{ "roc_platform_abi.h", ".gitignore", "a b.txt" }) |name| {
+        try std.testing.expect(isPortableFileName(name));
+    }
+    for ([_][]const u8{ "", ".", "..", "../x", "a/b", "a\\b", "/x", "C:x", "CON", "nul.txt", "x.", "x ", "a\x00b" }) |name| {
+        try std.testing.expect(!isPortableFileName(name));
+    }
+}
+
 fn pathInvalidReason(path: []const u8) ?PathValidationReason {
     if (path.len == 0) return .empty_path;
     if (path.len > format.TAR_PATH_MAX_LENGTH) return .path_too_long;
@@ -713,34 +731,13 @@ pub fn unbundleStream(
 
     var file_name_buffer: [MAX_PATH_BYTES]u8 = undefined;
     var link_name_buffer: [MAX_PATH_BYTES]u8 = undefined;
-    var tar_iterator = std.tar.Iterator.init(decompress_reader.reader(), .{
-        .file_name_buffer = &file_name_buffer,
-        .link_name_buffer = &link_name_buffer,
-    });
+    var tar_reader = tar.Reader.init(decompress_reader.reader(), &file_name_buffer, &link_name_buffer);
 
     var data_extracted = false;
 
     while (true) {
-        const maybe_entry = tar_iterator.next() catch |err| switch (err) {
-            error.EndOfStream => break,
-            error.InvalidCharacter,
-            error.OutOfMemory,
-            error.Overflow,
-            error.PaxInvalidAttributeEnd,
-            error.PaxNullInKeyword,
-            error.PaxNullInValue,
-            error.PaxSizeAttrOverflow,
-            error.ReadFailed,
-            error.StreamTooLong,
-            error.TarHeader,
-            error.TarHeaderChksum,
-            error.TarHeadersTooBig,
-            error.TarInsufficientBuffer,
-            error.TarNumericValueNegative,
-            error.TarNumericValueTooBig,
-            error.TarUnsupportedHeader,
-            error.UnexpectedEndOfStream,
-            => {
+        const maybe_entry = tar_reader.next() catch |err| switch (err) {
+            error.InvalidTarHeader, error.ReadFailed => {
                 if (decompress_reader.limitExceeded()) return error.ExpandedSizeLimitExceeded;
                 return error.InvalidTarHeader;
             },
@@ -767,7 +764,7 @@ pub fn unbundleStream(
                 // below and propagates OOM.
                 errdefer extract_writer.finishFile() catch {};
 
-                tar_iterator.streamRemaining(entry, file_writer) catch |err| {
+                tar_reader.streamContent(entry, file_writer) catch |err| {
                     if (decompress_reader.limitExceeded()) return error.ExpandedSizeLimitExceeded;
                     return err;
                 };
@@ -830,6 +827,7 @@ pub fn unbundle(
     io: std.Io,
     filename: []const u8,
     error_context: ?*ErrorContext,
+    options: StreamOptions,
 ) UnbundleError!void {
     if (!std.mem.endsWith(u8, filename, TAR_EXTENSION)) {
         return error.InvalidFilename;
@@ -841,5 +839,5 @@ pub fn unbundle(
 
     var dir_writer = DirExtractWriter.init(extract_dir, io, allocator);
     defer dir_writer.deinit();
-    _ = try unbundleStream(allocator, input_reader, dir_writer.extractWriter(), &expected_hash, error_context, .{});
+    _ = try unbundleStream(allocator, input_reader, dir_writer.extractWriter(), &expected_hash, error_context, options);
 }

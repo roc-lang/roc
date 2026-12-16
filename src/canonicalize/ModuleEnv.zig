@@ -2287,7 +2287,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             // Extract the literal text from the source
             const literal_text = self.getSource(data.region);
 
-            var report = try Report.init(allocator, "Invalid Number", "", .runtime_error);
+            var report = try Report.init(allocator, "Invalid Number", "", .runtime_error, .source);
             const owned_literal = try report.addOwnedString(literal_text);
             try report.headline.addReflowingText("This number literal is not valid: ");
             try report.headline.addInlineCode(owned_literal);
@@ -2312,7 +2312,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const region_info = self.calcRegionInfo(data.region);
             const ident_name = self.getIdent(data.ident);
 
-            var report = try Report.init(allocator, "Name Not In Scope", "", .runtime_error);
+            var report = try Report.init(allocator, "Name Not In Scope", "", .runtime_error, .source);
             const owned_ident = try report.addOwnedString(ident_name);
             try report.headline.addReflowingText("Nothing is named ");
             try report.headline.addUnqualifiedSymbol(owned_ident);
@@ -2333,7 +2333,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const region_info = self.calcRegionInfo(data.region);
             const ident_name = self.getIdent(data.ident);
 
-            var report = try Report.init(allocator, "Reading Uninitialized Var", "", .runtime_error);
+            var report = try Report.init(allocator, "Reading Uninitialized Var", "", .runtime_error, .source);
             const owned_ident = try report.addOwnedString(ident_name);
             try report.headline.addReflowingText("This reads ");
             try report.headline.addUnqualifiedSymbol(owned_ident);
@@ -2346,7 +2346,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const region_info = self.calcRegionInfo(data.region);
             const ident_name = self.getIdent(data.ident);
 
-            var report = try Report.init(allocator, "Invalid Assignment To Itself", "", .runtime_error);
+            var report = try Report.init(allocator, "Invalid Assignment To Itself", "", .runtime_error, .source);
             const owned_ident = try report.addOwnedString(ident_name);
             try report.headline.addReflowingText("The value ");
             try report.headline.addUnqualifiedSymbol(owned_ident);
@@ -2361,7 +2361,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const region_info = self.calcRegionInfo(data.region);
             const ident_name = self.getIdent(data.ident);
 
-            var report = try Report.init(allocator, "Circular Value Definition", "", .runtime_error);
+            var report = try Report.init(allocator, "Circular Value Definition", "", .runtime_error, .source);
             const owned_ident = try report.addOwnedString(ident_name);
             try report.headline.addReflowingText("The value ");
             try report.headline.addUnqualifiedSymbol(owned_ident);
@@ -2376,7 +2376,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const region_info = self.calcRegionInfo(data.region);
             const ident_name = self.getIdent(data.ident);
 
-            var report = try Report.init(allocator, "Used Before Definition", "", .runtime_error);
+            var report = try Report.init(allocator, "Used Before Definition", "", .runtime_error, .source);
             const owned_ident = try report.addOwnedString(ident_name);
             try report.headline.addReflowingText("The name ");
             try report.headline.addUnqualifiedSymbol(owned_ident);
@@ -2394,7 +2394,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const ident1_name = self.getIdent(data.ident1);
             const ident2_name = self.getIdent(data.ident2);
 
-            var report = try Report.init(allocator, "Mutually Recursive Local Definitions", "", .runtime_error);
+            var report = try Report.init(allocator, "Mutually Recursive Local Definitions", "", .runtime_error, .source);
             const owned_ident1 = try report.addOwnedString(ident1_name);
             const owned_ident2 = try report.addOwnedString(ident2_name);
             try report.headline.addReflowingText("The local definitions ");
@@ -2412,7 +2412,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const region_info = self.calcRegionInfo(data.region);
             const ident_name = self.getIdent(data.ident);
 
-            var report = try Report.init(allocator, "Erroneous Value Use", "", .runtime_error);
+            var report = try Report.init(allocator, "Erroneous Value Use", "", .runtime_error, .source);
             const owned_ident = try report.addOwnedString(ident_name);
             try report.headline.addReflowingText("This use of ");
             try report.headline.addUnqualifiedSymbol(owned_ident);
@@ -2426,7 +2426,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .expr_syntax_error => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Syntax Error", "This expression was replaced by a crash because it could not be parsed.", .runtime_error);
+            var report = try Report.init(allocator, "Syntax Error", "This expression was replaced by a crash because it could not be parsed.", .runtime_error, .source);
             try report.document.addReflowingText("Fix the syntax error reported for this expression instead of trying to execute it.");
             try report.document.addLineBreaks(2);
             try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
@@ -2436,7 +2436,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .erroneous_value_expr => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Erroneous Value", "This expression was rewritten to crash because it failed type checking.", .runtime_error);
+            var report = try Report.init(allocator, "Erroneous Value", "This expression was rewritten to crash because it failed type checking.", .runtime_error, .source);
             try report.document.addReflowingText("Fix the earlier type error instead of trying to execute this expression.");
             try report.document.addLineBreaks(2);
             try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
@@ -2447,7 +2447,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const region_info = self.calcRegionInfo(data.region);
             const ident_name = self.getIdent(data.ident);
 
-            var report = try Report.init(allocator, "Does Not Exist", "", .runtime_error);
+            var report = try Report.init(allocator, "Does Not Exist", "", .runtime_error, .source);
             const owned_ident = try report.addOwnedString(ident_name);
             try report.headline.addUnqualifiedSymbol(owned_ident);
             try report.headline.addReflowingText(" does not exist.");
@@ -2460,7 +2460,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             const ident_name = self.getIdent(data.ident);
 
-            var report = try Report.init(allocator, "Exposed But Not Defined", "", .runtime_error);
+            var report = try Report.init(allocator, "Exposed But Not Defined", "", .runtime_error, .source);
 
             const owned_ident = try report.addOwnedString(ident_name);
             try report.headline.addReflowingText("The module header says that ");
@@ -2489,7 +2489,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             );
             defer allocator.free(example);
 
-            var report = try Report.init(allocator, "Required Value in Provides", "", .runtime_error);
+            var report = try Report.init(allocator, "Required Value in Provides", "", .runtime_error, .source);
             const owned_ident = try report.addOwnedString(ident_name);
             try report.headline.addUnqualifiedSymbol(owned_ident);
             try report.headline.addReflowingText(" is supplied by the app through the platform's ");
@@ -2516,7 +2516,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const region_info = self.calcRegionInfo(data.region);
             const ident_name = self.getIdent(data.ident);
 
-            var report = try Report.init(allocator, "Unused Variable", "", .warning);
+            var report = try Report.init(allocator, "Unused Variable", "", .warning, .source);
             const owned_ident = try report.addOwnedString(ident_name);
             try report.headline.addReflowingText("Variable ");
             try report.headline.addUnqualifiedSymbol(owned_ident);
@@ -2537,7 +2537,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .underscore_in_type_declaration => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, data.declared.underscoreReportTitle(), data.declared.underscoreHeadline(), .runtime_error);
+            var report = try Report.init(allocator, data.declared.underscoreReportTitle(), data.declared.underscoreHeadline(), .runtime_error, .source);
 
             // Add source context with location
             const owned_filename = try report.addOwnedString(filename);
@@ -2555,7 +2555,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const type_name = self.getIdent(data.name);
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Undeclared Type", "", .runtime_error);
+            var report = try Report.init(allocator, "Undeclared Type", "", .runtime_error, .source);
             const owned_type_name = try report.addOwnedString(type_name);
             try report.headline.addReflowingText("The type ");
             try report.headline.addInlineCode(owned_type_name);
@@ -2587,7 +2587,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const type_name = self.getIdent(data.name);
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Expected Nominal Type", "", .runtime_error);
+            var report = try Report.init(allocator, "Expected Nominal Type", "", .runtime_error, .source);
             const owned_type_name = try report.addOwnedString(type_name);
             try report.headline.addReflowingText("You are using the type ");
             try report.headline.addInlineCode(owned_type_name);
@@ -2607,7 +2607,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const original_region_info = self.calcRegionInfo(data.original_region);
             const redeclared_region_info = self.calcRegionInfo(data.redeclared_region);
 
-            var report = try Report.init(allocator, "Type Redeclared", "", .runtime_error);
+            var report = try Report.init(allocator, "Type Redeclared", "", .runtime_error, .source);
             const owned_type_name = try report.addOwnedString(type_name);
             try report.headline.addReflowingText("The type ");
             try report.headline.addInlineCode(owned_type_name);
@@ -2632,7 +2632,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const original_region_info = self.calcRegionInfo(data.original_region);
             const redeclared_region_info = self.calcRegionInfo(data.redeclared_region);
 
-            var report = try Report.init(allocator, "Type Alias Redeclared", "", .runtime_error);
+            var report = try Report.init(allocator, "Type Alias Redeclared", "", .runtime_error, .source);
             const owned_type_name = try report.addOwnedString(type_name);
             try report.headline.addReflowingText("The type alias ");
             try report.headline.addInlineCode(owned_type_name);
@@ -2657,7 +2657,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const original_region_info = self.calcRegionInfo(data.original_region);
             const redeclared_region_info = self.calcRegionInfo(data.redeclared_region);
 
-            var report = try Report.init(allocator, "Nominal Type Redeclared", "", .runtime_error);
+            var report = try Report.init(allocator, "Nominal Type Redeclared", "", .runtime_error, .source);
             const owned_type_name = try report.addOwnedString(type_name);
             try report.headline.addReflowingText("The nominal type ");
             try report.headline.addInlineCode(owned_type_name);
@@ -2681,7 +2681,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const stmt_name = self.getString(data.stmt);
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Invalid Statement", "", .runtime_error);
+            var report = try Report.init(allocator, "Invalid Statement", "", .runtime_error, .source);
             const owned_stmt = try report.addOwnedString(stmt_name);
             try report.headline.addReflowingText("The statement ");
             try report.headline.addInlineCode(owned_stmt);
@@ -2696,7 +2696,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const stmt_name = self.getString(data.stmt);
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Invalid Statement", "", .runtime_error);
+            var report = try Report.init(allocator, "Invalid Statement", "", .runtime_error, .source);
             const owned_stmt = try report.addOwnedString(stmt_name);
             try report.headline.addReflowingText("The statement ");
             try report.headline.addInlineCode(owned_stmt);
@@ -2711,7 +2711,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const ident_name = self.getIdent(data.ident);
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Underscore Variable Used", "", .warning);
+            var report = try Report.init(allocator, "Underscore Variable Used", "", .warning, .source);
             const owned_ident = try report.addOwnedString(ident_name);
             try report.headline.addReflowingText("Variable ");
             try report.headline.addUnqualifiedSymbol(owned_ident);
@@ -2734,7 +2734,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .expr_not_canonicalized => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Unrecognized Syntax", "I don't recognize this syntax.", .runtime_error);
+            var report = try Report.init(allocator, "Unrecognized Syntax", "I don't recognize this syntax.", .runtime_error, .source);
 
             try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
 
@@ -2746,7 +2746,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .crash_expects_string => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Crash Expects String", "", .runtime_error);
+            var report = try Report.init(allocator, "Crash Expects String", "", .runtime_error, .source);
             try report.headline.addReflowingText("The ");
             try report.headline.addAnnotated("crash", .inline_code);
             try report.headline.addReflowingText(" keyword expects a string literal as its argument.");
@@ -2762,7 +2762,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const duplicate_region_info = self.calcRegionInfo(data.duplicate_region);
             const original_region_info = self.calcRegionInfo(data.original_region);
 
-            var report = try Report.init(allocator, "Duplicate Record Field", "", .runtime_error);
+            var report = try Report.init(allocator, "Duplicate Record Field", "", .runtime_error, .source);
             const owned_field_name = try report.addOwnedString(field_name);
             try report.headline.addReflowingText("The record field ");
             try report.headline.addRecordField(owned_field_name);
@@ -2790,7 +2790,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const duplicate_region_info = self.calcRegionInfo(data.duplicate_region);
             const original_region_info = self.calcRegionInfo(data.original_region);
 
-            var report = try Report.init(allocator, "Duplicate Name In Pattern", "", .runtime_error);
+            var report = try Report.init(allocator, "Duplicate Name In Pattern", "", .runtime_error, .source);
             const owned_ident = try report.addOwnedString(ident_name);
             try report.headline.addReflowingText("The name ");
             try report.headline.addUnqualifiedSymbol(owned_ident);
@@ -2830,7 +2830,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const ident_name = self.getIdent(data.ident);
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Redundant Exposed", "", .warning);
+            var report = try Report.init(allocator, "Redundant Exposed", "", .warning, .source);
             const owned_ident = try report.addOwnedString(ident_name);
             try report.headline.addReflowingText("The identifier ");
             try report.headline.addUnqualifiedSymbol(owned_ident);
@@ -2845,7 +2845,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const type_var_name = self.getIdent(data.name);
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Undeclared Type Variable", "", .runtime_error);
+            var report = try Report.init(allocator, "Undeclared Type Variable", "", .runtime_error, .source);
             const owned_type_var_name = try report.addOwnedString(type_var_name);
             try report.headline.addReflowingText("The type variable ");
             try report.headline.addInlineCode(owned_type_var_name);
@@ -2859,7 +2859,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         },
         .not_implemented => |data| blk: {
             const feature = self.getString(data.feature);
-            var report = try Report.init(allocator, "Not Implemented", "", .fatal);
+            var report = try Report.init(allocator, "Not Implemented", "", .fatal, .build);
             const owned_feature = try report.addOwnedString(feature);
             try report.headline.addReflowingText("This feature is not yet implemented: ");
             try report.headline.addAnnotatedText(owned_feature, .emphasized);
@@ -2873,7 +2873,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             break :blk report;
         },
         .malformed_type_annotation => |data| blk: {
-            var report = try Report.init(allocator, "Malformed Type", "This type annotation is malformed or contains invalid syntax.", .runtime_error);
+            var report = try Report.init(allocator, "Malformed Type", "This type annotation is malformed or contains invalid syntax.", .runtime_error, .source);
 
             const owned_filename = try report.addOwnedString(filename);
             const region_info = self.calcRegionInfo(data.region);
@@ -2882,7 +2882,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             break :blk report;
         },
         .if_expr_without_else => blk: {
-            var report = try Report.init(allocator, "If Expression Without Else", "", .runtime_error);
+            var report = try Report.init(allocator, "If Expression Without Else", "", .runtime_error, .source);
             try report.headline.addReflowingText("This ");
             try report.headline.addKeyword("if");
             try report.headline.addReflowingText(" has no ");
@@ -2906,17 +2906,17 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             break :blk report;
         },
         .pattern_not_canonicalized => blk: {
-            const report = try Report.init(allocator, "Invalid Pattern", "This pattern contains invalid syntax or uses unsupported features.", .runtime_error);
+            const report = try Report.init(allocator, "Invalid Pattern", "This pattern contains invalid syntax or uses unsupported features.", .runtime_error, .source);
             break :blk report;
         },
         .pattern_arg_invalid => blk: {
-            const report = try Report.init(allocator, "Invalid Pattern Argument", "Pattern arguments must be valid patterns like identifiers, literals, or destructuring patterns.", .runtime_error);
+            const report = try Report.init(allocator, "Invalid Pattern Argument", "Pattern arguments must be valid patterns like identifiers, literals, or destructuring patterns.", .runtime_error, .source);
             break :blk report;
         },
         .unreachable_string_pattern_capture => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Unreachable Pattern Capture", "This string pattern capture is directly after another capture, so it is unreachable.", .warning);
+            var report = try Report.init(allocator, "Unreachable Pattern Capture", "This string pattern capture is directly after another capture, so it is unreachable.", .warning, .source);
             try report.document.addReflowingText("String pattern captures need literal text between them. Add a delimiter between the captures, or remove this capture.");
             try report.document.addLineBreaks(2);
 
@@ -2929,7 +2929,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const new_region_info = self.calcRegionInfo(data.region);
             const original_region_info = self.calcRegionInfo(data.original_region);
 
-            var report = try Report.init(allocator, "Duplicate Definition", "", .warning);
+            var report = try Report.init(allocator, "Duplicate Definition", "", .warning, .source);
             const owned_ident = try report.addOwnedString(ident_name);
             try report.headline.addReflowingText("The name ");
             try report.headline.addUnqualifiedSymbol(owned_ident);
@@ -2957,7 +2957,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
                 .mutable => "Var Name Missing `$`",
                 .immutable => "Dollar Prefix Without `var`",
             };
-            var report = try Report.init(allocator, title, "", .warning);
+            var report = try Report.init(allocator, title, "", .warning, .source);
             const owned_ident = try report.addOwnedString(ident_name);
 
             switch (data.mutability) {
@@ -3008,7 +3008,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             var report = try Report.init(allocator, switch (data.position) {
                 .match_branch => "Var In Match Pattern",
                 .for_loop => "Var In For Pattern",
-            }, "", .runtime_error);
+            }, "", .runtime_error, .source);
             const owned_ident = try report.addOwnedString(ident_name);
 
             try report.headline.addReflowingText(switch (data.position) {
@@ -3039,7 +3039,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .empty_tuple => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Empty Tuple Not Allowed", "I am part way through parsing this tuple, but it is empty.", .runtime_error);
+            var report = try Report.init(allocator, "Empty Tuple Not Allowed", "I am part way through parsing this tuple, but it is empty.", .runtime_error, .source);
             try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
             try report.document.addLineBreak();
             try report.document.addReflowingText("If you want to represent nothing, try using an empty record: ");
@@ -3051,7 +3051,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .malformed_where_clause => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Malformed Where Clause", "This where clause could not be parsed correctly.", .runtime_error);
+            var report = try Report.init(allocator, "Malformed Where Clause", "This where clause could not be parsed correctly.", .runtime_error, .source);
             try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
             try report.document.addLineBreak();
             try report.document.addReflowingText("Check the syntax of your where clause.");
@@ -3059,7 +3059,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             break :blk report;
         },
         .var_across_function_boundary => blk: {
-            var report = try Report.init(allocator, "Var Reassignment Error", "", .runtime_error);
+            var report = try Report.init(allocator, "Var Reassignment Error", "", .runtime_error, .source);
             try report.headline.addReflowingText("Cannot reassign a ");
             try report.headline.addKeyword("var");
             try report.headline.addReflowingText(" from outside the function where it was declared.");
@@ -3073,7 +3073,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             // Extract the literal text from the source
             const literal_text = self.getSource(data.region);
 
-            var report = try Report.init(allocator, "F64 Not Allowed In Pattern", "", .runtime_error);
+            var report = try Report.init(allocator, "F64 Not Allowed In Pattern", "", .runtime_error, .source);
             const owned_literal = try report.addOwnedString(literal_text);
             try report.headline.addText("This floating-point literal cannot be used in a pattern match: ");
             try report.headline.addInlineCode(owned_literal);
@@ -3110,7 +3110,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const type_name_bytes = self.getIdent(data.type_name);
             const module_name_bytes = self.getIdent(data.module_name);
 
-            var report = try Report.init(allocator, "Type Not Exposed", "", .runtime_error);
+            var report = try Report.init(allocator, "Type Not Exposed", "", .runtime_error, .source);
             const type_name = try report.addOwnedString(type_name_bytes);
             const module_name = try report.addOwnedString(module_name_bytes);
             try report.headline.addText("The type ");
@@ -3129,7 +3129,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const exposed_type_bytes = self.getIdent(data.exposed_type);
             const private_type_bytes = self.getIdent(data.private_type);
 
-            var report = try Report.init(allocator, "Private Type In Exposed Type", "", .warning);
+            var report = try Report.init(allocator, "Private Type In Exposed Type", "", .warning, .source);
             const exposed_type = try report.addOwnedString(exposed_type_bytes);
             const private_type = try report.addOwnedString(private_type_bytes);
             try report.headline.addReflowingText("The exposed type ");
@@ -3166,7 +3166,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const field_name_bytes = self.getIdent(data.field_name);
             const private_type_bytes = self.getIdent(data.private_type);
 
-            var report = try Report.init(allocator, "Private Type In Exposed Field", "", .warning);
+            var report = try Report.init(allocator, "Private Type In Exposed Field", "", .warning, .source);
             const exposed_type = try report.addOwnedString(exposed_type_bytes);
             const field_name = try report.addOwnedString(field_name_bytes);
             const private_type = try report.addOwnedString(private_type_bytes);
@@ -3205,7 +3205,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const type_name_bytes = self.getIdent(data.type_name);
             const module_name_bytes = self.getIdent(data.module_name);
 
-            var report = try Report.init(allocator, "Module Not Found", "", .runtime_error);
+            var report = try Report.init(allocator, "Module Not Found", "", .runtime_error, .build);
             const type_name = try report.addOwnedString(type_name_bytes);
             const module_name = try report.addOwnedString(module_name_bytes);
             try report.headline.addText("This ");
@@ -3221,7 +3221,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .value_not_exposed => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Value Not Exposed", "", .runtime_error);
+            var report = try Report.init(allocator, "Value Not Exposed", "", .runtime_error, .source);
             try report.headline.addText("The value ");
             try report.headline.addInlineCode(self.getIdent(data.value_name));
             try report.headline.addReflowingText(" is not exposed by the module ");
@@ -3285,7 +3285,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             const module_name_bytes = self.getIdent(data.module_name);
 
-            var report = try Report.init(allocator, "Module Not Found", "", .runtime_error);
+            var report = try Report.init(allocator, "Module Not Found", "", .runtime_error, .build);
             const module_name = try report.addOwnedString(module_name_bytes);
             try report.headline.addText("The module ");
             try report.headline.addInlineCode(module_name);
@@ -3300,7 +3300,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             const import_name_bytes = self.getIdent(data.import_name);
 
-            var report = try Report.init(allocator, "Public Type Not Defined", "", .runtime_error);
+            var report = try Report.init(allocator, "Public Type Not Defined", "", .runtime_error, .source);
             const import_name = try report.addOwnedString(import_name_bytes);
             try report.headline.addText("The package import ");
             try report.headline.addInlineCode(import_name);
@@ -3315,7 +3315,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             const module_name_bytes = self.getIdent(data.module_name);
 
-            var report = try Report.init(allocator, "Module Not Imported", "", .runtime_error);
+            var report = try Report.init(allocator, "Module Not Imported", "", .runtime_error, .source);
             const module_name = try report.addOwnedString(module_name_bytes);
             try report.headline.addText("There is no module with the name ");
             try report.headline.addInlineCode(module_name);
@@ -3331,7 +3331,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const parent_bytes = self.getIdent(data.parent_name);
             const nested_bytes = self.getIdent(data.nested_name);
 
-            var report = try Report.init(allocator, "Missing Nested Type", "", .runtime_error);
+            var report = try Report.init(allocator, "Missing Nested Type", "", .runtime_error, .source);
             const parent_name = try report.addOwnedString(parent_bytes);
             const nested_name = try report.addOwnedString(nested_bytes);
 
@@ -3360,7 +3360,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const parent_bytes = self.getIdent(data.parent_name);
             const nested_bytes = self.getIdent(data.nested_name);
 
-            var report = try Report.init(allocator, "Internal Builtin Type", "", .runtime_error);
+            var report = try Report.init(allocator, "Internal Builtin Type", "", .runtime_error, .source);
             const parent_name = try report.addOwnedString(parent_bytes);
             const nested_name = try report.addOwnedString(nested_bytes);
 
@@ -3386,7 +3386,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const parent_bytes = self.getIdent(data.parent_name);
             const nested_bytes = self.getIdent(data.nested_name);
 
-            var report = try Report.init(allocator, "Does Not Exist", "", .runtime_error);
+            var report = try Report.init(allocator, "Does Not Exist", "", .runtime_error, .source);
 
             const parent_name = try report.addOwnedString(parent_bytes);
             const nested_name = try report.addOwnedString(nested_bytes);
@@ -3414,7 +3414,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             const type_bytes = self.getIdent(data.type_name);
 
-            var report = try Report.init(allocator, "Record Builder Not Supported", "", .runtime_error);
+            var report = try Report.init(allocator, "Record Builder Not Supported", "", .runtime_error, .source);
             const type_name = try report.addOwnedString(type_bytes);
 
             // "The type `Foo` is used in a record builder expression, but does not implement `map2`:"
@@ -3442,7 +3442,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const count_text = try std.fmt.allocPrint(allocator, "{d}", .{data.count});
             defer allocator.free(count_text);
 
-            var report = try Report.init(allocator, "Too Many Exports", "", .runtime_error);
+            var report = try Report.init(allocator, "Too Many Exports", "", .runtime_error, .source);
             const owned_count = try report.addOwnedString(count_text);
 
             try report.headline.addReflowingText("This module exposes ");
@@ -3456,7 +3456,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .where_clause_not_allowed_in_type_decl => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Where Clause Not Allowed In Type Declaration", "", .runtime_error);
+            var report = try Report.init(allocator, "Where Clause Not Allowed In Type Declaration", "", .runtime_error, .source);
             try report.headline.addText("You cannot define a ");
             try report.headline.addInlineCode("where");
             try report.headline.addReflowingText(" clause inside a type declaration.");
@@ -3473,7 +3473,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .where_alias_constraint_not_on_receiver => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Where Alias Constrains Another Type", "", .runtime_error);
+            var report = try Report.init(allocator, "Where Alias Constrains Another Type", "", .runtime_error, .source);
             try report.headline.addReflowingText("A where alias constrains only its receiver, but this constraint is on a different type variable.");
 
             try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
@@ -3487,7 +3487,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .open_ext_not_allowed_in_type_decl => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Open Ext Not Allowed In Type Declaration", "", .runtime_error);
+            var report = try Report.init(allocator, "Open Ext Not Allowed In Type Declaration", "", .runtime_error, .source);
             try report.headline.addText("You cannot use a ");
             try report.headline.addInlineCode("..");
             try report.headline.addReflowingText(" inside a type declaration.");
@@ -3506,7 +3506,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const field_name = self.getIdent(data.field_name);
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Default Value Cycle", "", .runtime_error);
+            var report = try Report.init(allocator, "Default Value Cycle", "", .runtime_error, .source);
             const owned_field_name = try report.addOwnedString(field_name);
             try report.headline.addReflowingText("The default value for the ");
             try report.headline.addRecordField(owned_field_name);
@@ -3524,7 +3524,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .optional_field_cannot_have_default => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Optional Field Cannot Have A Default", "", .runtime_error);
+            var report = try Report.init(allocator, "Optional Field Cannot Have A Default", "", .runtime_error, .source);
             try report.headline.addReflowingText("A field cannot be both optional (");
             try report.headline.addInlineCode("?:");
             try report.headline.addReflowingText(") and defaulted (");
@@ -3542,7 +3542,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .unnamed_field_cannot_have_default => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Unnamed Field Cannot Have A Default", "", .runtime_error);
+            var report = try Report.init(allocator, "Unnamed Field Cannot Have A Default", "", .runtime_error, .source);
             try report.headline.addReflowingText("Unnamed fields (");
             try report.headline.addInlineCode("_");
             try report.headline.addReflowingText(" or ");
@@ -3558,7 +3558,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .default_not_allowed_in_structural_record => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Default Not Allowed In Structural Record", "", .runtime_error);
+            var report = try Report.init(allocator, "Default Not Allowed In Structural Record", "", .runtime_error, .source);
             try report.headline.addReflowingText("Field defaults (");
             try report.headline.addInlineCode("??");
             try report.headline.addReflowingText(") are only allowed on the fields of a nominal record type declaration's backing record, not in structural record types (type aliases, inline annotations, or nested records).");
@@ -3576,7 +3576,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .default_not_allowed_on_local_type_decl => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Default Not Allowed On Local Type Declaration", "", .runtime_error);
+            var report = try Report.init(allocator, "Default Not Allowed On Local Type Declaration", "", .runtime_error, .source);
             try report.headline.addReflowingText("Field defaults (");
             try report.headline.addInlineCode("??");
             try report.headline.addReflowingText(") are only allowed on nominal type declarations at the top level of a module, not on type declarations inside a function or block.");
@@ -3592,7 +3592,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .unnamed_field_not_allowed_in_structural_record => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Unnamed Field Not Allowed In Structural Record", "", .runtime_error);
+            var report = try Report.init(allocator, "Unnamed Field Not Allowed In Structural Record", "", .runtime_error, .source);
             try report.headline.addReflowingText("Unnamed fields (written ");
             try report.headline.addInlineCode("_");
             try report.headline.addReflowingText(" or ");
@@ -3610,7 +3610,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             break :blk report;
         },
         .type_module_missing_matching_type => |data| blk: {
-            var report = try Report.init(allocator, "Type Module Missing Matching Type", "Type modules must have a nominal type declaration matching the module name.", .runtime_error);
+            var report = try Report.init(allocator, "Type Module Missing Matching Type", "Type modules must have a nominal type declaration matching the module name.", .runtime_error, .source);
 
             const module_name_bytes = self.getIdent(data.module_name);
             const module_name = try report.addOwnedString(module_name_bytes);
@@ -3647,7 +3647,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             const module_name_bytes = self.getIdent(data.module_name);
 
-            var report = try Report.init(allocator, "Type Module Requires Nominal Type", "", .runtime_error);
+            var report = try Report.init(allocator, "Type Module Requires Nominal Type", "", .runtime_error, .source);
             const module_name = try report.addOwnedString(module_name_bytes);
             try report.headline.addText("This file is named ");
             try report.headline.addInlineCode(module_name);
@@ -3693,7 +3693,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             break :blk report;
         },
         .module_name_reserved => |data| blk: {
-            var report = try Report.init(allocator, "Reserved Module Name", "", .runtime_error);
+            var report = try Report.init(allocator, "Reserved Module Name", "", .runtime_error, .source);
 
             const module_name_bytes = self.getIdent(data.module_name);
             const module_name = try report.addOwnedString(module_name_bytes);
@@ -3716,7 +3716,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             break :blk report;
         },
         .default_app_missing_main => blk: {
-            var report = try Report.init(allocator, "Missing `main!` Function", "", .runtime_error);
+            var report = try Report.init(allocator, "Missing `main!` Function", "", .runtime_error, .source);
             try report.headline.addReflowingText("This file has no header and declares no types, so it is a default app, but it has no ");
             try report.headline.addInlineCode("main!");
             try report.headline.addReflowingText(" function.");
@@ -3737,7 +3737,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .default_app_wrong_arity => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "`main!` Should Take 1 Argument", "", .runtime_error);
+            var report = try Report.init(allocator, "`main!` Should Take 1 Argument", "", .runtime_error, .source);
             try report.headline.addInlineCode("main!");
             try report.headline.addReflowingText(" is defined but has the wrong number of arguments. ");
             try report.headline.addInlineCode("main!");
@@ -3763,7 +3763,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .cannot_import_default_app => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Cannot Import Default App", "You cannot import a default app module.", .runtime_error);
+            var report = try Report.init(allocator, "Cannot Import Default App", "You cannot import a default app module.", .runtime_error, .source);
 
             const module_name_bytes = self.getIdent(data.module_name);
             const module_name = try report.addOwnedString(module_name_bytes);
@@ -3780,7 +3780,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .type_name_case_mismatch => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Type Name Case Mismatch", "Type module name must match the type declaration.", .runtime_error);
+            var report = try Report.init(allocator, "Type Name Case Mismatch", "Type module name must match the type declaration.", .runtime_error, .source);
 
             const module_name_bytes = self.getIdent(data.module_name);
             const module_name = try report.addOwnedString(module_name_bytes);
@@ -3804,7 +3804,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .module_header_deprecated => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Module Header Deprecated", "", .warning);
+            var report = try Report.init(allocator, "Module Header Deprecated", "", .warning, .source);
             try report.headline.addReflowingText("The ");
             try report.headline.addInlineCode("module");
             try report.headline.addReflowingText(" header is deprecated.");
@@ -3827,7 +3827,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const pinned_bytes = self.getIdent(data.pinned);
             const running_bytes = self.getIdent(data.running);
 
-            var report = try Report.init(allocator, "Roc Version Mismatch", "", .warning);
+            var report = try Report.init(allocator, "Roc Version Mismatch", "", .warning, .source);
             const pinned = try report.addOwnedString(pinned_bytes);
             const running = try report.addOwnedString(running_bytes);
             try report.headline.addReflowingText("This header pins Roc version ");
@@ -3851,7 +3851,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const type_name_bytes = self.getIdent(data.type_name);
             const module_name_bytes = self.getIdent(data.module_name);
 
-            var report = try Report.init(allocator, "Redundant Expose", "", .runtime_error);
+            var report = try Report.init(allocator, "Redundant Expose", "", .runtime_error, .source);
             const type_name = try report.addOwnedString(type_name_bytes);
             const module_name = try report.addOwnedString(module_name_bytes);
             try report.headline.addReflowingText("Redundantly exposing ");
@@ -3880,7 +3880,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const type_name_bytes = self.getIdent(data.type_name);
             const alias_bytes = self.getIdent(data.alias);
 
-            var report = try Report.init(allocator, "Invalid Type Rename", "", .runtime_error);
+            var report = try Report.init(allocator, "Invalid Type Rename", "", .runtime_error, .source);
             const type_name = try report.addOwnedString(type_name_bytes);
             const alias = try report.addOwnedString(alias_bytes);
             try report.headline.addReflowingText("Cannot rename ");
@@ -3908,7 +3908,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const region_info = self.calcRegionInfo(data.region);
             const ident_name = self.getIdent(data.ident);
 
-            var report = try Report.init(allocator, "Shadowing", "", .runtime_error);
+            var report = try Report.init(allocator, "Shadowing", "", .runtime_error, .source);
             const owned_ident = try report.addOwnedString(ident_name);
             try report.headline.addReflowingText("The name ");
             try report.headline.addUnqualifiedSymbol(owned_ident);
@@ -3922,7 +3922,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .break_outside_loop => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Break Outside Loop", "", .runtime_error);
+            var report = try Report.init(allocator, "Break Outside Loop", "", .runtime_error, .source);
             try report.headline.addReflowingText("The ");
             try report.headline.addAnnotated("break", .inline_code);
             try report.headline.addReflowingText(" statement can only be used inside loops like ");
@@ -3938,7 +3938,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .infinite_loop_never_exits => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Infinite Loop Never Exits", "", .warning);
+            var report = try Report.init(allocator, "Infinite Loop Never Exits", "", .warning, .source);
             try report.headline.addReflowingText("This infinite loop has no ");
             try report.headline.addAnnotated("return", .inline_code);
             try report.headline.addReflowingText(", ");
@@ -3956,7 +3956,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .trailing_try_suffix => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Trailing `?`", "", .warning);
+            var report = try Report.init(allocator, "Trailing `?`", "", .warning, .source);
             try report.headline.addReflowingText("It's usually a mistake to use a postfix ");
             try report.headline.addAnnotated("?", .inline_code);
             try report.headline.addReflowingText(" on a value being returned implicitly at the end of a function.");
@@ -4037,7 +4037,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             break :blk report;
         },
         .unreachable_code => |data| blk: {
-            var report = try Report.init(allocator, "Unreachable Code", "", .warning);
+            var report = try Report.init(allocator, "Unreachable Code", "", .warning, .source);
             try report.headline.addReflowingText("This code will never run, because the code before it always ends with a ");
             try report.headline.addAnnotated("return", .inline_code);
             try report.headline.addReflowingText(", ");
@@ -4050,7 +4050,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             break :blk report;
         },
         .redundant_return => |data| blk: {
-            var report = try Report.init(allocator, "Redundant Return", "", .warning);
+            var report = try Report.init(allocator, "Redundant Return", "", .warning, .source);
             try report.headline.addReflowingText("This return is unnecessary because its value is already the function's final expression.");
             const owned_filename = try report.addOwnedString(filename);
             try report.document.addSourceRegion(
@@ -4068,14 +4068,14 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             var report = switch (data.context) {
                 .try_suffix => r: {
-                    var r = try Report.init(allocator, "Try Operator Outside Function", "", .runtime_error);
+                    var r = try Report.init(allocator, "Try Operator Outside Function", "", .runtime_error, .source);
                     try r.headline.addReflowingText("The ");
                     try r.headline.addAnnotated("?", .inline_code);
                     try r.headline.addReflowingText(" operator can only be used inside function bodies because it can cause an early return.");
                     break :r r;
                 },
                 .return_statement, .return_expr => r: {
-                    var r = try Report.init(allocator, "Return Outside Function", "", .runtime_error);
+                    var r = try Report.init(allocator, "Return Outside Function", "", .runtime_error, .source);
                     try r.headline.addReflowingText("The ");
                     try r.headline.addAnnotated("return", .inline_code);
                     try r.headline.addReflowingText(" keyword can only be used inside function bodies.");
@@ -4092,7 +4092,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             var report = switch (data.kind) {
                 .try_suffix => r: {
-                    var r = try Report.init(allocator, "Try Operator In Expect", "", .runtime_error);
+                    var r = try Report.init(allocator, "Try Operator In Expect", "", .runtime_error, .source);
                     try r.headline.addReflowingText("The ");
                     try r.headline.addAnnotated("?", .inline_code);
                     try r.headline.addReflowingText(" operator cannot be used directly inside an inline ");
@@ -4101,7 +4101,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
                     break :r r;
                 },
                 .return_keyword => r: {
-                    var r = try Report.init(allocator, "Return In Expect", "", .runtime_error);
+                    var r = try Report.init(allocator, "Return In Expect", "", .runtime_error, .source);
                     try r.headline.addReflowingText("The ");
                     try r.headline.addAnnotated("return", .inline_code);
                     try r.headline.addReflowingText(" keyword cannot be used directly inside an ");
@@ -4110,7 +4110,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
                     break :r r;
                 },
                 .break_keyword => r: {
-                    var r = try Report.init(allocator, "Break In Expect", "", .runtime_error);
+                    var r = try Report.init(allocator, "Break In Expect", "", .runtime_error, .source);
                     try r.headline.addReflowingText("The ");
                     try r.headline.addAnnotated("break", .inline_code);
                     try r.headline.addReflowingText(" statement cannot exit a loop from inside an ");
@@ -4143,7 +4143,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const region_info = self.calcRegionInfo(data.region);
             const declaration_region_info = self.calcRegionInfo(data.declaration_region);
 
-            var report = try Report.init(allocator, "Var Reassigned In Expect", "", .runtime_error);
+            var report = try Report.init(allocator, "Var Reassigned In Expect", "", .runtime_error, .source);
             const owned_ident = try report.addOwnedString(ident_name);
             const owned_filename = try report.addOwnedString(filename);
             try report.headline.addReflowingText("This ");
@@ -4179,7 +4179,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const region_info = self.calcRegionInfo(data.region);
             const other_region_info = self.calcRegionInfo(data.other_region);
 
-            var report = try Report.init(allocator, "Mutually Recursive Type Aliases", "", .runtime_error);
+            var report = try Report.init(allocator, "Mutually Recursive Type Aliases", "", .runtime_error, .source);
             const owned_type_name = try report.addOwnedString(type_name);
             const owned_other_name = try report.addOwnedString(other_type_name);
             try report.headline.addReflowingText("The type aliases ");
@@ -4214,7 +4214,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             const suggested = self.getString(data.suggested);
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Deprecated Number Suffix", "This number literal uses a deprecated suffix syntax.", .runtime_error);
+            var report = try Report.init(allocator, "Deprecated Number Suffix", "This number literal uses a deprecated suffix syntax.", .runtime_error, .source);
             const owned_suffix = try report.addOwnedString(suffix);
             const owned_suggested = try report.addOwnedString(suggested);
 
@@ -4232,7 +4232,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
         .range_op_chained => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
-            var report = try Report.init(allocator, "Chained Range", "", .runtime_error);
+            var report = try Report.init(allocator, "Chained Range", "", .runtime_error, .source);
             try report.headline.addReflowingText("Range operators can't be chained. Write a single range instead, like ");
             try report.headline.addInlineCode("a..<b");
             try report.headline.addReflowingText(" or ");
