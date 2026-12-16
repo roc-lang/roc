@@ -5872,3 +5872,85 @@ test "glue platform schema lock rejects field rename addition and type mutation"
         try std.testing.expectError(error.GlueSchemaMismatch, checkGluePlatformMarshallingSchema(glueBoundaryOf(&boundary)));
     }
 }
+
+fn issue13715OkPayload(table: *const TypeTable, root: u64) u64 {
+    const repr = table.entries.items[@intCast(root)].repr;
+    for (repr.tag_union.tags) |tag| {
+        if (std.mem.eql(u8, tag.name, "Ok")) return tag.payload_ids[0];
+    }
+    unreachable;
+}
+
+// Repro for https://github.com/roc-lang/roc/issues/13715: a generic nominal
+// whose backing applies another generic nominal to a composite argument
+// mentioning its parameter. `N0({})` and `N0(F64)` have different `Ok`
+// payloads (`{ a : {} }` and `{ a : F64 }`), so each gets its own glue entry,
+// and both get their own committed layouts.
+test "issue 13715: nested generic nominal with a composite argument is converted per instantiation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.roc", .data =
+        \\platform "repro"
+        \\    requires { unused : {} -> {} }
+        \\    exposes []
+        \\    packages {}
+        \\    provides {
+        \\        "entry_0": entry_0,
+        \\        "entry_1": entry_1,
+        \\    }
+        \\    targets: {}
+        \\
+        \\N0(p0) := Try({ a : p0 }, Str)
+        \\
+        \\entry_0 : {} -> N0({})
+        \\entry_0 = |_| N0.(Ok({ a: {} }))
+        \\
+        \\entry_1 : {} -> N0(F64)
+        \\entry_1 = |_| N0.(Ok({ a: 2.5 }))
+    });
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(cwd);
+    const path = try tmp.dir.realPathFileAlloc(io, "main.roc", gpa);
+    defer gpa.free(path);
+    var env = try BuildEnv.init(gpa, .single_threaded, 1, RocTarget.detectNative(), cwd, io, .lss);
+    defer env.deinit();
+    try env.build(path);
+    var diagnostics = std.Io.Writer.Allocating.init(gpa);
+    defer diagnostics.deinit();
+    const counts = try env.renderDiagnostics(&diagnostics.writer, reporting.ReportingConfig.initMarkdown());
+    if (counts.errors != 0) std.debug.print("{s}", .{diagnostics.written()});
+    try std.testing.expectEqual(@as(u32, 0), counts.errors);
+    const modules = try env.getModulesInSerializationOrder(gpa);
+    defer gpa.free(modules);
+    var artifacts = ArtifactKeyMap.init(gpa);
+    defer artifacts.deinit();
+    var platform: ?*const CheckedArtifact.CheckedModuleArtifact = null;
+    for (modules) |mod| {
+        const artifact = mod.semantic.checked_artifact orelse continue;
+        try artifacts.put(artifact.key.digest(), artifact);
+        if (mod.is_platform_main) platform = artifact;
+    }
+    const artifact = platform orelse return error.TestUnexpectedResult;
+    const exports = artifact.provided_exports.exports.items();
+    try std.testing.expectEqual(@as(usize, 2), exports.len);
+
+    var table = TypeTable.init(gpa, &artifacts);
+    defer table.deinit();
+    var results: [2]u64 = undefined;
+    for (exports, &results) |provided, *result| {
+        table.boundary_value_name = artifact.canonical_names.exportNameText(provided.procedure.source_name);
+        const signature = try table.providedProcedureSignature(artifact, provided.procedure.checked_type);
+        defer gpa.free(signature.arg_ids);
+        result.* = signature.ret_id;
+    }
+    table.boundary_value_name = null;
+
+    // `{ a : {} }` and `{ a : F64 }` are different types.
+    try std.testing.expect(issue13715OkPayload(&table, results[0]) != issue13715OkPayload(&table, results[1]));
+
+    try table.attachAbiLayouts(&env);
+    const payload_1 = table.entries.items[@intCast(issue13715OkPayload(&table, results[1]))];
+    try std.testing.expectEqual(@as(u64, 8), payload_1.abi.?.size_align.size64);
+}
