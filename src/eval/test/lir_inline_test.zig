@@ -2259,6 +2259,45 @@ test "boxy root that parses JSON directly receives its codec evidence" {
     try std.testing.expect(compiled.lowered.view.store.getProcSpecs().len != 0);
 }
 
+test "issue 13505: boxy builds a record-field step lambda's tag at the construction's layout" {
+    // `step` is written directly as the record field, so it generalizes over
+    // its tag union's extension, but its one instantiation is the
+    // construction edge. Lowered with its own variables bound to that edge's
+    // types, every `Next` and `Done` it returns has a fixed layout, so no
+    // variant is built through a descriptor.
+    const allocator = std.testing.allocator;
+    var compiled = try helpers.compileForTarget(
+        allocator,
+        std.testing.io,
+        .module,
+        \\Counter :: { step : () -> [Next(U64, Counter), Done] }.{
+        \\    count : U64, U64 -> Counter
+        \\    count = |i, n| Counter.{ step: || if i >= n Done else Next(i, Counter.count(i + 1, n)) }
+        \\}
+        \\
+        \\sum_all : Counter, U64 -> U64
+        \\sum_all = |c, acc|
+        \\    match (c.step)() {
+        \\        Next(x, rest) => sum_all(rest, acc + x)
+        \\        Done => acc
+        \\    }
+        \\
+        \\main : U64 -> U64
+        \\main = |n| sum_all(Counter.count(0, n), 0)
+    ,
+        &.{},
+        .native,
+        .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin(), .strategy = .boxy },
+    );
+    defer compiled.deinit(allocator);
+    const store = compiled.lowered.view.store;
+    var dynamic_tags: usize = 0;
+    for (store.getCFStmts()) |stmt| {
+        if (stmt == .dyn and store.stmtRow(stmt.dyn.data) == .tag) dynamic_tags += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), dynamic_tags);
+}
+
 test "issue 11910 boxy JSON record encoder callbacks capture only the names they use" {
     // A string field's value thunk captures no field names, so packing the
     // thunks retains a constant number of values per field rather than every
