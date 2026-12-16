@@ -24,3 +24,28 @@ also_generic = |other| {
 }
 
 expect also_generic("a") == ((["a", "a"], 1), (["a", "a"], "s"))
+
+recursive = |other| {
+	inner = |x, n| if n == 0 [other, (holder.run)(x)] else inner(x, n - 1)
+	inner(other, 3.U8)
+}
+
+expect recursive("a") == ["a", "a"]
+
+nested = |other| {
+	middle = |y| {
+		inner = |x| [other, (holder.run)(x), y]
+		inner(y)
+	}
+	middle(other)
+}
+
+expect nested("b") == ["b", "b", "b"]
+
+stored = |other| {
+	inner = |x| [other, (holder.run)(x)]
+	f = inner
+	f(other)
+}
+
+expect stored("c") == ["c", "c"]
