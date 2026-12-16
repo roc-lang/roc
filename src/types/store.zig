@@ -472,6 +472,9 @@ pub const Store = struct {
     /// The members of the frozen class `detachOccurrence` is splitting.
     /// Runtime-only scratch, reused across detaches.
     detach_members_scratch: std.ArrayListUnmanaged(Var) = .empty,
+    /// Slots `detachOccurrence` has examined, counted in tests to bound its
+    /// work.
+    detach_work: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 
     /// Classes callers' memos depend on. Runtime-only: never serialized,
     /// cloned, or relocated.
@@ -2669,6 +2672,9 @@ pub const Store = struct {
         const slot_idx = self.slots.appendAssumeCapacity(.{ .redirect = var_ });
         const rank_idx = self.union_ranks.appendAssumeCapacity(0);
         std.debug.assert(@backingInt(rank_idx) == @backingInt(slot_idx));
+        // A variable something redirects to has a union rank of at least one
+        // (see `detachOccurrence`).
+        if (self.getUnionRank(var_) == 0) try self.setUnionRank(.plain, var_, 1);
         return Self.slotIdxToVar(slot_idx);
     }
 
@@ -4704,21 +4710,38 @@ pub const Store = struct {
     }
 
     /// Detach `occurrence`, a member of `class` other than its checked
-    /// representative, from the class. The remaining members are re-rooted and
-    /// flattened at the checked representative and keep the class descriptor.
-    /// `occurrence` is left as a rank-zero storage root whose slot the caller
-    /// assigns.
+    /// representative, from the class. `occurrence` is left as a rank-zero
+    /// storage root whose slot the caller assigns, and the rest of the class
+    /// keeps the class descriptor.
+    ///
+    /// In a store being written, a slot only ever redirects to a variable
+    /// whose union rank is at least one: linking raises the parent's rank,
+    /// and path compression and the flatten below only redirect to a root
+    /// that already has children. So a rank-zero occurrence is a leaf no
+    /// other member resolves through, and detaching it leaves the rest of the
+    /// class exactly as it is. Any other occurrence may have members
+    /// resolving through it, so the class is found by reading every slot and
+    /// re-rooted and flattened at the checked representative.
     fn detachOccurrence(self: *Self, class: ResolvedStorageRoot, occurrence: Var) Allocator.Error!void {
         std.debug.assert(!self.probe_open);
         const checked_var = class.meta.checked_var;
         std.debug.assert(occurrence != checked_var);
+
+        if (self.getUnionRank(occurrence) == 0) {
+            // The class has at least two members, so its storage root has a
+            // child and a rank of at least one.
+            std.debug.assert(occurrence != class.storage_var);
+            if (std.debug.runtime_safety) self.debugAssertNothingRedirectsTo(occurrence);
+            return;
+        }
 
         const class_members = &self.detach_members_scratch;
         class_members.clearRetainingCapacity();
         var raw_var: u32 = 0;
         while (raw_var < self.len()) : (raw_var += 1) {
             const candidate: Var = @fromBackingInt(@intCast(raw_var));
-            if (self.resolveStorageRoot(candidate).storage_var == class.storage_var) {
+            if (builtin.is_test) self.detach_work += 1;
+            if (self.findStorageRoot(candidate).storage_var == class.storage_var) {
                 try class_members.append(self.gpa, candidate);
             }
         }
@@ -4735,6 +4758,17 @@ pub const Store = struct {
         // `occurrence` has no remaining storage children after the exact class
         // flatten above, so its singleton structural rank is zero.
         try self.setUnionRank(.plain, occurrence, 0);
+    }
+
+    fn debugAssertNothingRedirectsTo(self: *const Self, target: Var) void {
+        var raw_var: u32 = 0;
+        while (raw_var < self.len()) : (raw_var += 1) {
+            const candidate: Var = @fromBackingInt(@intCast(raw_var));
+            switch (self.slots.get(Self.varToSlotIdx(candidate))) {
+                .redirect => |next| if (next == target) base.invariant("a rank-zero variable has a member redirecting to it", .{}),
+                .root => {},
+            }
+        }
     }
 
     // test helpers //
@@ -6633,6 +6667,36 @@ test "a derived map plan follows its callable's class through merges and detache
     try std.testing.expectEqual(other_plan, store.derivedMapPlan(joined_first).?);
     try std.testing.expectEqual(other_plan, store.derivedMapPlan(callable).?);
     try std.testing.expectEqual(@as(usize, 2), store.derived_map_plans.items().len);
+}
+
+fn detachWorkForPoisonedOccurrences(unrelated_vars: usize) Allocator.Error!usize {
+    var store = try Store.init(std.testing.allocator);
+    defer store.deinit();
+    const flex_desc: Desc = .{ .content = .{ .flex = Flex.init() }, .rank = Rank.outermost };
+    for (0..unrelated_vars) |_| _ = try store.fresh();
+
+    const checked = try store.fresh();
+    var occurrences: [16]Var = undefined;
+    for (&occurrences) |*occurrence| {
+        occurrence.* = try store.fresh();
+        try store.union_(occurrence.*, checked, flex_desc);
+    }
+
+    const before = store.detach_work;
+    for (occurrences) |occurrence| try store.poisonOccurrence(occurrence);
+    return store.detach_work - before;
+}
+
+test "poisoning an occurrence does work independent of the variables outside its class" {
+    // Detaching an occurrence from its class reads the class, not the whole
+    // store: the same class poisoned in a store with four times as many
+    // unrelated variables costs the same.
+    const small = try detachWorkForPoisonedOccurrences(1_000);
+    const large = try detachWorkForPoisonedOccurrences(4_000);
+    if (large > small) {
+        std.debug.print("detach work: 1000 unrelated vars {d}; 4000 unrelated vars {d}\n", .{ small, large });
+    }
+    try std.testing.expect(large <= small);
 }
 
 test "a discarded probe restores the derived map plans and a freed class forgets its plan" {
