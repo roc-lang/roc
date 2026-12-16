@@ -233,11 +233,14 @@ pub fn assertSerializedRelocatable(comptime T: type) void {
     }
 }
 
-/// Validates every relocatable marker reachable from a serialized value. A
-/// struct that declares `validateShape` has it called after its fields are
-/// validated, for constant-time facts its lists must satisfy together (such
-/// as a probe table holding fewer entries than cells), so a corrupt entry is
-/// rejected before any lookup walks it.
+/// Validates every relocatable marker reachable from a serialized value, and
+/// every exhaustive enum and bool stored in the value itself (not in the
+/// lists it relocates), so a corrupt entry never yields an enum outside its
+/// declared values or a bool other than 0 or 1. A struct that declares
+/// `validateShape` has it called after its fields are validated, for
+/// constant-time facts its lists must satisfy together (such as a probe table
+/// holding fewer entries than cells), so a corrupt entry is rejected before
+/// any lookup walks it.
 pub fn validateSerializedRelocations(comptime T: type, self: *const T, backing_len: u64) error{CorruptArtifact}!void {
     switch (@typeInfo(T)) {
         .@"struct" => |s| {
@@ -269,9 +272,21 @@ pub fn validateSerializedRelocations(comptime T: type, self: *const T, backing_l
                     "' contains a relocatable marker; validation cannot choose an active variant without a tag");
             }
         },
+        .bool => {
+            const byte: *const u8 = @ptrCast(self);
+            if (byte.* > 1) return error.CorruptArtifact;
+        },
+        .@"enum" => |e| {
+            if (e.mode == .nonexhaustive) return;
+            if (comptime @bitSizeOf(e.tag_type) != 8 * @sizeOf(T)) {
+                @compileError("serialized enum '" ++ @typeName(T) ++
+                    "' does not fill its bytes; validation cannot read its discriminant");
+            }
+            const raw: *const e.tag_type = @ptrCast(self);
+            if (@import("std").enums.fromInt(T, raw.*) == null) return error.CorruptArtifact;
+        },
         .type,
         .void,
-        .bool,
         .noreturn,
         .int,
         .float,
@@ -282,7 +297,6 @@ pub fn validateSerializedRelocations(comptime T: type, self: *const T, backing_l
         .null,
         .error_union,
         .error_set,
-        .@"enum",
         .@"fn",
         .@"opaque",
         .frame,
@@ -586,4 +600,30 @@ test "probeTableShapeValid accepts tables with an empty cell and rejects the res
     try @import("std").testing.expect(probeTableShapeValid(16, 15));
     try @import("std").testing.expect(!probeTableShapeValid(16, 16));
     try @import("std").testing.expect(!probeTableShapeValid(12, 3));
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13456
+// A corrupt serialized header whose exhaustive enum field holds a
+// discriminant outside the enum, or whose bool field holds a byte other than
+// 0 or 1, must be rejected as `error.CorruptArtifact` before any code switches
+// on it.
+test "validateSerializedRelocations rejects out-of-range header enum and bool bytes" {
+    const std = @import("std");
+    const Kind = enum(u8) { app, package };
+    const Header = extern struct {
+        kind: Kind,
+        flag: bool,
+    };
+
+    var valid_bytes: [@sizeOf(Header)]u8 align(@alignOf(Header)) = .{ 1, 1 };
+    const valid: *const Header = @ptrCast(&valid_bytes);
+    try validateSerializedRelocations(Header, valid, valid_bytes.len);
+
+    var bad_enum_bytes: [@sizeOf(Header)]u8 align(@alignOf(Header)) = .{ 7, 0 };
+    const bad_enum: *const Header = @ptrCast(&bad_enum_bytes);
+    try std.testing.expectError(error.CorruptArtifact, validateSerializedRelocations(Header, bad_enum, bad_enum_bytes.len));
+
+    var bad_bool_bytes: [@sizeOf(Header)]u8 align(@alignOf(Header)) = .{ 0, 2 };
+    const bad_bool: *const Header = @ptrCast(&bad_bool_bytes);
+    try std.testing.expectError(error.CorruptArtifact, validateSerializedRelocations(Header, bad_bool, bad_bool_bytes.len));
 }
