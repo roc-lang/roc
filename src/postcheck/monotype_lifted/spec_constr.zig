@@ -2540,17 +2540,19 @@ const Pass = struct {
     fn reserveSpecIds(self: *Pass) Allocator.Error!void {
         for (self.plans, 0..) |*plan, source_index| {
             const source_fn = self.program.getFnAt(source_index);
+            const source_identity = self.program.fnIdentity(@fromBackingInt(@intCast(source_index)));
             for (plan.specs.items) |*spec| {
                 const symbol = self.symbols.fresh();
-                const fn_id = try self.program.addFn(.{
+                const fn_id = try self.program.addFnWithIdentity(.{
                     .symbol = symbol,
-                    .source = source_fn.source,
-                    .root_identity = source_fn.root_identity,
-                    .spec_constr_pattern = try patternDigest(self.program, spec.pattern),
                     .args = .empty(),
                     .captures = try self.copySpecCaptures(source_fn.captures),
                     .body = .{ .hosted = .empty() },
                     .ret = source_fn.ret,
+                }, .{
+                    .source = source_identity.source,
+                    .root_identity = source_identity.root_identity,
+                    .spec_constr_pattern = try patternDigest(self.program, spec.pattern),
                 });
                 spec.fn_id = fn_id;
                 try self.copyProcDebugName(source_fn.symbol, symbol);
@@ -3061,15 +3063,17 @@ const Pass = struct {
         }
 
         const symbol = self.symbols.fresh();
-        const prefix_fn = try program.addFn(.{
+        const source_identity = program.fnIdentity(source_fn_id);
+        const prefix_fn = try program.addFnWithIdentity(.{
             .symbol = symbol,
-            .source = source_fn.source,
-            .root_identity = source_fn.root_identity,
-            .spec_constr_pattern = prefixDigest(prefix_run),
             .args = try program.addTypedLocalSpan(params),
             .captures = .empty(),
             .body = .{ .hosted = .empty() },
             .ret = ret_ty,
+        }, .{
+            .source = source_identity.source,
+            .root_identity = source_identity.root_identity,
+            .spec_constr_pattern = prefixDigest(prefix_run),
         });
         try self.copyProcDebugName(source_fn.symbol, symbol);
         try self.prefix_fns.put(self.allocator, prefix_fn, {});
@@ -3397,16 +3401,18 @@ const Pass = struct {
         if (!self.admitDistinctPattern(raw)) return;
 
         const source_fn = self.program.getFnAt(raw);
+        const source_identity = self.program.fnIdentity(@fromBackingInt(@intCast(raw)));
         const symbol = self.symbols.fresh();
-        const fn_id_reserved = try self.program.addFn(.{
+        const fn_id_reserved = try self.program.addFnWithIdentity(.{
             .symbol = symbol,
-            .source = source_fn.source,
-            .root_identity = source_fn.root_identity,
-            .spec_constr_pattern = try patternDigest(self.program, pattern),
             .args = .empty(),
             .captures = try self.copySpecCaptures(source_fn.captures),
             .body = .{ .hosted = .empty() },
             .ret = source_fn.ret,
+        }, .{
+            .source = source_identity.source,
+            .root_identity = source_identity.root_identity,
+            .spec_constr_pattern = try patternDigest(self.program, pattern),
         });
         try self.plans[raw].specs.append(self.allocator, .{
             .pattern = pattern,
@@ -3487,9 +3493,6 @@ const Pass = struct {
 
         self.program.setFn(spec_fn_id, .{
             .symbol = symbol,
-            .source = source_fn.source,
-            .root_identity = source_fn.root_identity,
-            .spec_constr_pattern = try patternDigest(self.program, spec.pattern),
             .args = args,
             .captures = reserved.captures,
             .body = body,
@@ -3644,9 +3647,6 @@ const Pass = struct {
         const shapes = self.program.finishFnShapes(outer_shapes).merged(fn_.shapes);
         self.program.setFn(fn_id, .{
             .symbol = fn_.symbol,
-            .source = fn_.source,
-            .spec_constr_pattern = fn_.spec_constr_pattern,
-            .root_identity = fn_.root_identity,
             .args = fn_.args,
             .captures = fn_.captures,
             .body = .{ .roc = cloned },
@@ -3687,9 +3687,6 @@ const Pass = struct {
         const shapes = self.program.finishFnShapes(outer_shapes).merged(fn_.shapes);
         self.program.setFn(fn_id, .{
             .symbol = fn_.symbol,
-            .source = fn_.source,
-            .spec_constr_pattern = fn_.spec_constr_pattern,
-            .root_identity = fn_.root_identity,
             .args = fn_.args,
             .captures = fn_.captures,
             .body = .{ .roc = cloned },
@@ -11144,7 +11141,6 @@ const Cloner = struct {
                 self.worker_source_fn = task.saved_worker_source_fn;
                 self.pass.program.setFn(task.worker_fn_id, .{
                     .symbol = task.symbol,
-                    .source = task.source_fn.source,
                     .args = task.args_span,
                     .captures = task.captures_span,
                     .body = .{ .roc = worker_body },
@@ -11167,6 +11163,7 @@ const Cloner = struct {
         if (self.pass.borrowed_worker) Common.invariant("SpecConstr body worker attempted callable-worker creation");
         const source_fn_id = self.pass.callable_sources.get(callable.fn_id) orelse callable.fn_id;
         const source_fn = self.pass.program.getFn(source_fn_id);
+        const source_template = self.pass.program.fnSource(source_fn_id) orelse Common.invariant("rewritten callable source had no Monotype template identity");
         task.source_fn = source_fn;
         const source_captures = try walkRows(self.pass.program, arena, Ast.TypedLocal, source_fn.captures);
         if (source_captures.len != callable.captures.len) {
@@ -11175,7 +11172,7 @@ const Cloner = struct {
 
         const worker_key: CallableWorkerIdentity = .{
             .template = Mono.fnTemplateDigest(
-                source_fn.source orelse Common.invariant("rewritten callable source had no Monotype template identity"),
+                source_template,
                 &self.pass.program.types,
                 &self.pass.program.names,
             ),
@@ -11252,16 +11249,13 @@ const Cloner = struct {
         // therefore reuse this exact function id, and cloning can never start
         // from a worker produced by an earlier materialization.
         task.symbol = self.pass.symbols.fresh();
-        var worker_source = source_fn.source orelse Common.invariant("callable worker lacks frozen source authority");
-        worker_source.frozen_worker = worker_key.template.bytes ++ worker_key.callable_abi.bytes ++ worker_key.capture_abi.bytes;
-        task.worker_fn_id = try self.pass.program.addFn(.{
+        task.worker_fn_id = try self.pass.program.addFnWithIdentity(.{
             .symbol = task.symbol,
-            .source = worker_source,
             .args = task.args_span,
             .captures = task.captures_span,
             .body = .{ .hosted = .empty() },
             .ret = source_fn.ret,
-        });
+        }, .{ .source = source_template });
         try self.pass.callable_workers.put(worker_key, task.worker_fn_id);
         try self.pass.callable_sources.put(task.worker_fn_id, source_fn_id);
         try self.pass.copyProcDebugName(source_fn.symbol, task.symbol);
@@ -15856,8 +15850,8 @@ fn shapeMatchesValue(program: *Ast.Program, root_shape: Shape, root_value: Value
 
 fn callableTargetMatches(program: *const Ast.Program, expected: Ast.FnId, actual: Ast.FnId) bool {
     if (expected == actual) return true;
-    const expected_source = program.getFn(expected).source orelse return false;
-    const actual_source = program.getFn(actual).source orelse return false;
+    const expected_source = program.fnSource(expected) orelse return false;
+    const actual_source = program.fnSource(actual) orelse return false;
     return Mono.fnTemplateIdentityEql(expected_source, actual_source);
 }
 
