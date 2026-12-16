@@ -1033,6 +1033,8 @@ pub const ReportBuilder = struct {
                 }
                 var report = try self.buildTypeMismatchForContext(mismatch);
                 errdefer report.deinit();
+                // The checker decides every conversion before it finishes.
+                std.debug.assert(mismatch.pending_str_methods == null);
                 try self.addStrConversionHint(&report, mismatch.str_conversion, false);
                 if (mismatch.host_fixed_row) try self.appendHostFixedRowHint(&report, mismatch.host_fixed_origin, mismatch.types.actual_snapshot);
                 if (mismatch.record_tail_refusal) |refusal| try self.appendRecordTailRefusal(&report, refusal);
@@ -1300,26 +1302,42 @@ pub const ReportBuilder = struct {
     fn addStrConversionHint(self: *Self, report: *Report, conversion: problem_mod.StrConversion, numeral: bool) Allocator.Error!void {
         switch (conversion) {
             .none => return,
-            .to_str, .define_to_str, .inspect => {},
+            .call, .call_then_handle_err, .define_to_str, .inspect => {},
         }
         try report.document.addLineBreaks(2);
         switch (conversion) {
             .none => unreachable, // the switch above returns for .none
-            .to_str => if (numeral) try D.renderSlice(&.{
-                D.bytes("Hint:").withAnnotation(.emphasized),
-                D.bytes("Write the number in quotes to make it a"),
-                D.bytes("Str").withAnnotation(.inline_code),
-                D.bytes(", or convert it with").withNoPrecedingSpace(),
-                D.bytes(".to_str()").withAnnotation(.inline_code),
-                D.bytes(".").withNoPrecedingSpace(),
-            }, self, report) else try D.renderSlice(&.{
-                D.bytes("Hint:").withAnnotation(.emphasized),
-                D.bytes("Convert it to a"),
-                D.bytes("Str").withAnnotation(.inline_code),
-                D.bytes("with"),
-                D.bytes(".to_str()").withAnnotation(.inline_code),
-                D.bytes(".").withNoPrecedingSpace(),
-            }, self, report),
+            .call => |method| {
+                const call = method.callText();
+                if (numeral) try D.renderSlice(&.{
+                    D.bytes("Hint:").withAnnotation(.emphasized),
+                    D.bytes("Write the number in quotes to make it a"),
+                    D.bytes("Str").withAnnotation(.inline_code),
+                    D.bytes(", or convert it with").withNoPrecedingSpace(),
+                    D.bytes(call).withAnnotation(.inline_code),
+                    D.bytes(".").withNoPrecedingSpace(),
+                }, self, report) else try D.renderSlice(&.{
+                    D.bytes("Hint:").withAnnotation(.emphasized),
+                    D.bytes("Convert it to a"),
+                    D.bytes("Str").withAnnotation(.inline_code),
+                    D.bytes("with"),
+                    D.bytes(call).withAnnotation(.inline_code),
+                    D.bytes(".").withNoPrecedingSpace(),
+                }, self, report);
+            },
+            .call_then_handle_err => |method| {
+                const call = method.callText();
+                try D.renderSlice(&.{
+                    D.bytes("Hint:").withAnnotation(.emphasized),
+                    D.bytes("Convert it to a"),
+                    D.bytes("Str").withAnnotation(.inline_code),
+                    D.bytes("with"),
+                    D.bytes(call).withAnnotation(.inline_code),
+                    D.bytes(", then handle the").withNoPrecedingSpace(),
+                    D.bytes("Err").withAnnotation(.inline_code),
+                    D.bytes("case."),
+                }, self, report);
+            },
             .define_to_str => try D.renderSlice(&.{
                 D.bytes("Hint:").withAnnotation(.emphasized),
                 D.bytes("This type has no"),
