@@ -35985,6 +35985,7 @@ fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env
         .start => {
             state.hoist_scope = try self.beginHoistLexicalScope();
             state.statements.init(&nested_expected.forStatement());
+            if (self.cir.blockIsExpectValueCapture(frame.expr_idx)) state.statements.capture_expected = nested_expected.*;
             state.phase = .statements;
         },
         .statements => {},
@@ -36060,6 +36061,11 @@ const BlockStatementsCheck = struct {
     diverges: bool = false,
     offset: u32 = 0,
     current: ?StatementCheck = null,
+    /// The expectation of a capture block's own value, which its first
+    /// statement binds (design.md "Expect Failure Diagrams"). The block stands
+    /// where that value's source expression was written, so the expression
+    /// is checked against everything its position expects of it.
+    capture_expected: ?Expected = null,
 
     fn init(self: *BlockStatementsCheck, expected: *const Expected) void {
         self.* = .{ .expected = expected.* };
@@ -36143,7 +36149,9 @@ fn stepBlockStatements(self: *Self, state: *BlockStatementsCheck, statements: CI
         state.current = .{
             .stmt_idx = stmt_idx,
             .stmt = stmt,
-            .statement_expected = if (state.diverges)
+            .statement_expected = if (state.offset == 0 and state.capture_expected != null)
+                state.capture_expected.?
+            else if (state.diverges)
                 base_statement_expected.suppressHoistSelection()
             else
                 base_statement_expected,

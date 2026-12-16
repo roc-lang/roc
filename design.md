@@ -4782,6 +4782,180 @@ The offending node becomes a malformed node, and a rejected reassignment emits
 no `s_reassign`. Later stages never see control flow or var writes that escape
 an `expect`.
 
+### Expect Failure Diagrams
+
+When a top-level `expect` fails, `roc test` prints the expect's source with
+every intermediate value of its final expression drawn under the code that
+produced it:
+
+```
+expect List.len(numbers) == count + 1
+            |   |        |  |     |
+            3   |        |  1     2
+                |        False
+                [1, 2, 3]
+```
+
+Only top-level `expect`s are diagrammed, including the ones written directly in a
+module-visible type's associated block. An inline `expect` is not.
+
+The **final expression** is the expression whose value decides the expect: the
+expect's body, or, when that is a block, the block's final expression,
+recursively. When the final expression is an `if` or a `match`, its condition
+and every branch's final expression are diagrammed too, and only the branch
+that ran has values to show.
+
+#### Captures are canonicalization sugar
+
+`Can` rewrites the final expression so that it stores each intermediate value
+as it is computed. The rewrite uses only CIR that exists for other reasons
+(`s_var`, `s_reassign`, `s_decl`, `e_block`, `e_if`, `e_list`, a call to
+`Str.inspect`, `e_expect_err`, and the builtin `Try` tags), so checking,
+both post-check lowerings, LIR, ARC and every backend handle a diagrammed
+expect with no knowledge of diagrams, and every execution mode produces the
+same diagram.
+
+Each captured source expression `e` owns one **slot**, a `var` of type
+`Try(value, {})` declared ahead of the body and initialized to `Err({})`. The
+expression becomes a block that binds its value, stores it, and yields it:
+
+```roc
+{
+    #expect_value_N = e
+    $#expect_slot_N = Ok(#expect_value_N)
+    #expect_value_N
+}
+```
+
+A source region that runs only conditionally (the right operand of `and` or
+`or`, an `if` or `match` branch, and the payload of an applied tag, which is
+conditional on nothing but shares the mechanism) also owns a slot, set to
+`Ok({})` when control enters the region. A slot still holding `Err({})` when
+the expect fails means its expression never ran, which the diagram shows as
+`(not evaluated)` over a `~~~~` underline of the largest unreached region.
+
+The expect's body becomes:
+
+```roc
+{
+    var $#expect_slot_0 = Err({})
+    ...
+    <body> or <capture report>
+}
+```
+
+where the capture report is an `e_expect_err` whose message expression is the
+list `[Str.inspect($#expect_slot_0), ...]`. The `or` is an `e_if` with origin
+`short_circuit_or`, so a passing expect never renders anything: its only cost
+is storing the values. A `?` inside the final expression reports the same
+list, limited to the slots created before it, followed by the rendering of the
+`Err` payload; slots created later belong to code that cannot have run.
+
+A capture block whose expression diverges, or is a runtime error node, is left
+as written.
+
+#### What is captured
+
+`planExpectValueCapture` decides, per parsed expression kind, whether a value
+is captured and where its diagram column is anchored:
+
+- An identifier: its first character.
+- A call: the called name's last segment (`trim` in `Str.trim(x)`), which is
+  also the anchor of a method call, a field access and a tuple access.
+- A `|>` or `->` pipeline step: the called name after the arrow, the same
+  place an ordinary call to it anchors.
+- A binary or unary operator: the operator.
+- A list, tuple, record or interpolated string: its opening delimiter when it
+  fits on one line, otherwise its closing delimiter, so a multi-line literal's
+  value hangs under its last line.
+- `if` and `match` in final position are not themselves captured; their
+  condition and branches are.
+
+Literals with no subexpressions are not captured: the source already shows
+their value. A captured value whose rendering is `<function>` is dropped by
+the reporter, since naming a function's position tells the reader nothing.
+The same subexpression written twice is captured, and drawn, twice.
+
+The slot patterns and captured-value declarations have synthetic names
+beginning with `#`, which no source identifier can spell.
+
+#### Checking
+
+A capture block must check exactly as the expression it stands for. One rule
+makes that so: when the checker starts a block recorded as a value capture
+(`ModuleEnv.blockIsExpectValueCapture`), it checks the block's first statement
+against the block's own expectation ("Expected Shape Context"). Without it,
+an expression whose meaning depends on the expected type, such as a record
+literal passed where a nominal record with defaults is expected, would check
+as an anonymous declaration and then fail to unify.
+
+The captured-value declaration is an ordinary `s_decl` and generalizes like
+one. The slot write and the block's final lookup use it at one type each.
+
+#### Capture records
+
+`ModuleEnv.expect_captures` is a side table, sorted by CIR node, with one
+record per capture: the expect statement, the node, the kind (`value`,
+`region`, `try_site`, `root_site`), the slot, the anchor range, and the source
+range the capture covers. The records of one expect are contiguous. They are
+serialized with the module, so a cached module still diagrams.
+
+The capture report of the whole expect (`root_site`) carries the expect
+statement's region. Each `?` report (`try_site`) carries the region of its
+`?` expression, which is always strictly inside the statement. A failure's
+region therefore names exactly one site.
+
+#### Reporting
+
+A failing expect still reaches the test runner as an `expect_err` failure: a
+region and a message. Nothing else crosses from the compiled test to the
+reporter, so interpreted, dev, LLVM and unit-image runs, and a failure replayed
+from a test outcome file, all diagram the same way.
+
+`base.expect_err_message` owns the message frame that both lowerings wrap
+around the rendered payload, and the reporter removes the same frame to
+recover the list. `cli/expect_diagram.zig` then:
+
+1. Finds the site whose node region equals the failure region.
+2. Decodes the list. `Str.inspect` of a `Str` escapes only `"` and `\`, so
+   decoding is exact. Slot `i`'s rendering is `Ok(<value>)` or `Err({})`.
+3. Builds one item per captured value that ran, one `(not evaluated)` item
+   per maximal unreached region, and, for a `?` site, an item at the `?`
+   saying it returned `Err` and that the rest was not evaluated.
+4. Lays out and renders.
+
+A site with no match, or a list of the wrong length, means the module on disk
+is not the module that ran; the reporter then prints the failure without a
+diagram.
+
+Values are shown on one line: control characters in a rendering are escaped
+by the reporter, and a value that would run past column 100 is cut short with
+`…` (a value always keeps at least 20 columns).
+
+#### Layout
+
+Each source line of the statement is laid out independently, and a value
+belongs to the line its anchor is on. Lines lose their shared indentation and
+tabs count as four columns.
+
+Within a line, every value hangs from a connector at its anchor column and
+is written in the first row below the line where it touches neither the text
+nor the connector of anything to its right. `assignRows` computes that in
+time linear in the number of items: it takes them right to left and keeps the
+leftmost occupied column of every row as a staircase (placing an item in row
+`r` occupies its column in rows 0 through `r`, so that column never decreases
+going down). The staircase is a stack; an item pops the steps it cannot fit
+in, which it then covers, so each step is pushed and popped once. A property
+test checks the result against the definition: no overlap, and no item could
+be placed in an earlier row.
+
+The source line is colored by running the Roc tokenizer over it and mapping
+each token's highlight category to a report annotation; connectors and
+`(not evaluated)` are dimmed, and the `^` under a failing `?` uses the error
+color. The diagram is a code block in the report document, and the terminal
+renderer writes a code block's lines as they are instead of word-wrapping
+them, since their columns carry meaning.
+
 ## Checked Type Equivalence Classes
 
 The solver type store (`types.Store`) represents each solved equivalence class

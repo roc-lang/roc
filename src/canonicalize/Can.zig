@@ -4873,6 +4873,7 @@ fn addExpectCaptureReport(
     kind: ModuleEnv.ExpectCapture.Kind,
     payload: ?Expr.Idx,
     region: Region,
+    diagrammed: Region,
 ) std.mem.Allocator.Error!Expr.Idx {
     const elems_start = self.env.store.scratchExprTop();
     for (capture.slots.items) |slot_pattern| {
@@ -4892,10 +4893,10 @@ fn addExpectCaptureReport(
         .node_idx = @backingInt(ModuleEnv.nodeIdxFrom(report)),
         .kind = @backingInt(kind),
         .slot = @intCast(capture.slots.items.len),
-        .anchor_start = region.start.offset,
-        .anchor_end = region.end.offset,
-        .region_start = region.start.offset,
-        .region_end = region.end.offset,
+        .anchor_start = diagrammed.start.offset,
+        .anchor_end = diagrammed.end.offset,
+        .region_start = diagrammed.start.offset,
+        .region_end = diagrammed.end.offset,
     });
     return report;
 }
@@ -4911,12 +4912,13 @@ fn addExpectCaptureReport(
 ///     <body> or <capture report>
 /// }
 /// ```
-fn finishExpectCaptureRoot(self: *Self, capture: *ExpectCapture, body: Expr.Idx) std.mem.Allocator.Error!Expr.Idx {
+fn finishExpectCaptureRoot(self: *Self, capture: *ExpectCapture, body: Expr.Idx, statement_region: Region) std.mem.Allocator.Error!Expr.Idx {
     if (capture.slots.items.len == 0) return body;
-    const region = capture.final_region;
     const body_region = self.env.store.getExprRegion(body);
 
-    const report = try self.addExpectCaptureReport(capture, .root_site, null, region);
+    // The report fails at the whole statement, a region no `?` inside the
+    // statement can have, so a failure's region names its site.
+    const report = try self.addExpectCaptureReport(capture, .root_site, null, statement_region, capture.final_region);
 
     const stmts_top = self.env.store.scratchTop("statements");
     const try_target = try self.resolveTryNominalTarget();
@@ -4979,7 +4981,7 @@ fn finishAssociatedExpect(
 ) std.mem.Allocator.Error!void {
     const region = self.parse_ir.tokenizedRegionToRegion(work.expect.region);
     var body = canonicalized;
-    if (capture) |active| body.idx = try self.finishExpectCaptureRoot(active, body.idx);
+    if (capture) |active| body.idx = try self.finishExpectCaptureRoot(active, body.idx, region);
     const stmt_idx = try self.env.addStatement(Statement{ .s_expect = .{
         .body = body.idx,
     } }, region);
@@ -5638,7 +5640,7 @@ pub fn canonicalizeFile(
 
                 // Canonicalize the expect expression
                 const can_expect = try self.canonicalizeExpr(e.body);
-                const expect_body = try self.finishExpectCaptureRoot(capture, can_expect.idx);
+                const expect_body = try self.finishExpectCaptureRoot(capture, can_expect.idx, region);
 
                 // Create expect statement
                 const expect_stmt = Statement{ .s_expect = .{
@@ -10267,7 +10269,7 @@ fn addTryErrBranchValue(
 ) std.mem.Allocator.Error!Expr.Idx {
     return switch (self.expect_context) {
         .top_level => if (self.expect_capture) |capture|
-            try self.addExpectCaptureReport(capture, .try_site, payload_expr, region)
+            try self.addExpectCaptureReport(capture, .try_site, payload_expr, region, region)
         else
             try self.env.addExpr(CIR.Expr{ .e_expect_err = .{
                 .expr = payload_expr,

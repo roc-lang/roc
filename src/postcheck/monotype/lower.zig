@@ -37427,15 +37427,11 @@ const BodyContext = struct {
         str_ty: Type.TypeId,
     ) Allocator.Error!DraftExprId {
         const snippet_text = self.view.bodies.text(snippet);
-        const prefix_text = try std.fmt.allocPrint(
-            self.builder.allocator,
-            "The `?` operator in `{s}` evaluated an `Err` inside an `expect`. The value was: Err(",
-            .{snippet_text},
-        );
+        const prefix_text = try base.expect_err_message.prefix(self.builder.allocator, snippet_text);
         defer self.builder.allocator.free(prefix_text);
         const prefix = try self.stringExpr(prefix_text, str_ty);
         const with_value = try self.appendExpr(prefix, rendered, str_ty);
-        const suffix = try self.stringExpr(")", str_ty);
+        const suffix = try self.stringExpr(base.expect_err_message.suffix, str_ty);
         return try self.appendExpr(with_value, suffix, str_ty);
     }
 
