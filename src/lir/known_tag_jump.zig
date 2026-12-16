@@ -584,29 +584,76 @@ const ExitProbe = struct {
 
 /// The union of `old` and `new`, or null when `new` adds nothing to `old`.
 /// A whole difference covers any per-field one; two per-field differences
-/// join field by field.
+/// join field by field. Nested structs nest as deeply as the source does, so
+/// the walk keeps its frames in heap storage (design.md "Stack Safety").
 fn joinDifference(allocator: Allocator, old: Difference, new: Difference) ResourceError!?Difference {
-    const old_fields = switch (old) {
+    const root_old = switch (old) {
         .whole => return null,
         .fields => |fields| fields,
     };
-    const new_fields = switch (new) {
+    const root_new = switch (new) {
         .whole => return .whole,
         .fields => |fields| fields,
     };
-    if (old_fields.len != new_fields.len) base.invariant("{s}", .{"definitions of one local built structs with different field counts"});
-    var joined: ?[]?Difference = null;
-    for (old_fields, new_fields, 0..) |old_field, new_field, index| {
-        const field = new_field orelse continue;
-        const widened: Difference = if (old_field) |existing|
-            (try joinDifference(allocator, existing, field)) orelse continue
-        else
-            field;
-        if (joined == null) joined = try allocator.dupe(?Difference, old_fields);
-        joined.?[index] = widened;
+    var frames = std.ArrayList(JoinFrame).empty;
+    defer frames.deinit(allocator);
+    try frames.append(allocator, JoinFrame.init(root_old, root_new));
+    while (true) {
+        const frame = &frames.items[frames.items.len - 1];
+        if (frame.next == frame.old.len) {
+            const finished = frames.pop().?;
+            const result: ?Difference = if (finished.joined) |fields| .{ .fields = fields } else null;
+            if (frames.items.len == 0) return result;
+            const parent = &frames.items[frames.items.len - 1];
+            if (result) |widened| try parent.set(allocator, widened);
+            parent.next += 1;
+            continue;
+        }
+        const field = frame.new[frame.next] orelse {
+            frame.next += 1;
+            continue;
+        };
+        const existing = frame.old[frame.next] orelse {
+            try frame.set(allocator, field);
+            frame.next += 1;
+            continue;
+        };
+        const old_fields = switch (existing) {
+            .whole => {
+                frame.next += 1;
+                continue;
+            },
+            .fields => |fields| fields,
+        };
+        switch (field) {
+            .whole => {
+                try frame.set(allocator, .whole);
+                frame.next += 1;
+            },
+            .fields => |new_fields| try frames.append(allocator, JoinFrame.init(old_fields, new_fields)),
+        }
     }
-    return if (joined) |fields| .{ .fields = fields } else null;
 }
+
+/// One struct level of `joinDifference`: the field pairs left to join, and
+/// the widened copy of `old`, made at the first field that widens.
+const JoinFrame = struct {
+    old: []const ?Difference,
+    new: []const ?Difference,
+    next: usize = 0,
+    joined: ?[]?Difference = null,
+
+    fn init(old: []const ?Difference, new: []const ?Difference) JoinFrame {
+        if (old.len != new.len) base.invariant("{s}", .{"definitions of one local built structs with different field counts"});
+        return .{ .old = old, .new = new };
+    }
+
+    /// Record `widened` as the joined difference of the field at `next`.
+    fn set(frame: *JoinFrame, allocator: Allocator, widened: Difference) ResourceError!void {
+        if (frame.joined == null) frame.joined = try allocator.dupe(?Difference, frame.old);
+        frame.joined.?[frame.next] = widened;
+    }
+};
 
 fn releaseRead(remaining: *collections.DenseMap(LocalId, u32), local: LocalId) void {
     if (remaining.getPtr(local)) |count| count.* -= 1;
@@ -1099,4 +1146,41 @@ test "known tag jump keeps the edge when a shared join in the exit reads the fla
     const edge = fixture.doneEdge();
     try testing.expectEqual(fixture.merge, edge.target);
     try testing.expect(edge.writes_params);
+}
+
+test "known tag jump joins differences of structs nested far deeper than the call stack could hold" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const depth = 100_000;
+    // Each level is a pair whose first field holds the next level. At the
+    // bottom, `old` differs only in the first field and `new` only in the
+    // second, so the join widens every level.
+    var old_bottom = try allocator.alloc(?Difference, 2);
+    old_bottom[0] = .whole;
+    old_bottom[1] = null;
+    var new_bottom = try allocator.alloc(?Difference, 2);
+    new_bottom[0] = null;
+    new_bottom[1] = .whole;
+    var old: Difference = .{ .fields = old_bottom };
+    var new: Difference = .{ .fields = new_bottom };
+    for (0..depth) |_| {
+        const old_level = try allocator.alloc(?Difference, 2);
+        old_level[0] = old;
+        old_level[1] = null;
+        old = .{ .fields = old_level };
+        const new_level = try allocator.alloc(?Difference, 2);
+        new_level[0] = new;
+        new_level[1] = null;
+        new = .{ .fields = new_level };
+    }
+
+    var joined = (try joinDifference(allocator, old, new)).?;
+    try testing.expectEqual(@as(?Difference, null), try joinDifference(allocator, joined, new));
+    for (0..depth) |_| {
+        try testing.expectEqual(@as(?Difference, null), joined.fields[1]);
+        joined = joined.fields[0].?;
+    }
+    try testing.expectEqual(Difference.whole, joined.fields[0].?);
+    try testing.expectEqual(Difference.whole, joined.fields[1].?);
 }
