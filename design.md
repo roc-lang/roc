@@ -31498,6 +31498,19 @@ update in a chain, and of every update in a loop whose entry value is proven
 unique. The in-place branch is present at every opt level, as it is for the
 sorts and `List.keep_if`.
 
+`Dict.update` applies the same protocol to the entry it finds. It locates the
+key with the lookup that threads the dictionary's data through its result
+rather than reading the value, prepares the entries list, and asks
+`list_owned_unique` once. A reusable list moves the entry out of its slot, so
+the updater receives the stored value as its only owner and can mutate a
+refcounted value in place; a shared list reads the value instead. The updater
+is called once on either path, and the same answer then picks how its result
+is stored: a new value is moved into the vacated slot or written by the
+checked set, and a removal of a moved-out entry moves the last entry into the
+vacated slot and cuts the length with `list_set_len_unsafe`, so nothing is
+released twice. A shared list removes through the ordinary swap and
+`List.drop_last`.
+
 `List.keep_if` compacts a unique list with the same two moves: an item the
 predicate rejects is moved out and released at once, and each kept item moves
 down into the lowest emptied slot. That leaves the slots past the kept ones
