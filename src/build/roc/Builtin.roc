@@ -18093,27 +18093,55 @@ Builtin :: [].{
 			is_lte : F32, F32 -> Bool
 
 			## Returns the greater of two [F32] values.
+			##
+			## If either value is [NaN], returns the other one; if both are NaN,
+			## returns NaN — the `maximumNumber` operation of IEEE 754-2019,
+			## like C `fmax`. The result never depends on the order of the
+			## arguments, so folding over a list is deterministic.
+			## Signed zeros compare equal, so either zero may be returned when
+			## both arguments are zeros of different signs.
 			## ```roc
 			## expect F32.is_float_eq(F32.max(5, 3), 5)
 			##
 			## expect F32.is_float_eq(F32.max(-3, -1), -1)
+			## expect F32.is_float_eq(F32.max(F32.nan, -1), -1)
+			## expect F32.is_float_eq(F32.max(-1, F32.nan), -1)
+			## expect F32.is_nan(F32.max(F32.nan, F32.nan))
 			## ```
 			max : F32, F32 -> F32
 			max = |a, b|
-				if (a > b)
+				if F32.is_nan(a)
+					b
+				else if F32.is_nan(b)
+					a
+				else if (a > b)
 					a
 				else
 					b
 
 			## Returns the smaller of two [F32] values.
+			##
+			## If either value is [NaN], returns the other one; if both are NaN,
+			## returns NaN — the `minimumNumber` operation of IEEE 754-2019,
+			## like C `fmin`. The result never depends on the order of the
+			## arguments, so folding over a list is deterministic.
+			## Signed zeros compare equal, so either zero may be returned when
+			## both arguments are zeros of different signs.
 			## ```roc
 			## expect F32.is_float_eq(F32.min(5, 3), 3)
 			##
 			## expect F32.is_float_eq(F32.min(-3, -1), -3)
+			## expect F32.is_float_eq(F32.min(F32.nan, -1), -1)
+			## expect F32.is_float_eq(F32.min(-1, F32.nan), -1)
+			## expect F32.is_nan(F32.min(F32.nan, F32.nan))
 			## ```
 			min : F32, F32 -> F32
 			min = |a, b|
-				if (a < b)
+				if F32.is_nan(a)
+					b
+				else if F32.is_nan(b)
+					a
+				else if (a < b)
 					a
 				else
 					b
@@ -19108,27 +19136,55 @@ Builtin :: [].{
 			is_lte : F64, F64 -> Bool
 
 			## Returns the greater of two [F64] values.
+			##
+			## If either value is [NaN], returns the other one; if both are NaN,
+			## returns NaN — the `maximumNumber` operation of IEEE 754-2019,
+			## like C `fmax`. The result never depends on the order of the
+			## arguments, so folding over a list is deterministic.
+			## Signed zeros compare equal, so either zero may be returned when
+			## both arguments are zeros of different signs.
 			## ```roc
 			## expect F64.is_float_eq(F64.max(5, 3), 5)
 			##
 			## expect F64.is_float_eq(F64.max(-3, -1), -1)
+			## expect F64.is_float_eq(F64.max(F64.nan, -1), -1)
+			## expect F64.is_float_eq(F64.max(-1, F64.nan), -1)
+			## expect F64.is_nan(F64.max(F64.nan, F64.nan))
 			## ```
 			max : F64, F64 -> F64
 			max = |a, b|
-				if (a > b)
+				if F64.is_nan(a)
+					b
+				else if F64.is_nan(b)
+					a
+				else if (a > b)
 					a
 				else
 					b
 
 			## Returns the smaller of two [F64] values.
+			##
+			## If either value is [NaN], returns the other one; if both are NaN,
+			## returns NaN — the `minimumNumber` operation of IEEE 754-2019,
+			## like C `fmin`. The result never depends on the order of the
+			## arguments, so folding over a list is deterministic.
+			## Signed zeros compare equal, so either zero may be returned when
+			## both arguments are zeros of different signs.
 			## ```roc
 			## expect F64.is_float_eq(F64.min(5, 3), 3)
 			##
 			## expect F64.is_float_eq(F64.min(-3, -1), -3)
+			## expect F64.is_float_eq(F64.min(F64.nan, -1), -1)
+			## expect F64.is_float_eq(F64.min(-1, F64.nan), -1)
+			## expect F64.is_nan(F64.min(F64.nan, F64.nan))
 			## ```
 			min : F64, F64 -> F64
 			min = |a, b|
-				if (a < b)
+				if F64.is_nan(a)
+					b
+				else if F64.is_nan(b)
+					a
+				else if (a < b)
 					a
 				else
 					b
