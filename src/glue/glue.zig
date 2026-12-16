@@ -3750,9 +3750,13 @@ const TypeTable = struct {
                     is_bound.* = false;
                     continue;
                 }
+                // Bind the arg as resolved through the outer bindings: a
+                // recursive reference applies the formal to itself (`T(a)`
+                // inside `T`'s backing), and binding that raw arg would make
+                // the formal its own binding.
                 is_bound.* = true;
                 slot.* = self.template_bindings.get(fkey);
-                try self.template_bindings.put(fkey, .{ .artifact = artifact, .checked_type = arg, .bound_in = ctx });
+                try self.template_bindings.put(fkey, .{ .artifact = resolved.artifact, .checked_type = resolved.checked_type, .bound_in = ctx });
             }
             defer {
                 for (formals, saved, bound_formals) |formal, slot, is_bound| {
@@ -5936,7 +5940,7 @@ fn issue13715Payload(table: *const TypeTable, root: u64, tag_name: []const u8) u
 // backing applies another generic nominal to a composite argument that
 // mentions its own parameter. Each instantiation of the outer nominal is a
 // different type all the way down.
-test "issue 13715: nested generic nominal with a composite argument is converted per instantiation" {
+test "issue 13715: record argument mentioning the parameter is converted per instantiation" {
     // `N0({})` and `N0(F64)` have different `Ok` payloads (`{ a : {} }` and
     // `{ a : F64 }`), so each gets its own glue entry and committed layout.
     try expectGlueTypeTable(
@@ -5966,7 +5970,9 @@ test "issue 13715: nested generic nominal with a composite argument is converted
             try std.testing.expectEqual(@as(u64, 8), table.entries.items[@intCast(payload_1)].abi.?.size_align.size64);
         }
     }.check);
+}
 
+test "issue 13715: tag union argument mentioning the parameter is converted per instantiation" {
     // A tag union argument mentioning the parameter.
     try expectGlueTypeTable(
         \\platform "repro"
@@ -5994,7 +6000,9 @@ test "issue 13715: nested generic nominal with a composite argument is converted
             try std.testing.expect(table.entries.items[@intCast(g_1)].repr == .str_);
         }
     }.check);
+}
 
+test "issue 13715: boxed argument mentioning the parameter is converted per instantiation" {
     // `Box(U8)` and `Box(Str)` share a layout, so conflating them corrupts
     // the generated element type without tripping any layout check.
     try expectGlueTypeTable(
@@ -6027,7 +6035,9 @@ test "issue 13715: nested generic nominal with a composite argument is converted
             try std.testing.expect(boxed[1] == .str_);
         }
     }.check);
+}
 
+test "issue 13715: recursive nominal opened at a composite argument reuses its entry in progress" {
     // A recursive nominal opened at a composite argument: its backing's
     // recursive reference reads that argument in the outer opening's context,
     // so it is the same open and resolves to the entry in progress.
@@ -6063,7 +6073,9 @@ test "issue 13715: nested generic nominal with a composite argument is converted
             try std.testing.expect(table.entries.items[@intCast(field_1)].repr == .str_);
         }
     }.check);
+}
 
+test "issue 13715: nested reopen of a nominal in progress is a different instantiation" {
     // Opening `N1(N1(p1))` inside `N2`, itself inside `N1(N2(...))`, reaches
     // the same declaration-space arguments as the enclosing `N1` open that is
     // still in progress. It is a different instantiation, so it is converted
