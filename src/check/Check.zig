@@ -336,6 +336,15 @@ optional_field_accesses: std.ArrayList(OptionalFieldAccess) = .empty,
 /// `literal_field_kind_watermark` tracks the swept prefix (REPL sessions
 /// finalize repeatedly on one Check).
 literal_field_kinds: std.ArrayList(LiteralFieldKind) = .empty,
+/// Every fresh copy of an undetermined field kind that instantiating a scheme
+/// mints (`Instantiator.field_kind_copies`). A scheme's undetermined kinds are
+/// literal-minted kinds its boundary left open, so each copy is the same
+/// literal kind at one use: the finalize sweep commits it to `required` when
+/// it is still undetermined and outside every scheme, exactly like the
+/// literal's own kind (`defaultLiteralFieldKinds`).
+/// `instantiated_field_kind_watermark` tracks the swept prefix.
+instantiated_field_kinds: std.ArrayListUnmanaged(Var) = .empty,
+instantiated_field_kind_watermark: usize = 0,
 /// Decisions retained until the contributing record classes have settled.
 absorbed_defaults: std.ArrayList(unifier.AbsorbedRecordDefault) = .empty,
 /// Fresh record expressions registered while checking their construction.
@@ -1953,6 +1962,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .widened_results = .settled,
     .deferred_result_relations = .boundary,
     .literal_field_kind_watermark = .keyed,
+    .instantiated_field_kinds = .settled,
+    .instantiated_field_kind_watermark = .keyed,
     .pending_record_updates = .boundary,
     .pending_record_destructs = .boundary,
     .pending_default_seen = .keyed,
@@ -12802,6 +12813,7 @@ fn baseInstantiator(self: *Self, rank: types_mod.Rank, rigid_behavior: Instantia
         .rigid_behavior = rigid_behavior,
         .polarity_var_ident = self.cir.idents.polarity_var,
         .anonymous_ext_ident = self.cir.idents.open_ext,
+        .field_kind_copies = &self.instantiated_field_kinds,
     };
 }
 
@@ -46110,9 +46122,10 @@ fn freshGeneralizedFromContent(self: *Self, content: Content, new_region: Region
 }
 
 /// Kind defaulting as a checker pass (design.md "Field Kinds"): commit every
-/// literal-minted field kind that is still undetermined at finalize—nothing
-/// ever pinned it to either kind—to `required`, the zero-cost kind, by
-/// ordinary unification. After this sweep a MONOMORPHIC module-level type can
+/// literal-minted field kind, and every instantiated copy of a scheme's
+/// undetermined kind (`instantiated_field_kinds`), that is still undetermined
+/// at finalize—nothing ever pinned it to either kind—to `required`, the
+/// zero-cost kind, by ordinary unification. After this sweep a MONOMORPHIC module-level type can
 /// no longer carry a literal-minted flex kind, so the read boundaries
 /// (TypeWriter rendering, checked-artifact publication, canonical-key
 /// writing) read one committed fact instead of each re-applying a
@@ -46141,6 +46154,19 @@ fn defaultLiteralFieldKinds(self: *Self, env: *Env) std.mem.Allocator.Error!void
             entry.region,
         );
         _ = try self.unify(entry.presence_var, required_var, env);
+    }
+    while (self.instantiated_field_kind_watermark < self.instantiated_field_kinds.items.len) {
+        const kind_var = self.instantiated_field_kinds.items[self.instantiated_field_kind_watermark];
+        self.instantiated_field_kind_watermark += 1;
+        const resolved = self.types.resolveVar(kind_var);
+        if (resolved.desc.content != .flex) continue;
+        if (resolved.desc.rank == .generalized) continue;
+        const required_var = try self.freshFromContent(
+            .{ .field_presence = .required },
+            env,
+            self.getRegionAt(kind_var),
+        );
+        _ = try self.unify(kind_var, required_var, env);
     }
 }
 
@@ -56148,6 +56174,7 @@ fn linkUseCallables(self: *Self, comptime linker: CallableLinker, use_idx: u32) 
         .anonymous_ext_ident = self.cir.idents.open_ext,
         .polarity_var_behavior = .close,
         .constrained_row_tail_copies = &row_tail_copies,
+        .field_kind_copies = &self.instantiated_field_kinds,
     };
     for (self.use_deferred_callables.items[use.deferred_start..][0..use.deferred_len]) |deferred| {
         const copy = try instantiator.instantiateDeferredCallable(deferred);
