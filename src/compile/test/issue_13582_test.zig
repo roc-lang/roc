@@ -1,6 +1,8 @@
 //! `I16x8.dot_pairs` lowers to NEON's widening multiplies and pairwise add
 //! on aarch64 (`smull`, `smull2`, `addp`), not to a multiply on operands
-//! widened to `<8 x i32>`.
+//! widened to `<8 x i32>`. `U8x16.dot_pairs_saturated` multiplies in i16
+//! lanes and adds the pairs with an i16 saturating add, never widening its
+//! operands to `<16 x i32>`.
 
 const std = @import("std");
 const lir = @import("lir");
@@ -72,4 +74,34 @@ fn expectDotPairsStaysInFourLanes(
 
 test "issue 13582: I16x8.dot_pairs on aarch64 does not widen to <8 x i32>" {
     try harness.runLoweredInspection(app_body, speed_options, expectDotPairsStaysInFourLanes);
+}
+
+const saturated_app_body =
+    \\main! = |args| {
+    \\    count = args.len().to_u8_wrap()
+    \\    dot = U8x16.splat(count).dot_pairs_saturated(I8x16.splat(-3))
+    \\    echo!(dot.get_lane(0).to_str())
+    \\    Ok({})
+    \\}
+;
+
+fn expectSaturatedDotPairsStaysInSixteenBits(
+    lowered: *const lir.CheckedPipeline.LoweredProgram,
+) harness.LowerToLirHarnessError!void {
+    const aarch64 = std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos }) catch return error.TestUnexpectedResult;
+    var arm_ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer arm_ir.deinit();
+    try printIr(lowered, aarch64, &arm_ir);
+    const arm = arm_ir.written();
+    const widenings = std.mem.count(u8, arm, " to <16 x i32>");
+    const narrow_muls = std.mem.count(u8, arm, "mul <16 x i16>");
+    const saturating_adds = std.mem.count(u8, arm, "call <8 x i16> @llvm.sadd.sat.v8i16(");
+    if (widenings != 0 or narrow_muls == 0 or saturating_adds == 0) {
+        std.debug.print("aarch64 IR: {d} casts to `<16 x i32>`, {d} `mul <16 x i16>`, {d} `sadd.sat.v8i16` calls\n", .{ widenings, narrow_muls, saturating_adds });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "issue 13582: U8x16.dot_pairs_saturated on aarch64 does not widen to <16 x i32>" {
+    try harness.runLoweredInspection(saturated_app_body, speed_options, expectSaturatedDotPairsStaysInSixteenBits);
 }

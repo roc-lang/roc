@@ -8099,17 +8099,16 @@ pub const MonoLlvmCodeGen = struct {
                     try self.storeSimdLocal(target, try self.callIntrinsic("llvm.x86.ssse3.pmadd.ub.sw.128", try self.simdRawType(16, 8), &.{ vector_ty, vector_ty }, &.{ lhs, rhs }));
                     return;
                 }
-                // A u8*i8 product fits in i16, but the sum of two products
-                // does not. Accumulate in i32 lanes and saturate before
-                // narrowing, matching PMADDUBSW rather than wrapping early.
-                const lhs = try self.simdExtendVector(try self.loadSimdLocal(GuardedList.at(args, 0)), 32, 16, false);
-                const rhs = try self.simdExtendVector(try self.loadSimdLocal(GuardedList.at(args, 1)), 32, 16, true);
+                // Every u8*i8 product lies in [-32640, 32385], so it is exact
+                // in i16 lanes, and a saturating i16 add of the even and odd
+                // products equals the clamped exact sum PMADDUBSW computes.
+                const lhs = try self.simdExtendVector(try self.loadSimdLocal(GuardedList.at(args, 0)), 16, 16, false);
+                const rhs = try self.simdExtendVector(try self.loadSimdLocal(GuardedList.at(args, 1)), 16, 16, true);
                 const products = wip.bin(.mul, lhs, rhs, "") catch return error.OutOfMemory;
                 const even = try self.simdPairShuffle(products, 16, false);
                 const odd = try self.simdPairShuffle(products, 16, true);
-                const sums = wip.bin(.add, even, odd, "") catch return error.OutOfMemory;
-                const clamped = try self.simdClampVector(sums, 32, 8, -32768, 32767, true);
-                try self.storeSimdLocal(target, wip.cast(.trunc, clamped, try self.simdRawType(16, 8), "") catch return error.OutOfMemory);
+                const result_ty = try self.simdRawType(16, 8);
+                try self.storeSimdLocal(target, wip.callIntrinsic(.normal, .none, .@"sadd.sat", &.{result_ty}, &.{ even, odd }, "") catch return error.OutOfMemory);
             },
             .simd_sad => {
                 // PSADBW is SSE2, so it is available at every x86 CPU level.
