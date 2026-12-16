@@ -7123,10 +7123,14 @@ it is decided; Decided Variables).
 
 An expression-position function generalizes only where its consumer
 instantiates it: a binding's right-hand side, or a stored-value construction
-edge. A lambda that is a direct call operand, or that supplies an enclosing
-block's, conditional's, or match's value, or an enclosing lambda's body, is
-consumed by that expression and is not generalized on its own
-(`checking_forwarded_result`); a closure's lambda takes the closure's position. Generalizing such a lambda would merge its
+edge (a list item, tuple element, record field, record update field, tag
+payload, or nominal backing, which `storedValueVar` instantiates). The
+checker marks those positions explicitly (`checking_instantiated_value`), and
+a closure's lambda takes the closure's position. A lambda anywhere else (a
+call or method-call operand, a method or field-access receiver, an
+operator's operand, a condition, or the value of an enclosing block,
+conditional, match, or lambda body) is consumed by that expression and is
+not generalized on its own. Generalizing such a lambda would merge its
 quantified variables into the enclosing expression's type and give that
 expression a scheme, and Monotype would meet a nested function whose scheme
 belongs to no binding it lowers (issue 12016). Its variables instead stay at

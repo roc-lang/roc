@@ -792,12 +792,18 @@ checking_call_arg: bool = false,
 /// A lambda in this position is immediately executed by the call, so references
 /// in its body remain strict dependencies of the surrounding value.
 checking_immediate_callee: bool = false,
-/// True when checking the expression that supplies an enclosing block's,
-/// conditional's, or match's value, or an enclosing lambda's body. The
-/// enclosing expression consumes that value as its own, so a standalone
-/// lambda here is not generalized: a generalized lambda would give the
-/// enclosing expression a scheme, and only a value binding may quantify.
-checking_forwarded_result: bool = false,
+/// True when checking a value its consumer instantiates: a stored value at a
+/// construction edge (a list item, tuple element, record field, record
+/// update field, tag payload, or nominal backing), whose `storedValueVar`
+/// instantiates its scheme, or the lambda of a closure that is itself a
+/// binding's right-hand side or such a stored value. An expression-position
+/// function generalizes only here or as a binding's right-hand side: every
+/// other consumer (a call or method operand, a receiver, a condition, the
+/// value of a block, conditional, match, or lambda body) uses the value's
+/// own type, so a generalized lambda there would leak its quantified
+/// variables into the enclosing expression's type (design.md "Value
+/// Bindings Generalize By Expression").
+checking_instantiated_value: bool = false,
 /// The callee expression of the call whose callee is being checked.
 direct_callee_expr: ?CIR.Expr.Idx = null,
 /// The scheme that callee's own value use instantiated, when it is such a use.
@@ -2069,7 +2075,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .suppress_generalize_expr = .lexical,
     .checking_call_arg = .lexical,
     .checking_immediate_callee = .lexical,
-    .checking_forwarded_result = .lexical,
+    .checking_instantiated_value = .lexical,
     .direct_callee_expr = .lexical,
     .direct_callee_scheme = .lexical,
     .derived_method_callee = .lexical,
@@ -33543,9 +33549,9 @@ const ExprCheckFrame = struct {
     nested_expected: Expected,
     is_call_arg: bool,
     is_immediate_callee: bool,
-    /// This expression supplies an enclosing block's, conditional's, or
-    /// match's value (`checking_forwarded_result`).
-    is_forwarded_result: bool,
+    /// The consumer of this expression instantiates its scheme
+    /// (`checking_instantiated_value`).
+    is_instantiated_value: bool,
     is_binding_rhs: bool,
     /// The pattern this expression is the right-hand side of, if any.
     binding_pattern: ?CIR.Pattern.Idx,
@@ -33804,7 +33810,7 @@ fn beginExprCheckFrame(
     @memcpy(@as(*[1]Expected, &frame.nested_expected), @as(*const [1]Expected, expected));
     frame.is_call_arg = false;
     frame.is_immediate_callee = false;
-    frame.is_forwarded_result = false;
+    frame.is_instantiated_value = false;
     frame.is_binding_rhs = false;
     frame.binding_pattern = null;
     frame.previous_instantiation_source = previous_instantiation_source;
@@ -33839,8 +33845,8 @@ fn beginExprCheckFrame(
     frame.is_immediate_callee = self.checking_immediate_callee;
     self.checking_immediate_callee = false;
     self.instantiation_is_immediate_callee = frame.is_immediate_callee;
-    frame.is_forwarded_result = self.checking_forwarded_result;
-    self.checking_forwarded_result = false;
+    frame.is_instantiated_value = self.checking_instantiated_value;
+    self.checking_instantiated_value = false;
 
     // Consume the binding-RHS flag: it applies only to this expression.
     frame.is_binding_rhs = self.checking_binding_rhs;
@@ -33867,7 +33873,7 @@ fn beginExprCheckFrame(
     self.weak_required_alias_rhs = null;
     frame.should_generalize = !frame.suppress_group_member_generalize and !weak_required_alias and
         (frame.generalizes_constant or
-            self.shouldGeneralize(expr_idx, frame.is_binding_rhs, frame.is_call_arg, frame.is_forwarded_result));
+            self.shouldGeneralize(expr_idx, frame.is_binding_rhs, frame.is_instantiated_value));
     // A polymorphic constant's scheme quantifies only variables that carry
     // no requirement, so it owns no requirement: every requirement its body
     // records belongs where a weak value's would (`keepRequirementVarsWeak`).
@@ -34392,28 +34398,28 @@ fn storedValueVar(self: *Self, expr_idx: CIR.Expr.Idx, env: *Env) std.mem.Alloca
 
 /// Install the position flags one child's frame consumes, returning the flags
 /// to restore once that child completes.
-fn scopeChildCallPosition(self: *Self, is_call_arg: bool, is_immediate_callee: bool, is_forwarded_result: bool) CallPositionFlags {
+fn scopeChildCallPosition(self: *Self, is_call_arg: bool, is_immediate_callee: bool, is_instantiated_value: bool) CallPositionFlags {
     const saved: CallPositionFlags = .{
         .call_arg = self.checking_call_arg,
         .immediate_callee = self.checking_immediate_callee,
-        .forwarded_result = self.checking_forwarded_result,
+        .instantiated_value = self.checking_instantiated_value,
     };
     self.checking_call_arg = is_call_arg;
     self.checking_immediate_callee = is_immediate_callee;
-    self.checking_forwarded_result = is_forwarded_result;
+    self.checking_instantiated_value = is_instantiated_value;
     return saved;
 }
 
 fn restoreCallPosition(self: *Self, saved: CallPositionFlags) void {
     self.checking_call_arg = saved.call_arg;
     self.checking_immediate_callee = saved.immediate_callee;
-    self.checking_forwarded_result = saved.forwarded_result;
+    self.checking_instantiated_value = saved.instantiated_value;
 }
 
 const CallPositionFlags = struct {
     call_arg: bool,
     immediate_callee: bool,
-    forwarded_result: bool,
+    instantiated_value: bool,
 };
 
 /// Progress through a fixed sequence of operands that all use the same
@@ -35313,6 +35319,7 @@ fn resumeListCheck(self: *Self, task: *ExprTask, state: *ListCheck, env: *Env, c
             // Here, we use the list's 1st element as the element var to
             // constrain the rest of the list. Check the first elem.
             state.phase = .first;
+            self.checking_instantiated_value = true;
             child_request.* = .{ .expr = elems[0], .expected = listElemExpected(frame, state.seed_elem_var) };
             return .child;
         },
@@ -35366,6 +35373,7 @@ fn resumeListCheck(self: *Self, task: *ExprTask, state: *ListCheck, env: *Env, c
 
     if (state.index < elems.len) {
         const elem_expected = if (state.phase == .fold) listElemExpected(frame, state.seed_elem_var) else child_expected;
+        self.checking_instantiated_value = true;
         child_request.* = .{ .expr = elems[state.index], .expected = elem_expected };
         return .child;
     }
@@ -35464,6 +35472,7 @@ fn resumeTupleCheck(self: *Self, task: *ExprTask, state: *AggregateCheck, env: *
     }
 
     if (state.index < elems_slice.len) {
+        self.checking_instantiated_value = state.rule == null;
         child_request.* = .{
             .expr = elems_slice[state.index],
             .expected = if (state.rule) |part|
@@ -35628,6 +35637,7 @@ fn resumeRecordUpdateCheck(self: *Self, task: *ExprTask, state: *RecordUpdateChe
             .record_field = field.name,
             .context = update_context,
         });
+        self.checking_instantiated_value = true;
         child_request.* = .{ .expr = field.value, .expected = field_expected };
         return .child;
     }
@@ -35789,6 +35799,7 @@ fn resumeRecordCheck(self: *Self, task: *ExprTask, state: *AggregateCheck, env: 
     // Process each field: check the field value expression
     if (state.index < source_fields.len) {
         const field = self.cir.store.getRecordField(source_fields[state.index]);
+        self.checking_instantiated_value = state.rule == null;
         child_request.* = .{
             .expr = field.value,
             .expected = if (state.rule) |part|
@@ -35894,6 +35905,7 @@ fn resumeTagCheck(self: *Self, task: *ExprTask, state: *AggregateCheck, env: *En
     }
 
     if (state.index < arg_expr_idx_slice.len) {
+        self.checking_instantiated_value = state.rule == null;
         child_request.* = .{
             .expr = arg_expr_idx_slice[state.index],
             .expected = if (state.rule) |part|
@@ -35984,6 +35996,7 @@ fn resumeNominalCheck(self: *Self, task: *ExprTask, state: *NominalCheck, env: *
             })
         else
             child_expected;
+        self.checking_instantiated_value = true;
         child_request.* = .{ .expr = backing_expr, .expected = backing_expected };
         return .child;
     }
@@ -36067,7 +36080,7 @@ fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env
 
     // Check the final expression
     state.phase = .final_expr;
-    state.saved_call_position = self.scopeChildCallPosition(frame.is_call_arg, frame.is_immediate_callee, true);
+    state.saved_call_position = self.scopeChildCallPosition(frame.is_call_arg, frame.is_immediate_callee, false);
     child_request.* = .{
         .expr = block.final_expr,
         .expected = if (state.statements.diverges)
@@ -37476,7 +37489,7 @@ fn resumeLambdaCheck(self: *Self, task: *ExprTask, state: *LambdaCheck, env: *En
 
     // The body's value is this function's result, so a lambda there is
     // consumed by this function and takes no scheme of its own.
-    state.saved_call_position = self.scopeChildCallPosition(false, false, true);
+    state.saved_call_position = self.scopeChildCallPosition(false, false, false);
     child_request.* = .{
         .expr = lambda.body,
         .expected = if (state.mb_anno_func) |expected_func|
@@ -37588,7 +37601,7 @@ fn resumeClosureCheck(self: *Self, task: *ExprTask, state: *ClosureCheck, env: *
     if (frame.suppress_group_member_generalize) {
         self.suppress_generalize_expr = closure.lambda_idx;
     }
-    state.saved_call_position = self.scopeChildCallPosition(frame.is_call_arg, frame.is_immediate_callee, frame.is_forwarded_result);
+    state.saved_call_position = self.scopeChildCallPosition(frame.is_call_arg, frame.is_immediate_callee, frame.is_binding_rhs or frame.is_instantiated_value);
     child_request.* = .{
         .expr = closure.lambda_idx,
         .expected = frame.nested_expected,
@@ -38764,8 +38777,8 @@ fn abortIfCheck(self: *Self, state: IfCheck) void {
 /// Request one branch condition or body. Conditions are never in call
 /// position; a branch body supplies the conditional's value and so inherits
 /// its call position.
-fn requestIfChild(self: *Self, child_request: *?ExprChildRequest, state: *IfCheck, expr_idx: CIR.Expr.Idx, expected: *const Expected, is_call_arg: bool, is_immediate_callee: bool, is_forwarded_result: bool) ExprStep {
-    state.saved_call_position = self.scopeChildCallPosition(is_call_arg, is_immediate_callee, is_forwarded_result);
+fn requestIfChild(self: *Self, child_request: *?ExprChildRequest, state: *IfCheck, expr_idx: CIR.Expr.Idx, expected: *const Expected, is_call_arg: bool, is_immediate_callee: bool) ExprStep {
+    state.saved_call_position = self.scopeChildCallPosition(is_call_arg, is_immediate_callee, false);
     child_request.* = .{ .expr = expr_idx, .expected = expected.* };
     return .child;
 }
@@ -38800,7 +38813,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
             .schedule_first_cond => {
                 state.phase = .after_first_cond;
                 const first_branch = self.cir.store.getIfBranch(branches[0]);
-                return self.requestIfChild(child_request, state, first_branch.cond, &expected.forStatement(), false, false, false);
+                return self.requestIfChild(child_request, state, first_branch.cond, &expected.forStatement(), false, false);
             },
             .after_first_cond => {
                 const first_branch = self.cir.store.getIfBranch(branches[0]);
@@ -38821,7 +38834,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
             .schedule_first_body => {
                 state.phase = .after_first_body;
                 const first_branch = self.cir.store.getIfBranch(branches[0]);
-                return self.requestIfChild(child_request, state, first_branch.body, &expected.forBranchBody(), is_call_arg, is_immediate_callee, true);
+                return self.requestIfChild(child_request, state, first_branch.body, &expected.forBranchBody(), is_call_arg, is_immediate_callee);
             },
             .after_first_body => {
                 const first_branch_idx = branches[0];
@@ -38855,7 +38868,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
             .schedule_branch_cond => {
                 state.phase = .after_branch_cond;
                 const branch = self.cir.store.getIfBranch(branches[state.branch_index]);
-                return self.requestIfChild(child_request, state, branch.cond, &expected.forStatement().guardHoistSelection(), false, false, false);
+                return self.requestIfChild(child_request, state, branch.cond, &expected.forStatement().guardHoistSelection(), false, false);
             },
             .after_branch_cond => {
                 const branch = self.cir.store.getIfBranch(branches[state.branch_index]);
@@ -38870,7 +38883,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
             .schedule_branch_body => {
                 state.phase = .after_branch_body;
                 const branch = self.cir.store.getIfBranch(branches[state.branch_index]);
-                return self.requestIfChild(child_request, state, branch.body, &expected.forBranchBody(), is_call_arg, is_immediate_callee, true);
+                return self.requestIfChild(child_request, state, branch.body, &expected.forBranchBody(), is_call_arg, is_immediate_callee);
             },
             .after_branch_body => {
                 const branch_idx = branches[state.branch_index];
@@ -38911,7 +38924,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
             .schedule_remaining_cond => {
                 state.phase = .after_remaining_cond;
                 const branch = self.cir.store.getIfBranch(branches[state.remaining_index]);
-                return self.requestIfChild(child_request, state, branch.cond, &expected.forStatement().guardHoistSelection(), false, false, false);
+                return self.requestIfChild(child_request, state, branch.cond, &expected.forStatement().guardHoistSelection(), false, false);
             },
             .after_remaining_cond => {
                 const branch = self.cir.store.getIfBranch(branches[state.remaining_index]);
@@ -38926,7 +38939,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
             .schedule_remaining_body => {
                 state.phase = .after_remaining_body;
                 const branch = self.cir.store.getIfBranch(branches[state.remaining_index]);
-                return self.requestIfChild(child_request, state, branch.body, &expected.forBranchBody(), is_call_arg, is_immediate_callee, true);
+                return self.requestIfChild(child_request, state, branch.body, &expected.forBranchBody(), is_call_arg, is_immediate_callee);
             },
             .after_remaining_body => {
                 const branch = self.cir.store.getIfBranch(branches[state.remaining_index]);
@@ -38939,7 +38952,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
             },
             .schedule_final_else => {
                 state.phase = .after_final_else;
-                return self.requestIfChild(child_request, state, if_.final_else, &expected.forBranchBody(), is_call_arg, is_immediate_callee, true);
+                return self.requestIfChild(child_request, state, if_.final_else, &expected.forBranchBody(), is_call_arg, is_immediate_callee);
             },
             .after_final_else => {
                 if (shortCircuitOperator(if_.origin)) |operator| {
@@ -39648,7 +39661,7 @@ fn relateBranchPatternToScrutinee(
 fn requestMatchBranchValue(self: *Self, task: *ExprTask, state: *MatchCheck, branch: CIR.Expr.Match.Branch, child_request: *?ExprChildRequest) ExprStep {
     const frame = &task.frame;
     state.phase = .value;
-    state.saved_call_position = self.scopeChildCallPosition(frame.is_call_arg, frame.is_immediate_callee, true);
+    state.saved_call_position = self.scopeChildCallPosition(frame.is_call_arg, frame.is_immediate_callee, false);
     child_request.* = .{ .expr = branch.value, .expected = frame.nested_expected.forBranchBody() };
     return .child;
 }
@@ -40345,11 +40358,14 @@ fn exprDefinesMethod(self: *const Self, expr_idx: CIR.Expr.Idx) bool {
 /// only the expression and its position, never an annotation (design.md
 /// "Value Bindings Generalize By Expression"). Two paths qualify:
 ///
-///   - **A function def.** Generalized at the inner lambda level only, not the
-///     outer `e_closure` wrapper (which delegates to `e_lambda`'s own checkExpr),
-///     not a direct call argument, and not the value of an enclosing block,
-///     conditional, or match—those are consumed by the enclosing expression,
-///     and generalizing one lets its vars escape into the enclosing value.
+///   - **A function def** whose consumer instantiates it: a binding's
+///     right-hand side, or a value its consumer instantiates
+///     (`checking_instantiated_value`: a stored value at a construction edge,
+///     or a closure's lambda when the closure is one of these). Generalized
+///     at the inner lambda level only, not the outer `e_closure` wrapper
+///     (which delegates to `e_lambda`'s own checkExpr). Every other position
+///     consumes the function's own type, so generalizing it would let its
+///     quantified vars escape into the enclosing value.
 ///   - **A value alias**—a binding whose RHS is a bare reference to an already-
 ///     generalized scheme (e.g. `shorthand = FooBar.myfunc`). The reference is
 ///     non-expansive: it does no work and can hide no `dbg`/`expect`, so it raises
@@ -40361,11 +40377,10 @@ fn shouldGeneralize(
     self: *const Self,
     expr_idx: CIR.Expr.Idx,
     is_binding_rhs: bool,
-    is_call_arg: bool,
-    is_forwarded_result: bool,
+    is_instantiated_value: bool,
 ) bool {
     const kind = self.cir.store.exprKind(expr_idx);
-    if (isFunctionDef(&self.cir.store, expr_idx) and kind != .e_closure and !is_call_arg and !is_forwarded_result) return true;
+    if (isFunctionDef(&self.cir.store, expr_idx) and kind != .e_closure and (is_binding_rhs or is_instantiated_value)) return true;
     return is_binding_rhs and isValueAlias(kind);
 }
 
