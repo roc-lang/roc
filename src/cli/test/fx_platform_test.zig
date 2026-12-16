@@ -418,6 +418,152 @@ test "fx platform stream left with break is released at loop exit (speed backend
     try runIoSpecTest("--opt=speed", fx_test_specs.loop_break_release_test);
 }
 
+test "fx platform host unwinds through Roc frames with call frame information (interpreter)" {
+    if (!unwindCheckSupported()) return error.SkipZigTest;
+    try runIoSpecTest("--opt=interpreter", fx_test_specs.unwind_through_roc_test);
+}
+
+test "fx platform host unwinds through Roc frames with call frame information (dev backend)" {
+    if (!unwindCheckSupported()) return error.SkipZigTest;
+    try runIoSpecTest("--opt=dev", fx_test_specs.unwind_through_roc_test);
+}
+
+test "fx platform host unwinds through Roc frames with call frame information (speed backend)" {
+    if (!unwindCheckSupported()) return error.SkipZigTest;
+    try runIoSpecTest("--opt=speed", fx_test_specs.unwind_through_roc_test);
+}
+
+/// Where `unwind_check!` has an unwinder to walk with: the fx platform links
+/// LLVM's libunwind on its Linux targets.
+fn unwindCheckSupported() bool {
+    return builtin.os.tag == .linux;
+}
+
+test "every function of a dev-built Linux executable's app is in its .eh_frame_hdr search table" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const target = switch (roc_target.classifyCpuArch(builtin.cpu.arch)) {
+        .x86_64 => "--target=x64musl",
+        .aarch64 => "--target=arm64musl",
+        .aarch64_be, .arm, .wasm32, .other => return error.SkipZigTest,
+    };
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = util.tmpDir(testing.io);
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+    const output = try std.fs.path.join(allocator, &.{ dir, "program" });
+    defer allocator.free(output);
+    const output_arg = try std.fmt.allocPrint(allocator, "--output={s}", .{output});
+    defer allocator.free(output_arg);
+    const build = try util.runChildWithTimeout(io, allocator, &.{
+        util.roc_binary_path, "build", "--opt=dev", target, output_arg, "test/fx/unwind_through_roc.roc",
+    }, .{ .max_output_bytes = 10 * 1024 * 1024 });
+    defer allocator.free(build.stdout);
+    defer allocator.free(build.stderr);
+    if (build.term != .exited or build.term.exited != 0) {
+        std.debug.print("dev build {s}: {any}\n{s}\n{s}\n", .{ target, build.term, build.stdout, build.stderr });
+        return error.TestUnexpectedResult;
+    }
+    const bytes = try tmp.dir.readFileAlloc(io, "program", allocator, .unlimited);
+    defer allocator.free(bytes);
+    try expectAppFunctionsInSearchTable(bytes);
+}
+
+/// Look each function of `elf`'s app region (its last executable segment,
+/// which the fast dev link appends) up in its `.eh_frame_hdr` search table,
+/// as an unwinder does, and check the FDE found covers it.
+fn expectAppFunctionsInSearchTable(elf: []const u8) error{ TestUnexpectedResult, TestExpectedEqual }!void {
+    const Segment = struct { kind: u32, flags: u32, offset: u64, vaddr: u64, filesz: u64 };
+    const phoff: usize = @intCast(std.mem.readInt(u64, elf[32..40], .little));
+    const phsize = std.mem.readInt(u16, elf[54..56], .little);
+    const phnum = std.mem.readInt(u16, elf[56..58], .little);
+    var app: ?Segment = null;
+    var header: ?Segment = null;
+    var loads: [16]Segment = undefined;
+    var load_count: usize = 0;
+    for (0..phnum) |index| {
+        const at = phoff + index * phsize;
+        const segment: Segment = .{
+            .kind = std.mem.readInt(u32, elf[at..][0..4], .little),
+            .flags = std.mem.readInt(u32, elf[at + 4 ..][0..4], .little),
+            .offset = std.mem.readInt(u64, elf[at + 8 ..][0..8], .little),
+            .vaddr = std.mem.readInt(u64, elf[at + 16 ..][0..8], .little),
+            .filesz = std.mem.readInt(u64, elf[at + 32 ..][0..8], .little),
+        };
+        if (segment.kind == 1) {
+            loads[load_count] = segment;
+            load_count += 1;
+            if (segment.flags & 1 != 0 and (app == null or segment.vaddr > app.?.vaddr)) app = segment;
+        }
+        if (segment.kind == 0x6474e550) header = segment; // PT_GNU_EH_FRAME
+    }
+    const Reader = struct {
+        elf: []const u8,
+        loads: []const Segment,
+        fn at(self: @This(), vaddr: u64) error{TestUnexpectedResult}![]const u8 {
+            for (self.loads) |load| {
+                if (vaddr >= load.vaddr and vaddr < load.vaddr + load.filesz) return self.elf[@intCast(load.offset + (vaddr - load.vaddr))..];
+            }
+            return error.TestUnexpectedResult;
+        }
+    };
+    const reader: Reader = .{ .elf = elf, .loads = loads[0..load_count] };
+    const hdr_vaddr = header.?.vaddr;
+    const hdr = elf[@intCast(header.?.offset)..][0..@intCast(header.?.filesz)];
+    // Version 1; a PC-relative section pointer, a 4-byte count and a table
+    // of 4-byte offsets from the header.
+    try testing.expectEqualSlices(u8, &.{ 1, 0x1b, 0x03, 0x3b }, hdr[0..4]);
+    const count = std.mem.readInt(u32, hdr[8..12], .little);
+    try testing.expect(count != 0);
+    const Entry = struct { start: u64, fde: u64 };
+    const entry = struct {
+        fn get(table: []const u8, base: u64, index: usize) Entry {
+            const start = std.mem.readInt(i32, table[index * 8 ..][0..4], .little);
+            const fde = std.mem.readInt(i32, table[index * 8 + 4 ..][0..4], .little);
+            return .{ .start = @intCast(@as(i64, @intCast(base)) + start), .fde = @intCast(@as(i64, @intCast(base)) + fde) };
+        }
+    }.get;
+    const table = hdr[12..][0 .. @as(usize, count) * 8];
+    for (1..count) |index| try testing.expect(entry(table, hdr_vaddr, index - 1).start < entry(table, hdr_vaddr, index).start);
+
+    // The section header table's symbol table.
+    const shoff: usize = @intCast(std.mem.readInt(u64, elf[40..48], .little));
+    const shsize = std.mem.readInt(u16, elf[58..60], .little);
+    const shnum = std.mem.readInt(u16, elf[60..62], .little);
+    var functions: usize = 0;
+    for (0..shnum) |section| {
+        const sh = elf[shoff + section * shsize ..][0..shsize];
+        if (std.mem.readInt(u32, sh[4..8], .little) != 2) continue; // SHT_SYMTAB
+        const symbols = elf[@intCast(std.mem.readInt(u64, sh[24..32], .little))..][0..@intCast(std.mem.readInt(u64, sh[32..40], .little))];
+        var at: usize = 0;
+        while (at + 24 <= symbols.len) : (at += 24) {
+            if (symbols[at + 4] & 0xf != 2) continue; // STT_FUNC
+            const value = std.mem.readInt(u64, symbols[at + 8 ..][0..8], .little);
+            if (value < app.?.vaddr or value >= app.?.vaddr + app.?.filesz) continue;
+            functions += 1;
+            // The last entry at or before the function.
+            var low: usize = 0;
+            var high: usize = count;
+            while (high - low > 1) {
+                const mid = low + (high - low) / 2;
+                if (entry(table, hdr_vaddr, mid).start <= value) low = mid else high = mid;
+            }
+            const found = entry(table, hdr_vaddr, low);
+            const fde = try reader.at(found.fde);
+            // The FDE's PC-relative start and its range.
+            const pc_begin: u64 = @intCast(@as(i64, @intCast(found.fde + 8)) + std.mem.readInt(i32, fde[8..12], .little));
+            const pc_range = std.mem.readInt(u32, fde[12..16], .little);
+            try testing.expectEqual(found.start, pc_begin);
+            if (!(pc_begin <= value and value < pc_begin + pc_range)) {
+                std.debug.print("no FDE covers the function at 0x{x}\n", .{value});
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+    try testing.expect(functions != 0);
+}
+
 test "fx platform value a branch never reads is released at the branch entry (interpreter)" {
     try runIoSpecTest("--opt=interpreter", fx_test_specs.branch_entry_release_test);
 }
@@ -717,6 +863,7 @@ test "macOS and Windows executable builds retain ASLR flags and pointer fixups" 
             const bytes = try tmp.dir.readFileAlloc(io, "program.exe", allocator, .unlimited);
             defer allocator.free(bytes);
             try expectNativeAddressRandomization(bytes, target.os);
+            if (target.os == .macos) try expectMachoFunctionsUnwind(bytes, target.arch);
             if (builtin.os.tag == target.os and builtin.cpu.arch == target.arch) {
                 const run = try util.runChildWithTimeout(io, allocator, &.{output}, .{ .max_output_bytes = 1024 * 1024 });
                 defer allocator.free(run.stdout);
@@ -767,6 +914,188 @@ fn expectNativeAddressRandomization(bytes: []const u8, os: std.Target.Os.Tag) er
         }
         try testing.expect(has_rebases);
     }
+}
+
+/// Looks up every function of a Mach-O executable the way the system
+/// unwinder does, through `__TEXT,__unwind_info`: each has an entry, and an
+/// entry in DWARF mode names an FDE in `__TEXT,__eh_frame` that covers the
+/// function. A fast dev link's app functions (`__ROC_TEXT,__text`) are all
+/// in DWARF mode.
+fn expectMachoFunctionsUnwind(bytes: []const u8, arch: std.Target.Cpu.Arch) error{ TestUnexpectedResult, TestExpectedEqual }!void {
+    const Section = struct { segment: []const u8, name: []const u8, addr: u64, size: u64, offset: u32 };
+    var sections: [64]Section = undefined;
+    var section_count: usize = 0;
+    var text_vmaddr: ?u64 = null;
+    var symtab: ?[3]u32 = null;
+    const ncmds = std.mem.readInt(u32, bytes[16..20], .little);
+    var at: usize = 32;
+    for (0..ncmds) |_| {
+        const cmd = std.mem.readInt(u32, bytes[at..][0..4], .little);
+        const size = std.mem.readInt(u32, bytes[at + 4 ..][0..4], .little);
+        if (cmd == 0x19) { // LC_SEGMENT_64
+            const segment = std.mem.sliceTo(bytes[at + 8 ..][0..16], 0);
+            if (std.mem.eql(u8, segment, "__TEXT")) text_vmaddr = std.mem.readInt(u64, bytes[at + 24 ..][0..8], .little);
+            const nsects = std.mem.readInt(u32, bytes[at + 64 ..][0..4], .little);
+            for (0..nsects) |index| {
+                const header = at + 72 + 80 * index;
+                try testing.expect(section_count < sections.len);
+                sections[section_count] = .{
+                    .name = std.mem.sliceTo(bytes[header..][0..16], 0),
+                    .segment = std.mem.sliceTo(bytes[header + 16 ..][0..16], 0),
+                    .addr = std.mem.readInt(u64, bytes[header + 32 ..][0..8], .little),
+                    .size = std.mem.readInt(u64, bytes[header + 40 ..][0..8], .little),
+                    .offset = std.mem.readInt(u32, bytes[header + 48 ..][0..4], .little),
+                };
+                section_count += 1;
+            }
+        } else if (cmd == 0x2) { // LC_SYMTAB
+            symtab = .{
+                std.mem.readInt(u32, bytes[at + 8 ..][0..4], .little),
+                std.mem.readInt(u32, bytes[at + 12 ..][0..4], .little),
+                std.mem.readInt(u32, bytes[at + 16 ..][0..4], .little),
+            };
+        }
+        at += size;
+    }
+    const base = text_vmaddr orelse return error.TestUnexpectedResult;
+    var unwind_info: ?Section = null;
+    var eh_frame: ?Section = null;
+    for (sections[0..section_count]) |section| {
+        if (!std.mem.eql(u8, section.segment, "__TEXT")) continue;
+        if (std.mem.eql(u8, section.name, "__unwind_info")) unwind_info = section;
+        if (std.mem.eql(u8, section.name, "__eh_frame")) eh_frame = section;
+    }
+    const info = bytes[(unwind_info orelse return error.TestUnexpectedResult).offset..];
+    const dwarf_mode: u32 = if (arch == .aarch64) 0x0300_0000 else 0x0400_0000;
+    const read = struct {
+        fn u32At(data: []const u8, offset: usize) u32 {
+            return std.mem.readInt(u32, data[offset..][0..4], .little);
+        }
+        fn u16At(data: []const u8, offset: usize) u16 {
+            return std.mem.readInt(u16, data[offset..][0..2], .little);
+        }
+    };
+    const symoff, const nsyms, const stroff = symtab orelse return error.TestUnexpectedResult;
+    var functions: usize = 0;
+    for (0..nsyms) |index| {
+        const entry = symoff + 16 * index;
+        const kind = bytes[entry + 4];
+        const nsect = bytes[entry + 5];
+        if (kind & 0xe0 != 0 or kind & 0x0e != 0x0e or nsect == 0 or nsect > section_count) continue;
+        const section = sections[nsect - 1];
+        if (!std.mem.eql(u8, section.name, "__text")) continue;
+        const app = std.mem.eql(u8, section.segment, "__ROC_TEXT");
+        if (!app and !std.mem.eql(u8, section.segment, "__TEXT")) continue;
+        const name = std.mem.sliceTo(bytes[stroff + read.u32At(bytes, entry) ..], 0);
+        // Assembler-local labels are not functions, and the Mach-O header's
+        // symbol names the start of the segment.
+        if (name.len > 0 and (name[0] == 'l' or name[0] == 'L')) continue;
+        if (std.mem.eql(u8, name, "__mh_execute_header")) continue;
+        const address = std.mem.readInt(u64, bytes[entry + 8 ..][0..8], .little);
+        const function: u32 = @intCast(address - base);
+        functions += 1;
+
+        const index_offset = read.u32At(info, 20);
+        const index_count = read.u32At(info, 24);
+        try testing.expect(index_count >= 2);
+        try testing.expect(function >= read.u32At(info, index_offset));
+        try testing.expect(function < read.u32At(info, index_offset + 12 * (index_count - 1)));
+        var low: u32 = 0;
+        var high: u32 = index_count - 1;
+        while (high - low > 1) {
+            const mid = low + (high - low) / 2;
+            if (read.u32At(info, index_offset + 12 * mid) <= function) low = mid else high = mid;
+        }
+        const first = read.u32At(info, index_offset + 12 * low);
+        const page = read.u32At(info, index_offset + 12 * low + 4);
+        const entries = page + read.u16At(info, page + 4);
+        const count = read.u16At(info, page + 6);
+        var encoding: u32 = 0;
+        switch (read.u32At(info, page)) {
+            2 => for (0..count) |slot| { // UNWIND_SECOND_LEVEL_REGULAR
+                if (read.u32At(info, entries + 8 * slot) > function) break;
+                encoding = read.u32At(info, entries + 8 * slot + 4);
+            },
+            3 => { // UNWIND_SECOND_LEVEL_COMPRESSED
+                const page_encodings = page + read.u16At(info, page + 8);
+                const common_count = read.u32At(info, 8);
+                for (0..count) |slot| {
+                    const word = read.u32At(info, entries + 4 * slot);
+                    if (first + (word & 0x00ff_ffff) > function) break;
+                    const encoding_index = word >> 24;
+                    encoding = if (encoding_index < common_count)
+                        read.u32At(info, read.u32At(info, 4) + 4 * encoding_index)
+                    else
+                        read.u32At(info, page_encodings + 4 * (encoding_index - common_count));
+                }
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        if (encoding == 0) {
+            std.debug.print("{s} at 0x{x} has no unwind entry\n", .{ name, address });
+            return error.TestUnexpectedResult;
+        }
+        if (app) try testing.expectEqual(dwarf_mode, encoding & 0x0f00_0000);
+        if (encoding & 0x0f00_0000 != dwarf_mode) continue;
+        const eh = eh_frame orelse return error.TestUnexpectedResult;
+        const fde = encoding & 0x00ff_ffff;
+        try testing.expect(fde + 8 <= eh.size);
+        const records = bytes[eh.offset..][0..@intCast(eh.size)];
+        const cie = fde + 4 - read.u32At(records, fde + 4);
+        const pointer_size = try fdePointerSize(records[cie..]);
+        try testing.expect(fde + 8 + 2 * pointer_size <= eh.size);
+        const distance: i64 = switch (pointer_size) {
+            4 => std.mem.readInt(i32, records[fde + 8 ..][0..4], .little),
+            else => std.mem.readInt(i64, records[fde + 8 ..][0..8], .little),
+        };
+        const pc_begin: u64 = @bitCast(@as(i64, @intCast(eh.addr + fde + 8)) + distance);
+        const pc_range: u64 = switch (pointer_size) {
+            4 => read.u32At(records, fde + 12),
+            else => std.mem.readInt(u64, records[fde + 16 ..][0..8], .little),
+        };
+        try testing.expect(pc_begin <= address and address < pc_begin + pc_range);
+    }
+    try testing.expect(functions > 0);
+}
+
+/// The size of the PC-relative address and length of the FDEs that refer
+/// to the CIE `cie` starts with: 4 for `DW_EH_PE_sdata4`, 8 for
+/// `DW_EH_PE_absptr`, the encodings Mach-O links write.
+fn fdePointerSize(cie: []const u8) error{TestUnexpectedResult}!u32 {
+    if (cie.len < 9 or std.mem.readInt(u32, cie[4..8], .little) != 0) return error.TestUnexpectedResult;
+    const augmentation = std.mem.sliceTo(cie[9..], 0);
+    var at: usize = 9 + augmentation.len + 1;
+    const skipLeb = struct {
+        fn skip(data: []const u8, offset: *usize) error{TestUnexpectedResult}!void {
+            while (true) {
+                if (offset.* >= data.len) return error.TestUnexpectedResult;
+                const byte = data[offset.*];
+                offset.* += 1;
+                if (byte & 0x80 == 0) return;
+            }
+        }
+    }.skip;
+    try skipLeb(cie, &at); // code alignment
+    try skipLeb(cie, &at); // data alignment
+    try skipLeb(cie, &at); // return address column
+    if (augmentation.len == 0 or augmentation[0] != 'z') return error.TestUnexpectedResult;
+    try skipLeb(cie, &at); // augmentation data length
+    for (augmentation[1..]) |letter| {
+        if (at >= cie.len) return error.TestUnexpectedResult;
+        switch (letter) {
+            'R' => return switch (cie[at] & 0x0f) {
+                0x0b => 4,
+                0x00 => 8,
+                else => error.TestUnexpectedResult,
+            },
+            // The personality's encoding, then the personality, which
+            // Mach-O links write as a 4-byte indirect PC-relative pointer.
+            'P' => at += 5,
+            'L' => at += 1,
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    return error.TestUnexpectedResult;
 }
 
 fn expectStaticDataHostConstants(extra_args: []const []const u8) FxPlatformTestError!void {
