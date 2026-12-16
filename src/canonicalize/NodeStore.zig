@@ -5696,9 +5696,8 @@ pub fn sliceCaptures(store: *const NodeStore, span: CIR.Expr.Capture.Span) []CIR
 /// shares is never rewritten.
 pub fn removeRetiredClosureCaptures(store: *NodeStore, context: anytype) Allocator.Error!void {
     try store.ensureScratch();
-    for (0..store.closure_data.len()) |index| {
-        const data = store.closure_data.items()[index];
-        const span: CIR.Expr.Capture.Span = .{ .span = .{ .start = data.captures_start, .len = data.captures_len } };
+    for (store.closure_data.items()) |*entry| {
+        const span: CIR.Expr.Capture.Span = .{ .span = .{ .start = entry.captures_start, .len = entry.captures_len } };
         const retires_any = for (store.sliceCaptures(span)) |capture_idx| {
             if (context.retiresCapture(store.getCapture(capture_idx).pattern_idx)) break true;
         } else false;
@@ -5709,7 +5708,6 @@ pub fn removeRetiredClosureCaptures(store: *NodeStore, context: anytype) Allocat
             try store.addScratchCapture(capture_idx);
         }
         const kept = try store.capturesSpanFrom(scratch_start);
-        const entry = &store.closure_data.items()[index];
         entry.captures_start = kept.span.start;
         entry.captures_len = kept.span.len;
     }
