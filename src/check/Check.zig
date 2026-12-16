@@ -996,7 +996,7 @@ implicit_parse_mode: ImplicitParseMode = .validate,
 /// Implicit parser relations a queueing drain resolved whose derived-parser
 /// validation the owning walk has not run yet, stacked by drain.
 implicit_parse_requests: std.ArrayListUnmanaged(ImplicitParseRequest) = .empty,
-/// Local binders checking retires every use of: a lookup of one becomes a
+/// Binders checking retires every use of: a lookup of one becomes a
 /// runtime error, so a closure's capture of one reads nothing
 /// (`removeRetiredClosureCaptures`). Judged once, after the last erroneous-use
 /// sweep, because each sweep can still retire the uses of more binders.
@@ -45179,8 +45179,8 @@ fn poisonErroneousValueUses(self: *Self) Allocator.Error!void {
             continue;
         }
 
-        try self.retired_use_binders.put(self.gpa, entry.pattern_idx, {});
         const ident = self.getPatternIdent(entry.pattern_idx) orelse continue;
+        try self.retired_use_binders.put(self.gpa, entry.pattern_idx, {});
         const diagnostic_idx = try self.cir.addDiagnostic(.{ .erroneous_value_use = .{
             .ident = ident,
             .region = self.cir.store.getExprRegion(entry.expr_idx),
