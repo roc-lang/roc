@@ -20368,12 +20368,10 @@ Builtin :: [].{
 			## 8-tap-filter workhorse of convolution and color conversion
 			## kernels.
 			##
-			## Lowers to `pmaddubsw` on x86-64 CPUs with SSSE3 (whose
-			## saturation semantics this operation pins). Baseline x86-64,
-			## AArch64 NEON and wasm have no single instruction for it:
-			## there it widens the bytes to 16 bits, multiplies (every
-			## product fits in 16 bits), and adds each even product to the
-			## odd one after it with a saturating add.
+			## Lowers to `pmaddubsw` on x86-64 with SSSE3 (whose saturation
+			## semantics this operation pins). Elsewhere it multiplies the
+			## bytes widened to 16 bits (every product fits) and adds each
+			## even product to the odd one after it with a saturating add.
 			dot_pairs_saturated : U8x16, I8x16 -> I16x8
 
 			## Sums of absolute differences: result lane 0 of the [U64x2] is
