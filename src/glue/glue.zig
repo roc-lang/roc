@@ -2615,15 +2615,8 @@ const TypeTable = struct {
             break :idx reserved;
         };
 
-        // Register this nominal as an active open so its backing's recursive
-        // references resolve to `idx`.
-        if (nominal_ctx) |ctx| try self.active_opens.append(self.gpa, .{ .ctx = ctx, .entry_idx = idx });
-        defer if (nominal_ctx != null) {
-            _ = self.active_opens.pop();
-        };
-
         const repr: CollectedTypeRepr = switch (position) {
-            .by_value => self.convertCheckedType(artifact, checked_type) catch |err| switch (err) {
+            .by_value => self.convertCheckedType(artifact, checked_type, idx) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.UnresolvedByValue => {
                     // The innermost composite holding the variable by value is the
@@ -2640,7 +2633,7 @@ const TypeTable = struct {
                 // opaque pointer target.
                 const mark = self.beginSpeculation();
                 defer self.endSpeculation();
-                break :repr self.convertCheckedType(artifact, checked_type) catch |err| switch (err) {
+                break :repr self.convertCheckedType(artifact, checked_type, idx) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.UnresolvedByValue => {
                         self.rollbackSpeculation(mark);
@@ -3635,20 +3628,23 @@ const TypeTable = struct {
         return tags;
     }
 
+    /// Convert a checked type into the representation of the type-table entry
+    /// `entry_idx`, which is reserved and in progress.
     fn convertCheckedType(
         self: *TypeTable,
         artifact: *const CheckedArtifact.CheckedModuleArtifact,
         checked_type: CheckedArtifact.CheckedTypeId,
+        entry_idx: u64,
     ) TypeTableError!CollectedTypeRepr {
         const payload = checkedTypePayload(artifact, checked_type);
         return switch (payload) {
             .pending => glueInvariant("pending checked type reached glue type table", .{}),
             .field_kind, .err => glueInvariant("erroneous checked type reached glue type table", .{}),
             .flex, .rigid => |variable| try convertTypeVariable(variable),
-            .alias => |alias| try self.convertCheckedType(artifact, alias.backing),
+            .alias => |alias| try self.convertCheckedType(artifact, alias.backing, entry_idx),
             .record => |record| try self.convertRecord(artifact, record.fields, record.ext),
             .tuple => |items| try self.convertTuple(artifact, items),
-            .nominal => |nominal| try self.convertNominal(artifact, nominal),
+            .nominal => |nominal| try self.convertNominal(artifact, nominal, entry_idx),
             .function => |func| try self.convertFunc(artifact, func),
             .empty_record, .empty_tag_union => .unit,
             .tag_union => |tag_union| try self.convertTagUnion(artifact, tag_union.tags, tag_union.ext),
@@ -3667,6 +3663,7 @@ const TypeTable = struct {
         self: *TypeTable,
         artifact: *const CheckedArtifact.CheckedModuleArtifact,
         nominal: CheckedArtifact.CheckedNominalType,
+        entry_idx: u64,
     ) TypeTableError!CollectedTypeRepr {
         const display_name = TypeTable.getTypeDisplayName(artifact.canonical_names.typeNameText(nominal.name));
 
@@ -3775,10 +3772,17 @@ const TypeTable = struct {
             self.open_ctx = ctx;
             defer self.open_ctx = prev_ctx;
 
+            // Register the open as in progress, so its backing's recursive
+            // references resolve to `entry_idx`. That entry is this nominal's
+            // own, or that of a nominal whose backing this one is
+            // (`N0(p0) := T(p0)`), which has the same representation.
+            try self.active_opens.append(self.gpa, .{ .ctx = ctx, .entry_idx = entry_idx });
+            defer _ = self.active_opens.pop();
+
             // The backing may itself be a formal (`Wrapper(a) := a`), which the
             // bindings just established resolve to the application's argument.
             const backing = try self.substituteFormal(lookup.artifact, decl.backing);
-            break :open_blk try self.convertCheckedType(backing.artifact, backing.checked_type);
+            break :open_blk try self.convertCheckedType(backing.artifact, backing.checked_type, entry_idx);
         } else glueInvariant("nominal glue conversion could not find declaration backing", .{});
 
         if (backing_repr == .record) {
