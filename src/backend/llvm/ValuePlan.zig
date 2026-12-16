@@ -1286,7 +1286,7 @@ fn planMemory(self: *Self, store: *const LirStore, stack: *StackPlan, params: Lo
     try self.placeParts(store, stack, ops);
     self.placeResults(stack);
     try self.placeCarries(stack, entry, ops);
-    self.placeResultParts(stack, ops);
+    self.placeResultParts(stack, entry, ops);
 }
 
 /// Define each returned local in the caller's result storage. Its one
@@ -1473,35 +1473,42 @@ fn placeCarry(self: *Self, stack: *StackPlan, entry: u32, target: LocalId, value
 }
 
 /// Define, in the caller's result storage, each operand of a returned
-/// construction that still has a slot of its own, such as a loop parameter
-/// the loop's exit returns wrapped in a tag: then neither building the result
-/// nor returning it copies the operand. The operand's whole storage group
-/// moves there, at the operand's offset in the construction.
+/// construction whose storage owner still has a slot of its own, such as a
+/// loop parameter the loop's exit returns wrapped in a tag: then neither
+/// building the result nor returning it copies the operand. The owner's whole
+/// storage group moves there, placed so the operand lands at its offset in
+/// the construction, when the owner fits inside the result.
 ///
 /// The caller's result storage is one region of bytes, which every result
 /// local of the procedure shares. Besides their definitions (and their
 /// parts'), a `ret` of any other local and a frame-replacing call write it.
-/// The operand's group joins it when both are memory the emitter accesses
-/// only at LIR statements, no procedure argument names the operand, and the
-/// two never need different bytes at once: no reader of the operand's group
-/// is live on entry to a statement that writes overlapping result bytes,
-/// other than the construction itself, which leaves its operands in place;
-/// and no reader of overlapping result bytes is live on entry to a statement
-/// that writes the operand's group. Result storage is not part of the frame,
-/// so no lifetime of it is planned.
-fn placeResultParts(self: *Self, stack: *StackPlan, ops: anytype) void {
+/// The owner's group joins it when the owner is memory the emitter accesses
+/// only at LIR statements, and the two never need different bytes at once:
+/// no reader of the owner's group is live on entry to a statement that writes
+/// overlapping result bytes, other than the construction itself, which leaves
+/// its operands in place; no reader of overlapping result bytes is live on
+/// entry to a statement that writes the owner's group; and, when the owner is
+/// a procedure parameter, none is live on entry to the procedure, where the
+/// prologue writes it. Result storage is not part of the frame, so no lifetime
+/// of it is planned.
+fn placeResultParts(self: *Self, stack: *StackPlan, entry: u32, ops: anytype) void {
     if (self.result_candidates.items.len == 0) return;
     const accesses = stack.sortedAccesses();
     for (self.part_candidates.items) |candidate| {
         const target = candidate.target;
-        const part = candidate.part;
-        if (self.place(target) != .result or self.place(part) != .slot) continue;
-        if (!self.carryable(stack, part) or self.view_states.items[@backingInt(part)] == .parameter) continue;
-        const start = candidate.offset;
-        if (self.resultWritesInterfere(stack, accesses, target, part, start, ops)) continue;
-        if (self.partWritesInterfere(stack, accesses, part, start, ops)) continue;
+        if (self.place(target) != .result) continue;
+        const owner = self.storageRoot(candidate.part);
+        if (self.place(owner) != .slot) continue;
+        const operand_offset = self.storageOffset(candidate.part);
+        if (operand_offset > candidate.offset) continue;
+        const start = candidate.offset - operand_offset;
+        const end = start + ops.slotSize(owner);
+        if (end > ops.slotSize(target) or !self.carryable(stack, owner)) continue;
+        if (self.view_states.items[@backingInt(owner)] == .parameter and self.resultBytesLiveIn(stack, accesses, start, end, entry, ops)) continue;
+        if (self.resultWritesInterfere(stack, accesses, target, owner, start, ops)) continue;
+        if (self.ownerWritesInterfere(stack, accesses, owner, start, ops)) continue;
 
-        var cursor = @backingInt(part);
+        var cursor = @backingInt(owner);
         while (cursor != no_member) : (cursor = self.group_next.items[cursor]) {
             const place_ptr = &self.places.items[cursor];
             place_ptr.* = switch (place_ptr.*) {
@@ -1509,18 +1516,18 @@ fn placeResultParts(self: *Self, stack: *StackPlan, ops: anytype) void {
                 .view => |view| .{ .view = .{ .source = target, .offset = start + view.offset } },
                 .part => |view| .{ .part = .{ .source = target, .offset = start + view.offset } },
                 .carried => |view| .{ .carried = .{ .source = target, .offset = start + view.offset } },
-                .parameter, .result => unreachable, // the operand is a slot of its own, shared only by its views, parts and values carried into it
+                .parameter, .result => unreachable, // the owner is a slot, shared only by its views, parts and values carried into it
             };
         }
-        self.appendMember(target, part);
+        self.appendMember(target, owner);
     }
 }
 
-/// Whether a member of `part`'s group, whose bytes would start at `start` in
+/// Whether a member of `owner`'s group, whose bytes would start at `start` in
 /// the result storage, is live on entry to a statement that writes result
 /// bytes they would overlap, other than `target`'s own definition.
-fn resultWritesInterfere(self: *const Self, stack: *const StackPlan, accesses: []const StackPlan.Access, target: LocalId, part: LocalId, start: u32, ops: anytype) bool {
-    const end = start + ops.slotSize(part);
+fn resultWritesInterfere(self: *const Self, stack: *const StackPlan, accesses: []const StackPlan.Access, target: LocalId, owner: LocalId, start: u32, ops: anytype) bool {
+    const end = start + ops.slotSize(owner);
     for (self.result_candidates.items) |result| {
         if (self.place(result) != .result) continue;
         var member = @backingInt(result);
@@ -1536,36 +1543,36 @@ fn resultWritesInterfere(self: *const Self, stack: *const StackPlan, accesses: [
             if (offset >= end or start >= offset + ops.slotSize(local)) continue;
             const span = self.value_accesses.items[stack.localIndex(local).?];
             for (accesses[span.start..span.end]) |access| {
-                if (access.write and self.groupLiveIn(stack, accesses, part, access.node)) return true;
+                if (access.write and self.groupLiveIn(stack, accesses, owner, access.node)) return true;
             }
         }
     }
     for (self.result_writes.items) |write| {
         if (write.returned) |returned| if (self.place(returned) == .result) continue;
-        if (self.groupLiveIn(stack, accesses, part, self.indexes.nodeOf(write.stmt).?)) return true;
+        if (self.groupLiveIn(stack, accesses, owner, self.indexes.nodeOf(write.stmt).?)) return true;
     }
     return false;
 }
 
-/// Whether a reader of result bytes that `part`'s group, starting at `start`
+/// Whether a reader of result bytes that `owner`'s group, starting at `start`
 /// in the result storage, would overlap is live on entry to a statement that
 /// writes the group, other than a copy within the group that reads and writes
 /// the same bytes.
-fn partWritesInterfere(self: *const Self, stack: *const StackPlan, accesses: []const StackPlan.Access, part: LocalId, start: u32, ops: anytype) bool {
-    var writer = @backingInt(part);
+fn ownerWritesInterfere(self: *const Self, stack: *const StackPlan, accesses: []const StackPlan.Access, owner: LocalId, start: u32, ops: anytype) bool {
+    var writer = @backingInt(owner);
     while (writer != no_member) : (writer = self.group_next.items[writer]) {
         const local: LocalId = @fromBackingInt(@intCast(writer));
         switch (self.place(local)) {
             .slot, .part, .carried => {},
             .view => continue,
-            .parameter, .result => unreachable, // the operand is a slot of its own, shared only by its views, parts and values carried into it
+            .parameter, .result => unreachable, // the owner is a slot, shared only by its views, parts and values carried into it
         }
         const write_start = start + self.storageOffset(local);
         const write_end = write_start + ops.slotSize(local);
         const span = self.value_accesses.items[stack.localIndex(local).?];
         for (accesses[span.start..span.end]) |access| {
             if (!access.write) continue;
-            if (self.isMergedSelfCopy(access.node, part, part)) continue;
+            if (self.isMergedSelfCopy(access.node, owner, owner)) continue;
             if (self.resultBytesLiveIn(stack, accesses, write_start, write_end, access.node, ops)) return true;
         }
     }
@@ -2414,6 +2421,7 @@ test "only a call result the next statement returns is defined in the caller's r
 ///     loop(param):
 ///         switch done:
 ///             1 => wrapped = { param }; ret wrapped
+///                  (returns_argument_alias: alias = param; wrapped = { alias })
 ///             _ =>
 ///                 piece = callee(input)            (returns_piece_too)
 ///                 next = callee(param)
@@ -2421,6 +2429,10 @@ test "only a call result the next statement returns is defined in the caller's r
 ///                     1 => other = { piece }; ret other
 ///                     _ => set param := next; jump loop
 ///     set param := input; jump loop
+///
+/// With `returns_argument_alias`, `param` is the procedure's own parameter,
+/// as tail-call elimination leaves a self-recursive procedure, and the loop is
+/// entered without setting it.
 const ResultLoop = struct {
     store: LirStore,
     input: LocalId,
@@ -2430,8 +2442,9 @@ const ResultLoop = struct {
     wrapped: LocalId,
     piece: LocalId,
     other: LocalId,
+    alias: LocalId,
 
-    const Shape = enum { returns_param, returns_piece_too };
+    const Shape = enum { returns_param, returns_piece_too, returns_argument_alias };
 
     fn init(gpa: Allocator) Allocator.Error!ResultLoop {
         var store = LirStore.init(gpa);
@@ -2444,6 +2457,7 @@ const ResultLoop = struct {
             .wrapped = try store.addLocal(.{ .layout_idx = .str }),
             .piece = try store.addLocal(.{ .layout_idx = .str }),
             .other = try store.addLocal(.{ .layout_idx = .str }),
+            .alias = try store.addLocal(.{ .layout_idx = .str }),
             .store = store,
         };
     }
@@ -2461,7 +2475,7 @@ const ResultLoop = struct {
         const jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
         const write_back = try store.addCFStmt(.{ .set_local = .{ .target = self.param, .value = self.next, .mode = .initialize_join_param, .next = jump } }, .test_fixture);
         const after_next = switch (shape) {
-            .returns_param => write_back,
+            .returns_param, .returns_argument_alias => write_back,
             .returns_piece_too => blk: {
                 const ret_other = try store.addCFStmt(.{ .ret = .{ .value = self.other } }, .test_fixture);
                 const build_other = try store.addCFStmt(.{ .assign_struct = .{ .target = self.other, .fields = try store.addLocalSpan(&.{self.piece}), .next = ret_other } }, .test_fixture);
@@ -2470,19 +2484,37 @@ const ResultLoop = struct {
         };
         const make_next = try store.addCFStmt(.{ .assign_call = .{ .target = self.next, .proc = callee, .args = try store.addLocalSpan(&.{self.param}), .next = after_next } }, .test_fixture);
         const step = switch (shape) {
-            .returns_param => make_next,
+            .returns_param, .returns_argument_alias => make_next,
             .returns_piece_too => try store.addCFStmt(.{ .assign_call = .{ .target = self.piece, .proc = callee, .args = try store.addLocalSpan(&.{self.input}), .next = make_next } }, .test_fixture),
         };
         const ret_wrapped = try store.addCFStmt(.{ .ret = .{ .value = self.wrapped } }, .test_fixture);
-        const build_wrapped = try store.addCFStmt(.{ .assign_struct = .{ .target = self.wrapped, .fields = try store.addLocalSpan(&.{self.param}), .next = ret_wrapped } }, .test_fixture);
-        const branch = try store.addCFStmt(.{ .switch_stmt = .{ .cond = self.done, .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = build_wrapped }}), .default_branch = step } }, .test_fixture);
-        const enter = try store.addCFStmt(.{ .set_local = .{ .target = self.param, .value = self.input, .mode = .initialize_join_param, .next = jump } }, .test_fixture);
+        const exit = switch (shape) {
+            .returns_param, .returns_piece_too => try store.addCFStmt(.{ .assign_struct = .{ .target = self.wrapped, .fields = try store.addLocalSpan(&.{self.param}), .next = ret_wrapped } }, .test_fixture),
+            .returns_argument_alias => blk: {
+                const build_wrapped = try store.addCFStmt(.{ .assign_struct = .{ .target = self.wrapped, .fields = try store.addLocalSpan(&.{self.alias}), .next = ret_wrapped } }, .test_fixture);
+                break :blk try store.addCFStmt(.{ .assign_ref = .{ .target = self.alias, .op = .local(self.param), .next = build_wrapped } }, .test_fixture);
+            },
+        };
+        const branch = try store.addCFStmt(.{ .switch_stmt = .{ .cond = self.done, .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = exit }}), .default_branch = step } }, .test_fixture);
+        const enter = switch (shape) {
+            .returns_param, .returns_piece_too => try store.addCFStmt(.{ .set_local = .{ .target = self.param, .value = self.input, .mode = .initialize_join_param, .next = jump } }, .test_fixture),
+            .returns_argument_alias => jump,
+        };
         const loop = try store.addCFStmt(.{ .join = .{ .id = join_id, .params = try store.addLocalSpan(&.{self.param}), .body = branch, .remainder = enter } }, .test_fixture);
+        const params = switch (shape) {
+            .returns_param, .returns_piece_too => try store.addLocalSpan(&.{ self.input, self.done }),
+            .returns_argument_alias => try store.addLocalSpan(&.{ self.param, self.input, self.done }),
+        };
         const frame = switch (shape) {
             .returns_param => try store.addLocalSpan(&.{ self.param, self.next, self.wrapped }),
             .returns_piece_too => try store.addLocalSpan(&.{ self.param, self.next, self.wrapped, self.piece, self.other }),
+            .returns_argument_alias => try store.addLocalSpan(&.{ self.next, self.wrapped, self.alias }),
         };
-        try value_plan.plan(store, try store.addLocalSpan(&.{ self.input, self.done }), frame, loop, TestOps{ .store = store, .parts = true, .result_storage = result_storage });
+        const local_alias_views = switch (shape) {
+            .returns_param, .returns_piece_too => false,
+            .returns_argument_alias => true,
+        };
+        try value_plan.plan(store, params, frame, loop, TestOps{ .store = store, .local_alias_views = local_alias_views, .parts = true, .result_storage = result_storage });
     }
 };
 
@@ -2515,4 +2547,16 @@ test "issue 13472 a loop parameter read after another result's operand is writte
     const piece_in_result = value_plan.place(loop.piece) == .part;
     try std.testing.expect(param_in_result or piece_in_result);
     try std.testing.expect(!(param_in_result and piece_in_result));
+}
+
+test "issue 13472 a self-recursive procedure's parameter returned through an alias lives in the caller's result storage" {
+    const gpa = std.testing.allocator;
+    var loop = try ResultLoop.init(gpa);
+    defer loop.deinit();
+    var value_plan = Self.init(gpa);
+    defer value_plan.deinit();
+    try loop.plan(&value_plan, .returns_argument_alias, true);
+    try std.testing.expect(value_plan.place(loop.wrapped) == .result);
+    try std.testing.expectEqual(View{ .source = loop.wrapped, .offset = 0 }, value_plan.place(loop.param).part);
+    try std.testing.expectEqual(View{ .source = loop.wrapped, .offset = 0 }, value_plan.place(loop.alias).view);
 }

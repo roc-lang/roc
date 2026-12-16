@@ -198,9 +198,11 @@ test "issue 13472: load's Ok payload reaches walk's next phase slot in one copy"
     try harness.runLoweredInspection(app_body, speed_options, expectLoadPayloadCopiedOnce);
 }
 
-/// Counts, in every procedure that calls `load` and loops, each copy of one
-/// of its own stack slots into its result pointer: `walk`'s exit returning
-/// `Ok(phase)` copies `phase` from the slot the loop keeps it in.
+/// Counts, in every procedure that calls `load` and loops, each copy into its
+/// result pointer from the stack slot the loop keeps `phase` in, which the
+/// loop passes to `load`: `walk`'s exit returning `Ok(phase)` copies `phase`
+/// out of it. Copying `load`'s result into `phase` each iteration is the
+/// loop's one copy of the payload, wherever `phase` lives.
 fn expectPhaseReturnedInPlace(
     lowered: *const lir.CheckedPipeline.LoweredProgram,
 ) harness.LowerToLirHarnessError!void {
@@ -242,6 +244,7 @@ fn expectPhaseReturnedInPlace(
         while (lines.next()) |line| {
             const copy = copyOn(line) orelse continue;
             if (!std.mem.eql(u8, copy.dst, result) or !isAlloca(function.body, copy.src)) continue;
+            if (!passedToLoad(function.body, load_call, copy.src)) continue;
             std.debug.print("{s}: slot {s} is copied into the result pointer {s}\n", .{ function.name, copy.src, result });
             copies_out += 1;
         }

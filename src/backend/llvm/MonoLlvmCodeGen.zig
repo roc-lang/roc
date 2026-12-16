@@ -3043,6 +3043,9 @@ pub const MonoLlvmCodeGen = struct {
             try self.planLocalValues(proc, body, fast_sig);
         }
         try self.allocProcLocalSlots(proc);
+        // A parameter whose storage the plan shares with a frame slot or the
+        // result is unpacked into that storage, so it is bound first.
+        try self.bindSharedLocals(.owned);
         if (fast_sig) |sig| {
             try self.unpackFastProcArgs(proc, sig);
             if (sig.dyn_result_index) |index| try self.storePointer(self.slot(proc.dyn_result.get().?).ptr, wip.arg(index));
@@ -3053,20 +3056,7 @@ pub const MonoLlvmCodeGen = struct {
             if (proc.dyn_result != .none) llvmInvariantFmt("procedure {d} with a dynamic result has no register-passing function", .{@backingInt(proc_id)});
             try self.unpackProcArgs(proc);
         }
-        for (self.value_plan.inventory.items) |local| {
-            const view = switch (self.value_plan.place(local)) {
-                .view, .part, .carried => |view| view,
-                .slot, .parameter, .result => continue,
-            };
-            const sa = self.sizeAlignOf(self.localLayout(local));
-            self.local_slots[@backingInt(local)] = .{
-                .ptr = try self.offsetPtr(self.slot(view.source).ptr, view.offset),
-                .layout_idx = self.localLayout(local),
-                .size = sa.size,
-                .alignment = self.llvmAlignment(sa.alignment),
-                .allocated = true,
-            };
-        }
+        try self.bindSharedLocals(.borrowed);
         // The prologue's definitions are where every path starts.
         self.value_journal.clearRetainingCapacity();
         if (!builder.strip and self.emit_local_debug_info) {
@@ -3766,6 +3756,36 @@ pub const MonoLlvmCodeGen = struct {
                 .layout_idx = layout_idx,
                 .size = word,
                 .alignment = self.targetPointerAlignment(),
+                .allocated = true,
+            };
+        }
+    }
+
+    /// Which storage owners `bindSharedLocals` binds the locals of: frame
+    /// slots and the result storage, which exist before parameters are
+    /// unpacked, or borrowed parameters, which unpacking binds.
+    const SharedOwners = enum { owned, borrowed };
+
+    /// Bind each local that shares the storage of an owner of kind `owners`
+    /// (a view, part or carried value) to its bytes in that storage.
+    fn bindSharedLocals(self: *MonoLlvmCodeGen, owners: SharedOwners) Error!void {
+        for (self.value_plan.inventory.items) |local| {
+            const view = switch (self.value_plan.place(local)) {
+                .view, .part, .carried => |view| view,
+                .slot, .parameter, .result => continue,
+            };
+            const kind: SharedOwners = switch (self.value_plan.place(view.source)) {
+                .slot, .result => .owned,
+                .parameter => .borrowed,
+                .view, .part, .carried => unreachable, // a storage root owns its bytes
+            };
+            if (kind != owners) continue;
+            const sa = self.sizeAlignOf(self.localLayout(local));
+            self.local_slots[@backingInt(local)] = .{
+                .ptr = try self.offsetPtr(self.slot(view.source).ptr, view.offset),
+                .layout_idx = self.localLayout(local),
+                .size = sa.size,
+                .alignment = self.llvmAlignment(sa.alignment),
                 .allocated = true,
             };
         }
@@ -6095,16 +6115,18 @@ pub const MonoLlvmCodeGen = struct {
         return width;
     }
 
-    /// Whether the value plan defined `operand` in place at `offset` in the
-    /// storage of the construction `target` (`ValuePlan.Place.part`), so its
-    /// bytes are already there. The bytes of its layout's padding are not
+    /// Whether the value plan put `operand`'s bytes at `offset` in the
+    /// storage of the construction `target`: a part defined in place, or a
+    /// view or carried value of storage placed there, so its bytes are
+    /// already there. The bytes of its layout's padding are not
     /// part of its value, and the construction zeroes them like any gap.
     fn definedInPlace(self: *const MonoLlvmCodeGen, operand: LocalId, target: LocalId, offset: u32) bool {
-        const part = switch (self.value_plan.place(operand)) {
-            .part => |part| part,
-            .slot, .parameter, .result, .view, .carried => return false,
-        };
-        return part.source == self.value_plan.storageRoot(target) and part.offset == self.value_plan.storageOffset(target) + offset;
+        switch (self.value_plan.place(operand)) {
+            .part, .view, .carried => {},
+            .slot, .parameter, .result => return false,
+        }
+        const plan = &self.value_plan;
+        return plan.storageRoot(operand) == plan.storageRoot(target) and plan.storageOffset(operand) == plan.storageOffset(target) + offset;
     }
 
     /// A byte range `[start, end)` of an aggregate a constructor writes.
