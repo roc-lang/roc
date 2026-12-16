@@ -1,11 +1,12 @@
 //! Regression test for https://github.com/roc-lang/roc/issues/13749.
 //!
 //! Inside a function body, a local alias (`w = v`) of a polymorphic top-level
-//! constant gets a generalized scheme when it reaches `Str.inspect`. The
-//! function's lambda is also the body of a hoisted root's entry wrapper, so
-//! two templates reach the alias's scope. Checking must succeed with no
-//! errors under both specialization strategies, and post-check lowering must
-//! find the literal argument the alias's read of the constant forwards.
+//! constant gets a generalized scheme when it reaches `Str.inspect`. Both the
+//! function's template and a hoisted root's entry wrapper reach the alias's
+//! scope. Checking must succeed with no errors under both specialization
+//! strategies, and post-check lowering must find the literal argument the
+//! alias's read of the constant forwards, also when the alias sits in a
+//! generalized local function nested inside the function.
 const std = @import("std");
 const base = @import("base");
 const roc_target = @import("roc_target");
@@ -33,6 +34,21 @@ const block_source =
     \\    z = x
     \\    z
     \\})
+    \\
+;
+
+const nested_source =
+    \\N := [A]
+    \\
+    \\v = B
+    \\
+    \\f = |_| {
+    \\    g = |_| {
+    \\        w = v
+    \\        Str.inspect(w)
+    \\    }
+    \\    g({})
+    \\}
     \\
 ;
 
@@ -92,4 +108,12 @@ test "issue 13749: local alias of a polymorphic constant inside an inspected blo
 
 test "issue 13749: local alias of a polymorphic constant inside an inspected block checks under lss" {
     try expectChecksCleanly("U.roc", block_source, .lss);
+}
+
+test "issue 13749: local alias of a polymorphic constant inside a nested local function checks under boxy" {
+    try expectChecksCleanly("N.roc", nested_source, .boxy);
+}
+
+test "issue 13749: local alias of a polymorphic constant inside a nested local function checks under lss" {
+    try expectChecksCleanly("N.roc", nested_source, .lss);
 }
