@@ -27,10 +27,8 @@ test "issue 13704: equality required by a literal pattern fails at the pattern, 
     var equality_failures: usize = 0;
     for (test_env.checker.problems.problems.items) |problem| {
         if (problem != .static_dispatch) continue;
-        const equality = switch (problem.static_dispatch) {
-            .type_does_not_support_equality => |data| data,
-            else => continue,
-        };
+        if (problem.static_dispatch != .type_does_not_support_equality) continue;
+        const equality = problem.static_dispatch.type_does_not_support_equality;
         equality_failures += 1;
         const region = equality.owner_region orelse equality.fn_region;
         try std.testing.expectEqualStrings("1", source[region.start.offset..region.end.offset]);

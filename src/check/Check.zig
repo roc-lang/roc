@@ -20143,12 +20143,23 @@ fn enterDeferredEntryConstraint(
             .loop_derived => ownership.entry.relation_owner,
         } else ownership.entry.relation_owner;
     }
+    // The scheme uses this constraint's resolution instantiates are uses
+    // made by the expression that owns it: the dispatching expression itself
+    // for its own dispatch, as when that expression's checking queued it, and
+    // otherwise the expression its children inherit as their failure
+    // expression. An entry with neither leaves them unowned until
+    // `passOnDeferredEntryFailureExpr` gives them the entry's.
+    self.instantiation_source_expr = if (site) |current| switch (current.kind) {
+        .own, .own_derived, .loop_derived => current.expr,
+        .use_owned => explicitDeferredConstraintFailureExpr(ownership.entry),
+    } else explicitDeferredConstraintFailureExpr(ownership.entry);
     if (site) |current| return siteFailureExpr(current, ownership.entry);
     return explicitDeferredConstraintFailureExpr(ownership.entry);
 }
 
 /// Return to the entry's own ownership once its constraints are resolved.
 fn leaveDeferredEntryConstraints(self: *Self, env: *Env, ownership: *DeferredEntryOwnership) Allocator.Error!void {
+    self.instantiation_source_expr = null;
     if (ownership.site == null) return;
     self.passOnDeferredEntryFailureExpr(env, ownership);
     try self.claimRecordedProblems();
@@ -58565,9 +58576,9 @@ inline fn processDeferredDispatchEntryRelations(
     const active_scheme_root_before = self.active_scheme_root;
     defer self.active_scheme_root = active_scheme_root_before;
     // Nor does any expression the drain's caller is checking own them: no
-    // source expression is checked while a relation resolves, so the
-    // requirements its resolution makes concrete inherit the relation's own
-    // failure expression (`passOnDeferredEntryFailureExpr`).
+    // source expression is checked while a relation resolves. Each
+    // constraint's resolution runs under the expression that owns it
+    // (`enterDeferredEntryConstraint`).
     const instantiation_source_before = self.instantiation_source_expr;
     const discarded_binding_rhs_before = self.discarded_binding_rhs_expr;
     self.instantiation_source_expr = null;
