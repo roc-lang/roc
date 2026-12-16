@@ -809,9 +809,10 @@ fn flagLoop(exit_reads: enum { steps, done, tuple_steps, tuple_done, carried_ste
             // each arm of a switch on `$state` defines before jumping to it.
             // With `branch_alias_done` the first arm binds `alias` to a
             // literal and the default arm to `$done`; with
-            // `branch_tuples_done` the arms build `($state, $done)` and
-            // `($done, $state)` and the body reads field 0, which is `$done`
-            // on the default arm's path.
+            // `branch_tuples_done` the arms build `(Bool.False, $done)` and
+            // `($done, Bool.False)` and the body reads field 0, which is
+            // `$done` on the default arm's path. The pass reads no layouts, so
+            // the tuple's local takes any.
             const alias = try local(&store, .bool);
             const read = try store.addCFStmt(.{ .assign_ref = .{
                 .target = exit_value,
@@ -825,11 +826,20 @@ fn flagLoop(exit_reads: enum { steps, done, tuple_steps, tuple_done, carried_ste
                     .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
                 } }, .test_fixture)
             else
-                try store.addCFStmt(.{ .assign_struct = .{
-                    .target = alias,
-                    .fields = try store.addLocalSpan(&.{ state, done }),
-                    .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
-                } }, .test_fixture);
+                struct_first: {
+                    // `Bool.False` as a tuple field.
+                    const false_first = try local(&store, .bool);
+                    const build = try store.addCFStmt(.{ .assign_struct = .{
+                        .target = alias,
+                        .fields = try store.addLocalSpan(&.{ false_first, done }),
+                        .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
+                    } }, .test_fixture);
+                    break :struct_first try store.addCFStmt(.{ .assign_literal = .{
+                        .target = false_first,
+                        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .bool } },
+                        .next = build,
+                    } }, .test_fixture);
+                };
             const default_arm = if (exit_reads == .branch_alias_done)
                 try store.addCFStmt(.{ .assign_ref = .{
                     .target = alias,
@@ -837,11 +847,20 @@ fn flagLoop(exit_reads: enum { steps, done, tuple_steps, tuple_done, carried_ste
                     .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
                 } }, .test_fixture)
             else
-                try store.addCFStmt(.{ .assign_struct = .{
-                    .target = alias,
-                    .fields = try store.addLocalSpan(&.{ done, state }),
-                    .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
-                } }, .test_fixture);
+                struct_default: {
+                    // `Bool.False` as a tuple field.
+                    const false_default = try local(&store, .bool);
+                    const build = try store.addCFStmt(.{ .assign_struct = .{
+                        .target = alias,
+                        .fields = try store.addLocalSpan(&.{ done, false_default }),
+                        .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
+                    } }, .test_fixture);
+                    break :struct_default try store.addCFStmt(.{ .assign_literal = .{
+                        .target = false_default,
+                        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .bool } },
+                        .next = build,
+                    } }, .test_fixture);
+                };
             const choose = try store.addCFStmt(.{ .switch_stmt = .{
                 .cond = state,
                 .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = first_arm }}),
