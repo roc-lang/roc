@@ -330,8 +330,9 @@ test "F64 power special cases" {
 }
 
 test "F64 power of -1 to an exponent beyond 2^64 is 1" {
-    // Every float of magnitude above 2^53 is an even integer. The kernel's
-    // "|exponent| > 2^64 must overflow" branch returned inf or 0 for these.
+    // Every float of magnitude above 2^53 is an even integer, so these are
+    // exactly 1 even though the kernel treats |exponent| > 2^64 as
+    // overflowing or underflowing.
     try std.testing.expectEqual(@as(f64, 1.0), pow(-1.0, 1e20));
     try std.testing.expectEqual(@as(f64, 1.0), pow(-1.0, -1e20));
     try std.testing.expectEqual(@as(f64, 1.0), pow(-1.0, 1.7976931348623157e308));

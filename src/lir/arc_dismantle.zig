@@ -1837,9 +1837,6 @@ const ReadKind = struct {
     union_whole_use: bool = false,
 };
 
-/// A statement that gives a receiver one unit of every field of the
-/// container being solved: an owned direct-call position, or an owned
-/// same-value binding (at position zero).
 /// A point past which some of a container's refcounted fields are observed
 /// on no path while the container is still read afterwards.
 const FieldDeathSite = struct {
@@ -1939,6 +1936,9 @@ fn collectFieldDeaths(
     }
 }
 
+/// A statement that gives a receiver one unit of every field of the
+/// container being solved: an owned direct-call position, or an owned
+/// same-value binding (at position zero).
 const WholeMoveSite = struct {
     stmt: LIR.CFStmtId,
     /// The statement after it.
