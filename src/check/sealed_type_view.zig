@@ -1247,8 +1247,12 @@ test "sealed type view renders published types: a row variable ending both a rec
 
 test "sealed type view publishes a nominal whose backing applies a number type to arguments" {
     // Number types take no type arguments. Checking rejects the application,
-    // and publication accepts the rejected declaration.
+    // and publication accepts the rejected declaration and the value that
+    // uses it.
     try expectViewRendersPublishedTypesAfterErrors(
         \\Foo := [Val(I64(U8))]
+        \\
+        \\foo : Foo
+        \\foo = Foo.Val(1)
     , &.{"Too Many Args"});
 }
