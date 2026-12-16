@@ -587,8 +587,14 @@ local_binding_roots: std.ArrayListUnmanaged(LocalBindingRoot) = .empty,
 /// (`ModuleEnv.statementIsExpectSlotDecl`), in solve order. A slot binds no
 /// source name, so it is no binding root: a cycle in a captured value's type
 /// is reported at the source that makes it. A slot whose solved type is
-/// erroneous is retired by `retireErroneousExpectSlots`.
+/// erroneous is retired by `retireErroneousExpectCaptures`.
 expect_slot_decls: std.ArrayListUnmanaged(LocalBindingRoot) = .empty,
+
+/// Every value capture block of a diagrammed `expect`
+/// (`ModuleEnv.blockIsExpectValueCapture`) with the expression it stands for,
+/// in solve order. A block whose solved type is erroneous is retired by
+/// `retireErroneousExpectCaptures`.
+expect_value_captures: std.ArrayListUnmanaged(ExpectValueCapture) = .empty,
 /// The name of the enclosing function, if known.
 /// Used to provide better error messages when type checking lambda arguments.
 enclosing_func_name: ?Ident.Idx = null,
@@ -2029,6 +2035,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .local_value_processing_ptrns = .lexical,
     .local_binding_roots = .settled,
     .expect_slot_decls = .settled,
+    .expect_value_captures = .settled,
     .enclosing_func_name = .lexical,
     .type_writer = .input,
     .canonical_key_writer = .input,
@@ -36046,6 +36053,7 @@ fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env
                 const captured = self.cir.store.getStatement(self.cir.store.statementAt(block.stmts, 0)).s_decl.expr;
                 _ = try self.unify(expr_var, ModuleEnv.varFrom(captured), env);
                 if (self.erroneous_value_exprs.contains(captured)) try self.markErroneousValueExpr(frame.expr_idx);
+                try self.expect_value_captures.append(self.gpa, .{ .block = frame.expr_idx, .captured = captured });
             } else if (state.statements.diverges) {
                 try self.unifyWith(expr_var, .{ .flex = Flex.init() }, env);
             } else if (self.branchValueIsErroneous(block.final_expr)) {
@@ -39729,6 +39737,8 @@ fn retireCallLikeExprForErroneousOperands(
 }
 
 const RetiredOperandSequence = struct { start: u32, len: u32 };
+
+const ExpectValueCapture = struct { block: CIR.Expr.Idx, captured: CIR.Expr.Idx };
 
 /// Record the operands an expression retired for an erroneous operand still
 /// evaluates (`retired_operand_sequences`): its operands in evaluation order
@@ -45247,13 +45257,28 @@ fn retireErroneousLookupOccurrence(self: *Self, expr_idx: CIR.Expr.Idx) Allocato
     try self.replaceExprWithRuntimeError(expr_idx, diagnostic_idx);
 }
 
-/// Retire every capture slot of a diagrammed `expect` whose solved type is
-/// erroneous. The captured expression that gave the slot that type is itself
-/// erroneous and crashes where it is evaluated, so the slot only has to stop
-/// existing: its declaration becomes the empty statement `{}`, which leaves
-/// everything the expect evaluates before the crash in place, and every use
-/// of the slot becomes a runtime error.
-fn retireErroneousExpectSlots(self: *Self) Allocator.Error!void {
+/// Retire every capture of a diagrammed `expect` whose solved type is
+/// erroneous, so the expect evaluates exactly what it evaluates without
+/// diagrams.
+///
+/// A value capture block stands for its captured expression, which is itself
+/// erroneous and crashes where it is evaluated: the block becomes a runtime
+/// error that evaluates only that expression.
+///
+/// A capture slot of such a value only has to stop existing: its declaration
+/// becomes the empty statement `{}`, which leaves everything the expect
+/// evaluates before the crash in place, and every use of the slot becomes a
+/// runtime error.
+fn retireErroneousExpectCaptures(self: *Self) Allocator.Error!void {
+    for (self.expect_value_captures.items) |capture| {
+        if (self.cir.store.exprKind(capture.block) == .e_runtime_error) continue;
+        if (!try self.varReachesError(ModuleEnv.varFrom(capture.block))) continue;
+        if (self.erroneous_value_exprs.contains(capture.block)) continue;
+        const start: u32 = @intCast(self.retired_operand_pool.items.len);
+        try self.retired_operand_pool.append(self.gpa, capture.captured);
+        try self.retired_operand_sequences.put(capture.block, .{ .start = start, .len = 1 });
+        try self.erroneous_value_exprs.put(self.gpa, capture.block, {});
+    }
     for (self.expect_slot_decls.items) |slot| {
         const statement = slot.initialized.?.statement;
         if (self.cir.store.statementKind(statement) != .s_var) continue;
@@ -45271,7 +45296,7 @@ fn retireErroneousExpectSlots(self: *Self) Allocator.Error!void {
 }
 
 fn poisonErroneousValueExprs(self: *Self) Allocator.Error!void {
-    try self.retireErroneousExpectSlots();
+    try self.retireErroneousExpectCaptures();
     try self.retireForLoopsOverLateRejectedIterables();
 
     var rejected_defs = self.rejected_destructure_defs.iterator();

@@ -4941,7 +4941,9 @@ A slot's type is its captured value's type, so a rejection that reaches the
 value's type after the slot write was checked (a cycle found by the settled
 walk, say) leaves the slot's type erroneous. The erroneous-value sweep retires
 such a slot: its declaration becomes the empty statement `{}` and every use of
-it becomes a runtime error. The captured expression is itself erroneous and
+it becomes a runtime error. The capture block around the value has the same
+erroneous type, and the sweep retires it to a runtime error that evaluates
+only the captured expression. The captured expression is itself erroneous and
 crashes where it is evaluated, so an expect with a compile error still
 evaluates exactly what it evaluates without diagrams: everything before the
 erroneous expression, and nothing after it.
