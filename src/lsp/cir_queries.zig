@@ -9,7 +9,7 @@
 //! - Go-to-definition (findLookupAtOffset, findDefinitionAtOffset)
 //! - Find-references (collectReferences)
 //! - Document highlights (resolveSymbolAtOffset, findPatternAtOffset)
-//! - Completions (findFieldAccessReceiverTypeVar)
+//! - Completions (findAccessReceiverTypeVar)
 
 const std = @import("std");
 const can = @import("can");
@@ -462,35 +462,6 @@ const FindPatternContext = struct {
         if (size < ctx.best_size) {
             ctx.best_size = size;
             ctx.result = pattern_idx;
-        }
-
-        return .continue_traversal;
-    }
-};
-
-/// Context for finding the type variable of a field access receiver.
-const FindFieldAccessReceiverContext = struct {
-    store: *const NodeStore,
-    target_offset: u32,
-    best_size: u32 = std.math.maxInt(u32),
-    result: ?types.Var = null,
-
-    /// Pre-visit callback for expressions.
-    fn visitExprPre(ctx: *FindFieldAccessReceiverContext, _: CIR.Expr.Idx, expr: CIR.Expr) VisitAction {
-        if (expr == .e_field_access) {
-            const field_access = expr.e_field_access;
-            const segment = findFieldAccessSegmentAtOffset(ctx.store, field_access.segments, ctx.target_offset) orelse
-                return .continue_traversal;
-            const size = regionSize(segment.region);
-            if (size < ctx.best_size) {
-                ctx.best_size = size;
-                ctx.result = fieldAccessSegmentReceiverVar(
-                    ctx.store,
-                    field_access.receiver,
-                    field_access.segments,
-                    segment.position,
-                );
-            }
         }
 
         return .continue_traversal;
@@ -1535,37 +1506,6 @@ pub fn findPatternAtOffset(module_env: *ModuleEnv, offset: u32) ?CIR.Pattern.Idx
     return ctx.result;
 }
 
-/// Find the type variable of a field access receiver at the given offset.
-///
-/// When the cursor is on a field name in a field access (e.g., `foo.bar`),
-/// this returns the type variable of the receiver (`foo`), which is useful
-/// for providing field completions.
-pub fn findFieldAccessReceiverTypeVar(module_env: *ModuleEnv, offset: u32) ?types.Var {
-    var ctx = FindFieldAccessReceiverContext{
-        .store = &module_env.store,
-        .target_offset = offset,
-    };
-
-    var visitor = CirVisitor(FindFieldAccessReceiverContext).init(&ctx, .{
-        .visit_expr_pre = FindFieldAccessReceiverContext.visitExprPre,
-    });
-
-    // Walk all top-level definitions
-    const defs_slice = module_env.store.sliceDefs(module_env.all_defs);
-    for (defs_slice) |def_idx| {
-        const def = module_env.store.getDef(def_idx);
-        visitor.walkExpr(&module_env.store, def.expr);
-        if (visitor.stopped) break;
-    }
-
-    // Also walk all top-level statements
-    if (!visitor.stopped) {
-        visitor.walkModule(&module_env.store, module_env.all_statements);
-    }
-
-    return ctx.result;
-}
-
 /// The type of the receiver of the access whose dot is at `dot_offset`, as
 /// the build of this module checked it.
 ///
@@ -1666,11 +1606,11 @@ test "field access query segments preserve ordered type, receiver, and lookup id
         try std.testing.expectEqual(ModuleEnv.varFrom(segment_idx), type_result.type_var);
         try std.testing.expectEqualDeep(segment_region, type_result.region);
 
-        var receiver_ctx = FindFieldAccessReceiverContext{
+        var receiver_ctx = FindAccessReceiverContext{
             .store = &store,
-            .target_offset = target_offset,
+            .dot_offset = segment_region.start.offset,
         };
-        _ = FindFieldAccessReceiverContext.visitExprPre(&receiver_ctx, access_idx, access_expr);
+        _ = FindAccessReceiverContext.visitExprPre(&receiver_ctx, access_idx, access_expr);
         try std.testing.expectEqual(
             fieldAccessSegmentReceiverVar(&store, receiver_idx, segments, segment_position),
             receiver_ctx.result.?,
@@ -1718,11 +1658,11 @@ test "field access query segments preserve ordered type, receiver, and lookup id
     } }, .{ .start = .{ .offset = 0 }, .end = .{ .offset = 34 } });
     const required_expr = store.getSourceExpr(required_idx);
 
-    var required_receiver_ctx = FindFieldAccessReceiverContext{
+    var required_receiver_ctx = FindAccessReceiverContext{
         .store = &store,
-        .target_offset = 30,
+        .dot_offset = required_region.start.offset,
     };
-    _ = FindFieldAccessReceiverContext.visitExprPre(&required_receiver_ctx, required_idx, required_expr);
+    _ = FindAccessReceiverContext.visitExprPre(&required_receiver_ctx, required_idx, required_expr);
     try std.testing.expectEqual(ModuleEnv.varFrom(receiver_idx), required_receiver_ctx.result.?);
 
     var required_lookup_ctx = FindLookupContext{

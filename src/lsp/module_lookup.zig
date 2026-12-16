@@ -4,9 +4,8 @@
 //! throughout the LSP codebase, particularly in syntax.zig and completion/builder.zig.
 //! It provides common functions for:
 //! - Extracting identifiers from patterns
-//! - Finding definitions by name
-//! - Getting type variables for patterns
 //! - Extracting statement parts
+//! - Finding a module by identity
 
 const std = @import("std");
 const can = @import("can");
@@ -18,16 +17,6 @@ const ModuleEnv = can.ModuleEnv;
 const NodeStore = can.NodeStore;
 const Ident = base.Ident;
 const BuildEnv = compile.BuildEnv;
-
-/// Information about a found definition.
-pub const DefinitionInfo = struct {
-    /// The pattern index where the definition is bound
-    pattern_idx: CIR.Pattern.Idx,
-    /// The expression index (if the definition has an expression)
-    expr_idx: ?CIR.Expr.Idx,
-    /// The identifier for the definition
-    ident_idx: Ident.Idx,
-};
 
 /// Parts extracted from a statement for common processing.
 /// Used to access pattern, expression(s), and annotation from any statement type.
@@ -79,70 +68,6 @@ pub fn getDeclarationPattern(statement: CIR.Statement) ?CIR.Pattern.Idx {
         .s_runtime_error,
         => null,
     };
-}
-
-// Definition Search Functions
-
-/// Find a definition by name, searching through all_defs and all_statements.
-/// Returns information about the first matching definition found.
-pub fn findDefinitionByName(module_env: *ModuleEnv, name: []const u8) ?DefinitionInfo {
-    return findDefinitionByModuleMember(module_env, module_env.module_name, name);
-}
-
-/// Find a definition by an explicit module/type name and member name.
-/// This is useful for qualified definitions such as `List.append` in Builtin.roc,
-/// whose containing module is `Builtin` rather than `List`.
-pub fn findDefinitionByModuleMember(module_env: *ModuleEnv, module_name: []const u8, name: []const u8) ?DefinitionInfo {
-    const matches_name = struct {
-        fn check(ident_name: []const u8, qualifier: []const u8, member: []const u8) bool {
-            if (std.mem.eql(u8, ident_name, member)) return true;
-            if (qualifier.len == 0) return false;
-
-            const qualified_len = qualifier.len + 1 + member.len;
-            return ident_name.len == qualified_len and
-                std.mem.startsWith(u8, ident_name, qualifier) and
-                ident_name[qualifier.len] == '.' and
-                std.mem.eql(u8, ident_name[qualifier.len + 1 ..], member);
-        }
-    }.check;
-
-    // Search through all_defs first
-    const defs_slice = module_env.store.sliceDefs(module_env.all_defs);
-    for (defs_slice) |def_idx| {
-        const def = module_env.store.getDef(def_idx);
-        if (extractIdentFromPattern(&module_env.store, def.pattern)) |ident_idx| {
-            const ident_name = module_env.getIdentText(ident_idx);
-            if (matches_name(ident_name, module_name, name)) {
-                return DefinitionInfo{
-                    .pattern_idx = def.pattern,
-                    .expr_idx = def.expr,
-                    .ident_idx = ident_idx,
-                };
-            }
-        }
-    }
-
-    // Search through all_statements
-    const statements_slice = module_env.store.sliceStatements(module_env.all_statements);
-    for (statements_slice) |stmt_idx| {
-        const stmt = module_env.store.getSourceStatement(stmt_idx);
-        const parts = getStatementParts(stmt);
-
-        if (parts.pattern) |pattern_idx| {
-            if (extractIdentFromPattern(&module_env.store, pattern_idx)) |ident_idx| {
-                const ident_name = module_env.getIdentText(ident_idx);
-                if (matches_name(ident_name, module_name, name)) {
-                    return DefinitionInfo{
-                        .pattern_idx = pattern_idx,
-                        .expr_idx = parts.expr,
-                        .ident_idx = ident_idx,
-                    };
-                }
-            }
-        }
-    }
-
-    return null;
 }
 
 // Module Lookup Functions
@@ -216,68 +141,6 @@ pub fn getStatementParts(stmt: CIR.Statement) StatementParts {
 }
 
 // Binding Search Functions
-
-// Iterator Helpers
-
-/// Iterator over all definitions in a module (from both all_defs and all_statements).
-pub const DefinitionIterator = struct {
-    module_env: *ModuleEnv,
-    defs_slice: []const CIR.Def.Idx,
-    statements_slice: []const CIR.Statement.Idx,
-    defs_index: usize = 0,
-    statements_index: usize = 0,
-
-    pub fn init(module_env: *ModuleEnv) DefinitionIterator {
-        return .{
-            .module_env = module_env,
-            .defs_slice = module_env.store.sliceDefs(module_env.all_defs),
-            .statements_slice = module_env.store.sliceStatements(module_env.all_statements),
-        };
-    }
-
-    pub fn next(self: *DefinitionIterator) ?DefinitionInfo {
-        // First iterate through defs
-        while (self.defs_index < self.defs_slice.len) {
-            const def_idx = self.defs_slice[self.defs_index];
-            self.defs_index += 1;
-
-            const def = self.module_env.store.getDef(def_idx);
-            if (extractIdentFromPattern(&self.module_env.store, def.pattern)) |ident_idx| {
-                return DefinitionInfo{
-                    .pattern_idx = def.pattern,
-                    .expr_idx = def.expr,
-                    .ident_idx = ident_idx,
-                };
-            }
-        }
-
-        // Then iterate through statements
-        while (self.statements_index < self.statements_slice.len) {
-            const stmt_idx = self.statements_slice[self.statements_index];
-            self.statements_index += 1;
-
-            const stmt = self.module_env.store.getSourceStatement(stmt_idx);
-            const parts = getStatementParts(stmt);
-
-            if (parts.pattern) |pattern_idx| {
-                if (extractIdentFromPattern(&self.module_env.store, pattern_idx)) |ident_idx| {
-                    return DefinitionInfo{
-                        .pattern_idx = pattern_idx,
-                        .expr_idx = parts.expr,
-                        .ident_idx = ident_idx,
-                    };
-                }
-            }
-        }
-
-        return null;
-    }
-};
-
-/// Create an iterator over all definitions in a module.
-pub fn iterateDefinitions(module_env: *ModuleEnv) DefinitionIterator {
-    return DefinitionIterator.init(module_env);
-}
 
 // Tests
 

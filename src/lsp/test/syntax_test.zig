@@ -69,7 +69,7 @@ const TestHarness = struct {
         self.uri = try uri_util.pathToUri(self.allocator, self.file_path.?);
     }
 
-    /// Build the file to populate the snapshot env. Discards diagnostics.
+    /// Check the file, as opening or editing it does. Discards diagnostics.
     fn check(self: *TestHarness, override_text: ?[]const u8) integration_spec.SpecError!void {
         const publish_sets = try self.checker.check(self.uri.?, override_text, null, null);
         for (publish_sets) |*set| set.deinit(self.allocator);
@@ -586,13 +586,14 @@ pub fn optionalRecordFieldCompletionInsertsOptionalAccess() integration_spec.Spe
     const incomplete = try h.formatSource(
         \\app [main] {{ pf: platform "{s}" }}
         \\
-        \\get_fields = |r| r.
+        \\get_fields = |r| {{ a: r.?a, b: r.b, c: r. }}
         \\main = "ok"
         \\
     );
     defer h.allocator.free(incomplete);
 
-    const items = try h.getCompletions(incomplete, 2, 19);
+    // Line 2, right after the dot in `c: r.`
+    const items = try h.getCompletions(incomplete, 2, 41);
     defer h.freeCompletions(items);
     try TestHarness.expectHasLabels(items, &.{ "a", "b" });
 
@@ -619,7 +620,7 @@ pub fn tupleIndexCompletionWorks() integration_spec.SpecError!void {
     const clean = try h.formatSource(
         \\app [main, get_first] {{ pf: platform "{s}" }}
         \\
-        \\my_tuple = ("hello", 42, Bool.true)
+        \\my_tuple = ("hello", 42, Bool.True)
         \\
         \\get_first = my_tuple.0
         \\
@@ -632,7 +633,7 @@ pub fn tupleIndexCompletionWorks() integration_spec.SpecError!void {
     const incomplete = try h.formatSource(
         \\app [main, get_first] {{ pf: platform "{s}" }}
         \\
-        \\my_tuple = ("hello", 42, Bool.true)
+        \\my_tuple = ("hello", 42, Bool.True)
         \\
         \\get_first = my_tuple.
         \\
