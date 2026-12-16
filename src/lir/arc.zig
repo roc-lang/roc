@@ -16187,6 +16187,35 @@ test "RC item borrow read after a call whose callee checks its list retains the 
     try f.expectRc(fixture.elem, 1, 1, 0);
 }
 
+test "ARC solution gives a local first bound as an alias and then rebound no alias source" {
+    // `rebound` first names the parameter's value and is then bound to a
+    // fresh list, so no single definition names its value: it is its own
+    // alias root, and its unit is never the parameter's.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const param = try f.local(f.list_str);
+    const rebound = try f.local(f.list_str);
+    const len = try f.local(.i64);
+    const ret = try f.ret(rebound);
+    const fresh = try f.assignList(rebound, &.{}, ret);
+    const read_alias = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = len,
+        .op = .list_len,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+        .args = try f.span(&.{rebound}),
+        .next = fresh,
+    } }, .test_fixture);
+    const body = try f.assignRefLocal(rebound, param, read_alias);
+    _ = try f.addProc(&.{param}, body, f.list_str);
+
+    const rc = try arc_solve.computeLocalContainsRefcounted(testing.allocator, &f.store, &f.layouts);
+    defer testing.allocator.free(rc);
+    var solution = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, rc, &.{}, true);
+    defer solution.deinit();
+    try testing.expectEqual(rebound, solution.aliasRootOf(rebound));
+    try testing.expectEqual(rebound, solution.unitLocalOf(rebound));
+}
+
 test "RC checked consume of a rebound alias does not mark the alias's first source checked" {
     // `r` is first bound as a pure alias of the parameter and then rebound
     // to a fresh list, so the unit the check consumes is never the

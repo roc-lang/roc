@@ -3052,21 +3052,12 @@ fn lenderReadAfter(solver: *const Solver, order: *UseOrder, lender_members: []co
     return false;
 }
 
-/// The source whose unit the local `index` carries as a pure same-value
-/// alias: the ownership-flow edge `bindingOwnershipFlow` follows, which a
-/// local bound more than once does not have, whatever alias it was first
-/// bound to.
-fn unitAliasSource(solver: *const Solver, index: u32) ?u32 {
-    if (solver.defs[index] == .multi) return null;
-    return solver.alias_source[index].get();
-}
-
 /// The tracked parameter bit of `proc` whose unit `local` carries: the root
 /// of `local`'s chain of pure same-value aliases, when that root is one of
 /// the procedure's tracked parameters.
 fn paramBitOfUnit(solver: *const Solver, proc: u32, local: LIR.LocalId) ?arc_sig.ParamMask {
     var cursor = solver.domain.indexOf(local) orelse return null;
-    while (unitAliasSource(solver, cursor)) |source| cursor = source;
+    while (solver.alias_source[cursor].get()) |source| cursor = source;
     const root = solver.domain.localAt(cursor);
     const params = solver.store.getLocalSpan(solver.store.getProcSpecImmediate(@fromBackingInt(proc)).args);
     for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
@@ -3225,7 +3216,7 @@ fn demandMutationCrossingBorrows(solver: *Solver, binding: *BindingResult) Solve
                         try pinned_members.append(allocator, member);
                     }
                 }
-                lender = unitAliasSource(solver, lender) orelse break;
+                lender = solver.alias_source[lender].get() orelse break;
                 if (binding.borrowed.isSet(lender)) break;
             }
             if (detachable.items.len == 0) continue;
@@ -3258,7 +3249,7 @@ fn anchoredAlongChain(solver: *const Solver, binding: *const BindingResult, anch
     var lender = consumed;
     while (!binding.borrowed.isSet(lender)) {
         if (anchors.isSet(lender)) return true;
-        lender = unitAliasSource(solver, lender) orelse return false;
+        lender = solver.alias_source[lender].get() orelse return false;
     }
     return false;
 }
@@ -3459,12 +3450,16 @@ fn noteAlias(solver: *Solver, target: LIR.LocalId, source: LIR.LocalId) void {
         .none;
 }
 
+/// Records one definition of `local`. A local defined more than once is
+/// `.multi`: no single definition names its value, so it carries no pure
+/// same-value alias edge either, whichever definition came first.
 fn noteDef(solver: *Solver, local: LIR.LocalId, kind: DefKind) void {
     const index = solver.domain.indexOf(local) orelse return;
     solver.defs[index] = switch (solver.defs[index]) {
         .none => kind,
         .multi, .fresh, .borrow_capable => .multi,
     };
+    if (solver.defs[index] == .multi) solver.alias_source[index] = .none;
 }
 
 fn noteBorrowDef(solver: *Solver, target: LIR.LocalId, source: LIR.LocalId) void {
