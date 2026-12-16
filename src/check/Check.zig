@@ -10010,6 +10010,10 @@ const SettledWalk = struct {
     /// One entry per edge that closed a cycle through structure, which no
     /// type may have. Empty for a program without an infinite type.
     cycles: std.ArrayListUnmanaged(SettledCycle) = .empty,
+    /// Every nominal application the walk reached that has arguments, with
+    /// the published root whose walk reached it. Its backing, opened with
+    /// those arguments, is a type the checked module can publish too.
+    nominal_applications: std.ArrayListUnmanaged(SettledNominalApplication) = .empty,
 
     fn init(gpa: Allocator, types: *const types_mod.Store) Allocator.Error!SettledWalk {
         const var_count: usize = @intCast(types.len());
@@ -10028,6 +10032,7 @@ const SettledWalk = struct {
         self.stack.deinit(gpa);
         self.cut_roots.deinit(gpa);
         self.cycles.deinit(gpa);
+        self.nominal_applications.deinit(gpa);
     }
 
     /// Finish the variables on the path deeper than `depth`.
@@ -10036,6 +10041,13 @@ const SettledWalk = struct {
             self.in_progress.unset(@backingInt(self.path.pop().?));
         }
     }
+};
+
+/// A nominal application the settled walk reached: `application` is the
+/// nominal type, and `origin` is the published root whose walk reached it.
+const SettledNominalApplication = struct {
+    application: Var,
+    origin: Var,
 };
 
 /// A cycle the settled walk found: `head` is on it, and `origin` is the
@@ -10125,7 +10137,11 @@ fn walkSettledRoot(
             },
             .structure => |flat_type| switch (flat_type) {
                 .tuple => |tuple| try self.appendSettledTypeReachVars(walk_stack, self.types.sliceVars(tuple.elems), true, depth),
-                .nominal_type => |nominal| try self.appendSettledTypeReachVars(walk_stack, self.types.sliceNominalArgs(nominal), true, depth),
+                .nominal_type => |nominal| {
+                    const args = self.types.sliceNominalArgs(nominal);
+                    if (args.len != 0) try walk.nominal_applications.append(self.gpa, .{ .application = resolved.var_, .origin = origin });
+                    try self.appendSettledTypeReachVars(walk_stack, args, true, depth);
+                },
                 .fn_pure, .fn_effectful, .fn_unbound => |func| {
                     try walk_stack.ensureUnusedCapacity(self.gpa, 1);
                     walk_stack.appendAssumeCapacity(.{ .var_ = func.ret, .at = .{ .starts_row = true, .depth = depth } });
@@ -10571,12 +10587,17 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
 
     // Row roots are in ascending var order, so normalization order, and
     // therefore every diagnostic, is independent of traversal order.
+    var reported_inner_parts: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer reported_inner_parts.deinit(self.gpa);
     for (repeating_rows.items) |row_root| {
         if (try self.normalizeRowUnion(row_root, env)) |conflict| {
             try self.reportRowUnionConflict(row_root, conflict, semantic_row_roots.get(row_root), env);
+            try reported_inner_parts.put(self.gpa, self.types.resolveVar(conflict.inner.part_var).var_, {});
             try invalid_rows.append(self.gpa, row_root);
         }
     }
+
+    try self.validateSettledNominalBackings(env, walk.nominal_applications.items, &reported_inner_parts, &invalid_rows);
 
     // Delay recovery until every diagnostic has snapshotted the settled graph;
     // poisoning a shared suffix earlier would make the result depend on root
@@ -10584,6 +10605,326 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
     for (invalid_rows.items) |row_root| {
         try self.types.setVarContent(row_root, .err);
     }
+}
+
+/// design.md "Row Union Normalization", for the rows a nominal application
+/// builds. An application keeps its declaration's backing closed, so
+/// `T([B(U8)])` with `T(r) := [A([B, ..r])]` holds no row that repeats `B`:
+/// only its backing opened with `[B(U8)]` does, and publication opens the
+/// backing of every application it publishes. Each application the settled
+/// walk reached is opened here exactly as checking opens one for a
+/// constructor, and every row the opening built is normalized like any other
+/// settled row. A conflict or a row with invalid content is reported, and the
+/// application the walk reached becomes `err` with the other invalid rows,
+/// since no backing it could publish is valid. Applications the opening
+/// builds are opened in turn; regular recursion (Polymorphic Recursion) makes
+/// their argument lists, and so the openings, finite. Only a declaration
+/// whose backing, or a backing it names, puts labels in front of a type
+/// variable can build such a row, so no other application is opened.
+fn validateSettledNominalBackings(
+    self: *Self,
+    env: *Env,
+    applications: []const SettledNominalApplication,
+    reported_inner_parts: *const collections.DenseMapUnmanaged(Var, void),
+    invalid_rows: *std.ArrayListUnmanaged(Var),
+) std.mem.Allocator.Error!void {
+    if (applications.len == 0) return;
+
+    const Pending = struct {
+        application: Var,
+        /// The application the settled walk reached, which a conflict in
+        /// this opening makes invalid.
+        owner: Var,
+        origin: Var,
+    };
+    const FreshReach = struct { var_: Var, starts_row: bool };
+
+    var extends_cache: collections.DenseMapUnmanaged(types_mod.NominalDecl.Idx, bool) = .empty;
+    defer extends_cache.deinit(self.gpa);
+    // Each opening, keyed by its declaration and resolved arguments, maps to
+    // the owner whose processing made it.
+    var key_arena = std.heap.ArenaAllocator.init(self.gpa);
+    defer key_arena.deinit();
+    var openings: std.StringHashMapUnmanaged(Var) = .empty;
+    defer openings.deinit(self.gpa);
+    var key: std.ArrayListUnmanaged(u8) = .empty;
+    defer key.deinit(self.gpa);
+    var poisoned: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer poisoned.deinit(self.gpa);
+    var pending: std.ArrayListUnmanaged(Pending) = .empty;
+    defer pending.deinit(self.gpa);
+    var fresh_stack: std.ArrayListUnmanaged(FreshReach) = .empty;
+    defer fresh_stack.deinit(self.gpa);
+    var fresh_seen: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer fresh_seen.deinit(self.gpa);
+    var rows: std.ArrayListUnmanaged(Var) = .empty;
+    defer rows.deinit(self.gpa);
+    var seen_names: std.AutoHashMapUnmanaged(Ident.Idx, void) = .empty;
+    defer seen_names.deinit(self.gpa);
+
+    for (applications) |reached| {
+        if (poisoned.contains(reached.application)) continue;
+        try pending.append(self.gpa, .{ .application = reached.application, .owner = reached.application, .origin = reached.origin });
+        // Every opening an owner's application leads to finishes before the
+        // next owner starts, so an owner found poisoned stays poisoned.
+        while (pending.pop()) |entry| {
+            if (poisoned.contains(entry.owner)) continue;
+            const nominal = switch (self.types.resolveVar(entry.application).desc.content) {
+                .structure => |flat_type| switch (flat_type) {
+                    .nominal_type => |nominal| nominal,
+                    .tuple, .fn_pure, .fn_effectful, .fn_unbound, .record, .tag_union, .empty_record, .empty_tag_union => continue,
+                },
+                .alias, .flex, .rigid, .field_presence, .err => continue,
+            };
+            const decl_idx = self.types.lookupNominalDecl(nominal) orelse continue;
+            if (!try self.nominalBackingExtendsVariableRow(decl_idx, &extends_cache)) continue;
+
+            key.clearRetainingCapacity();
+            try key.appendSlice(self.gpa, std.mem.asBytes(&@as(u32, @backingInt(decl_idx))));
+            for (self.types.sliceNominalArgs(nominal)) |arg| {
+                try key.appendSlice(self.gpa, std.mem.asBytes(&@as(u32, @backingInt(self.types.resolveVar(arg).var_))));
+            }
+            const known = try openings.getOrPut(self.gpa, key.items);
+            if (known.found_existing) {
+                const earlier_owner = known.value_ptr.*;
+                if (earlier_owner != entry.owner and poisoned.contains(earlier_owner)) {
+                    try poisoned.put(self.gpa, entry.owner, {});
+                    try invalid_rows.append(self.gpa, entry.owner);
+                }
+                continue;
+            }
+            known.key_ptr.* = try key_arena.allocator().dupe(u8, key.items);
+            known.value_ptr.* = entry.owner;
+
+            // A conflict shows the opened rows at the declaration's backing,
+            // which is in this module's source only when declared here.
+            const decl = self.types.getNominalDecl(decl_idx);
+            const opening_region = if (decl.origin_module == self.cir.selfModuleIdentity())
+                self.getRegionAt(decl.backing)
+            else
+                self.getRegionAt(entry.owner);
+            const minted_start: u32 = @intCast(self.types.len());
+            const opened = (try self.openNominalBackingForApp(nominal, env, opening_region)) orelse continue;
+
+            // The rows the opening minted, at the positions that start a row,
+            // and the applications it built. Everything else it reaches is an
+            // argument, which the settled walk already validated.
+            rows.clearRetainingCapacity();
+            fresh_seen.clearRetainingCapacity();
+            try fresh_stack.append(self.gpa, .{ .var_ = opened, .starts_row = true });
+            while (fresh_stack.pop()) |reach| {
+                const resolved = self.types.resolveVar(reach.var_);
+                if (@backingInt(resolved.var_) < minted_start) continue;
+                if ((try fresh_seen.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
+                switch (resolved.desc.content) {
+                    .alias => |alias| {
+                        try fresh_stack.append(self.gpa, .{ .var_ = self.types.getAliasBackingVar(alias), .starts_row = reach.starts_row });
+                        for (self.types.sliceAliasArgs(alias)) |arg| try fresh_stack.append(self.gpa, .{ .var_ = arg, .starts_row = true });
+                    },
+                    .structure => |flat_type| switch (flat_type) {
+                        .tuple => |tuple| for (self.types.sliceVars(tuple.elems)) |elem| try fresh_stack.append(self.gpa, .{ .var_ = elem, .starts_row = true }),
+                        .nominal_type => |nested| {
+                            const args = self.types.sliceNominalArgs(nested);
+                            if (args.len != 0) try pending.append(self.gpa, .{ .application = resolved.var_, .owner = entry.owner, .origin = entry.origin });
+                            for (args) |arg| try fresh_stack.append(self.gpa, .{ .var_ = arg, .starts_row = true });
+                        },
+                        .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                            try fresh_stack.append(self.gpa, .{ .var_ = func.ret, .starts_row = true });
+                            for (self.types.sliceVars(func.args)) |arg| try fresh_stack.append(self.gpa, .{ .var_ = arg, .starts_row = true });
+                        },
+                        .record => |record| {
+                            if (reach.starts_row) try rows.append(self.gpa, resolved.var_);
+                            try fresh_stack.append(self.gpa, .{ .var_ = record.ext, .starts_row = false });
+                            for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                                try fresh_stack.append(self.gpa, .{ .var_ = presence.typeVar(), .starts_row = true });
+                                if (presence.presenceVar()) |presence_var| try fresh_stack.append(self.gpa, .{ .var_ = presence_var, .starts_row = true });
+                            }
+                        },
+                        .tag_union => |tag_union| {
+                            if (reach.starts_row) try rows.append(self.gpa, resolved.var_);
+                            try fresh_stack.append(self.gpa, .{ .var_ = tag_union.ext, .starts_row = false });
+                            for (self.types.getTagsSlice(tag_union.tags).items(.args)) |args| {
+                                for (self.types.sliceVars(args)) |arg| try fresh_stack.append(self.gpa, .{ .var_ = arg, .starts_row = true });
+                            }
+                        },
+                        .empty_record, .empty_tag_union => {},
+                    },
+                    .flex, .rigid, .field_presence, .err => {},
+                }
+            }
+            // Ascending var order, so the diagnostic is independent of
+            // traversal order.
+            std.mem.sort(Var, rows.items, {}, struct {
+                fn lessThan(_: void, a: Var, b: Var) bool {
+                    return @backingInt(a) < @backingInt(b);
+                }
+            }.lessThan);
+
+            for (rows.items) |row| {
+                seen_names.clearRetainingCapacity();
+                const is_tag_row = self.types.resolveVar(row).desc.content.structure == .tag_union;
+                var current = row;
+                var invalid_at: ?Var = null;
+                var repeats = false;
+                var guard = types_mod.debug.IterationGuard.init("validateSettledNominalBackings");
+                while (true) {
+                    guard.tick();
+                    const resolved = self.types.resolveVar(current);
+                    switch (resolved.desc.content) {
+                        .alias => |alias| current = self.types.getAliasBackingVar(alias),
+                        .structure => |flat_type| switch (flat_type) {
+                            .tag_union => |tag_union| {
+                                if (!is_tag_row) break;
+                                for (self.types.getTagsSlice(tag_union.tags).items(.name)) |name| {
+                                    if ((try seen_names.getOrPut(self.gpa, name)).found_existing) repeats = true;
+                                }
+                                current = tag_union.ext;
+                            },
+                            .record => |record| {
+                                if (is_tag_row) {
+                                    invalid_at = resolved.var_;
+                                    break;
+                                }
+                                for (self.types.getRecordFieldsSlice(record.fields).items(.name)) |name| {
+                                    if ((try seen_names.getOrPut(self.gpa, name)).found_existing) repeats = true;
+                                }
+                                current = record.ext;
+                            },
+                            .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record => {
+                                if (is_tag_row) invalid_at = resolved.var_;
+                                break;
+                            },
+                            .empty_tag_union => break,
+                        },
+                        .flex, .rigid, .err => break,
+                        .field_presence => {
+                            invalid_at = resolved.var_;
+                            break;
+                        },
+                    }
+                }
+
+                if (invalid_at) |bad_var| {
+                    const problem_idx = try self.reportInvalidRow(.tag_union, bad_var, env, self.getRegionAt(row), .none);
+                    self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.types.actual_var = row;
+                    self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.actual_region = self.getRegionAt(row);
+                } else if (!repeats) {
+                    continue;
+                } else if (try self.normalizeRowUnion(row, env)) |conflict| {
+                    // A conflict another settled row already reported, as the
+                    // row a constructor opened from this same application,
+                    // is reported once.
+                    if (!reported_inner_parts.contains(self.types.resolveVar(conflict.inner.part_var).var_)) {
+                        try self.reportRowUnionConflict(row, conflict, entry.origin, env);
+                    }
+                } else continue;
+                try poisoned.put(self.gpa, entry.owner, {});
+                try invalid_rows.append(self.gpa, entry.owner);
+                break;
+            }
+        }
+    }
+}
+
+/// Whether opening `decl_idx`'s backing can put labels in front of a row an
+/// argument supplies: its backing, or the backing of a declaration it names,
+/// has a row with labels whose extension is a type variable. A declaration
+/// found not to is cached with every declaration its search reached, since
+/// none of those reaches one that does either.
+fn nominalBackingExtendsVariableRow(
+    self: *Self,
+    decl_idx: types_mod.NominalDecl.Idx,
+    cache: *collections.DenseMapUnmanaged(types_mod.NominalDecl.Idx, bool),
+) std.mem.Allocator.Error!bool {
+    if (cache.get(decl_idx)) |known| return known;
+
+    var decls: std.ArrayListUnmanaged(types_mod.NominalDecl.Idx) = .empty;
+    defer decls.deinit(self.gpa);
+    var seen_decls: collections.DenseMapUnmanaged(types_mod.NominalDecl.Idx, void) = .empty;
+    defer seen_decls.deinit(self.gpa);
+    var stack: std.ArrayListUnmanaged(Var) = .empty;
+    defer stack.deinit(self.gpa);
+    var seen: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer seen.deinit(self.gpa);
+
+    try seen_decls.put(self.gpa, decl_idx, {});
+    try decls.append(self.gpa, decl_idx);
+    const found = search: while (decls.pop()) |idx| {
+        if (cache.get(idx)) |known| {
+            if (known) break :search true;
+            continue;
+        }
+        const decl = self.types.getNominalDecl(idx);
+        if (!decl.isValid()) continue;
+        try stack.append(self.gpa, decl.backing);
+        while (stack.pop()) |var_| {
+            const resolved = self.types.resolveVar(var_);
+            if ((try seen.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
+            switch (resolved.desc.content) {
+                .alias => |alias| {
+                    try stack.append(self.gpa, self.types.getAliasBackingVar(alias));
+                    try stack.appendSlice(self.gpa, self.types.sliceAliasArgs(alias));
+                },
+                .structure => |flat_type| switch (flat_type) {
+                    .tuple => |tuple| try stack.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
+                    .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                        try stack.append(self.gpa, func.ret);
+                        try stack.appendSlice(self.gpa, self.types.sliceVars(func.args));
+                    },
+                    .nominal_type => |nominal| {
+                        try stack.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal));
+                        if (self.types.lookupNominalDecl(nominal)) |named| {
+                            if (!(try seen_decls.getOrPut(self.gpa, named)).found_existing) try decls.append(self.gpa, named);
+                        }
+                    },
+                    .record, .tag_union => {
+                        // Walk this row's whole chain: its labels, then the
+                        // part its extension ends at.
+                        var labels: usize = 0;
+                        var current = resolved.var_;
+                        var guard = types_mod.debug.IterationGuard.init("nominalBackingExtendsVariableRow");
+                        while (true) {
+                            guard.tick();
+                            const part = self.types.resolveVar(current);
+                            switch (part.desc.content) {
+                                .alias => |alias| current = self.types.getAliasBackingVar(alias),
+                                .structure => |part_type| switch (part_type) {
+                                    .tag_union => |tag_union| {
+                                        const tags = self.types.getTagsSlice(tag_union.tags);
+                                        labels += tags.len;
+                                        for (tags.items(.args)) |args| try stack.appendSlice(self.gpa, self.types.sliceVars(args));
+                                        current = tag_union.ext;
+                                    },
+                                    .record => |record| {
+                                        const fields = self.types.getRecordFieldsSlice(record.fields);
+                                        labels += fields.len;
+                                        for (fields.items(.presence)) |presence| try stack.append(self.gpa, presence.typeVar());
+                                        current = record.ext;
+                                    },
+                                    .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => break,
+                                },
+                                .flex, .rigid => {
+                                    if (labels != 0) break :search true;
+                                    break;
+                                },
+                                .field_presence, .err => break,
+                            }
+                        }
+                    },
+                    .empty_record, .empty_tag_union => {},
+                },
+                .flex, .rigid, .field_presence, .err => {},
+            }
+        }
+    } else false;
+
+    if (found) {
+        try cache.put(self.gpa, decl_idx, true);
+    } else {
+        var reached = seen_decls.keyIterator();
+        while (reached.next()) |idx| try cache.put(self.gpa, idx.*, false);
+    }
+    return found;
 }
 
 /// Two occurrences of one label along a row's extension chain that cannot be
