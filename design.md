@@ -14784,10 +14784,13 @@ only when the variable is free at the use:
   - the binder and value types of every member of every definition group
     being checked, which an in-group reference relates to monomorphically,
     so the variable belongs to a signature still being inferred;
-  - the signature of a static-dispatch constraint on any variable the tested
-    unions reach, of every constraint deferred to the current generalization
-    boundary, and of every generated-codec relation parked for finalization:
-    a pending method choice decides each variable its signature mentions.
+  - the signature of every pending method choice
+    (`Check.appendPendingMethodChoiceSignatures`): a static-dispatch
+    constraint on any variable the tested unions reach, the constraints of
+    every receiver whose method choice is still open, every constraint
+    deferred to the current generalization boundary, and every
+    generated-codec relation parked for finalization. A pending method
+    choice decides each variable its signature mentions.
   A rigid variable is never a candidate: it is an enclosing annotation's
   variable, which the caller chooses.
 - Each free candidate is unified with a fresh `[]`
@@ -14827,6 +14830,60 @@ tests in `src/check/test/exhaustiveness_test.zig` and
 `src/check/test/issue_11248_test.zig`, and run by
 `test/cli/Issue13237AllOkErrorRow.roc` and
 `test/cli/Issue13236UnmatchablePayloadParameter.roc`.
+
+### Exhaustiveness Waits For Pending Method Choices
+
+An exhaustive `match` or destructure closes the inferred tag rows its
+patterns cover (Uncommitted Tag Tails). Closing a row decides the type of
+everything that shares it, so a row that a pending method choice decides is
+not the patterns' to close: the method's signature decides it. A method
+choice is pending while its receiver's type is still unknown (the receiver
+is a flex variable carrying the constraint, such as the result of
+`"12".to_utf8()` before the literal `"12"` is defaulted) and while a
+deferred constraint has not yet related the method's signature. With `str`
+a top-level string literal, `Ok(ids) = str.split_on(",").map_try(U64.from_str)`
+learns that `map_try` returns a `Try` only when the module's final literal
+defaulting decides `str` is a `Str`; closing the pattern's row to `[Ok(_)]`
+before then would reject that `Try`, whose backing also has `Err`.
+
+So each exhaustiveness analysis first asks whether a pending method choice
+(the same set the free-payload rule above consults,
+`Check.appendPendingMethodChoiceSignatures`) reaches a row the analysis would
+close (`Check.exhaustivenessAwaitsMethodChoice`). When one does, the site
+closes nothing and reports nothing yet. It records itself
+(`Check.postponed_exhaustiveness`, by the rank it was checked at) and records
+a provisional pending diagnostic, so compile-time evaluation and hoisting
+treat it as a site that may need deciding, exactly as they treat a
+non-exhaustive one. The receivers whose choice is open come from the
+ambiguity worklist, which records every receiver the moment it gains a
+constraint; `Check.pendingMethodReceivers` keeps the ones still pending, and
+drops one for good once it is resolved or quantified.
+
+A postponed site is judged again, against its settled scrutinee, by the
+first point that owns it (`Check.judgePostponedExhaustiveness`):
+
+- A value generalization boundary, after its method choices are made and
+  before it generalizes (`judgePendingAccessesAtBoundary`), judges each site
+  at its rank or deeper. A row a still-pending choice decides keeps the site
+  waiting when the row is at an enclosing rank, which this boundary does
+  not quantify. When this boundary quantifies the row, the site is judged
+  now and closes it: the choice stays pending into the scheme as a `where`
+  requirement, so the requirement's result is the patterns' row, as it is
+  for `f = |s| { Ok(n) = s.get() ... }`.
+- The module's final pass, once literal defaulting and every method choice
+  the module makes are done and before plain-type method decisions, judges
+  every site that remains.
+
+The second judgment closes the rows the settled analysis names, reports
+redundant and unmatchable branches, and replaces the provisional diagnostic
+with the settled missing patterns, or withdraws it when the settled type is
+covered (`ProblemStore.settlePendingStaticExhaustiveness`). A compile-time
+value is still judged by evaluation, as Patterns On Compile-Time Values in
+the language reference describes, so the example above checks and binds
+`ids`; a runtime value whose settled type has an `Err` gets the
+non-exhaustive report naming `Err(_)`.
+
+Pinned by `src/check/test/issue_13677_test.zig`.
 
 ### Hosted Try Question Widening Removed
 

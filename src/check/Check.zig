@@ -47682,6 +47682,12 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
         }
     }
 
+    // Every method choice a defaulted type decides has been made, so the
+    // matches and destructures that waited for one are judged against the
+    // settled types, and the rows they close are closed before any method on
+    // a plain tag union is decided below.
+    try self.judgePostponedExhaustiveness(.module_end, env);
+
     // Every definition has reached its boundary, so the methods called on the
     // plain records and tag unions still waiting are decided now, against
     // their defaulted types.
@@ -47700,10 +47706,6 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
             try self.checkAllConstraints(env);
         }
     }
-    // Every method choice the module makes has been made, so the matches
-    // and destructures that waited for one are judged against the settled
-    // types.
-    try self.judgePostponedExhaustiveness(.module_end, env);
     try self.settleDispatchRepeats(env);
 
     switch (scope) {
