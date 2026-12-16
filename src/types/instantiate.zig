@@ -1081,11 +1081,6 @@ pub const Instantiator = struct {
         defer_open,
     };
 
-    /// A polarity marker this instantiation resolved open: the fresh flex
-    /// ext it became, and the tags the copied union lists next to it. The
-    /// tags are attached when the union's copy is finished, the one point
-    /// where the ext and the union's tags meet; a marker is always a union's
-    /// ext, so `listed_tags` is null only for a copy that never reached one.
     /// A closed tag row's extension that a copy replaced with `fresh`
     /// (`opened_closed_exts`).
     pub const OpenedClosedExt = struct {
@@ -1093,6 +1088,11 @@ pub const Instantiator = struct {
         closed: Var,
     };
 
+    /// A polarity marker this instantiation resolved open: the fresh flex
+    /// ext it became, and the tags the copied union lists next to it. The
+    /// tags are attached when the union's copy is finished, the one point
+    /// where the ext and the union's tags meet; a marker is always a union's
+    /// ext, so `listed_tags` is null only for a copy that never reached one.
     pub const OpenedMarkerExt = struct {
         ext: Var,
         listed_tags: ?Tag.SafeMultiList.Range = null,
