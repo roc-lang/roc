@@ -613,6 +613,26 @@ test "F32 power stays within one ULP of high-precision oracles" {
     }
 }
 
+test "F32 power to -0.5 stays within one ULP" {
+    // 1 / sqrt(base) rounds twice and lands one step below these intervals.
+    const Case = struct { base: u32, low: u32 };
+    const cases = [_]Case{
+        .{ .base = 1367694014, .low = 914018001 },
+        .{ .base = 294580361, .low = 1450328243 },
+        .{ .base = 2125290617, .low = 534509833 },
+    };
+    for (cases) |case| {
+        const actual: u32 = @bitCast(pow(@as(f32, @bitCast(case.base)), -0.5));
+        try std.testing.expect(actual >= case.low and actual <= case.low + 1);
+    }
+}
+
+test "F32 power of -1 is 1 or -1 for every integer exponent" {
+    try std.testing.expectEqual(@as(f32, 1.0), pow(-1.0, 1e20));
+    try std.testing.expectEqual(@as(f32, 1.0), pow(-1.0, -1e20));
+    try std.testing.expectEqual(@as(f32, -1.0), pow(-1.0, 16777215.0));
+}
+
 test "deterministic F32 result bits" {
     try std.testing.expectEqual(@as(u32, 0x3f57_6aa5), @as(u32, @bitCast(sin(1.0))));
     try std.testing.expectEqual(@as(u32, 0x3f0a_5140), @as(u32, @bitCast(cos(1.0))));
