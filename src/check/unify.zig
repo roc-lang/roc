@@ -3477,8 +3477,11 @@ const Unifier = struct {
     /// Keep the first row variable whose kind refused the type it was related
     /// to (design.md "Row Kinds"), so the report can say what it stands for.
     fn refuseRowKind(self: *Self, err: Error, variable: Var, kind: problem_mod.RowKind) Error {
-        if (err == error.TypeMismatch and self.scratch.row_kind_refusal == null) {
-            self.scratch.row_kind_refusal = .{ .variable = variable, .kind = kind };
+        switch (err) {
+            error.TypeMismatch => if (self.scratch.row_kind_refusal == null) {
+                self.scratch.row_kind_refusal = .{ .variable = variable, .kind = kind };
+            },
+            error.OutOfMemory, error.ErroneousType => {},
         }
         return err;
     }

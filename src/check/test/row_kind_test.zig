@@ -3,7 +3,6 @@
 //! one written after a tag union's `..` is a tag union. Each test pins where
 //! a non-row, or a row of the other kind, is rejected.
 
-const std = @import("std");
 const TestEnv = @import("./TestEnv.zig");
 
 test "row kinds: a nominal's record row formal rejects a non-record argument at the argument" {
