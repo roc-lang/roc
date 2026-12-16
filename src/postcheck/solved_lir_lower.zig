@@ -13980,7 +13980,7 @@ const Lowerer = struct {
             .tag_union, .callable, .callable_to_erased => unreachable, // fields boundaries are built only for record, tuple, and capture_record kinds
         }
         frame.source_index = @intCast(source_index);
-        frame.layout_idx = if (self.isZstLocal(task.source)) layout.Idx.zst else self.localFieldLayout(task.source, frame.source_index);
+        frame.layout_idx = self.localFieldLayout(task.source, frame.source_index);
         frame.first = try self.addLocalForLayout(frame.layout_idx);
         frame.cursor = 1;
         return .{ .call = .{ .into_storage = .{ .target = frame.locals[i], .target_ty = target_ty, .source = frame.first, .source_ty = source_ty, .next = frame.current } } };
