@@ -186,6 +186,25 @@ test "issue 13521: a report calls a partial list of missing patterns examples" {
     try std.testing.expectEqual(@as(usize, 8), listedPatterns(rendered));
 }
 
+test "issue 13521: a report counts the missing patterns it does not list when the check saw them all" {
+    // The ninth missing tag is the last one the check examines, so it
+    // finishes and knows the exact count.
+    const source =
+        \\value : [A, B, C, D, E, F, G, H, I, J] -> I64
+        \\value = |x| match x {
+        \\    A => 1
+        \\}
+    ;
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+    const rendered = try env.allocOneTypeProblemMsg("Non Exhaustive Match");
+    defer env.gpa.free(rendered);
+    errdefer std.debug.print("{s}\n", .{rendered});
+    try std.testing.expect(std.mem.find(u8, rendered, "Missing patterns:") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "Here are some examples") == null);
+    try std.testing.expect(std.mem.find(u8, rendered, "...and 1 more.") != null);
+}
+
 /// The missing patterns a rendered report lists, one per line.
 fn listedPatterns(rendered: []const u8) usize {
     var count: usize = 0;

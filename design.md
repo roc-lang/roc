@@ -1332,10 +1332,11 @@ matrix with the other tails closed, and a final walk with every closed tail
 closed finds what the match misses. A row of wildcards ends a walk at once. A
 report lists at most eight missing patterns; when there are more, it gives
 their count if the walk saw them all, and otherwise calls the list examples,
-since finding the rest could take exponentially long. A zero-column product has one value, but a
-product with an uninhabited column has none. A guard can fail, so its branch
-is checked for reachability but never contributes unconditional coverage. A
-record rest binds the remainder rather than testing a field.
+since finding the rest could take exponentially long. A zero-column product
+has one value, but a product with an uninhabited column has none. A guard can
+fail, so its branch is checked for reachability but never contributes
+unconditional coverage. A record rest binds the remainder rather than testing
+a field.
 Optional fields require no witness. Functions, recovery types, and
 field-presence terms are inhabited leaves. A nominal type has no leaf rule of
 its own: every nominal, builtin or not, is answered by its declared backing

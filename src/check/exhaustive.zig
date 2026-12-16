@@ -4015,7 +4015,7 @@ fn exhaustiveResume(
                 if (rows.len > 0) switch (head) {
                     .anything => |head_type| try ctx.keepWildcardHeadTails(&literals.found_rows, head_type.?, rows[0].patterns),
                     .literal => {},
-                    .ctor, .list => unreachable, // `literalCases` makes only wildcard and literal heads
+                    .ctor, .list => exhaustiveInvariant("a literal case's head is a constructor or list", .{}),
                 };
             }
             if (literals.index < literals.cases.len and !try ctx.shouldStop()) {
