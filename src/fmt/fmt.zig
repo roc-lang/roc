@@ -1992,6 +1992,7 @@ const Formatter = struct {
             .suffix_single_question => |suffix| suffix.expr,
             .nominal_apply => |apply| apply.mapper,
             .nominal_record => |record| record.mapper,
+            .incomplete_access,
             .malformed,
             .ident,
             .tag,
@@ -2111,6 +2112,7 @@ const Formatter = struct {
             .nominal_apply,
             .nominal_record,
             => false,
+            .incomplete_access,
             .malformed,
             .ident,
             .tag,
@@ -2337,6 +2339,7 @@ const Formatter = struct {
                 .@"break",
                 .block,
                 .for_expr,
+                .incomplete_access,
                 .malformed,
                 => return false,
             }
@@ -2695,6 +2698,7 @@ const Formatter = struct {
                         .@"return",
                         .block,
                         .for_expr,
+                        .incomplete_access,
                         .malformed,
                         => {
                             // Method-insertion syntax is intentionally ungrouped.
@@ -3405,6 +3409,7 @@ const Formatter = struct {
                             .@"return",
                             .block,
                             .for_expr,
+                            .incomplete_access,
                             .malformed,
                             => {
                                 // Fallback - shouldn't happen for valid record builders
@@ -3499,6 +3504,16 @@ const Formatter = struct {
             .malformed => {
                 // Output nothing for malformed node
                 return fmt.finishExpr(f);
+            },
+            .incomplete_access => |access| switch (f.phase) {
+                0 => {
+                    f.phase = 1;
+                    return call(exprFrame(access.expr, .{}));
+                },
+                else => {
+                    try fmt.push('.');
+                    return fmt.finishExpr(f);
+                },
             },
             .record_updater => {
                 std.debug.panic("TODO: Handle formatting {s}", .{@tagName(expr)});
@@ -5242,6 +5257,7 @@ const Formatter = struct {
             .field_access,
             .method_call,
             .tuple_access,
+            .incomplete_access,
             .suffix_single_question,
             .arrow_call,
             .match,
@@ -5303,6 +5319,7 @@ const Formatter = struct {
                 .for_expr,
                 .@"break",
                 .@"return",
+                .incomplete_access,
                 .malformed,
                 => return true,
             };
@@ -5376,6 +5393,7 @@ const Formatter = struct {
                 .for_expr,
                 .@"break",
                 .@"return",
+                .incomplete_access,
                 .malformed,
                 => return false,
             };
@@ -5670,7 +5688,7 @@ const Formatter = struct {
             .record_builder => |rb| fmt.ast.store.getCollectionLayout(expr_idx) == .expanded or
                 try fmt.itemsLayout(sink, AST.RecordField.Idx, fmt.ast.store.recordFieldSlice(rb.fields)),
             .nominal_record => |nr| try child(fmt, sink, nr.mapper) or try child(fmt, sink, nr.backing),
-            inline .suffix_single_question, .tuple_access, .unary_op => |s| child(fmt, sink, s.expr),
+            inline .suffix_single_question, .tuple_access, .incomplete_access, .unary_op => |s| child(fmt, sink, s.expr),
             .field_access => |f| (grouped and fmt.ast.store.getExpr(f.receiver) == .arrow_call and try fmt.exprChild(sink, f.receiver)) or
                 try child(fmt, sink, f.receiver),
             .method_call => |m| fmt.ast.store.getCollectionLayout(expr_idx) == .expanded or

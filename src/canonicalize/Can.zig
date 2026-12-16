@@ -12436,6 +12436,13 @@ fn runExprKernel(
                     });
                     try stacks.push(.parse, frame_allocator, .{ .idx = e.expr, .target = .scratch });
                 },
+                .incomplete_access => |e| {
+                    try stacks.push(.finish_incomplete_access, frame_allocator, .{
+                        .region = self.parse_ir.tokenizedRegionToRegion(e.region),
+                        .free_vars_start = self.scratch_free_vars.top(),
+                    });
+                    try stacks.push(.parse, frame_allocator, .{ .idx = e.expr, .target = .scratch });
+                },
                 .dbg => |e| {
                     try stacks.push(.finish_dbg, frame_allocator, .{
                         .region = self.parse_ir.tokenizedRegionToRegion(e.region),
@@ -13817,6 +13824,23 @@ fn runExprKernel(
             const free_vars_span = self.scratch_free_vars.spanFrom(state.free_vars_start);
             child_slots.shrinkRetainingCapacity(result_start);
             try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = expr_idx, .free_vars = free_vars_span, .diverges = can_tuple.diverges });
+
+            continue :expr_kernel_loop .dispatch;
+        },
+        .finish_incomplete_access => {
+            const state = stacks.take(.finish_incomplete_access);
+            const result_start = child_slots.items.len - 1;
+            const can_receiver = child_slots.items[result_start].expr;
+
+            // The parser already reported the access. Its receiver is a
+            // complete expression, evaluated before the access crashes.
+            const expr_idx = try self.env.pushRuntimeErrorExprAfter(Diagnostic{ .expr_syntax_error = .{
+                .region = state.region,
+            } }, &.{can_receiver.idx});
+
+            const free_vars_span = self.scratch_free_vars.spanFrom(state.free_vars_start);
+            child_slots.shrinkRetainingCapacity(result_start);
+            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = expr_idx, .free_vars = free_vars_span, .diverges = can_receiver.diverges });
 
             continue :expr_kernel_loop .dispatch;
         },
@@ -17063,6 +17087,7 @@ const ExprKernelLabel = enum {
     finish_crash,
     finish_return,
     finish_tuple_access,
+    finish_incomplete_access,
     finish_unary,
     finish_suffix_single_question,
     finish_bin_op,
@@ -17328,6 +17353,11 @@ const ExprFinishUnaryWork = struct {
     operator: Token.Idx,
 };
 
+const ExprFinishIncompleteAccessWork = struct {
+    region: Region,
+    free_vars_start: u32,
+};
+
 const ExprFinishSuffixSingleQuestionWork = struct {
     region: Region,
     free_vars_start: u32,
@@ -17581,6 +17611,7 @@ fn exprKernelPayload(comptime label: ExprKernelLabel) type {
         .finish_crash => ExprFinishCrashWork,
         .finish_return => ExprFinishReturnWork,
         .finish_tuple_access => ExprFinishTupleAccessWork,
+        .finish_incomplete_access => ExprFinishIncompleteAccessWork,
         .finish_unary => ExprFinishUnaryWork,
         .finish_suffix_single_question => ExprFinishSuffixSingleQuestionWork,
         .finish_bin_op => ExprFinishBinOpWork,
@@ -17670,6 +17701,7 @@ const ExprKernelWork = struct {
                 .finish_crash,
                 .finish_return,
                 .finish_tuple_access,
+                .finish_incomplete_access,
                 .finish_unary,
                 .finish_suffix_single_question,
                 .finish_bin_op,

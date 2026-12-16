@@ -5993,9 +5993,22 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
 /// IMPORTANT: You should not use this function directly! Instead, use it's
 /// corresponding function in `ModuleEnv`.
 pub fn addMalformed(store: *NodeStore, diagnostic_idx: CIR.Diagnostic.Idx, region: Region) Allocator.Error!Node.Idx {
+    return store.addMalformedAfter(diagnostic_idx, region, .{ .span = .{ .start = 0, .len = 0 } });
+}
+
+/// Adds a runtime error node that evaluates `evaluated`
+/// (`CIR.Expr.e_runtime_error.evaluated`) before it crashes.
+pub fn addMalformedAfter(
+    store: *NodeStore,
+    diagnostic_idx: CIR.Diagnostic.Idx,
+    region: Region,
+    evaluated: CIR.Expr.Span,
+) Allocator.Error!Node.Idx {
     var malformed_node = Node.init(.malformed);
     malformed_node.setPayload(.{ .malformed = .{
         .diagnostic = @backingInt(diagnostic_idx),
+        .evaluated_start = evaluated.span.start,
+        .evaluated_len = evaluated.span.len,
     } });
     const malformed_nid = try store.nodes.append(store.gpa, malformed_node);
     _ = try store.regions.append(store.gpa, region);

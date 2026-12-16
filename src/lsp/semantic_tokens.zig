@@ -1233,6 +1233,7 @@ const Classifier = struct {
                 try self.push(.{ .expr = m.receiver });
             },
             .tuple_access => |t| try self.push(.{ .expr = t.expr }),
+            .incomplete_access => |access| try self.push(.{ .expr = access.expr }),
             .arrow_call => |a| {
                 try self.pushCallee(a.right);
                 try self.push(.{ .expr = a.left });

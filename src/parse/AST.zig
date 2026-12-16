@@ -2817,6 +2817,13 @@ pub const Expr = union(enum) {
         elem_token: Token.Idx,
         region: TokenizedRegion,
     },
+    /// An access with nothing after its dot: `value.` or `f(x).`. It is a
+    /// syntax error, reported when it is parsed, that keeps its receiver.
+    incomplete_access: struct {
+        /// The expression before the dot
+        expr: Expr.Idx,
+        region: TokenizedRegion,
+    },
     arrow_call: ArrowCall,
     bin_op: BinOp,
     suffix_single_question: Unary,
@@ -2908,7 +2915,7 @@ pub const Expr = union(enum) {
     /// Extract the region from any Expr variant
     pub fn to_tokenized_region(self: @This()) TokenizedRegion {
         return switch (self) {
-            inline .ident, .int, .frac, .typed_int, .typed_frac, .string, .multiline_string, .typed_string, .typed_multiline_string, .tag, .list, .record, .tuple, .field_access, .method_call, .tuple_access, .arrow_call, .lambda, .record_updater, .bin_op, .unary_op, .suffix_single_question, .apply, .if_then_else, .if_without_else, .match, .dbg, .crash, .block, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .for_expr, .malformed, .string_part, .single_quote => |v| v.region,
+            inline .ident, .int, .frac, .typed_int, .typed_frac, .string, .multiline_string, .typed_string, .typed_multiline_string, .tag, .list, .record, .tuple, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .lambda, .record_updater, .bin_op, .unary_op, .suffix_single_question, .apply, .if_then_else, .if_without_else, .match, .dbg, .crash, .block, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .for_expr, .malformed, .string_part, .single_quote => |v| v.region,
         };
     }
 
@@ -3266,6 +3273,12 @@ pub const Expr = union(enum) {
                 const begin = try ast.beginSexprNodeAt(env, tree, "e-malformed", a.region);
                 try tree.pushStringPair("reason", @tagName(a.reason));
                 try tree.endNodeWithoutChildren(begin);
+            },
+            .incomplete_access => |a| {
+                const begin = try ast.beginSexprNodeAt(env, tree, "e-incomplete-access", a.region);
+                const attrs = tree.beginNode();
+                try ast.store.getExpr(a.expr).pushToSExprTree(gpa, env, ast, tree);
+                try tree.endNode(begin, attrs);
             },
             .suffix_single_question => |a| {
                 const begin = try ast.beginSexprNodeAt(env, tree, "e-question-suffix", a.region);
