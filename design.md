@@ -8604,7 +8604,7 @@ the enclosing function's: the function supplies its evidence and can give the
 right-hand side a different value at each of its instances, so one evaluation
 with no evidence of its own validates none of them. Such a destructure is
 decided like any runtime destructure. A quantified variable that needs no
-evidence (an open error row, an element type nothing constrains) changes no
+evidence (an open error row, an item type nothing constrains) changes no
 evaluation, so it keeps no root out.
 
 A surviving validation-only root evaluates the right-hand side and matches the
