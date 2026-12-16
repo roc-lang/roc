@@ -12508,10 +12508,37 @@ fn bindBindingSchemeVar(self: *Self, scheme_var: Var, alias_var: Var) Allocator.
     }
 }
 
+/// Which quantified variables a `typeReachesGeneralizedVar` walk looks for.
+const GeneralizedVarQuery = enum {
+    /// Any quantified variable.
+    any,
+    /// A quantified variable whose instances need evidence: one with a
+    /// static dispatch constraint, or a literal's still-undetermined type.
+    evidence,
+
+    fn matches(self: GeneralizedVarQuery, desc: types_mod.Descriptor) bool {
+        if (desc.rank != .generalized) return false;
+        return switch (self) {
+            .any => true,
+            .evidence => switch (desc.content) {
+                .flex => |flex| flex.constraints.len() > 0 or flex.literal != .none,
+                .rigid => |rigid| rigid.constraints.len() > 0,
+                .alias, .structure, .err, .field_presence => false,
+            },
+        };
+    }
+};
+
 /// Whether the post-generalization graph reachable from `root_var` contains a
 /// quantified variable.
 fn typeHasGeneralizedVar(self: *Self, root_var: Var) Allocator.Error!bool {
-    if (self.types.resolveVar(root_var).desc.rank == .generalized) return true;
+    return try self.typeReachesGeneralizedVar(root_var, .any);
+}
+
+/// Whether the post-generalization graph reachable from `root_var` contains a
+/// quantified variable that `query` looks for.
+fn typeReachesGeneralizedVar(self: *Self, root_var: Var, query: GeneralizedVarQuery) Allocator.Error!bool {
+    if (query.matches(self.types.resolveVar(root_var).desc)) return true;
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
     self.binding_scheme_classification_stack.clearRetainingCapacity();
@@ -12520,7 +12547,7 @@ fn typeHasGeneralizedVar(self: *Self, root_var: Var) Allocator.Error!bool {
     try self.binding_scheme_classification_stack.append(self.gpa, root_var);
     while (self.binding_scheme_classification_stack.pop()) |pending_var| {
         const resolved = self.types.resolveVar(pending_var);
-        if (resolved.desc.rank == .generalized) return true;
+        if (query.matches(resolved.desc)) return true;
         if (try self.closed_walk_seen.testAndInsert(resolved.var_)) continue;
 
         switch (resolved.desc.content) {
@@ -17432,14 +17459,13 @@ fn hoistedRootIsIntrinsicallyKept(
     if (root.body == .pattern_validation) {
         root.value_kind = .discarded;
         // A validation root evaluates its right-hand side once, with no
-        // evidence of its own. Inside a function body a type that right-hand
-        // side leaves open belongs to the function, which supplies its
-        // evidence and can give it a different value at each instance, so
-        // only a concrete right-hand side is validated once at compile time
-        // (design.md "Compile-Time Constants and Hoisted Roots"). The
-        // discarded result is never stored, so callable components are fine.
-        if (self.selectedHoistedRootIsTopLevel(root.*)) return true;
-        return try self.hoistedRootTypeIsConcrete(concreteness, .callable_binding, ModuleEnv.varFrom(root.expr));
+        // evidence of its own. A right-hand side whose type reaches a
+        // quantified variable that needs evidence (a `where` constraint or a
+        // literal's undetermined type) has that evidence supplied by the
+        // enclosing function, and can have a different value at each of its
+        // instances, so no single evaluation validates it (design.md
+        // "Compile-Time Constants and Hoisted Roots").
+        return !try self.typeReachesGeneralizedVar(ModuleEnv.varFrom(root.expr), .evidence);
     }
 
     const type_var = if (root.pattern.get()) |pattern|

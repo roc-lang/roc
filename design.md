@@ -8597,14 +8597,15 @@ published expression owner or a live-binder extraction will run. This prevents a
 non-concrete or otherwise rejected prospective owner from losing the validation,
 while a kept owner prevents the right-hand side from evaluating twice.
 
-A validation-only root inside a function body survives pruning only when its
-right-hand side's type is concrete (callable components allowed, since the
-result is discarded). A type the right-hand side leaves open belongs to the
-enclosing function: the function supplies the evidence its `where` clauses
-need and can give the right-hand side a different value at each instance, so
-one evaluation with no evidence of its own cannot stand for them. Such a
-destructure is decided like any runtime destructure. A top-level validation
-root has no enclosing function and always survives.
+A validation-only root does not survive pruning when its right-hand side's
+type reaches a quantified variable that needs evidence: one with a static
+dispatch constraint, or a literal's still-undetermined type. That variable is
+the enclosing function's: the function supplies its evidence and can give the
+right-hand side a different value at each of its instances, so one evaluation
+with no evidence of its own validates none of them. Such a destructure is
+decided like any runtime destructure. A quantified variable that needs no
+evidence (an open error row, an element type nothing constrains) changes no
+evaluation, so it keeps no root out.
 
 A surviving validation-only root evaluates the right-hand side and matches the
 complete source pattern, but its successful result is discarded rather than

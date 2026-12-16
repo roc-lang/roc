@@ -51,3 +51,20 @@ test "issue 13727: refutable destructuring of a where-constrained call inside an
 test "issue 13727: refutable destructuring of a where-constrained call inside an annotated function lowers under lss" {
     try expectLowersToLirWithOptions(annotated_source, .{ .specialization_strategy = .lss });
 }
+
+const numeral_source =
+    \\f = |_x| {
+    \\    Ok(v) = List.get([1], 0)
+    \\    v
+    \\}
+    \\
+    \\main! = |_args| Ok({})
+;
+
+test "issue 13727: refutable destructuring of a polymorphic numeral inside a function lowers under boxy" {
+    try expectLowersToLirWithOptions(numeral_source, .{ .specialization_strategy = .boxy });
+}
+
+test "issue 13727: refutable destructuring of a polymorphic numeral inside a function lowers under lss" {
+    try expectLowersToLirWithOptions(numeral_source, .{ .specialization_strategy = .lss });
+}
