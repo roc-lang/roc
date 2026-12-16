@@ -648,7 +648,7 @@ const ProcGraph = struct {
     fn unlinkPending(self: *ProcGraph) ResourceError!void {
         while (self.edges.pop()) |edge| {
             const list = self.preds.getPtr(edge.to).?;
-            const index = std.mem.indexOfScalar(LIR.CFStmtId, list.items, edge.from).?;
+            const index = std.mem.findScalar(LIR.CFStmtId, list.items, edge.from).?;
             _ = list.swapRemove(index);
             if (list.items.len != 0 or edge.to == self.body) continue;
             list.deinit(self.allocator);
