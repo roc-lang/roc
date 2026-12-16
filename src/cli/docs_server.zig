@@ -10,15 +10,12 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-/// The loopback port the server listens on.
-pub const port: u16 = 8080;
+/// The loopback port the server listens on unless `--port` names another.
+pub const default_port: u16 = 8080;
 
-/// `Host` header values a browser sends for this server. Host names compare
-/// case-insensitively.
-const allowed_hosts = [_][]const u8{
-    std.fmt.comptimePrint("localhost:{d}", .{port}),
-    std.fmt.comptimePrint("127.0.0.1:{d}", .{port}),
-};
+/// Host names a browser sends in the `Host` header for this server, before the
+/// `:port` suffix. They compare case-insensitively.
+const allowed_host_names = [_][]const u8{ "localhost", "127.0.0.1" };
 
 /// The largest request head (request line plus headers) the server accepts.
 const max_request_head_bytes = 8 * 1024;
@@ -50,6 +47,7 @@ pub fn serve(
     gpa: Allocator,
     io: std.Io,
     docs_dir_path: []const u8,
+    port: u16,
     stdout: *std.Io.Writer,
     errors: *ErrorLog,
 ) ServeError!void {
@@ -72,23 +70,23 @@ pub fn serve(
             errors.print(io, "Error accepting connection: {}\n", .{err});
             continue;
         };
-        connections.concurrent(io, handleConnection, .{ gpa, io, stream, docs_dir, errors }) catch |err| {
+        connections.concurrent(io, handleConnection, .{ gpa, io, stream, docs_dir, port, errors }) catch |err| {
             errors.print(io, "Error handling connection: {}\n", .{err});
             stream.close(io);
         };
     }
 }
 
-fn handleConnection(gpa: Allocator, io: std.Io, stream: std.Io.net.Stream, docs_dir: std.Io.Dir, errors: *ErrorLog) void {
+fn handleConnection(gpa: Allocator, io: std.Io, stream: std.Io.net.Stream, docs_dir: std.Io.Dir, port: u16, errors: *ErrorLog) void {
     defer stream.close(io);
-    respond(gpa, io, stream, docs_dir) catch |err| {
+    respond(gpa, io, stream, docs_dir, port) catch |err| {
         errors.print(io, "Error handling connection: {}\n", .{err});
     };
 }
 
 const RespondError = Allocator.Error || std.Io.net.Stream.Reader.Error || error{WriteFailed};
 
-fn respond(gpa: Allocator, io: std.Io, stream: std.Io.net.Stream, docs_dir: std.Io.Dir) RespondError!void {
+fn respond(gpa: Allocator, io: std.Io, stream: std.Io.net.Stream, docs_dir: std.Io.Dir, port: u16) RespondError!void {
     var read_buffer: [4096]u8 = undefined;
     var conn_reader = stream.reader(io, &read_buffer);
 
@@ -111,7 +109,7 @@ fn respond(gpa: Allocator, io: std.Io, stream: std.Io.net.Stream, docs_dir: std.
     const request = parseRequestHead(head_buf[0..head_end]) orelse {
         return sendResponse(io, stream, "400 Bad Request", "text/plain", "Bad Request");
     };
-    if (!isAllowedHost(request.host)) {
+    if (!isAllowedHost(request.host, port)) {
         return sendResponse(io, stream, "403 Forbidden", "text/plain", "Forbidden");
     }
     if (!std.mem.eql(u8, request.method, "GET")) {
@@ -165,10 +163,16 @@ fn parseRequestHead(head: []const u8) ?RequestHead {
     return .{ .method = method, .target = target, .host = host };
 }
 
-fn isAllowedHost(host: ?[]const u8) bool {
+/// Whether a `Host` header value names this server: a loopback host name
+/// followed by the port the server listens on.
+fn isAllowedHost(host: ?[]const u8, port: u16) bool {
     const value = host orelse return false;
-    for (allowed_hosts) |allowed| {
-        if (std.ascii.eqlIgnoreCase(value, allowed)) return true;
+    const colon = std.mem.findScalarLast(u8, value, ':') orelse return false;
+    var port_buf: [5]u8 = undefined;
+    const port_text = std.fmt.bufPrint(&port_buf, "{d}", .{port}) catch unreachable; // a u16 has at most 5 digits
+    if (!std.mem.eql(u8, value[colon + 1 ..], port_text)) return false;
+    for (allowed_host_names) |name| {
+        if (std.ascii.eqlIgnoreCase(value[0..colon], name)) return true;
     }
     return false;
 }
@@ -320,18 +324,32 @@ test "parseRequestHead and isAllowedHost accept only requests addressed to the l
     const ok = parseRequestHead("GET /index.html HTTP/1.1\r\nHost: localhost:8080\r\nAccept: */*").?;
     try testing.expectEqualStrings("GET", ok.method);
     try testing.expectEqualStrings("/index.html", ok.target);
-    try testing.expect(isAllowedHost(ok.host));
+    try testing.expect(isAllowedHost(ok.host, 8080));
 
-    try testing.expect(isAllowedHost(parseRequestHead("GET / HTTP/1.1\r\nhost:127.0.0.1:8080").?.host));
-    try testing.expect(isAllowedHost(parseRequestHead("GET / HTTP/1.1\r\nHOST: LocalHost:8080").?.host));
+    try testing.expect(isAllowedHost(parseRequestHead("GET / HTTP/1.1\r\nhost:127.0.0.1:8080").?.host, 8080));
+    try testing.expect(isAllowedHost(parseRequestHead("GET / HTTP/1.1\r\nHOST: LocalHost:8080").?.host, 8080));
 
     // DNS rebinding: an attacker's host name resolved to 127.0.0.1.
-    try testing.expect(!isAllowedHost(parseRequestHead("GET / HTTP/1.1\r\nHost: rebind.example:8080").?.host));
-    try testing.expect(!isAllowedHost(parseRequestHead("GET / HTTP/1.1\r\nHost: localhost").?.host));
-    try testing.expect(!isAllowedHost(parseRequestHead("GET / HTTP/1.1\r\nHost: localhost:8080.example").?.host));
-    try testing.expect(!isAllowedHost(parseRequestHead("GET / HTTP/1.1").?.host));
+    try testing.expect(!isAllowedHost(parseRequestHead("GET / HTTP/1.1\r\nHost: rebind.example:8080").?.host, 8080));
+    try testing.expect(!isAllowedHost(parseRequestHead("GET / HTTP/1.1\r\nHost: localhost").?.host, 8080));
+    try testing.expect(!isAllowedHost(parseRequestHead("GET / HTTP/1.1\r\nHost: localhost:8080.example").?.host, 8080));
+    try testing.expect(!isAllowedHost(parseRequestHead("GET / HTTP/1.1\r\nHost: localhost.example:8080").?.host, 8080));
+    try testing.expect(!isAllowedHost(parseRequestHead("GET / HTTP/1.1\r\nHost: :8080").?.host, 8080));
+    try testing.expect(!isAllowedHost(parseRequestHead("GET / HTTP/1.1").?.host, 8080));
 
     try testing.expect(parseRequestHead("GET / HTTP/1.1\r\nHost: localhost:8080\r\nHost: evil.example") == null);
     try testing.expect(parseRequestHead("GET /") == null);
     try testing.expect(parseRequestHead("GET / HTTP/1.1\r\nno colon here") == null);
+}
+
+test "isAllowedHost accepts only the port the server listens on" {
+    try testing.expect(isAllowedHost("localhost:3000", 3000));
+    try testing.expect(isAllowedHost("127.0.0.1:65535", 65535));
+    try testing.expect(isAllowedHost("localhost:1", 1));
+
+    try testing.expect(!isAllowedHost("localhost:8080", 3000));
+    try testing.expect(!isAllowedHost("localhost:3000", 8080));
+    try testing.expect(!isAllowedHost("localhost:03000", 3000));
+    try testing.expect(!isAllowedHost("localhost:30000", 3000));
+    try testing.expect(!isAllowedHost("localhost:", 3000));
 }

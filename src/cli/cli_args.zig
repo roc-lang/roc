@@ -10,6 +10,7 @@ const testing = std.testing;
 const mem = std.mem;
 const install = @import("install.zig");
 const linker = @import("linker.zig");
+const docs_server = @import("docs_server.zig");
 const wasm_memory = @import("roc_target").wasm_memory;
 const RocTarget = @import("target.zig").RocTarget;
 const ResolutionConfig = @import("compile").package_resolution.Config;
@@ -294,6 +295,7 @@ pub const DocsArgs = struct {
     no_cache: bool = false, // disable cache
     verbose: bool = false, // enable verbose output
     serve: bool = false, // start an HTTP server after generating docs
+    port: u16 = docs_server.default_port, // the loopback port the --serve server listens on
     search_config: ?[]const u8 = null, // optional tab-separated search categories, documents, and terms
     with_lang_ref: bool = false, // include the language reference articles from docs/langref
     builtins: bool = false, // document the builtin module embedded in this compiler instead of a file
@@ -1085,6 +1087,7 @@ const commands = [_]Command{
             .{ .name = "--main", .form = .attached, .field = "main", .value_name = "<main>", .help = "The .roc file of the main app/package module to resolve dependencies from" },
             .{ .name = "--output", .form = .attached, .field = "output", .value_name = "<dir>", .help = "Output directory for generated documentation" },
             .{ .name = "--serve", .field = "serve", .help = "Start an HTTP server to view the documentation" },
+            .{ .name = "--port", .form = .attached, .field = "port", .value_name = "<N>", .int = .{ .min = 1, .max = std.math.maxInt(u16) }, .help = "Port for the --serve HTTP server to listen on" },
             .{ .name = "--search-config", .form = .attached, .field = "search_config", .value_name = "<file>", .help = "Add search categories, documents, and curated terms from a TSV file" },
             .{ .name = "--with-lang-ref", .field = "with_lang_ref", .help = "Include the language reference articles from docs/langref" },
             .{ .name = "--builtins", .field = "builtins", .help = "Document the builtins of this roc compiler instead of a .roc file" },
@@ -2393,6 +2396,17 @@ test "roc docs" {
         try testing.expectEqual(true, result.docs.with_lang_ref);
     }
     {
+        const result = try parse(gpa, testing.io, &[_][]const u8{ "docs", "--serve" });
+        defer result.deinit(gpa);
+        try testing.expectEqual(true, result.docs.serve);
+        try testing.expectEqual(@as(u16, 8080), result.docs.port);
+    }
+    {
+        const result = try parse(gpa, testing.io, &[_][]const u8{ "docs", "--serve", "--port=3000" });
+        defer result.deinit(gpa);
+        try testing.expectEqual(@as(u16, 3000), result.docs.port);
+    }
+    {
         const result = try parse(gpa, testing.io, &[_][]const u8{ "docs", "foo.roc" });
         defer result.deinit(gpa);
         try testing.expectEqual(false, result.docs.with_lang_ref);
@@ -3062,6 +3076,9 @@ test "numeric flag values report what they must be" {
         .{ .args = &.{ "check", "--max-package-mb=x" }, .flag = "--max-package-mb", .stated = "The value must be a non-negative integer number of MB (0 for unlimited)." },
         .{ .args = &.{ "check", "--max-package-mb=-1" }, .flag = "--max-package-mb", .stated = "The value must be a non-negative integer number of MB (0 for unlimited)." },
         .{ .args = &.{ "check", "--max-transitive-mb=4294967296" }, .flag = "--max-transitive-mb", .stated = "The value must be a non-negative integer number of MB no larger than 4294967295 (0 for unlimited)." },
+        .{ .args = &.{ "docs", "--port=0" }, .flag = "--port", .stated = "The value must be an integer between 1 and 65535." },
+        .{ .args = &.{ "docs", "--port=65536" }, .flag = "--port", .stated = "The value must be an integer between 1 and 65535." },
+        .{ .args = &.{ "docs", "--port=http" }, .flag = "--port", .stated = "The value must be an integer between 1 and 65535." },
         .{ .args = &.{ "check", "--jobs=x" }, .flag = "--jobs", .stated = "The value must be a positive integer." },
         .{ .args = &.{ "check", "--jobs=0" }, .flag = "--jobs", .stated = "The value must be a positive integer." },
         .{ .args = &.{ "check", "--jobs=-1" }, .flag = "--jobs", .stated = "The value must be a positive integer." },
@@ -3486,6 +3503,7 @@ test "golden help: roc docs --help" {
         \\      --main=<main>           The .roc file of the main app/package module to resolve dependencies from
         \\      --output=<dir>          Output directory for generated documentation [default: generated-docs]
         \\      --serve                 Start an HTTP server to view the documentation
+        \\      --port=<N>              Port for the --serve HTTP server to listen on [default: 8080]
         \\      --search-config=<file>  Add search categories, documents, and curated terms from a TSV file
         \\      --with-lang-ref         Include the language reference articles from docs/langref
         \\      --builtins              Document the builtins of this roc compiler instead of a .roc file

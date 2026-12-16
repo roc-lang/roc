@@ -21775,9 +21775,9 @@ fn printVerboseStats(writer: anytype, result: *const CheckResult) void {
 }
 
 /// Serves the generated documentation over HTTP until the process is stopped.
-fn serveDocumentation(ctx: *CliCtx, docs_dir: []const u8) CliMainError!void {
+fn serveDocumentation(ctx: *CliCtx, docs_dir: []const u8, port: u16) CliMainError!void {
     var errors: docs_server.ErrorLog = .{ .writer = ctx.io.stderr() };
-    try docs_server.serve(ctx.gpa, ctx.io.std_io, docs_dir, ctx.io.stdout(), &errors);
+    try docs_server.serve(ctx.gpa, ctx.io.std_io, docs_dir, port, ctx.io.stdout(), &errors);
 }
 
 fn rocBump(ctx: *CliCtx, args_in: cli_args.BumpArgs) CliMainError!void {
@@ -22524,7 +22524,7 @@ fn rocDocs(ctx: *CliCtx, args_in: cli_args.DocsArgs) CliMainError!void {
         try configureDocsSearch(ctx, args_in);
         ctx.io.stdout().print("\nGenerated docs for the builtins\n", .{}) catch {};
         if (args_in.serve) {
-            try serveDocumentation(ctx, args_in.output);
+            try serveDocumentation(ctx, args_in.output, args_in.port);
         }
         return;
     }
@@ -22609,7 +22609,7 @@ fn rocDocs(ctx: *CliCtx, args_in: cli_args.DocsArgs) CliMainError!void {
 
     // Start HTTP server if --serve flag is enabled
     if (args.serve) {
-        try serveDocumentation(ctx, args.output);
+        try serveDocumentation(ctx, args.output, args.port);
     }
 }
 
