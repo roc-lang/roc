@@ -5947,7 +5947,7 @@ fn issue13715Payload(table: *const TypeTable, root: u64, tag_name: []const u8) u
     for (table.entries.items[@intCast(root)].repr.tag_union.tags) |tag| {
         if (std.mem.eql(u8, tag.name, tag_name)) return tag.payload_ids[0];
     }
-    unreachable;
+    std.debug.panic("glue entry {d} has no `{s}` tag", .{ root, tag_name });
 }
 
 // https://github.com/roc-lang/roc/issues/13715: a generic nominal whose
