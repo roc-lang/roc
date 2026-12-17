@@ -189,6 +189,10 @@ pub const LirLoweringOptions = struct {
     inline_mode: lir.CheckedPipeline.InlineMode = .none,
     spec_constr_clone_inlining: lir.CheckedPipeline.SpecConstrCloneInlining = .all_calls,
     consume_dead_boxes: bool = false,
+    /// Fix every procedure's signature independent of its body, as dev
+    /// consumers do (`CheckedPipeline.TargetConfig.owned_proc_signatures`),
+    /// so no procedure loses a parameter it never reads.
+    owned_proc_signatures: bool = false,
     /// Restore eligible stored constants as internal readonly static values,
     /// the way a linked output does.
     include_internal_static_data: bool = false,
@@ -1274,6 +1278,7 @@ fn loweringTarget(opts: LirLoweringOptions) lir.CheckedPipeline.TargetConfig {
         .spec_constr_clone_inlining = opts.spec_constr_clone_inlining,
         .prove_uniqueness = true,
         .consume_dead_boxes = opts.consume_dead_boxes,
+        .owned_proc_signatures = opts.owned_proc_signatures,
         .list_in_place_map = opts.list_in_place_map,
         .prove_ranges = opts.prove_ranges,
         .work_metrics = opts.work_metrics_out,

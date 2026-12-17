@@ -27432,6 +27432,45 @@ non-operand reads that keep a parameter keep a definition. A written value
 that is itself a join parameter becomes a candidate for the next round, so the
 pass repeats to a fixed point. Only procedures with join parameters change.
 
+### Unread Procedure-Parameter Pruning
+
+An argument is a use of its value at the call, whether or not the callee reads
+it. When a caller passes a value to a parameter nothing reads, and the same
+value has a consuming use earlier on the path, ARC must retain it for the call
+and the consuming use copies a value that is never read again. The common
+source is SpecConstr: once it splits a record argument into one parameter per
+field, `bytes = s.bytes.set(i, b)` followed by `advance(s)`, where `advance`
+reads only `s.tick`, passes the old list to a parameter `advance` never reads.
+
+After reachable-procedure compaction and before ARC, in every optimization
+mode, one whole-program normalization removes every procedure parameter that
+nothing reads, together with the argument each call passes at its position. A
+procedure's parameters may change only when this program chooses its
+signature and only direct calls in this program's bodies enter it. Compaction
+reports every procedure something else enters: a root, an exported or
+compile-time procedure, a static initializer, and every procedure a statement,
+const plan, or data value takes the address of. Beyond that, the procedure has
+a body and the Roc ABI, has no hosted or erased-call role, is neither stable
+(`LIR.LirProcSpec.stable_signature`), exported, a module worker, external,
+linked, nor a static initializer, and shares no statement with another body.
+
+Liveness is solved over the locals of every body at once. A read makes its
+local live, except a read by a pure definition (as in join-parameter pruning)
+of a local with exactly one definition, which makes it live only once that
+definition's target is live, and a read as an argument of a direct call of a
+procedure whose parameters may change, which makes it live only once the
+parameter at that position is live. A live parameter makes the argument at its
+position live in every call. A parameter something defines in its own body
+(a self-tail-call join that reuses it), or names as an erased-call marker, is
+live, as are reads outside operand positions (a join's retained or
+maybe-uninitialized lists) and arguments past a callee's explicit parameters.
+A parameter read only by its own procedure's recursive calls at the same
+position is therefore not live. Every parameter that is not live is removed,
+and so is each call's argument at its position. Every procedure whose
+signature or calls changed loses the pure definitions whose targets are not
+live, the ones that only fed a removed argument, by routing each one's
+incoming edges to its successor.
+
 
 ### List.prefetched
 
@@ -30119,8 +30158,9 @@ may observe: the slots each read of it covers, and for each call lending it
 whole, the slots the callee's position observes (the least fixed point over
 calls within the component). Any other use of the parameter, a borrowed
 result lent by it, or a same-component tail call passing it observes every
-slot. The signature publishes the slots a parameter never observes
-(`RcSig.unobserved`). A caller in a later component then solves such a call
+slot. The signature table publishes, beside each procedure's signature
+and each of its ownership variants, the slots each parameter never observes
+(`SigTable.unobservedSlots`). A caller in a later component then solves such a call
 as an observation of only the observed slots and the container's scalar
 bytes, so `bytes = s.bytes.set(i, b)` followed by `advance(s)`, where
 `advance` reads only `s.tick`, takes the list out of the dying record and
@@ -30130,8 +30170,14 @@ within the caller's own component. Emission never moves a container that
 has given up a field into an owned parameter: it lends what is left. The
 certifier checks both sides independently: a callee binds each such
 parameter with its unobserved slots already taken, so any read of one
-fails, and a caller may lend a partly dismantled container only to a
-position whose unobserved slots cover every slot it gave up.
+fails, and those claims are its callers' to settle rather than an
+obligation of the body; a caller may lend a partly dismantled container
+only to a position whose unobserved slots cover every slot it gave up.
+
+This covers a callee that receives the record whole. When SpecConstr has
+already split the record into one parameter per field, the field the callee
+never reads is a parameter nothing reads, which unread procedure-parameter
+pruning removes before ARC.
 
 A container's take domain is its ownership slots, not its top-level fields.
 A struct holding refcounted data numbers its fields by field index, and a

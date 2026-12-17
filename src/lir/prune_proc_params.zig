@@ -151,14 +151,16 @@ const Pass = struct {
     fn collect(self: *Pass, entered: *const std.bit_set.DynamicBitSetUnmanaged) Allocator.Error!void {
         const store = self.store;
         const proc_count = store.procSpecCount();
+        var scratch = BodyClone.AnalysisScratch.init(self.allocator);
+        defer scratch.deinit();
         for (0..proc_count) |proc_index| {
             self.stmt_start[proc_index] = @intCast(self.stmts.items.len);
             const proc = store.getProcSpecImmediate(@fromBackingInt(@intCast(proc_index)));
             const body = proc.body.get() orelse continue;
-            var walk = try BodyClone.ReachableStmts.initWithAllocator(store, body, self.allocator);
+            var walk = try BodyClone.ReachableStmts.initWithScratch(store, body, &scratch);
             defer walk.deinit();
             const join_points = store.getJoinPointSpan(proc.join_points);
-            for (0..join_points.len) |index| try walk.work.append(self.allocator, GuardedList.at(join_points, index).body);
+            for (0..join_points.len) |index| try walk.work.append(walk.allocator, GuardedList.at(join_points, index).body);
             while (try walk.next()) |stmt_id| {
                 const owner = try self.stmt_owner.getOrPut(stmt_id);
                 if (owner.found_existing) {
@@ -265,6 +267,8 @@ const Pass = struct {
         @memset(changed, false);
         var kept = std.ArrayList(LocalId).empty;
         defer kept.deinit(self.allocator);
+        var call_kept = std.ArrayList(LocalId).empty;
+        defer call_kept.deinit(self.allocator);
 
         for (0..proc_count) |proc_index| {
             if (!self.changeable[proc_index]) continue;
@@ -281,8 +285,7 @@ const Pass = struct {
             for (self.procCalls(proc_index)) |site| {
                 changed[site.caller] = true;
                 const call_args = store.getLocalSpan(store.getCFStmt(site.stmt).assign_call.args);
-                var call_kept = std.ArrayList(LocalId).empty;
-                defer call_kept.deinit(self.allocator);
+                call_kept.clearRetainingCapacity();
                 const params = store.getLocalSpan(store.getProcSpecImmediate(proc_id).args);
                 for (0..call_args.len) |index| {
                     if (index < arg_count and !self.live.isSet(@backingInt(GuardedList.at(params, index)))) continue;
@@ -397,6 +400,170 @@ const Deleted = struct {
         return current;
     }
 };
+
+const TestProgram = struct {
+    store: LirStore,
+
+    fn init() TestProgram {
+        return .{ .store = LirStore.init(std.testing.allocator) };
+    }
+
+    fn deinit(self: *TestProgram) void {
+        self.store.deinit();
+    }
+
+    fn local(self: *TestProgram) Allocator.Error!LocalId {
+        return self.store.addLocal(.{ .layout_idx = .u64 });
+    }
+
+    fn proc(self: *TestProgram, args: []const LocalId, body: CFStmtId) Allocator.Error!LirProcSpecId {
+        return self.store.addProcSpec(.{
+            .name = self.store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(@intCast(self.store.procSpecCount())),
+            .args = try self.store.addLocalSpan(args),
+            .body = .some(body),
+            .ret_layout = .u64,
+        }, .none);
+    }
+
+    fn run(self: *TestProgram, entered_procs: []const LirProcSpecId) Allocator.Error!void {
+        var entered = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(std.testing.allocator, self.store.procSpecCount());
+        defer entered.deinit(std.testing.allocator);
+        for (entered_procs) |entered_proc| entered.set(@backingInt(entered_proc));
+        try PruneProcParams.run(std.testing.allocator, &self.store, &entered, null);
+    }
+
+    fn expectArgs(self: *TestProgram, span: LIR.LocalSpan, expected: []const LocalId) !void {
+        const actual = self.store.getLocalSpan(span);
+        try std.testing.expectEqual(expected.len, actual.len);
+        for (expected, 0..) |expected_local, index| try std.testing.expectEqual(expected_local, GuardedList.at(actual, index));
+    }
+};
+
+const PruneProcParams = @This();
+
+test "an unread parameter leaves its procedure and every call, with the alias that fed it" {
+    var program = TestProgram.init();
+    defer program.deinit();
+    const store = &program.store;
+
+    const unread = try program.local();
+    const read = try program.local();
+    const callee_ret = try store.addCFStmt(.{ .ret = .{ .value = read } }, .test_fixture);
+    const callee = try program.proc(&.{ unread, read }, callee_ret);
+
+    const x = try program.local();
+    const y = try program.local();
+    const alias = try program.local();
+    const result = try program.local();
+    const caller_ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    const call = try store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = callee,
+        .args = try store.addLocalSpan(&.{ alias, y }),
+        .next = caller_ret,
+    } }, .test_fixture);
+    const alias_def = try store.addCFStmt(.{ .assign_ref = .{ .target = alias, .op = .local(x), .next = call } }, .test_fixture);
+    const caller = try program.proc(&.{ x, y }, alias_def);
+
+    try program.run(&.{caller});
+
+    try program.expectArgs(store.getProcSpecImmediate(callee).args, &.{read});
+    try program.expectArgs(store.getCFStmt(call).assign_call.args, &.{y});
+    try program.expectArgs(store.getProcSpecImmediate(caller).args, &.{ x, y });
+    try std.testing.expectEqual(call, store.getProcSpecImmediate(caller).body.get().?);
+}
+
+test "a parameter read only by its own recursive call is unread" {
+    var program = TestProgram.init();
+    defer program.deinit();
+    const store = &program.store;
+
+    const passed_along = try program.local();
+    const kept = try program.local();
+    const inner = try program.local();
+    const recursive_ret = try store.addCFStmt(.{ .ret = .{ .value = kept } }, .test_fixture);
+    const recursive_call = try store.addCFStmt(.{ .assign_call = .{
+        .target = inner,
+        .proc = @fromBackingInt(0),
+        .args = try store.addLocalSpan(&.{ passed_along, kept }),
+        .next = recursive_ret,
+    } }, .test_fixture);
+    const recursive = try program.proc(&.{ passed_along, kept }, recursive_call);
+    try std.testing.expectEqual(@as(u32, 0), @backingInt(recursive));
+
+    const x = try program.local();
+    const result = try program.local();
+    const caller_ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    const call = try store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = recursive,
+        .args = try store.addLocalSpan(&.{ x, x }),
+        .next = caller_ret,
+    } }, .test_fixture);
+    const caller = try program.proc(&.{x}, call);
+
+    try program.run(&.{caller});
+
+    try program.expectArgs(store.getProcSpecImmediate(recursive).args, &.{kept});
+    try program.expectArgs(store.getCFStmt(recursive_call).assign_call.args, &.{kept});
+    try program.expectArgs(store.getCFStmt(call).assign_call.args, &.{x});
+}
+
+test "a procedure something other than a direct call enters keeps its parameters" {
+    var program = TestProgram.init();
+    defer program.deinit();
+    const store = &program.store;
+
+    const unread = try program.local();
+    const read = try program.local();
+    const callee_ret = try store.addCFStmt(.{ .ret = .{ .value = read } }, .test_fixture);
+    const callee = try program.proc(&.{ unread, read }, callee_ret);
+
+    const x = try program.local();
+    const result = try program.local();
+    const caller_ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    const call = try store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = callee,
+        .args = try store.addLocalSpan(&.{ x, x }),
+        .next = caller_ret,
+    } }, .test_fixture);
+    const caller = try program.proc(&.{x}, call);
+
+    try program.run(&.{ caller, callee });
+
+    try program.expectArgs(store.getProcSpecImmediate(callee).args, &.{ unread, read });
+    try program.expectArgs(store.getCFStmt(call).assign_call.args, &.{ x, x });
+}
+
+test "a stable procedure keeps its parameters" {
+    var program = TestProgram.init();
+    defer program.deinit();
+    const store = &program.store;
+
+    const unread = try program.local();
+    const read = try program.local();
+    const callee_ret = try store.addCFStmt(.{ .ret = .{ .value = read } }, .test_fixture);
+    const callee = try program.proc(&.{ unread, read }, callee_ret);
+    store.getProcSpecPtr(callee).stable_signature = true;
+
+    const x = try program.local();
+    const result = try program.local();
+    const caller_ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    const call = try store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = callee,
+        .args = try store.addLocalSpan(&.{ x, x }),
+        .next = caller_ret,
+    } }, .test_fixture);
+    const caller = try program.proc(&.{x}, call);
+
+    try program.run(&.{caller});
+
+    try program.expectArgs(store.getProcSpecImmediate(callee).args, &.{ unread, read });
+    try program.expectArgs(store.getCFStmt(call).assign_call.args, &.{ x, x });
+}
 
 test {
     std.testing.refAllDecls(@This());
