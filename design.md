@@ -30110,6 +30110,29 @@ A container qualifies for dismantling when all of the following hold:
   operand-position whole use: moved into an aggregate or a call, returned,
   or join-carried by `set_local`
 
+A whole use is a borrow of every field at once, with one exception: a
+direct call that lends a concrete struct to a procedure observes only the
+fields that procedure's parameter can observe. Once a call-graph
+component's signatures are final, field-take analysis solves, for each
+borrowed struct parameter of its procedures, the refcounted slots its body
+may observe: the slots each read of it covers, and for each call lending it
+whole, the slots the callee's position observes (the least fixed point over
+calls within the component). Any other use of the parameter, a borrowed
+result lent by it, or a same-component tail call passing it observes every
+slot. The signature publishes the slots a parameter never observes
+(`RcSig.unobserved`). A caller in a later component then solves such a call
+as an observation of only the observed slots and the container's scalar
+bytes, so `bytes = s.bytes.set(i, b)` followed by `advance(s)`, where
+`advance` reads only `s.tick`, takes the list out of the dying record and
+mutates it in place. A position whose owned variant takes a field receives
+the container whole and keeps the ordinary rule, and so does every call
+within the caller's own component. Emission never moves a container that
+has given up a field into an owned parameter: it lends what is left. The
+certifier checks both sides independently: a callee binds each such
+parameter with its unobserved slots already taken, so any read of one
+fails, and a caller may lend a partly dismantled container only to a
+position whose unobserved slots cover every slot it gave up.
+
 A container's take domain is its ownership slots, not its top-level fields.
 A struct holding refcounted data numbers its fields by field index, and a
 field that is itself a struct holding refcounted data expands in place into

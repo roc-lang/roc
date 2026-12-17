@@ -106,6 +106,29 @@ pub const RetConditionSpan = extern struct {
     }
 };
 
+/// The refcounted ownership slots of one borrowed parameter that its
+/// procedure never observes: no read, call, or other use in the body can
+/// reach the stored unit of any of them. Slots are numbered in the
+/// parameter's committed struct layout (`layout.Store.ownershipSlotCount`).
+/// A caller may therefore move those units out of its argument before the
+/// call and still lend the argument at that position.
+pub const UnobservedSlots = struct {
+    position: u8,
+    slots: u64,
+};
+
+/// Span of one proc's `UnobservedSlots` rows in `SigTable.unobserved`,
+/// sorted by position, one row per borrowed position with at least one
+/// unobserved slot. A proc's span lives beside its signature
+/// (`SigTable.unobserved_spans`), and every ownership variant of a proc
+/// shares its source's span, since the variant's body is the source's.
+pub const UnobservedSpan = extern struct {
+    start: u32 = 0,
+    len: u32 = 0,
+
+    pub const empty: UnobservedSpan = .{};
+};
+
 /// Solved ownership signature of one proc.
 ///
 /// Argument positions are indexed by position in the proc's `args` span.
@@ -175,6 +198,12 @@ pub const SigTable = struct {
     sigs: []const RcSig = &.{},
     outcomes: []const Outcome = &.{},
     ret_conditions: []const RetCondition = &.{},
+    /// Flat rows referenced by `unobserved_spans`.
+    unobserved: []const UnobservedSlots = &.{},
+    /// Per proc, the slots of its borrowed parameters it never observes.
+    /// Procs past its end, and positions without a row, observe every
+    /// slot. ABI-pinned procs claim none.
+    unobserved_spans: []const UnobservedSpan = &.{},
 
     pub const all_owned: SigTable = .{};
 
@@ -200,6 +229,23 @@ pub const SigTable = struct {
             base.invariant("ARC signature return-condition span exceeded its table", .{});
         }
         return self.ret_conditions[start..][0..len];
+    }
+
+    /// The slots of borrowed argument `position` that `proc` never
+    /// observes, zero when it may observe every one.
+    pub fn unobservedSlots(self: SigTable, proc: LIR.LirProcSpecId, position: usize) u64 {
+        const idx = @backingInt(proc);
+        if (idx >= self.unobserved_spans.len) return 0;
+        const span = self.unobserved_spans[idx];
+        const start: usize = @intCast(span.start);
+        const len: usize = @intCast(span.len);
+        if (start > self.unobserved.len or len > self.unobserved.len - start) {
+            base.invariant("ARC signature unobserved-slot span exceeded its table", .{});
+        }
+        for (self.unobserved[start..][0..len]) |row| {
+            if (row.position == position) return row.slots;
+        }
+        return 0;
     }
 };
 

@@ -1961,6 +1961,160 @@ fn namesContainer(analysis: *const Analysis, local: LIR.LocalId, view: bool, ope
     };
 }
 
+/// The refcounted ownership slots of a concrete struct local, as a mask, or
+/// null when the local is no struct with at most 64 ownership slots.
+fn structRcSlotMask(
+    gpa: Allocator,
+    store: *const LirStore,
+    layouts: *const layout_mod.Store,
+    local: LIR.LocalId,
+    scratch: *std.ArrayList(layout_mod.Store.RcSlot),
+) Error!?u64 {
+    const layout_idx = store.getLocal(local).layout_idx;
+    if (layouts.getLayout(layout_idx).tag != .struct_) return null;
+    if (layouts.ownershipSlotCount(layout_idx) > 64) return null;
+    scratch.clearRetainingCapacity();
+    try layouts.appendRcSlots(gpa, layout_idx, 0, scratch);
+    var mask: u64 = 0;
+    for (scratch.items) |slot| mask |= @as(u64, 1) << @intCast(slot.slot);
+    return mask;
+}
+
+/// The slots of `range` as a mask; `range` lies within the first 64 slots.
+fn slotRangeMask(range: SlotRange) u64 {
+    if (range.count == 0) return 0;
+    if (range.count >= 64) return ~@as(u64, 0);
+    return ((@as(u64, 1) << @intCast(range.count)) - 1) << @intCast(range.first);
+}
+
+/// What the bodies of borrowed struct parameters observe of their
+/// arguments: for each `(proc, position)` key (`proc * tracked_param_count +
+/// position`) whose parameter lends a concrete struct of at most 64 slots,
+/// its refcounted slots and those some use in the body may reach. A read
+/// observes the slots it reads, a lending call observes what its callee's
+/// position observes, and every other use of the parameter observes all of
+/// them. Positions without an entry observe every slot. A caller may move
+/// out of its argument, before the call, any slot the callee's position
+/// does not observe.
+const ParamObservations = struct {
+    const Entry = struct { full: u64, observed: u64 };
+
+    entries: std.AutoHashMapUnmanaged(u32, Entry) = .empty,
+
+    fn key(proc: u32, position: usize) u32 {
+        return proc * arc_sig.tracked_param_count + @as(u32, @intCast(position));
+    }
+
+    fn deinit(self: *ParamObservations, gpa: Allocator) void {
+        self.entries.deinit(gpa);
+    }
+
+    /// The slots callee position `position` observes of an argument whose
+    /// refcounted slots are `full`.
+    fn ofCallee(self: *const ParamObservations, callee: LIR.LirProcSpecId, position: usize, full: u64) u64 {
+        if (position >= arc_sig.tracked_param_count) return full;
+        const entry = self.entries.get(key(@backingInt(callee), position)) orelse return full;
+        return entry.observed & full;
+    }
+
+    /// The direct call at `stmt` when it lends `container` at every
+    /// position that names it, to a callee whose body is here.
+    fn lendingCall(
+        store: *const LirStore,
+        solution: *const arc_solve.Solution,
+        analysis: *const Analysis,
+        container: LIR.LocalId,
+        stmt: LIR.CFStmtId,
+    ) ?@FieldType(LIR.CFStmt, "assign_call") {
+        const call = switch (store.getCFStmtImmediate(stmt).*) {
+            .assign_call => |call| call,
+            else => return null,
+        };
+        if (call.target == container or solution.isPinnedProc(call.proc)) return null;
+        const callee_spec = store.getProcSpecImmediate(call.proc);
+        if (callee_spec.arcBody() == null) return null;
+        const sig = solution.sigOf(call.proc);
+        const args = store.getLocalSpan(call.args);
+        const params = store.getLocalSpan(callee_spec.args);
+        var named = false;
+        for (0..GuardedList.borrowLen(args)) |position| {
+            if (!namesContainer(analysis, container, false, GuardedList.at(args, position))) continue;
+            if (position >= arc_sig.tracked_param_count or sig.paramMode(position) != .borrowed) return null;
+            if (store.getLocal(GuardedList.at(params, position)).layout_idx != store.getLocal(container).layout_idx) return null;
+            named = true;
+        }
+        return if (named) call else null;
+    }
+
+    /// The slots a lending call observes of `container`, whose refcounted
+    /// slots are `full`, or null when the statement is no lending call.
+    fn ofLendingCall(
+        self: *const ParamObservations,
+        store: *const LirStore,
+        solution: *const arc_solve.Solution,
+        analysis: *const Analysis,
+        container: LIR.LocalId,
+        full: u64,
+        stmt: LIR.CFStmtId,
+    ) ?u64 {
+        const call = lendingCall(store, solution, analysis, container, stmt) orelse return null;
+        const args = store.getLocalSpan(call.args);
+        var observed: u64 = 0;
+        for (0..GuardedList.borrowLen(args)) |position| {
+            if (namesContainer(analysis, container, false, GuardedList.at(args, position))) observed |= self.ofCallee(call.proc, position, full);
+        }
+        return observed;
+    }
+
+    /// The slots borrowed parameter `param` of `proc` observes apart from
+    /// what it lends to positions of `component`, whose keys go to `lends`.
+    fn ofParam(
+        self: *const ParamObservations,
+        gpa: Allocator,
+        store: *const LirStore,
+        solution: *const arc_solve.Solution,
+        analysis: *const Analysis,
+        component_of_proc: []const u32,
+        component: usize,
+        proc: LIR.LirProcSpecId,
+        param: LIR.LocalId,
+        full: u64,
+        lends: *std.ArrayList(u32),
+    ) Error!u64 {
+        const index = @backingInt(param);
+        switch (analysis.state[index]) {
+            // Classification visits every operand of every statement, so a
+            // parameter it never classified is never used.
+            .unknown => return 0,
+            .candidate => {},
+            .ineligible, .transparent_alias, .view => return full,
+        }
+        const candidate = analysis.candidates.getPtr(index).?;
+        if (candidate.disqualified or candidate.lent_results.items.len != 0) return full;
+        var observed: u64 = 0;
+        for (candidate.reads.items) |read| observed |= slotRangeMask(read.slots);
+        for (candidate.equivalenced_reads.items) |deferred| observed |= slotRangeMask(deferred.read.slots);
+        for (candidate.whole_uses.items) |stmt| {
+            // A same-component tail call may have to hand the callee an
+            // owned unit of the whole parameter.
+            if (solution.tailCallAt(proc, stmt) != null) return full;
+            const call = lendingCall(store, solution, analysis, param, stmt) orelse return full;
+            if (component_of_proc[@backingInt(call.proc)] != component) {
+                observed |= self.ofLendingCall(store, solution, analysis, param, full, stmt).?;
+                continue;
+            }
+            const args = store.getLocalSpan(call.args);
+            for (0..GuardedList.borrowLen(args)) |position| {
+                if (!namesContainer(analysis, param, false, GuardedList.at(args, position))) continue;
+                const callee_key = key(@backingInt(call.proc), position);
+                if (!self.entries.contains(callee_key)) return full;
+                try lends.append(gpa, callee_key);
+            }
+        }
+        return observed & full;
+    }
+};
+
 /// The whole move `stmt_id` makes of the container `local`, if any: a direct
 /// call that receives it under an owned parameter of the callee's solved
 /// signature, when exactly one argument names the container, or an owned
@@ -4361,6 +4515,20 @@ pub fn compute(
     defer benefit_edges.deinit(gpa);
     var benefit_work = std.ArrayList(u32).empty;
     defer benefit_work.deinit(gpa);
+    var param_observations: ParamObservations = .{};
+    defer param_observations.deinit(gpa);
+    var observation_slots = std.ArrayList(layout_mod.Store.RcSlot).empty;
+    defer observation_slots.deinit(gpa);
+    var unobserved_rows = std.ArrayList(arc_sig.UnobservedSlots).empty;
+    defer unobserved_rows.deinit(gpa);
+    var observation_keys = std.ArrayList(u32).empty;
+    defer observation_keys.deinit(gpa);
+    var observation_work = std.ArrayList(u32).empty;
+    defer observation_work.deinit(gpa);
+    var lend_targets = std.ArrayList(u32).empty;
+    defer lend_targets.deinit(gpa);
+    var lend_edges: collections.SortedGroups(u32) = .{};
+    defer lend_edges.deinit(gpa);
 
     var component = component_count;
     while (component > 0) {
@@ -4659,6 +4827,17 @@ pub fn compute(
                     analysis.projected_root[@backingInt(local)] == .none and
                     !solution.isBorrowed(local) and pieces.items.len < 64;
                 const shell_bit: u64 = if ((whole_move_sites.items.len != 0 or death_eligible) and pieces.items.len < 64) @as(u64, 1) << 63 else 0;
+                // The refcounted slots of a concrete struct container whose
+                // whole uses may lend it to a callee that observes only some
+                // of them.
+                const lent_full: ?u64 = if (entry.view or union_root != null or
+                    layouts.getLayout(local_layout_idx).tag != .struct_ or fields.slotCount() > 64)
+                    null
+                else full: {
+                    var full: u64 = 0;
+                    for (rc_slots.items) |slot| full |= @as(u64, 1) << @intCast(slot.slot);
+                    break :full full;
+                };
                 var ret_must: u64 = ~@as(u64, 0);
                 var saw_ret = false;
                 const taken_mask: u64 = attempt: while (true) {
@@ -4734,15 +4913,39 @@ pub fn compute(
                     // A whole use behaves like a borrow of every field at once: no take
                     // may run before it on any path, so the value it moves or observes
                     // is the intact container. A whole use of the union a payload
-                    // view dismantles is a whole use of the view's slots.
+                    // view dismantles is a whole use of the view's slots. A direct
+                    // call lending the container to a procedure of an earlier
+                    // component observes only the slots its callee's position
+                    // observes, and the scalar bytes under the shell bit, so a
+                    // field the callee never reads can leave before the call.
                     const union_whole_uses: []const LIR.CFStmtId = if (union_root) |root_entry| root_entry.whole_uses.items else &.{};
                     for (candidate.whole_uses.items) |stmt| {
+                        const bits: u64 = if (lent_full) |full| lent: {
+                            const call = switch (store.getCFStmtImmediate(stmt).*) {
+                                .assign_call => |call| call,
+                                else => break :lent ~@as(u64, 0),
+                            };
+                            if (component_of_proc[@backingInt(call.proc)] == component) break :lent ~@as(u64, 0);
+                            // A position whose owned variant takes a field
+                            // receives the container whole.
+                            const args = store.getLocalSpan(call.args);
+                            for (0..@min(GuardedList.borrowLen(args), arc_sig.tracked_param_count)) |position| {
+                                if (!namesContainer(&analysis, local, false, GuardedList.at(args, position))) continue;
+                                if ((operand_benefits[@backingInt(call.proc)] & arc_sig.paramBit(position).?) != 0) break :lent ~@as(u64, 0);
+                            }
+                            const observed = param_observations.ofLendingCall(store, solution, &analysis, local, full, stmt) orelse break :lent ~@as(u64, 0);
+                            var piece_bits: u64 = shell_bit;
+                            for (pieces.items, 0..) |piece, piece_index| {
+                                if ((slotRangeMask(piece) & observed) != 0) piece_bits |= @as(u64, 1) << @intCast(piece_index);
+                            }
+                            break :lent piece_bits;
+                        } else ~@as(u64, 0);
                         const slot = try read_kinds.getOrPut(stmt);
                         if (slot.found_existing) {
-                            slot.value_ptr.bit = ~@as(u64, 0);
+                            slot.value_ptr.bit |= bits;
                             slot.value_ptr.consuming = false;
                         } else {
-                            slot.value_ptr.* = .{ .bit = ~@as(u64, 0), .consuming = false };
+                            slot.value_ptr.* = .{ .bit = bits, .consuming = false };
                         }
                     }
                     for (union_whole_uses) |stmt| {
@@ -5524,6 +5727,67 @@ pub fn compute(
                 if ((mask & bit) != 0 and layouts.layoutHoldsHole(store.getLocal(GuardedList.at(params, position)).layout_idx)) mask &= ~bit;
             }
             if (mask != 0) solution.ownParams(proc, mask);
+        }
+
+        // With the component's signatures final, solve what each of its
+        // borrowed struct parameters observes, and publish the slots each
+        // never observes. Callers in later components move those slots out
+        // of their arguments before lending them. A parameter lent to a
+        // position of the component observes what that position observes:
+        // the least fixed point, propagated along exactly those lending
+        // edges.
+        observation_keys.clearRetainingCapacity();
+        for (scc_procs) |proc_index| {
+            const proc_id: LIR.LirProcSpecId = @fromBackingInt(proc_index);
+            if (solution.isPinnedProc(proc_id)) continue;
+            const spec = store.getProcSpecImmediate(proc_id);
+            if (spec.arcBody() == null) continue;
+            const sig = solution.sigOf(proc_id);
+            const params = store.getLocalSpan(spec.args);
+            for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
+                if (sig.paramMode(position) != .borrowed) continue;
+                const param = GuardedList.at(params, position);
+                if (!rc_local[@backingInt(param)]) continue;
+                const full = (try structRcSlotMask(gpa, store, layouts, param, &observation_slots)) orelse continue;
+                const observation_key = ParamObservations.key(proc_index, position);
+                try param_observations.entries.put(gpa, observation_key, .{ .full = full, .observed = 0 });
+                try observation_keys.append(gpa, observation_key);
+            }
+        }
+        lend_edges.clearRetainingCapacity();
+        for (observation_keys.items) |observation_key| {
+            const proc_index = observation_key / arc_sig.tracked_param_count;
+            const position = observation_key % arc_sig.tracked_param_count;
+            const proc_id: LIR.LirProcSpecId = @fromBackingInt(proc_index);
+            const param = GuardedList.at(store.getLocalSpan(store.getProcSpecImmediate(proc_id).args), position);
+            const entry = param_observations.entries.getPtr(observation_key).?;
+            lend_targets.clearRetainingCapacity();
+            entry.observed = try param_observations.ofParam(gpa, store, solution, &analysis, component_of_proc, component, proc_id, param, entry.full, &lend_targets);
+            for (lend_targets.items) |target| try lend_edges.add(gpa, target, observation_key);
+        }
+        lend_edges.finish();
+        observation_work.clearRetainingCapacity();
+        try observation_work.appendSlice(gpa, observation_keys.items);
+        while (observation_work.pop()) |callee_key| {
+            const observed = param_observations.entries.get(callee_key).?.observed;
+            for (lend_edges.group(callee_key)) |edge| {
+                const lender = param_observations.entries.getPtr(edge.item).?;
+                const grown = lender.observed | (observed & lender.full);
+                if (grown == lender.observed) continue;
+                lender.observed = grown;
+                try observation_work.append(gpa, edge.item);
+            }
+        }
+        for (scc_procs) |proc_index| {
+            const proc_id: LIR.LirProcSpecId = @fromBackingInt(proc_index);
+            const params = store.getLocalSpan(store.getProcSpecImmediate(proc_id).args);
+            unobserved_rows.clearRetainingCapacity();
+            for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
+                const entry = param_observations.entries.get(ParamObservations.key(proc_index, position)) orelse continue;
+                const unobserved = entry.full & ~entry.observed;
+                if (unobserved != 0) try unobserved_rows.append(gpa, .{ .position = @intCast(position), .slots = unobserved });
+            }
+            if (unobserved_rows.items.len != 0) try solution.setUnobserved(proc_id, unobserved_rows.items);
         }
     }
     // Materialize only equivalences whose representative holds a committed

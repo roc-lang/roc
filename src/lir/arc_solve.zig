@@ -292,6 +292,11 @@ pub const Solution = struct {
     unique_conds: []arc_sig.ParamMask,
     /// Flat conditional-return rows referenced by `RcSig.ret_conditions`.
     ret_conditions: []arc_sig.RetCondition,
+    /// Flat unobserved-slot rows referenced by `unobserved_spans`, which
+    /// field-take analysis writes once each procedure's signature is final.
+    unobserved: std.ArrayList(arc_sig.UnobservedSlots) = .empty,
+    /// Per proc, its span of `unobserved`; empty until the first is written.
+    unobserved_spans: []arc_sig.UnobservedSpan = &.{},
     /// Bit set => the proc's signature is pinned by ABI (roots, hosted,
     /// erased-callable, bodyless, and address-escaping procs) or for
     /// stability (`LIR.LirProcSpec.stable_signature`). Pinned procs are never
@@ -322,6 +327,8 @@ pub const Solution = struct {
         self.allocator.free(self.sigs);
         self.allocator.free(self.outcomes);
         self.allocator.free(self.ret_conditions);
+        self.unobserved.deinit(self.allocator);
+        self.allocator.free(self.unobserved_spans);
         self.allocator.free(self.proc_statements.starts);
         self.allocator.free(self.proc_statements.items);
         self.allocator.free(self.available_outcome_spans);
@@ -599,6 +606,24 @@ pub const Solution = struct {
         self.sigs[index].read_only_params &= ~mask;
     }
 
+    /// Publishes the slots of `proc`'s borrowed parameters that its body
+    /// never observes, as rows sorted by position. The signature's modes
+    /// must already be final: a row names a borrowed position.
+    pub fn setUnobserved(self: *Solution, proc: LIR.LirProcSpecId, rows: []const arc_sig.UnobservedSlots) Allocator.Error!void {
+        const index = @backingInt(proc);
+        if (index >= self.sigs.len) solveInvariant("ARC published unobserved slots of a procedure without a solved signature");
+        if (builtin.mode == .debug) for (rows) |row| {
+            if (self.sigs[index].paramMode(row.position) != .borrowed or row.slots == 0) solveInvariant("ARC published unobserved slots of a position that does not lend");
+        };
+        if (self.unobserved_spans.len == 0) {
+            self.unobserved_spans = try self.allocator.alloc(arc_sig.UnobservedSpan, self.sigs.len);
+            @memset(self.unobserved_spans, .empty);
+        }
+        const start: u32 = @intCast(self.unobserved.items.len);
+        try self.unobserved.appendSlice(self.allocator, rows);
+        self.unobserved_spans[index] = .{ .start = start, .len = @intCast(rows.len) };
+    }
+
     /// Re-resolves the leader of every member of the groups in `left_groups`
     /// through its lender chain; the groups' anchors keep their own leaders.
     fn reresolveLeftGroups(self: *Solution, allocator: Allocator, left_groups: []const u32) Allocator.Error!void {
@@ -640,7 +665,7 @@ pub const Solution = struct {
     }
 
     pub fn sigTable(self: *const Solution) arc_sig.SigTable {
-        return .{ .sigs = self.sigs, .outcomes = self.outcomes, .ret_conditions = self.ret_conditions };
+        return .{ .sigs = self.sigs, .outcomes = self.outcomes, .ret_conditions = self.ret_conditions, .unobserved = self.unobserved.items, .unobserved_spans = self.unobserved_spans };
     }
 
     pub fn sigOf(self: *const Solution, proc: LIR.LirProcSpecId) arc_sig.RcSig {

@@ -2450,6 +2450,26 @@ const Certifier = struct {
         return value;
     }
 
+    /// Requires an argument lent to a callee that never observes the
+    /// `unobserved` slots of it. Those slots may have left the argument
+    /// already; every other slot must still hold its stored unit, unless an
+    /// intact surplus unit holds them all.
+    fn requireLent(self: *Certifier, state: *const State, local: LIR.LocalId, unobserved: u64) CertifyError!ValueId {
+        if (!self.isRc(local)) return no_value;
+        const value = state.valueOf(local);
+        if (value == no_value) return self.requireLive(state, local);
+        const claims = state.claimsOf(value);
+        if (claims.isEmpty() or state.balanceOf(value) >= 2) return self.requireLive(state, local);
+        const lent: ClaimSet = .{ .low = unobserved };
+        if (!lent.containsAll(claims)) {
+            self.diag.context_local = local;
+            self.diag.context_proc = self.current_proc;
+            return self.fail("lent local {d} to a callee that may observe a field whose stored unit was taken", .{@backingInt(local)});
+        }
+        if (try self.claimsSpendUnit(state, value)) return self.requireAggregateRepresentation(state, local);
+        return self.requireLive(state, local);
+    }
+
     fn isInlineProductRepresentation(self: *const Certifier, local: LIR.LocalId) bool {
         const value = self.store.getLocal(local);
         return self.layouts.getLayout(value.layout_idx).tag == .struct_ or
@@ -5529,6 +5549,19 @@ const Certifier = struct {
                     .borrowed => {
                         const value = try self.newValue(param, &.{}, true);
                         try state.bindValue(param, value);
+                        // Slots the signature says the body never observes
+                        // may already have left the caller's argument, so
+                        // the body sees them as taken: any read of one fails.
+                        const unobserved = self.sigs.unobservedSlots(proc_id, index);
+                        if (unobserved != 0) {
+                            const lent: ClaimSet = .{ .low = unobserved };
+                            const required = try self.requiredClaims(value) orelse
+                                return self.fail("unobserved slots named for parameter {d}, which has no ownership slots", .{index});
+                            if (!required.containsAll(lent)) {
+                                return self.fail("unobserved slots named for parameter {d} exceed its ownership slots", .{index});
+                            }
+                            try state.setClaims(value, lent);
+                        }
                     },
                 }
             }
@@ -6045,7 +6078,7 @@ const Certifier = struct {
                 .assign_call => |assign| {
                     const plan = self.store.stmtRowOrDefault(assign.extra).frame_call;
                     if (plan != .ordinary) try self.checkFrameCall(plan, assign);
-                    try self.applyCall(&state, assign.target, self.sigs.get(assign.proc), assign.args, assign.next);
+                    try self.applyCall(&state, assign.target, assign.proc, self.sigs.get(assign.proc), assign.args, assign.next);
                     cursor = assign.next;
                 },
                 .assign_call_erased => |assign_stmt| {
@@ -6059,7 +6092,7 @@ const Certifier = struct {
                     if (pending_borrow) try self.consumeUnit(&state, closure_value, assign.closure);
                     // A transferring call moves one unit of its closure's
                     // allocation into the callee; any other call borrows it.
-                    try self.applyCall(&state, assign_stmt.target, arc_sig.RcSig.all_owned, assign.args, assign_stmt.next);
+                    try self.applyCall(&state, assign_stmt.target, null, arc_sig.RcSig.all_owned, assign.args, assign_stmt.next);
                     if (assign.reuse_closure) try self.consumeUnit(&state, owner_value, owner);
                     cursor = assign_stmt.next;
                 },
@@ -6891,6 +6924,7 @@ const Certifier = struct {
         self: *Certifier,
         state: *State,
         target: LIR.LocalId,
+        callee: ?LIR.LirProcSpecId,
         callee_sig: arc_sig.RcSig,
         args: LIR.LocalSpan,
         next: LIR.CFStmtId,
@@ -6967,7 +7001,8 @@ const Certifier = struct {
         // Positions past the tracked count are always owned.
         for (0..@min(GuardedList.borrowLen(arg_locals), arg_values_buffer.len)) |index| {
             if (callee_sig.paramMode(index) != .borrowed) continue;
-            arg_values_buffer[index] = try self.requireLive(state, GuardedList.at(arg_locals, index));
+            const unobserved = if (callee) |direct| self.sigs.unobservedSlots(direct, index) else 0;
+            arg_values_buffer[index] = try self.requireLent(state, GuardedList.at(arg_locals, index), unobserved);
         }
 
         var target_value: ValueId = no_value;

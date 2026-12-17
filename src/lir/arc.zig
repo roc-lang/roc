@@ -743,6 +743,7 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
     defer {
         variants.map.deinit();
         variants.sigs.deinit(store.allocator);
+        variants.sources_of.deinit(store.allocator);
         variants.queue.deinit(store.allocator);
     }
     try publishOutcomeVariants(store, &solution, &variants, base_proc_count, options.published_variants_out);
@@ -845,10 +846,23 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
             else
                 variants.sigs.items[proc_index - solution.sigs.len];
         }
+        // A variant's body is its source's, so it observes what its
+        // source observes.
+        const all_unobserved = try store.allocator.alloc(arc_sig.UnobservedSpan, if (solution.unobserved_spans.len == 0) 0 else store.procSpecCount());
+        defer store.allocator.free(all_unobserved);
+        for (all_unobserved, 0..) |*span, proc_index| {
+            const source = if (proc_index < solution.sigs.len)
+                proc_index
+            else
+                @backingInt(variants.sources_of.items[proc_index - solution.sigs.len]);
+            span.* = solution.unobserved_spans[source];
+        }
         try arc_certify.certifyStoreOrPanic(store.allocator, store, layouts, .{
             .sigs = all_sigs,
             .outcomes = solution.outcomes,
             .ret_conditions = solution.ret_conditions,
+            .unobserved = solution.unobserved.items,
+            .unobserved_spans = all_unobserved,
         }, options.roots);
     }
     return .{ .deferred_erased_calls = deferred_erased_calls };
@@ -1976,6 +1990,8 @@ const VariantTable = struct {
     sig_table: arc_sig.SigTable,
     /// Signature per variant, indexed by (variant id - base proc count).
     sigs: std.ArrayList(arc_sig.RcSig),
+    /// Source procedure per variant, indexed like `sigs`.
+    sources_of: std.ArrayList(LIR.LirProcSpecId) = .empty,
     queue: std.ArrayList(QueuedVariant),
     /// Variants inherit only the source's ownership-neutral body and frame,
     /// never temporaries introduced by an earlier base emission.
@@ -1992,6 +2008,7 @@ const VariantTable = struct {
             const variant = try self.addPublishedVariant(store, callee, source_spec, identity, request.demanded);
             entry.value_ptr.* = variant;
             try self.sigs.append(store.allocator, request.demanded);
+            try self.sources_of.append(store.allocator, callee);
             try self.enqueue(store, .{ .variant = variant, .source = callee, .sig = request.demanded });
             return variant;
         }
@@ -2023,6 +2040,7 @@ const VariantTable = struct {
         try store.copyProcDebugInfo(variant, callee);
         entry.value_ptr.* = variant;
         try self.sigs.append(store.allocator, request.demanded);
+        try self.sources_of.append(store.allocator, callee);
         try self.enqueue(store, .{ .variant = variant, .source = callee, .sig = request.demanded });
         return variant;
     }
@@ -7614,7 +7632,11 @@ const Inserter = struct {
                 // would let the callee end it while that position still reads
                 // it, so a shared operand keeps its unit.
                 const shares_other_operand = try self.groupSharesOtherOperand(span, position);
-                const can_transfer = owned.contains(owner) and !used_after_call and !shares_other_operand;
+                // A container that gave up fields its callee never observes
+                // lends what is left; it has no whole unit to hand over.
+                const intact = !owned.contains(owner) or owned.residualMask(owner) == owned.fullResidualMask(owner);
+                if (requires_tail_transfer and !intact) arcInvariant("ARC took a field out of an argument a recursive tail call must own");
+                const can_transfer = owned.contains(owner) and intact and !used_after_call and !shares_other_operand;
                 const return_borrows_param = same_unit and callee_sig.ret_mode == .borrowed and (callee_sig.ret_lenders & bit) != 0;
                 const seed_can_reach_check = if (callee) |direct| self.procParamCanUseUniqueSeed(direct, position) else false;
                 const seeds_unique_param = can_transfer and unique_demand and same_unit and seed_can_reach_check and self.isLocalUniqueHere(local);
