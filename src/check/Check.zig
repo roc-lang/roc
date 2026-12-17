@@ -23463,12 +23463,17 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: Fx, env: *Env) std.m
     // effectful value is rejected instead, and never evaluated at compile time.
     // An erroneous annotation declares no type, so a value annotated with one
     // is unannotated here: its right-hand side is already the runtime error,
-    // and every use of it is erroneous at the use.
+    // and every use of it is erroneous at the use. An annotation-only or
+    // hosted declaration has no right-hand side to evaluate.
     const annotation_erroneous = if (applied_annotation) |annotation_idx| self.cir.store.getAnnotation(annotation_idx).erroneous else false;
-    const value_always_crashes = (applied_annotation == null or annotation_erroneous) and platform_required == null and !def_does_fx.isEffectful() and
+    const has_body = switch (self.cir.store.exprKind(def.expr)) {
+        .e_anno_only, .e_hosted_lambda => false,
+        else => true,
+    };
+    const value_always_crashes = (applied_annotation == null or (annotation_erroneous and has_body)) and platform_required == null and !def_does_fx.isEffectful() and
         self.patternNodeTag(def.pattern) == .pattern_identifier and
         !def_is_function and
-        (annotation_erroneous or try self.exprAlwaysCrashes(def.expr, .erroneous_values_crash));
+        ((annotation_erroneous and has_body) or try self.exprAlwaysCrashes(def.expr, .erroneous_values_crash));
     if (value_always_crashes) {
         try self.recordValuelessTopLevelValue(def);
     } else if (applied_annotation == null and platform_required == null and try self.exprAlwaysCrashes(def.expr, .only_explicit_crashes)) {
@@ -33679,10 +33684,15 @@ const ExprCheckFrame = struct {
                 checker.cir.store.getAnnotation(annotation_idx).erroneous
             else
                 false;
-            // An annotation-only declaration names no value, whatever its
-            // annotation says, so it has no executable value to retire: every
-            // reference to it is already erroneous at the reference.
-            const names_value = checker.cir.store.exprKind(self.expr_idx) != .e_anno_only;
+            // An annotation-only or hosted declaration has no body, whatever
+            // its annotation says, so it has no executable value to retire:
+            // every reference to one with an erroneous annotation is already
+            // erroneous at the reference, and a hosted declaration stays the
+            // declaration the platform's hosted section maps.
+            const names_value = switch (checker.cir.store.exprKind(self.expr_idx)) {
+                .e_anno_only, .e_hosted_lambda => false,
+                else => true,
+            };
             if (names_value and (!annotation_result.isEstablished() or annotation_erroneous)) {
                 // Suppression by an erroneous annotation does not establish
                 // the relation either; its executable value must be retired.
