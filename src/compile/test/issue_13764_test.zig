@@ -12,6 +12,9 @@ const roc_target = @import("roc_target");
 const compile_build = @import("../compile_build.zig");
 const BuildEnv = compile_build.BuildEnv;
 
+const CheckError = std.mem.Allocator.Error || compile_build.InitError || compile_build.BuildRootError ||
+    std.Io.Dir.WriteFileError || std.Io.Dir.RealPathFileAllocError || error{ TestUnexpectedResult, TestExpectedEqual };
+
 test "issue 13764: a nominal's row argument repeating a backing head tag at another arity is a conflicting tag" {
     try expectErrors(
         \\module [f]
@@ -55,7 +58,7 @@ test "issue 13764: a nominal's row argument repeating a backing head tag with th
 /// Check a single module on its own, as `roc check` does, and expect exactly
 /// the error reports titled `expected`, in order; every other report must be a
 /// warning.
-fn expectErrors(source: []const u8, expected: []const []const u8) !void {
+fn expectErrors(source: []const u8, expected: []const []const u8) CheckError!void {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp_dir = std.testing.tmpDir(.{});
