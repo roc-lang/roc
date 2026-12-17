@@ -10269,11 +10269,10 @@ fn emitRequestStore(self: *Self, request: u32, comptime field: []const u8, vt: V
 /// borrowed or taken (`roc_desc_capture_load`); the only low-level operation
 /// with a dynamic target and no element descriptor.
 fn generateDynCaptureLoad(self: *Self, assign: anytype) Allocator.Error!void {
-    const take = switch (assign.op) {
-        .erased_capture_load_borrowed => false,
-        .erased_capture_take => true,
-        else => wasmInvariantFmt("WASM/codegen invariant violated: {s} has a dynamic target", .{@tagName(assign.op)}),
-    };
+    if (assign.op != .erased_capture_load_borrowed and assign.op != .erased_capture_take) {
+        wasmInvariantFmt("WASM/codegen invariant violated: {s} has a dynamic target", .{@tagName(assign.op)});
+    }
+    const take = assign.op == .erased_capture_take;
     const args = self.store.getLocalSpan(assign.args);
     const t = try self.dynTarget(assign.target);
     try self.emitTargetAddress(t);

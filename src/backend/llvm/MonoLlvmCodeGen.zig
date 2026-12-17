@@ -13791,11 +13791,10 @@ pub const MonoLlvmCodeGen = struct {
     /// storage, borrowed or taken (`roc_desc_capture_load`); the only
     /// low-level operation with a dynamic target and no element descriptor.
     fn emitDynCaptureLoad(self: *MonoLlvmCodeGen, target: LocalId, op: lir.LowLevel, args_span: LocalSpan) Error!void {
-        const take = switch (op) {
-            .erased_capture_load_borrowed => false,
-            .erased_capture_take => true,
-            else => llvmInvariantFmt("{s} has a dynamic target", .{@tagName(op)}),
-        };
+        if (op != .erased_capture_load_borrowed and op != .erased_capture_take) {
+            llvmInvariantFmt("{s} has a dynamic target", .{@tagName(op)});
+        }
+        const take = op == .erased_capture_take;
         const args = self.store.getLocalSpan(args_span);
         try self.materializeLocalSpanIfDeferred(args);
         const ptr_ty = try self.ptrType();

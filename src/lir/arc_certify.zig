@@ -7991,7 +7991,7 @@ test "certify rejects a second acquisition from an empty erased shell" {
 
 /// An erased worker that reads its capture pointer twice: a borrowed load
 /// into a local of `first_layout`, then a take of a string record.
-fn certifyCaptureTakeAfterBorrowedLoad(f: *CertifyTest, first_layout: layout_mod.Idx) !void {
+fn certifyCaptureTakeAfterBorrowedLoad(f: *CertifyTest, first_layout: layout_mod.Idx) (Allocator.Error || CertifyError)!void {
     const owner = try f.local(try f.layouts.insertErasedCallable());
     const capture = try f.local(.opaque_ptr);
     const args = try f.store.addLocalSpan(&.{ capture, owner });

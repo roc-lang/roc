@@ -18870,11 +18870,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// low-level operation with a dynamic target and no element
         /// descriptor.
         fn generateDynCaptureLoad(self: *Self, assign: anytype) Allocator.Error!void {
-            const take = switch (assign.op) {
-                .erased_capture_load_borrowed => false,
-                .erased_capture_take => true,
-                else => base.invariant("LIR/codegen invariant violated: {s} has a dynamic target", .{@tagName(assign.op)}),
-            };
+            if (assign.op != .erased_capture_load_borrowed and assign.op != .erased_capture_take) {
+                base.invariant("LIR/codegen invariant violated: {s} has a dynamic target", .{@tagName(assign.op)});
+            }
+            const take = assign.op == .erased_capture_take;
             try self.spillAllVectorLocals();
             const args = self.store.getLocalSpan(assign.args);
             const dst = try self.dynTarget(assign.target);

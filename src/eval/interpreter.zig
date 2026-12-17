@@ -8605,13 +8605,12 @@ pub const Interpreter = struct {
             return self.invariantFailedError("LIR/interpreter invariant violated: dynamic capture load of a null capture pointer", .{});
         }
         const capture: [*]u8 = @ptrFromInt(capture_word);
-        switch (assign.op) {
-            .erased_capture_load_borrowed => {},
-            .erased_capture_take => {
-                const owner = self.readBoxedDataPointer(try self.getLocalChecked(frame, GuardedList.at(args, 1)));
-                if (!self.takeUniqueCapture(owner)) boxy.walk.captureIncref(capture, 1, &self.roc_ops);
-            },
-            else => return self.invariantFailedError("LIR/interpreter invariant violated: dynamic capture load with {s}", .{@tagName(assign.op)}),
+        if (assign.op != .erased_capture_load_borrowed and assign.op != .erased_capture_take) {
+            return self.invariantFailedError("LIR/interpreter invariant violated: dynamic capture load with {s}", .{@tagName(assign.op)});
+        }
+        if (assign.op == .erased_capture_take) {
+            const owner = self.readBoxedDataPointer(try self.getLocalChecked(frame, GuardedList.at(args, 1)));
+            if (!self.takeUniqueCapture(owner)) boxy.walk.captureIncref(capture, 1, &self.roc_ops);
         }
         try self.writeDynLocal(frame, assign.target, capture);
     }
