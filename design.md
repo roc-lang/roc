@@ -5001,7 +5001,8 @@ part that still does not fit breaks the same way, one indentation step
 deeper, so the pieces show the expression's structure. A chain's first step
 stays with its receiver when the two fit. Text with no break is one piece
 however wide it is. Source that never ran and spans several pieces is marked
-under each of them.
+under each of them, except under a line that holds only closing delimiters.
+A comma between the parameters of a lambda is not a break.
 
 A blank line follows the values of a line or piece that has more of the
 statement below it.

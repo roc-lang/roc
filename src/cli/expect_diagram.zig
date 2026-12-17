@@ -311,8 +311,8 @@ pub fn plan(
 }
 
 /// Mark `source[start..end]` as not evaluated: one item per source line it
-/// covers, without a block's braces or a line's surrounding whitespace. The
-/// first item carries `label`.
+/// covers, without a block's braces, a line's surrounding whitespace, or a
+/// line of only closing delimiters. The first item carries `label`.
 fn appendUnreached(
     allocator: Allocator,
     items: *std.ArrayList(Item),
@@ -335,7 +335,9 @@ fn appendUnreached(
         var piece_end = line_end;
         while (piece_start < piece_end and std.ascii.isWhitespace(source[piece_start])) piece_start += 1;
         while (piece_end > piece_start and std.ascii.isWhitespace(source[piece_end - 1])) piece_end -= 1;
-        if (piece_start < piece_end) {
+        // A line holding only closing delimiters has no source of its own.
+        const only_closers = std.mem.findNone(u8, source[piece_start..piece_end], "})] \t") == null;
+        if (piece_start < piece_end and !only_closers) {
             const text = try allocator.dupe(u8, if (labeled) "" else label);
             errdefer allocator.free(text);
             try items.append(allocator, .{
@@ -718,11 +720,20 @@ fn findBreaks(allocator: Allocator, text: []const u8) Allocator.Error![]Break {
     var depth: u32 = 0;
     var after_comma = false;
     var previous: ?tokenize.Token.Tag = null;
+    // Between the bars of a lambda's parameters, which stay on one line.
+    var in_params = false;
+    var previous_end: usize = 0;
     for (tags, 0..) |tag, token_index| {
-        const offset: usize = @min(tokenizer.output.resolve(token_index).start.offset, text.len);
+        const region = tokenizer.output.resolve(token_index);
+        const offset: usize = @min(region.start.offset, text.len);
+        // A bar that opens no parameters, like a pattern alternative's,
+        // affects only its own line.
+        if (std.mem.findScalar(u8, text[@min(previous_end, offset)..offset], '\n') != null) in_params = false;
+        previous_end = @min(region.end.offset, text.len);
+        if (tag == .OpBar) in_params = !in_params;
         const token = tokenBreak(tag);
         if (token.depth == .closes) depth -|= 1;
-        if (after_comma) {
+        if (after_comma and !in_params) {
             try breaks.append(allocator, .{ .offset = offset, .rank = depth * BreakClass.count + @intFromEnum(BreakClass.comma) });
         } else if (token.class) |class| {
             // The name after a module's dot stays with the module.
@@ -1006,7 +1017,7 @@ pub fn render(
             }
 
             // Values are set off from the source that follows them.
-            if (!is_last_piece or line_end != shown.len) try writer.endLine();
+            if (row_count != 0 and (!is_last_piece or line_end != shown.len)) try writer.endLine();
         }
 
         if (line_end == shown.len) break;
@@ -1176,6 +1187,24 @@ test "render breaks a line too long for the output at its loosest breaks" {
         \\    == size(nums, 1) + 2
         \\    |  |             |
         \\    |  1             3
+        \\    False
+    );
+}
+
+test "render keeps a lambda's parameters together" {
+    const source = "expect items.walk(0, |total, item| total + item) == 10";
+    try expectRendered(source, 0, 30, &.{
+        .{ .offset = 13, .span_end = 13, .kind = .value, .text = "6" },
+        .{ .offset = 49, .span_end = 49, .kind = .value, .text = "False" },
+    },
+        \\expect items
+        \\        .walk(0, |total, item| total
+        \\         |
+        \\         6
+        \\
+        \\            + item)
+        \\    == 10
+        \\    |
         \\    False
     );
 }

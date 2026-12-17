@@ -584,7 +584,7 @@ local_value_processing_ptrns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, voi
 local_binding_roots: std.ArrayListUnmanaged(LocalBindingRoot) = .empty,
 
 /// Every capture slot declaration of a diagrammed `expect`
-/// (`ModuleEnv.statementIsExpectSlotDecl`), in solve order. A slot binds no
+/// (`ModuleEnv.expectSlotDeclUnit`), in solve order. A slot binds no
 /// source name, so it is no binding root: a cycle in a captured value's type
 /// is reported at the source that makes it. A slot whose solved type is
 /// erroneous is retired by `retireErroneousExpectCaptures`.

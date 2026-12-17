@@ -63,4 +63,7 @@ expect {
 	found == 9
 }
 
+# A `?` is marked even when the expect captures no value.
+expect Err(NotFound)?
+
 expect count == 2

@@ -4915,7 +4915,7 @@ fn addExpectCaptureReport(
 
 /// Complete a diagrammed `expect`: declare its slots ahead of the body, and
 /// fail with the capture report when the body is `False`. An expect that
-/// captured nothing keeps its body as written.
+/// captured nothing and reports nothing keeps its body as written.
 ///
 /// ```roc
 /// {
@@ -4925,7 +4925,9 @@ fn addExpectCaptureReport(
 /// }
 /// ```
 fn finishExpectCaptureRoot(self: *Self, capture: *ExpectCapture, body: Expr.Idx, statement_region: Region) std.mem.Allocator.Error!Expr.Idx {
-    if (capture.slots.items.len == 0) return body;
+    // A `?` in the final expression reports to the diagram even when no
+    // value was captured.
+    if (capture.records.items.len == 0) return body;
     const body_region = self.env.store.getExprRegion(body);
 
     // The report fails at the whole statement, a region no `?` inside the
