@@ -59,7 +59,12 @@ test "issue 13688: unannotated required value calling a function from a polymorp
     }
 }
 
-fn expectRequiredValueAppLowers(app: []const u8, platform: []const u8, view_module: ?[]const u8) !void {
+const RequiredValueAppError = harness.LowerToLirHarnessError ||
+    std.Io.Dir.CreateDirPathError ||
+    std.Io.Dir.WriteFileError ||
+    std.Io.Dir.RealPathFileAllocError;
+
+fn expectRequiredValueAppLowers(app: []const u8, platform: []const u8, view_module: ?[]const u8) RequiredValueAppError!void {
     const gpa = std.testing.allocator;
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
