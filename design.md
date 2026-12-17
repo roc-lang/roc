@@ -35474,13 +35474,19 @@ the `provides` symbols, places the reached images after the host at
 addresses that are a function of their content digests (in an ELF link,
 each run of an image's consecutive reached atoms keeps its bytes together
 and the alignment its image offsets had), resolves imports
-(app region first, then host), fills the output through a shared mapping on
-the compilation's worker threads, writes the provide windows, program
+(app region first, then host), fills the output on the compilation's worker
+threads, writes the provide windows, program
 headers, build id (a hash of the host's and the images' content digests),
 symbol table, debug fragments and section headers, and gives the file its
 name. A fixup writes into the referring site, never into the referent, and
 every region an image owns is disjoint from every other image's, so the
-workers never write the same bytes. Output bytes are a function of the host's
+workers never write the same bytes. The workers write into a shared mapping
+of the file, except on Windows and on a Linux filesystem that cannot
+allocate the file's blocks ahead of time: there they write into a buffer
+holding the bytes written so far, and the finished buffer goes to the file
+in one sequential write. Windows writes a file filled through a mapped view
+back to disk several times more slowly than one written in one pass, and
+starting the program waits for that write-back. Output bytes are a function of the host's
 content, the images' content and nothing else: not of cache state, worker
 count, checkout path or the compiler's build mode.
 

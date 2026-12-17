@@ -343,7 +343,9 @@ const win32 = struct {
     const FILE_ATTRIBUTE_NORMAL: DWORD = 0x80;
     const PAGE_READONLY: DWORD = 0x02;
     const PAGE_READWRITE: DWORD = 0x04;
-    const FILE_MAP_WRITE: DWORD = 0x02;
+    const MEM_COMMIT: DWORD = 0x1000;
+    const MEM_RESERVE: DWORD = 0x2000;
+    const MEM_RELEASE: DWORD = 0x8000;
     const FILE_MAP_READ: DWORD = 0x04;
     const FILE_BEGIN: DWORD = 0;
     const MOVEFILE_REPLACE_EXISTING: DWORD = 0x1;
@@ -365,7 +367,9 @@ const win32 = struct {
     extern "kernel32" fn CreateFileMappingW(file: HANDLE, attributes: ?*anyopaque, protect: DWORD, size_high: DWORD, size_low: DWORD, name: ?[*:0]const u16) callconv(.winapi) ?HANDLE;
     extern "kernel32" fn MapViewOfFile(mapping: HANDLE, access: DWORD, offset_high: DWORD, offset_low: DWORD, size: usize) callconv(.winapi) ?[*]u8;
     extern "kernel32" fn UnmapViewOfFile(address: *const anyopaque) callconv(.winapi) BOOL;
-    extern "kernel32" fn FlushViewOfFile(address: *const anyopaque, size: usize) callconv(.winapi) BOOL;
+    extern "kernel32" fn ReadFile(file: HANDLE, buffer: [*]u8, count: DWORD, read: ?*DWORD, overlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
+    extern "kernel32" fn VirtualAlloc(address: ?*anyopaque, size: usize, allocation: DWORD, protect: DWORD) callconv(.winapi) ?[*]u8;
+    extern "kernel32" fn VirtualFree(address: *anyopaque, size: usize, free_type: DWORD) callconv(.winapi) BOOL;
     extern "kernel32" fn GetLastError() callconv(.winapi) DWORD;
     extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) DWORD;
     extern "kernel32" fn Sleep(milliseconds: DWORD) callconv(.winapi) void;
@@ -400,6 +404,12 @@ const WindowsRetry = struct {
 /// drivers (Defender, EDR agents) can transiently hold a just-created file
 /// open and deny access to it, so creating and renaming retry with a
 /// backoff.
+///
+/// `map` gives out a buffer rather than a view of the file, and `finish`
+/// writes it in one sequential write. Windows writes a file back to disk
+/// several times more slowly when it was filled through a mapped view in
+/// parallel than when it was written in one pass, and starting the program
+/// waits for that write-back.
 pub const WindowsOutputFile = struct {
     handle: ?win32.HANDLE,
     /// The destination path.
@@ -407,8 +417,8 @@ pub const WindowsOutputFile = struct {
     dest_w: [:0]const u16,
     /// The temporary name the file has before the rename.
     temp_w: [:0]const u16,
-    mapping: ?win32.HANDLE = null,
-    size: u64 = 0,
+    /// How far from the start `copyHost` and `writeStart` have written.
+    written: u64 = 0,
 
     pub const Error = OutputError;
 
@@ -458,37 +468,43 @@ pub const WindowsOutputFile = struct {
             if (count == 0) return error.Unexpected;
             written += count;
         }
-        self.size = @max(self.size, at + bytes.len);
+        self.written = @max(self.written, at + bytes.len);
     }
 
+    /// Set the output's size, so a disk without room for it fails here.
     pub fn resize(self: *WindowsOutputFile, size: u64) Error!void {
         if (win32.SetFilePointerEx(self.handle.?, @intCast(size), null, win32.FILE_BEGIN) == 0) return win32.failure(win32.GetLastError());
         if (win32.SetEndOfFile(self.handle.?) == 0) return win32.failure(win32.GetLastError());
-        self.size = size;
     }
 
+    /// A buffer of the output's first `size` bytes: the bytes written so
+    /// far, then zeros.
     pub fn map(self: *WindowsOutputFile, size: u64) Error![]u8 {
-        const mapping = win32.CreateFileMappingW(self.handle.?, null, win32.PAGE_READWRITE, @truncate(size >> 32), @truncate(size), null) orelse return win32.failure(win32.GetLastError());
-        const view = win32.MapViewOfFile(mapping, win32.FILE_MAP_WRITE, 0, 0, @intCast(size)) orelse {
-            const err = win32.failure(win32.GetLastError());
-            _ = win32.CloseHandle(mapping);
-            return err;
-        };
-        self.mapping = mapping;
-        return view[0..@intCast(size)];
+        // Committed pages read as zero.
+        const start = win32.VirtualAlloc(null, @intCast(size), win32.MEM_COMMIT | win32.MEM_RESERVE, win32.PAGE_READWRITE) orelse return error.OutOfMemory;
+        const bytes = start[0..@intCast(size)];
+        errdefer self.unmap(bytes);
+        var got: usize = 0;
+        while (got < self.written) {
+            var overlapped: win32.OVERLAPPED = .{ .offset = @truncate(got), .offset_high = @truncate(@as(u64, got) >> 32) };
+            var count: win32.DWORD = 0;
+            const chunk: win32.DWORD = @intCast(@min(self.written - got, 1 << 30));
+            if (win32.ReadFile(self.handle.?, start + got, chunk, &count, &overlapped) == 0) return win32.failure(win32.GetLastError());
+            if (count == 0) return error.Unexpected;
+            got += count;
+        }
+        return bytes;
     }
 
-    /// Complete the bytes of a mapping `map` made, which are the file's
-    /// own pages, and release it.
+    /// Write the buffer `map` gave out to the file and release it.
     pub fn finish(self: *WindowsOutputFile, bytes: []u8) Error!void {
-        self.unmap(bytes);
+        defer self.unmap(bytes);
+        try self.writeAt(bytes, 0);
     }
 
-    pub fn unmap(self: *WindowsOutputFile, bytes: []u8) void {
-        _ = win32.FlushViewOfFile(bytes.ptr, bytes.len);
-        _ = win32.UnmapViewOfFile(bytes.ptr);
-        if (self.mapping) |mapping| _ = win32.CloseHandle(mapping);
-        self.mapping = null;
+    /// Release a buffer `map` gave out without completing the output.
+    pub fn unmap(_: *WindowsOutputFile, bytes: []u8) void {
+        _ = win32.VirtualFree(bytes.ptr, 0, win32.MEM_RELEASE);
     }
 
     /// Give the complete output its destination name.
