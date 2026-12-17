@@ -3261,11 +3261,8 @@ test "issue 13609: a valueless top-level value's local functions take the value'
     var hoisted_roots: usize = 0;
     var def_roots: usize = 0;
     for (artifact.compile_time_roots.roots.items()) |root| {
-        switch (root.source) {
-            .hoisted => hoisted_roots += 1,
-            .def => def_roots += 1,
-            else => {},
-        }
+        if (root.source == .hoisted) hoisted_roots += 1;
+        if (root.source == .def) def_roots += 1;
     }
     try std.testing.expect(hoisted_roots >= 2);
     try std.testing.expect(def_roots >= 2);
