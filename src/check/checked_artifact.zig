@@ -13994,6 +13994,10 @@ const TemplateIteratorRefs = struct {
     default_iterator_refs: artifact_serialize.Span = .{},
     default_scheme_uses: artifact_serialize.Span = .{},
     default_scope_sites: artifact_serialize.Span = .{},
+    /// One entry per defaulted-field expression, in collection order: the
+    /// scheme its omission sites instantiate, and where its refs end within
+    /// `default_plan_refs` and `default_iterator_refs`.
+    default_roots: []DefaultRootRefs = &.{},
 
     fn deinit(self: *TemplateIteratorRefs, allocator: Allocator) void {
         allocator.free(self.spans);
@@ -14007,8 +14011,23 @@ const TemplateIteratorRefs = struct {
         allocator.free(self.scheme_use_scopes);
         allocator.free(self.scope_site_spans);
         allocator.free(self.scope_sites);
+        allocator.free(self.default_roots);
         self.* = .{};
     }
+};
+
+/// One defaulted-field expression's scheme (design.md "Defaulted Fields"):
+/// every construction site that omits the field relates the expression's
+/// checked type to the field's type, so that type's variables (the fresh
+/// copies of the declaration's parameters it mentions) are quantified by the
+/// default, exactly as a template's are by its function type. Its plan refs
+/// end at `plan_end` and its iterator plan refs at `iterator_end`, counted
+/// from the start of the defaults' spans; each begins where the previous
+/// entry's ends.
+const DefaultRootRefs = struct {
+    scheme_root: CheckedTypeId,
+    plan_end: u32,
+    iterator_end: u32,
 };
 
 /// Nested functions that own a callable-derived dispatch scope, keyed by
@@ -14362,10 +14381,18 @@ fn sealCheckedProcedureTemplateRefs(
     var default_iterator_refs: artifact_serialize.Span = .{};
     var default_scheme_uses: artifact_serialize.Span = .{};
     var default_scope_sites: artifact_serialize.Span = .{};
+    const default_roots = try allocator.alloc(DefaultRootRefs, default_exprs.len);
+    errdefer allocator.free(default_roots);
     {
         collector.clear();
-        for (default_exprs) |default| {
+        for (default_exprs, default_roots) |default, *root| {
             try collector.collectExpr(default);
+            root.* = .{
+                .scheme_root = checked_types.rootForSourceVar(module, module.exprType(default)) orelse
+                    checkedArtifactInvariant("a defaulted field expression's type root was not published", .{}),
+                .plan_end = @intCast(collector.dispatch_refs.items.len),
+                .iterator_end = @intCast(collector.iterator_refs.items.len),
+            };
         }
         default_plan_refs = try artifact_serialize.appendSpan(artifact_serialize.Span, static_dispatch.StaticDispatchPlanId, &dispatch_ref_pool, allocator, collector.dispatch_refs.items);
         default_value_refs = try artifact_serialize.appendSpan(artifact_serialize.Span, ResolvedValueRefId, &value_ref_pool, allocator, collector.value_refs.items);
@@ -14414,6 +14441,7 @@ fn sealCheckedProcedureTemplateRefs(
         .default_iterator_refs = default_iterator_refs,
         .default_scheme_uses = default_scheme_uses,
         .default_scope_sites = default_scope_sites,
+        .default_roots = default_roots,
     };
 }
 
@@ -21949,9 +21977,9 @@ const EnclosingIdentityIndex = struct {
 };
 
 /// One scheme context a collected span attributes to a dispatch site: the
-/// enclosing template's checked function root (null for a defaulted-field
-/// expression, which no template quantifies) and the generalized-local scope
-/// that owns the reference.
+/// enclosing scheme's root (a template's checked function root, or a
+/// defaulted-field expression's own type; null for a site in no scheme) and
+/// the generalized-local scope that owns the reference.
 const EnclosingDispatchSite = struct {
     template_root: ?CheckedTypeId,
     scope: DispatchScope,
@@ -22268,16 +22296,26 @@ fn specializeResolvedStaticDispatchPlanCallables(
         );
     }
     // Defaulted-field expressions (design.md "Defaulted Fields") are lowered
-    // standalone at every omitting construction site: no template quantifies
-    // their variables, only a generalized local function inside one.
-    try appendEnclosingDispatchSites(
-        &chains,
-        plans,
-        template_refs,
-        null,
-        template_refs.default_plan_refs,
-        template_refs.default_iterator_refs,
-    );
+    // at every omitting construction site, which relates the expression's
+    // type to the field's: the default's own type is the scheme around its
+    // sites, and a generalized local function inside it adds its scope.
+    var plan_start: u32 = 0;
+    var iterator_start: u32 = 0;
+    for (template_refs.default_roots) |root| {
+        try appendEnclosingDispatchSites(
+            &chains,
+            plans,
+            template_refs,
+            root.scheme_root,
+            .{ .start = template_refs.default_plan_refs.start + plan_start, .len = root.plan_end - plan_start },
+            .{ .start = template_refs.default_iterator_refs.start + iterator_start, .len = root.iterator_end - iterator_start },
+        );
+        plan_start = root.plan_end;
+        iterator_start = root.iterator_end;
+    }
+    if (plan_start != template_refs.default_plan_refs.len or iterator_start != template_refs.default_iterator_refs.len) {
+        checkedArtifactInvariant("defaulted field roots did not cover their collected refs", .{});
+    }
 
     const evidence_closure = try allocator.alloc(DirectEvidenceClosure, plans.evidence_nodes.items().len);
     defer allocator.free(evidence_closure);

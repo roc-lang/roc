@@ -53470,7 +53470,7 @@ const BodyContext = struct {
                 self.instantiation.deinit();
                 self.instantiation = previous_instantiation;
             }
-            return try self.lowerExprAtTypeCell(ExprSite.read(default_expr), field_cell);
+            return try self.lowerDefaultExprAtCell(default_expr, field_cell);
         }
         const declaring_view = self.builder.moduleForIdentityHash(origin_hash) orelse
             Common.invariant("defaulted field's declaring module was not present in the lowering input");
@@ -53504,7 +53504,25 @@ const BodyContext = struct {
             self.in_default_expr = previous_in_default_expr;
             self.restoreBinderEnvironment(saved_binders);
         }
-        return try self.lowerExprAtTypeCell(ExprSite.read(default_expr), field_cell);
+        return try self.lowerDefaultExprAtCell(default_expr, field_cell);
+    }
+
+    /// Lower a default expression as one instantiation of its scheme: its
+    /// checked type is the fresh copy of the field type it was checked at
+    /// (design.md "Defaulted Fields"), so this materialization first gives
+    /// that type the omitting site's field type, exactly as checking unified
+    /// the two. Every type inside the default that mentions a copied
+    /// declaration parameter then denotes the site's argument for it, even
+    /// where a value merely flows into the field, as a call's function-typed
+    /// result does.
+    fn lowerDefaultExprAtCell(
+        self: *BodyContext,
+        default_expr: CIR.Expr.Idx,
+        field_cell: DraftTypeCell,
+    ) Allocator.Error!DraftExprId {
+        const site = ExprSite.read(default_expr);
+        try self.constrainCheckedInterfaceToCell(checkedExpr(self.view, site).ty, field_cell);
+        return try self.lowerExprAtTypeCell(site, field_cell);
     }
 
     /// A default expression is a root outside every procedure template, with
