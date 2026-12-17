@@ -136,6 +136,11 @@ pub const FnIdentity = struct {
     /// has no function template (`Mono.Def.root_identity`). Null when
     /// `source` is present.
     root_identity: ?names.TypeDigest = null,
+    /// Where the function is defined (`Mono.Def.decl_loc`): the lambda it
+    /// was written as, or the expression it evaluates. A procedure lowered
+    /// from this function is located here; `none` for a function with no
+    /// source definition.
+    decl_loc: base.SourceLoc = .none,
 };
 
 /// What a lifted function body contains, recorded by whoever emitted its

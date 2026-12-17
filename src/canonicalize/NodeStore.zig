@@ -3271,7 +3271,10 @@ pub fn replacePatternWithRuntimeError(
 /// Keep the node being replaced in `replaced_source_nodes` and put a runtime
 /// error in its place. Callers retire the node's checked metadata first, so
 /// the kept node carries only source structure. Replacing a node that is
-/// already a runtime error keeps the source node it was replaced from.
+/// already a runtime error keeps the source node it was replaced from. A
+/// runtime error canonicalization wrote with operands is source structure
+/// itself (`isSourceRuntimeErrorWithOperands`), so it is kept like any other
+/// source node.
 fn replaceSourceNodeWithRuntimeError(
     store: *NodeStore,
     node_idx: Node.Idx,
@@ -3279,7 +3282,9 @@ fn replaceSourceNodeWithRuntimeError(
     evaluated: CIR.Expr.Span,
 ) Allocator.Error!void {
     const replaced = store.nodes.get(node_idx);
-    const source_node: collections.OptionalU32 = if (replaced.tag == .malformed)
+    const keeps_own_source = replaced.tag == .malformed and
+        (replaced.getPayload().malformed.source_node != .none or replaced.getPayload().malformed.evaluated_len == 0);
+    const source_node: collections.OptionalU32 = if (keeps_own_source)
         replaced.getPayload().malformed.source_node
     else
         .some(@backingInt(try store.replaced_source_nodes.append(store.gpa, replaced)));
@@ -3329,6 +3334,17 @@ pub fn settleDeferredPatternAsRuntimeError(
         .source_node = source_node,
     } });
     store.nodes.set(node_idx, node);
+}
+
+/// Whether `expr` is a runtime error canonicalization wrote with the operands
+/// it evaluates, such as an access with nothing after its dot, which keeps
+/// its receiver. Checking has not replaced it, so its operands are the ones
+/// written in source.
+pub fn isSourceRuntimeErrorWithOperands(store: *const NodeStore, expr: CIR.Expr.Idx) bool {
+    const node = store.nodes.get(@fromBackingInt(@intCast(@backingInt(expr))));
+    if (node.tag != .malformed) return false;
+    const malformed = node.getPayload().malformed;
+    return malformed.source_node == .none and malformed.evaluated_len != 0;
 }
 
 /// The node at `node_idx` as written in source: the node a runtime error
@@ -5993,9 +6009,22 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
 /// IMPORTANT: You should not use this function directly! Instead, use it's
 /// corresponding function in `ModuleEnv`.
 pub fn addMalformed(store: *NodeStore, diagnostic_idx: CIR.Diagnostic.Idx, region: Region) Allocator.Error!Node.Idx {
+    return store.addMalformedAfter(diagnostic_idx, region, .{ .span = .{ .start = 0, .len = 0 } });
+}
+
+/// Adds a runtime error node that evaluates `evaluated`
+/// (`CIR.Expr.e_runtime_error.evaluated`) before it crashes.
+pub fn addMalformedAfter(
+    store: *NodeStore,
+    diagnostic_idx: CIR.Diagnostic.Idx,
+    region: Region,
+    evaluated: CIR.Expr.Span,
+) Allocator.Error!Node.Idx {
     var malformed_node = Node.init(.malformed);
     malformed_node.setPayload(.{ .malformed = .{
         .diagnostic = @backingInt(diagnostic_idx),
+        .evaluated_start = evaluated.span.start,
+        .evaluated_len = evaluated.span.len,
     } });
     const malformed_nid = try store.nodes.append(store.gpa, malformed_node);
     _ = try store.regions.append(store.gpa, region);
