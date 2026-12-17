@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const protocol = @import("../protocol.zig");
 const semantic_tokens = @import("../semantic_tokens.zig");
 const position = @import("../position.zig");
+const syntax = @import("../syntax.zig");
 
 /// Returns the semantic tokens handler for the LSP.
 pub fn handler(comptime ServerType: type) type {
@@ -35,17 +36,19 @@ pub fn handler(comptime ServerType: type) type {
                 return try ServerType.sendError(self, id, .request_failed, "document not found");
             };
 
-            // Build line info for position conversion
-            const info = try position.LineOffsets.init(self.allocator, doc.text);
-            defer info.deinit();
-
-            const checked_module = try self.syntax_checker.getCheckedModuleForDocument(params.textDocument.uri, doc.text);
+            const checked_module = self.syntax_checker.getCheckedModuleForDocument(params.textDocument.uri, doc.text) catch |err| blk: {
+                std.log.err("semantic tokens: checking the document failed: {s}", .{try syntax.queryFailureName(err)});
+                break :blk null;
+            };
             defer if (checked_module) |module| module.deinit();
 
             const tokens = if (checked_module) |module|
-                try semantic_tokens.extractSemanticTokensFromChecked(self.allocator, doc.text, &info, module.module_env)
-            else
-                try semantic_tokens.extractSemanticTokens(self.allocator, doc.text, &info);
+                try semantic_tokens.extractSemanticTokensFromChecked(self.allocator, module.module_env)
+            else blk: {
+                const info = try position.LineOffsets.init(self.allocator, doc.text);
+                defer info.deinit();
+                break :blk try semantic_tokens.extractSemanticTokens(self.allocator, doc.text, &info);
+            };
             defer self.allocator.free(tokens);
 
             // Delta-encode the tokens

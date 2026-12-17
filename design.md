@@ -195,6 +195,18 @@ delay added when input is quiet. A request that needs checked types runs its
 document's scheduled check first, since it answers from that build. Shutdown
 drops scheduled checks; the end of client input runs them.
 
+Every request that reads checked data (completion, hover, go-to-definition,
+references, rename, semantic tokens, document symbols) answers from one build:
+the build of the document's current text, whether or not that build reported
+errors. The server retains that one build and no other, so no answer mixes
+types from an earlier text with offsets from the current one. A request about
+a document whose text the retained build does not match builds that text
+first. Completion after a value's dot reads the receiver's checked type from
+the node at the cursor (`cir_queries.findAccessReceiverTypeVar`): the receiver
+operand of an unfinished access, or the receiver of a field access, method
+call or tuple access whose name is partly typed. A receiver whose type is an
+error offers no fields or methods.
+
 A message that makes the check in progress stale (an edit to, reopening of, or
 closing of the checked document, or shutdown or exit) sets the build's cancel
 request. `BuildEnv.cancel_request` is read between coordinator tasks, before
@@ -872,6 +884,17 @@ procedure's location (`CodeExcerpt.Excerpt.name`), through unit pieces and
 their cache encoding and through composition, to the DWARF subprogram entry
 (`Dwarf.ProcEntry`). The first placement of an identity supplies the name and
 location its code reports, as it supplies the code.
+
+A procedure's source location (`LirStore.procLoc`) is where its function is
+defined: the lambda it was written as, or, for a function that is not a source
+lambda (a compile-time root, a generated helper), the expression it evaluates.
+Monotype records it on each definition (`Mono.Def.decl_loc`) when it lowers
+the lambda, lifting carries it in each function's cold identity
+(`Lifted.FnIdentity.decl_loc`, which SpecConstr clones copy from their
+source), and Boxy locates each worker at its lambda the same way. An inlined function's
+scope (`InlineScope.source_loc`) is the same location. Debug information names
+it as the subprogram's declaration (`DW_AT_decl_line`); the line table locates
+the body's statements at their own lines.
 
 ### Named Type Identity
 
@@ -4244,6 +4267,13 @@ Recovery may use parser-local heuristics because parsing and error reporting are
 the only compiler stages allowed to do so. Recovery must still output explicit
 malformed AST nodes and diagnostics; later stages must not recover missing
 syntax on their own.
+
+An access with nothing after its dot (`value.`, `f(x).`, `Mod.f(x).`) is
+reported where it is parsed and committed as an `incomplete_access` node that
+keeps its receiver, rather than as a malformed node in the receiver's place.
+The receiver is complete syntax, so every later stage sees it: it is
+canonicalized and checked like any other expression, and source tools read its
+checked type.
 
 The expression kernel in `src/canonicalize` turns every AST expression into a
 CIR expression. A malformed AST expression becomes a runtime-error expression
@@ -10095,6 +10125,16 @@ containing such a runtime error therefore depends on everything its
 children, so a root whose operand calls a local procedure that needs its
 declaration context is not kept.
 
+Canonicalization produces the same node for an access with nothing after its
+dot: a runtime error carrying `expr_syntax_error` whose one `evaluated`
+operand is the access's receiver. The checker checks those operands in order
+as discarded values (`resumeRuntimeErrorCheck`), then retires the node and
+records its operand sequence exactly as it does for a call it retires, so the
+sweep truncates the sequence at an erroneous receiver by the rule above. Such
+a node is source structure, so the sweep keeps it as written in
+`replaced_source_nodes` like any other node it replaces, and `getSourceExpr`
+still answers the receiver when the swept sequence ends before it.
+
 A rejected static dispatch retires its owner by the same rule
 (`replaceRejectedOperationWithRuntimeError`). An owner that dispatches on its
 operands' values selects its method only once every operand is evaluated, so
@@ -12201,12 +12241,31 @@ it changes the graph.
 Tag-case fusion inventories join identities once and shares monotonic fresh-ID
 allocation with its branch clones. Candidate-local region and binder inventories
 remain valid only until rewiring; variants are indexed by their explicit
-variant/discriminant pair in first-producer order. Fixed-point discovery still
-revisits surrounding joins after a rewrite, since a rejected ancestor can
-become eligible when a descendant changes. No analysis cache crosses that
-mutation boundary, and each iteration of the fixed point gives its scratch back,
-so scratch is bounded by one procedure-sized analysis rather than growing with
-the number of fusions.
+variant/discriminant pair in first-producer order. Discovery runs in rounds.
+A round walks the procedure once and decides each join it meets; a rewrite
+changes only the rewritten join's statement and what that statement reaches,
+so the walk returns to that statement and continues into its new contents
+rather than starting over. A rewrite can still make a join the round already
+rejected eligible (a rejected ancestor can become eligible when a descendant
+changes), but only a join from which a rewritten statement is reachable. The
+next round therefore decides exactly those joins and the statements created
+since, and rounds end when one rewrites nothing. No candidate analysis crosses
+a mutation boundary, and each rewrite gives its scratch back, so scratch is
+bounded by one procedure-sized analysis rather than growing with the number of
+fusions. The locals the rewrites create join the procedure's `frame_locals`
+once, when it reaches its fixed point.
+
+The procedure-wide facts a rewrite consults are kept exact across rewrites
+rather than recomputed per fusion: every reachable statement's structural
+predecessors (which decide whether an outside statement enters a wrapper) and
+the procedure's read count of every local (which decides the binders a copy
+keeps). A rewrite reports the statements it replaced in place with their old
+contents; the graph adds the new edges first and then removes the old ones,
+and because structural successors form a DAG a statement leaves the procedure
+exactly when its last predecessor does. Each rewrite therefore costs time in
+the statements that enter or leave the procedure, not in its size. The join
+parameter index likewise keeps the set of parameter locals as joins are
+recorded.
 
 Hoisting a tag consumer's enclosing continuation joins requires exclusive
 structural entry from that consumer. If an outside statement also enters a
@@ -12268,6 +12327,16 @@ The rewritten edge keeps its statements except the parameter writes and the
 definitions no remaining statement reads, then jumps to the exit. Any other
 shape is left unchanged; nothing is predicted, and the same edge still selects
 the same arm.
+
+Threading also runs in rounds. A round analyzes the procedure in one walk
+(reads, definitions, joins, structural predecessors, and the jumps to joins
+with parameters) and checks each such jump in turn, giving back each check's
+scratch before the next. A rewrite keeps that analysis exact for the later
+jumps, except that a tag whose other definition the rewrite deleted is not yet
+known to be bound once, which can only reject an edge. Because a rewrite can
+make an edge the round already rejected threadable, rounds repeat until one
+rewrites nothing. The lexical-scope check searches back from the edge through
+structural predecessors and stops at the exit's declaration.
 
 The clone propagates constructor values through ordinary bindings and solves
 loop fixed points over their leaves. As a result, `.none` mode does not rebuild
@@ -31579,9 +31648,12 @@ else branches, against a literal or a value the body never defines,
 continuing while the counter is unequal to, below or above it; every back
 edge steps the counter by one toward that value and nothing else defines
 it, so the remaining iterations are exactly the distance between them. Each
-chain's spare, its limit less its list's length, divided by the appends one
-iteration performs on it, must cover that distance; a counter already past
-its limit wraps the distance to one no spare covers. When every chain
+chain's spare, its limit less its list's length, must first hold the appends
+on paths of a pass that never returns to the head, whether they leave the
+loop or never end, since at most one such pass runs; what remains, divided
+by the appends one returning iteration performs on it, must cover that
+distance. A counter already past its limit wraps the distance to one no
+spare covers. When every chain
 fits, the head enters a copy of the body in which each append site is the
 unchecked append with its limit carried through, and whose back edges
 return to the copy, since consuming one iteration and its appends keeps the
@@ -31599,10 +31671,10 @@ or not the backend can schedule the loop as one block.
 allocating an output list when the input and output item representations are
 interchangeable in one allocation. Fully concrete items require the same
 stride, allocation alignment class, and refcounted-items header shape.
-Dynamic items additionally require the same item descriptor local and
-therefore the same descriptor behavior. Two distinct dynamic types are not
-interchangeable merely because both are dynamic: their descriptors can
-require different payload layouts and RC header shapes. The hidden header in front of a
+Dynamic items require the same three facts of their descriptors, compared
+where the map runs (`TypeDesc.listItemsInterchangeable`). Two distinct dynamic
+types are not interchangeable merely because both are dynamic: their
+descriptors can require different payload layouts and RC header shapes. The hidden header in front of a
 list's data and the alignment handed to the allocator both derive from this
 explicit representation data, so reusing an allocation across incompatible
 descriptors would make item drops or the final free reconstruct the wrong
@@ -31673,14 +31745,19 @@ copies. At direct LIR lowering, where representations and layouts are committed,
 the primitive lowers to a constant 0 whenever the representations are not
 interchangeable (or the optimization is off), so the runtime check never runs
 for a pair it could corrupt. Target-independent LIR carries this eligibility for
-both pointer widths and each backend resolves the bit for its target.
+both pointer widths and each backend resolves the bit for its target. When
+either item type is open in a `.boxy` body, the primitive instead takes both
+item descriptors, the output's and then the input's, and answers 1 only when
+they are interchangeable and the list is uniquely owned and not a slice.
 
 The in-place branch itself is dropped before it reaches LIR whenever the item
 representations are not interchangeable or the optimization is disabled
-(`TargetConfig.list_in_place_map`, on for `--opt=size`/`--opt=speed`, off for
-dev, interpreter, and compile-time evaluation), so ineligible map
-specializations never carry dead in-place machinery and dev builds
-lower exactly the copy path. The fold is one instance of a layout-resolved
+(`TargetConfig.list_in_place_map`), so ineligible map specializations never
+carry dead in-place machinery. Under `.lss` it is on for
+`--opt=size`/`--opt=speed` and off otherwise, since each item type pays for its
+own copy of the loop, so unoptimized builds lower exactly the copy path. Under
+`.boxy` it is always on, compile-time evaluation included: every open call
+shares one body, which keeps both branches. The fold is one instance of a layout-resolved
 match: a `match` whose scrutinee calls a Builtin wrapper of a low-level whose
 answer committed layouts decide (`list_map_can_reuse`, whose decided answer is
 only ever 0, and `list_item_size_at_most`, which the list sort matches on to
@@ -31690,8 +31767,8 @@ compiler operation from producer IR and keep only the arm the decided answer
 selects; neither infers the site from source names or resulting LIR shape. The
 fold uses the same layout decision as the primitive. Different
 fully concrete types may keep the branch when their layouts are
-interchangeable; descriptor-bearing types may keep it only when their
-descriptor representation identity is the same. The debug Lambda Mono
+interchangeable; a `.boxy` body keeps it for open item types, whose
+descriptors decide at run time. The debug Lambda Mono
 materializer runs before layout selection and cannot recompute that decision;
 instead, direct lowering records each statically resolved match site, with
 the answer it assumed, as explicit data and the verifier replays the record, so
