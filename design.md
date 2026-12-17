@@ -27442,35 +27442,38 @@ source is SpecConstr: once it splits a record argument into one parameter per
 field, `bytes = s.bytes.set(i, b)` followed by `advance(s)`, where `advance`
 reads only `s.tick`, passes the old list to a parameter `advance` never reads.
 
-After reachable-procedure compaction and before ARC, in every optimization
-mode, one whole-program normalization removes every procedure parameter that
-nothing reads, together with the argument each call passes at its position. A
-procedure's parameters may change only when this program chooses its
-signature and only direct calls in this program's bodies enter it. Compaction
-reports every procedure something else enters: a root, an exported or
-compile-time procedure, a static initializer, and every procedure a statement,
-const plan, or data value takes the address of. Beyond that, the procedure has
-a body and the Roc ABI, has no hosted or erased-call role, is neither stable
+Right after reachable-procedure compaction and before ARC, one whole-program
+normalization removes every procedure parameter that nothing reads, together
+with the argument each call passes at its position. A procedure's parameters
+may change only when this program chooses its signature and only direct calls
+in this program's bodies enter it. Compaction reports every procedure
+something else enters: a root, an exported or compile-time procedure, a static
+initializer, and every procedure a statement, const plan, or data value takes
+the address of. Beyond that, the procedure has a body and the Roc ABI, has no
+hosted or erased-call role, and is neither stable
 (`LIR.LirProcSpec.stable_signature`), exported, a module worker, external,
-linked, nor a static initializer, and shares no statement with another body.
+linked, nor a static initializer. A dev build fixes every signature
+(`owned_proc_signatures` marks every procedure stable), so there no procedure
+qualifies and the normalization reads no statement.
 
-Liveness is solved over the locals of every body at once. A read makes its
-local live, except a read by a pure definition (as in join-parameter pruning)
-of a local with exactly one definition, which makes it live only once that
-definition's target is live, and a read as an argument of a direct call of a
-procedure whose parameters may change, which makes it live only once the
-parameter at that position is live. A live parameter makes the argument at its
-position live in every call. A parameter something defines in its own body
-(a self-tail-call join that reuses it), or names as an erased-call marker, is
-live, as are reads outside operand positions (a join's retained or
-maybe-uninitialized lists) and arguments past a callee's explicit parameters.
-A parameter read only by its own procedure's recursive calls at the same
-position is therefore not live. Every parameter that is not live is removed,
-and so is each call's argument at its position. Every procedure whose
-signature or calls changed loses the pure definitions whose targets are not
-live, the ones that only fed a removed argument, by routing each one's
-incoming edges to its successor.
-
+Compaction leaves exactly the statements some body reaches, so the
+normalization scans the statement array in order instead of walking bodies,
+and solves liveness over every local at once. A read makes its local live,
+except a read by a pure definition (as in join-parameter pruning) of a local
+with exactly one definition, which makes it live only once that definition's
+target is live, and a read as an argument of a direct call of a procedure
+whose parameters may change, which makes it live only once the parameter at
+that position is live. A live parameter makes the argument at its position
+live in every call. A parameter something defines (a self-tail-call join that
+reuses it), or names as an erased-call marker, is live, as are reads outside
+operand positions (a join's retained or maybe-uninitialized lists) and
+arguments past a callee's explicit parameters. A parameter read only by its
+own procedure's recursive calls at the same position is therefore not live.
+When some parameter is not live, every such parameter is removed, and so is
+each call's argument at its position, and every pure definition whose target
+is not live is deleted by routing its incoming edges to its successor: among
+them the definitions that only fed a removed argument and those that read a
+removed parameter.
 
 ### List.prefetched
 
