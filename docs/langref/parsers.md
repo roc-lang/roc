@@ -101,7 +101,7 @@ parse_user : Str -> Try({ nickname : Try(Str, [Missing]) }, [InvalidJson(Str)])
 parse_user = |json| Json.parse(json)
 
 parse_user("{}") # Ok({ nickname: Err(Missing) })
-parse_user("{\"nickname\": null}") # Err(InvalidJson("Invalid JSON"))
+parse_user("{\"nickname\": null}") # Err(InvalidJson("Expected a string, but found null"))
 ```
 
 Optional and defaulted fields don't accept `null` either. For them too, `null` is a value, and leaving
