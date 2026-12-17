@@ -19946,19 +19946,12 @@ const NestedProcSiteBuilder = struct {
     named_procs: std.AutoHashMapUnmanaged(CIR.Expr.Idx, CIR.Pattern.Idx) = .empty,
     /// Each promoted local procedure's binder, with the procedure whose body
     /// declares it: the procedure's source name begins with that one's.
-    promoted_parents: std.AutoHashMapUnmanaged(CIR.Pattern.Idx, PromotedParent) = .empty,
-    /// Whether the current scan is a hoisted root's entry wrapper's. An
-    /// expression hoisted out of a procedure declares no procedure (checking
-    /// selects none that contains a lambda), so a hoisted root's scan reaches
-    /// only procedures no procedure's or constant's scan reaches, such as a
-    /// top-level destructure's.
+    promoted_parents: std.AutoHashMapUnmanaged(CIR.Pattern.Idx, SourceNameParent) = .empty,
+    /// Whether the current scan is a hoisted root's entry wrapper's. A
+    /// top-level value that always crashes is evaluated by both a constant's
+    /// root and a hoisted root, so both scans reach its expression; a
+    /// top-level destructure's expression only hoisted roots reach.
     hoisted_scan: bool = false,
-
-    const PromotedParent = struct {
-        parent: SourceNameParent,
-        /// Whether a hoisted root's scan reached the declaration.
-        hoisted_scan: bool,
-    };
 
     /// The procedure whose source name a nested procedure's begins with.
     const SourceNameParent = union(enum) {
@@ -20429,21 +20422,22 @@ const NestedProcSiteBuilder = struct {
                 try self.pushPattern(decl.pattern, owner);
                 try self.pushExpr(decl.expr, owner);
             },
-            // The promoted procedure's sites belong to its own template.
+            // The promoted procedure's sites belong to its own template. When
+            // a constant's scan also reaches a hoisted root's declaration, the
+            // procedure or constant that scan reaches it in is its parent.
             .promoted_proc => |promoted| {
-                const entry = try self.promoted_parents.getOrPut(self.allocator, promoted.pattern);
-                if (entry.found_existing and entry.value_ptr.hoisted_scan != self.hoisted_scan) {
-                    checkedArtifactInvariant("a hoisted root's scan and a procedure's or constant's both reached a promoted local procedure's declaration", .{});
-                }
-                entry.value_ptr.* = .{
-                    .parent = if (self.open_sites.getLastOrNull()) |site|
-                        .{ .site = @backingInt(site) }
-                    else switch (owner) {
-                        .template => |template| .{ .template = template.template },
-                        .default_root => |root| .{ .default_root = root },
-                    },
-                    .hoisted_scan = self.hoisted_scan,
+                const parent: SourceNameParent = if (self.open_sites.getLastOrNull()) |site|
+                    .{ .site = @backingInt(site) }
+                else switch (owner) {
+                    .template => |template| .{ .template = template.template },
+                    .default_root => |root| .{ .default_root = root },
                 };
+                if (!self.hoisted_scan) {
+                    try self.promoted_parents.put(self.allocator, promoted.pattern, parent);
+                } else {
+                    const entry = try self.promoted_parents.getOrPut(self.allocator, promoted.pattern);
+                    if (!entry.found_existing) entry.value_ptr.* = parent;
+                }
             },
             .var_ => |var_| {
                 try self.recordNamedProc(var_.pattern, var_.expr);
@@ -20529,8 +20523,8 @@ const NestedProcSiteBuilder = struct {
         var promoted_patterns = std.AutoHashMapUnmanaged(u32, CIR.Pattern.Idx).empty;
         defer promoted_patterns.deinit(self.allocator);
         for (templates.promoted.items()) |entry| try promoted_patterns.put(self.allocator, @backingInt(entry.template.template), entry.pattern);
-        // The entry wrappers of hoisted roots, whose expressions the scan of
-        // the procedure or constant containing them also reaches.
+        // The entry wrappers of hoisted roots, whose expressions a constant's
+        // scan may also reach (`hoisted_scan`).
         var hoisted_templates = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, template_items.len);
         defer hoisted_templates.deinit(self.allocator);
         for (template_items, 0..) |template, index| {
@@ -20635,20 +20629,18 @@ const NestedProcSiteBuilder = struct {
             }
         }
 
-        // A hoisted root's scan reaches only procedures no procedure's or
-        // constant's scan reaches (`hoisted_scan`).
-        if (builtin.mode == .debug and hoisted_templates.count() != 0) {
-            var procedure_exprs = std.AutoHashMapUnmanaged(CIR.Expr.Idx, void).empty;
-            defer procedure_exprs.deinit(self.allocator);
-            for (sites) |site| {
-                if (!site_in_hoisted_scan(site, &hoisted_templates)) try procedure_exprs.put(self.allocator, site.checked_expr.get().?, {});
-            }
-            for (sites) |site| {
-                if (site_in_hoisted_scan(site, &hoisted_templates) and procedure_exprs.contains(site.checked_expr.get().?)) {
-                    checkedArtifactInvariant("a hoisted root's scan and a procedure's or constant's both reached a nested procedure", .{});
-                }
-            }
-        }
+        // A procedure a hoisted root's scan reaches, when a constant's scan
+        // reaches it too (`hoisted_scan`), takes the name that scan gives it.
+        var name_by_expr = std.AutoHashMapUnmanaged(CIR.Expr.Idx, canonical.ExportNameId).empty;
+        defer name_by_expr.deinit(self.allocator);
+        if (hoisted_templates.count() != 0) for (sites, site_names) |site, name| {
+            if (site_in_hoisted_scan(site, &hoisted_templates)) continue;
+            try name_by_expr.put(self.allocator, site.checked_expr.get().?, name.?);
+        };
+        if (hoisted_templates.count() != 0) for (sites, site_names) |site, *name| {
+            if (!site_in_hoisted_scan(site, &hoisted_templates)) continue;
+            if (name_by_expr.get(site.checked_expr.get().?)) |enclosing_name| name.* = enclosing_name;
+        };
         for (sites, site_names) |*site, name| site.source_name = .of(name.?);
         for (templates.promoted.items()) |*entry| entry.source_name = .of(template_names[@backingInt(entry.template.template)].?);
     }
@@ -20676,8 +20668,8 @@ const NestedProcSiteBuilder = struct {
             .site => |site| site_parents[site],
             .template => |template| {
                 const binder = promoted_patterns.get(template) orelse return null;
-                const declared_in = (self.promoted_parents.get(binder) orelse
-                    checkedArtifactInvariant("a promoted local procedure's declaration was never scanned", .{})).parent;
+                const declared_in = self.promoted_parents.get(binder) orelse
+                    checkedArtifactInvariant("a promoted local procedure's declaration was never scanned", .{});
                 return switch (declared_in) {
                     .site => |site| self.namedParentOfSite(site, site_binders, site_parents),
                     .template => |owner| .{ .template = @backingInt(owner) },

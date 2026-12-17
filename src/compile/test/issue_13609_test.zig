@@ -152,10 +152,9 @@ fn expectProcNamed(lowered: *const lir.CheckedPipeline.LoweredProgram, expected:
     return error.TestUnexpectedResult;
 }
 
-/// Constants' lambdas and local functions begin with the constant's name, `var` binders name
-/// their lambdas like declarations do, and a closed list of lambdas inside a
-/// function keeps the function's name whether or not it is hoisted into a
-/// compile-time root of its own.
+/// Constants' lambdas and local functions begin with the constant's name,
+/// `var` binders name their lambdas like declarations do, and a list of
+/// lambdas inside a function keeps the function's name.
 const constants_and_vars_source =
     \\handler = {
     \\    k = 3

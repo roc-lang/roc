@@ -889,14 +889,16 @@ procedure, so in its place the field supplies the beginning of the name:
 binder as the beginning of the names inside it, as a function does: the lambda
 a constant `handler = { k = 3; |x| x + k }` evaluates to is
 `handler.lambda@..`. `var` binders and reassignments name their lambdas as
-declarations do. Checking hoists no expression out of a procedure that
-contains a lambda, so the procedures a hoisted root's expression declares,
-such as a top-level destructure's, are reached by that root alone and named by
-it. A lambda a top-level destructure binds directly is a top-level definition,
-named by its binder. Any other procedure inside a top-level `expect`, a
-destructuring top-level definition, or a REPL expression has no enclosing
-name, and its name is the part after the dot alone. Every consumer reads these
-names; none derives one.
+declarations do. A top-level value that always crashes is evaluated by both
+its constant's root and a hoisted root, and the procedures in it take the
+names the constant gives them. Checking hoists no expression out of a
+procedure that contains a lambda, so the procedures any other hoisted root's
+expression declares, such as a top-level destructure's, are reached by that
+root alone and named by it. A lambda a top-level destructure binds directly is
+a top-level definition, named by its binder. Any other procedure inside a
+top-level `expect`, a destructuring top-level definition, or a REPL expression
+has no enclosing name, and its name is the part after the dot alone. Every
+consumer reads these names; none derives one.
 
 Both native backends put the name in debug information as the subprogram's
 name, with the procedure's symbol as its linkage name; a procedure with no

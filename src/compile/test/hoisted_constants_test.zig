@@ -3190,18 +3190,21 @@ test "issue 11376: packed products stay compact in both lowering strategies" {
     }
 }
 
-test "issue 13609: a local function a hoisted block declares keeps its enclosing function's name" {
+test "issue 13609: a valueless top-level value's local functions take the value's name" {
     const gpa = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
     try writeEchoPlatform(tmp_dir.dir);
-    // `x`'s block is closed, so a compile-time root of its own evaluates it.
-    // That root calls `g`, a local function capturing nothing that is
-    // promoted to a procedure of its own, without declaring it, so `g` is
-    // named by `outer`, which does. The block is evaluated at compile time,
-    // so the name is read from the checked module.
+    // `x` and `y` always crash, so each is evaluated by both a constant's root
+    // and a hoisted root over the same expression, and both roots' scans
+    // reach the local functions declared there. `f` captures nothing and is
+    // promoted to a procedure of its own; `g` captures `k` and stays a nested
+    // procedure. Each keeps the name the constant's scan gives it, which
+    // begins with the constant's; the hoisted root alone has no name to give.
+    // The values are evaluated at compile time, so the names are read from
+    // the checked module.
     try tmp_dir.dir.writeFile(std.testing.io, .{
         .sub_path = "main.roc",
         .data =
@@ -3209,17 +3212,19 @@ test "issue 13609: a local function a hoisted block declares keeps its enclosing
         \\
         \\import pf.Echo
         \\
-        \\outer : U64 -> U64
-        \\outer = |n| {
-        \\    x = {
-        \\        g = |a| a + 1.U64
-        \\        g(41.U64)
-        \\    }
-        \\    x + n
+        \\x = {
+        \\    f = |n| n + 1
+        \\    if f(1) > 0 { crash "a" } else { crash "b" }
         \\}
         \\
-        \\main! = |args| {
-        \\    Echo.line!(Str.inspect(outer(List.len(args))))
+        \\y = {
+        \\    k = 3
+        \\    g = |n| n + k
+        \\    if g(1) > 0 { crash "c" } else { crash "d" }
+        \\}
+        \\
+        \\main! = |_args| {
+        \\    Echo.line!("hi")
         \\    Ok({})
         \\}
         ,
@@ -3252,23 +3257,37 @@ test "issue 13609: a local function a hoisted block declares keeps its enclosing
     try coord.coordinatorLoop();
     try coord.finishCheckedProgram(.none);
 
-    try std.testing.expect(!coord.hasUserErrors());
-
     const artifact = coord.appRootCheckedArtifact();
     var hoisted_roots: usize = 0;
+    var def_roots: usize = 0;
     for (artifact.compile_time_roots.roots.items()) |root| {
-        if (root.source == .hoisted) hoisted_roots += 1;
+        switch (root.source) {
+            .hoisted => hoisted_roots += 1,
+            .def => def_roots += 1,
+            else => {},
+        }
     }
-    try std.testing.expect(hoisted_roots > 0);
+    try std.testing.expect(hoisted_roots >= 2);
+    try std.testing.expect(def_roots >= 2);
 
-    var promoted_names: std.ArrayList(u8) = .empty;
-    defer promoted_names.deinit(gpa);
-    var found = false;
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(gpa);
+    var promoted_named = false;
     for (artifact.checked_procedure_templates.promoted.items()) |entry| {
         const name = artifact.canonical_names.exportNameText(entry.source_name.get().?);
-        try promoted_names.print(gpa, "  {s}\n", .{name});
-        if (std.mem.eql(u8, name, "outer.g")) found = true;
+        try names.print(gpa, "  promoted {s}\n", .{name});
+        if (std.mem.eql(u8, name, "x.f")) promoted_named = true;
     }
-    if (!found) std.debug.print("no promoted local function named `outer.g`; promoted names:\n{s}", .{promoted_names.items});
-    try std.testing.expect(found);
+    var site_named = false;
+    var site_unprefixed = false;
+    for (artifact.nested_proc_sites.sites.items()) |site| {
+        const name = artifact.canonical_names.exportNameText(site.source_name.get().?);
+        try names.print(gpa, "  site {s}\n", .{name});
+        if (std.mem.eql(u8, name, "y.g")) site_named = true;
+        if (std.mem.eql(u8, name, "g")) site_unprefixed = true;
+    }
+    if (!promoted_named or !site_named or site_unprefixed) std.debug.print("expected `x.f` and `y.g` only; names:\n{s}", .{names.items});
+    try std.testing.expect(promoted_named);
+    try std.testing.expect(site_named);
+    try std.testing.expect(!site_unprefixed);
 }
