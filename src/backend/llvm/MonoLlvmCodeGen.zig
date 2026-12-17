@@ -1904,7 +1904,7 @@ pub const MonoLlvmCodeGen = struct {
 
         var attrs: LlvmBuilder.FunctionAttributes.Wip = .{};
         defer attrs.deinit(builder);
-        try self.addGeneratedFunctionStackProbeAttrs(&attrs);
+        try self.addGeneratedFunctionAttrs(&attrs);
         try attrs.addFnAttr(.cold, builder);
         try attrs.addFnAttr(.@"noinline", builder);
         // The helper ends in `emitCrashTerminator`, so it never returns; saying
@@ -1981,7 +1981,7 @@ pub const MonoLlvmCodeGen = struct {
         }
         var attrs_wip: LlvmBuilder.FunctionAttributes.Wip = .{};
         defer attrs_wip.deinit(builder);
-        try self.addGeneratedFunctionStackProbeAttrs(&attrs_wip);
+        try self.addGeneratedFunctionAttrs(&attrs_wip);
         try self.addInliningAttrs(&attrs_wip, proc_id);
         // The erased ABI's unused host pointer and the argument pack are
         // distinct objects. The return slot can point into a reused allocation.
@@ -2317,6 +2317,10 @@ pub const MonoLlvmCodeGen = struct {
                 const function = builder.addFunction(fn_ty, name, .default) catch return error.OutOfMemory;
                 function.setLinkage(.internal, builder);
                 function.setCallConv(self.fastCallConv(proc), builder);
+                var attrs: LlvmBuilder.FunctionAttributes.Wip = .{};
+                defer attrs.deinit(builder);
+                try self.addUnwindTableAttr(&attrs);
+                function.setAttributes(attrs.finish(builder) catch return error.OutOfMemory, builder);
                 self.tail_drivers.append(self.allocator, .{ .group = proc.tail_group.get().?, .ret_layout = proc.ret_layout, .function = function }) catch return error.OutOfMemory;
                 break :blk &self.tail_drivers.items[self.tail_drivers.items.len - 1];
             };
@@ -2648,7 +2652,7 @@ pub const MonoLlvmCodeGen = struct {
         const func = builder.addFunction(fn_ty, try self.fastProcFunctionName(builder, proc_id, proc), .default) catch return error.OutOfMemory;
         func.setLinkage(if (proc.linked or proc.exported) .external else .internal, builder);
         func.setCallConv(self.fastCallConv(proc), builder);
-        try self.addGeneratedFunctionStackProbeAttrs(&attrs_wip);
+        try self.addGeneratedFunctionAttrs(&attrs_wip);
         try self.addInliningAttrs(&attrs_wip, proc_id);
         if (self.enable_default_platform_runtime) {
             try attrs_wip.addFnAttr(.{ .string = .{
@@ -2815,11 +2819,35 @@ pub const MonoLlvmCodeGen = struct {
         try self.finishCurrentWipFunction();
     }
 
-    fn addGeneratedFunctionStackProbeAttrs(
+    /// Every function this backend defines carries an asynchronous unwind
+    /// table on native targets, so debuggers, crash reporters and sampling
+    /// profilers can unwind through Roc code from any instruction, including
+    /// from inside a prologue or epilogue. Without it, LLVM leaves out the
+    /// unwind entry of any function it proves cannot unwind, such as a
+    /// reference-counting helper that only calls builtins. The attribute adds
+    /// unwind metadata and asks for no instructions, but having an unwind entry
+    /// constrains two LLVM choices: on Apple x86-64, a function without a frame
+    /// pointer stores outgoing stack arguments instead of pushing them, and the
+    /// machine outliner (which runs when optimizing for size) outlines
+    /// different instruction sequences from it.
+    /// WebAssembly has no native stack to unwind.
+    fn addUnwindTableAttr(
         self: *MonoLlvmCodeGen,
         attrs: *LlvmBuilder.FunctionAttributes.Wip,
     ) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
+        if (self.target.cpu.arch.isWasm()) return;
+        try attrs.addFnAttr(.{ .uwtable = .async }, builder);
+    }
+
+    /// The unwind table and stack probe attributes of a function this backend
+    /// defines from LIR.
+    fn addGeneratedFunctionAttrs(
+        self: *MonoLlvmCodeGen,
+        attrs: *LlvmBuilder.FunctionAttributes.Wip,
+    ) Error!void {
+        const builder = self.builder orelse return error.CompilationFailed;
+        try self.addUnwindTableAttr(attrs);
         if (self.target.cpu.arch != .x86_64 and self.target.cpu.arch != .aarch64) return;
 
         if (self.target.os.tag != .windows) {
@@ -3375,7 +3403,7 @@ pub const MonoLlvmCodeGen = struct {
         const wrapper_name = try self.exportedFunctionName(builder, symbol_name);
         const wrapper = builder.addFunction(wrapper_ty, wrapper_name, .default) catch return error.OutOfMemory;
         wrapper.setLinkage(.external, builder);
-        try self.addGeneratedFunctionStackProbeAttrs(&attrs_wip);
+        try self.addGeneratedFunctionAttrs(&attrs_wip);
         wrapper.setAttributes(attrs_wip.finish(builder) catch return error.OutOfMemory, builder);
         self.configureExportCallConv(wrapper, builder);
 
@@ -3483,7 +3511,7 @@ pub const MonoLlvmCodeGen = struct {
         wrapper.setLinkage(.external, builder);
         var attrs_wip: LlvmBuilder.FunctionAttributes.Wip = .{};
         defer attrs_wip.deinit(builder);
-        try self.addGeneratedFunctionStackProbeAttrs(&attrs_wip);
+        try self.addGeneratedFunctionAttrs(&attrs_wip);
         wrapper.setAttributes(attrs_wip.finish(builder) catch return error.OutOfMemory, builder);
         self.configureExportCallConv(wrapper, builder);
 
@@ -4140,6 +4168,11 @@ pub const MonoLlvmCodeGen = struct {
         count: usize = 0,
         has_loop: bool = false,
         opaque_call: bool = false,
+        /// Statements that call out of the body to do work, other than
+        /// refcount helpers and direct calls (`callees`): runtime-calling
+        /// low-level operations, allocating list literals, erased and
+        /// dynamic calls, closure packing, and diagnostic calls.
+        operations: usize = 0,
         application_entry: bool = false,
         callees: std.ArrayList(LirProcSpecId) = .empty,
     };
@@ -4179,8 +4212,9 @@ pub const MonoLlvmCodeGen = struct {
     /// each expand into a compare-and-branch pair, looks far larger to it
     /// than its LIR is. Two shapes are inlined everywhere, because their
     /// per-call cost in their callers' loops exceeds the work they do: a
-    /// wrapper (no loop, few statements) and a leaf (moderate size, no loop,
-    /// no calls). Larger, looping, or runtime-calling bodies remain ordinary
+    /// wrapper (no loop, few statements, at most one call other than
+    /// refcount helpers) and a leaf (moderate size, no loop, no calls).
+    /// Larger, looping, or runtime-calling bodies remain ordinary
     /// calls, so LLVM can simplify them before deciding whether to duplicate
     /// them into their callers. That is a speed policy: a size build selects
     /// nothing and leaves every decision to LLVM's size cost model, and an
@@ -4227,6 +4261,9 @@ pub const MonoLlvmCodeGen = struct {
             calls: bool = false,
             /// Whether the body or any always-inline callee contains a loop.
             has_loop: bool = false,
+            /// Calls left once every always-inline callee is expanded,
+            /// other than refcount helpers, saturating.
+            operations: usize = 0,
         };
         const expansions = try self.allocator.alloc(Expansion, procs.len);
         defer self.allocator.free(expansions);
@@ -4243,6 +4280,7 @@ pub const MonoLlvmCodeGen = struct {
                 .size = shapes[root].count,
                 .calls = shapes[root].opaque_call,
                 .has_loop = shapes[root].has_loop,
+                .operations = shapes[root].operations,
             };
             try stack.append(self.allocator, .{ .proc = root, .next_callee = 0 });
             while (stack.items.len > 0) {
@@ -4253,6 +4291,7 @@ pub const MonoLlvmCodeGen = struct {
                     const callee_proc = procs[callee];
                     if (callee_proc.body == .none or callee_proc.is_static_initializer) {
                         expansions[frame.proc].calls = true;
+                        expansions[frame.proc].operations +|= 1;
                         frame.next_callee += 1;
                         continue;
                     }
@@ -4263,20 +4302,26 @@ pub const MonoLlvmCodeGen = struct {
                                 .size = shapes[callee].count,
                                 .calls = shapes[callee].opaque_call,
                                 .has_loop = shapes[callee].has_loop,
+                                .operations = shapes[callee].operations,
                             };
                             try stack.append(self.allocator, .{ .proc = callee, .next_callee = 0 });
                             continue;
                         },
                         // A call back into a proc still being expanded is a
                         // cycle, which no amount of inlining removes.
-                        .active => expansions[frame.proc].calls = true,
+                        .active => {
+                            expansions[frame.proc].calls = true;
+                            expansions[frame.proc].operations +|= 1;
+                        },
                         .done => {
                             if (self.inline_everywhere.items[callee]) {
                                 expansions[frame.proc].size +|= expansions[callee].size;
                                 expansions[frame.proc].calls = expansions[frame.proc].calls or expansions[callee].calls;
                                 expansions[frame.proc].has_loop = expansions[frame.proc].has_loop or expansions[callee].has_loop;
+                                expansions[frame.proc].operations +|= expansions[callee].operations;
                             } else {
                                 expansions[frame.proc].calls = true;
+                                expansions[frame.proc].operations +|= 1;
                             }
                         },
                     }
@@ -4290,8 +4335,11 @@ pub const MonoLlvmCodeGen = struct {
                 // A wrapper, like a leaf, is judged by its expanded body, so
                 // each of its call sites duplicates at most
                 // `max_wrapper_inline_stmts` statements even when it calls
-                // always-inline callees several times.
-                const wrapper = expansion.size <= max_wrapper_inline_stmts and !expansion.has_loop;
+                // always-inline callees several times. It wraps one
+                // operation: a body that makes several calls does work
+                // that outweighs a call into it, so LLVM's cost model,
+                // which sees how often it is called, decides it.
+                const wrapper = expansion.size <= max_wrapper_inline_stmts and !expansion.has_loop and expansion.operations <= 1;
                 // An application entry's single ABI-wrapper caller can inline
                 // it after simplification. Forcing transitive leaves in early
                 // pessimizes that code; retain the original direct-leaf rule.
@@ -4866,6 +4914,10 @@ pub const MonoLlvmCodeGen = struct {
                 .debug,
                 .expect,
                 .expect_err,
+                => {
+                    shape.opaque_call = true;
+                    shape.operations += 1;
+                },
                 .incref,
                 .decref,
                 .decref_if_initialized,
@@ -4873,9 +4925,11 @@ pub const MonoLlvmCodeGen = struct {
                 => shape.opaque_call = true,
                 .assign_low_level => |assign| if (self.lowLevelEmitsCall(assign)) {
                     shape.opaque_call = true;
+                    shape.operations += 1;
                 },
                 .assign_list => |list| if (self.assignListEmitsCall(list)) {
                     shape.opaque_call = true;
+                    shape.operations += 1;
                 },
                 .init_uninitialized,
                 .assign_ref,
@@ -6005,11 +6059,16 @@ pub const MonoLlvmCodeGen = struct {
         try self.zeroUnwritten(storage, written[0..written_len]);
     }
 
-    /// For a tag union field at `offset` in `base`, whose bytes up to its
-    /// discriminant are already written, rewrite the discriminant together
-    /// with the padding after it as one store (see `discriminantStoreWidth`),
-    /// and return how many of the field's bytes are now written. Any other
-    /// field returns its data size unchanged.
+    /// For a tag union struct field or tag payload at `offset` in `base`,
+    /// whose bytes up to its discriminant are already written, rewrite the
+    /// discriminant together with the padding after it as one store (see
+    /// `discriminantStoreWidth`), and return how many of the field's bytes are
+    /// now written. Any other field returns its data size unchanged. The
+    /// bytes after a tag union's discriminant are never written by its
+    /// constructor or by a procedure returning it, so copying them into an
+    /// enclosing value would leave undefined bytes there, and LLVM may fold a
+    /// check of the enclosing value's discriminant into a wider compare that
+    /// reads them.
     fn widenFieldDiscriminant(self: *MonoLlvmCodeGen, base: LlvmBuilder.Value, offset: u32, field_layout: layout.Idx) Error!u32 {
         const data_size = self.layoutDataSize(field_layout);
         const lay = self.layoutValue(field_layout);
@@ -6039,12 +6098,12 @@ pub const MonoLlvmCodeGen = struct {
         var written_len: usize = 0;
         if (payload) |payload_local| {
             const payload_layout = self.tagPayloadLayout(storage.layout_idx, discriminant);
-            const payload_size = self.layoutByteSize(payload_layout);
+            const payload_size = self.layoutDataSize(payload_layout);
             if (payload_size > 0) {
                 if (!self.definedInPlace(payload_local, target, 0)) {
                     try self.storeLocalToMemory(storage.ptr, payload_local, payload_size, self.alignmentForLayout(payload_layout));
                 }
-                written[written_len] = .{ .start = 0, .end = payload_size };
+                written[written_len] = .{ .start = 0, .end = try self.widenFieldDiscriminant(storage.ptr, 0, payload_layout) };
                 written_len += 1;
             }
         }
@@ -6178,7 +6237,7 @@ pub const MonoLlvmCodeGen = struct {
         try self.zeroBytes(dst, layout_size);
         if (payload) |payload_local| {
             const payload_layout = self.tagPayloadLayout(tag_layout, discriminant);
-            const payload_size = self.layoutByteSize(payload_layout);
+            const payload_size = self.layoutDataSize(payload_layout);
             if (payload_size > 0) {
                 try self.storeLocalToMemory(dst, payload_local, payload_size, self.alignmentForLayout(payload_layout));
             }
@@ -7243,7 +7302,7 @@ pub const MonoLlvmCodeGen = struct {
             .crash_on_overflow, .overflows => {
                 const overflow_result = try self.emitIntegerOverflowBinary(entry.operation, lhs, rhs, operand_layout);
                 if (entry.mode == .crash_on_overflow) {
-                    try self.emitCrashIf(overflow_result.overflowed, checkedOverflowMessage(entry.op));
+                    try self.emitCrashIf(overflow_result.overflowed, checkedOverflowMessage(entry.op, operand_layout));
                     try self.storeLocalScalar(target, operand_layout, overflow_result.value);
                 } else {
                     try self.storeLocalBool(target, overflow_result.overflowed);
@@ -7334,7 +7393,7 @@ pub const MonoLlvmCodeGen = struct {
             const rhs_is_neg_one = wip.icmp(.eq, rhs, neg_one, "") catch return error.OutOfMemory;
             const min_div_neg_one = wip.bin(.@"and", lhs_is_lowest, rhs_is_neg_one, "") catch return error.OutOfMemory;
             if (plain_op == .num_div_by or plain_op == .num_div_trunc_by) {
-                try self.emitCrashIf(min_div_neg_one, checkedOverflowMessage(checked_op));
+                try self.emitCrashIf(min_div_neg_one, checkedOverflowMessage(checked_op, target_layout));
             } else if (plain_op != .num_rem_by and plain_op != .num_mod_by) {
                 unreachable; // emitNumericBinary calls this only for div_by, div_trunc_by, rem_by, and mod_by
             }
@@ -7569,7 +7628,7 @@ pub const MonoLlvmCodeGen = struct {
                 ) catch return error.OutOfMemory;
                 const negated = wip.extractValue(overflow_result, &.{0}, "") catch return error.OutOfMemory;
                 const overflowed = wip.extractValue(overflow_result, &.{1}, "") catch return error.OutOfMemory;
-                try self.emitCrashIf(overflowed, checkedOverflowMessage(checked));
+                try self.emitCrashIf(overflowed, CheckedArithmetic.overflowMessageForLayout(checked, target_layout) orelse unreachable); // checked is num_negate_checked, which overflowMessageForLayout always names
                 break :blk negated;
             }
             break :blk wip.neg(value, "") catch return error.OutOfMemory;
@@ -8069,6 +8128,25 @@ pub const MonoLlvmCodeGen = struct {
                     try self.storeSimdLocal(target, try self.callIntrinsic("llvm.x86.sse2.pmadd.wd", try self.simdRawType(32, 4), &.{ vector_ty, vector_ty }, &.{ lhs, rhs }));
                     return;
                 }
+                // NEON has no single pair-dot instruction for i16 lanes:
+                // SMULL and SMULL2 widen-multiply each half into four i32
+                // lanes, and ADDP adds adjacent lanes across both halves.
+                if (self.isAarch64Simd()) {
+                    const lhs = try self.loadSimdLocal(GuardedList.at(args, 0));
+                    const rhs = try self.loadSimdLocal(GuardedList.at(args, 1));
+                    const half_ty = try self.simdRawType(16, 4);
+                    const wide_ty = try self.simdRawType(32, 4);
+                    const low = try self.callIntrinsic("llvm.aarch64.neon.smull.v4i32", wide_ty, &.{ half_ty, half_ty }, &.{
+                        try self.simdShuffleHalf(lhs, vector, false),
+                        try self.simdShuffleHalf(rhs, vector, false),
+                    });
+                    const high = try self.callIntrinsic("llvm.aarch64.neon.smull.v4i32", wide_ty, &.{ half_ty, half_ty }, &.{
+                        try self.simdShuffleHalf(lhs, vector, true),
+                        try self.simdShuffleHalf(rhs, vector, true),
+                    });
+                    try self.storeSimdLocal(target, try self.callIntrinsic("llvm.aarch64.neon.addp.v4i32", wide_ty, &.{ wide_ty, wide_ty }, &.{ low, high }));
+                    return;
+                }
                 const lhs = try self.simdExtendVector(try self.loadSimdLocal(GuardedList.at(args, 0)), 32, 8, true);
                 const rhs = try self.simdExtendVector(try self.loadSimdLocal(GuardedList.at(args, 1)), 32, 8, true);
                 const products = wip.bin(.mul, lhs, rhs, "") catch return error.OutOfMemory;
@@ -8083,17 +8161,16 @@ pub const MonoLlvmCodeGen = struct {
                     try self.storeSimdLocal(target, try self.callIntrinsic("llvm.x86.ssse3.pmadd.ub.sw.128", try self.simdRawType(16, 8), &.{ vector_ty, vector_ty }, &.{ lhs, rhs }));
                     return;
                 }
-                // A u8*i8 product fits in i16, but the sum of two products
-                // does not. Accumulate in i32 lanes and saturate before
-                // narrowing, matching PMADDUBSW rather than wrapping early.
-                const lhs = try self.simdExtendVector(try self.loadSimdLocal(GuardedList.at(args, 0)), 32, 16, false);
-                const rhs = try self.simdExtendVector(try self.loadSimdLocal(GuardedList.at(args, 1)), 32, 16, true);
+                // Every u8*i8 product lies in [-32640, 32385], so it is exact
+                // in i16 lanes, and a saturating i16 add of the even and odd
+                // products equals the clamped exact sum PMADDUBSW computes.
+                const lhs = try self.simdExtendVector(try self.loadSimdLocal(GuardedList.at(args, 0)), 16, 16, false);
+                const rhs = try self.simdExtendVector(try self.loadSimdLocal(GuardedList.at(args, 1)), 16, 16, true);
                 const products = wip.bin(.mul, lhs, rhs, "") catch return error.OutOfMemory;
                 const even = try self.simdPairShuffle(products, 16, false);
                 const odd = try self.simdPairShuffle(products, 16, true);
-                const sums = wip.bin(.add, even, odd, "") catch return error.OutOfMemory;
-                const clamped = try self.simdClampVector(sums, 32, 8, -32768, 32767, true);
-                try self.storeSimdLocal(target, wip.cast(.trunc, clamped, try self.simdRawType(16, 8), "") catch return error.OutOfMemory);
+                const result_ty = try self.simdRawType(16, 8);
+                try self.storeSimdLocal(target, wip.callIntrinsic(.normal, .none, .@"sadd.sat", &.{result_ty}, &.{ even, odd }, "") catch return error.OutOfMemory);
             },
             .simd_sad => {
                 // PSADBW is SSE2, so it is available at every x86 CPU level.
@@ -14087,7 +14164,7 @@ pub const MonoLlvmCodeGen = struct {
         }
         var attrs: LlvmBuilder.FunctionAttributes.Wip = .{};
         defer attrs.deinit(builder);
-        try self.addGeneratedFunctionStackProbeAttrs(&attrs);
+        try self.addGeneratedFunctionAttrs(&attrs);
         switch (helper_key.op) {
             .incref => {},
             .decref, .free, .host_drop, .decref_queued => {
@@ -16153,6 +16230,7 @@ pub const MonoLlvmCodeGen = struct {
         {
             var attrs_wip: LlvmBuilder.FunctionAttributes.Wip = .{};
             defer attrs_wip.deinit(builder);
+            try self.addUnwindTableAttr(&attrs_wip);
             try attrs_wip.addFnAttr(.@"noinline", builder);
             try attrs_wip.addFnAttr(.cold, builder);
             func.setAttributes(attrs_wip.finish(builder) catch return error.OutOfMemory, builder);
@@ -16386,8 +16464,8 @@ fn isIntegerLayout(layout_idx: layout.Idx) bool {
         layout_idx == .u128 or layout_idx == .i128;
 }
 
-fn checkedOverflowMessage(op: lir.LowLevel) []const u8 {
-    return CheckedArithmetic.overflowMessage(op) orelse llvmInvariantFmt("checked op {t} has no overflow message", .{op});
+fn checkedOverflowMessage(op: lir.LowLevel, operand_layout: layout.Idx) []const u8 {
+    return CheckedArithmetic.overflowMessageForLayout(op, operand_layout) orelse llvmInvariantFmt("checked op {t} has no overflow message for layout {d}", .{ op, @backingInt(operand_layout) });
 }
 
 fn checkedZeroDenominatorMessage(op: lir.LowLevel, layout_idx: layout.Idx) []const u8 {
@@ -18156,6 +18234,8 @@ test "only loop-free, call-free helpers qualify as always-inline leaves" {
     // Issue #13325: each level is small on its own, but expands to two copies
     // of the level below: 2 statements, then 7, 17 and 37, past the wrapper
     // budget. A level that stays a call is not expanded into its callers.
+    // Each copy of the runtime wrapper is a call, so from the first level up
+    // a level wraps two calls and is no wrapper.
     var doubling_chain: [4]LirProcSpecId = undefined;
     doubling_chain[0] = runtime_wrapper;
     for (doubling_chain[1..], doubling_chain[0 .. doubling_chain.len - 1]) |*level, below| {
@@ -18182,8 +18262,8 @@ test "only loop-free, call-free helpers qualify as always-inline leaves" {
     try std.testing.expect(!codegen.inlineEverywhere(calling_decref));
     try std.testing.expect(codegen.inlineEverywhere(runtime_wrapper));
     try std.testing.expect(!codegen.inlineEverywhere(over_runtime_wrapper));
-    try std.testing.expect(codegen.inlineEverywhere(doubling_chain[1]));
-    try std.testing.expect(codegen.inlineEverywhere(doubling_chain[2]));
+    try std.testing.expect(!codegen.inlineEverywhere(doubling_chain[1]));
+    try std.testing.expect(!codegen.inlineEverywhere(doubling_chain[2]));
     try std.testing.expect(!codegen.inlineEverywhere(doubling_chain[3]));
 
     const entrypoints = [_]MonoLlvmCodeGen.Entrypoint{

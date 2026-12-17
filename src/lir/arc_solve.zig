@@ -2022,7 +2022,10 @@ fn computeOutcomeRestitution(
         }
         if (solution.isPinnedProc(proc_id) and !solution.stability_pinned.isSet(proc_index)) continue;
         const body = proc.arcBody() orelse continue;
-        if (layouts.getLayout(proc.ret_layout).tag != .tag_union and proc.dyn_result == .none) continue;
+        if (proc.dyn_result == .none) {
+            const ret_layout = layouts.getLayout(proc.ret_layout);
+            if (ret_layout.tag != .tag_union or layouts.getTagUnionInfo(ret_layout).variants.len < 2) continue;
+        }
 
         const proc_stmts = statements_by_proc.of(proc_index);
         var returned_local: ?LIR.LocalId = null;
@@ -3361,13 +3364,12 @@ fn isDynamicView(solver: *const Solver, index: u32) bool {
 }
 
 /// A join parameter carries exactly one ownership unit into the join body at
-/// every jump and holds it live across the whole body (released on exit paths,
-/// transferred on back edges), so it anchors borrows just like an owned local
-/// bound once: a borrow anchored on it is live for the whole body. Emission
-/// keeps a join parameter's unit alive through the body already (its releases
-/// belong to the join traversal, not to per-use death scans), so anchoring a
-/// borrow here emits no retain/release pair. A maybe-uninitialized join
-/// parameter may hold no unit on some entry, so it cannot anchor a borrow.
+/// every jump, so it anchors borrows just like an owned local bound once.
+/// A borrow anchored on it joins the parameter's liveness group: every read of
+/// the borrow keeps the parameter's group live, so emission releases the
+/// parameter only after the last read of the parameter or of any borrow it
+/// anchors, and anchoring emits no retain/release pair. A maybe-uninitialized
+/// join parameter may hold no unit on some entry, so it cannot anchor a borrow.
 fn leaderIsInitializedJoinParam(solver: *const Solver, index: u32) bool {
     return solver.join_param.isSet(index) and !solver.maybe_uninitialized_join_param.isSet(index);
 }
