@@ -180,6 +180,7 @@ pub const LowLevel = enum(u16) {
     crypto_blake3_hasher_empty,
     crypto_blake3_hasher_write,
     crypto_blake3_hasher_finish,
+    crypto_digest_is_eq,
 
     // Numeric comparison operations
     num_is_eq,
@@ -746,6 +747,15 @@ pub const LowLevel = enum(u16) {
     /// - `result_unique`: the result's outermost allocation has count 1 on
     ///   return, so ARC records a birth. A result that shares an argument's
     ///   outer allocation is never unique; interior sharing is irrelevant.
+    ///   The claim covers every path, including arguments that ask for no
+    ///   change (equal indices, a zero count, a list too short to reorder):
+    ///   such a path still makes a shared input unique before handing it
+    ///   back. Debug builds hold the claim against the refcount wherever a
+    ///   builtin produces the result: the list and string builtins
+    ///   (`RocList.uniqueResult`, `RocStr.uniqueResult`), the SIMD list
+    ///   wrappers, the in-place list replace and the box update. The
+    ///   interpreter asserts it on its own SIMD and box update paths. Code
+    ///   a backend emits inline instead of calling a builtin is not checked.
     /// - `args_stored_into`: the op stores its consumed arguments into the
     ///   memory those arguments hold or address. Host-visibility analysis links
     ///   each to every argument stored.
@@ -1353,6 +1363,7 @@ pub const LowLevel = enum(u16) {
         .crypto_blake3_hasher_empty = byType(.allocates()).total(),
         .crypto_blake3_hasher_write = byType(.allocates()).total(),
         .crypto_blake3_hasher_finish = byType(.allocates()).total(),
+        .crypto_digest_is_eq = byType(.none()).total(),
 
         .str_join_with = byType(.allocatesConsumingArgs(arg_0)),
         .str_from_parts = byType(.allocates()).total(),

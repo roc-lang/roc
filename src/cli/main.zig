@@ -198,6 +198,7 @@ comptime {
         std.testing.refAllDecls(@import("elf_pie_test.zig"));
         std.testing.refAllDecls(macho_host_prelink);
         std.testing.refAllDecls(macho_patch_link);
+        std.testing.refAllDecls(@import("macho/UnwindInfo.zig"));
         std.testing.refAllDecls(coff_host_prelink);
         std.testing.refAllDecls(coff_import_library);
         std.testing.refAllDecls(coff_patch_link);
@@ -7464,7 +7465,7 @@ fn resolveUrlBundle(ctx: *CliCtx, url: []const u8) (CliError || error{OutOfMemor
         // the hash-named directory never exists half-written. Other processes
         // read this cache while we fill it, and a directory under the hash is
         // their only signal that the bundle is complete.
-        const staging_dir_path = try compile.package_resolution.packageStagingDirPath(ctx.io.std_io, ctx.arena, package_dir_path);
+        const staging_dir_path = try compile.package_resolution.cacheStagingPath(ctx.io.std_io, ctx.arena, package_dir_path);
         std.Io.Dir.cwd().createDir(ctx.io.std_io, staging_dir_path, .default_dir) catch |make_err| {
             return ctx.fail(.{ .directory_create_failed = .{
                 .path = staging_dir_path,
@@ -7526,9 +7527,10 @@ fn urlDefaultOutputBasename(url: []const u8) ?[]const u8 {
     var it = std.mem.splitBackwardsScalar(u8, parsed.url_id.prefix(url), '/');
     while (it.next()) |segment| {
         if (segment.len == 0) continue;
-        // The host segment can carry a port; a colon is not a usable filename
-        // on Windows, so fall back to the module name instead.
-        if (std.mem.findScalar(u8, segment, ':') != null) return null;
+        // The output is created in the working directory under this name, so
+        // anything but a plain, visible file name (a host segment carrying a
+        // port, a backslash, `..`, a dotfile) falls back to the module name.
+        if (!unbundle.isPortableFileName(segment) or segment[0] == '.') return null;
         return segment;
     }
     return null;
@@ -7540,6 +7542,15 @@ test "urlDefaultOutputBasename derives the package segment" {
     // A bare host:port segment is not a usable filename on Windows.
     try std.testing.expect(urlDefaultOutputBasename("http://127.0.0.1:8642/AQmoxbAY7eQfXMbi9XUxBvBGZcxZCs1tdNeFriRRkwSc.tar.zst") == null);
     try std.testing.expect(urlDefaultOutputBasename("not a url") == null);
+}
+
+// The derived output basename is joined onto the current directory, so it must
+// be a single plain filename: no backslash (a path separator on Windows) and no
+// leading dot (`..`-style traversal or a hidden dotfile). Unsafe segments fall
+// back to the module name, signalled by `null`.
+test "urlDefaultOutputBasename rejects backslashes and leading dots" {
+    try std.testing.expectEqual(@as(?[]const u8, null), urlDefaultOutputBasename("https://example.com/..\\..\\evil/AQmoxbAY7eQfXMbi9XUxBvBGZcxZCs1tdNeFriRRkwSc.tar.zst"));
+    try std.testing.expectEqual(@as(?[]const u8, null), urlDefaultOutputBasename("https://example.com/.bashrc/AQmoxbAY7eQfXMbi9XUxBvBGZcxZCs1tdNeFriRRkwSc.tar.zst"));
 }
 
 /// A staging directory older than this cannot belong to a live install and
@@ -7837,6 +7848,7 @@ fn formatPathValidationReason(reason: unbundle.PathValidationReason) []const u8 
 fn discoverAndAddBundleInputs(
     ctx: *CliCtx,
     abs_entry: []const u8,
+    bundle_root: []const u8,
     source_paths: *std.ArrayList([]const u8),
     stderr: anytype,
 ) CliMainError!void {
@@ -7904,6 +7916,23 @@ fn discoverAndAddBundleInputs(
                         env.fileDependencyRelativePath(dep),
                     });
                     if (bundled_set.contains(dep_path)) continue;
+                    // The bundle stores the file under its logical path but
+                    // packs the bytes found where that path really leads, so
+                    // a symlink must not lead out of the bundle root.
+                    const real_path = std.Io.Dir.cwd().realPathFileAlloc(ctx.io.std_io, dep_path, ctx.arena) catch |err| {
+                        try stderr.print("Error: Could not resolve file '{s}': {}\n", .{ dep_path, err });
+                        return error.InvalidPath;
+                    };
+                    _ = bundleArchivePath(ctx.arena, bundle_root, real_path) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.InvalidPath => {
+                            try stderr.print(
+                                "Error: Cannot bundle '{s}' because it is outside the entry point directory '{s}'.\n",
+                                .{ real_path, bundle_root },
+                            );
+                            return error.InvalidPath;
+                        },
+                    };
                     try source_paths.append(ctx.arena, dep_path);
                     try bundled_set.put(dep_path, {});
                 }
@@ -8046,7 +8075,7 @@ pub fn rocBundle(ctx: *CliCtx, args: cli_args.BundleArgs) CliMainError!void {
 
     // Discover transitive modules and their recorded file imports, including
     // modules exposed by a `package [...]` header, and add their source paths.
-    try discoverAndAddBundleInputs(ctx, entry_source_path, &source_paths, stderr);
+    try discoverAndAddBundleInputs(ctx, entry_source_path, bundle_root_path, &source_paths, stderr);
 
     var entries = std.ArrayList(bundle.Entry).empty;
     defer entries.deinit(ctx.arena);
@@ -8290,7 +8319,7 @@ fn rocUnbundle(ctx: *CliCtx, args: cli_args.UnbundleArgs) CliMainError!void {
         // Extract into a staging directory and rename it into place only once
         // the archive's hash has been verified, so a rejected archive leaves
         // nothing behind under the name its hash claims.
-        const staging_dir_path = try compile.package_resolution.packageStagingDirPath(ctx.io.std_io, ctx.arena, dir_name);
+        const staging_dir_path = try compile.package_resolution.cacheStagingPath(ctx.io.std_io, ctx.arena, dir_name);
         var staging_dir = try cwd.createDirPathOpen(ctx.io.std_io, staging_dir_path, .{});
         var staging_dir_open = true;
         var published = false;
@@ -12336,6 +12365,30 @@ const FastDevLink = struct {
         return out;
     }
 
+    /// Link the platform's host into a record whose unwind room is of
+    /// `unwind_class`, reporting a failure. The caller owns the record.
+    fn prelinkHost(
+        self: *FastDevLink,
+        ctx: *CliCtx,
+        reporter: *progress.Reporter,
+        scratch_dir: []const u8,
+        provides: []const host_prelink.Provide,
+        unwind_class: macho_host_prelink.UnwindClass,
+        target_name: []const u8,
+    ) CliMainError![]align(16) u8 {
+        return fast_dev_link.prelink(ctx, &self.spec, self.job.key, self.job.manager, scratch_dir, provides, unwind_class) catch |err| {
+            reporter.fail();
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols => |link_err| failLink(ctx, link_err, target_name),
+                error.UnexpectedHostLayout, error.HostTooLarge, error.ReadFailed => |host_err| failed: {
+                    std.log.err("Preparing the platform's host for a dev build failed: {s}", .{@errorName(host_err)});
+                    break :failed failLink(ctx, error.LinkFailed, target_name);
+                },
+            };
+        };
+    }
+
     fn deinit(self: *FastDevLink, gpa: Allocator) void {
         self.job.deinit();
         if (!self.published) self.output.discard();
@@ -12375,13 +12428,51 @@ const FastDevLink = struct {
 
         // A Mach-O or COFF host's key covers the provides' kinds and layout
         // sizes, which the images tell; its lookup waits for them.
+        // A Mach-O host's key also covers the class of its unwind room,
+        // which holds the host's unwind tables and the program's. The class
+        // starts as the smallest that holds the program's; a host whose own
+        // tables leave too little of that names the class that holds both.
+        var pool_source = try BuildPoolSource.init(ctx.gpa, build_env);
+        defer pool_source.deinit();
         var provides: []const host_prelink.Provide = &.{};
+        var unwind_need: u64 = 0;
+        var unwind_class: macho_host_prelink.UnwindClass = 0;
+        // A Mach-O link reaches the program before the host is known, as
+        // what it keeps sizes the host's unwind room.
+        var macho_program: macho_patch_link.Program = undefined;
+        if (self.spec.format == .macho) try macho_program.init(ctx.gpa, .{
+            .support = .{ .view = support_view },
+            .units = units,
+            .root = library.images.len,
+            .provides = self.spec.provides,
+            .host_required = self.spec.host_required,
+            .pool = pool_source.source(),
+        });
+        defer if (self.spec.format == .macho) macho_program.deinit(ctx.gpa);
+        if (self.spec.format == .macho) {
+            unwind_need = macho_program.unwind_need;
+            unwind_class = macho_host_prelink.unwindClass(unwind_need) orelse {
+                reporter.fail();
+                return ctx.fail(.{ .dev_program_too_large = .{ .target = target_name } });
+            };
+        }
         if (self.spec.format == .macho or self.spec.format == .coff or self.spec.shared or self.spec.pie) {
             provides = try self.provideLayouts(ctx, support_view, units);
-            if (self.job.outcome == .hashed) self.job.lookupWithLayouts(provides);
+            if (self.job.outcome == .hashed) {
+                self.job.lookupWithLayouts(provides, unwind_class, unwind_need);
+                while (self.job.outcome == .outgrown) {
+                    // Each class holds more than the last, which held less
+                    // than the host's tables and the program's.
+                    unwind_class = macho_host_prelink.unwindClass(unwind_need + self.job.outcome.outgrown) orelse {
+                        reporter.fail();
+                        return ctx.fail(.{ .dev_program_too_large = .{ .target = target_name } });
+                    };
+                    self.job.lookupWithLayouts(provides, unwind_class, unwind_need);
+                }
+            }
         }
         const record_bytes: []align(16) const u8 = switch (self.job.outcome) {
-            .pending, .hashed => unreachable, // waiting joined the job, which always records an outcome, and a lookup by layouts followed
+            .pending, .hashed, .outgrown => unreachable, // waiting joined the job, which always records an outcome, and the lookups by layouts went on until a host that holds the program's tables or none
             .unreadable_input => |path| {
                 reporter.fail();
                 std.log.err("Reading the platform link input {s} failed", .{path});
@@ -12397,18 +12488,26 @@ const FastDevLink = struct {
             .hit => |hit| hit.mapping,
             .miss => miss: {
                 const started = std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
-                const record = fast_dev_link.prelink(ctx, &self.spec, self.job.key, self.job.manager, scratch_dir, provides) catch |err| {
-                    reporter.fail();
-                    return switch (err) {
-                        error.OutOfMemory => error.OutOfMemory,
-                        error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols => |link_err| failLink(ctx, link_err, target_name),
-                        error.UnexpectedHostLayout, error.HostTooLarge, error.ReadFailed => |host_err| failed: {
-                            std.log.err("Preparing the platform's host for a dev build failed: {s}", .{@errorName(host_err)});
-                            break :failed failLink(ctx, error.LinkFailed, target_name);
-                        },
-                    };
-                };
+                var record = try self.prelinkHost(ctx, reporter, scratch_dir, provides, unwind_class, target_name);
                 owned_record = record;
+                if (self.spec.format == .macho) {
+                    const view = macho_host_prelink.View.init(record) catch base.invariant("roc build invariant violated: a host record this build made does not read", .{});
+                    if (view.unwindCapacity() < unwind_need) {
+                        // The host's own unwind tables leave its room too
+                        // little for the program's; the class that holds
+                        // both does, as every link of the host makes the
+                        // same tables.
+                        unwind_class = macho_host_prelink.unwindClass(unwind_need + view.hostUnwindNeed()) orelse {
+                            reporter.fail();
+                            return ctx.fail(.{ .dev_program_too_large = .{ .target = target_name } });
+                        };
+                        self.job.key = self.job.keyFor(provides, unwind_class);
+                        owned_record = null;
+                        ctx.gpa.free(record);
+                        record = try self.prelinkHost(ctx, reporter, scratch_dir, provides, unwind_class, target_name);
+                        owned_record = record;
+                    }
+                }
                 const host_start: []const u8 = switch (self.spec.format) {
                     .elf => (host_prelink.View.init(record) catch base.invariant("roc build invariant violated: a host record this build made does not read", .{})).host(),
                     .macho => (macho_host_prelink.View.init(record) catch base.invariant("roc build invariant violated: a host record this build made does not read", .{})).segments(),
@@ -12426,8 +12525,6 @@ const FastDevLink = struct {
             },
         };
 
-        var pool_source = try BuildPoolSource.init(ctx.gpa, build_env);
-        defer pool_source.deinit();
         var timing: patch_link.Timing = .{};
         var outcome: patch_link.Outcome = .{};
         const linked: patch_link.LinkError!void = switch (self.spec.format) {
@@ -12441,11 +12538,7 @@ const FastDevLink = struct {
             }, &self.output, build_env.postCheckExecutor(), &timing, &outcome),
             .macho => macho_patch_link.link(ctx.gpa, ctx.arena, ctx.io.std_io, .{
                 .host = macho_host_prelink.View.init(record_bytes) catch unreachable, // the job or the prelink admitted the record
-                .support = .{ .view = support_view },
-                .units = units,
-                .root = library.images.len,
-                .host_required = self.spec.host_required,
-                .pool = pool_source.source(),
+                .program = &macho_program,
             }, &self.output, build_env.postCheckExecutor(), &timing, &outcome),
             .coff => coff_patch_link.link(ctx.gpa, ctx.arena, ctx.io.std_io, .{
                 .host = coff_host_prelink.View.init(record_bytes) catch unreachable, // the job or the prelink admitted the record
@@ -22256,7 +22349,7 @@ fn extractBundleForBump(ctx: *CliCtx, archive_path: []const u8) CliMainError![]c
         return ctx.fail(.{ .directory_create_failed = .{ .path = cache_dir_path, .err = make_err } });
     };
     compile.package_resolution.sweepStalePackageCacheEntries(ctx.coreCtx(), ctx.arena, cache_dir_path);
-    const staging_dir_path = try compile.package_resolution.packageStagingDirPath(ctx.io.std_io, ctx.arena, package_dir_path);
+    const staging_dir_path = try compile.package_resolution.cacheStagingPath(ctx.io.std_io, ctx.arena, package_dir_path);
     var staging_dir = std.Io.Dir.cwd().createDirPathOpen(ctx.io.std_io, staging_dir_path, .{}) catch |make_err| {
         return ctx.fail(.{ .directory_create_failed = .{ .path = staging_dir_path, .err = make_err } });
     };

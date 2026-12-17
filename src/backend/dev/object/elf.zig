@@ -37,6 +37,7 @@ const ELF = struct {
     const SHT_STRTAB = 3;
     const SHT_RELA = 4;
     const SHT_NOBITS = 8;
+    const SHT_X86_64_UNWIND = 0x70000001;
 
     // Section flags
     const SHF_WRITE = 0x1;
@@ -70,6 +71,7 @@ const ELF = struct {
     // aarch64 relocation types
     const R_AARCH64_ABS64 = 257;
     const R_AARCH64_ABS32 = 258;
+    const R_AARCH64_PREL32 = 261;
     const R_AARCH64_ADR_PREL_PG_HI21 = 275;
     const R_AARCH64_ADD_ABS_LO12_NC = 277;
     const R_AARCH64_CALL26 = 283;
@@ -135,7 +137,26 @@ pub const Architecture = enum {
             .aarch64 => ELF.EM_AARCH64,
         };
     }
+
+    /// The relocation type of a 32-bit field holding its target's distance
+    /// from the field.
+    fn pcRel32(self: Architecture) u32 {
+        return switch (self) {
+            .x86_64 => ELF.R_X86_64_PC32,
+            .aarch64 => ELF.R_AARCH64_PREL32,
+        };
+    }
+
+    fn ehFrameType(self: Architecture) u32 {
+        return switch (self) {
+            .x86_64 => ELF.SHT_X86_64_UNWIND,
+            .aarch64 => ELF.SHT_PROGBITS,
+        };
+    }
 };
+
+/// The symbol table index of the text's section symbol.
+const text_section_symbol: u32 = 1;
 
 /// Symbol definition for the object file
 pub const Symbol = struct {
@@ -194,6 +215,8 @@ pub const ElfWriter = struct {
 
     /// DWARF debug sections plus their explicit cross-section relocations.
     debug: object.DebugSections = .{},
+    /// The text's call frame information.
+    eh_frame: object.EhFrame = .{},
 
     // String tables
     shstrtab: std.ArrayList(u8),
@@ -386,7 +409,8 @@ pub const ElfWriter = struct {
         const SHIDX_DEBUG_ABBREV = 9;
         const SHIDX_DEBUG_INFO = 10;
         const SHIDX_BSS = 13;
-        const NUM_SECTIONS = 15;
+        const SHIDX_EH_FRAME = 14;
+        const NUM_SECTIONS = 17;
 
         // Add section names to shstrtab
         const shname_text = try self.addString(&self.shstrtab, ".text");
@@ -406,6 +430,8 @@ pub const ElfWriter = struct {
         const shname_rela_debug_line = try self.addString(&self.shstrtab, ".rela.debug_line");
         const shname_rela_debug_info = try self.addString(&self.shstrtab, ".rela.debug_info");
         const shname_bss = try self.addString(&self.shstrtab, ".bss");
+        const shname_eh_frame = try self.addString(&self.shstrtab, ".eh_frame");
+        const shname_rela_eh_frame = try self.addString(&self.shstrtab, ".rela.eh_frame");
         const shname_gnu_stack = try self.addString(&self.shstrtab, ".note.GNU-stack");
 
         const debug_target_sections = [_]u16{ SHIDX_TEXT, SHIDX_DEBUG_LINE, SHIDX_DEBUG_ABBREV };
@@ -418,6 +444,7 @@ pub const ElfWriter = struct {
         const rela_rodata_size = self.rodata_relocs.items.len * @sizeOf(Elf64_Rela);
         const rela_debug_line_size = self.debug.line_relocs.len * @sizeOf(Elf64_Rela);
         const rela_debug_info_size = self.debug.info_relocs.len * @sizeOf(Elf64_Rela);
+        const rela_eh_frame_size = self.eh_frame.sites.len * @sizeOf(Elf64_Rela);
 
         // Calculate offsets
         const ehdr_size: u64 = @sizeOf(Elf64_Ehdr);
@@ -457,6 +484,10 @@ pub const ElfWriter = struct {
         offset = rela_debug_line_offset + rela_debug_line_size;
         const rela_debug_info_offset = alignUp(offset, 8);
         offset = rela_debug_info_offset + rela_debug_info_size;
+        const eh_frame_offset = alignUp(offset, 8);
+        offset = eh_frame_offset + self.eh_frame.bytes.len;
+        const rela_eh_frame_offset = alignUp(offset, 8);
+        offset = rela_eh_frame_offset + rela_eh_frame_size;
 
         const shdr_offset = alignUp(offset, 8);
 
@@ -598,6 +629,19 @@ pub const ElfWriter = struct {
         appendDebugRelocations(self.arch, self.debug.line_relocs, output);
         padTo(output, rela_debug_info_offset);
         appendDebugRelocations(self.arch, self.debug.info_relocs, output);
+        padTo(output, eh_frame_offset);
+        output.appendSliceAssumeCapacity(self.eh_frame.bytes);
+        padTo(output, rela_eh_frame_offset);
+        // Each FDE's address field holds its code's distance from the
+        // field, relative to the text's section symbol.
+        for (self.eh_frame.sites) |site| {
+            const elf_rela = Elf64_Rela{
+                .r_offset = site.field_offset,
+                .r_info = (@as(u64, text_section_symbol) << 32) | self.arch.pcRel32(),
+                .r_addend = site.text_offset,
+            };
+            output.appendSliceAssumeCapacity(std.mem.asBytes(&elf_rela));
+        }
 
         // Pad to section headers
         padTo(output, shdr_offset);
@@ -646,7 +690,13 @@ pub const ElfWriter = struct {
         // its file offset only has to be inside the file.
         appendShdr(output, .{ .sh_name = shname_bss, .sh_type = ELF.SHT_NOBITS, .sh_flags = ELF.SHF_ALLOC | ELF.SHF_WRITE, .sh_offset = shdr_offset, .sh_size = self.zero_fill_size, .sh_addralign = 16 });
 
-        // 14: .note.GNU-stack, empty and without SHF_EXECINSTR: the object
+        // 14: .eh_frame, typed as unwind tables on x86_64 as its psABI says
+        appendShdr(output, .{ .sh_name = shname_eh_frame, .sh_type = self.arch.ehFrameType(), .sh_flags = ELF.SHF_ALLOC, .sh_offset = eh_frame_offset, .sh_size = self.eh_frame.bytes.len, .sh_addralign = 8 });
+
+        // 15: .rela.eh_frame
+        appendShdr(output, .{ .sh_name = shname_rela_eh_frame, .sh_type = ELF.SHT_RELA, .sh_flags = ELF.SHF_INFO_LINK, .sh_offset = rela_eh_frame_offset, .sh_size = rela_eh_frame_size, .sh_link = SHIDX_SYMTAB, .sh_info = SHIDX_EH_FRAME, .sh_addralign = 8, .sh_entsize = @sizeOf(Elf64_Rela) });
+
+        // 16: .note.GNU-stack, empty and without SHF_EXECINSTR: the object
         // needs no executable stack. A linker that finds an object without
         // this section gives the linked program an executable stack.
         appendShdr(output, .{ .sh_name = shname_gnu_stack, .sh_type = ELF.SHT_PROGBITS, .sh_offset = shdr_offset, .sh_size = 0, .sh_addralign = 1 });
@@ -666,7 +716,7 @@ pub const ElfWriter = struct {
             }
         }.of;
         const skipped: UnitImage.Section = .{ .class = .skip, .bytes = &.{}, .size = 0, .addralign = 1 };
-        const sections = try arena.alloc(UnitImage.Section, 15);
+        const sections = try arena.alloc(UnitImage.Section, 17);
         sections[0] = skipped;
         sections[1] = .{ .class = .text, .bytes = self.text, .size = self.text.len, .addralign = 16 };
         sections[2] = .{ .class = if (pointer_bearing) .data else .rodata, .bytes = &.{}, .pieced = self.rodata, .size = self.rodata.len, .addralign = 16 };
@@ -677,7 +727,9 @@ pub const ElfWriter = struct {
         sections[11] = skipped;
         sections[12] = skipped;
         sections[13] = .{ .class = .bss, .bytes = &.{}, .size = self.zero_fill_size, .addralign = 16 };
-        sections[14] = skipped;
+        sections[14] = .{ .class = .eh_frame, .bytes = self.eh_frame.bytes, .size = self.eh_frame.bytes.len, .addralign = 8 };
+        sections[15] = skipped;
+        sections[16] = skipped;
 
         // The null symbol, the section symbols DWARF relocations name, then
         // the writer's symbols in order.
@@ -739,7 +791,12 @@ pub const ElfWriter = struct {
                 at += 1;
             }
         }
-        return .{ .sections = sections, .symbols = symbols, .relocs = relocs, .text_section = 1, .static_data_section = 2, .x86_64 = self.arch == .x86_64 };
+        std.debug.assert(at == relocs.len);
+        // The call frame information, which the dev backend encodes in the
+        // form unit images hold.
+        var all_relocs: std.ArrayList(UnitImage.Reloc) = .fromOwnedSlice(relocs);
+        try UnitImage.addNormalizedEhFrame(arena, sections, 14, text_section_symbol, self.eh_frame.sites, &all_relocs);
+        return .{ .sections = sections, .symbols = symbols, .relocs = all_relocs.items, .text_section = 1, .static_data_section = 2, .x86_64 = self.arch == .x86_64 };
     }
 
     fn appendShdr(output: *std.ArrayList(u8), shdr: Elf64_Shdr) void {

@@ -150,7 +150,6 @@ entry_frame: usize = 0,
 /// Where the run failed, once it has.
 failure: ?FailurePoint = null,
 timing_io: ?std.Io = null,
-jmp_buf: JmpBuf = undefined,
 active_jmp_buf: ?*JmpBuf = null,
 termination: Termination = .returned,
 
