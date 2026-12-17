@@ -245,7 +245,10 @@ test "linked Boxy CTFE roots omit unrelated workers while both producer modes ex
 fn excerptDifference(expected: CodeExcerpt.Excerpt, expected_names: *const CodeExcerpt.ContentNames, actual: CodeExcerpt.Excerpt) ?[]const u8 {
     if (!std.mem.eql(u8, expected.code, actual.code)) return "code";
     if (expected.entry != actual.entry) return "entry";
-    if (!std.meta.eql(expected.frame, actual.frame)) return "frame";
+    if ((expected.frame == null) != (actual.frame == null)) return "frame";
+    if (expected.frame) |expected_frame| {
+        if (!expected_frame.eql(actual.frame.?)) return "frame";
+    }
     if (expected.refs.len != actual.refs.len) return "reference count";
     for (expected.refs, actual.refs) |left, right| {
         if (left.site != right.site or left.form != right.form or left.delta != right.delta) return "reference";

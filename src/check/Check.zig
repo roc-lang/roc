@@ -2652,13 +2652,16 @@ const SchemeDispatchRequirement = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(SchemeDispatchRequirement) == 44);
+    std.debug.assert(@sizeOf(SchemeDispatchRequirement) == 40);
 }
 
 const InstantiatedSchemeDispatchRequirement = struct {
     scheme_receiver_var: Var,
     receiver_var: Var,
     scheme_fn_var: Var,
+    /// The scheme's value a row variable's requirement is about, when it is
+    /// one.
+    scheme_value: ?Var,
     constraint: StaticDispatchConstraint,
     deferred_generated_codec: bool,
     structural_origin: StructuralSchemeRequirementOrigin,
@@ -2688,7 +2691,14 @@ const SchemeRequirementCandidate = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(SchemeRequirementCandidate) == 56);
+    std.debug.assert(@sizeOf(SchemeRequirementCandidate) == 52);
+}
+
+/// The type a scheme requirement candidate's codec is derived for: its
+/// receiver, or for a requirement a row variable holds, the record or tag
+/// union it is about (design.md "Methods On Open Rows").
+fn schemeCandidateCodecReceiver(candidate: SchemeRequirementCandidate) Var {
+    return candidate.constraint.openRowValue() orelse candidate.receiver_var;
 }
 
 /// The first and last candidates of one owner's chain.
@@ -3409,6 +3419,7 @@ fn copySchemeDispatchRequirement(
         .scheme_receiver_var = requirement.receiver_var,
         .receiver_var = receiver_var,
         .scheme_fn_var = requirement.constraint.fn_var,
+        .scheme_value = requirement.constraint.openRowValue(),
         .constraint = constraint,
         .deferred_generated_codec = requirement.deferred_generated_codec,
         .structural_origin = self.substitutedStructuralOrigin(requirement.structural_origin, instantiator.var_map),
@@ -3435,6 +3446,10 @@ fn appendSchemeRequirementEvidencePairs(
         try self.scratch_evidence_pairs.append(self.gpa, .{
             .old_var = @backingInt(self.types.resolveVar(requirement.scheme_fn_var).var_),
             .fresh_var = @backingInt(self.types.resolveVar(requirement.constraint.fn_var).var_),
+        });
+        if (requirement.scheme_value) |scheme_value| try self.scratch_evidence_pairs.append(self.gpa, .{
+            .old_var = @backingInt(self.types.resolveVar(scheme_value).var_),
+            .fresh_var = @backingInt(self.types.resolveVar(requirement.constraint.openRowValue().?).var_),
         });
     }
 }
@@ -14115,6 +14130,16 @@ inline fn registerInstantiatedVar(
                     .old_var = @backingInt(old_fn_root),
                     .fresh_var = @backingInt(fresh_fn_var),
                 });
+                // A row variable's requirement is about a record or tag union,
+                // which is no identity, so its copy is paired here with the
+                // callable's.
+                if (old_constraint.openRowValue()) |value| {
+                    const old_value_root = self.types.resolveVar(value).var_;
+                    if (var_map.get(old_value_root)) |fresh_value| try self.scratch_evidence_pairs.append(self.gpa, .{
+                        .old_var = @backingInt(old_value_root),
+                        .fresh_var = @backingInt(fresh_value),
+                    });
+                }
             }
         }
     }
@@ -15074,7 +15099,7 @@ fn recordOpenLiteralVar(
                         .fn_var = constraint.fn_var,
                         .owner = owner,
                         .use_expr = self.instantiation_source_expr.?,
-                        .interpolation = self.types.getInterpolationMetadata(constraint.interpolation),
+                        .interpolation = self.types.getInterpolationMetadata(constraint.interpolationIdx()),
                     });
                 },
                 .quote => {},
@@ -15163,7 +15188,7 @@ fn mkFlexWithFromNumeralConstraint(
         .fn_name = from_numeral_ident,
         .fn_var = fn_var,
         .origin = .{ .from_literal = .numeral },
-        .numeral = try self.types.appendNumeralInfo(num_literal_info),
+        .extra = .ofNumeral(try self.types.appendNumeralInfo(num_literal_info)),
     };
     if (source_node != null) {
         try self.recordCurrentExpectDispatchWatcher(fn_var);
@@ -24118,7 +24143,8 @@ fn staticDispatchConstraintsOf(content: types_mod.Content) StaticDispatchConstra
 
 /// Capture, from the instantiation just performed into `var_map`, this use's
 /// copy of every predeclared identity slot followed by the copy of every
-/// slot's static-dispatch callable, in slot and constraint order.
+/// slot's static-dispatch callable, each followed by the copy of the value a
+/// row variable's requirement is about, in slot and constraint order.
 fn appendPredeclaredUseFreshVars(self: *Self, annotation_idx: CIR.Annotation.Idx) Allocator.Error!VarRange {
     const predeclared = try self.predeclaredSchemeSlots(annotation_idx);
     const start: u32 = @intCast(self.predeclared_use_fresh_vars.items.len);
@@ -24135,6 +24161,11 @@ fn appendPredeclaredUseFreshVars(self: *Self, annotation_idx: CIR.Annotation.Idx
             const fresh_fn = self.var_map.get(fn_root) orelse
                 base.invariant("type checker invariant violated: predeclared scheme instantiation did not copy a slot's dispatch callable", .{});
             try self.predeclared_use_fresh_vars.append(self.gpa, fresh_fn);
+            if (constraint.openRowValue()) |value| {
+                const fresh_value = self.var_map.get(self.types.resolveVar(value).var_) orelse
+                    base.invariant("type checker invariant violated: predeclared scheme instantiation did not copy a row requirement's value", .{});
+                try self.predeclared_use_fresh_vars.append(self.gpa, fresh_value);
+            }
         }
     }
     return .{
@@ -24170,8 +24201,10 @@ fn appendPredeclaredUsePairs(self: *Self, annotation_idx: CIR.Annotation.Idx, us
             staticDispatchConstraintsOf(self.types.resolveVar(predeclared_var).desc.content),
         );
         if (predeclared_constraints.len == 0) continue;
-        const fresh_fns = use_copies[fresh_fn_index..][0..predeclared_constraints.len];
-        fresh_fn_index += predeclared_constraints.len;
+        var copies_len: usize = 0;
+        for (predeclared_constraints) |constraint| copies_len += if (constraint.openRowValue() == null) 1 else 2;
+        const fresh_copies = use_copies[fresh_fn_index..][0..copies_len];
+        fresh_fn_index += copies_len;
         const body_content = self.types.resolveVar(body_var).desc.content;
         // Only a where-clause variable carries callables in a predeclared
         // scheme, and the body's copy of it stays rigid unless the body was
@@ -24182,12 +24215,22 @@ fn appendPredeclaredUsePairs(self: *Self, annotation_idx: CIR.Annotation.Idx, us
         if (body_constraints.len != predeclared_constraints.len) {
             base.invariant("type checker invariant violated: predeclared scheme and body annotation carry different where-clause callables", .{});
         }
-        for (body_constraints, fresh_fns) |body_constraint, fresh_fn| {
+        var copy_index: usize = 0;
+        for (body_constraints) |body_constraint| {
             try self.scratch_evidence_pairs.append(self.gpa, .{
                 .old_var = @backingInt(self.types.resolveVar(body_constraint.fn_var).var_),
-                .fresh_var = @backingInt(fresh_fn),
+                .fresh_var = @backingInt(fresh_copies[copy_index]),
             });
+            copy_index += 1;
+            if (body_constraint.openRowValue()) |value| {
+                try self.scratch_evidence_pairs.append(self.gpa, .{
+                    .old_var = @backingInt(self.types.resolveVar(value).var_),
+                    .fresh_var = @backingInt(fresh_copies[copy_index]),
+                });
+                copy_index += 1;
+            }
         }
+        std.debug.assert(copy_index == fresh_copies.len);
     }
     std.debug.assert(fresh_fn_index == use_copies.len);
 }
@@ -26705,15 +26748,15 @@ fn stateRowVariableRequirementsOnTheirValues(self: *Self, root: Var, env: *Env) 
                 instantiator.rank_behavior = .ignore_rank;
                 instantiator.share_leaves = true;
                 instantiator.polarity_var_behavior = .preserve;
+                instantiator.kept_row_tail = ending.row;
                 self.var_map.clearRetainingCapacity();
                 try self.var_map.put(ending.row, value_ending.value);
                 const signature = try instantiator.instantiateVar(constraint.fn_var);
                 try self.setCopiedVarsRegion(&self.var_map, self.getRegionAt(constraint.fn_var));
                 self.var_map.clearRetainingCapacity();
                 try self.recordAnnotationDispatchRelationOwner(signature);
-                var on_value = constraint;
+                var on_value = constraint.heldAbout(value_ending.value);
                 on_value.fn_var = signature;
-                on_value.receiver = .open_row_value;
                 try stated.append(self.gpa, on_value);
             }
         }
@@ -33985,6 +34028,7 @@ const ExprTaskState = union(enum) {
     for_: ForLoopCheck,
     return_: SingleChildCheck,
     run_low_level: OperandsCheck,
+    runtime_error: RuntimeErrorCheck,
 };
 
 /// Check an expression tree. Every expression that checks child expressions
@@ -34183,6 +34227,7 @@ fn exprTaskState(expr: CIR.Expr) ?ExprTaskState {
         .e_for => .{ .for_ = .{} },
         .e_return => .{ .return_ = .{} },
         .e_run_low_level => .{ .run_low_level = .{} },
+        .e_runtime_error => |runtime_error| if (runtime_error.evaluated.span.len == 0) null else .{ .runtime_error = .{} },
         .e_str_segment,
         .e_bytes_literal,
         .e_num,
@@ -34209,7 +34254,6 @@ fn exprTaskState(expr: CIR.Expr) ?ExprTaskState {
         .e_derived_method,
         .e_break,
         .e_hosted_lambda,
-        .e_runtime_error,
         .e_deferred_import_ref,
         => null,
     };
@@ -34247,6 +34291,7 @@ fn resumeExprTask(self: *Self, task: *ExprTask, env: *Env, child_does_fx: ?Fx, c
             .type_dispatch_call,
             .return_,
             .run_low_level,
+            .runtime_error,
             => task.does_fx = task.does_fx.with(does_fx),
         }
     }
@@ -34282,6 +34327,7 @@ fn resumeExprTask(self: *Self, task: *ExprTask, env: *Env, child_does_fx: ?Fx, c
         .for_ => |*state| self.resumeForExprCheck(task, state, env, child_does_fx, child_request),
         .return_ => |*state| self.resumeReturnCheck(task, state, env, child_request),
         .run_low_level => |*state| self.resumeRunLowLevelCheck(task, state, env, child_request),
+        .runtime_error => |*state| self.resumeRuntimeErrorCheck(task, state, child_request),
     };
 }
 
@@ -34318,6 +34364,7 @@ fn abortExprTask(self: *Self, task: *ExprTask, env: *Env) void {
         .for_,
         .return_,
         .run_low_level,
+        .runtime_error,
         => {},
     }
     task.frame.deinit(self, env);
@@ -38610,6 +38657,31 @@ fn resumeDbgCheck(self: *Self, task: *ExprTask, state: *SingleChildCheck, env: *
     return .done;
 }
 
+const RuntimeErrorCheck = struct {
+    next: u32 = 0,
+};
+
+/// Check a runtime error that evaluates operands before it crashes
+/// (`CIR.Expr.e_runtime_error.evaluated`). Canonicalization writes one for an
+/// access with nothing after its dot, which keeps its receiver. The operands
+/// are complete expressions and are checked like any others, in evaluation
+/// order; the runtime error itself is erroneous whatever their types are.
+/// It records the operands it evaluates (`recordRetiredOperandSequence`), and
+/// the erroneous-value sweep ends that sequence before an operand that
+/// cannot be evaluated, as it does for an expression checking retired.
+fn resumeRuntimeErrorCheck(self: *Self, task: *ExprTask, state: *RuntimeErrorCheck, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+    const frame = &task.frame;
+    const operands = self.cir.store.sliceExpr(frame.expr.e_runtime_error.evaluated);
+    if (state.next < operands.len) {
+        child_request.* = .{ .expr = operands[state.next], .expected = frame.nested_expected.forStatement() };
+        state.next += 1;
+        return .child;
+    }
+    try self.retireCallLikeExpr(frame.expr_idx, frame.expr_var);
+    try self.recordRetiredOperandSequence(frame.expr_idx);
+    return .done;
+}
+
 fn resumeReturnCheck(self: *Self, task: *ExprTask, state: *SingleChildCheck, env: *Env, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     const frame = &task.frame;
     const ret = frame.expr.e_return;
@@ -39263,7 +39335,6 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
         if (self.erroneous_value_exprs.contains(expr_idx)) return .done;
 
         const cond_constructed_tags = try self.scrutineeConstructedTags(match.cond);
-        if (cond_constructed_tags) |constructed_tags| try self.closeFreeNeverConstructedPayloadVars(cond_var, constructed_tags, env, match_region);
 
         var open_cache = exhaustive.NominalOpenCache.initShared(self.gpa, self.sharedNominalDependencies(), &self.argless_inhabitedness);
         defer open_cache.deinit();
@@ -39301,7 +39372,7 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
                     try branch_patterns.append(self.gpa, self.cir.store.getMatchBranchPattern(branch_pattern_idx).pattern);
                 }
             }
-            if (!try self.closeFreeUncoveredPayloadVars(branch_patterns.items, env, match_region)) break attempt;
+            if (!try self.closeFreeUncoveredPayloadVars(branch_patterns.items, cond_constructed_tags, env, match_region)) break attempt;
         };
 
         try self.closeExhaustiveVars(result, env, match_region, expr_idx);
@@ -39329,6 +39400,7 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
                     .match_expr = expr_idx,
                     .condition_type = try self.problems.putExtraString(try self.snapshots.formatType(condition_snapshot)),
                     .missing_patterns = missing_patterns_range,
+                    .unlisted_missing = result.unlisted_missing,
                 },
             });
         }
@@ -39649,7 +39721,8 @@ const RetiredOperandSequence = struct { start: u32, len: u32 };
 /// up to and including the first erroneous one. Evaluation is strict, so
 /// every operand before that one runs, with its effects, and the erroneous
 /// operand's own evaluation is where the program crashes. An expression with
-/// no erroneous operand records nothing.
+/// no erroneous operand records nothing, unless it is a runtime error written
+/// with operands, which evaluates all of them and then crashes itself.
 fn recordRetiredOperandSequence(self: *Self, expr_idx: CIR.Expr.Idx) Allocator.Error!void {
     const start: u32 = @intCast(self.retired_operand_pool.items.len);
     try self.appendEvaluationOperands(expr_idx, &self.retired_operand_pool);
@@ -39658,6 +39731,10 @@ fn recordRetiredOperandSequence(self: *Self, expr_idx: CIR.Expr.Idx) Allocator.E
         if (try self.operandIsErroneousValue(operand)) break index;
     } else null;
     const index = erroneous_index orelse {
+        if (operands.len != 0 and self.cir.store.exprKind(expr_idx) == .e_runtime_error) {
+            try self.retired_operand_sequences.put(expr_idx, .{ .start = start, .len = @intCast(operands.len) });
+            return;
+        }
         self.retired_operand_pool.shrinkRetainingCapacity(start);
         _ = self.retired_operand_sequences.remove(expr_idx);
         return;
@@ -39759,6 +39836,7 @@ fn noteUnusableJoin(self: *Self, expr: CIR.Expr.Idx) Allocator.Error!void {
 fn appendEvaluationOperands(self: *Self, expr_idx: CIR.Expr.Idx, pool: *std.ArrayListUnmanaged(CIR.Expr.Idx)) Allocator.Error!void {
     const store = &self.cir.store;
     switch (store.exprKind(expr_idx)) {
+        .e_runtime_error => try pool.appendSlice(self.gpa, store.sliceExpr(store.exprView(expr_idx).e_runtime_error.get(.evaluated))),
         .e_call => {
             const call = store.exprView(expr_idx).e_call.decode();
             try pool.append(self.gpa, call.func);
@@ -39842,7 +39920,6 @@ fn appendEvaluationOperands(self: *Self, expr_idx: CIR.Expr.Idx, pool: *std.Arra
         .e_zero_argument_tag,
         .e_closure,
         .e_lambda,
-        .e_runtime_error,
         .e_crash,
         .e_expect_err,
         .e_expect,
@@ -40935,19 +41012,27 @@ fn scrutineeConstructedTags(self: *Self, expr: CIR.Expr.Idx) Allocator.Error!?[]
 /// match or destructure leave uncovered, in every union they test, and return
 /// whether any closed (design.md "Free Payload Variables Close Per Use").
 /// Called for a match or destructure the exhaustiveness analysis found not
-/// exhaustive.
-fn closeFreeUncoveredPayloadVars(self: *Self, patterns: []const CIR.Pattern.Idx, env: *Env, region: Region) Allocator.Error!bool {
+/// exhaustive. `constructed_tags` are the root tags the scrutinee's value
+/// expression constructs, when it is a tag construction: a root alternative
+/// it never constructs needs no branch, so its payload is left undecided.
+fn closeFreeUncoveredPayloadVars(self: *Self, patterns: []const CIR.Pattern.Idx, constructed_tags: ?[]const Ident.Idx, env: *Env, region: Region) Allocator.Error!bool {
     // The type of each tag pattern, nested ones included, is the union it
-    // tests. A pattern that binds or ignores a value tests nothing.
+    // tests. A pattern that binds or ignores a value tests nothing. A tag
+    // pattern reached without passing through another pattern's payload,
+    // element or field tests the scrutinee's own union.
     var tested_unions: std.ArrayListUnmanaged(Var) = .empty;
     defer tested_unions.deinit(self.gpa);
     var tested_tags: std.ArrayListUnmanaged(exhaustive.ExcludedTag) = .empty;
     defer tested_tags.deinit(self.gpa);
-    var pending: std.ArrayListUnmanaged(CIR.Pattern.Idx) = .empty;
+    var root_unions: std.ArrayListUnmanaged(Var) = .empty;
+    defer root_unions.deinit(self.gpa);
+    const Pending = struct { pattern: CIR.Pattern.Idx, root: bool };
+    var pending: std.ArrayListUnmanaged(Pending) = .empty;
     defer pending.deinit(self.gpa);
-    try pending.appendSlice(self.gpa, patterns);
-    while (pending.pop()) |pattern_idx| {
+    for (patterns) |pattern_idx| try pending.append(self.gpa, .{ .pattern = pattern_idx, .root = true });
+    while (pending.pop()) |item| {
         const store = &self.cir.store;
+        const pattern_idx = item.pattern;
         switch (store.patternKind(pattern_idx)) {
             .assign,
             .var_assign,
@@ -40963,39 +41048,39 @@ fn closeFreeUncoveredPayloadVars(self: *Self, patterns: []const CIR.Pattern.Idx,
             .runtime_error,
             .deferred_import_ref,
             => {},
-            .as => try pending.append(self.gpa, store.patternView(pattern_idx).as.get(.pattern)),
-            .nominal => try pending.append(self.gpa, store.patternView(pattern_idx).nominal.get(.backing_pattern)),
-            .nominal_external => try pending.append(self.gpa, store.patternView(pattern_idx).nominal_external.get(.backing_pattern)),
-            .list => try pending.appendSlice(self.gpa, store.slicePatterns(store.patternView(pattern_idx).list.get(.patterns))),
-            .tuple => try pending.appendSlice(self.gpa, store.slicePatterns(store.patternView(pattern_idx).tuple.get(.patterns))),
+            .as => try pending.append(self.gpa, .{ .pattern = store.patternView(pattern_idx).as.get(.pattern), .root = item.root }),
+            .nominal => try pending.append(self.gpa, .{ .pattern = store.patternView(pattern_idx).nominal.get(.backing_pattern), .root = item.root }),
+            .nominal_external => try pending.append(self.gpa, .{ .pattern = store.patternView(pattern_idx).nominal_external.get(.backing_pattern), .root = item.root }),
+            .list => for (store.slicePatterns(store.patternView(pattern_idx).list.get(.patterns))) |elem| {
+                try pending.append(self.gpa, .{ .pattern = elem, .root = false });
+            },
+            .tuple => for (store.slicePatterns(store.patternView(pattern_idx).tuple.get(.patterns))) |elem| {
+                try pending.append(self.gpa, .{ .pattern = elem, .root = false });
+            },
             .record_destructure => for (store.sliceRecordDestructs(store.patternView(pattern_idx).record_destructure.get(.destructs))) |destruct_idx| {
-                try pending.append(self.gpa, store.getRecordDestruct(destruct_idx).kind.toPatternIdx());
+                try pending.append(self.gpa, .{ .pattern = store.getRecordDestruct(destruct_idx).kind.toPatternIdx(), .root = false });
             },
             .applied_tag => {
                 const p = store.patternView(pattern_idx).applied_tag.decode();
-                try pending.appendSlice(self.gpa, store.slicePatterns(p.args));
+                for (store.slicePatterns(p.args)) |arg| try pending.append(self.gpa, .{ .pattern = arg, .root = false });
                 try tested_unions.append(self.gpa, ModuleEnv.varFrom(pattern_idx));
                 try tested_tags.append(self.gpa, .{ .union_var = ModuleEnv.varFrom(pattern_idx), .name = p.name });
+                if (item.root) try root_unions.append(self.gpa, ModuleEnv.varFrom(pattern_idx));
             },
         }
     }
     if (tested_unions.items.len == 0) return false;
-    return try self.closeFreePayloadVars(tested_unions.items, tested_tags.items, env, region);
-}
-
-/// Close the free payload variables of each alternative of a scrutinee's
-/// union that its value expression, a tag construction, never constructs
-/// (design.md "Free Payload Variables Close Per Use").
-fn closeFreeNeverConstructedPayloadVars(self: *Self, value_var: Var, constructed_tags: []const Ident.Idx, env: *Env, region: Region) Allocator.Error!void {
-    var constructed: std.ArrayListUnmanaged(exhaustive.ExcludedTag) = .empty;
-    defer constructed.deinit(self.gpa);
-    for (constructed_tags) |name| try constructed.append(self.gpa, .{ .union_var = value_var, .name = name });
-    _ = try self.closeFreePayloadVars(&.{value_var}, constructed.items, env, region);
+    const constructed_root: ?exhaustive.ConstructedRoot = if (constructed_tags) |tags|
+        .{ .union_vars = root_unions.items, .tags = tags }
+    else
+        null;
+    return try self.closeFreePayloadVars(tested_unions.items, tested_tags.items, constructed_root, env, region);
 }
 
 /// Close each free payload variable of an alternative of `unions` that
-/// `excluded` does not name to the empty tag union, and return whether any
-/// closed.
+/// `excluded` does not name, and that is not a root alternative
+/// `constructed_root` never constructs, to the empty tag union, and return
+/// whether any closed.
 ///
 /// A constructor whose
 /// payload type is an unconstrained flex variable can only hold a value no one
@@ -41008,7 +41093,7 @@ fn closeFreeNeverConstructedPayloadVars(self: *Self, value_var: Var, constructed
 /// parked generated-codec relation (a method choice decides it). A rigid
 /// variable is an enclosing annotation's, so it is never free. Closing a free
 /// variable decides this use's own instance of it.
-fn closeFreePayloadVars(self: *Self, unions: []const Var, excluded: []const exhaustive.ExcludedTag, env: *Env, region: Region) Allocator.Error!bool {
+fn closeFreePayloadVars(self: *Self, unions: []const Var, excluded: []const exhaustive.ExcludedTag, constructed_root: ?exhaustive.ConstructedRoot, env: *Env, region: Region) Allocator.Error!bool {
     self.tested_payload_vars.clearRetainingCapacity();
     {
         var arena = base.SingleThreadArena.init(self.gpa);
@@ -41021,6 +41106,7 @@ fn closeFreePayloadVars(self: *Self, unions: []const Var, excluded: []const exha
             self.exhaustiveBuiltinIdents(&open_cache),
             unions,
             excluded,
+            constructed_root,
             &self.tested_payload_vars,
         );
     }
@@ -41135,7 +41221,6 @@ fn checkPatternExhaustiveness(
     try self.judgeRecordDestructBinds(env);
 
     const value_constructed_tags = if (value_expr_idx) |value_expr| try self.scrutineeConstructedTags(value_expr) else null;
-    if (value_constructed_tags) |constructed_tags| try self.closeFreeNeverConstructedPayloadVars(value_var, constructed_tags, env, region);
 
     var open_cache = exhaustive.NominalOpenCache.initShared(self.gpa, self.sharedNominalDependencies(), &self.argless_inhabitedness);
     defer open_cache.deinit();
@@ -41161,7 +41246,7 @@ fn checkPatternExhaustiveness(
         };
         if (attempt.is_exhaustive or closed_free_payloads) break attempt;
         closed_free_payloads = true;
-        if (!try self.closeFreeUncoveredPayloadVars(&.{pattern_idx}, env, region)) break attempt;
+        if (!try self.closeFreeUncoveredPayloadVars(&.{pattern_idx}, value_constructed_tags, env, region)) break attempt;
     };
 
     try self.closeExhaustiveVars(result, env, region, null);
@@ -41192,6 +41277,7 @@ fn checkPatternExhaustiveness(
                 .pattern = pattern_idx,
                 .value_type = try self.problems.putExtraString(try self.snapshots.formatType(value_snapshot)),
                 .missing_patterns = missing_patterns_range,
+                .unlisted_missing = result.unlisted_missing,
             },
         });
         return true;
@@ -42932,7 +43018,7 @@ fn mkInterpolationConstraint(
         .fn_var = constraint_fn_var,
         .origin = .{ .from_literal = .interpolation },
         .provenance = constraintProvenance(expr_idx),
-        .interpolation = try self.types.appendInterpolationMetadata(try self.mkInterpolationMetadata(expr_idx, item_var)),
+        .extra = .ofInterpolation(try self.types.appendInterpolationMetadata(try self.mkInterpolationMetadata(expr_idx, item_var))),
     };
     try self.recordCurrentExpectDispatchWatcher(constraint_fn_var);
     try self.noteHoistDispatchDependency(dispatcher_var, method_name, constraint_fn_var);
@@ -43156,8 +43242,8 @@ fn copyImportedBindingSchemeCodecRequirements(
         // belongs to another method family and would require its own
         // source-node/value-pool rebasing rules at this boundary.
         std.debug.assert(source_env.types.derivedMapPlan(source_constraint.fn_var) == null);
-        std.debug.assert(source_constraint.interpolation == .none);
-        std.debug.assert(source_constraint.numeral == .none);
+        std.debug.assert(source_constraint.interpolationIdx() == .none);
+        std.debug.assert(source_constraint.numeralIdx() == .none);
 
         const receiver_var = try copy_import.copyVar(
             &source_env.types,
@@ -45179,7 +45265,18 @@ fn poisonErroneousValueExprs(self: *Self) Allocator.Error!void {
     while (iter.next()) |expr_idx| {
         const erroneous_expr_kind = self.cir.store.exprKind(expr_idx.*);
         const erroneous_expr = self.cir.store.exprAs(expr_idx.*, .e_call);
-        if (erroneous_expr_kind == .e_runtime_error) continue;
+        if (erroneous_expr_kind == .e_runtime_error) {
+            // A runtime error canonicalization wrote with operands still
+            // names all of them. It evaluates only the ones that can be
+            // evaluated, like an expression retired for an erroneous operand.
+            if (self.cir.store.isSourceRuntimeErrorWithOperands(expr_idx.*)) {
+                const sequence = self.retired_operand_sequences.get(expr_idx.*) orelse
+                    base.invariant("check invariant violated: a runtime error's source operands were not checked", .{});
+                const diagnostic_idx = self.cir.store.exprView(expr_idx.*).e_runtime_error.get(.diagnostic);
+                try self.replaceExprWithRuntimeErrorAfterOperands(expr_idx.*, diagnostic_idx, sequence);
+            }
+            continue;
+        }
         if (erroneous_expr_kind == .e_call) {
             try self.runtime_error_call_callees.put(self.gpa, erroneous_expr.?.func, {});
         }
@@ -47579,8 +47676,8 @@ fn collectInstanceRequirements(self: *Self, root: Var, out: *std.ArrayListUnmana
                 try out.append(self.gpa, .{ .var_ = resolved.var_, .constraints = range });
                 for (self.types.sliceStaticDispatchConstraints(range)) |constraint| {
                     try pending.append(self.gpa, constraint.fn_var);
-                    if (constraint.interpolation == .none) continue;
-                    const parts = self.types.getInterpolationMetadata(constraint.interpolation).interpolated_parts;
+                    if (constraint.interpolationIdx() == .none) continue;
+                    const parts = self.types.getInterpolationMetadata(constraint.interpolationIdx()).interpolated_parts;
                     for (0..parts.len()) |part_index| {
                         try pending.append(self.gpa, self.types.getInterpolationPartAt(parts, @intCast(part_index)).var_);
                     }
@@ -47664,8 +47761,8 @@ fn instanceRequirementsAccept(
 /// An interpolation producing a builtin `Str` makes each interpolated part a
 /// `Str`, exactly as a call site's does.
 fn interpolatedPartsAreStr(self: *Self, probe: *Probe, constraint: StaticDispatchConstraint, env: *Env) Allocator.Error!bool {
-    if (constraint.interpolation == .none) return true;
-    const parts = self.types.getInterpolationMetadata(constraint.interpolation).interpolated_parts;
+    if (constraint.interpolationIdx() == .none) return true;
+    const parts = self.types.getInterpolationMetadata(constraint.interpolationIdx()).interpolated_parts;
     for (0..parts.len()) |part_index| {
         const part = self.types.getInterpolationPartAt(parts, @intCast(part_index));
         const str_var = try self.freshStr(env, self.getRegionAt(part.var_));
@@ -49893,7 +49990,7 @@ fn schemeCandidateUsesGeneratedCodec(
     if (!is_codec) return false;
 
     // An alias's methods are those of the type its backing chain ends in.
-    const resolved = self.types.resolveThroughAliases(candidate.receiver_var);
+    const resolved = self.types.resolveThroughAliases(schemeCandidateCodecReceiver(candidate));
     return switch (resolved.desc.content) {
         .structure => |structure| switch (structure) {
             .nominal_type => |nominal| blk: {
@@ -49955,15 +50052,15 @@ fn schemeCandidateIsUnresolvedGeneratedCodec(
     if (!self.schemeCandidateUsesGeneratedCodec(candidate)) return false;
 
     const shape_support = if (candidate.constraint.fn_name.eql(self.cir.idents.parser_for)) blk: {
-        break :blk try self.derivedCodecShapeSupport(.parse, .{ .shape = candidate.receiver_var });
+        break :blk try self.derivedCodecShapeSupport(.parse, .{ .shape = schemeCandidateCodecReceiver(candidate) });
     } else if (candidate.constraint.fn_name.eql(self.cir.idents.encoder_for)) blk: {
         if (self.encoderForConstraintEncodingVar(candidate.constraint) == null) return false;
-        break :blk try self.derivedCodecShapeSupport(.encode, .{ .shape = candidate.receiver_var });
+        break :blk try self.derivedCodecShapeSupport(.encode, .{ .shape = schemeCandidateCodecReceiver(candidate) });
     } else return false;
     const support = combineDerivedSupport(shape_support, self.generatedCodecFormatSupport(candidate.constraint));
 
     return support == .unresolved and
-        !self.schemeCodecReceiverHasOpenOuterRow(candidate.receiver_var);
+        !self.schemeCodecReceiverHasOpenOuterRow(schemeCandidateCodecReceiver(candidate));
 }
 
 /// Whether a later use of a scheme can still change what `var_` denotes: a
@@ -50134,8 +50231,9 @@ fn captureSchemeDispatchRequirements(
                     }
                     interface_collected = true;
                 }
+                const codec_receiver = schemeCandidateCodecReceiver(candidate);
                 codec_relation_vars.clearRetainingCapacity();
-                try self.collectReachableVars(candidate.receiver_var, &codec_relation_vars);
+                try self.collectReachableVars(codec_receiver, &codec_relation_vars);
                 if (boundary_codecs) |ready| {
                     if (final_codec and try self.codecInputsAreSettledAtBoundary(
                         candidate.constraint,
@@ -50145,8 +50243,8 @@ fn captureSchemeDispatchRequirements(
                         // The definition's own relation produces its
                         // constraints here, before its variables generalize.
                         try ready.append(self.gpa, .{
-                            .dispatcher_var = candidate.receiver_var,
-                            .constraint = candidate.constraint,
+                            .dispatcher_var = codec_receiver,
+                            .constraint = if (candidate.constraint.receiver == .open_row_value) candidate.constraint.onItsValue() else candidate.constraint,
                             .failure_expr = if (candidate.failure_expr.get()) |expr| .some(@backingInt(expr)) else .none,
                             .owner = .{ .recorded = self.currentGroupIndex() },
                         });
@@ -50367,7 +50465,7 @@ fn settleBoundaryLocalDerivedCodecRecords(
             next_candidate = candidate.next_of_owner;
             if (self.final_codec_dispatch_constraint_fns.get(candidate.constraint.fn_var) != .final) continue;
             shape_kinds.clearRetainingCapacity();
-            try self.collectDerivedCodecOpenRecordParts(candidate.receiver_var, null, &shape_kinds);
+            try self.collectDerivedCodecOpenRecordParts(schemeCandidateCodecReceiver(candidate), null, &shape_kinds);
             if (shape_kinds.items.len == 0) continue;
             if (!interface_collected) {
                 for (roots) |interface_root| try self.collectReachableVars(interface_root.interface, &interface_vars);
@@ -51105,7 +51203,7 @@ fn recordInterpolationPartNumerals(self: *Self) Allocator.Error!void {
         const flex = self.types.resolveVar(root).desc.content.flex;
         for (self.types.sliceStaticDispatchConstraints(flex.constraints)) |constraint| {
             if (constraint.origin.literalKind() != .interpolation) continue;
-            const parts = self.types.getInterpolationMetadata(constraint.interpolation).interpolated_parts;
+            const parts = self.types.getInterpolationMetadata(constraint.interpolationIdx()).interpolated_parts;
             for (0..parts.len()) |part_i| {
                 const part_var = self.types.resolveVar(self.types.getInterpolationPartAt(parts, @intCast(part_i)).var_).var_;
                 if (self.varLiteralKind(part_var) != .numeral) continue;
@@ -51484,8 +51582,8 @@ fn firstInterpolationRegion(self: *Self, constraints: []const StaticDispatchCons
     var first: ?Region = null;
     for (constraints) |constraint| {
         if (constraint.origin.literalKind() != .interpolation) continue;
-        const region = switch (self.types.getInterpolationMetadata(constraint.interpolation).regions) {
-            .this_module => self.types.getInterpolationMetadata(constraint.interpolation).expr_region.get() orelse
+        const region = switch (self.types.getInterpolationMetadata(constraint.interpolationIdx()).regions) {
+            .this_module => self.types.getInterpolationMetadata(constraint.interpolationIdx()).expr_region.get() orelse
                 base.invariant("an interpolation's literal conversion carries no interpolation metadata", .{}),
             .imported => self.cir.store.getExprRegion(self.instantiatedInterpolationOwner(constraint) orelse continue),
         };
@@ -57646,7 +57744,7 @@ const OpenRecursiveDispatch = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(OpenRecursiveDispatch) == 32);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(OpenRecursiveDispatch) == 28);
 }
 
 /// POLICY: recursive dispatch (design.md). A state that restates its
@@ -58587,7 +58685,9 @@ inline fn processDeferredDispatchEntryRelations(
     // type variable.
     var annotated_row_value: ?Var = null;
     if (self.annotatedOpenRowOf(deferred_constraint.var_)) |rigid_row| {
-        if (self.relationsCallMethodsOn(deferred_constraint.constraints, deferred_constraint.var_)) {
+        if (self.relationsCallMethodsOn(deferred_constraint.constraints, deferred_constraint.var_) or
+            self.annotatedRowStatesRelations(rigid_row, deferred_constraint.constraints, deferred_constraint.var_))
+        {
             annotated_row_value = deferred_constraint.var_;
             deferred_constraint.var_ = rigid_row;
             deferred_constraint.region = self.queuedReceiverRegion(rigid_row);
@@ -59225,7 +59325,7 @@ fn satisfyBuiltinStrInterpolation(
     failure_expr: ?CIR.Expr.Idx,
     env: *Env,
 ) Allocator.Error!bool {
-    const metadata = self.types.getInterpolationMetadata(constraint.interpolation);
+    const metadata = self.types.getInterpolationMetadata(constraint.interpolationIdx());
     const expr_region = metadata.expr_region.get() orelse {
         base.invariant("type checker invariant violated: builtin Str interpolation constraint had no metadata", .{});
     };
@@ -59268,7 +59368,7 @@ fn interpolationPartReportRegion(
     part: InterpolationPartMetadata,
     failure_expr: ?CIR.Expr.Idx,
 ) Region {
-    return switch (self.types.getInterpolationMetadata(constraint.interpolation).regions) {
+    return switch (self.types.getInterpolationMetadata(constraint.interpolationIdx()).regions) {
         .this_module => part.region,
         .imported => if (failure_expr orelse self.instantiatedInterpolationOwner(constraint)) |owner|
             self.cir.store.getExprRegion(owner)
@@ -59296,7 +59396,7 @@ fn relateInterpolationPartsToItem(
     failure_expr: ?CIR.Expr.Idx,
     env: *Env,
 ) Allocator.Error!void {
-    const metadata = self.types.getInterpolationMetadata(constraint.interpolation);
+    const metadata = self.types.getInterpolationMetadata(constraint.interpolationIdx());
     if (!metadata.isPresent()) {
         base.invariant("type checker invariant violated: checked interpolation constraint had no generated item type", .{});
     }
@@ -60065,7 +60165,7 @@ fn mkDerivedComponentConstraint(
         .fn_name = method_name,
         .fn_var = constraint_fn_var,
         .origin = parent_constraint.origin,
-        .numeral = parent_constraint.numeral,
+        .extra = .ofNumeral(parent_constraint.numeralIdx()),
         .provenance = parent_constraint.provenance,
     };
     try self.recordCurrentExpectDispatchWatcher(constraint_fn_var);
@@ -60739,15 +60839,12 @@ fn holdsOpenRowValueRelations(self: *Self, range: StaticDispatchConstraint.SafeL
     return true;
 }
 
-/// The record or tag union a requirement a row variable holds is about:
-/// its method's first argument; null while the requirement's callable is not
-/// yet a function type (an instantiation's placeholder still unlinked, or an
-/// erroneous signature).
+/// The record or tag union a requirement a row variable holds is about;
+/// null while the requirement's callable is not yet a function type (an
+/// instantiation's placeholder still unlinked, or an erroneous signature).
 fn openRowValueReceiver(self: *Self, constraint: StaticDispatchConstraint) ?Var {
-    const func = self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse return null;
-    const args = self.types.sliceVars(func.args);
-    if (args.len == 0) return null;
-    return args[0];
+    _ = self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse return null;
+    return constraint.openRowValue().?;
 }
 
 /// Queue each requirement `entry`'s row variable holds as a relation on the
@@ -60755,10 +60852,9 @@ fn openRowValueReceiver(self: *Self, constraint: StaticDispatchConstraint) ?Var 
 fn redispatchOpenRowValueRelations(self: *Self, env: *Env, entry: DeferredConstraintCheck) Allocator.Error!void {
     var constraints = self.types.static_dispatch_constraints.iterRange(entry.constraints);
     while (constraints.next()) |constraint| {
-        var at_value = constraint;
-        at_value.receiver = .holder;
+        const at_value = constraint.onItsValue();
         var redirected = entry;
-        redirected.var_ = self.openRowValueReceiver(at_value) orelse {
+        redirected.var_ = self.openRowValueReceiver(constraint) orelse {
             // An erroneous signature was reported where it failed; a
             // placeholder waits until its use links it.
             if (self.types.resolveThroughAliases(constraint.fn_var).desc.content == .err) continue;
@@ -60823,8 +60919,7 @@ fn holdOnOpenRow(self: *Self, env: *Env, entry: DeferredConstraintCheck, row: Va
             if (!recorded.found_existing) recorded.value_ptr.* = entry.failure_expr;
         }
         if (self.rowHoldsRequirement(row, constraint.fn_var)) continue;
-        var held = constraint;
-        held.receiver = .open_row_value;
+        const held = constraint.heldAbout(entry.var_);
         const range = try self.types.appendStaticDispatchConstraints(&.{held});
         const holder = try self.freshFromContent(.{ .flex = Flex{ .name = null, .constraints = range } }, env, self.getRegionAt(row));
         _ = try self.runUnifyWithDispatchOwner(holder, row, env, &.{}, .{ .recorded = entry.owner_group_index });
@@ -60928,8 +61023,7 @@ fn decideOpenRowAsPlain(self: *Self, row: Var, env: *Env) Allocator.Error!bool {
             continue;
         }
         decided = true;
-        var at_value = constraint;
-        at_value.receiver = .holder;
+        const at_value = constraint.onItsValue();
         _ = try env.deferred_static_dispatch_constraints.append(self.gpa, .{
             .var_ = value.?,
             .constraints = try self.types.appendStaticDispatchConstraints(&.{at_value}),
@@ -61047,6 +61141,20 @@ fn relationsCallMethodsOn(self: *Self, range: StaticDispatchConstraint.SafeList.
         const func = self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse return false;
         const args = self.types.sliceVars(func.args);
         if (args.len == 0 or self.types.resolveVar(args[0]).var_ != receiver_root) return false;
+    }
+    return true;
+}
+
+/// Whether the annotated row variable `rigid_row` states, about `value`, a
+/// requirement for every relation in `range`: the annotation then answers
+/// them whatever their method's shape, a derivable method included, since a
+/// caller supplies the value and its method (design.md "Methods On Open
+/// Rows").
+fn annotatedRowStatesRelations(self: *Self, rigid_row: Var, range: StaticDispatchConstraint.SafeList.Range, value: Var) bool {
+    const stated = self.types.resolveVar(rigid_row).desc.content.rigid.constraints;
+    for (self.types.sliceStaticDispatchConstraints(range)) |constraint| {
+        if (constraint.origin.literalKind() != null) return false;
+        if (self.annotatedRowRequirementFor(stated, constraint.fn_name, value) == null) return false;
     }
     return true;
 }
@@ -64340,7 +64448,7 @@ const ImplicitParseRequest = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(ImplicitParseRequest) == 44);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(ImplicitParseRequest) == 40);
 }
 
 /// One implicit parser relation while its derived parser is validated.

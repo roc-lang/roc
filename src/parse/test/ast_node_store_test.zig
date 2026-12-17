@@ -863,6 +863,12 @@ test "NodeStore round trip - Expr" {
         },
     });
     try expressions.append(gpa, AST.Expr{
+        .incomplete_access = .{
+            .expr = rand_idx(random, AST.Expr.Idx),
+            .region = rand_region(random),
+        },
+    });
+    try expressions.append(gpa, AST.Expr{
         .arrow_call = .{
             .left = rand_idx(random, AST.Expr.Idx),
             .right = rand_idx(random, AST.Expr.Idx),
