@@ -4047,7 +4047,7 @@ pub const Program = struct {
         const payload = compile_time_root.payloadFor(.boxy);
         if (argument.site.kind == .constant_instance and payload == .const_node)
             return try self.rootRestoreWorker(module_index, root, ty);
-        if (payload == .pending and !argument.validate_only and self.evaluatesRoot(module_index, root))
+        if ((payload == .pending or payload == .unevaluated) and !argument.validate_only and self.evaluatesRoot(module_index, root))
             return try self.rootSlotThunkWorker(module_index, root, ty);
         // A polymorphic constant's body runs only in its instance root's own
         // evaluation (design.md "Polymorphic Constants"): a read restores the
