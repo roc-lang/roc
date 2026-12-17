@@ -987,15 +987,17 @@ pub const Builder = struct {
     fn handOnStepSlot(self: *Builder, callee: *WorkerId, ret: TypeId, inputs: []const Word) Allocator.Error!?LocalId {
         if (self.emitting_entry) return null;
         if (try self.program.converter().erasedResultSlots(ret) != .single) return null;
-        const variant = try self.program.slotVariant(callee.*) orelse return null;
         // A call of this worker at its own inputs reads the table this
         // worker holds, which is known only at run time.
-        if (self.isSelf(variant) and self.table_local != null and self.isOwnInputs(inputs)) return null;
-        const table = try self.slotTable(variant, inputs);
+        if (self.isSelf(callee.*) and self.table_local != null and self.isOwnInputs(inputs)) return null;
+        // A slot variant takes its original's inputs, so the original's
+        // table decides before the variant is made.
+        const table = try self.slotTable(callee.*, inputs);
         switch (table) {
             .none, .static => {},
             .word => return null,
         }
+        const variant = try self.program.slotVariant(callee.*) orelse return null;
         const slot = try self.closedLocal(try self.erasedLayout());
         try self.emitDyn(slot, .{ .erased_slot = .{ .capacity = 0 } });
         const stmt = self.last_stmt orelse invariant("a step slot's statement was not the last emitted");
