@@ -220,15 +220,15 @@ NO CHANGE
 						(e-list
 							(elems
 								(e-call (constraint-fn-var 372)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
 								(e-call (constraint-fn-var 375)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))
 								(e-call (constraint-fn-var 379)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2"))))))))))))
 ~~~

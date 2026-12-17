@@ -3143,8 +3143,8 @@ EndOfFile,
 	blah == 1")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 1485)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+								(e-call (constraint-fn-var 1487)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0")))))))))))
 	(s-expect
@@ -3174,8 +3174,8 @@ h == foo
 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 1501)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+								(e-call (constraint-fn-var 1503)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))
 ~~~

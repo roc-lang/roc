@@ -476,11 +476,11 @@ expect fizz_buzz(1) == "other"
 						(e-list
 							(elems
 								(e-call (constraint-fn-var 662)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
 								(e-call (constraint-fn-var 666)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1")))))))))))
 	(s-expect
@@ -545,11 +545,11 @@ expect fizz_buzz(1) == "other"
 						(e-list
 							(elems
 								(e-call (constraint-fn-var 689)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2"))))
 								(e-call (constraint-fn-var 693)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_3")))))))))))
 	(s-expect
@@ -614,11 +614,11 @@ expect fizz_buzz(1) == "other"
 						(e-list
 							(elems
 								(e-call (constraint-fn-var 713)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_4"))))
 								(e-call (constraint-fn-var 717)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_5")))))))))))
 	(s-expect
@@ -683,11 +683,11 @@ expect fizz_buzz(1) == "other"
 						(e-list
 							(elems
 								(e-call (constraint-fn-var 737)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_6"))))
 								(e-call (constraint-fn-var 741)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_7")))))))))))
 	(s-expect
@@ -752,11 +752,11 @@ expect fizz_buzz(1) == "other"
 						(e-list
 							(elems
 								(e-call (constraint-fn-var 761)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_8"))))
 								(e-call (constraint-fn-var 765)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_9")))))))))))
 	(s-expect
@@ -821,11 +821,11 @@ expect fizz_buzz(1) == "other"
 						(e-list
 							(elems
 								(e-call (constraint-fn-var 785)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_10"))))
 								(e-call (constraint-fn-var 789)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_11")))))))))))
 	(s-expect
@@ -890,11 +890,11 @@ expect fizz_buzz(1) == "other"
 						(e-list
 							(elems
 								(e-call (constraint-fn-var 809)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_12"))))
 								(e-call (constraint-fn-var 813)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_13"))))))))))))
 ~~~

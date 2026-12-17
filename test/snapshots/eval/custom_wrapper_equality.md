@@ -303,15 +303,15 @@ expect user1 != user3
 						(e-list
 							(elems
 								(e-call (constraint-fn-var 432)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
 								(e-call (constraint-fn-var 435)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))
 								(e-call (constraint-fn-var 439)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2")))))))))))
 	(s-expect
@@ -394,15 +394,15 @@ expect user1 != user3
 						(e-list
 							(elems
 								(e-call (constraint-fn-var 466)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_3"))))
 								(e-call (constraint-fn-var 469)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_4"))))
 								(e-call (constraint-fn-var 473)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11819") (target-def "11819"))
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin) (target-node "11820") (target-def "11820"))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_5"))))))))))))
 ~~~
