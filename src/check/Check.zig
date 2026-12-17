@@ -10619,8 +10619,10 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
 /// since no backing it could publish is valid. Applications the opening
 /// builds are opened in turn; regular recursion (Polymorphic Recursion) makes
 /// their argument lists, and so the openings, finite. Only a declaration
-/// whose backing, or a backing it names, puts labels in front of a type
-/// variable can build such a row, so no other application is opened.
+/// whose backing, or a backing it names, has a row ending at a type variable
+/// can build such a row, and only from an argument that is no row of that
+/// kind or that holds one of that row's labels, so no other application is
+/// opened.
 fn validateSettledNominalBackings(
     self: *Self,
     env: *Env,
@@ -10639,8 +10641,8 @@ fn validateSettledNominalBackings(
     };
     const FreshReach = struct { var_: Var, starts_row: bool };
 
-    var extends_cache: collections.DenseMapUnmanaged(types_mod.NominalDecl.Idx, bool) = .empty;
-    defer extends_cache.deinit(self.gpa);
+    var extended_labels: ExtendedLabels = .{};
+    defer extended_labels.deinit(self.gpa);
     // Each opening, keyed by its declaration and resolved arguments, maps to
     // the owner whose processing made it.
     var key_arena = std.heap.ArenaAllocator.init(self.gpa);
@@ -10676,15 +10678,17 @@ fn validateSettledNominalBackings(
                 },
                 .alias, .flex, .rigid, .field_presence, .err => continue,
             };
-            // A label can repeat only where an argument supplies one: an
-            // argument that is a variable, or a row with no labels, leaves
-            // the opened rows as the declaration wrote them.
-            const args_supply_labels = for (self.types.sliceNominalArgs(nominal)) |arg| {
-                if (self.rowHasLabels(arg)) break true;
-            } else false;
-            if (!args_supply_labels) continue;
+            // Only an argument the opening can put at the end of a row with
+            // a label of its own, or that is no row of the kind that row
+            // extends, can make the opened rows invalid.
             const decl_idx = self.types.lookupNominalDecl(nominal) orelse continue;
-            if (!try self.nominalBackingExtendsVariableRow(decl_idx, &extends_cache)) continue;
+            const extension = try self.nominalBackingExtension(decl_idx, &extended_labels);
+            if (!extension.tag_rows and !extension.record_rows) continue;
+            const labels = extended_labels.slice(extension);
+            const args_can_conflict = for (self.types.sliceNominalArgs(nominal)) |arg| {
+                if (!self.argumentExtendsCleanly(arg, extension, labels)) break true;
+            } else false;
+            if (!args_can_conflict) continue;
 
             key.clearRetainingCapacity();
             try key.appendSlice(self.gpa, std.mem.asBytes(&@as(u32, @backingInt(decl_idx))));
@@ -10833,42 +10837,78 @@ fn validateSettledNominalBackings(
     }
 }
 
-/// Whether `var_` is a tag or record row with at least one label along its
-/// extension chain.
-fn rowHasLabels(self: *Self, var_: Var) bool {
-    var current = var_;
-    var guard = types_mod.debug.IterationGuard.init("rowHasLabels");
+/// Whether `arg`, put wherever the opening of a declaration with `extension`
+/// puts its arguments, leaves every row it ends valid and without a repeated
+/// label: a type variable, or a row of each kind those rows extend whose
+/// labels are none of `labels`.
+fn argumentExtendsCleanly(self: *Self, arg: Var, extension: ExtendedLabels.Range, labels: []const Ident.Idx) bool {
+    var current = arg;
+    var kind: ?enum { tags, fields } = null;
+    var guard = types_mod.debug.IterationGuard.init("argumentExtendsCleanly");
     while (true) {
         guard.tick();
         switch (self.types.resolveVar(current).desc.content) {
             .alias => |alias| current = self.types.getAliasBackingVar(alias),
             .structure => |flat_type| switch (flat_type) {
                 .tag_union => |tag_union| {
-                    if (tag_union.tags.len() != 0) return true;
+                    if (extension.record_rows or kind == .fields) return false;
+                    kind = .tags;
+                    for (self.types.getTagsSlice(tag_union.tags).items(.name)) |name| {
+                        if (std.mem.findScalar(Ident.Idx, labels, name) != null) return false;
+                    }
                     current = tag_union.ext;
                 },
                 .record => |record| {
-                    if (record.fields.len() != 0) return true;
+                    if (extension.tag_rows or kind == .tags) return false;
+                    kind = .fields;
+                    for (self.types.getRecordFieldsSlice(record.fields).items(.name)) |name| {
+                        if (std.mem.findScalar(Ident.Idx, labels, name) != null) return false;
+                    }
                     current = record.ext;
                 },
-                .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => return false,
+                .empty_tag_union => return !extension.record_rows and kind != .fields,
+                .empty_record => return !extension.tag_rows and kind != .tags,
+                .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return false,
             },
-            .flex, .rigid, .field_presence, .err => return false,
+            .flex, .rigid, .err => return true,
+            .field_presence => return false,
         }
     }
 }
 
-/// Whether opening `decl_idx`'s backing can put labels in front of a row an
-/// argument supplies: its backing, or the backing of a declaration it names,
-/// has a row with labels whose extension is a type variable. A declaration
-/// found not to is cached with every declaration its search reached, since
-/// none of those reaches one that does either.
-fn nominalBackingExtendsVariableRow(
+/// For each nominal declaration, the labels opening its backing can put in
+/// front of a row an argument supplies, and the kinds of those rows.
+const ExtendedLabels = struct {
+    ranges: collections.DenseMapUnmanaged(types_mod.NominalDecl.Idx, Range) = .empty,
+    labels: std.ArrayListUnmanaged(Ident.Idx) = .empty,
+
+    /// A declaration's labels, and the kinds of the rows its opening ends at
+    /// a type variable.
+    const Range = struct { start: u32, len: u32, tag_rows: bool, record_rows: bool };
+
+    fn deinit(self: *ExtendedLabels, gpa: Allocator) void {
+        self.ranges.deinit(gpa);
+        self.labels.deinit(gpa);
+    }
+
+    fn slice(self: *const ExtendedLabels, range: Range) []const Ident.Idx {
+        return self.labels.items[range.start..][0..range.len];
+    }
+};
+
+/// The rows opening `decl_idx`'s backing can end at a row an argument
+/// supplies: every row, in its backing or in the backing of a declaration it
+/// names, whose extension is a type variable, with their labels and kinds. A
+/// declaration found to have none is cached with every declaration its
+/// search reached, since none of those has any either.
+fn nominalBackingExtension(
     self: *Self,
     decl_idx: types_mod.NominalDecl.Idx,
-    cache: *collections.DenseMapUnmanaged(types_mod.NominalDecl.Idx, bool),
-) std.mem.Allocator.Error!bool {
-    if (cache.get(decl_idx)) |known| return known;
+    cache: *ExtendedLabels,
+) std.mem.Allocator.Error!ExtendedLabels.Range {
+    if (cache.ranges.get(decl_idx)) |known| return known;
+    var tag_rows = false;
+    var record_rows = false;
 
     var decls: std.ArrayListUnmanaged(types_mod.NominalDecl.Idx) = .empty;
     defer decls.deinit(self.gpa);
@@ -10878,12 +10918,18 @@ fn nominalBackingExtendsVariableRow(
     defer stack.deinit(self.gpa);
     var seen: collections.DenseMapUnmanaged(Var, void) = .empty;
     defer seen.deinit(self.gpa);
+    var found: std.AutoHashMapUnmanaged(Ident.Idx, void) = .empty;
+    defer found.deinit(self.gpa);
+    var chain_labels: std.ArrayListUnmanaged(Ident.Idx) = .empty;
+    defer chain_labels.deinit(self.gpa);
 
     try seen_decls.put(self.gpa, decl_idx, {});
     try decls.append(self.gpa, decl_idx);
-    const found = search: while (decls.pop()) |idx| {
-        if (cache.get(idx)) |known| {
-            if (known) break :search true;
+    while (decls.pop()) |idx| {
+        if (cache.ranges.get(idx)) |known| {
+            for (cache.slice(known)) |label| try found.put(self.gpa, label, {});
+            tag_rows = tag_rows or known.tag_rows;
+            record_rows = record_rows or known.record_rows;
             continue;
         }
         const decl = self.types.getNominalDecl(idx);
@@ -10912,9 +10958,10 @@ fn nominalBackingExtendsVariableRow(
                     .record, .tag_union => {
                         // Walk this row's whole chain: its labels, then the
                         // part its extension ends at.
-                        var labels: usize = 0;
+                        chain_labels.clearRetainingCapacity();
+                        const is_tag_row = flat_type == .tag_union;
                         var current = resolved.var_;
-                        var guard = types_mod.debug.IterationGuard.init("nominalBackingExtendsVariableRow");
+                        var guard = types_mod.debug.IterationGuard.init("nominalBackingExtendedLabels");
                         while (true) {
                             guard.tick();
                             const part = self.types.resolveVar(current);
@@ -10923,20 +10970,21 @@ fn nominalBackingExtendsVariableRow(
                                 .structure => |part_type| switch (part_type) {
                                     .tag_union => |tag_union| {
                                         const tags = self.types.getTagsSlice(tag_union.tags);
-                                        labels += tags.len;
+                                        try chain_labels.appendSlice(self.gpa, tags.items(.name));
                                         for (tags.items(.args)) |args| try stack.appendSlice(self.gpa, self.types.sliceVars(args));
                                         current = tag_union.ext;
                                     },
                                     .record => |record| {
                                         const fields = self.types.getRecordFieldsSlice(record.fields);
-                                        labels += fields.len;
+                                        try chain_labels.appendSlice(self.gpa, fields.items(.name));
                                         for (fields.items(.presence)) |presence| try stack.append(self.gpa, presence.typeVar());
                                         current = record.ext;
                                     },
                                     .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => break,
                                 },
                                 .flex, .rigid => {
-                                    if (labels != 0) break :search true;
+                                    for (chain_labels.items) |label| try found.put(self.gpa, label, {});
+                                    if (is_tag_row) tag_rows = true else record_rows = true;
                                     break;
                                 },
                                 .field_presence, .err => break,
@@ -10948,15 +10996,23 @@ fn nominalBackingExtendsVariableRow(
                 .flex, .rigid, .field_presence, .err => {},
             }
         }
-    } else false;
-
-    if (found) {
-        try cache.put(self.gpa, decl_idx, true);
-    } else {
-        var reached = seen_decls.keyIterator();
-        while (reached.next()) |idx| try cache.put(self.gpa, idx.*, false);
     }
-    return found;
+
+    const range: ExtendedLabels.Range = .{
+        .start = @intCast(cache.labels.items.len),
+        .len = @intCast(found.count()),
+        .tag_rows = tag_rows,
+        .record_rows = record_rows,
+    };
+    var found_labels = found.keyIterator();
+    while (found_labels.next()) |label| try cache.labels.append(self.gpa, label.*);
+    if (!tag_rows and !record_rows) {
+        var reached = seen_decls.keyIterator();
+        while (reached.next()) |idx| try cache.ranges.put(self.gpa, idx.*, range);
+    } else {
+        try cache.ranges.put(self.gpa, decl_idx, range);
+    }
+    return range;
 }
 
 /// Two occurrences of one label along a row's extension chain that cannot be

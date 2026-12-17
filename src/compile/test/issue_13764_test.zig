@@ -5,7 +5,8 @@
 //! payload, as in `T([B(U8)])`, has a backing that holds `B` twice with
 //! different payloads. Checking reports that as a conflicting tag instead of
 //! leaving it for checked-artifact publication, which opens the backing. An
-//! application whose repeated tag has the same payload is accepted.
+//! argument that is no row of the kind the backing extends is a type mismatch,
+//! and an application whose repeated tag has the same payload is accepted.
 
 const std = @import("std");
 const roc_target = @import("roc_target");
@@ -43,6 +44,16 @@ test "issue 13764: a nominal's row argument repeating a backing head field with 
         \\f : T({ a : Str }) -> U8
         \\f = |_| 0
     , &.{"Conflicting Field"});
+}
+
+test "issue 13764: a record argument for a nominal's tag row extension is a type mismatch" {
+    try expectErrors(
+        \\module [f]
+        \\
+        \\T(r) := [A([B, ..r])]
+        \\f : T({ a : U8 }) -> U8
+        \\f = |_| 0
+    , &.{"Type Mismatch"});
 }
 
 test "issue 13764: a nominal's row argument repeating a backing head tag with the same payload checks" {
