@@ -43,6 +43,7 @@ pub const checks_cache_contents = builtin.mode == .debug;
 /// Tests that pin a compiler invariant firing, by running the violation in a
 /// child copy of the test binary.
 pub const death_test = @import("death_test.zig");
+pub const expect_err_message = @import("expect_err_message.zig");
 /// Per-thread record of in-flight compiler work, printed when the compiler
 /// crashes.
 pub const ice_context = @import("ice_context.zig");
@@ -259,6 +260,7 @@ test "base tests" {
     std.testing.refAllDecls(@import("signal_handler.zig"));
     std.testing.refAllDecls(@import("Scratch.zig"));
     std.testing.refAllDecls(@import("state_discipline.zig"));
+    std.testing.refAllDecls(@import("expect_err_message.zig"));
     std.testing.refAllDecls(@import("SExprTree.zig"));
     std.testing.refAllDecls(@import("SerialStringInterner.zig"));
     std.testing.refAllDecls(@import("SmallStringInterner.zig"));
