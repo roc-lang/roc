@@ -1319,10 +1319,24 @@ a wildcard and keeps it open, coverage must hold with that tail open in both
 positions. A wildcard keeps the tail open only if the rows cover its open
 alternative; when some combination of the open alternative is missed, the
 match closes the tail at every position sharing it, as it closes a tail whose
-tags every row names. A zero-column product has one value, but a
-product with an uninhabited column has none. A guard can fail, so its branch
-is checked for reachability but never contributes unconditional coverage. A
-record rest binds the remainder rather than testing a field.
+tags every row names. Exactly: a match closes an inference tail when some
+value with another tag in the tail's place, and a named tag everywhere else,
+goes unmatched, at any depth and under any wildcard; the other tag alone
+explains that miss. A value can need another tag in two or more places at
+once, as `(<other>, <other>)` does against `(A, _)` and `(_, A)`; once the
+first tails are closed, the match closes every tail such a remaining value has
+another tag in place of. Neither step depends on the order the check examines
+columns in, and since closing a tail only removes values, closing never makes
+another tail's open alternative go unmatched. Each step is a walk of the
+matrix with the other tails closed, and a final walk with every closed tail
+closed finds what the match misses. A row of wildcards ends a walk at once. A
+report lists at most eight missing patterns; when there are more, it gives
+their count if the walk saw them all, and otherwise calls the list examples,
+since finding the rest could take exponentially long. A zero-column product
+has one value, but a product with an uninhabited column has none. A guard can
+fail, so its branch is checked for reachability but never contributes
+unconditional coverage. A record rest binds the remainder rather than testing
+a field.
 Optional fields require no witness. Functions, recovery types, and
 field-presence terms are inhabited leaves. A nominal type has no leaf rule of
 its own: every nominal, builtin or not, is answered by its declared backing
