@@ -5009,7 +5009,7 @@ under each of them, except under a line that holds only closing delimiters.
 A comma between the parameters of a lambda is not a break.
 
 A blank line follows the values of a line or piece that has more of the
-statement below it.
+statement below it, unless the next line begins with a closing delimiter.
 
 Within a line, every value hangs from a connector at its anchor column and
 is written in the first row below the line where it touches neither the text

@@ -1092,14 +1092,16 @@ pub const Expr = union(enum) {
                 try tree.pushStringPair("source", ir.getIdent(e.source_ident));
                 const module_name = ir.moduleIdentityDisplayText(e.module_identity);
                 // Use the same builtin display marker as external lookups.
+                // A builtin's node and def numbers shift with every edit to
+                // the builtin module, so only other modules' are shown.
                 if (std.mem.eql(u8, module_name, "Builtin") or CIR.Import.isCompilerBuiltinImportName(module_name)) {
                     const field_begin = try tree.beginNamedNode("builtin");
                     try tree.endNodeWithoutChildren(field_begin);
                 } else {
                     try tree.pushStringPair("target-module", module_name);
+                    try tree.pushStringPairFmt("target-node", "{d}", .{e.target_node_idx});
+                    try tree.pushStringPairFmt("target-def", "{d}", .{@backingInt(e.target_def_idx)});
                 }
-                try tree.pushStringPairFmt("target-node", "{d}", .{e.target_node_idx});
-                try tree.pushStringPairFmt("target-def", "{d}", .{@backingInt(e.target_def_idx)});
                 try tree.endNodeWithoutChildren(begin);
             },
             .e_lookup_required => |e| {

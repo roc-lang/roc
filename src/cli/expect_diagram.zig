@@ -734,11 +734,11 @@ fn findBreaks(allocator: Allocator, text: []const u8) Allocator.Error![]Break {
         const token = tokenBreak(tag);
         if (token.depth == .closes) depth -|= 1;
         if (after_comma and !in_params) {
-            try breaks.append(allocator, .{ .offset = offset, .rank = depth * BreakClass.count + @intFromEnum(BreakClass.comma) });
+            try breaks.append(allocator, .{ .offset = offset, .rank = depth * BreakClass.count + @backingInt(BreakClass.comma) });
         } else if (token.class) |class| {
             // The name after a module's dot stays with the module.
             if (class != .chain or previous != .UpperIdent) {
-                try breaks.append(allocator, .{ .offset = offset, .rank = depth * BreakClass.count + @intFromEnum(class) });
+                try breaks.append(allocator, .{ .offset = offset, .rank = depth * BreakClass.count + @backingInt(class) });
             }
         }
         after_comma = tag == .Comma;
@@ -799,7 +799,7 @@ const Splitter = struct {
 
         // A chain's first step stays with what it is called on when the two
         // fit together.
-        if (loosest % BreakClass.count == @intFromEnum(BreakClass.chain)) {
+        if (loosest % BreakClass.count == @backingInt(BreakClass.chain)) {
             var first_step = first_break;
             while (self.breaks[first_step].rank != loosest) first_step += 1;
             var second_step = first_step + 1;
@@ -1016,8 +1016,18 @@ pub fn render(
                 try writer.endLine();
             }
 
-            // Values are set off from the source that follows them.
-            if (row_count != 0 and (!is_last_piece or line_end != shown.len)) try writer.endLine();
+            // Values are set off from the source that follows them, except
+            // from a line that begins by closing what the values are inside.
+            if (row_count != 0) {
+                const following = if (!is_last_piece)
+                    shown[pieces.items[piece_index + 1].start..pieces.items[piece_index + 1].end]
+                else if (line_end != shown.len)
+                    shown[line_end + 1 .. std.mem.findScalarPos(u8, shown, line_end + 1, '\n') orelse shown.len]
+                else
+                    "";
+                const next = std.mem.trimStart(u8, following, " \t\r");
+                if (next.len != 0 and std.mem.findScalar(u8, "})]", next[0]) == null) try writer.endLine();
+            }
         }
 
         if (line_end == shown.len) break;
