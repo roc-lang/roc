@@ -721,6 +721,11 @@ pub const Builder = struct {
     /// appends from here on is the body's one chunk (`finishProc`).
     body_mark: LirStore.BodyMark,
     frame_locals: std.ArrayList(LocalId) = .empty,
+    /// Statements reading a dynamic capture record (`emitCaptureRead`),
+    /// which the entry chain runs once the dynamic frame region is placed.
+    after_frame: std.ArrayList(LIR.CFStmt) = .empty,
+    /// Whether capture reads go to `after_frame`.
+    captures_after_frame: bool = false,
     binders: collections.DenseMapUnmanaged(BinderId, LocalId) = .empty,
     /// Where this worker's scope inputs are (`Tables.InputLayout`), once its
     /// table is taken (`beginTable`): the descriptors of its scope's
@@ -992,6 +997,7 @@ pub const Builder = struct {
 
     pub fn deinit(self: *Builder) void {
         self.frame_locals.deinit(self.allocator);
+        self.after_frame.deinit(self.allocator);
         self.binders.deinit(self.allocator);
         self.alias_scopes.deinit(self.allocator);
         self.recursive_slots.deinit(self.allocator);
@@ -2596,7 +2602,8 @@ pub const Builder = struct {
         // Entry chain, then the dynamic frame region, then the body.
         if (has_dynamic_frame) {
             try self.emitEntry(.{ .dyn = .{ .target = null, .data = try self.store.addStmtRow(LIR.DynOp, .frame_alloc), .next = undefined } });
-        }
+        } else if (self.after_frame.items.len != 0) invariant("a dynamic capture record has no frame region");
+        for (self.after_frame.items) |stmt| try self.emitEntry(stmt);
         if (carried) {
             for (args, proc_args, changed) |param, proc_arg, is_changed| {
                 if (!is_changed) continue;
@@ -3043,7 +3050,7 @@ pub const Builder = struct {
 
     /// Read a dynamic capture record at `capture_ptr`: its descriptor word,
     /// the descriptor and dictionary words (which the captured values'
-    /// descriptors compose from), then views of the captured values. Returns
+    /// descriptors compose from), then the captured values. Returns
     /// the capture values in the closed record's order: values, descriptors,
     /// dictionaries.
     /// The argument record of a generalized local procedure: its own
@@ -3073,26 +3080,38 @@ pub const Builder = struct {
     /// The captures of a dynamic capture record: its `word_count` words
     /// after its own descriptor and capacity, then its values.
     pub fn dynamicCaptures(self: *Builder, worker: lower.Worker, capture_ptr: LocalId, word_count: usize) Allocator.Error![]LocalId {
+        // The leading words own nothing and determine every descriptor, so
+        // the entry chain reads them as a closed record of words.
+        const leading = capture_record_leading_words + word_count;
+        const prefix_fields = try self.allocator.alloc(layout.StructField, leading);
+        defer self.allocator.free(prefix_fields);
+        for (prefix_fields, 0..) |*field, index| field.* = .{ .index = @intCast(index), .layout = .opaque_ptr };
+        const prefix = try self.closedLocal(try self.program.result.layouts.putStructFields(prefix_fields));
+        try self.emitEntry(try self.captureLoadStmt(prefix, capture_ptr));
         const record_desc = try self.closedLocal(.opaque_ptr);
-        try self.emitCaptureLoad(record_desc, capture_ptr);
-        // The record's bytes are in the allocation the reuse argument
-        // holds, so reads of them count as uses of it: a packing that
-        // reuses the allocation while a read is still to come retains it,
-        // and the runtime then packs afresh.
-        const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = record_desc, .storage = .view } });
-        try self.emitEntry(.{ .dyn = .{ .target = record, .data = try self.store.addStmtRow(LIR.DynOp, .{ .view = .{ .address = capture_ptr, .owner = self.reuse_arg } }), .next = undefined } });
+        try self.emitEntry(.{ .assign_ref = .{ .target = record_desc, .op = LIR.RefOp.field(prefix, 0), .next = undefined } });
         const values = try self.allocator.alloc(LocalId, worker.capture_types.len + word_count);
         for (0..word_count) |index| {
             const word = try self.closedLocal(.opaque_ptr);
-            try self.emitEntry(.{ .dyn = .{ .target = word, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = record, .desc = record_desc, .field_index = .{ .immediate = @intCast(capture_record_leading_words + index) } } }), .next = undefined } });
+            try self.emitEntry(.{ .assign_ref = .{ .target = word, .op = LIR.RefOp.field(prefix, @intCast(capture_record_leading_words + index)), .next = undefined } });
             values[worker.capture_types.len + index] = word;
         }
         // The captured values' types are read from the table, so it is read
-        // before them.
+        // before them, and before the record's ownership shape names their
+        // descriptors.
         if (word_count != 0) try self.beginTable(values[worker.capture_types.len]);
+        // The whole record is loaded as a closed one is, into frame storage
+        // once the frame region exists: ARC borrows it from the allocation
+        // the reuse argument holds, or takes it, so that the captures of a
+        // closure handed over unshared reach the body unshared and its field
+        // reads move them out.
+        const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = record_desc, .storage = .frame } });
+        self.store.getLocalPtr(record).product = try self.productShapeFields(leading, worker.capture_types, &.{}, &.{});
+        self.captures_after_frame = true;
+        try self.emitCaptureRead(try self.captureLoadStmt(record, capture_ptr));
         for (worker.capture_types, 0..) |ty, index| {
-            const local = try self.localOf(ty, .view);
-            try self.emitEntry(.{ .dyn = .{ .target = local, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = record, .desc = record_desc, .field_index = .{ .immediate = @intCast(capture_record_leading_words + word_count + index) } } }), .next = undefined } });
+            const local = try self.localOf(ty, .frame);
+            try self.emitCaptureRead(.{ .assign_ref = .{ .target = local, .op = LIR.RefOp.field(record, @intCast(leading + index)), .next = undefined } });
             values[index] = local;
         }
         return values;
@@ -3134,14 +3153,27 @@ pub const Builder = struct {
     /// ARC reads the captures out of it as `Box.unbox` reads a payload out of
     /// its box.
     pub fn emitCaptureLoad(self: *Builder, target: LocalId, capture_ptr: LocalId) Allocator.Error!void {
+        try self.emitEntry(try self.captureLoadStmt(target, capture_ptr));
+    }
+
+    fn captureLoadStmt(self: *Builder, target: LocalId, capture_ptr: LocalId) Allocator.Error!LIR.CFStmt {
         const owner = self.reuse_arg orelse invariant("an erased worker read its captures before its reuse argument");
-        try self.emitEntry(.{ .assign_low_level = .{
+        return .{ .assign_low_level = .{
             .target = target,
             .op = .erased_capture_load,
             .rc_effect = try self.store.addRcEffect(LIR.LowLevel.erased_capture_load.rcEffect()),
             .args = try self.store.addLocalSpan(&.{ capture_ptr, owner }),
             .next = undefined,
-        } });
+        } };
+    }
+
+    /// Emit a statement reading the worker's captures: into the entry
+    /// chain, or, for a dynamic capture record (`dynamicCaptures`), after
+    /// the dynamic frame region that holds the record is placed.
+    fn emitCaptureRead(self: *Builder, stmt: LIR.CFStmt) Allocator.Error!void {
+        if (!self.captures_after_frame) return self.emitEntry(stmt);
+        if (definedLocal(stmt)) |target| try self.entry_locals.put(self.allocator, target, {});
+        try self.after_frame.append(self.allocator, stmt);
     }
 
     /// Begin an erased-ABI worker whose captures are `field_layouts`: entry
@@ -6853,7 +6885,7 @@ pub const Builder = struct {
     }
 
     /// The value the recursive value slot `slot` (of type `slot_ty`) holds,
-    /// read in the entry chain.
+    /// read with the worker's captures (`emitCaptureRead`).
     fn readRecursiveSlot(self: *Builder, slot: LocalId, slot_ty: TypeId) Allocator.Error!LocalId {
         const tuple_ty = switch (self.program.store.get(slot_ty)) {
             .box => |payload| payload,
@@ -6864,9 +6896,9 @@ pub const Builder = struct {
             .primitive, .empty_record, .record, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a recursive value's slot does not hold a tuple"),
         })[0];
         const payload = try self.localOf(tuple_ty, .view);
-        try self.emitEntry(.{ .dyn = .{ .target = payload, .data = try self.store.addStmtRow(LIR.DynOp, .{ .box_payload_addr = .{ .box = slot, .desc = try self.descOf(tuple_ty) } }), .next = undefined } });
+        try self.emitCaptureRead(.{ .dyn = .{ .target = payload, .data = try self.store.addStmtRow(LIR.DynOp, .{ .box_payload_addr = .{ .box = slot, .desc = try self.descOf(tuple_ty) } }), .next = undefined } });
         const value = try self.localOf(value_ty, .view);
-        try self.emitEntry(.{ .dyn = .{ .target = value, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = payload, .desc = try self.descOf(tuple_ty), .field_index = .{ .immediate = 0 } } }), .next = undefined } });
+        try self.emitCaptureRead(.{ .dyn = .{ .target = value, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = payload, .desc = try self.descOf(tuple_ty), .field_index = .{ .immediate = 0 } } }), .next = undefined } });
         return value;
     }
 

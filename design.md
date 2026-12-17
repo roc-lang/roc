@@ -20346,7 +20346,8 @@ the callable is live) is placed by that flag (`heap_if_refcounted`). A record
 holding no reference-counted data loses nothing to shared captures and needs
 no release, so the callable is built in its frame storage; any other record
 gives a fresh allocation, which takes over the record's references, so a
-callee can update the captures in place. The rewrite only adds the
+callee handed it unshared takes the captures (`erased_capture_take`) and
+updates them in place. The rewrite only adds the
 `frame_callable` storage: every retain, release and transfer ARC placed for
 the callable stays, so a heap callable is handled exactly as one packed
 without frame storage, and a frame one finds the frame marker in each, and
@@ -20356,7 +20357,9 @@ since the frame form would have to release that allocation. Under hot
 reloading the code reference is retained as for a heap callable and
 released by the runtime when it builds in the frame. Thus a polymorphic
 `|xs, x| xs.update(0, |inner| inner.append(x)) ?? xs` allocates no closure
-when `x` is a number, and one per call when `x` is a string.
+when `x` is a number, and one per call when `x` is a string, and a
+polymorphic `|xs, ys, y| xs.update(0, |_| ys.append(y)) ?? xs` handed an
+unshared `ys` allocates the closure and appends to `ys` in place.
 
 A frame callable is laid out as a heap one, in storage of the statement's
 own that the backend reserves in its frame: 16 bytes whose last word is the
@@ -28472,10 +28475,17 @@ generates constraints per statement:
   (`LowLevel.deadLenderArg`). An erased procedure reads its capture record
   from the capture pointer once, at entry, and names its reuse argument as
   the load's owner: the allocation holding the capture bytes whenever the
-  caller transferred it. When a worker needs ownership of a closed-layout,
-  refcounted record, ARC's `erased_capture_take` acquires the captures
-  independently of the allocation's lifetime. Reading just the descriptor
-  of a dynamic capture does not acquire the record it describes.
+  caller transferred it. When a worker needs ownership of a refcounted
+  record, ARC's `erased_capture_take` acquires the captures independently
+  of the allocation's lifetime. A dynamic capture record is loaded the same
+  way, into a `frame` dynamic local whose product shape names its leading
+  words and its captures (`dynamicCaptures`), so the worker's reads of its
+  captures are field reads of an owned record, which ARC turns into takes
+  when the record dies there. Its dynamic layout may hold refcounted data,
+  so ARC selects the take for it as for a refcounted closed layout, and the
+  runtime's `roc_desc_capture_load` retains it through its descriptor, which
+  does nothing for a record holding none. Reading just the descriptor of a
+  dynamic capture does not acquire the record it describes.
   If the transfer is a unique heap allocation, its child units move directly
   to the body; only a reusable shell remains. The shell still owns any
   interpreter or hot-reload generation reference and must be repacked or

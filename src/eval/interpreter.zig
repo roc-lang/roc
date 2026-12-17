@@ -2703,6 +2703,11 @@ pub const Interpreter = struct {
                         current = assign.next;
                         continue;
                     }
+                    if (self.store.getLocal(assign.target).dyn != null) {
+                        try self.execDynCaptureLoad(frame, assign);
+                        current = assign.next;
+                        continue;
+                    }
                     const arg_locals = self.store.getLocalSpan(assign.args);
                     // Low-level operations read their arguments only for the
                     // duration of `evalLowLevel`, so short argument lists live
@@ -6598,24 +6603,7 @@ pub const Interpreter = struct {
             .erased_capture_load, .erased_capture_load_borrowed => try self.evalErasedCaptureLoad(args[0], ll.ret_layout),
             .erased_capture_take => blk: {
                 const value = try self.evalErasedCaptureLoad(args[0], ll.ret_layout);
-                if (self.readBoxedDataPointer(args[1])) |owner| {
-                    if (builtins.utils.isUnique(owner, &self.roc_ops)) {
-                        // Only the child units moved. The final drop of the
-                        // context still releases its retained interpreter.
-                        const payload = builtins.erased_callable.payloadPtr(owner);
-                        if (@intFromPtr(payload.callable_fn_ptr) == staticErasedCallableTrampolineAddress()) {
-                            // A host can copy a frozen step into a heap
-                            // allocation. Its owner trailer is not a context.
-                            payload.on_drop = null;
-                            payload.on_copy = null;
-                        } else {
-                            std.debug.assert(payload.callable_fn_ptr == &interpreterErasedCallableTrampoline);
-                            const context = erasedCallableInterpreterContextFromPayload(owner);
-                            context.drop_kind = @backingInt(ErasedCallableCaptureDrop.none);
-                        }
-                        break :blk value;
-                    }
-                }
+                if (self.takeUniqueCapture(self.readBoxedDataPointer(args[1]))) break :blk value;
                 self.performRcHelperRequired(.{ .op = .incref, .layout_idx = ll.ret_layout }, value, 1, .atomic);
                 break :blk value;
             },
@@ -8561,6 +8549,49 @@ pub const Interpreter = struct {
         });
         if (target_dynamic) return self.writeDynLocal(frame, assign.target, value.ptr);
         try self.setLocalChecked(frame, stmt_id, assign.target, value, false);
+    }
+
+    /// Move the capture out of `owner` when it is unique: its drop no longer
+    /// releases the capture, whose references now belong to the taker.
+    /// Returns false when the caller must retain the capture instead.
+    fn takeUniqueCapture(self: *LirInterpreter, owner: ?[*]u8) bool {
+        const ptr = owner orelse return false;
+        if (!builtins.utils.isUnique(ptr, &self.roc_ops)) return false;
+        // Only the child units moved. The final drop of the context still
+        // releases its retained interpreter.
+        const payload = builtins.erased_callable.payloadPtr(ptr);
+        if (@intFromPtr(payload.callable_fn_ptr) == staticErasedCallableTrampolineAddress()) {
+            // A host can copy a frozen step into a heap allocation. Its
+            // owner trailer is not a context.
+            payload.on_drop = null;
+            payload.on_copy = null;
+        } else {
+            std.debug.assert(payload.callable_fn_ptr == &interpreterErasedCallableTrampoline);
+            const context = erasedCallableInterpreterContextFromPayload(ptr);
+            context.drop_kind = @backingInt(ErasedCallableCaptureDrop.none);
+        }
+        return true;
+    }
+
+    /// Load a dynamic capture record into a dynamic target. A take moves
+    /// the record's references out of a unique owner, and otherwise retains
+    /// them through the record's descriptor; a borrowed load copies only.
+    fn execDynCaptureLoad(self: *LirInterpreter, frame: *Frame, assign: anytype) Error!void {
+        const args = self.store.getLocalSpan(assign.args);
+        const capture_word = @as(*align(1) const usize, @ptrCast(try self.localBytes(frame, GuardedList.at(args, 0)))).*;
+        if (capture_word == 0) {
+            return self.invariantFailedError("LIR/interpreter invariant violated: dynamic capture load of a null capture pointer", .{});
+        }
+        const capture: [*]u8 = @ptrFromInt(capture_word);
+        switch (assign.op) {
+            .erased_capture_load_borrowed => {},
+            .erased_capture_take => {
+                const owner = self.readBoxedDataPointer(try self.getLocalChecked(frame, GuardedList.at(args, 1)));
+                if (!self.takeUniqueCapture(owner)) boxy.walk.captureIncref(capture, 1, &self.roc_ops);
+            },
+            else => return self.invariantFailedError("LIR/interpreter invariant violated: dynamic capture load with {s}", .{@tagName(assign.op)}),
+        }
+        try self.writeDynLocal(frame, assign.target, capture);
     }
 
     /// Place every `frame`-storage dynamic local of the running procedure in

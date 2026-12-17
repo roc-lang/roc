@@ -8614,6 +8614,9 @@ fn generateCFStmtNode(self: *Self, work: *std.ArrayList(StmtWork), wa: Allocator
         .assign_low_level => |assign| if (self.store.stmtRowOrDefault(assign.extra).dyn_elem_desc) {
             try self.generateDynElemLowLevel(assign);
             try work.append(wa, .{ .node = .{ .stmt_id = assign.next, .stop = stop } });
+        } else if (self.localDyn(assign.target) != null) {
+            try self.generateDynCaptureLoad(assign);
+            try work.append(wa, .{ .node = .{ .stmt_id = assign.next, .stop = stop } });
         } else {
             if (!self.precomputed_overflow_results.contains(stmt_key)) {
                 const fusion = OverflowFusion.findResultConsumer(self.store, stmt_id);
@@ -10260,6 +10263,27 @@ fn emitRequestStore(self: *Self, request: u32, comptime field: []const u8, vt: V
     const value = try self.emitSetNewLocal(vt);
     try self.emitLocalGets(.{ request, value });
     try self.emitStoreOp(vt, (comptime wasm32FieldOffset(BoxyListOpRequest, field)) + extra_offset);
+}
+
+/// An erased worker's dynamic capture record loaded into its frame storage,
+/// borrowed or taken (`roc_desc_capture_load`); the only low-level operation
+/// with a dynamic target and no element descriptor.
+fn generateDynCaptureLoad(self: *Self, assign: anytype) Allocator.Error!void {
+    const take = switch (assign.op) {
+        .erased_capture_load_borrowed => false,
+        .erased_capture_take => true,
+        else => wasmInvariantFmt("WASM/codegen invariant violated: {s} has a dynamic target", .{@tagName(assign.op)}),
+    };
+    const args = self.store.getLocalSpan(assign.args);
+    const t = try self.dynTarget(assign.target);
+    try self.emitTargetAddress(t);
+    try self.emitProcLocal(GuardedList.at(args, 0));
+    try self.emitProcLocal(GuardedList.at(args, 1));
+    try self.emitI32Const(@intFromBool(take));
+    // No hot-reload header on wasm.
+    try self.emitI32Const(0);
+    try self.emitBoxyRuntimeCall(.capture_load);
+    try self.finishTarget(assign.target, t);
 }
 
 /// A list operation a `.boxy` generic body emits: its last argument is the

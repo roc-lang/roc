@@ -1538,8 +1538,8 @@ const Gen = struct {
         b.entry_hole = try b.newHole();
         const capture_ptr = try b.closedLocal(.opaque_ptr);
         // The reuse argument holds this worker's own dynamic capture record,
-        // which owns the capture views `dynamicCaptures` reads, so it exists
-        // before them.
+        // which `dynamicCaptures` borrows or takes, so it exists before
+        // them.
         _ = try b.beginReuseArg(.dynamic);
         const start: Builder.ErasedStart = .{
             .entry = b.entry_hole,

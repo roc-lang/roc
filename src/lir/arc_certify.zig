@@ -4220,6 +4220,8 @@ const Certifier = struct {
 
         // A take must be the only observation of the hidden capture address:
         // on the unique path its bytes no longer own the values they encode.
+        // A borrowed load of words that own nothing (a dynamic record's
+        // descriptor and table words) observes none of those values.
         const CaptureReads = struct {
             arg: LIR.LocalId,
             count: usize = 0,
@@ -4245,7 +4247,10 @@ const Certifier = struct {
             const current_stmt = self.store.getCFStmtImmediate(current);
             if (first_visit) try self.erased_owners.noteStmt(self.store, self.layouts, current_stmt.*);
             if (first_visit) if (capture_reads) |*reads| {
-                body_clone.forEachStmtRead(self.store, current_stmt.*, reads, CaptureReads.note);
+                const owns_nothing = current_stmt.* == .assign_low_level and
+                    current_stmt.assign_low_level.op == .erased_capture_load_borrowed and
+                    !self.isRc(current_stmt.assign_low_level.target);
+                if (!owns_nothing) body_clone.forEachStmtRead(self.store, current_stmt.*, reads, CaptureReads.note);
             };
             switch (current_stmt.*) {
                 .assign_ref => |assign| {

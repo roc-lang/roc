@@ -311,6 +311,20 @@ pub fn roc_desc_closure_frame_or_heap(
     return roc_desc_closure_frame(callable_fn, record, data, hot_reload_drop, hot_reload_copy);
 }
 
+/// Copy an erased worker's dynamic capture record at `capture` into `dst`,
+/// sized by the descriptor in its first word. With `take`, the copy also
+/// acquires the record's references, as `erased_capture_take` acquires a
+/// closed record's (`erased_callable.takeCapture`): when `owner`, the
+/// allocation the record lives in, is unique, its capture drop is cleared
+/// so its release or repack leaves the captures to the worker; otherwise
+/// the record is retained through its descriptor. Without `take` the copy
+/// borrows the record from `owner`.
+pub fn roc_desc_capture_load(dst: [*]u8, capture: [*]u8, owner: ?[*]u8, take: u8, hot_reload: u8) callconv(.c) void {
+    if (take != 0) _ = builtins.erased_callable.takeCapture(capture, owner, &roc_desc_capture_copy, hot_reload != 0, ops());
+    const size = captureRecordDesc(capture).size;
+    @memcpy(dst[0..size], capture[0..size]);
+}
+
 fn captureRecordDesc(record: [*]const u8) *const TypeDesc {
     return @ptrFromInt(readWord(record));
 }

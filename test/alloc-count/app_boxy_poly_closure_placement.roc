@@ -15,6 +15,12 @@ import pf.Host
 bump : List(List(a)), a -> List(List(a))
 bump = |xs, x| xs.update(0, |inner| inner.append(x)) ?? xs
 
+# The closure's body consumes a captured list. Handed over unshared, the
+# closure gives its captures to the body, so `ys` is appended in place and
+# the closure is the call's one allocation.
+refill : List(List(a)), List(a), a -> List(List(a))
+refill = |xs, ys, y| xs.update(0, |_| ys.append(y)) ?? xs
+
 run! : Str => Str
 run! = |input| {
 	# Derived from the runtime input so compile-time evaluation cannot remove
@@ -42,13 +48,27 @@ run! = |input| {
 	}
 	str_allocs = Host.alloc_count!() - str_before
 
+	var $lists = [List.with_capacity(count)]
+	list_before = Host.alloc_count!()
+	var $k = 0
+	while $k < count {
+		# Moving the inner list out of `$lists` leaves `ys` unshared.
+		ys = $lists.get(0) ?? []
+		$lists = refill($lists.set(0, []) ?? $lists, ys, $k)
+		$k = $k + 1
+	}
+	list_allocs = Host.alloc_count!() - list_before
+
 	scalar_len = $scalars.get(0).map_ok(List.len) ?? 0
 	str_len = $strs.get(0).map_ok(List.len) ?? 0
+	list_len = $lists.get(0).map_ok(List.len) ?? 0
 
 	expect scalar_len == count
 	expect str_len == count
 	expect scalar_allocs == 0
 	expect str_allocs == count
+	expect list_len == count
+	expect list_allocs == count
 
-	"scalar capture: ${scalar_len.to_str()} items, ${scalar_allocs.to_str()} allocations; string capture: ${str_len.to_str()} items, ${str_allocs.to_str()} allocations"
+	"scalar capture: ${scalar_len.to_str()} items, ${scalar_allocs.to_str()} allocations; string capture: ${str_len.to_str()} items, ${str_allocs.to_str()} allocations; list capture: ${list_len.to_str()} items, ${list_allocs.to_str()} allocations"
 }

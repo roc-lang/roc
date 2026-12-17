@@ -18776,6 +18776,30 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// A list operation a `.boxy` generic body emits: its last argument is
         /// the element descriptor, and its list, element, and result operands
         /// may be dynamic locals, read and written through their addresses.
+        /// An erased worker's dynamic capture record loaded into its frame
+        /// storage, borrowed or taken (`roc_desc_capture_load`); the only
+        /// low-level operation with a dynamic target and no element
+        /// descriptor.
+        fn generateDynCaptureLoad(self: *Self, assign: anytype) Allocator.Error!void {
+            const take = switch (assign.op) {
+                .erased_capture_load_borrowed => false,
+                .erased_capture_take => true,
+                else => base.invariant("LIR/codegen invariant violated: {s} has a dynamic target", .{@tagName(assign.op)}),
+            };
+            try self.spillAllVectorLocals();
+            const args = self.store.getLocalSpan(assign.args);
+            const dst = try self.dynTarget(assign.target);
+            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+            defer builder.deinit();
+            try addTargetArg(&builder, dst);
+            try self.addWordArg(&builder, GuardedList.at(args, 0));
+            try self.addWordArg(&builder, GuardedList.at(args, 1));
+            try builder.addImmArg(@intFromBool(take));
+            try builder.addImmArg(@intFromBool(self.hotReloadEnabled()));
+            try self.callBoxyRuntime(&builder, "roc_desc_capture_load");
+            try self.finishTarget(assign.target, dst);
+        }
+
         fn generateDynElemLowLevel(self: *Self, assign: anytype) Allocator.Error!void {
             try self.spillAllVectorLocals();
             const all_args = self.store.getLocalSpan(assign.args);
@@ -21460,6 +21484,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
                         .assign_low_level => |assign| if (self.store.stmtRowOrDefault(assign.extra).dyn_elem_desc) {
                             try self.generateDynElemLowLevel(assign);
+                            try work.append(wa, .{ .node = assign.next });
+                        } else if (self.localDyn(assign.target) != null) {
+                            try self.generateDynCaptureLoad(assign);
                             try work.append(wa, .{ .node = assign.next });
                         } else {
                             if (!self.precomputed_overflow_results.contains(stmt_key)) {
