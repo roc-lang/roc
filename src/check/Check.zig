@@ -864,6 +864,13 @@ erroneous_statements: collections.DenseMapUnmanaged(CIR.Statement.Idx, collectio
 /// up front would: the loop binds nothing and never iterates, so it evaluates
 /// its iterable and crashes.
 late_rejectable_for_loops: std.ArrayListUnmanaged(LateRejectableForLoop) = .empty,
+/// `dbg` expressions, `dbg` statements, and expression statements whose
+/// operand's type reached no error when they were checked. Each consumes its
+/// operand's value, as the expressions `relation_operands` records as
+/// evaluating their operands do, and the erroneous-value sweep retires each
+/// one whose operand's type has come to reach an error since
+/// (`retireConsumersOfLateErroneousOperands`).
+late_rejectable_operand_consumers: std.ArrayListUnmanaged(LateRejectableOperandConsumer) = .empty,
 /// Top-level destructuring definitions whose pattern was rejected, and
 /// whether each is already retired. A judgment made after the pattern was
 /// checked (see `rejectPatternFailureOwner`) records a `pending` one, which
@@ -2086,6 +2093,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .erroneous_value_exprs = .settled,
     .erroneous_statements = .settled,
     .late_rejectable_for_loops = .settled,
+    .late_rejectable_operand_consumers = .settled,
     .rejected_destructure_defs = .settled,
     .call_operand_type_error_exprs = .keyed,
     .retired_operand_sequences = .keyed,
@@ -9950,6 +9958,10 @@ fn checkForInfiniteType(
         .infinite => .{ .infinite_recursion = data },
     });
     try occurs.collectReachable(self.types, &self.occurs_scratch, var_, reported);
+    // The cycle itself becomes `.err` too, as in `rejectSettledInfiniteTypes`,
+    // so no checked type holds it: a use's instantiated copy of the rejected
+    // type and every other type that reaches the cycle reaches the error.
+    try self.types.setVarContent(err_var, .err);
     try self.types.setVarContent(var_, .err);
     return true;
 }
@@ -23408,10 +23420,14 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: Fx, env: *Env) std.m
     // erroneous at the use. The value is still evaluated once, for its
     // effects, by a root of its own (`recordValuelessTopLevelValue`). An
     // effectful value is rejected instead, and never evaluated at compile time.
-    const value_always_crashes = applied_annotation == null and platform_required == null and !def_does_fx.isEffectful() and
+    // An erroneous annotation declares no type, so a value annotated with one
+    // is unannotated here: its right-hand side is already the runtime error,
+    // and every use of it is erroneous at the use.
+    const annotation_erroneous = if (applied_annotation) |annotation_idx| self.cir.store.getAnnotation(annotation_idx).erroneous else false;
+    const value_always_crashes = (applied_annotation == null or annotation_erroneous) and platform_required == null and !def_does_fx.isEffectful() and
         self.patternNodeTag(def.pattern) == .pattern_identifier and
         !def_is_function and
-        try self.exprAlwaysCrashes(def.expr, .erroneous_values_crash);
+        (annotation_erroneous or try self.exprAlwaysCrashes(def.expr, .erroneous_values_crash));
     if (value_always_crashes) {
         try self.recordValuelessTopLevelValue(def);
     } else if (applied_annotation == null and platform_required == null and try self.exprAlwaysCrashes(def.expr, .only_explicit_crashes)) {
@@ -23433,8 +23449,12 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: Fx, env: *Env) std.m
         try self.checkEffectfulFunctionName(def.pattern, def.expr);
     }
 
-    // Unify the ptrn and the expr
-    const ptrn_result = try self.unify(ptrn_var, expr_var, env);
+    // Unify the ptrn and the expr. A value that always crashes binds
+    // nothing, so its name is not related to the value: the value's error
+    // stays out of the name's class, which a reference to the name inside
+    // the value's own right-hand side shares (design.md "Every Rejection Is
+    // Explicit Recovery").
+    const ptrn_result: unifier.Result = if (value_always_crashes) .suppressed_by_error else try self.unify(ptrn_var, expr_var, env);
     if (ptrn_result.isProblem() and self.exprNodeTag(def.expr) != .malformed) {
         const diagnostic = try self.cir.addDiagnostic(.{ .erroneous_value_expr = .{
             .region = self.cir.store.getExprRegion(def.expr),
@@ -33614,7 +33634,19 @@ const ExprCheckFrame = struct {
                 .annotation = self.annotation,
                 .binding_pattern = self.binding_pattern,
             });
-            if (!annotation_result.isEstablished()) {
+            // An erroneous annotation declares no type, so the definition's
+            // right-hand side becomes the runtime error even when the
+            // relation never met the annotation's error (design.md "Every
+            // Rejection Is Explicit Recovery").
+            const annotation_erroneous = if (self.annotation) |annotation_idx|
+                checker.cir.store.getAnnotation(annotation_idx).erroneous
+            else
+                false;
+            // An annotation-only declaration names no value, whatever its
+            // annotation says, so it has no executable value to retire: every
+            // reference to it is already erroneous at the reference.
+            const names_value = checker.cir.store.exprKind(self.expr_idx) != .e_anno_only;
+            if (names_value and (!annotation_result.isEstablished() or annotation_erroneous)) {
                 // Suppression by an erroneous annotation does not establish
                 // the relation either; its executable value must be retired.
                 // The diagnostic belongs to checking, but later stages need an
@@ -33639,15 +33671,11 @@ const ExprCheckFrame = struct {
                 // does an annotation that is itself erroneous (for example, one
                 // naming an undeclared type). Other annotated values are the
                 // executable boundary and must themselves become the runtime error.
-                const annotation_erroneous = if (self.annotation) |annotation_idx|
-                    checker.cir.store.getAnnotation(annotation_idx).erroneous
-                else
-                    false;
                 const is_method_callable = !annotation_erroneous and
                     isFunctionDef(&checker.cir.store, self.expr_idx) and
                     checker.varIsFunctionType(anno_vars.anno_var_backup) and
                     checker.exprDefinesMethod(self.expr_idx);
-                if (!is_method_callable) {
+                if (names_value and !is_method_callable) {
                     try checker.markErroneousValueExpr(self.expr_idx);
                 }
                 // If there was an annotation AND the expr contains errors, then unify the
@@ -33663,7 +33691,7 @@ const ExprCheckFrame = struct {
                 // recursive alias or an undeclared type). The annotation gives
                 // the expression no instantiable type, so the expression must
                 // itself become the runtime error.
-                if (annotation_result == .suppressed_by_error) {
+                if (names_value and annotation_result == .suppressed_by_error) {
                     try checker.markErroneousValueExpr(self.expr_idx);
                 }
                 // Make the explicit annotation the checked root for
@@ -36815,6 +36843,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 return .done;
             }
 
+            try self.late_rejectable_operand_consumers.append(self.gpa, .{ .statement = .{ .statement = stmt_idx, .operand = expr.expr } });
             // Statements must evaluate to {}. The statement only consults its
             // expression's value, whose solved class is shared with the
             // producer (a call's result is its callee's return slot), so a
@@ -36854,6 +36883,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 try self.markErroneous(stmt_var);
                 return .done;
             }
+            try self.late_rejectable_operand_consumers.append(self.gpa, .{ .statement = .{ .statement = stmt_idx, .operand = expr.expr } });
             _ = try self.unify(stmt_var, expr_var, env);
             return .done;
         },
@@ -36909,6 +36939,15 @@ const DestructureRetirement = enum { pending, retired };
 
 /// A `for` loop whose iterable a later judgment may still reject (see
 /// `late_rejectable_for_loops`).
+/// A consumer of one operand's value that `late_rejectable_operand_consumers`
+/// records.
+const LateRejectableOperandConsumer = union(enum) {
+    /// A `dbg` expression.
+    expr: CIR.Expr.Idx,
+    /// A `dbg` statement or an expression statement, and its operand.
+    statement: struct { statement: CIR.Statement.Idx, operand: CIR.Expr.Idx },
+};
+
 const LateRejectableForLoop = struct {
     owner: union(enum) {
         statement: CIR.Statement.Idx,
@@ -38649,6 +38688,7 @@ fn resumeDbgCheck(self: *Self, task: *ExprTask, state: *SingleChildCheck, env: *
     // Operand Retirement): the runtime error evaluates the operand, which
     // crashes before anything is inspected.
     if (try self.retireCallLikeExprWithErroneousOperands(frame.expr_idx, frame.expr_var, &.{frame.expr.e_dbg.expr})) return .done;
+    try self.late_rejectable_operand_consumers.append(self.gpa, .{ .expr = frame.expr_idx });
     try self.unifyWith(frame.expr_var, .{ .structure = .empty_record }, env);
     return .done;
 }
@@ -45199,6 +45239,68 @@ fn retireForLoopsOverLateRejectedIterables(self: *Self) Allocator.Error!void {
     }
 }
 
+/// Retire each consumer of an operand's value whose operand's type has come
+/// to reach an error since the consumer was checked, exactly as Erroneous Call
+/// Operand Retirement retires one whose operand's type reaches an error when
+/// it is checked. A definition can be rejected after a use of it was checked
+/// (a later member of its recursive group relates it to a mismatched type,
+/// or the settled walk finds its type infinite), so the use's type reaches
+/// the error only now, and a consumer that reads the use's value would
+/// otherwise reach post-check lowering holding an erroneous type. The
+/// consumer evaluates its operands up to that one and crashes there, and a
+/// consumer of the consumer keeps reading the consumer's own type.
+fn retireConsumersOfLateErroneousOperands(self: *Self) Allocator.Error!void {
+    // A store that has never held error content has no type to reach one.
+    if (!self.types.mayContainErrorState()) return;
+    var operands: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+    defer operands.deinit(self.gpa);
+    var consumers = self.relation_operands.iterator();
+    while (consumers.next()) |entry| {
+        if (!entry.value_ptr.evaluates_operands) continue;
+        try self.retireConsumerOfLateErroneousOperand(entry.key_ptr.*, &operands);
+    }
+    var index: usize = 0;
+    while (index < self.late_rejectable_operand_consumers.items.len) {
+        switch (self.late_rejectable_operand_consumers.items[index]) {
+            .expr => |expr_idx| if (!try self.retireConsumerOfLateErroneousOperand(expr_idx, &operands)) {
+                index += 1;
+                continue;
+            },
+            .statement => |statement| {
+                if (!try self.varReachesError(ModuleEnv.varFrom(statement.operand))) {
+                    index += 1;
+                    continue;
+                }
+                self.call_operand_type_error_exprs.items[nodeSlot(statement.operand)] = true;
+                try self.markErroneousValueExpr(statement.operand);
+                const recorded = try self.erroneous_statements.getOrPut(self.gpa, statement.statement);
+                if (!recorded.found_existing) recorded.value_ptr.* = .some(statement.operand);
+            },
+        }
+        _ = self.late_rejectable_operand_consumers.swapRemove(index);
+    }
+}
+
+/// Retire `expr_idx` when an operand it evaluates has a type that reaches an
+/// error (`retireConsumersOfLateErroneousOperands`), returning whether it did.
+fn retireConsumerOfLateErroneousOperand(
+    self: *Self,
+    expr_idx: CIR.Expr.Idx,
+    operands: *std.ArrayListUnmanaged(CIR.Expr.Idx),
+) Allocator.Error!bool {
+    if (self.erroneous_value_exprs.contains(expr_idx)) return false;
+    if (self.cir.store.exprKind(expr_idx) == .e_runtime_error) return false;
+    operands.clearRetainingCapacity();
+    try self.appendEvaluationOperands(expr_idx, operands);
+    const erroneous = for (operands.items) |operand| {
+        if (try self.varReachesError(ModuleEnv.varFrom(operand))) break operand;
+    } else return false;
+    self.call_operand_type_error_exprs.items[nodeSlot(erroneous)] = true;
+    try self.markErroneousValueExpr(expr_idx);
+    try self.recordRetiredOperandSequence(expr_idx);
+    return true;
+}
+
 /// A consumer that rejected a lookup poisoned only that use's own occurrence
 /// (`Store.poisonOnMismatch`), so the referenced binding keeps its type and the
 /// use alone becomes the runtime error.
@@ -45213,6 +45315,7 @@ fn retireErroneousLookupOccurrence(self: *Self, expr_idx: CIR.Expr.Idx) Allocato
 
 fn poisonErroneousValueExprs(self: *Self) Allocator.Error!void {
     try self.retireForLoopsOverLateRejectedIterables();
+    try self.retireConsumersOfLateErroneousOperands();
 
     var rejected_defs = self.rejected_destructure_defs.iterator();
     while (rejected_defs.next()) |entry| {
