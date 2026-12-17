@@ -1197,7 +1197,9 @@ pub const Payload = extern union {
     /// type annotation. When it replaced a source node in place,
     /// `source_node` is that node's position in the store's
     /// `replaced_source_nodes`; it is absent when the node was malformed in
-    /// source or settles a deferred import reference.
+    /// source or settles a deferred import reference. A node malformed in
+    /// source may still evaluate operands: an access with nothing after its
+    /// dot evaluates its receiver.
     pub const Malformed = extern struct {
         diagnostic: u32,
         source_node: collections.OptionalU32 = .none,

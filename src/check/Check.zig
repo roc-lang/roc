@@ -34028,6 +34028,7 @@ const ExprTaskState = union(enum) {
     for_: ForLoopCheck,
     return_: SingleChildCheck,
     run_low_level: OperandsCheck,
+    runtime_error: RuntimeErrorCheck,
 };
 
 /// Check an expression tree. Every expression that checks child expressions
@@ -34226,6 +34227,7 @@ fn exprTaskState(expr: CIR.Expr) ?ExprTaskState {
         .e_for => .{ .for_ = .{} },
         .e_return => .{ .return_ = .{} },
         .e_run_low_level => .{ .run_low_level = .{} },
+        .e_runtime_error => |runtime_error| if (runtime_error.evaluated.span.len == 0) null else .{ .runtime_error = .{} },
         .e_str_segment,
         .e_bytes_literal,
         .e_num,
@@ -34252,7 +34254,6 @@ fn exprTaskState(expr: CIR.Expr) ?ExprTaskState {
         .e_derived_method,
         .e_break,
         .e_hosted_lambda,
-        .e_runtime_error,
         .e_deferred_import_ref,
         => null,
     };
@@ -34290,6 +34291,7 @@ fn resumeExprTask(self: *Self, task: *ExprTask, env: *Env, child_does_fx: ?Fx, c
             .type_dispatch_call,
             .return_,
             .run_low_level,
+            .runtime_error,
             => task.does_fx = task.does_fx.with(does_fx),
         }
     }
@@ -34325,6 +34327,7 @@ fn resumeExprTask(self: *Self, task: *ExprTask, env: *Env, child_does_fx: ?Fx, c
         .for_ => |*state| self.resumeForExprCheck(task, state, env, child_does_fx, child_request),
         .return_ => |*state| self.resumeReturnCheck(task, state, env, child_request),
         .run_low_level => |*state| self.resumeRunLowLevelCheck(task, state, env, child_request),
+        .runtime_error => |*state| self.resumeRuntimeErrorCheck(task, state, child_request),
     };
 }
 
@@ -34361,6 +34364,7 @@ fn abortExprTask(self: *Self, task: *ExprTask, env: *Env) void {
         .for_,
         .return_,
         .run_low_level,
+        .runtime_error,
         => {},
     }
     task.frame.deinit(self, env);
@@ -38653,6 +38657,31 @@ fn resumeDbgCheck(self: *Self, task: *ExprTask, state: *SingleChildCheck, env: *
     return .done;
 }
 
+const RuntimeErrorCheck = struct {
+    next: u32 = 0,
+};
+
+/// Check a runtime error that evaluates operands before it crashes
+/// (`CIR.Expr.e_runtime_error.evaluated`). Canonicalization writes one for an
+/// access with nothing after its dot, which keeps its receiver. The operands
+/// are complete expressions and are checked like any others, in evaluation
+/// order; the runtime error itself is erroneous whatever their types are.
+/// It records the operands it evaluates (`recordRetiredOperandSequence`), and
+/// the erroneous-value sweep ends that sequence before an operand that
+/// cannot be evaluated, as it does for an expression checking retired.
+fn resumeRuntimeErrorCheck(self: *Self, task: *ExprTask, state: *RuntimeErrorCheck, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+    const frame = &task.frame;
+    const operands = self.cir.store.sliceExpr(frame.expr.e_runtime_error.evaluated);
+    if (state.next < operands.len) {
+        child_request.* = .{ .expr = operands[state.next], .expected = frame.nested_expected.forStatement() };
+        state.next += 1;
+        return .child;
+    }
+    try self.retireCallLikeExpr(frame.expr_idx, frame.expr_var);
+    try self.recordRetiredOperandSequence(frame.expr_idx);
+    return .done;
+}
+
 fn resumeReturnCheck(self: *Self, task: *ExprTask, state: *SingleChildCheck, env: *Env, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     const frame = &task.frame;
     const ret = frame.expr.e_return;
@@ -39692,7 +39721,8 @@ const RetiredOperandSequence = struct { start: u32, len: u32 };
 /// up to and including the first erroneous one. Evaluation is strict, so
 /// every operand before that one runs, with its effects, and the erroneous
 /// operand's own evaluation is where the program crashes. An expression with
-/// no erroneous operand records nothing.
+/// no erroneous operand records nothing, unless it is a runtime error written
+/// with operands, which evaluates all of them and then crashes itself.
 fn recordRetiredOperandSequence(self: *Self, expr_idx: CIR.Expr.Idx) Allocator.Error!void {
     const start: u32 = @intCast(self.retired_operand_pool.items.len);
     try self.appendEvaluationOperands(expr_idx, &self.retired_operand_pool);
@@ -39701,6 +39731,10 @@ fn recordRetiredOperandSequence(self: *Self, expr_idx: CIR.Expr.Idx) Allocator.E
         if (try self.operandIsErroneousValue(operand)) break index;
     } else null;
     const index = erroneous_index orelse {
+        if (operands.len != 0 and self.cir.store.exprKind(expr_idx) == .e_runtime_error) {
+            try self.retired_operand_sequences.put(expr_idx, .{ .start = start, .len = @intCast(operands.len) });
+            return;
+        }
         self.retired_operand_pool.shrinkRetainingCapacity(start);
         _ = self.retired_operand_sequences.remove(expr_idx);
         return;
@@ -39802,6 +39836,7 @@ fn noteUnusableJoin(self: *Self, expr: CIR.Expr.Idx) Allocator.Error!void {
 fn appendEvaluationOperands(self: *Self, expr_idx: CIR.Expr.Idx, pool: *std.ArrayListUnmanaged(CIR.Expr.Idx)) Allocator.Error!void {
     const store = &self.cir.store;
     switch (store.exprKind(expr_idx)) {
+        .e_runtime_error => try pool.appendSlice(self.gpa, store.sliceExpr(store.exprView(expr_idx).e_runtime_error.get(.evaluated))),
         .e_call => {
             const call = store.exprView(expr_idx).e_call.decode();
             try pool.append(self.gpa, call.func);
@@ -39885,7 +39920,6 @@ fn appendEvaluationOperands(self: *Self, expr_idx: CIR.Expr.Idx, pool: *std.Arra
         .e_zero_argument_tag,
         .e_closure,
         .e_lambda,
-        .e_runtime_error,
         .e_crash,
         .e_expect_err,
         .e_expect,
@@ -45231,7 +45265,18 @@ fn poisonErroneousValueExprs(self: *Self) Allocator.Error!void {
     while (iter.next()) |expr_idx| {
         const erroneous_expr_kind = self.cir.store.exprKind(expr_idx.*);
         const erroneous_expr = self.cir.store.exprAs(expr_idx.*, .e_call);
-        if (erroneous_expr_kind == .e_runtime_error) continue;
+        if (erroneous_expr_kind == .e_runtime_error) {
+            // A runtime error canonicalization wrote with operands still
+            // names all of them. It evaluates only the ones that can be
+            // evaluated, like an expression retired for an erroneous operand.
+            if (self.cir.store.isSourceRuntimeErrorWithOperands(expr_idx.*)) {
+                const sequence = self.retired_operand_sequences.get(expr_idx.*) orelse
+                    base.invariant("check invariant violated: a runtime error's source operands were not checked", .{});
+                const diagnostic_idx = self.cir.store.exprView(expr_idx.*).e_runtime_error.get(.diagnostic);
+                try self.replaceExprWithRuntimeErrorAfterOperands(expr_idx.*, diagnostic_idx, sequence);
+            }
+            continue;
+        }
         if (erroneous_expr_kind == .e_call) {
             try self.runtime_error_call_callees.put(self.gpa, erroneous_expr.?.func, {});
         }
