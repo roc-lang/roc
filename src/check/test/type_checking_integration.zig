@@ -6806,7 +6806,7 @@ test "check type - recursive type - infinite" {
         \\```roc
         \\func = |a| func([a])
         \\```
-        \\^^^^^^^^^^^^^^^^^^^^
+        \\^^^^
         \\
         \\Here is my best effort at writing down the type. You will see `<RecursiveType>` for parts of the type that repeat infinitely.
         \\
@@ -6848,11 +6848,8 @@ test "check type - recursive type - anonymous recursion" {
         \\I am inferring a recursive type that has no name somewhere in `len`.
         \\```roc
         \\len = |linked_list|
-        \\  match linked_list {
-        \\    Cons(_a, rest) => 1 + len(rest)
-        \\    Nil => 0.U8
-        \\  }
         \\```
+        \\^^^
         \\
         \\Here is the type I'm inferring. You will see `<RecursiveType>` for parts of the type that repeat.
         \\
