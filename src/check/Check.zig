@@ -33689,10 +33689,13 @@ const ExprCheckFrame = struct {
 
         if (self.mb_anno_vars == null) {
             if (self.annotation) |annotation_idx| {
-                // The annotation is erroneous and declares no type: the
-                // expression was checked without it and is the runtime error.
+                // The annotation is erroneous and declares no type. The body
+                // was checked without it, so nothing the body solved is
+                // related to it; the expression itself is the runtime error,
+                // whose checked type is the annotation's.
                 std.debug.assert(checker.cir.store.getAnnotation(annotation_idx).erroneous);
                 try checker.markErroneousValueExpr(self.expr_idx);
+                _ = try checker.unify(self.expr_var_raw, ModuleEnv.varFrom(annotation_idx), env);
             }
             if (try checker.varReachesError(self.expr_var)) {
                 try checker.markErroneousValueExpr(self.expr_idx);
@@ -33904,9 +33907,10 @@ fn beginExprCheckFrame(
     // `mb_anno_vars` and `nested_expected` already hold the values for an
     // expression with neither an annotation nor an expected type. An
     // annotation whose generated type is erroneous declares no type, so its
-    // expression is checked as if unannotated and nothing is related to the
-    // annotation (design.md "Every Rejection Is Explicit Recovery"); the frame
-    // retires the expression once it is checked.
+    // body is checked as if unannotated and nothing the body solves is
+    // related to the annotation (design.md "Every Rejection Is Explicit
+    // Recovery"); the frame retires the expression once it is checked, and
+    // only the retired expression takes the annotation's type.
     var took_over = false;
     const materialized_annotation: ?CIR.Annotation.Idx = if (expr == .e_closure) null else if (expected.annotation) |annotation_idx| blk: {
         took_over = try self.takeOverRetainedAnnotation(annotation_idx, env);
@@ -33923,6 +33927,8 @@ fn beginExprCheckFrame(
     } else null;
     if (expr == .e_closure) {
         frame.expr_var = expr_var_raw;
+    } else if (frame.annotation != null and materialized_annotation == null) {
+        frame.expr_var = try self.fresh(env, expr_region);
     } else if (materialized_annotation) |annotation_idx| {
         const anno_var = ModuleEnv.varFrom(annotation_idx);
         const anno_backup = if (took_over)
@@ -36622,13 +36628,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             }
             try self.recordHoistBindingCandidate(decl_stmt.pattern, decl_stmt.expr, decl.expectation.hoist_position);
             if (self.erroneous_value_exprs.contains(decl_stmt.expr)) {
-                // An annotated name keeps its annotation's type for its uses,
-                // unless the annotation is erroneous and declares none.
-                const declares_type = if (applied_annotation) |annotation_idx|
-                    !self.cir.store.getAnnotation(annotation_idx).erroneous
-                else
-                    false;
-                if (!declares_type) try self.markErroneousValuePattern(decl_stmt.pattern);
+                if (applied_annotation == null) try self.markErroneousValuePattern(decl_stmt.pattern);
                 // Destructuring an erroneous value binds nothing, so every
                 // name the pattern introduces is erroneous, annotated or not.
                 if (self.cir.store.patternKind(decl_stmt.pattern) != .assign) try self.markPatternBindingsErroneous(decl_stmt.pattern);

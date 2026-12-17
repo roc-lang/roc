@@ -3362,11 +3362,8 @@ test "check type - def - forward ref" {
 }
 
 test "check type - def - nested lambda with wrong annotation" {
-
-    // Currently the below produces two errors instead of just one.
-    // NOTE: Num(a) syntax is deprecated - this test may need updating when it's re-enabled
     const source =
-        \\curried_add : Num(a), Num(a), Num(a), Num(a) -> Num(a)
+        \\curried_add : I64, I64, I64, I64 -> I64
         \\curried_add = |a| |b| |c| |d| a + b + c + d
     ;
     try checkTypesModule(source, .fail, "Type Mismatch");
