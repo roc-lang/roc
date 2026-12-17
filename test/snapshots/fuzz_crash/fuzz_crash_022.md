@@ -66,30 +66,6 @@ DECLARATION HAS NO VALUE - fuzz_crash_022.md:5:1:5:20
 			(source-region (file "fuzz_crash_022.md") (start 1 15) (end 1 16) (annotation error) (line-text "app [main!] { |f: platform \"c\" }"))))
 	(report
 		(severity runtime_error)
-		(title "Unexpected Type Syntax")
-		(region (start 1 19) (end 1 27))
-		(headline
-			(reflow "I was parsing a type annotation, and this token cannot start a type here."))
-		(document
-			(reflow "Types can be type variables, uppercase type names, function types, tuples, records, or tag unions.")
-			(line-break)
-			(line-break)
-			(text "For example:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "List(U64)")
-			(annotation-end)
-			(line-break)
-			(line-break)
-			(annotated code "platform")
-			(reflow " is reserved by Roc, so it cannot be used as a name in this position.")
-			(line-break)
-			(line-break)
-			(source-region (file "fuzz_crash_022.md") (start 1 19) (end 1 27) (annotation error) (line-text "app [main!] { |f: platform \"c\" }"))))
-	(report
-		(severity runtime_error)
 		(title "Unexpected Statement")
 		(region (start 1 28) (end 1 29))
 		(headline
@@ -447,14 +423,6 @@ DECLARATION HAS NO VALUE - fuzz_crash_022.md:5:1:5:20
 			(line-break)
 			(source-region (file "fuzz_crash_022.md") (start 9 1) (end 9 1) (annotation error) (line-text ""))))
 	(report
-		(severity runtime_error)
-		(title "Malformed Type")
-		(region (start 1 19) (end 1 27))
-		(headline
-			(reflow "This type annotation is malformed or contains invalid syntax."))
-		(document
-			(source-region (file "fuzz_crash_022.md") (start 1 19) (end 1 27) (annotation error) (line-text "app [main!] { |f: platform \"c\" }"))))
-	(report
 		(severity warning)
 		(title "Unused Variable")
 		(region (start 6 12) (end 6 14))
@@ -493,7 +461,7 @@ DECLARATION HAS NO VALUE - fuzz_crash_022.md:5:1:5:20
 ~~~
 # TOKENS
 ~~~zig
-KwApp,OpenSquare,LowerIdent,CloseSquare,OpenCurly,OpBar,LowerIdent,OpColon,KwPlatform,StringStart,StringPart,StringEnd,CloseCurly,
+KwApp,OpenSquare,LowerIdent,CloseSquare,OpenCurly,OpBar,LowerIdent,OpColon,LowerIdent,StringStart,StringPart,StringEnd,CloseCurly,
 UpperIdent,OpColon,UpperIdent,
 LowerIdent,OpColon,UpperIdent,OpArrow,UpperIdent,
 LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,KwIf,OpenRound,LowerIdent,OpGreaterThan,Int,OpBang,CloseRound,StringStart,StringPart,StringEnd,KwElse,StringStart,StringPart,StringEnd,
@@ -506,7 +474,7 @@ EndOfFile,
 	(malformed-header (tag "expected_package_or_platform_name"))
 	(statements
 		(s-type-anno (name "f")
-			(ty-malformed (tag "ty_anno_unexpected_token")))
+			(ty-var (raw "platform")))
 		(s-malformed (tag "statement_unexpected_token"))
 		(s-malformed (tag "statement_unexpected_token"))
 		(s-malformed (tag "statement_unexpected_token"))
@@ -530,7 +498,7 @@ EndOfFile,
 ~~~
 # FORMATTED
 ~~~roc
-f :
+f : platform
 
 UserId : U64
 
@@ -544,9 +512,9 @@ getUser = |id| if
 (can-ir
 	(d-let
 		(p-assign (ident "f"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
-			(ty-malformed)))
+			(ty-rigid-var (name "platform"))))
 	(d-let
 		(p-assign (ident "ser"))
 		(e-anno-only)
@@ -574,14 +542,14 @@ getUser = |id| if
 ~~~clojure
 (inferred-types
 	(defs
-		(patt (type "Error"))
+		(patt (type "platform"))
 		(patt (type "UserId -> Str"))
 		(patt (type "_arg -> {}")))
 	(type_decls
 		(alias (type "UserId")
 			(ty-header (name "UserId"))))
 	(expressions
-		(expr (type "Error"))
+		(expr (type "platform"))
 		(expr (type "UserId -> Str"))
 		(expr (type "_arg -> {}"))))
 ~~~

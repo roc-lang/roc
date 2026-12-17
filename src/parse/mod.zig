@@ -1805,3 +1805,58 @@ test "issue 13892: header-only keywords are plain identifiers outside the module
         try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
     }
 }
+
+test "issue 13892: only header occurrences of header words get keyword tokens" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\platform ""
+        \\    requires { main : I64 }
+        \\    exposes []
+        \\    packages {}
+        \\    provides { "roc_main": main_for_host }
+        \\    hosted {}
+        \\    targets: { inputs_dir: "targets/", x64glibc: { inputs: [app] } }
+        \\
+        \\main_for_host = { platform: requires, exposes: packages, provides: hosted, targets: app }
+    ;
+    var env = try CommonEnv.init(gpa, source);
+    defer env.deinit(gpa);
+    const ast = try file(gpa, &env);
+    defer ast.deinit();
+    try std.testing.expectEqual(@as(usize, 0), ast.tokenize_diagnostics.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+
+    const body_start = std.mem.find(u8, source, "main_for_host =").?;
+    var header_keywords: usize = 0;
+    for (ast.tokens.tokens.items(.tag), 0..) |tag, index| {
+        const region = ast.tokens.resolve(@intCast(index));
+        const text = source[region.start.offset..region.end.offset];
+        const header_keyword = tokenize.Token.header_keywords.get(text) orelse continue;
+        if (region.start.offset < body_start and !std.mem.eql(u8, text, "app")) {
+            try std.testing.expectEqual(header_keyword, tag);
+            header_keywords += 1;
+        } else {
+            try std.testing.expectEqual(tokenize.Token.Tag.LowerIdent, tag);
+        }
+    }
+    // platform, requires, exposes, packages, provides, hosted, targets
+    try std.testing.expectEqual(@as(usize, 7), header_keywords);
+}
+
+test "issue 13892: a headerless file may start with a definition named after a header keyword" {
+    const gpa = std.testing.allocator;
+    const sources = [_][]const u8{
+        "platform = \"windows\"\n",
+        "module : Str\nmodule = \"English Lesson\"\n",
+        "app = 1\n",
+    };
+    for (sources) |source| {
+        var env = try CommonEnv.init(gpa, source);
+        defer env.deinit(gpa);
+        const ast = try file(gpa, &env);
+        defer ast.deinit();
+        try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+        const file_header = ast.store.getHeader(ast.store.getFile().header);
+        try std.testing.expect(file_header == .type_module);
+    }
+}
