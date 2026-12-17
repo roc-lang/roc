@@ -17510,11 +17510,13 @@ const DraftFnSlot = union(enum(u8)) {
 };
 
 /// A computed callable's callee: the binding whose value a call restores,
-/// and the request node the value is restored at.
+/// the request node the value is restored at, and the evidence the call's
+/// edge supplies for the requirements the binding's entry wrapper takes.
 const DraftCallableBindingCallee = struct {
     module: names.CheckedModuleDigest,
     template: checked.CallableEvalTemplateId,
     fn_node: NodeId,
+    evidence: []const SpecEvidence,
     read: InstanceRead = .named,
 };
 
@@ -57654,7 +57656,7 @@ const BodyContext = struct {
                 break :blk templateSchemaIn(lookup.view, &template);
             },
             .local_proc => |local| self.scopeSchema(lookup.view, local.dispatch_scope),
-            .callable_binding => emptySchema(lookup.view),
+            .callable_binding => self.methodTargetSchema(lookup),
             .structural => unreachable, // methodLookupForEvidencePurpose keeps the target, whose structural kind was rejected above
         };
         const target = try self.builder.evidence_arena.allocator().create(SpecEvidenceTarget);
@@ -59072,17 +59074,21 @@ const BodyContext = struct {
         lookup: MethodLookup,
         binding: static_dispatch.CallableBindingTarget,
         request_fn_node: NodeId,
+        evidence_source: TargetEvidenceSource,
     ) Allocator.Error!DraftFnSlot {
         const source_fn_ty = lookup.target.callable_ty;
         var target_ctx = try self.substitutedMethodTargetContext(lookup);
         defer target_ctx.deinit();
         const target_root_node = try target_ctx.instNode(source_fn_ty);
         try self.relateEvidenceTargetRootToRequest(lookup.view, source_fn_ty, target_root_node, request_fn_node);
+        // The binding's type may keep a variable a requirement is on: the
+        // dispatch supplies it, as a read of the binding does.
+        const edge = try self.deriveTargetEdge(&target_ctx, self.methodTargetSchema(lookup), evidence_source);
         const read: InstanceRead = if (lookup.inspect_override) |override_ty|
             if (try lookup.view.types.rootHasIdentityVariables(override_ty)) .open_inspect_override else .named
         else
             .named;
-        return .{ .callable_binding = .{ .module = binding.module, .template = binding.template, .fn_node = request_fn_node, .read = read } };
+        return .{ .callable_binding = .{ .module = binding.module, .template = binding.template, .fn_node = request_fn_node, .evidence = edge.vector, .read = read } };
     }
 
     /// The procedure callee a call of `slot` names. A computed callable's
@@ -59094,7 +59100,7 @@ const BodyContext = struct {
                 self.builder.moduleForDigest(binding.module),
                 binding.template,
                 binding.fn_node,
-                &.{},
+                binding.evidence,
                 null,
                 binding.read,
             ) },
@@ -59619,7 +59625,7 @@ const BodyContext = struct {
             },
             .callable_binding => |binding| blk: {
                 if (alias_edge != null) Common.invariant("a method alias reached a computed callable target");
-                break :blk try self.callableBindingMethodCallee(lookup, binding, request_fn_node);
+                break :blk try self.callableBindingMethodCallee(lookup, binding, request_fn_node, evidence_source);
             },
             .structural => Common.invariant("structural method registry result has no callable procedure body"),
         };
@@ -59796,7 +59802,8 @@ const BodyContext = struct {
                 // A polymorphic binding's substitution is its entry
                 // wrapper's, which the target context seeds.
                 if (alias_edge != null) Common.invariant("a method alias reached a computed callable target");
-                break :blk try self.callableBindingMethodCallee(lookup, binding, request_fn_node);
+                const evidence_source: TargetEvidenceSource = if (self.dispatchTargetContract(plan)) |checked_contract| .{ .checked = checked_contract } else .derive;
+                break :blk try self.callableBindingMethodCallee(lookup, binding, request_fn_node, evidence_source);
             },
             .structural => Common.invariant("direct checked call targeted a structural derivation"),
         };
