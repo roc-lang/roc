@@ -11584,7 +11584,6 @@ fn expressionErrorAlreadyEncloses(self: *const Self, region: Region, reported: [
     return false;
 }
 
-/// The display name for a binding root being occurs-checked, when it has one.
 /// The region a report about a binding root's type points at: the binding's
 /// pattern for a top-level def, as for a local binding, so the report names
 /// the binding without quoting its whole definition.
@@ -11596,6 +11595,7 @@ fn bindingRootRegion(self: *const Self, comptime Idx: anytype, idx: Idx) Region 
     return self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(idx));
 }
 
+/// The display name for a binding root being occurs-checked, when it has one.
 fn bindingRootName(self: *const Self, comptime Idx: anytype, idx: Idx) ?Ident.Idx {
     if (comptime Idx == CIR.Def.Idx) {
         const def = self.cir.store.getDef(idx);
