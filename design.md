@@ -27466,8 +27466,10 @@ whose parameters may change, which makes it live only once the parameter at
 that position is live. A live parameter makes the argument at its position
 live in every call. A parameter something defines (a self-tail-call join that
 reuses it), or names as an erased-call marker, is live, as are reads outside
-operand positions (a join's retained or maybe-uninitialized lists) and
-arguments past a callee's explicit parameters. A parameter read only by its
+operand positions (a join's retained or maybe-uninitialized lists, and every
+local another local's metadata names: a dynamic local's descriptor and a
+product shape's descriptors and positions) and arguments past a callee's
+explicit parameters. A parameter read only by its
 own procedure's recursive calls at the same position is therefore not live.
 When some parameter is not live, every such parameter is removed, and so is
 each call's argument at its position, and every pure definition whose target

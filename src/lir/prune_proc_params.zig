@@ -27,7 +27,8 @@
 //! only once the parameter at that position is. A live parameter makes the
 //! argument every call passes at its position live. A parameter something
 //! defines (a self-tail-call join that reuses it), or names as an erased-call
-//! marker, is live. When some parameter is not live, every such parameter is
+//! marker, is live, and so is every local another local's metadata names
+//! (`PruneJoinParams.tryForEachMetadataLocal`). When some parameter is not live, every such parameter is
 //! removed together with each call's argument at its position, and every pure
 //! definition whose target is not live is deleted: among them the ones that
 //! fed only a removed argument, or read a removed parameter.
@@ -65,8 +66,9 @@ pub fn run(
     try pass.rewrite();
 }
 
-/// One argument position of a procedure whose parameters may change.
-const Param = struct { proc: u32, position: u32 };
+/// One argument position of a procedure whose parameters may change, chained
+/// to the next position the same local is the parameter of.
+const Param = struct { proc: u32, position: u32, next: collections.OptionalU32 };
 
 /// `Pass.defs` entry of a local nothing defines.
 const no_def: u32 = std.math.maxInt(u32);
@@ -80,8 +82,10 @@ const Pass = struct {
     guarded_reads: ?*const std.DynamicBitSetUnmanaged,
     /// Procedures whose parameters may change.
     changeable: []bool = &.{},
-    /// The parameters of procedures whose parameters may change.
-    params: collections.DenseMap(LocalId, Param) = undefined,
+    /// Every argument position of procedures whose parameters may change.
+    param_positions: std.ArrayList(Param) = .empty,
+    /// Each parameter local's first entry in `param_positions`.
+    params: collections.DenseMap(LocalId, u32) = undefined,
     /// Per local, the single pure statement defining it, `no_def`, or
     /// `other_def`.
     defs: []u32 = &.{},
@@ -94,6 +98,7 @@ const Pass = struct {
 
     fn deinit(self: *Pass) void {
         if (self.changeable.len != 0) self.params.deinit();
+        self.param_positions.deinit(self.allocator);
         self.allocator.free(self.changeable);
         self.allocator.free(self.defs);
         self.allocator.free(self.calls);
@@ -125,7 +130,7 @@ const Pass = struct {
 
         self.changeable = try self.allocator.alloc(bool, proc_count);
         @memset(self.changeable, false);
-        self.params = collections.DenseMap(LocalId, Param).init(self.allocator);
+        self.params = collections.DenseMap(LocalId, u32).init(self.allocator);
         self.live = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(self.allocator, store.localCount());
         for (0..proc_count) |proc_index| {
             if (entered.isSet(proc_index)) continue;
@@ -136,11 +141,9 @@ const Pass = struct {
             for (0..args.len) |position| {
                 const arg = GuardedList.at(args, position);
                 const entry = try self.params.getOrPut(arg);
-                if (entry.found_existing) {
-                    try self.markLive(arg);
-                    continue;
-                }
-                entry.value_ptr.* = .{ .proc = @intCast(proc_index), .position = @intCast(position) };
+                const next: collections.OptionalU32 = if (entry.found_existing) .some(entry.value_ptr.*) else .none;
+                entry.value_ptr.* = @intCast(self.param_positions.items.len);
+                try self.param_positions.append(self.allocator, .{ .proc = @intCast(proc_index), .position = @intCast(position), .next = next });
             }
             if (proc.erased_reuse_arg.get()) |marker| try self.markLive(marker);
             if (proc.erased_capture_arg.get()) |marker| try self.markLive(marker);
@@ -160,6 +163,11 @@ const Pass = struct {
         @memset(self.defs, no_def);
         self.call_start = try self.allocator.alloc(u32, proc_count + 1);
         @memset(self.call_start, 0);
+        // A local's metadata names are read wherever the local is, by
+        // statements, ARC, and the backends, though no operand names them.
+        for (0..store.localCount()) |index| {
+            try PruneJoinParams.tryForEachMetadataLocal(store, @fromBackingInt(@intCast(index)), self, Pass.markLive);
+        }
         for (all, 0..) |stmt, index| {
             var defs: DefCollector = .{ .pass = self, .stmt = @intCast(index) };
             try BodyClone.tryForEachStmtDef(store, stmt, &defs, DefCollector.note);
@@ -209,10 +217,13 @@ const Pass = struct {
             if (def != no_def and def != other_def) {
                 try BodyClone.tryForEachStmtRead(store, self.stmts()[def], self, Pass.markLive);
             }
-            const param = self.params.get(local) orelse continue;
-            for (self.procCalls(param.proc)) |call_id| {
-                const call = store.getCFStmt(call_id).assign_call;
-                try self.markLive(GuardedList.at(store.getLocalSpan(call.args), param.position));
+            var cursor: ?u32 = self.params.get(local);
+            while (cursor) |index| : (cursor = self.param_positions.items[index].next.get()) {
+                const param = self.param_positions.items[index];
+                for (self.procCalls(param.proc)) |call_id| {
+                    const call = store.getCFStmt(call_id).assign_call;
+                    try self.markLive(GuardedList.at(store.getLocalSpan(call.args), param.position));
+                }
             }
         }
     }
@@ -516,6 +527,68 @@ test "a stable procedure keeps its parameters" {
 
     try program.expectArgs(store.getProcSpecImmediate(callee).args, &.{ unread, read });
     try program.expectArgs(store.getCFStmt(call).assign_call.args, &.{ x, x });
+}
+
+test "a descriptor only a dynamic local's metadata names keeps its definition" {
+    var program = TestProgram.init();
+    defer program.deinit();
+    const store = &program.store;
+
+    const unread = try program.local();
+    const read = try program.local();
+    const callee_ret = try store.addCFStmt(.{ .ret = .{ .value = read } }, .test_fixture);
+    const callee = try program.proc(&.{ unread, read }, callee_ret);
+
+    // `desc` has no operand reader; only `dyn_local`'s metadata names it.
+    const x = try program.local();
+    const desc = try program.local();
+    _ = try store.addLocal(.{ .layout_idx = .opaque_ptr, .dyn = .{ .desc = desc, .storage = .frame } });
+    const result = try program.local();
+    const caller_ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    const call = try store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = callee,
+        .args = try store.addLocalSpan(&.{ x, x }),
+        .next = caller_ret,
+    } }, .test_fixture);
+    const desc_def = try store.addCFStmt(.{ .assign_ref = .{ .target = desc, .op = .local(x), .next = call } }, .test_fixture);
+    const caller = try program.proc(&.{x}, desc_def);
+
+    try program.run(&.{caller});
+
+    try program.expectArgs(store.getProcSpecImmediate(callee).args, &.{read});
+    try std.testing.expectEqual(desc_def, store.getProcSpecImmediate(caller).body.get().?);
+}
+
+test "a local that is the parameter at two positions passes liveness to both" {
+    var program = TestProgram.init();
+    defer program.deinit();
+    const store = &program.store;
+
+    // `shared` is both parameters of `callee`, which reads it.
+    const shared = try program.local();
+    const callee_ret = try store.addCFStmt(.{ .ret = .{ .value = shared } }, .test_fixture);
+    const callee = try program.proc(&.{ shared, shared }, callee_ret);
+
+    const first = try program.local();
+    const second = try program.local();
+    const second_alias = try program.local();
+    const result = try program.local();
+    const caller_ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    const call = try store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = callee,
+        .args = try store.addLocalSpan(&.{ first, second_alias }),
+        .next = caller_ret,
+    } }, .test_fixture);
+    const alias_def = try store.addCFStmt(.{ .assign_ref = .{ .target = second_alias, .op = .local(second), .next = call } }, .test_fixture);
+    const caller = try program.proc(&.{ first, second }, alias_def);
+
+    try program.run(&.{caller});
+
+    try program.expectArgs(store.getProcSpecImmediate(callee).args, &.{ shared, shared });
+    try program.expectArgs(store.getCFStmt(call).assign_call.args, &.{ first, second_alias });
+    try std.testing.expectEqual(alias_def, store.getProcSpecImmediate(caller).body.get().?);
 }
 
 test {
