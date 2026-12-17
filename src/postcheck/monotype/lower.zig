@@ -53426,7 +53426,9 @@ const BodyContext = struct {
             // lexical binder entries into its local-procedure declaration
             // contexts and trip the one-context-per-binder invariant.
             const saved_binders = try self.enterFreshBinderEnvironment(self.view.bodies.nodeCount());
+            const previous_evidence = self.enterDefaultRootEvidence();
             defer {
+                self.evidence = previous_evidence;
                 self.restoreBinderEnvironment(saved_binders);
                 self.in_default_expr = previous_in_default_expr;
                 self.instantiation.deinit();
@@ -53460,11 +53462,26 @@ const BodyContext = struct {
         const saved_binders = try self.enterFreshBinderEnvironment(declaring_view.bodies.nodeCount());
         const previous_in_default_expr = self.in_default_expr;
         self.in_default_expr = true;
+        const previous_evidence = self.enterDefaultRootEvidence();
         defer {
+            self.evidence = previous_evidence;
             self.in_default_expr = previous_in_default_expr;
             self.restoreBinderEnvironment(saved_binders);
         }
         return try self.lowerExprAtTypeCell(ExprSite.read(default_expr), field_cell);
+    }
+
+    /// A default expression is a root outside every procedure template, with
+    /// no enclosing scheme (design.md "Defaulted Fields"): its nested sites
+    /// sit at the root lexical scope, and its dispatch evidence is chain-free.
+    /// Materializing it inside a generalized local function of the consuming
+    /// body therefore lowers it under an empty root frame rather than that
+    /// function's frame. Returns the consuming body's chain for the caller to
+    /// restore.
+    fn enterDefaultRootEvidence(self: *BodyContext) EvidenceChain {
+        const previous = self.evidence;
+        self.evidence = rootEvidence(self.owner_template, &.{});
+        return previous;
     }
 
     /// The explicit `??` identity carried by a field in `record_ty`.
@@ -77489,8 +77506,6 @@ test "issue 12616 recursive completion and inhabitation survive interleaving and
     produced_items[1] = try graph.newNode(.{ .list = scalar });
     const other_a = try graph.newNode(.{ .box = scalar });
     const other_b = try graph.newNode(.{ .box = scalar });
-    const live_before = allocations.allocated_bytes - allocations.freed_bytes;
-    const allocations_before = allocations.allocations;
     const memos = try fixture.ctx.ensureMemos();
     try std.testing.expectEqual(.mismatch, try fixture.ctx.requestCompletionRelation(request, produced, &memos.analysis_memo));
     try std.testing.expectEqual(.unchanged, try fixture.ctx.requestCompletionRelation(other_a, other_b, &memos.analysis_memo));
@@ -77498,7 +77513,6 @@ test "issue 12616 recursive completion and inhabitation survive interleaving and
     const bytes = memos.analysis_memo.proofs.retainedPayloadBytes();
     const allocated = allocations.allocations;
     const total_allocated_bytes = allocations.allocated_bytes;
-    std.debug.print("12616 monotype: pairs={d} inhabitation_nodes={d} facts={d} payload_bytes={d} query_owned_bytes={d} query_allocations={d}; 512 A/B repetitions allocate and expand nothing\n", .{ initial.completion_pair_expansions, initial.inhabitation_node_expansions, memos.analysis_memo.proofs.proven.count(), bytes, allocations.allocated_bytes - allocations.freed_bytes - live_before, allocated - allocations_before });
     for (0..512) |_| {
         try std.testing.expect(!try fixture.ctx.resultCompletesRequest(request, produced));
         try std.testing.expect(!try fixture.ctx.resultCompletesRequest(other_a, other_b));
