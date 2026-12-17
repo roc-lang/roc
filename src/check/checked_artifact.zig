@@ -26506,7 +26506,7 @@ pub const LiteralEdge = union(enum(u8)) {
     literal,
     node: static_dispatch.EvidenceNodeId,
     use: CIR.Expr.Idx,
-    /// The platform's invocation of the app procedure that satisfies a
+    /// The platform's invocation of the app binding that satisfies a
     /// requirement, which the app's checking instantiated
     /// (`PlatformRequirementSolution`).
     requirement: PlatformRequirementEdge,
@@ -26529,7 +26529,8 @@ pub const PlatformRequirementEdge = struct {
     pub const Invoked = enum(u32) {
         /// The binding is the procedure.
         procedure,
-        /// The binding is a value (`main! = run!`) and `template` is its
+        /// The binding is a value (`main! = run!`, or a required value such as
+        /// `view = { f: |m| ... }`) and `template` is its
         /// entry wrapper, which takes no arguments and returns the value.
         entry_wrapper,
     };

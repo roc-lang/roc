@@ -7368,13 +7368,12 @@ pub const Builder = struct {
             // evaluation of the platform could produce.
             .eval_template => |eval| {
                 const wrapper = try self.program.templateRefWorker(eval.entry_template);
-                if (self.constantInstanceRequirement(wrapper)) |own| {
-                    if (!required) return try self.readConstantInstance(wrapper, self.useEdge(expr_id), ty);
-                    const fn_ty = try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = try self.exprType(expr_id), .effectful = false } });
-                    const owned = try self.boundTypesAt(wrapper, self.siteSubstitution(expr_id), fn_ty);
-                    defer self.allocator.free(owned);
-                    const bound = try self.program.arena.allocator().dupe(TypeId, owned);
-                    return try self.callInstanceThunk(try self.derivedLiteralArg(wrapper, bound, own), ty);
+                // A required value never generalizes (design.md
+                // "Platform-Required Values"), so it is never a polymorphic
+                // constant's instance.
+                if (self.constantInstanceRequirement(wrapper) != null) {
+                    if (required) invariant("a platform-required value is a polymorphic constant");
+                    return try self.readConstantInstance(wrapper, self.useEdge(expr_id), ty);
                 }
                 if (rootOfConstRef(owner, use.const_ref)) |root| if (try self.program.readsRootSlot(owner.index, root)) return try self.pendingValueRead(owner.index, root, ty);
                 const read_ty = try self.exprType(expr_id);
