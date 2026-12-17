@@ -1319,8 +1319,6 @@ scratch_freeze_map: collections.DenseMapUnmanaged(Var, Var) = .empty,
 scratch_freeze_order: std.ArrayListUnmanaged(Var) = .empty,
 scratch_freeze_vars: std.ArrayListUnmanaged(Var) = .empty,
 scratch_freeze_walk: std.ArrayListUnmanaged(FreezeStep) = .empty,
-/// The classes whose freeze walk has entered and not yet left them.
-scratch_freeze_open: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// Bindings one of whose eligible edges has settled to a ground instance.
 /// Only their edges encode a replay shape.
 dispatch_replay_bindings: std.AutoHashMapUnmanaged(DispatchReplayBinding, void) = .empty,
@@ -2192,7 +2190,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_freeze_order = .scratch,
     .scratch_freeze_vars = .scratch,
     .scratch_freeze_walk = .scratch,
-    .scratch_freeze_open = .scratch,
     .dispatch_replay_bindings = .keyed,
     .pending_replay_shape_edge = .lexical,
     .pending_replay_shape = .lexical,
@@ -55811,28 +55808,36 @@ const FreezeStep = struct { var_: Var, leave: bool };
 fn freezeTypeGraphRoots(self: *Self, roots: []const Var, functions: FreezeFunctions) Allocator.Error!bool {
     self.scratch_freeze_map.clearRetainingCapacity();
     self.scratch_freeze_order.clearRetainingCapacity();
-    self.scratch_freeze_open.clearRetainingCapacity();
     const walk = &self.scratch_freeze_walk;
     walk.clearRetainingCapacity();
     for (roots) |root| try walk.append(self.gpa, .{ .var_ = root, .leave = false });
     while (walk.pop()) |step| {
         if (step.leave) {
-            _ = self.scratch_freeze_open.remove(step.var_);
+            // Every class this one reaches has its copy, so its own copy
+            // takes its content now. The copy stands for a fresh instance of
+            // the original's type, so it keeps exactly the flags an
+            // instantiated copy keeps; it is frozen below.
+            const original = self.types.resolveVar(step.var_).desc;
+            const content = try self.frozenContent(&self.scratch_freeze_map, original.content);
+            try self.types.dangerousSetVarDesc(self.scratch_freeze_map.get(step.var_).?, .{ .content = content, .rank = .outermost, .flags = original.flags.copied() });
             continue;
         }
         const resolved = self.types.resolveVar(step.var_);
         const entry = try self.scratch_freeze_map.getOrPut(self.gpa, resolved.var_);
         if (entry.found_existing) {
-            if (self.scratch_freeze_open.contains(resolved.var_)) return false;
+            // A copy is still the placeholder exactly while the walk is
+            // inside its class, since no frozen content is a flex: reaching
+            // it again closes a cycle.
+            if (self.types.resolveVar(entry.value_ptr.*).desc.content == .flex) return false;
             continue;
         }
         // A frozen copy has its original's region and joins no solver
-        // environment, so no generalization boundary ever reaches it.
+        // environment, so no generalization boundary ever reaches it. It is
+        // a placeholder flex until the walk leaves its class.
         const frozen_var = try self.types.freshFromContentWithRank(.{ .flex = types_mod.Flex.init() }, .outermost);
         try self.setVarRegion(frozen_var, self.getRegionAt(resolved.var_));
         entry.value_ptr.* = frozen_var;
         try self.scratch_freeze_order.append(self.gpa, resolved.var_);
-        try self.scratch_freeze_open.put(self.gpa, resolved.var_, {});
         try walk.append(self.gpa, .{ .var_ = resolved.var_, .leave = true });
         switch (resolved.desc.content) {
             .flex, .rigid, .err => return false,
@@ -55876,14 +55881,6 @@ fn freezeTypeGraphRoots(self: *Self, roots: []const Var, functions: FreezeFuncti
                 },
             },
         }
-    }
-    for (self.scratch_freeze_order.items) |original| {
-        const content = try self.frozenContent(&self.scratch_freeze_map, self.types.resolveVar(original).desc.content);
-        // The copy stands for a fresh instance of the original's type, so it
-        // keeps exactly the flags an instantiated copy keeps; it is frozen
-        // below.
-        const flags = self.types.resolveVar(original).desc.flags.copied();
-        try self.types.dangerousSetVarDesc(self.scratch_freeze_map.get(original).?, .{ .content = content, .rank = .outermost, .flags = flags });
     }
     for (self.scratch_freeze_order.items) |original| {
         try self.types.freezeClass(self.scratch_freeze_map.get(original).?);
