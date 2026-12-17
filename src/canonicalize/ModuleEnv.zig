@@ -2139,6 +2139,17 @@ pub fn pushRuntimeErrorExpr(self: *Self, comptime RetIdx: type, reason: CIR.Diag
     return castIdx(Node.Idx, RetIdx, malformed_idx);
 }
 
+/// Like `pushRuntimeErrorExpr`, for an expression that evaluates `evaluated`
+/// (`CIR.Expr.e_runtime_error.evaluated`), in order, before it crashes.
+pub fn pushRuntimeErrorExprAfter(self: *Self, reason: CIR.Diagnostic, evaluated: []const CIR.Expr.Idx) std.mem.Allocator.Error!CIR.Expr.Idx {
+    const diag_idx = try self.store.addDiagnosticUnregistered(reason);
+    const region = getDiagnosticRegion(reason);
+    const evaluated_span = try self.store.appendExprSpan(evaluated);
+    const malformed_idx = try self.store.addMalformedAfter(diag_idx, region, evaluated_span);
+    self.debugAssertArraysInSync();
+    return castIdx(Node.Idx, CIR.Expr.Idx, malformed_idx);
+}
+
 /// Replaces an existing expression with a runtime error and records the diagnostic.
 pub fn replaceExprWithRuntimeError(self: *Self, expr_idx: CIR.Expr.Idx, reason: CIR.Diagnostic) std.mem.Allocator.Error!void {
     const diag_idx = try self.addDiagnostic(reason);
@@ -2522,10 +2533,23 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             try report.headline.addUnqualifiedSymbol(owned_ident);
             try report.headline.addReflowingText(" is defined here and then never used.");
 
-            try report.document.addReflowingText("If this variable is intentionally unused, rename it to ");
-            const ident_with_underscore = try std.fmt.allocPrint(allocator, "_{s}", .{owned_ident});
-            defer allocator.free(ident_with_underscore);
-            try report.document.addUnqualifiedSymbol(ident_with_underscore);
+            switch (data.binder) {
+                .variable => {
+                    try report.document.addReflowingText("If this variable is intentionally unused, rename it to ");
+                    const ident_with_underscore = try std.fmt.allocPrint(allocator, "_{s}", .{owned_ident});
+                    defer allocator.free(ident_with_underscore);
+                    try report.document.addUnqualifiedSymbol(ident_with_underscore);
+                },
+                .shorthand_record_field => {
+                    // A shorthand field's binder is immutable, so its
+                    // underscore name drops any `$` the field label has.
+                    try report.document.addReflowingText("If this field's value is intentionally unused, write the field as ");
+                    const binder_name = std.mem.trimStart(u8, owned_ident, "$");
+                    const field_with_underscore = try std.fmt.allocPrint(allocator, "{s}: _{s}", .{ owned_ident, binder_name });
+                    defer allocator.free(field_with_underscore);
+                    try report.document.addInlineCode(field_with_underscore);
+                },
+            }
             try report.document.addReflowingText(".");
 
             try report.document.addLineBreak();
