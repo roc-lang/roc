@@ -124,8 +124,8 @@ reachable:
   cached build produces identical reports, lowered LIR procedures, static data
   values, and frozen static data as a cold `--no-cache` build.
 - `fuzz-cache-decode` dispatches on its first byte across the binary and text
-  persistence decoders that must reject arbitrary bytes (`CacheModule`, package
-  resolution sidecars, `roc install` manifests, base58/unbundle streams,
+  persistence decoders that must reject arbitrary bytes (package resolution
+  sidecars, `roc install` manifests, base58/unbundle streams,
   `LirImage`, `RunImage`, and cache artifact framing), requiring clean
   error/null rejection without crashes, panics, or leaks. Cache entries past
   their length framing are read as written, so their decoders are not fuzzed

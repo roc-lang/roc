@@ -1,4 +1,4 @@
-roc-install-manifest 2
+roc-install-manifest 2
 kind executable
 url 35:https://example.com/pkg/abc.tar.zst
 hash 3:abc
