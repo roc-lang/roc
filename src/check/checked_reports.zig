@@ -37,6 +37,11 @@ pub const Serialized = extern struct {
 
     pub const root_contract: collections.serde_validation.RootContract = .{ .Owner = Self };
 
+    /// Checking's problems are a prefix of all the problems.
+    pub fn validateShape(self: *const @This()) error{CorruptArtifact}!void {
+        if (self.checking_problem_count > self.outcome.problems.len) return error.CorruptArtifact;
+    }
+
     pub fn serialize(self: *@This(), value: *const Self, allocator: Allocator, writer: *collections.CompactWriter) Allocator.Error!void {
         self.checking_problem_count = value.checking_problem_count;
         try self.outcome.serialize(&value.outcome, allocator, writer);
@@ -184,4 +189,11 @@ test "checked reports keep every problem, its strings and the import names acros
     var restored_names = try round_trip.loaded.instantiateImportMapping(allocator);
     defer restored_names.deinit();
     try std.testing.expectEqual(display, restored_names.get(qualified).?);
+}
+
+test "checked reports reject a checking problem count beyond the stored problems" {
+    var serialized: Serialized = .{};
+    try serde.validateSerialized(Serialized, &serialized, @sizeOf(Serialized));
+    serialized.checking_problem_count = 1;
+    try std.testing.expectError(error.CorruptArtifact, serde.validateSerialized(Serialized, &serialized, @sizeOf(Serialized)));
 }

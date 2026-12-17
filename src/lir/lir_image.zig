@@ -116,7 +116,11 @@ pub const MAGIC: u32 = 0x52494c52; // "RLIR" in little-endian bytes.
 /// v89: direct calls state their frame replacement storage plan.
 /// v90: an effect names the arguments it stores others into
 ///      (`args_stored_into`).
-pub const FORMAT_VERSION: u32 = 91;
+/// v91: a tail-call loop's join identity comes from TRMC, not the producer
+///      (`TailCalls` holds no loop).
+/// v92: the layout store keeps each struct field's first ownership slot
+///      (`struct_field_ownership_slots`).
+pub const FORMAT_VERSION: u32 = 92;
 const StaticDataImage = @import("lir_image_static_data.zig").Schema(@This());
 
 /// Public `ImageError` declaration.
