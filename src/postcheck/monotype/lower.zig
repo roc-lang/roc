@@ -55771,18 +55771,7 @@ const BodyContext = struct {
     ) Allocator.Error!DraftExprId {
         const backing_ty = namedBackingType(self.typeStore(), ty) orelse
             Common.invariant("checked from_numeral argument was not the Numeral nominal type");
-        const literal_tag = self.monoTagByText(backing_ty, "Literal");
-        const payloads = self.typeStore().span(literal_tag.payloads);
-        if (payloads.len != 1) Common.invariant("Numeral Literal tag must have one record payload");
-
-        const record_expr = try self.lowerNumeralRecord(literal, GuardedList.at(payloads, 0));
-        const backing_expr = try self.addExpr(.{
-            .ty = backing_ty,
-            .data = .{ .tag = .{
-                .name = literal_tag.name,
-                .payloads = try self.addExprSpan(&[_]DraftExprId{record_expr}),
-            } },
-        });
+        const backing_expr = try self.lowerNumeralRecord(literal, backing_ty);
         return try self.addExpr(.{
             .ty = ty,
             .data = .{ .nominal = backing_expr },
@@ -55799,7 +55788,7 @@ const BodyContext = struct {
         }
         const field_span = switch (shapeContent(self.typeStore(), ty)) {
             .record => |span| span,
-            .primitive, .named, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => Common.invariant("Numeral Literal payload was not a record"),
+            .primitive, .named, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => Common.invariant("Numeral backing was not a record"),
         };
         const field_count: usize = @intCast(field_span.len);
         const lowered = try self.allocator.alloc(DraftFieldExpr, field_count);

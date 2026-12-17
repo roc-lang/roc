@@ -7547,48 +7547,35 @@ Builtin :: [].{
 			}
 		}
 
-		Numeral :: [
-			Literal(
-				{ # TODO get rid of this wrapper once we have nominal records"
-					# True iff there was a minus sign in front of the literal
-					is_negative : Bool,
-					# Base-256 digits before and after the decimal point, with any underscores
-					# removed from the source code.
-					#
-					# Example: If I write "0356.5170" in the source file, that will be:
-					# - [1, 100] before the pt, because in base-256, 356 = (1 * 256^1) + (100 * 256^0)
-					# - [20, 50] after the pt, because in base-256, 5170 = (20 * 256^1) + (50 * 256^0)
-					#
-					# This design compactly represents the digits without wasting any memory
-					# (because base-256 stores each digit using every single bit of the U8), and also
-					# allows arbitrary digit length so that userspace custom number types can work with
-					# arbitrarily long number literals as long as the number types can support them.
-					digits_before_pt : List(U8),
-					digits_after_pt : List(U8),
-					digits_after_pt_count : U64,
-				},
-			),
-		].{
+		Numeral :: {
+			# True iff there was a minus sign in front of the literal
+			is_negative : Bool,
+			# Base-256 digits before and after the decimal point, with any underscores
+			# removed from the source code.
+			#
+			# Example: If I write "0356.5170" in the source file, that will be:
+			# - [1, 100] before the pt, because in base-256, 356 = (1 * 256^1) + (100 * 256^0)
+			# - [20, 50] after the pt, because in base-256, 5170 = (20 * 256^1) + (50 * 256^0)
+			#
+			# This design compactly represents the digits without wasting any memory
+			# (because base-256 stores each digit using every single bit of the U8), and also
+			# allows arbitrary digit length so that userspace custom number types can work with
+			# arbitrarily long number literals as long as the number types can support them.
+			digits_before_pt : List(U8),
+			digits_after_pt : List(U8),
+			digits_after_pt_count : U64,
+		}.{
 			is_negative : Numeral -> Bool
-			is_negative = |self| match self {
-				# TODO make this a nominal record once we have those
-				Literal({ is_negative: neg, digits_before_pt: _, digits_after_pt: _, digits_after_pt_count: _ }) => neg
-			}
+			is_negative = |Numeral.{ is_negative: neg, .. }| neg
 
 			digits_before_pt : Numeral -> List(U8)
-			digits_before_pt = |self| match self {
-				Literal({ is_negative: _, digits_before_pt: digits, digits_after_pt: _, digits_after_pt_count: _ }) => digits
-			}
+			digits_before_pt = |Numeral.{ digits_before_pt: digits, .. }| digits
 
 			digits_after_pt : Numeral -> List(U8)
-			digits_after_pt = |self| match self {
-				Literal({ is_negative: _, digits_before_pt: _, digits_after_pt: digits, digits_after_pt_count: _ }) => digits
-			}
+			digits_after_pt = |Numeral.{ digits_after_pt: digits, .. }| digits
 
 			digits_after_pt_count : Numeral -> U64
-			digits_after_pt_count = |self| match self {
-				Literal({ is_negative: _, digits_before_pt: _, digits_after_pt: _, digits_after_pt_count: count }) => count
-			}
+			digits_after_pt_count = |Numeral.{ digits_after_pt_count: count, .. }| count
 		}
 
 		U8 :: [ProvidedByCompiler].{
@@ -25040,39 +25027,41 @@ from_numeral_with = |numeral, parse|
 	}
 
 numeral_to_str : Num.Numeral -> Try(Str, [InvalidNumeral(Str)])
-numeral_to_str = |numeral|
-	match numeral {
-		Literal({ is_negative, digits_before_pt, digits_after_pt, digits_after_pt_count }) => {
-			int_digits = base256_to_decimal_digits(digits_before_pt)
-			int_bytes = decimal_digits_to_bytes(int_digits)
+numeral_to_str = |numeral| {
+	is_negative = numeral.is_negative()
+	digits_before_pt = numeral.digits_before_pt()
+	digits_after_pt = numeral.digits_after_pt()
+	digits_after_pt_count = numeral.digits_after_pt_count()
 
-			frac_bytes = if digits_after_pt_count == 0 {
-				u8_list_with_capacity(0)
-			} else {
-				frac_digits = base256_to_decimal_digits(digits_after_pt)
-				frac_len = u8_list_len(frac_digits)
-				padded_frac_digits = if frac_len < digits_after_pt_count {
-					u8_concat(u8_repeat(0, digits_after_pt_count - frac_len), frac_digits)
-				} else {
-					frac_digits
-				}
+	int_digits = base256_to_decimal_digits(digits_before_pt)
+	int_bytes = decimal_digits_to_bytes(int_digits)
 
-				u8_concat(u8_single(46), decimal_digits_to_bytes(padded_frac_digits))
-			}
-
-			sign_bytes = if is_negative {
-				u8_single(45)
-			} else {
-				u8_list_with_capacity(0)
-			}
-
-			bytes = u8_concat(sign_bytes, u8_concat(int_bytes, frac_bytes))
-			match bytes_to_str(bytes) {
-				Ok(str) => Ok(str)
-				Err(_) => Err(InvalidNumeral("invalid numeric literal"))
-			}
+	frac_bytes = if digits_after_pt_count == 0 {
+		u8_list_with_capacity(0)
+	} else {
+		frac_digits = base256_to_decimal_digits(digits_after_pt)
+		frac_len = u8_list_len(frac_digits)
+		padded_frac_digits = if frac_len < digits_after_pt_count {
+			u8_concat(u8_repeat(0, digits_after_pt_count - frac_len), frac_digits)
+		} else {
+			frac_digits
 		}
+
+		u8_concat(u8_single(46), decimal_digits_to_bytes(padded_frac_digits))
 	}
+
+	sign_bytes = if is_negative {
+		u8_single(45)
+	} else {
+		u8_list_with_capacity(0)
+	}
+
+	bytes = u8_concat(sign_bytes, u8_concat(int_bytes, frac_bytes))
+	match bytes_to_str(bytes) {
+		Ok(str) => Ok(str)
+		Err(_) => Err(InvalidNumeral("invalid numeric literal"))
+	}
+}
 
 base256_to_decimal_digits : List(U8) -> List(U8)
 base256_to_decimal_digits = |base256_digits| {
