@@ -270,6 +270,14 @@ const OutputNeedleSet = struct {
     needles: []const OutputNeedle,
 };
 
+const issue_13835_omitted_function_default_stdout =
+    \\through a function: yes
+    \\local: yes
+    \\direct: yes
+    \\nested: yes,yes
+    \\
+;
+
 const issue_13670_json_wrong_shape_stdout =
     \\wrong shape: Err(InvalidJson("Expected a list, but found an object"))
     \\broken: Err(InvalidJson("Invalid JSON"))
@@ -1501,6 +1509,9 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "Str.from_utf16_le reports and replaces unpaired surrogates at every position (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/utf16_errors_at_every_position.roc", .stdout_exact = "ok 3800\n" } } },
     .{ .id = 0, .suite = .echo, .name = "Str.from_utf16_le reports and replaces unpaired surrogates at every position (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/utf16_errors_at_every_position.roc", .stdout_exact = "ok 3800\n" } } },
     .{ .id = 0, .suite = .echo, .name = "Str.from_utf16_le reports and replaces unpaired surrogates at every position (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/utf16_errors_at_every_position.roc", .stdout_exact = "ok 3800\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13835: an omitted default that calls a function returning a function is specialized at its field (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_13835_omitted_function_default.roc", .stdout_exact = issue_13835_omitted_function_default_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13835: an omitted default that calls a function returning a function is specialized at its field (size, --specialize=yes)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size", "--specialize=yes" }, .roc_file = "test/echo/issue_13835_omitted_function_default.roc", .stdout_exact = issue_13835_omitted_function_default_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13835: an omitted default that calls a function returning a function is specialized at its field (speed, --specialize=yes)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed", "--specialize=yes" }, .roc_file = "test/echo/issue_13835_omitted_function_default.roc", .stdout_exact = issue_13835_omitted_function_default_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13670: JSON of the wrong shape reports the expected and found kinds (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/issue_13670_json_wrong_shape_errors.roc", .stdout_exact = issue_13670_json_wrong_shape_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13670: JSON of the wrong shape reports the expected and found kinds (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_13670_json_wrong_shape_errors.roc", .stdout_exact = issue_13670_json_wrong_shape_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13670: JSON of the wrong shape reports the expected and found kinds (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/issue_13670_json_wrong_shape_errors.roc", .stdout_exact = issue_13670_json_wrong_shape_stdout } } },
