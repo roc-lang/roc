@@ -833,6 +833,7 @@ const CustomCase = enum {
     glue_one_tag_heap_payload_alias,
     glue_zig_bang_record_fields,
     glue_zig_keyword_tag_names,
+    glue_zig_allocation_limits,
     glue_package_nominal_api_alias,
     glue_nominal_canonical_field,
     glue_imported_nominal_field,
@@ -3008,6 +3009,7 @@ const glue_cases = [_]CliCase{
     .{ .id = 0, .suite = .glue, .name = "issue 13569: glue aliases a one-tag union to its List or Box payload, not the element", .body = .{ .custom = .glue_one_tag_heap_payload_alias } },
     .{ .id = 0, .suite = .glue, .name = "glue regression: ZigGlue quotes bang record fields", .body = .{ .custom = .glue_zig_bang_record_fields } },
     .{ .id = 0, .suite = .glue, .name = "issue 11196: ZigGlue emits parseable Zig for tags named after Zig keywords", .body = .{ .custom = .glue_zig_keyword_tag_names } },
+    .{ .id = 0, .suite = .glue, .name = "issue 14006: ZigGlue refuses allocations larger than Roc supports", .body = .{ .custom = .glue_zig_allocation_limits } },
     .{ .id = 0, .suite = .glue, .name = "issue 9865: RustGlue does not panic for package nominal record API alias", .body = .{ .custom = .glue_package_nominal_api_alias } },
     .{ .id = 0, .suite = .glue, .name = "glue regression: nominal scalar field resolves canonical backing", .body = .{ .custom = .glue_nominal_canonical_field } },
     .{ .id = 0, .suite = .glue, .name = "glue regression: imported nominal record field keeps its own identity", .body = .{ .custom = .glue_imported_nominal_field } },
@@ -7868,6 +7870,7 @@ fn runCustomCase(
         .glue_one_tag_heap_payload_alias => customGlueOneTagHeapPayloadAlias(io, allocator, &env, &timer, timeout_ms),
         .glue_zig_bang_record_fields => customGlueZigBangRecordFieldNames(io, allocator, &env, &timer, timeout_ms),
         .glue_zig_keyword_tag_names => customGlueZigKeywordTagNames(io, allocator, &env, &timer, timeout_ms),
+        .glue_zig_allocation_limits => customGlueZigAllocationLimits(io, allocator, &env, &timer, timeout_ms),
         .glue_package_nominal_api_alias => customGluePackageNominalApiAlias(io, allocator, &env, &timer, timeout_ms),
         .glue_nominal_canonical_field => customGlueNominalCanonicalField(io, allocator, &env, &timer, timeout_ms),
         .glue_imported_nominal_field => customGlueImportedNominalField(io, allocator, &env, &timer, timeout_ms),
@@ -22716,6 +22719,7 @@ fn customGlueSymbolsZig(io: std.Io, allocator: Allocator, env: *const CaseEnv, t
         .{ .symbol = "value", .declarable = false },
         .{ .symbol = "u8", .declarable = false },
         .{ .symbol = "decrefListOfStr", .declarable = false },
+        .{ .symbol = "checkedAllocationSize", .declarable = false },
         .{ .symbol = "decref_box", .declarable = true },
         .{ .symbol = "Some", .declarable = true },
     });
@@ -24491,6 +24495,45 @@ fn customGlueZigKeywordTagNames(io: std.Io, allocator: Allocator, env: *const Ca
             "zig",   "build-obj", "-fno-emit-bin",                                      "-target",      target,
             "--dep", "abi",       "-Mroot=test/glue/zig_keyword_tags_compile_lock.zig", abi_module_arg,
         }, project_root_path, .{ .args = &.{} })) |failure| return failure;
+    }
+    return null;
+}
+
+/// Builds `test/glue/zig_allocation_limits.zig` against generated glue and runs
+/// each of its cases. Debug also checks the alignment of every pointer cast, and
+/// ReleaseFast is where unchecked size arithmetic wraps silently.
+fn customGlueZigAllocationLimits(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    const output_dir = createWorkSubdir(io, allocator, env, "glue-allocation-limits-out") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create glue output dir: {}", .{err});
+    if (runGlueCommandInEnv(io, allocator, env, timer, timeout_ms, "src/glue/src/ZigGlue.roc", output_dir)) |failure| return failure;
+    const abi_module_arg = std.fmt.allocPrint(allocator, "-Mabi={s}/roc_platform_abi.zig", .{output_dir}) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate generated Zig ABI module arg: {}", .{err});
+
+    for ([_][]const u8{ "Debug", "ReleaseFast" }) |optimize| {
+        const exe = std.fmt.allocPrint(allocator, "{s}/limits-{s}{s}", .{ output_dir, optimize, builtin.target.exeFileExt() }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate executable path: {}", .{err});
+        const emit_flag = std.fmt.allocPrint(allocator, "-femit-bin={s}", .{exe}) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate emit flag: {}", .{err});
+        if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{
+            "zig", "build-exe", "-O", optimize, "--dep", "abi", "-Mroot=test/glue/zig_allocation_limits.zig", abi_module_arg, emit_flag,
+        }, project_root_path, .{ .args = &.{} })) |failure| return failure;
+
+        for ([_][]const u8{
+            "ordinary",       "list_at_limit",  "list_over_limit", "list_bytes_wrap",            "list_zero_sized",
+            "str_over_limit", "box_over_limit", "box_wrap",        "erased_callable_over_limit", "erased_callable_wrap",
+        }) |case| {
+            if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{ exe, case }, project_root_path, .{
+                .args = &.{},
+                .contains = &.{.{ .stream = .stderr, .text = "PASS" }},
+            })) |failure| return failure;
+        }
+        // How a trap ends a process differs by OS. Any other ending prints FAIL.
+        if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{ exe, "crashed_returns" }, project_root_path, .{
+            .args = &.{},
+            .exit = .any,
+            .contains = &.{.{ .stream = .stderr, .text = "crash reported" }},
+            .not_contains = &.{.{ .stream = .stderr, .text = "FAIL" }},
+        })) |failure| return failure;
     }
     return null;
 }

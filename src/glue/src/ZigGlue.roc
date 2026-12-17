@@ -171,6 +171,7 @@ runtime_value_names_zig = [
 	"alloc_ptr",
 	"allocate",
 	"allocateBox",
+	"allocation_too_large_message",
 	"allocator",
 	"amount",
 	"base",
@@ -184,17 +185,19 @@ runtime_value_names_zig = [
 	"callback",
 	"capacity_or_alloc_ptr",
 	"capture_size",
+	"checkedAllocationSize",
 	"copy_size",
 	"count",
+	"crashAllocationTooLarge",
 	"data",
 	"data_addr",
-	"data_bytes",
 	"data_ptr",
 	"decrefBox",
 	"decrefBoxWith",
 	"decrefErasedCallable",
 	"dest",
 	"dropErasedCallablePayload",
+	"element_size",
 	"elements_ptr",
 	"elements_refcounted",
 	"empty",
@@ -215,6 +218,7 @@ runtime_value_names_zig = [
 	"length",
 	"list",
 	"makeRocHost",
+	"max_collection_size",
 	"min_alignment",
 	"native",
 	"nativeOnFatal",
@@ -1045,25 +1049,11 @@ generate_roc_list_generic =
 	\\            return self.length;
 	\\        }
 	\\
-	\\        /// Allocate a new list with space for `length` elements.
+	\\        /// Allocate a new list with space for `length` elements. Crashes through
+	\\        /// `roc_host` if they exceed the largest list Roc supports.
 	\\        pub fn allocate(length: usize, roc_host: *RocHost) Self {
 	\\            if (length == 0) return empty();
-	\\            const env: *RocEnv = @ptrCast(@alignCast(roc_host.env));
-	\\            // An untrusted `length` must not overflow the element-bytes, header,
-	\\            // or shifted-capacity arithmetic; a wrapped size would under-allocate
-	\\            // while the list header still claimed `length` elements.
-	\\            const data_bytes = std.math.mul(usize, length, @sizeOf(T)) catch {
-	\\                env.roc_io.writeStderr("RocList.allocate: allocation element bytes overflow\\n");
-	\\                env.roc_io.onFatal();
-	\\            };
-	\\            const total = std.math.add(usize, data_bytes, header_bytes) catch {
-	\\                env.roc_io.writeStderr("RocList.allocate: allocation size overflow\\n");
-	\\                env.roc_io.onFatal();
-	\\            };
-	\\            const capacity_encoded = std.math.shlExact(usize, length, 1) catch {
-	\\                env.roc_io.writeStderr("RocList.allocate: capacity does not fit shifted representation\\n");
-	\\                env.roc_io.onFatal();
-	\\            };
+	\\            const total = checkedAllocationSize(length, @sizeOf(T), header_bytes, roc_host);
 	\\            const base: [*]u8 = @ptrCast(roc_host.roc_alloc(roc_host, total, alloc_align));
 	\\            const data_ptr = base + header_bytes;
 	\\            const rc: *isize = @ptrFromInt(@intFromPtr(data_ptr) - @sizeOf(isize));
@@ -1075,7 +1065,7 @@ generate_roc_list_generic =
 	\\            return .{
 	\\                .elements_ptr = @ptrCast(@alignCast(data_ptr)),
 	\\                .length = length,
-	\\                .capacity_or_alloc_ptr = capacity_encoded,
+	\\                .capacity_or_alloc_ptr = length << 1,
 	\\            };
 	\\        }
 	\\
@@ -2583,6 +2573,31 @@ generate_host_abi_types =
 	\\    roc_crashed: *const fn (*RocHost, [*]const u8, usize) callconv(.c) void,
 	\\};
 	\\
+	\\/// The most bytes, and the most elements, a Roc allocation made by this file
+	\\/// holds. Roc's own runtime has the same limit: a capacity is stored shifted
+	\\/// left by one, so a larger one would lose its high bit.
+	\\const max_collection_size: usize = std.math.maxInt(isize);
+	\\
+	\\const allocation_too_large_message = "Attempted to allocate a collection larger than the platform address space";
+	\\
+	\\/// Returns the size of an allocation of `header_bytes` followed by `count`
+	\\/// elements of `element_size` bytes. Crashes through `roc_host` if the elements
+	\\/// exceed `max_collection_size`, rather than wrapping to an allocation smaller
+	\\/// than its contents. Zero-sized elements are limited by their count.
+	\\fn checkedAllocationSize(count: usize, element_size: usize, header_bytes: usize, roc_host: *RocHost) usize {
+	\\    if (count > max_collection_size / @max(element_size, 1)) crashAllocationTooLarge(roc_host);
+	\\    return std.math.add(usize, header_bytes, count * element_size) catch crashAllocationTooLarge(roc_host);
+	\\}
+	\\
+	\\/// `RocHost.env` belongs to the host and can have any type, so this reports
+	\\/// through the `roc_crashed` callback alone. The callback is allowed to return,
+	\\/// and the allocation must not go ahead if it does.
+	\\fn crashAllocationTooLarge(roc_host: *RocHost) noreturn {
+	\\    @branchHint(.cold);
+	\\    roc_host.roc_crashed(roc_host, allocation_too_large_message.ptr, allocation_too_large_message.len);
+	\\    @trap();
+	\\}
+	\\
 	\\/// Private erased-callable function pointer stored in `RocErasedCallablePayload`.
 	\\///
 	\\/// The final `reuse` pointer is nullable. Non-null must be the callable data
@@ -2611,7 +2626,7 @@ generate_host_abi_types =
 	\\pub const roc_erased_callable_capture_offset: usize = std.mem.alignForward(usize, @sizeOf(RocErasedCallablePayload), roc_erased_callable_capture_alignment);
 	\\
 	\\pub fn rocErasedCallablePayloadSize(capture_size: usize) usize {
-	\\    return roc_erased_callable_capture_offset + capture_size;
+	\\    return std.math.add(usize, roc_erased_callable_capture_offset, capture_size) catch @panic("Roc erased callable payload size overflow");
 	\\}
 	\\
 	\\pub fn rocErasedCallablePayloadPtr(callable: RocErasedCallable) *RocErasedCallablePayload {
@@ -2632,7 +2647,7 @@ generate_host_abi_types =
 	\\    const ptr_width = @sizeOf(usize);
 	\\    const alignment = @max(ptr_width, roc_erased_callable_payload_alignment);
 	\\    const extra_bytes = @max(ptr_width, roc_erased_callable_payload_alignment);
-	\\    const length = extra_bytes + rocErasedCallablePayloadSize(capture_size);
+	\\    const length = checkedAllocationSize(capture_size, 1, extra_bytes + roc_erased_callable_capture_offset, roc_host);
 	\\    const base: [*]u8 = @ptrCast(roc_host.roc_alloc(roc_host, length, alignment));
 	\\    const data = base + extra_bytes;
 	\\    const rc: *isize = @ptrFromInt(@intFromPtr(data) - @sizeOf(isize));
@@ -2672,7 +2687,8 @@ generate_roc_box_helpers =
 	\\    const required_space: usize = if (payload_contains_refcounted) (2 * ptr_width) else ptr_width;
 	\\    const header_bytes = @max(required_space, payload_alignment);
 	\\    const alloc_alignment = @max(ptr_width, payload_alignment);
-	\\    const base: [*]u8 = @ptrCast(roc_host.roc_alloc(roc_host, header_bytes + payload_size, alloc_alignment));
+	\\    const total = checkedAllocationSize(payload_size, 1, header_bytes, roc_host);
+	\\    const base: [*]u8 = @ptrCast(roc_host.roc_alloc(roc_host, total, alloc_alignment));
 	\\    const data = base + header_bytes;
 	\\    const rc: *isize = @ptrFromInt(@intFromPtr(data) - @sizeOf(isize));
 	\\    rc.* = 1;
@@ -2851,20 +2867,9 @@ generate_roc_str =
 	\\            ptr[@sizeOf(Self) - 1] = @as(u8, @intCast(slice.len)) | 0b1000_0000;
 	\\            return result;
 	\\        } else {
-	\\            const env: *RocEnv = @ptrCast(@alignCast(roc_host.env));
 	\\            const ptr_width = @sizeOf(usize);
 	\\            const extra_bytes = ptr_width;
-	\\            // An untrusted `slice.len` must not overflow the header add or the
-	\\            // shifted-capacity encoding; a wrapped size would under-allocate
-	\\            // while the string header still claimed `slice.len` bytes.
-	\\            const total = std.math.add(usize, extra_bytes, slice.len) catch {
-	\\                env.roc_io.writeStderr("RocStr.fromSlice: allocation size overflow\\n");
-	\\                env.roc_io.onFatal();
-	\\            };
-	\\            const capacity_encoded = std.math.shlExact(usize, slice.len, 1) catch {
-	\\                env.roc_io.writeStderr("RocStr.fromSlice: capacity does not fit shifted representation\\n");
-	\\                env.roc_io.onFatal();
-	\\            };
+	\\            const total = checkedAllocationSize(slice.len, 1, extra_bytes, roc_host);
 	\\            const base: [*]u8 = @ptrCast(roc_host.roc_alloc(roc_host, total, @alignOf(usize)));
 	\\            const data_ptr = base + extra_bytes;
 	\\            const rc: *isize = @ptrFromInt(@intFromPtr(data_ptr) - @sizeOf(isize));
@@ -2872,7 +2877,7 @@ generate_roc_str =
 	\\            @memcpy(data_ptr[0..slice.len], slice.ptr[0..slice.len]);
 	\\            return .{
 	\\                .bytes = data_ptr,
-	\\                .capacity_or_alloc_ptr = capacity_encoded,
+	\\                .capacity_or_alloc_ptr = slice.len << 1,
 	\\                .length = slice.len,
 	\\            };
 	\\        }
