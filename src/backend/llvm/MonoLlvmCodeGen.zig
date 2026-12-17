@@ -7299,7 +7299,7 @@ pub const MonoLlvmCodeGen = struct {
             .crash_on_overflow, .overflows => {
                 const overflow_result = try self.emitIntegerOverflowBinary(entry.operation, lhs, rhs, operand_layout);
                 if (entry.mode == .crash_on_overflow) {
-                    try self.emitCrashIf(overflow_result.overflowed, checkedOverflowMessage(entry.op));
+                    try self.emitCrashIf(overflow_result.overflowed, checkedOverflowMessage(entry.op, operand_layout));
                     try self.storeLocalScalar(target, operand_layout, overflow_result.value);
                 } else {
                     try self.storeLocalBool(target, overflow_result.overflowed);
@@ -7390,7 +7390,7 @@ pub const MonoLlvmCodeGen = struct {
             const rhs_is_neg_one = wip.icmp(.eq, rhs, neg_one, "") catch return error.OutOfMemory;
             const min_div_neg_one = wip.bin(.@"and", lhs_is_lowest, rhs_is_neg_one, "") catch return error.OutOfMemory;
             if (plain_op == .num_div_by or plain_op == .num_div_trunc_by) {
-                try self.emitCrashIf(min_div_neg_one, checkedOverflowMessage(checked_op));
+                try self.emitCrashIf(min_div_neg_one, checkedOverflowMessage(checked_op, target_layout));
             } else if (plain_op != .num_rem_by and plain_op != .num_mod_by) {
                 unreachable; // emitNumericBinary calls this only for div_by, div_trunc_by, rem_by, and mod_by
             }
@@ -7625,7 +7625,7 @@ pub const MonoLlvmCodeGen = struct {
                 ) catch return error.OutOfMemory;
                 const negated = wip.extractValue(overflow_result, &.{0}, "") catch return error.OutOfMemory;
                 const overflowed = wip.extractValue(overflow_result, &.{1}, "") catch return error.OutOfMemory;
-                try self.emitCrashIf(overflowed, checkedOverflowMessage(checked));
+                try self.emitCrashIf(overflowed, CheckedArithmetic.overflowMessageForLayout(checked, target_layout) orelse unreachable); // checked is num_negate_checked, which overflowMessageForLayout always names
                 break :blk negated;
             }
             break :blk wip.neg(value, "") catch return error.OutOfMemory;
@@ -16408,8 +16408,8 @@ fn isIntegerLayout(layout_idx: layout.Idx) bool {
         layout_idx == .u128 or layout_idx == .i128;
 }
 
-fn checkedOverflowMessage(op: lir.LowLevel) []const u8 {
-    return CheckedArithmetic.overflowMessage(op) orelse llvmInvariantFmt("checked op {t} has no overflow message", .{op});
+fn checkedOverflowMessage(op: lir.LowLevel, operand_layout: layout.Idx) []const u8 {
+    return CheckedArithmetic.overflowMessageForLayout(op, operand_layout) orelse llvmInvariantFmt("checked op {t} has no overflow message for layout {d}", .{ op, @backingInt(operand_layout) });
 }
 
 fn checkedZeroDenominatorMessage(op: lir.LowLevel, layout_idx: layout.Idx) []const u8 {
