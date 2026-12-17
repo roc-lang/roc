@@ -5315,11 +5315,21 @@ fn rigidVarCandidateDepth(self: *const Self, rigid: CIR.TypeAnno.Idx) u32 {
 }
 
 /// Record the binding an annotation is written on when the annotation
-/// introduces a type variable, which only such a binding's own body can name.
+/// can declare a type variable, which only such a binding's own body can name.
 fn recordPolymorphicAnnotationOwner(self: *Self, annotation: ?CIR.Annotation.Idx, pattern: CIR.Pattern.Idx) Allocator.Error!void {
     const annotation_idx = annotation orelse return;
-    if (!self.cir.store.getAnnotation(annotation_idx).introduces_type_var) return;
+    if (!self.annotationCanDeclareTypeVar(annotation_idx)) return;
     try self.polymorphic_annotation_owners.put(self.gpa, annotation_idx, pattern);
+}
+
+/// Whether an annotation can declare a type variable: its type introduces
+/// one, or it has a where clause, which declares each receiver the type does
+/// not introduce. Such a receiver is rejected
+/// (`where_clause_receiver_not_introduced`), but it is still a variable of
+/// the annotation that the binding's body can name.
+fn annotationCanDeclareTypeVar(self: *const Self, annotation_idx: CIR.Annotation.Idx) bool {
+    const annotation = self.cir.store.getAnnotation(annotation_idx);
+    return annotation.introduces_type_var or annotation.where != null;
 }
 
 /// Record the candidate depth at which a pattern is bound.
@@ -6252,7 +6262,7 @@ fn probeContextVariable(ctx: *const anyopaque, var_: Var) ?Var {
 fn recordCheckedPolymorphicBinding(self: *Self, annotation: ?CIR.Annotation.Idx, pattern: CIR.Pattern.Idx) Allocator.Error!void {
     if (self.local_type_context_rigids.items.len == 0) return;
     const annotation_idx = annotation orelse return;
-    if (!self.cir.store.getAnnotation(annotation_idx).introduces_type_var) return;
+    if (!self.annotationCanDeclareTypeVar(annotation_idx)) return;
     try self.checked_polymorphic_bindings.put(self.gpa, pattern, {});
 }
 
@@ -29257,6 +29267,16 @@ const OwnersGenFrame = struct {
     ctx: GenTypeAnnoCtx,
     index: u32 = 0,
     invalid_receiver: bool = false,
+    /// Set while generating the parts of the rejected owner `index - 1`.
+    rejected: ?RejectedOwnerParts = null,
+
+    /// The next part of a rejected owner's clauses to generate: in clause
+    /// `clause`, its receiver (`part` 0), then its method signature or the
+    /// where alias reference's arguments (`part` 1 onward).
+    const RejectedOwnerParts = struct {
+        clause: u32 = 0,
+        part: u32 = 0,
+    };
 };
 
 fn runTypeGen(self: *Self, root: TypeGenRequest, env: *Env) std.mem.Allocator.Error!TypeGenResult {
@@ -29499,7 +29519,12 @@ fn restoreDeclGenScope(self: *Self, frame: *DeclGenFrame) void {
 
 fn stepOwnersGen(self: *Self, frame: *OwnersGenFrame) std.mem.Allocator.Error!TypeGenStep {
     const owners = self.cir.store.sliceWhereClauseOwners(frame.where_span);
-    while (frame.index < owners.len) {
+    while (true) {
+        if (frame.rejected) |*rejected| {
+            if (try self.nextRejectedOwnerPart(owners[frame.index - 1], rejected, frame.ctx)) |step| return step;
+            frame.rejected = null;
+        }
+        if (frame.index >= owners.len) break;
         const owner = owners[frame.index];
         frame.index += 1;
         if (owner.owned_by_annotation) {
@@ -29508,6 +29533,11 @@ fn stepOwnersGen(self: *Self, frame: *OwnersGenFrame) std.mem.Allocator.Error!Ty
         }
 
         frame.invalid_receiver = true;
+        // The rejected clauses declare no constraint, but the type variables
+        // they declare are still in scope in the binding's body, where a type
+        // declaration can name them (design.md "Body-Local Type Context"), so
+        // they are introduced like every other variable of the annotation.
+        frame.rejected = .{};
         const rigid_anno = self.cir.store.typeAnnoAs(@fromBackingInt(@intCast(owner.rigid_var)), .rigid_var);
         std.debug.assert(rigid_anno != null);
         const type_var_name = rigid_anno.?.name;
@@ -29525,6 +29555,39 @@ fn stepOwnersGen(self: *Self, frame: *OwnersGenFrame) std.mem.Allocator.Error!Ty
         }
     }
     return .{ .done = .{ .owners = frame.invalid_receiver } };
+}
+
+/// The next part of a rejected where-clause owner's clauses to generate, or
+/// null once every part is generated. Generating each written part declares
+/// the type variables the clauses introduce and looks up the rest, so a
+/// receiver declared by an enclosing annotation is never declared again.
+fn nextRejectedOwnerPart(
+    self: *Self,
+    owner: can.NodeStore.WhereClauseOwnerData,
+    rejected: *OwnersGenFrame.RejectedOwnerParts,
+    ctx: GenTypeAnnoCtx,
+) std.mem.Allocator.Error!?TypeGenStep {
+    const clauses = self.cir.store.sliceWhereClausesForOwner(owner);
+    while (rejected.clause < clauses.len) {
+        const part = rejected.part;
+        rejected.part += 1;
+        switch (self.cir.store.getWhereClause(clauses[rejected.clause])) {
+            .w_method => |method| switch (part) {
+                0 => return annoGenChild(method.var_, ctx, .neg),
+                1 => return annoGenChild(method.anno, ctx, .neg),
+                else => {},
+            },
+            .w_alias => |alias| {
+                if (part == 0) return annoGenChild(alias.var_, ctx, .neg);
+                const args = self.whereAliasReferenceArgs(alias);
+                if (part - 1 < args.len) return annoGenChild(args[part - 1], ctx.withReach(.nested), .neg);
+            },
+            .w_malformed => {},
+        }
+        rejected.clause += 1;
+        rejected.part = 0;
+    }
+    return null;
 }
 
 fn stepDeclGen(self: *Self, frame: *DeclGenFrame, input: ?TypeGenResult, env: *Env) std.mem.Allocator.Error!TypeGenStep {
