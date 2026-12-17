@@ -16,7 +16,6 @@ getUser = |id| if (id > 1!) "big" else "l"
 ~~~
 # EXPECTED
 EXPECTED DEPENDENCY NAME - fuzz_crash_022.md:1:15:1:16
-UNEXPECTED TYPE SYNTAX - fuzz_crash_022.md:1:19:1:27
 UNEXPECTED STATEMENT - fuzz_crash_022.md:1:28:1:29
 UNEXPECTED STATEMENT - fuzz_crash_022.md:1:29:1:30
 UNEXPECTED STATEMENT - fuzz_crash_022.md:1:30:1:31
@@ -33,7 +32,6 @@ UNEXPECTED EXPRESSION SYNTAX - fuzz_crash_022.md:8:7:8:8
 EXPECTED TUPLE SEPARATOR - fuzz_crash_022.md:8:9:8:10
 EXPECTED TUPLE SEPARATOR - fuzz_crash_022.md:9:1:9:1
 UNEXPECTED EXPRESSION SYNTAX - fuzz_crash_022.md:9:1:9:1
-MALFORMED TYPE - fuzz_crash_022.md:1:19:1:27
 UNUSED VARIABLE - fuzz_crash_022.md:6:12:6:14
 DECLARATION HAS NO VALUE - fuzz_crash_022.md:1:16:1:27
 DECLARATION HAS NO VALUE - fuzz_crash_022.md:5:1:5:20
