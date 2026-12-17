@@ -39371,6 +39371,7 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
                     .match_expr = expr_idx,
                     .condition_type = try self.problems.putExtraString(try self.snapshots.formatType(condition_snapshot)),
                     .missing_patterns = missing_patterns_range,
+                    .unlisted_missing = result.unlisted_missing,
                 },
             });
         }
@@ -41242,6 +41243,7 @@ fn checkPatternExhaustiveness(
                 .pattern = pattern_idx,
                 .value_type = try self.problems.putExtraString(try self.snapshots.formatType(value_snapshot)),
                 .missing_patterns = missing_patterns_range,
+                .unlisted_missing = result.unlisted_missing,
             },
         });
         return true;
