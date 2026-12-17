@@ -1956,9 +1956,9 @@ test "tag case fusion releases candidate on every allocation failure including i
     try std.testing.checkAllAllocationFailures(deterministic.allocator(), testFusionAllocationFailures, .{});
 }
 
-/// The scratch one procedure's fixed point holds when it finishes, for a body
-/// of `candidate_count` independent fusions under one switch.
-fn testFusionScratchCapacity(candidate_count: usize) TestError!usize {
+/// The scratch bytes one procedure's fixed point asks for, for a body of
+/// `candidate_count` independent fusions under one switch.
+fn testFusionScratchBytes(candidate_count: usize) TestError!usize {
     const testing = std.testing;
     var store = LirStore.init(testing.allocator);
     defer store.deinit();
@@ -1981,20 +1981,25 @@ fn testFusionScratchCapacity(candidate_count: usize) TestError!usize {
         .default_branch = ret,
     } }, .test_fixture);
     const proc = try graph.proc(root);
-    var scratch = collections.SingleThreadArena.init(testing.allocator);
+    // The arena's capacity moves in whole chunks, so the test counts the bytes
+    // the pass asks for. Whether a chunk grows in place depends on the page
+    // size, so the arena never grows one in place.
+    var deterministic = base.DeterministicAllocator.init(testing.allocator);
+    var scratch = collections.SingleThreadArena.init(deterministic.allocator());
     defer scratch.deinit();
-    var joins = body_clone.JoinParamIndex.init(scratch.allocator());
+    var requests = std.testing.FailingAllocator.init(scratch.allocator(), .{});
+    var joins = body_clone.JoinParamIndex.init(requests.allocator());
     defer joins.deinit();
     joins.next_join_point = body_clone.firstFreshJoinPoint(&store);
-    try runProc(&store, &layouts, proc, scratch.allocator(), &joins);
-    return scratch.queryCapacity();
+    try runProc(&store, &layouts, proc, requests.allocator(), &joins);
+    return requests.allocated_bytes;
 }
 
 test "tag case fusion scratch scales with the procedure and not with its fusion count" {
-    const small = try testFusionScratchCapacity(64);
-    const large = try testFusionScratchCapacity(1024);
-    // Sixteen times the body holds about sixteen times one iteration's scratch.
-    // Scratch every iteration kept would hold about 256 times as much.
+    const small = try testFusionScratchBytes(64);
+    const large = try testFusionScratchBytes(1024);
+    // Sixteen times the body asks for about sixteen times the scratch.
+    // Scratch every iteration kept would be about 256 times as much.
     try std.testing.expect(large < small * 32);
 }
 
