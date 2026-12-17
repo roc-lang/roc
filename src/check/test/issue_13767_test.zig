@@ -9,7 +9,7 @@
 
 const TestEnv = @import("./TestEnv.zig");
 
-fn expectOneMissingMethod(source: []const u8) !void {
+fn expectOneMissingMethod(source: []const u8) TestEnv.TestEnvError!void {
     var env = try TestEnv.init("Test", source);
     defer env.deinit();
     try env.assertTypeErrorTitles(&.{"Missing Method"});

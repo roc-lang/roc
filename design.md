@@ -7126,8 +7126,9 @@ compares the `expect`'s own instance, whose item type nothing else fixes, so
 it is decided; Decided Variables).
 
 An expression-position function generalizes only where its consumer
-instantiates it: a binding's right-hand side, or a stored-value construction
-edge (`checking_stored_value`); a closure's lambda takes the closure's
+instantiates it: a binding's right-hand side, a stored-value construction
+edge, or a REPL expression, the value of the session's implicit binding
+(`checking_instantiated_position`); a closure's lambda takes the closure's
 position. A lambda anywhere else (a call or operator operand, a method
 receiver, a condition or scrutinee, the value of an enclosing block,
 conditional, or match, or an enclosing lambda's body) is consumed by that

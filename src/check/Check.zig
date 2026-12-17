@@ -792,15 +792,16 @@ checking_call_arg: bool = false,
 /// A lambda in this position is immediately executed by the call, so references
 /// in its body remain strict dependencies of the surrounding value.
 checking_immediate_callee: bool = false,
-/// True when checking a stored value: a list or tuple element, a record
-/// field (constructed or updated), a tag payload or a nominal's backing. The
-/// enclosing construction instantiates that value at its stored-value edge
-/// (`storedValueVar`), so a lambda here generalizes. A lambda anywhere else
-/// that is not a binding's right-hand side is consumed by the expression
-/// around it without being instantiated, so it is not generalized: a
-/// generalized lambda there would merge its quantified variables into the
-/// enclosing expression's type.
-checking_stored_value: bool = false,
+/// True when checking an expression whose consumer instantiates it, so a
+/// lambda here generalizes: a stored value (a list or tuple element, a record
+/// field, constructed or updated, a tag payload or a nominal's backing), which
+/// its construction instantiates at its stored-value edge (`storedValueVar`),
+/// or a REPL expression, the value of the session's implicit binding. A
+/// lambda anywhere else that is not a binding's right-hand side is consumed
+/// by the expression around it without being instantiated, so it is not
+/// generalized: a generalized lambda there would merge its quantified
+/// variables into the enclosing expression's type.
+checking_instantiated_position: bool = false,
 /// The callee expression of the call whose callee is being checked.
 direct_callee_expr: ?CIR.Expr.Idx = null,
 /// The scheme that callee's own value use instantiated, when it is such a use.
@@ -2072,7 +2073,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .suppress_generalize_expr = .lexical,
     .checking_call_arg = .lexical,
     .checking_immediate_callee = .lexical,
-    .checking_stored_value = .lexical,
+    .checking_instantiated_position = .lexical,
     .direct_callee_expr = .lexical,
     .direct_callee_scheme = .lexical,
     .derived_method_callee = .lexical,
@@ -23058,7 +23059,9 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
     try env.var_pool.pushRank();
     std.debug.assert(env.rank() == .outermost);
 
-    // Check the expr
+    // Check the expr. It is the value of the session's implicit binding, so
+    // a function here generalizes as a binding's does.
+    self.checking_instantiated_position = true;
     _ = try self.checkExpr(expr_idx, &env, &Expected.none());
 
     try self.finalizeTypes(&env, .{ .repl_expr = expr_idx });
@@ -33546,8 +33549,9 @@ const ExprCheckFrame = struct {
     nested_expected: Expected,
     is_call_arg: bool,
     is_immediate_callee: bool,
-    /// This expression is a stored value (`checking_stored_value`).
-    is_stored_value: bool,
+    /// This expression's consumer instantiates it
+    /// (`checking_instantiated_position`).
+    is_instantiated_position: bool,
     is_binding_rhs: bool,
     /// The pattern this expression is the right-hand side of, if any.
     binding_pattern: ?CIR.Pattern.Idx,
@@ -33806,7 +33810,7 @@ fn beginExprCheckFrame(
     @memcpy(@as(*[1]Expected, &frame.nested_expected), @as(*const [1]Expected, expected));
     frame.is_call_arg = false;
     frame.is_immediate_callee = false;
-    frame.is_stored_value = false;
+    frame.is_instantiated_position = false;
     frame.is_binding_rhs = false;
     frame.binding_pattern = null;
     frame.previous_instantiation_source = previous_instantiation_source;
@@ -33841,8 +33845,8 @@ fn beginExprCheckFrame(
     frame.is_immediate_callee = self.checking_immediate_callee;
     self.checking_immediate_callee = false;
     self.instantiation_is_immediate_callee = frame.is_immediate_callee;
-    frame.is_stored_value = self.checking_stored_value;
-    self.checking_stored_value = false;
+    frame.is_instantiated_position = self.checking_instantiated_position;
+    self.checking_instantiated_position = false;
 
     // Consume the binding-RHS flag: it applies only to this expression.
     frame.is_binding_rhs = self.checking_binding_rhs;
@@ -33869,7 +33873,7 @@ fn beginExprCheckFrame(
     self.weak_required_alias_rhs = null;
     frame.should_generalize = !frame.suppress_group_member_generalize and !weak_required_alias and
         (frame.generalizes_constant or
-            self.shouldGeneralize(expr_idx, frame.is_binding_rhs, frame.is_stored_value));
+            self.shouldGeneralize(expr_idx, frame.is_binding_rhs, frame.is_instantiated_position));
     // A polymorphic constant's scheme quantifies only variables that carry
     // no requirement, so it owns no requirement: every requirement its body
     // records belongs where a weak value's would (`keepRequirementVarsWeak`).
@@ -34394,28 +34398,28 @@ fn storedValueVar(self: *Self, expr_idx: CIR.Expr.Idx, env: *Env) std.mem.Alloca
 
 /// Install the position flags one child's frame consumes, returning the flags
 /// to restore once that child completes.
-fn scopeChildCallPosition(self: *Self, is_call_arg: bool, is_immediate_callee: bool, is_stored_value: bool) CallPositionFlags {
+fn scopeChildCallPosition(self: *Self, is_call_arg: bool, is_immediate_callee: bool, is_instantiated_position: bool) CallPositionFlags {
     const saved: CallPositionFlags = .{
         .call_arg = self.checking_call_arg,
         .immediate_callee = self.checking_immediate_callee,
-        .stored_value = self.checking_stored_value,
+        .instantiated_position = self.checking_instantiated_position,
     };
     self.checking_call_arg = is_call_arg;
     self.checking_immediate_callee = is_immediate_callee;
-    self.checking_stored_value = is_stored_value;
+    self.checking_instantiated_position = is_instantiated_position;
     return saved;
 }
 
 fn restoreCallPosition(self: *Self, saved: CallPositionFlags) void {
     self.checking_call_arg = saved.call_arg;
     self.checking_immediate_callee = saved.immediate_callee;
-    self.checking_stored_value = saved.stored_value;
+    self.checking_instantiated_position = saved.instantiated_position;
 }
 
 const CallPositionFlags = struct {
     call_arg: bool,
     immediate_callee: bool,
-    stored_value: bool,
+    instantiated_position: bool,
 };
 
 /// Progress through a fixed sequence of operands that all use the same
@@ -35315,7 +35319,7 @@ fn resumeListCheck(self: *Self, task: *ExprTask, state: *ListCheck, env: *Env, c
             // Here, we use the list's 1st element as the element var to
             // constrain the rest of the list. Check the first elem.
             state.phase = .first;
-            self.checking_stored_value = true;
+            self.checking_instantiated_position = true;
             child_request.* = .{ .expr = elems[0], .expected = listElemExpected(frame, state.seed_elem_var) };
             return .child;
         },
@@ -35369,7 +35373,7 @@ fn resumeListCheck(self: *Self, task: *ExprTask, state: *ListCheck, env: *Env, c
 
     if (state.index < elems.len) {
         const elem_expected = if (state.phase == .fold) listElemExpected(frame, state.seed_elem_var) else child_expected;
-        self.checking_stored_value = true;
+        self.checking_instantiated_position = true;
         child_request.* = .{ .expr = elems[state.index], .expected = elem_expected };
         return .child;
     }
@@ -35468,7 +35472,7 @@ fn resumeTupleCheck(self: *Self, task: *ExprTask, state: *AggregateCheck, env: *
     }
 
     if (state.index < elems_slice.len) {
-        self.checking_stored_value = state.rule == null;
+        self.checking_instantiated_position = state.rule == null;
         child_request.* = .{
             .expr = elems_slice[state.index],
             .expected = if (state.rule) |part|
@@ -35633,7 +35637,7 @@ fn resumeRecordUpdateCheck(self: *Self, task: *ExprTask, state: *RecordUpdateChe
             .record_field = field.name,
             .context = update_context,
         });
-        self.checking_stored_value = true;
+        self.checking_instantiated_position = true;
         child_request.* = .{ .expr = field.value, .expected = field_expected };
         return .child;
     }
@@ -35795,7 +35799,7 @@ fn resumeRecordCheck(self: *Self, task: *ExprTask, state: *AggregateCheck, env: 
     // Process each field: check the field value expression
     if (state.index < source_fields.len) {
         const field = self.cir.store.getRecordField(source_fields[state.index]);
-        self.checking_stored_value = state.rule == null;
+        self.checking_instantiated_position = state.rule == null;
         child_request.* = .{
             .expr = field.value,
             .expected = if (state.rule) |part|
@@ -35901,7 +35905,7 @@ fn resumeTagCheck(self: *Self, task: *ExprTask, state: *AggregateCheck, env: *En
     }
 
     if (state.index < arg_expr_idx_slice.len) {
-        self.checking_stored_value = state.rule == null;
+        self.checking_instantiated_position = state.rule == null;
         child_request.* = .{
             .expr = arg_expr_idx_slice[state.index],
             .expected = if (state.rule) |part|
@@ -35992,7 +35996,7 @@ fn resumeNominalCheck(self: *Self, task: *ExprTask, state: *NominalCheck, env: *
             })
         else
             child_expected;
-        self.checking_stored_value = true;
+        self.checking_instantiated_position = true;
         child_request.* = .{ .expr = backing_expr, .expected = backing_expected };
         return .child;
     }
@@ -37589,13 +37593,13 @@ fn resumeClosureCheck(self: *Self, task: *ExprTask, state: *ClosureCheck, env: *
     // annotation type is created at the same rank as the expr. A closure is
     // only the capture wrapper around its inner lambda, so the lambda takes
     // this closure's position: it generalizes exactly when the closure is a
-    // binding's right-hand side or a stored value, and an argument lambda
+    // binding's right-hand side or in an instantiated position, and an argument lambda
     // keeps the closure's call-arg status. A group member's RHS suppression
     // applies to the lambda the closure wraps in the same way.
     if (frame.suppress_group_member_generalize) {
         self.suppress_generalize_expr = closure.lambda_idx;
     }
-    state.saved_call_position = self.scopeChildCallPosition(frame.is_call_arg, frame.is_immediate_callee, frame.is_binding_rhs or frame.is_stored_value);
+    state.saved_call_position = self.scopeChildCallPosition(frame.is_call_arg, frame.is_immediate_callee, frame.is_binding_rhs or frame.is_instantiated_position);
     child_request.* = .{
         .expr = closure.lambda_idx,
         .expected = frame.nested_expected,
@@ -40352,9 +40356,10 @@ fn exprDefinesMethod(self: *const Self, expr_idx: CIR.Expr.Idx) bool {
 /// "Value Bindings Generalize By Expression"). Two paths qualify:
 ///
 ///   - **A function def** whose consumer instantiates it: a binding's
-///     right-hand side or a stored value (`checking_stored_value`). Generalized
-///     at the inner lambda level only, not the outer `e_closure` wrapper (which
-///     delegates to `e_lambda`'s own checkExpr). Every other consumer (a call
+///     right-hand side or an instantiated position such as a stored value
+///     (`checking_instantiated_position`). Generalized at the inner lambda
+///     level only, not the outer `e_closure` wrapper (which delegates to
+///     `e_lambda`'s own checkExpr). Every other consumer (a call
 ///     or operator operand, a branch or body result, a condition) uses the
 ///     function as it is, so generalizing it would let its vars escape into
 ///     the enclosing value.
@@ -40369,10 +40374,10 @@ fn shouldGeneralize(
     self: *const Self,
     expr_idx: CIR.Expr.Idx,
     is_binding_rhs: bool,
-    is_stored_value: bool,
+    is_instantiated_position: bool,
 ) bool {
     const kind = self.cir.store.exprKind(expr_idx);
-    if (isFunctionDef(&self.cir.store, expr_idx) and kind != .e_closure and (is_binding_rhs or is_stored_value)) return true;
+    if (isFunctionDef(&self.cir.store, expr_idx) and kind != .e_closure and (is_binding_rhs or is_instantiated_position)) return true;
     return is_binding_rhs and isValueAlias(kind);
 }
 
