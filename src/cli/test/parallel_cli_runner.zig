@@ -669,6 +669,7 @@ const CustomCase = enum {
     native_build_thread_count_reproducible,
     issue_12798_cache_determinism,
     wasm32v1_vector_lowering,
+    wasm32_mask_compare_nonconstant,
     native_build_excerpt_round_trip,
     demand_ctfe_diagnostics,
     ctfe_static_cache_runtime,
@@ -847,6 +848,7 @@ const CustomCase = enum {
     glue_boxed_iter_stream,
     glue_boxed_app_type,
     glue_generic_nominal_shapes,
+    glue_mutually_recursive_generics,
     glue_declared_name_collisions,
     glue_symbols_rust,
     glue_symbols_zig,
@@ -3021,6 +3023,7 @@ const glue_cases = [_]CliCase{
     .{ .id = 0, .suite = .glue, .name = "issue 12887: Box(Iter) and Box(Stream) are boxes of their backing record in every generator", .body = .{ .custom = .glue_boxed_iter_stream } },
     .{ .id = 0, .suite = .glue, .name = "glue regression: a heap payload holding the app's type by value is opaque in every generator", .body = .{ .custom = .glue_boxed_app_type } },
     .{ .id = 0, .suite = .glue, .name = "glue regression: each instantiation of a generic nominal is its own type in every generator", .body = .{ .custom = .glue_generic_nominal_shapes } },
+    .{ .id = 0, .suite = .glue, .name = "issue 13538: recursive generic nominals that forward formals glue in every generator", .body = .{ .custom = .glue_mutually_recursive_generics } },
     .{ .id = 0, .suite = .glue, .name = "issue 13350: declared names stay distinct in every generator", .body = .{ .custom = .glue_declared_name_collisions } },
     .{ .id = 0, .suite = .glue, .name = "RustGlue rejects a linker symbol it cannot declare", .body = .{ .custom = .glue_symbols_rust } },
     .{ .id = 0, .suite = .glue, .name = "ZigGlue rejects a linker symbol it cannot declare", .body = .{ .custom = .glue_symbols_zig } },
@@ -4460,6 +4463,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc build native dev output is identical across thread counts and repeated builds", .timeout_ms = 600_000, .body = .{ .custom = .native_build_thread_count_reproducible } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12798: specialized output is identical without caching and with cold or warm caches", .timeout_ms = 600_000, .body = .{ .custom = .issue_12798_cache_determinism } },
     .{ .id = 0, .suite = .subcommands, .name = "wasm32v1 builds lower vector code to WebAssembly 1.0 at every optimization level", .timeout_ms = 900_000, .backend = .size, .body = .{ .custom = .wasm32v1_vector_lowering } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13579: wasm32 builds compile a lane mask compared against a run-time value", .timeout_ms = 600_000, .backend = .size, .body = .{ .custom = .wasm32_mask_compare_nonconstant } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build native dev output assembled from its own procedure excerpts is identical", .timeout_ms = 600_000, .body = .{ .custom = .native_build_excerpt_round_trip } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11673: imported callable identity survives cold warm and sibling builds", .timeout_ms = 600_000, .body = .{ .custom = .issue_11673_callable_cache } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12595/12616: lambda solving preserves test observations across cache states and workers", .backend = .dev, .body = .{ .custom = .issue_12595_lambda_solved } },
@@ -7678,6 +7682,7 @@ fn runCustomCase(
         .issue_12798_cache_determinism => customIssue12798CacheDeterminism(io, allocator, &env, &timer, timeout_ms),
         .native_build_thread_count_reproducible => customNativeBuildThreadCountReproducible(io, allocator, &env, &timer, timeout_ms),
         .wasm32v1_vector_lowering => customWasm32v1VectorLowering(io, allocator, &env, &timer, timeout_ms),
+        .wasm32_mask_compare_nonconstant => customWasm32MaskCompareNonconstant(io, allocator, &env, &timer, timeout_ms),
         .native_build_excerpt_round_trip => customNativeBuildExcerptRoundTrip(io, allocator, &env, &timer, timeout_ms),
         .issue_11673_callable_cache => customIssue11673CallableCache(io, allocator, &env, &timer, timeout_ms),
         .issue_12595_lambda_solved => customIssue12595LambdaSolved(io, allocator, &env, &timer, timeout_ms),
@@ -7868,6 +7873,7 @@ fn runCustomCase(
         .glue_boxed_iter_stream => customGlueBoxedIterStream(io, allocator, &env, &timer, timeout_ms),
         .glue_boxed_app_type => customGlueBoxedAppType(io, allocator, &env, &timer, timeout_ms),
         .glue_generic_nominal_shapes => customGlueGenericNominalShapes(io, allocator, &env, &timer, timeout_ms),
+        .glue_mutually_recursive_generics => customGlueMutuallyRecursiveGenerics(io, allocator, &env, &timer, timeout_ms),
         .glue_declared_name_collisions => customGlueDeclaredNameCollisions(io, allocator, &env, &timer, timeout_ms),
         .glue_symbols_rust => customGlueSymbolsRust(io, allocator, &env, &timer, timeout_ms),
         .glue_symbols_zig => customGlueSymbolsZig(io, allocator, &env, &timer, timeout_ms),
@@ -12076,6 +12082,51 @@ fn customWasm32v1VectorLowering(
     return null;
 }
 
+/// A `U8x16` lane mask, or its complement chosen at run time, tested against
+/// zero. LLVM folds the test into a comparison of the mask against a run-time
+/// value, which wasm32's SIMD instruction selection must compile correctly,
+/// not crash on or mistake for a test against a constant, at both
+/// optimization levels that use LLVM.
+fn customWasm32MaskCompareNonconstant(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const expected = "[True, True, False, True, True, False]";
+    for ([_][]const u8{ "size", "speed" }) |opt| {
+        const output_path = std.fmt.allocPrint(allocator, "{s}/mask_compare_{s}.wasm", .{ env.dirs.work_dir, opt }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+        const args = [_][]const u8{
+            "build",
+            "--target=wasm32",
+            std.fmt.allocPrint(allocator, "--opt={s}", .{opt}) catch |err|
+                return customInfraFailure(allocator, timer, "failed to allocate opt argument: {}", .{err}),
+            "--no-cache",
+            outputArg(allocator, output_path) catch |err|
+                return customInfraFailure(allocator, timer, "failed to allocate output argument: {}", .{err}),
+        };
+        if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+            .args = &args,
+            .roc_file = "test/wasm/issue_13579_mask_compare_static_lib_app.roc",
+            .exit = .success,
+            .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
+            .not_contains = &.{.{ .stream = .stderr, .text = "panic" }},
+        })) |failure| return failure;
+        if (validateWasmOutput(io, allocator, timer, output_path)) |failure| return failure;
+        var wasm = setupGlueRuntimeWasm(io, allocator, output_path) catch |err|
+            return customFailure(allocator, timer, "failed to load the {s} module: {}", .{ opt, err });
+        defer wasm.deinit();
+        const result = callGlueRuntimeWasmMain(&wasm, allocator) catch |err|
+            return customFailure(allocator, timer, "the {s} module failed: {}", .{ opt, err });
+        if (!std.mem.eql(u8, result, expected)) {
+            return customFailure(allocator, timer, "the {s} module returned \"{s}\"", .{ opt, result });
+        }
+    }
+    return null;
+}
+
 /// Allocations a wasm test module made that it has not freed, from the test
 /// platform's counters.
 fn wasmOutstandingAllocations(wasm: *const GlueRuntimeWasmInterface) (bytebox.ExportError || bytebox.TrapError)!i64 {
@@ -12483,6 +12534,9 @@ fn customBoxyTestOutcomes(io: std.Io, allocator: Allocator, env: *const CaseEnv,
         // Workers").
         .{ .roc_file = "test/cli/BoxyListU8Ops.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stderr, .text = "Ran 21 tests" }, .{ .stream = .stderr, .text = "20 passed" }, .{ .stream = .stderr, .text = "1 failed" }, .{ .stream = .stderr, .text = "BoxyListU8Ops.roc:47:1" }, .{ .stream = .stderr, .text = "[dbg] [200, 201, 202]" } } },
         .{ .roc_file = "test/cli/BoxyListIntOps.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stderr, .text = "Ran 42 tests" }, .{ .stream = .stderr, .text = "41 passed" }, .{ .stream = .stderr, .text = "1 failed" }, .{ .stream = .stderr, .text = "BoxyListIntOps.roc:94:1" }, .{ .stream = .stderr, .text = "[dbg] [-1, 0, 1]" } } },
+        // Generic `List.map` reuses a unique input's allocation only when the
+        // two item descriptors can share one.
+        .{ .roc_file = "test/cli/BoxyListMapReuse.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (11) tests passed" }} },
         .{ .roc_file = "test/cli/BoxyListIntOwnership.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (10) tests passed" }} },
     };
     for (cases) |case| {
@@ -22914,6 +22968,64 @@ fn customGlueGenericNominalShapes(io: std.Io, allocator: Allocator, env: *const 
             return customFailure(allocator, timer, "{s} declares {d} `Wrap` model fields of type U64, expected one struct at two pointer widths", .{ output.file, count });
         }
     }
+    return null;
+}
+
+fn customGlueMutuallyRecursiveGenerics(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    // Issue 13538: `A(U64, Str)` reaches `B(Str, U8)`, which reaches
+    // `A(U8, Str)` by forwarding its own formal `x` back into `A`, which
+    // reaches `B(Str, U8)` again; `S(U64, Str)` reaches `S(U64, U64)`, which
+    // reaches itself. Each opening binds its formals to the
+    // arguments as the enclosing opening resolves them, so every generator
+    // terminates and describes each of the three instantiations with its own
+    // payload types.
+    if (checkGlueOutput(io, allocator, env, timer, timeout_ms, "test/glue/mutually-recursive-generics/main.roc", .{
+        .zig = &.{},
+        .c = &.{},
+        .rust = &.{},
+        .zig_checks =
+        \\fn Param(comptime function: anytype, comptime index: usize) type {
+        \\    return @typeInfo(@TypeOf(function)).@"fn".param_types[index].?;
+        \\}
+        \\fn Result(comptime function: anytype) type {
+        \\    return @typeInfo(@TypeOf(function)).@"fn".return_type.?;
+        \\}
+        \\fn Pointee(comptime Pointer: type) type {
+        \\    return @typeInfo(Pointer).pointer.child;
+        \\}
+        \\fn expectSame(comptime A: type, comptime B: type) void {
+        \\    if (A != B) @compileError("expected " ++ @typeName(A) ++ " and " ++ @typeName(B) ++ " to be one type");
+        \\}
+        \\fn expectDistinct(comptime A: type, comptime B: type) void {
+        \\    if (A == B) @compileError("expected two types, found " ++ @typeName(A) ++ " twice");
+        \\}
+        \\comptime {
+        \\    const AU64Str = Param(abi.take_a, 0);
+        \\    expectSame(@FieldType(Result(AU64Str.payload_adone), "_0"), u64);
+        \\    expectSame(@FieldType(Result(AU64Str.payload_adone), "_1"), abi.RocStr);
+        \\
+        \\    const BStrU8 = Pointee(Result(AU64Str.payload_go_b));
+        \\    expectSame(@FieldType(Result(BStrU8.payload_bdone), "_0"), abi.RocStr);
+        \\    expectSame(@FieldType(Result(BStrU8.payload_bdone), "_1"), u8);
+        \\
+        \\    const AU8Str = Pointee(Result(BStrU8.payload_go_a));
+        \\    expectDistinct(AU8Str, AU64Str);
+        \\    expectSame(@FieldType(Result(AU8Str.payload_adone), "_0"), u8);
+        \\    expectSame(@FieldType(Result(AU8Str.payload_adone), "_1"), abi.RocStr);
+        \\    expectSame(Pointee(Result(AU8Str.payload_go_b)), BStrU8);
+        \\
+        \\    const SU64Str = Param(abi.take_s, 0);
+        \\    expectSame(@FieldType(Result(SU64Str.payload_sdone), "_0"), u64);
+        \\    expectSame(@FieldType(Result(SU64Str.payload_sdone), "_1"), abi.RocStr);
+        \\
+        \\    const SU64U64 = Pointee(Result(SU64Str.payload_more));
+        \\    expectDistinct(SU64U64, SU64Str);
+        \\    expectSame(@FieldType(Result(SU64U64.payload_sdone), "_0"), u64);
+        \\    expectSame(@FieldType(Result(SU64U64.payload_sdone), "_1"), u64);
+        \\    expectSame(Pointee(Result(SU64U64.payload_more)), SU64U64);
+        \\}
+        ,
+    })) |failure| return failure;
     return null;
 }
 
