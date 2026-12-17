@@ -3346,18 +3346,31 @@ pub const Builder = struct {
     /// The value of the `??` default `default` for a field of type
     /// `field_ty`: its declaring module's default expression, evaluated now
     /// at the instantiation the field's type gives its variables.
-    pub fn defaultValue(self: *Builder, default: checked.CheckedFieldDefault, field_ty: TypeId) Allocator.Error!LocalId {
-        return self.fieldDefaultValue(try self.program.modules.fieldDefault(self.module, default), field_ty);
+    /// The construction's omission of the field is the edge instantiating
+    /// the default's scheme, whose literal arguments it passes.
+    pub fn defaultValue(self: *Builder, omitted: lower.OmittedDefault, field_ty: TypeId) Allocator.Error!LocalId {
+        return self.fieldDefaultValue(try self.program.modules.fieldDefault(self.module, omitted.default), field_ty, .{ .omission = omitted.omission });
     }
 
     /// Materialize a default whose declaring module is already program-owned.
-    pub fn fieldDefaultValue(self: *Builder, default: types.FieldDefault, field_ty: TypeId) Allocator.Error!LocalId {
+    /// Its literal arguments are `edge`'s, or, for a materialization checking
+    /// recorded no edge for (a derived parser's missing field), derived from
+    /// the field's type.
+    pub fn fieldDefaultValue(self: *Builder, default: types.FieldDefault, field_ty: TypeId, edge: ?checked.LiteralEdge) Allocator.Error!LocalId {
         const worker_id = try self.program.defaultWorker(default.module, try self.program.defaultAt(default.module, default.ordinal));
         const worker = self.program.worker(worker_id).*;
         const fn_ty = try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = field_ty, .effectful = false } });
         const bound = try self.boundTypesAt(worker_id, &.{}, fn_ty);
         defer self.allocator.free(bound);
-        const args = try self.callArgs(&.{}, worker_id, try self.descWords(bound));
+        const inputs = try self.allocator.alloc(Word, bound.len + worker.literal_params);
+        defer self.allocator.free(inputs);
+        for (bound, inputs[0..bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
+        if (edge) |omission| {
+            try self.fillLiteralArgs(worker_id, omission, inputs[bound.len..]);
+        } else {
+            try self.derivedLiteralArgs(worker_id, bound, inputs[bound.len..]);
+        }
+        const args = try self.callArgs(&.{}, worker_id, inputs);
         defer self.allocator.free(args);
         const ret = try self.program.signatureAt(worker_id, worker.ret, bound);
         const target = try self.localOf(ret, .frame);
@@ -5395,7 +5408,7 @@ pub const Builder = struct {
                         .str_segment, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a literal literal_requirement's literal is not a literal expression"),
                     };
                 },
-                .node, .use, .requirement, .canonical => {
+                .node, .use, .requirement, .canonical, .omission => {
                     literal_requirements = try self.enterEdge(literal_requirement.edge);
                     index = literal_requirement.callee_requirement;
                 },
@@ -5485,6 +5498,17 @@ pub const Builder = struct {
                         .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                     },
                 };
+            },
+            // A construction's omission of a defaulted field instantiates the
+            // default's scheme at the substitution checking published for it
+            // (design.md "Defaulted Fields").
+            .omission => |omission| {
+                const omitted = self.bodies().recordOmittedDefault(self.bodies().recordOmittedDefaults()[omission]);
+                const default = try self.program.modules.fieldDefault(self.module, omitted.default);
+                const callee = try self.program.defaultWorker(default.module, try self.program.defaultAt(default.module, default.ordinal));
+                const range = self.view.view.checked_procedure_templates.omissionSubst(omission);
+                const subst = self.view.view.static_dispatch_plans.site_substitutions.items()[range.start..][0..range.len];
+                return try self.enterSubstitutedWorkerFrame(callee, subst, &.{}, edge, .none);
             },
             // The instantiation every compilation evaluates a polymorphic
             // constant at (design.md "Polymorphic Constants"): its entry
@@ -9523,7 +9547,7 @@ pub const Builder = struct {
     fn edgeArgs(self: *const Builder, edge: checked.LiteralEdge) []const checked.LiteralArgSource {
         const mapped: checked.LiteralEdge = switch (edge) {
             .use => |expr| self.useEdge(expr),
-            .literal, .node, .requirement, .canonical => edge,
+            .literal, .node, .requirement, .canonical, .omission => edge,
         };
         return self.view.view.checked_procedure_templates.literalEdgeArgs(mapped);
     }

@@ -929,6 +929,11 @@ pub const NominalOverrides = [3]?NominalOverride;
 /// A field a record construction omits.
 pub const OmittedField = struct { module: ModuleIndex, expr: ExprId, name: types.NameId };
 
+/// The default a construction's omitted field materializes, and the
+/// omission's index in its module's `record_omitted_defaults`, which names
+/// the omission's literal edge (`checked.LiteralEdge.omission`).
+pub const OmittedDefault = struct { default: checked.CheckedFieldDefault, omission: u32 };
+
 /// A checked expression by its module in this lowering.
 pub const ExprKey = struct { module: ModuleIndex, expr: ExprId };
 
@@ -1056,7 +1061,7 @@ pub const Program = struct {
     /// default's sites are scanned together, after every template's.
     default_first_sites: std.AutoHashMapUnmanaged(ExprKey, u32) = .empty,
     /// The default a record construction that omits a field materializes.
-    omitted_defaults: std.AutoHashMapUnmanaged(OmittedField, checked.CheckedFieldDefault) = .empty,
+    omitted_defaults: std.AutoHashMapUnmanaged(OmittedField, OmittedDefault) = .empty,
     /// The generated codec families and their workers.
     codec: Codec.State = .{},
     /// The work of `rewriteTypeWithRowNodes`, kept with its capacity for the
@@ -1123,10 +1128,10 @@ pub const Program = struct {
             const site_data = view.bodies().exprData(site_expr);
             if (site_data == .closure) try program.sites_by_expr.put(allocator, .{ .module = view.index, .expr = site_data.closure.lambda }, @intCast(site_index));
         }
-        for (bodies.recordOmittedDefaults()) |source_omitted| {
+        for (bodies.recordOmittedDefaults(), 0..) |source_omitted, omission| {
             const omitted = bodies.recordOmittedDefault(source_omitted);
             const name = try program.store.internName(view.nameStore().recordFieldLabelText(omitted.field_name));
-            try program.omitted_defaults.put(allocator, .{ .module = view.index, .expr = omitted.expr, .name = name }, omitted.default);
+            try program.omitted_defaults.put(allocator, .{ .module = view.index, .expr = omitted.expr, .name = name }, .{ .default = omitted.default, .omission = @intCast(omission) });
         }
         // A method of a type declared in a function body is a local
         // procedure its dispatches call, each at its own instantiation.
@@ -1206,7 +1211,7 @@ pub const Program = struct {
         return self.module(module_index).view.nested_proc_sites.sites.items()[site_index].direct_calls_only;
     }
 
-    pub fn omittedDefault(self: *Program, key: OmittedField) Allocator.Error!?checked.CheckedFieldDefault {
+    pub fn omittedDefault(self: *Program, key: OmittedField) Allocator.Error!?OmittedDefault {
         try self.indexBodyMetadata(key.module);
         return self.omitted_defaults.get(key);
     }
@@ -3758,10 +3763,15 @@ pub const Program = struct {
         const view = self.module(module_index);
         // The default's type is the field's type at a fresh instantiation of
         // its declaration's parameters (design.md "Defaulted Fields"): each
-        // construction takes the types its field gives those variables.
+        // construction takes the types its field gives those variables, the
+        // variables of the default's checked scheme, whose literal
+        // requirements are the worker's literal arguments.
         try view.bodies().demandIndex();
         const default_ty = view.bodies().exprType(expr);
-        const scheme_vars = try self.converter().typeVariables(self.arena.allocator(), module_index, default_ty);
+        const table = view.view.checked_procedure_templates;
+        const scheme = table.defaultScheme(@backingInt(expr));
+        const scheme_vars = table.defaultSchemeVars(scheme);
+        const literal_requirements = table.defaultLiteralRequirements(scheme);
         const bound = try self.arena.allocator().alloc(TypeId, scheme_vars.len);
         for (bound, 0..) |*slot, index| slot.* = try self.store.variable(@intCast(index));
         const ret = try self.converter().convert(module_index, default_ty, .{ .module = module_index, .vars = scheme_vars, .bound = bound });
@@ -3783,6 +3793,8 @@ pub const Program = struct {
             .dictionary_params = &.{},
             .params = &.{},
             .ret = ret,
+            .literal_params = @intCast(literal_requirements.len),
+            .literal_scopes = try self.arena.allocator().dupe([]const checked.LiteralRequirement, &.{literal_requirements}),
             .imported = imported,
             .lowered = imported,
             .queued = true,

@@ -17658,7 +17658,15 @@ src/postcheck/monotype/lower.zig; boxy mirrors it). Each materialization lowers
 the declaring module's checked default expression under its own FRESH
 `TypeInstantiationContext`: a default is its own instantiation, so two
 omission sites in one body may demand different specializations and must
-never share the consuming body's memoized checked-type nodes. Boxy
+never share the consuming body's memoized checked-type nodes. That
+instantiation first relates the default's checked type to the site's field
+type (`lowerDefaultExprAtCell`), exactly as checking unified the two, so
+every type inside the default that mentions a parameter copy denotes the
+site's argument for it, even where a value only flows into the field, as a
+call's function-typed result does (`?? Fns.const("yes")` on a `ctx -> Str`
+field). For the same reason checking never grounds a parameter copy the
+default's type mentions as an unreachable literal parameter
+(`groundUnquantifiedLiteralParameters`): each omission fixes it. Boxy
 materialization is likewise BINDER-ISOLATED: every materialization gets
 fresh binder and lambda state for the declaring module's pattern-binder
 space, so even a same-module default materialized twice in one procedure
@@ -17670,10 +17678,13 @@ by content identity, and an unresolvable origin is an invariant violation,
 never a fallback. Boxy lowers a default as one worker of its declaring
 module whose scheme variables are the variables of the default
 expression's checked type (the fresh instantiation of the declaration's
-parameters): each construction relates that type to its field's type and
-passes the resulting types' descriptors, exactly as a call passes a
-template's, so a parametric default such as `Pair(x) := { items : List(x)
-?? [] }` builds `items` at `List(U8)` for a `Pair(U8)`. There is no archived
+parameters, `DefaultScheme.scheme_vars`): each construction relates that
+type to its field's type and passes the resulting types' descriptors, then
+the literal arguments of its omission edge ("Literal Arguments"), exactly
+as a call passes a template's, so a parametric default such as `Pair(x) :=
+{ items : List(x) ?? [] }` builds `items` at `List(U8)` for a `Pair(U8)`,
+and `?? "Save"` on a `Sig(ctx)` field receives its conversion at the
+construction's `Sig`. There is no archived
 VALUE, no `field_default` compile-time root, and no cross-root ordering:
 the inlined expression evaluates as part of whatever body consumes it—a
 comptime root's own evaluation for top-level constants, a runtime body
@@ -20044,6 +20055,28 @@ is filed per strategy only because of its stored images, Stored Images).
   template's `literal_argument_demand` lists the
   roots its edges read, so compile-time evaluation orders them before any
   evaluation of the template.
+- A defaulted field's expression is a scheme of its own ("Defaulted
+  Fields"): it is checked once, at a fresh copy of its field's type, so its
+  type's variables (`DefaultScheme.scheme_vars`) are quantified by the
+  default exactly as a template's are by its function type, and a literal
+  in it whose type mentions one (`?? "Save"` on a `Sig(ctx)` field) is one
+  of the default's literal requirements. Each construction that omits the
+  field is an edge (`LiteralEdge.omission`, by the omission's index in
+  `record_omitted_defaults`) instantiating that scheme at the field's type
+  at the construction: the image of each variable is the type at its
+  position there (`defaultInstanceSubstitution`), published with the edge
+  (`omission_substs`) so `.boxy` can enter the default's frame along a
+  literal chain. A construction inside a generic body forwards, as any
+  edge does. The default's literal requirements are published with its
+  scheme (`default_schemes`), so a construction in another module
+  instantiates them as it does an imported template's. A template holding
+  a construction that omits the field reads the roots of the default's
+  edges as its own (`literal_argument_demand`), since every evaluation of
+  the template materializes the default. Under `.boxy` the default's worker
+  takes its literal arguments after its descriptors, and a construction
+  passes its edge's; a derived parser materializing the default for a
+  missing field, which checking recorded no edge for, derives them from the
+  field's type.
 - A use of an exact procedure alias is an edge to the alias's entry wrapper,
   whose literal requirements are those its forwarded lookup, itself an edge,
   gives it. Boxy passes each alias's arguments down the chain as it does
@@ -24965,11 +24998,14 @@ that instantiates a scheme) exactly when all four of these hold:
 4. No scheme enclosing the site quantifies it. For a dispatch plan, the
    enclosing schemes are those of every template whose body references the
    plan and of every generalized-local scope between such a template and the
-   plan; a scheme quantifies the variable when the variable is an identity
+   plan, or the defaulted-field expression holding the plan, whose own type
+   is its scheme's root ("Defaulted Fields"); a scheme quantifies the
+   variable when the variable is an identity
    variable of the scheme's root or of a where-clause signature that root
    reaches (`EnclosingDispatchIdentity.quantifies`). For an edge, they are
    the scheme of the scope the edge is in, every scope enclosing that one,
-   and their template (`literalRequirementVariableIsBound`). A variable reached
+   and their template or defaulted-field expression
+   (`literalRequirementVariableIsBound`). A variable reached
    through substitution clones is compared by its identity origin
    (`CheckedTypeStore.identityOrigin`).
 
