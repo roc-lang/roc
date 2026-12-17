@@ -60623,7 +60623,9 @@ const BodyContext = struct {
 
     const EncodeFrame = struct {
         task: EncodeTask,
-        stage: u8 = 0,
+        /// How many times the frame's task has been stepped. A tag union or
+        /// record steps once per tag or field, so this is as wide as a span.
+        stage: u32 = 0,
         /// The callable-body demand scope this frame entered, left when the
         /// frame finishes.
         scope: ?CallableBodyDemandScope = null,
@@ -61268,7 +61270,7 @@ const BodyContext = struct {
     fn stepEncodeShape(
         self: *BodyContext,
         task: *@FieldType(EncodeTask, "shape"),
-        stage: u8,
+        stage: u32,
         input: ?EncodeResult,
     ) Allocator.Error!EncodeStep {
         const value = task.value;
@@ -61351,7 +61353,7 @@ const BodyContext = struct {
     fn stepEncodeDef(
         self: *BodyContext,
         task: *@FieldType(EncodeTask, "def"),
-        stage: u8,
+        stage: u32,
         input: ?EncodeResult,
     ) Allocator.Error!EncodeStep {
         const address = GeneratedEncoderDefAddress{
@@ -61440,7 +61442,7 @@ const BodyContext = struct {
         self: *BodyContext,
         frame: *EncodeFrame,
         task: *@FieldType(EncodeTask, "dict"),
-        stage: u8,
+        stage: u32,
         input: ?EncodeResult,
     ) Allocator.Error!EncodeStep {
         const dict_ty = task.value.shape_ty;
@@ -61503,7 +61505,7 @@ const BodyContext = struct {
         self: *BodyContext,
         frame: *EncodeFrame,
         task: *@FieldType(EncodeTask, "record"),
-        stage: u8,
+        stage: u32,
         input: ?EncodeResult,
     ) Allocator.Error!EncodeStep {
         const value = task.value;
@@ -61590,7 +61592,7 @@ const BodyContext = struct {
     fn stepEncodeRecordFields(
         self: *BodyContext,
         task: *@FieldType(EncodeTask, "record_fields"),
-        stage: u8,
+        stage: u32,
         input: ?EncodeResult,
     ) Allocator.Error!EncodeStep {
         const method = task.method;
@@ -61712,7 +61714,7 @@ const BodyContext = struct {
     fn stepEncodeTagUnion(
         self: *BodyContext,
         task: *@FieldType(EncodeTask, "tag_union"),
-        stage: u8,
+        stage: u32,
         input: ?EncodeResult,
     ) Allocator.Error!EncodeStep {
         if (stage == 0) {
@@ -66271,7 +66273,9 @@ const BodyContext = struct {
         ctx: DerivationCtx,
     ) Allocator.Error!DraftExprId {
         _ = try self.ensureGeneratedHelpers();
-        const Frame = struct { task: DerivationTask(D), stage: u8 = 0 };
+        // `stage` counts the task's steps: once per field, item or tag of an
+        // aggregate or tag union, so it is as wide as a span.
+        const Frame = struct { task: DerivationTask(D), stage: u32 = 0 };
         var frames = std.ArrayList(Frame).empty;
         defer {
             var index = frames.items.len;
@@ -66350,7 +66354,7 @@ const BodyContext = struct {
         self: *BodyContext,
         comptime D: type,
         task: *DerivationTask(D),
-        stage: u8,
+        stage: u32,
         input: ?DerivationResult,
         ctx: DerivationCtx,
     ) Allocator.Error!DerivationStep(D) {
