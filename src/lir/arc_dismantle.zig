@@ -2693,6 +2693,15 @@ fn classifyStatement(
                     try analysis.noteDef(stmt.target, current);
                 },
                 .tag_payload, .tag_payload_struct => {
+                    // A payload holding no refcounted data is read from the
+                    // union's inline bytes, which outlive every take, so it
+                    // observes none of a union root's slots: the `Err`
+                    // payload `?` reads on its error edge leaves the `Ok`
+                    // record's fields free to leave the dying result.
+                    if (!analysis.rc_local[@backingInt(stmt.target)] and analysis.unionRootOf(stmt.op.source) != null) {
+                        try analysis.noteDef(stmt.target, current);
+                        return;
+                    }
                     if (!try analysis.noteOwnedPayloadRead(current, stmt.target, stmt.op) and
                         !(stmt.op.kind == .tag_payload_struct and try analysis.notePayloadView(current, stmt.target, stmt.op)))
                     {

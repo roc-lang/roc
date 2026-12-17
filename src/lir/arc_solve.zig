@@ -3896,15 +3896,21 @@ fn propagateDemands(solver: *Solver, graph: *const ParamModeGraph, demanded: *st
     }
 }
 
-/// The single-unit aggregates and join parameters: the bindings that borrow
-/// only because borrowing is optional for them, and that own their value
-/// at no extra cost when it is consumed.
+/// The single-unit aggregates, immortal values and join parameters: the
+/// bindings that borrow only because borrowing is optional for them, and
+/// that own their value at no extra cost when it is consumed. An immortal
+/// value's unit is one no runtime count observes, so owning it from its
+/// definition lets a consumer move it instead of retaining it.
 fn mergedBorrowTargets(solver: *const Solver) SolveError!std.bit_set.DynamicBitSetUnmanaged {
     var targets = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(solver.allocator, solver.demand.len);
     errdefer targets.deinit(solver.allocator);
     for (solver.binding_facts.items) |fact| {
-        if (fact != .aggregate_unit) continue;
-        const target = solver.domain.indexOf(fact.aggregate_unit.target) orelse continue;
+        const local = switch (fact) {
+            .aggregate_unit => |unit| unit.target,
+            .immortal => |local| local,
+            else => continue,
+        };
+        const target = solver.domain.indexOf(local) orelse continue;
         targets.set(target);
     }
     var join_params = solver.join_param.iterator(.{});
