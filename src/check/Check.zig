@@ -1387,6 +1387,8 @@ use_replay_sources: std.ArrayListUnmanaged(UseReplaySource) = .empty,
 use_replay_source_heads: std.AutoHashMapUnmanaged(u64, u32) = .empty,
 use_replay_shapes: std.ArrayListUnmanaged(u8) = .empty,
 use_replay_trees: std.ArrayListUnmanaged(u8) = .empty,
+/// How many uses took a replay source's settled instance.
+replayed_use_count: u32 = 0,
 /// Queue positions a use's settling processed ahead of the drain's cursor.
 use_settled_entries: std.AutoHashMapUnmanaged(usize, void) = .empty,
 /// The use whose relations are settling, if any.
@@ -2227,6 +2229,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .use_replay_source_heads = .keyed,
     .use_replay_shapes = .keyed,
     .use_replay_trees = .keyed,
+    .replayed_use_count = .keyed,
     .use_settled_entries = .scratch,
     .settling_use = .lexical,
     .scratch_use_owned = .scratch,
@@ -56652,6 +56655,37 @@ fn excludeUseFromReplay(self: *Self, use_idx: u32) void {
     if (use.state == .pending) use.state = .settled;
 }
 
+/// RULE: a replayed use's relations are skipped (design.md "Whole-use
+/// replay"), including in an entry whose receiver also carries another use's
+/// relations: two uses that pass the same value queue their relations on one
+/// receiver. Processing a replayed use's relation would select a target for
+/// a callable whose other copies nothing else settles, leaving them
+/// undetermined. Drop such relations from the queued entry at
+/// `entry_index`, and return whether any relation is left to process.
+fn dropReplayedUseRelations(self: *Self, env: *Env, entry_index: usize) Allocator.Error!bool {
+    const entry = &env.deferred_static_dispatch_constraints.items()[entry_index];
+    const constraints = self.types.sliceStaticDispatchConstraints(entry.constraints);
+    const first_replayed = for (constraints, 0..) |constraint, offset| {
+        if (self.relationOfReplayedUse(constraint)) break offset;
+    } else return true;
+
+    var kept: std.ArrayListUnmanaged(StaticDispatchConstraint) = .empty;
+    defer kept.deinit(self.gpa);
+    try kept.appendSlice(self.gpa, constraints[0..first_replayed]);
+    for (constraints[first_replayed + 1 ..]) |constraint| {
+        if (!self.relationOfReplayedUse(constraint)) try kept.append(self.gpa, constraint);
+    }
+    if (kept.items.len == 0) return false;
+    const kept_range = try self.types.appendStaticDispatchConstraints(kept.items);
+    entry.constraints = kept_range;
+    return true;
+}
+
+fn relationOfReplayedUse(self: *const Self, constraint: StaticDispatchConstraint) bool {
+    const use_idx = self.use_instance_by_fn_var.get(constraint.fn_var) orelse return false;
+    return self.use_instances.items[use_idx].state == .replayed;
+}
+
 /// Whether none of a use's copied relations has been settled or selected a
 /// target, so its first processed relation is the first of them to act.
 fn useRelationsUntouched(self: *const Self, use_idx: u32) bool {
@@ -57050,6 +57084,7 @@ fn replayUse(self: *Self, source_idx: u32, use_idx: u32, env: *Env) Allocator.Er
     // Relations the unifications below queue belong to a replayed use and
     // are skipped.
     self.use_instances.items[use_idx].state = .replayed;
+    self.replayed_use_count += 1;
     for (relations.items) |relation| {
         if (self.types.resolveVar(relation.target).var_ == self.types.resolveVar(relation.source).var_) continue;
         // The use's variable is passed second so it stays its class's
@@ -58495,6 +58530,8 @@ fn resumeStaticDispatchDrain(
             };
             break :pick index;
         };
+        if (self.replayed_use_count != 0 and
+            !try self.dropReplayedUseRelations(env, entry_index)) continue;
         try self.linkEntryUses(env.deferred_static_dispatch_constraints.items()[entry_index]);
         switch (try self.processDeferredDispatchEntry(env, drain, entry_index)) {
             .next => {},
