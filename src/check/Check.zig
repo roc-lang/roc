@@ -23449,12 +23449,8 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: Fx, env: *Env) std.m
         try self.checkEffectfulFunctionName(def.pattern, def.expr);
     }
 
-    // Unify the ptrn and the expr. A value that always crashes binds
-    // nothing, so its name is not related to the value: the value's error
-    // stays out of the name's class, which a reference to the name inside
-    // the value's own right-hand side shares (design.md "Every Rejection Is
-    // Explicit Recovery").
-    const ptrn_result: unifier.Result = if (value_always_crashes) .suppressed_by_error else try self.unify(ptrn_var, expr_var, env);
+    // Unify the ptrn and the expr
+    const ptrn_result = try self.unify(ptrn_var, expr_var, env);
     if (ptrn_result.isProblem() and self.exprNodeTag(def.expr) != .malformed) {
         const diagnostic = try self.cir.addDiagnostic(.{ .erroneous_value_expr = .{
             .region = self.cir.store.getExprRegion(def.expr),
@@ -45259,6 +45255,27 @@ fn retireConsumersOfLateErroneousOperands(self: *Self) Allocator.Error!void {
         if (!entry.value_ptr.evaluates_operands) continue;
         _ = try self.retireConsumerOfLateErroneousOperand(entry.key_ptr.*, &operands);
     }
+    // An operand a retired expression still evaluates is itself erroneous
+    // once its type reaches an error, exactly as checking makes an
+    // expression erroneous when its type reaches one as it finishes: a
+    // lambda whose body reads a value retired since, say. The expression
+    // then evaluates its operands only up to that one.
+    var resequenced: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+    defer resequenced.deinit(self.gpa);
+    var sequences = self.retired_operand_sequences.iterator();
+    while (sequences.next()) |entry| {
+        const sequence = entry.value_ptr.*;
+        for (self.retired_operand_pool.items[sequence.start..][0..sequence.len]) |operand| {
+            if (self.call_operand_type_error_exprs.items[nodeSlot(operand)]) continue;
+            if (self.cir.store.exprKind(operand) == .e_runtime_error) continue;
+            if (!try self.varReachesError(ModuleEnv.varFrom(operand))) continue;
+            self.call_operand_type_error_exprs.items[nodeSlot(operand)] = true;
+            try self.markErroneousValueExpr(operand);
+            try resequenced.append(self.gpa, entry.key_ptr.*);
+            break;
+        }
+    }
+    for (resequenced.items) |expr_idx| try self.recordRetiredOperandSequence(expr_idx);
     var index: usize = 0;
     while (index < self.late_rejectable_operand_consumers.items.len) {
         switch (self.late_rejectable_operand_consumers.items[index]) {

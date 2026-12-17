@@ -2004,11 +2004,7 @@ checker recovery. The recovery rules:
   exactly as when a pattern meets an erroneous value. Its name binds nothing:
   every use is erroneous at the use and adds no report, and no type is
   inferred for the binding from its right-hand side or from its uses
-  (`recordValuelessTopLevelValue`). The name is never related to the right-hand
-  side's type, so that type's error stays out of the name's class, which a
-  reference to the name inside the right-hand side shares: in
-  `g = [1].map(|_n| g, h)` the retired call evaluates the lambda before it
-  crashes at `h`, and the lambda's type stays free of the call's error. Its right-hand side is still evaluated
+  (`recordValuelessTopLevelValue`). Its right-hand side is still evaluated
   once, at compile time, by a selected root of its own
   (`hoist_roots.Body.valueless_binding`, output as a `hoisted_validation`
   root): the root evaluates the right-hand side for its effects up to where
@@ -10067,8 +10063,15 @@ record the access demanded, or a definition whose type the settled walk finds
 infinite, leaves that use's type reaching the error, and the sweep retires
 the access or the `dbg` that reads it, which then evaluates its operands up to
 that one and crashes there. Only the consumer is retired: its own type is
-left as checking solved it, because consumers of it already related to it. A
-module whose type store never held an error skips the sweep.
+left as checking solved it, because consumers of it already related to it.
+Likewise an operand that a retired expression still evaluates is itself
+retired once its type reaches an error, exactly as checking retires an
+expression whose type reaches an error when it finishes, and the expression
+then evaluates its operands only up to that one: in `g = [1].map(|_n| g, h)`
+the wrong-arity call is retired, its error reaches the lambda's result
+through the lambda's reference to `g`, and the call crashes at the lambda
+rather than lowering a lambda of an erroneous type. A module whose type store
+never held an error skips the sweep.
 
 A retired expression still evaluates strictly. When an expression is retired
 because an operand is erroneous (here or by the error-typed-value rule), the

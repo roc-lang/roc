@@ -9,18 +9,13 @@ const roc_target = @import("roc_target");
 const compile_build = @import("../compile_build.zig");
 const BuildEnv = compile_build.BuildEnv;
 
-test "issue 13755: boxy reports an undeclared type in a tag-union annotation next to a read polymorphic constant" {
+fn undeclaredTypeReports(source: []const u8) !usize {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(io, .{ .sub_path = "repro.roc", .data =
-        \\r = Ok(3)
-        \\c : [Foo(Bad)]
-        \\x = r
-        \\
-    });
+    try tmp_dir.dir.writeFile(io, .{ .sub_path = "repro.roc", .data = source });
 
     const cwd = try tmp_dir.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(cwd);
@@ -41,6 +36,34 @@ test "issue 13755: boxy reports an undeclared type in a tag-union annotation nex
             if (std.mem.eql(u8, report.title, "Undeclared Type")) undeclared_type_reports += 1;
         }
     }
+    return undeclared_type_reports;
+}
 
-    try std.testing.expectEqual(@as(usize, 1), undeclared_type_reports);
+test "issue 13755: boxy reports an undeclared type in a tag-union annotation next to a read polymorphic constant" {
+    try std.testing.expectEqual(@as(usize, 1), try undeclaredTypeReports(
+        \\r = Ok(3)
+        \\c : [Foo(Bad)]
+        \\x = r
+        \\
+    ));
+}
+
+test "issue 13755: boxy reports an undeclared type in the annotation of a value next to a read polymorphic constant" {
+    try std.testing.expectEqual(@as(usize, 1), try undeclaredTypeReports(
+        \\r = Ok(3)
+        \\c : [Foo(Bad)]
+        \\c = Foo(1)
+        \\x = r
+        \\
+    ));
+}
+
+test "issue 13755: boxy reports an undeclared type in an annotation the value's type never reaches" {
+    try std.testing.expectEqual(@as(usize, 1), try undeclaredTypeReports(
+        \\r = Ok(3)
+        \\c : [Foo(Bad), Baz]
+        \\c = Baz
+        \\x = r
+        \\
+    ));
 }
