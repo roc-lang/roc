@@ -1773,3 +1773,35 @@ test "issue 13604: call argument end diagnostic spaces its example and omits the
     try std.testing.expect(std.mem.find(u8, rendered, "For example:\n\n    add(1, 2)") != null);
     try std.testing.expect(std.mem.find(u8, rendered, "I found") == null);
 }
+
+test "issue 13892: header-only keywords are plain identifiers outside the module header" {
+    // Words that are keywords only in a module header (`targets`, `platform`, `app`,
+    // `package`, `module`, ...) parse as ordinary identifiers in defs, lambda
+    // arguments, pattern bindings, record fields and field accessors.
+    const gpa = std.testing.allocator;
+    const sources = [_][]const u8{
+        \\main = {
+        \\    targets = [1, 2, 3]
+        \\    platform = "windows"
+        \\    rec = { app: 1, package: 2 }
+        \\    rec.package
+        \\}
+        ,
+        \\app [main] { pf: platform "../basic-cli/main.roc" }
+        \\
+        \\module = |exposes, requires| exposes + requires
+        \\
+        \\main = match { provides: 1, packages: 2 } {
+        \\    { provides, packages } => module(provides, packages)
+        \\}
+        ,
+    };
+    for (sources) |source| {
+        var env = try CommonEnv.init(gpa, source);
+        defer env.deinit(gpa);
+        const ast = try file(gpa, &env);
+        defer ast.deinit();
+        try std.testing.expectEqual(@as(usize, 0), ast.tokenize_diagnostics.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+    }
+}
