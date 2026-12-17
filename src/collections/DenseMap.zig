@@ -257,8 +257,8 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
         }
 
         /// Reserve the dense key and value columns only. Inserting a key
-        /// whose page does not exist yet still allocates that page, so there
-        /// is no `putAssumeCapacity`; see `getOrPutInReservedPage`.
+        /// whose page does not exist yet still allocates that page; only
+        /// `getOrPutInReservedPage` inserts without allocating.
         pub fn ensureTotalCapacity(self: *Self, expected_count: usize) Allocator.Error!void {
             if (expected_count <= self.slot_capacity) return;
             var better: usize = self.slot_capacity;
