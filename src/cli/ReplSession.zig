@@ -887,10 +887,11 @@ pub fn inspectExpressionType(
     const definitions = try self.definitionsSource();
     defer self.allocator.free(definitions);
 
+    const root_name = eval.Inspected.ReplRootName.fresh(&.{ definitions, expr });
     const source = try std.fmt.allocPrint(
         self.allocator,
-        "{s}\nrepl_inspect_value = || {{\n{s}\n}}\nmain = \"\"\n",
-        .{ definitions, expr },
+        "{s}\n{s} = || {{\n{s}\n}}\n",
+        .{ definitions, root_name.slice(), expr },
     );
     defer self.allocator.free(source);
 
@@ -920,7 +921,7 @@ pub fn inspectExpressionType(
         return .{ .diagnostic = try self.renderModuleProblems(source, import_sources, report_config) };
     }
 
-    const def_idx = getDefOfName(parsed.module_env, "repl_inspect_value") orelse
+    const def_idx = getDefOfName(parsed.module_env, root_name.slice()) orelse
         return .{ .diagnostic = try self.allocator.dupe(u8, "Expression did not produce a checked definition") };
 
     var current_var = ModuleEnv.varFrom(def_idx);
@@ -1138,10 +1139,7 @@ pub fn freeStoredVirtualModules(_: *const ReplSession, allocator: Allocator, mod
 }
 
 fn initParsedResources(self: *ReplSession) ReplStepError!eval.Inspected.ParsedResources {
-    const definitions = try self.definitionsSource();
-    defer self.allocator.free(definitions);
-
-    const source = try std.fmt.allocPrint(self.allocator, "{s}\nmain = \"\"\n", .{definitions});
+    const source = try self.definitionsSource();
     defer self.allocator.free(source);
 
     const import_sources = switch (try self.resolveImports()) {
@@ -1369,10 +1367,7 @@ pub fn programFailureKind(err: eval.Inspected.Error) ProgramFailureKind {
 }
 
 fn validateDefinitions(self: *ReplSession, report_config: reporting.ReportingConfig) Allocator.Error!DefinitionValidation {
-    const definitions = try self.definitionsSource();
-    defer self.allocator.free(definitions);
-
-    const source = try std.fmt.allocPrint(self.allocator, "{s}\nmain = \"\"\n", .{definitions});
+    const source = try self.definitionsSource();
     defer self.allocator.free(source);
 
     const import_sources = switch (try self.resolveImports()) {
@@ -1421,9 +1416,10 @@ fn evaluateExpression(self: *ReplSession, expr: []const u8, report_config: repor
     // Checking preserves the REPL semantics of this zero-argument expression
     // root, while checked publication selects its body for compile-time
     // evaluation and archives the resulting Str directly in ConstStore.
-    const source = try std.fmt.allocPrint(self.allocator, "{s}\nmain = || Str.inspect((\n{s}\n))\n", .{ definitions, expr });
+    const root_name = eval.Inspected.ReplRootName.fresh(&.{ definitions, expr });
+    const source = try std.fmt.allocPrint(self.allocator, "{s}\n{s} = || Str.inspect((\n{s}\n))\n", .{ definitions, root_name.slice(), expr });
     defer self.allocator.free(source);
-    return self.evaluateMainSource(source, report_config);
+    return self.evaluateRootSource(source, root_name.slice(), report_config);
 }
 
 /// Evaluate a value-less statement (`expect`, `for`, `while`) by running it
@@ -1432,12 +1428,15 @@ fn evaluateStatement(self: *ReplSession, statement: []const u8, report_config: r
     const definitions = try self.definitionsSource();
     defer self.allocator.free(definitions);
 
-    const source = try std.fmt.allocPrint(self.allocator, "{s}\nmain = || {{\n{s}\nStr.inspect({{}})\n}}\n", .{ definitions, statement });
+    const root_name = eval.Inspected.ReplRootName.fresh(&.{ definitions, statement });
+    const source = try std.fmt.allocPrint(self.allocator, "{s}\n{s} = || {{\n{s}\nStr.inspect({{}})\n}}\n", .{ definitions, root_name.slice(), statement });
     defer self.allocator.free(source);
-    return self.evaluateMainSource(source, report_config);
+    return self.evaluateRootSource(source, root_name.slice(), report_config);
 }
 
-fn evaluateMainSource(self: *ReplSession, source: []const u8, report_config: reporting.ReportingConfig) ReplStepError!StepResult {
+/// Evaluate the zero-argument definition `root_name` of `source`, which the
+/// REPL composed from the session's definitions and one input.
+fn evaluateRootSource(self: *ReplSession, source: []const u8, root_name: []const u8, report_config: reporting.ReportingConfig) ReplStepError!StepResult {
     const import_sources = switch (try self.resolveImports()) {
         .resolved => |s| s,
         .failed => |msg| return .{ .diagnostic = msg },
@@ -1452,6 +1451,7 @@ fn evaluateMainSource(self: *ReplSession, source: []const u8, report_config: rep
         self.roc_ctx.std_io,
         .module,
         source,
+        root_name,
         import_sources,
         self.prePublishedBuiltin(),
         self.roc_ctx,
@@ -2827,6 +2827,74 @@ test "Repl - issue 9258 opaque type param field access" {
 
     try expectStepsFinal(.interpreter, steps, "\"hello\"");
     try expectStepsFinal(.dev, steps, "\"hello\"");
+}
+
+test "Repl - a definition named main can be evaluated and used" {
+    const block_steps = &[_][]const u8{
+        "main = {\n    var $count = 0\n    $count\n}",
+        "main",
+    };
+    try expectStepsFinal(.interpreter, block_steps, "0.0");
+    try expectStepsFinal(.dev, block_steps, "0.0");
+
+    const later_steps = &[_][]const u8{
+        "main = 5",
+        "x = 1",
+        "x + main",
+    };
+    try expectStepsFinal(.interpreter, later_steps, "6.0");
+    try expectStepsFinal(.dev, later_steps, "6.0");
+
+    const suffixed_steps = &[_][]const u8{
+        "main = 1",
+        "main_1 = 2",
+        "main + main_1",
+    };
+    try expectStepsFinal(.interpreter, suffixed_steps, "3.0");
+    try expectStepsFinal(.dev, suffixed_steps, "3.0");
+}
+
+test "Repl - the synthesized root name avoids every word of the session" {
+    const ReplRootName = eval.Inspected.ReplRootName;
+    try testing.expectEqualStrings("main", ReplRootName.fresh(&.{ "domain = 1\n", "remaining + mains" }).slice());
+    try testing.expectEqualStrings("main_1", ReplRootName.fresh(&.{"main = 1\n"}).slice());
+    try testing.expectEqualStrings("main_1", ReplRootName.fresh(&.{ "x = 1\n", "\"${main}\"" }).slice());
+    try testing.expectEqualStrings("main_2", ReplRootName.fresh(&.{ "main = 1\n", "main_1" }).slice());
+}
+
+test "Repl - statements and type inspection see a definition named main" {
+    var repl = try testRepl(.interpreter);
+    defer repl.deinit();
+    const config = reporting.ReportingConfig.initForTesting();
+
+    const defined = try repl.stepLanguageWithConfig("main = \"hi\"", config);
+    defer defined.deinit(testing.allocator);
+    switch (defined) {
+        .definition => {},
+        .expression, .statement, .diagnostic, .runtime_crash, .none => return error.TestUnexpectedResult,
+    }
+
+    const checked = try repl.stepLanguageWithConfig("expect main == \"hi\"", config);
+    defer checked.deinit(testing.allocator);
+    switch (checked) {
+        .statement => {},
+        .diagnostic => |diagnostic| {
+            std.debug.print("Repl expect failed:\n{s}\n", .{diagnostic.message});
+            return error.TestUnexpectedResult;
+        },
+        .expression, .definition, .runtime_crash, .none => return error.TestUnexpectedResult,
+    }
+
+    const inspected = try repl.inspectExpressionType("main", config);
+    defer inspected.deinit(testing.allocator);
+    switch (inspected) {
+        .output => |type_name| try testing.expectEqualStrings("Str", type_name),
+        .diagnostic => |diagnostic| {
+            std.debug.print("Repl type inspection failed:\n{s}\n", .{diagnostic});
+            return error.TestUnexpectedResult;
+        },
+        .runtime_crash, .none, .exit => return error.TestUnexpectedResult,
+    }
 }
 
 test "Repl - optional record field renders <missing> and plain present values" {
