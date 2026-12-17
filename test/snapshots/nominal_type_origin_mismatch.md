@@ -30,9 +30,9 @@ MOD NOT FOUND - nominal_type_origin_mismatch.md:3:17:3:23
 			(annotated symbol-unqualified "p")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_p")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "nominal_type_origin_mismatch.md") (start 4 18) (end 4 19) (annotation error) (line-text "expectsPerson = |p| \"Got a person\""))))
 	(report
