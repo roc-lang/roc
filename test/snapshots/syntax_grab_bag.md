@@ -1028,11 +1028,11 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
-		(region (start 99 3) (end 99 8))
+		(region (start 101 3) (end 101 8))
 		(headline
 			(reflow "This string literal is being used where a non-string type is needed."))
 		(document
-			(source-region (file "syntax_grab_bag.md") (start 99 3) (end 99 8) (annotation error) (line-text "\t\t\"foo\" => # After arrow comment"))
+			(source-region (file "syntax_grab_bag.md") (start 101 3) (end 101 8) (annotation error) (line-text "\t\t\"foo\" | \"bar\" => 200"))
 			(line-break)
 			(reflow "Other code expects this to have the type:")
 			(line-break)

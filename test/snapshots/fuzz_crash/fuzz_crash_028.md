@@ -2065,11 +2065,11 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
-		(region (start 68 3) (end 68 8))
+		(region (start 70 3) (end 70 8))
 		(headline
 			(reflow "This string literal is being used where a non-string type is needed."))
 		(document
-			(source-region (file "fuzz_crash_028.md") (start 68 3) (end 68 8) (annotation error) (line-text "\t\t\"foo\" => # ent"))
+			(source-region (file "fuzz_crash_028.md") (start 70 3) (end 70 8) (annotation error) (line-text "\t\t\"foo\" | \"bar\" => 20[1, 2, 3, .. as rest] # t"))
 			(line-break)
 			(reflow "Other code expects this to have the type:")
 			(line-break)
