@@ -47,9 +47,9 @@ TOO MANY ARGS - test_exact_pattern_crash.md:23:10:23:50
 			(annotated symbol-unqualified "p1")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_p1")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "test_exact_pattern_crash.md") (start 19 5) (end 19 7) (annotation error) (line-text "    p1 = swap_pair((1, 2))"))))
 	(report

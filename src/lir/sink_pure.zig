@@ -14,7 +14,7 @@
 //!   sunk across a `join.body` edge (only along the exact 1-to-1 `join ->
 //!   join.remainder` fallthrough edge when `JoinExtra` is empty), never sunk
 //!   across `.dyn` (`frame_alloc` / `slot_store`, with all `local.dyn.?.desc`
-//!   and `ProductShape.descriptors` additionally pinned at procedure entry),
+//!   and `ProductShape.descriptors` and `positions` additionally pinned at procedure entry),
 //!   never sunk across writes to dynamic `.boxy` locals (`Local.dyn != null`,
 //!   which overwrite frame buffers potentially aliased by `.view` locals),
 //!   never sunk across explicit RC statements (`.incref`, `.decref`,
@@ -442,7 +442,7 @@ fn runProc(
     // - Procedure parameters and hidden ABI/dynamic-result locals (defs +
     //   metadata descriptor pinning),
     // - `.boxy` local descriptors (`local.dyn.?.desc` and
-    //   `ProductShape.descriptors` pinned as reads at entry node 0 so
+    //   `ProductShape.descriptors` and `positions` pinned as reads at entry node 0 so
     //   out-of-band descriptor references never sink into switch arms),
     // - `JoinExtra` locals (`retained`, `maybe_uninitialized_params`,
     //   `maybe_uninitialized_conditions` recorded as reads at the `join` node).
@@ -773,6 +773,7 @@ fn pinLocalMetadata(s: *Scratch, store: *const LirStore, local_id: LocalId) Allo
     if (local.product != .none) {
         const shape = store.stmtRow(local.product);
         try recordSpanReads(s, store, shape.descriptors, 0);
+        try recordSpanReads(s, store, shape.positions, 0);
     }
 }
 
