@@ -205,6 +205,19 @@ const StmtUndo = struct {
     prev: ?CFStmtId,
 };
 
+/// A dominating `assign_struct` and whether every one of its fields is an SSA
+/// local, which decides whether its refcounted fields may be forwarded (see
+/// `forwardableField`).
+const KnownStruct = struct {
+    stmt: CFStmtId,
+    all_fields_ssa: bool,
+};
+
+const KnownStructUndo = struct {
+    key: LocalId,
+    prev: ?KnownStruct,
+};
+
 const DfsFrame = struct {
     node: u32,
     exit: bool,
@@ -276,13 +289,13 @@ const Scratch = struct {
     // Scoped dominator-tree DFS state + undo trails.
     alias_map: collections.DenseMap(LocalId, LocalId),
     const_u64: collections.DenseMap(LocalId, u64),
-    known_struct: collections.DenseMap(LocalId, CFStmtId),
+    known_struct: collections.DenseMap(LocalId, KnownStruct),
     known_tag: collections.DenseMap(LocalId, CFStmtId),
     gvn_map: std.HashMapUnmanaged(ExprKey, LocalId, ExprKeyContext, std.hash_map.default_max_load_percentage) = .empty,
     key_args: std.ArrayList(LocalId) = .empty,
     alias_trail: std.ArrayList(AliasUndo) = .empty,
     const_trail: std.ArrayList(ConstUndo) = .empty,
-    struct_trail: std.ArrayList(StmtUndo) = .empty,
+    struct_trail: std.ArrayList(KnownStructUndo) = .empty,
     tag_trail: std.ArrayList(StmtUndo) = .empty,
     gvn_trail: std.ArrayList(ExprKey) = .empty,
     dfs_stack: std.ArrayList(DfsFrame) = .empty,
@@ -320,7 +333,7 @@ const Scratch = struct {
             .meta_seen = collections.DenseMap(LocalId, void).init(allocator),
             .alias_map = collections.DenseMap(LocalId, LocalId).init(allocator),
             .const_u64 = collections.DenseMap(LocalId, u64).init(allocator),
-            .known_struct = collections.DenseMap(LocalId, CFStmtId).init(allocator),
+            .known_struct = collections.DenseMap(LocalId, KnownStruct).init(allocator),
             .known_tag = collections.DenseMap(LocalId, CFStmtId).init(allocator),
             .redirects = collections.DenseMap(CFStmtId, CFStmtId).init(allocator),
             .jump_counts = collections.DenseMap(JoinPointId, u32).init(allocator),
@@ -793,7 +806,7 @@ fn runScopedDomPass(
             },
             .assign_struct => |a| {
                 if (isSsa(s, store, a.target)) {
-                    try pushKnownStruct(s, a.target, stmt_id);
+                    try pushKnownStruct(s, store, a, stmt_id);
                     const target_layout = store.getLocal(a.target).layout_idx;
                     if (!layouts.layoutContainsRefcounted(layouts.getLayout(target_layout))) {
                         try internStruct(s, store, a, target_layout, stats);
@@ -958,8 +971,8 @@ fn processAssignRef(
             }
         },
         .field => {
-            if (s.known_struct.get(src)) |struct_stmt_id| {
-                if (forwardableField(s, store, layouts, struct_stmt_id, a.op.index, target_layout)) |field_local| {
+            if (s.known_struct.get(src)) |known| {
+                if (forwardableField(s, store, layouts, known, a.op.index, target_layout)) |field_local| {
                     try pushAlias(s, a.target, field_local);
                     stats.beta_reductions += 1;
                     return;
@@ -1007,8 +1020,8 @@ fn processAssignRef(
                         if (isSsa(s, store, payload)) {
                             const payload_layout = store.getLocal(payload).layout_idx;
                             if (layouts.getLayout(payload_layout).tag == .struct_) {
-                                if (s.known_struct.get(payload)) |struct_stmt_id| {
-                                    if (forwardableField(s, store, layouts, struct_stmt_id, a.op.index, target_layout)) |field_local| {
+                                if (s.known_struct.get(payload)) |known| {
+                                    if (forwardableField(s, store, layouts, known, a.op.index, target_layout)) |field_local| {
                                         try pushAlias(s, a.target, field_local);
                                         stats.beta_reductions += 1;
                                         return;
@@ -1070,15 +1083,15 @@ fn rewriteFieldReadIntoWrittenLocal(
     stats: *Stats,
 ) void {
     if (a.op.kind != .field or !isSsa(s, store, a.op.source)) return;
-    const struct_stmt_id = s.known_struct.get(a.op.source) orelse return;
+    const known = s.known_struct.get(a.op.source) orelse return;
     const target_layout = store.getLocal(a.target).layout_idx;
-    const field_local = forwardableField(s, store, layouts, struct_stmt_id, a.op.index, target_layout) orelse return;
+    const field_local = forwardableField(s, store, layouts, known, a.op.index, target_layout) orelse return;
     store.getCFStmtPtr(stmt_id).assign_ref.op = LIR.RefOp.local(field_local);
     stats.beta_reductions += 1;
 }
 
-/// The SSA local that a read of field `index` of the known struct built by
-/// `struct_stmt_id` can be replaced with, or null when the read must stay.
+/// The SSA local that a read of field `index` of the known struct can be
+/// replaced with, or null when the read must stay.
 ///
 /// A refcounted field is forwarded only when every field of the struct is an
 /// SSA local, so every projection of the struct is forwarded and the struct
@@ -1091,19 +1104,15 @@ fn forwardableField(
     s: *const Scratch,
     store: *const LirStore,
     layouts: *const layout_mod.Store,
-    struct_stmt_id: CFStmtId,
+    known: KnownStruct,
     index: u32,
     target_layout: layout_mod.Idx,
 ) ?LocalId {
-    const fields = store.getLocalSpan(store.getCFStmt(struct_stmt_id).assign_struct.fields);
+    const fields = store.getLocalSpan(store.getCFStmt(known.stmt).assign_struct.fields);
     if (index >= GuardedList.borrowLen(fields)) return null;
     const field_local = resolveAlias(&s.alias_map, GuardedList.at(fields, index));
     if (!isSsa(s, store, field_local) or store.getLocal(field_local).layout_idx != target_layout) return null;
-    if (layouts.layoutContainsRefcounted(layouts.getLayout(target_layout))) {
-        for (0..GuardedList.borrowLen(fields)) |i| {
-            if (!isSsa(s, store, resolveAlias(&s.alias_map, GuardedList.at(fields, i)))) return null;
-        }
-    }
+    if (!known.all_fields_ssa and layouts.layoutContainsRefcounted(layouts.getLayout(target_layout))) return null;
     return field_local;
 }
 
@@ -1319,10 +1328,24 @@ fn pushConst(s: *Scratch, key: LocalId, val: u64) Allocator.Error!void {
     try s.const_u64.put(key, val);
 }
 
-fn pushKnownStruct(s: *Scratch, key: LocalId, stmt_id: CFStmtId) Allocator.Error!void {
+fn pushKnownStruct(
+    s: *Scratch,
+    store: *const LirStore,
+    a: @FieldType(LIR.CFStmt, "assign_struct"),
+    stmt_id: CFStmtId,
+) Allocator.Error!void {
+    const fields = store.getLocalSpan(a.fields);
+    var all_fields_ssa = true;
+    for (0..GuardedList.borrowLen(fields)) |i| {
+        if (!isSsa(s, store, resolveAlias(&s.alias_map, GuardedList.at(fields, i)))) {
+            all_fields_ssa = false;
+            break;
+        }
+    }
+    const key = a.target;
     const prev = s.known_struct.get(key);
     try s.struct_trail.append(s.allocator, .{ .key = key, .prev = prev });
-    try s.known_struct.put(key, stmt_id);
+    try s.known_struct.put(key, .{ .stmt = stmt_id, .all_fields_ssa = all_fields_ssa });
 }
 
 fn pushKnownTag(s: *Scratch, key: LocalId, stmt_id: CFStmtId) Allocator.Error!void {
