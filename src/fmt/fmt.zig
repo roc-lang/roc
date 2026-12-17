@@ -2780,15 +2780,18 @@ const Formatter = struct {
                         return call(group);
                     }
                     f.locals = .{ .postfix = .{ .parenthesize_receiver = parenthesize_receiver, .flatten_pipe_receiver = flatten_pipe_receiver } };
-                    if (parenthesize_receiver) try fmt.push('(');
+                    if (parenthesize_receiver) {
+                        const expand_parenthesized_receiver = receiver_expr == .arrow_call and
+                            try fmt.nodeWillBeMultiline(AST.Expr.Idx, ta.expr);
+                        return call(parenthesizedFrame(null, ta.expr, expand_parenthesized_receiver));
+                    }
                     return call(exprFrame(ta.expr, .{
-                        .starts_pipe_target = !parenthesize_receiver and format_context.starts_pipe_target,
+                        .starts_pipe_target = format_context.starts_pipe_target,
                         .kept_pipe_target_group = format_context.kept_pipe_target_group,
                     }));
                 },
                 else => {
                     const target = result;
-                    if (f.locals.postfix.parenthesize_receiver) try fmt.push(')');
                     const layout: PostfixLayout = if (f.locals.postfix.flatten_pipe_receiver or target.ends_with_multiline_string_line) .continuation else .compact;
                     if (multiline) try fmt.formatPostfixBoundary(ta.elem_token, layout, if (target.ends_with_multiline_string_line) .normal else format_behavior);
                     // Get the element index from the token
@@ -5269,17 +5272,27 @@ const Formatter = struct {
     // heads are grouped during emission, leaving their postfix chain outside.
     fn pipeTargetNeedsParens(fmt: *Formatter, expr_idx: AST.Expr.Idx, kept_group: ?AST.Expr.Idx) bool {
         var current = expr_idx;
+        // Field accesses, method calls, tuple accesses and `?` leave their
+        // operand at the start of the target, where an access writes its own
+        // parentheses around a pipe receiver. A callee or mapper does not.
+        var starts_target = true;
         while (true) {
             // A kept grouping is written in its source parentheses, which
             // group everything inside them.
             if (kept_group == current) return false;
             current = switch (fmt.ast.store.getExpr(current)) {
                 .ident, .tag => return false,
-                .apply => |apply| apply.@"fn",
-                .field_access => |access| access.receiver,
-                .method_call => |method| method.receiver,
-                .tuple_access => |access| access.expr,
-                .nominal_apply => |apply| apply.mapper,
+                .apply => |apply| blk: {
+                    starts_target = false;
+                    break :blk apply.@"fn";
+                },
+                .field_access => |access| if (starts_target and fmt.ast.store.getExpr(access.receiver) == .arrow_call) return false else access.receiver,
+                .method_call => |method| if (starts_target and fmt.ast.store.getExpr(method.receiver) == .arrow_call) return false else method.receiver,
+                .tuple_access => |access| if (starts_target and fmt.ast.store.getExpr(access.expr) == .arrow_call) return false else access.expr,
+                .nominal_apply => |apply| blk: {
+                    starts_target = false;
+                    break :blk apply.mapper;
+                },
                 .suffix_single_question => |suffix| suffix.expr,
                 // A kept grouping lies on the target's postfix chain, below a
                 // nominal record that is part of it. Grouping the whole target
@@ -7142,6 +7155,11 @@ test "issue 13772: inner pipe with comment and field access in a pipe target is 
     defer std.testing.allocator.free(result);
 }
 
+test "fuzzer input with a carriage-return access on a grouped pipe in a pipe target is idempotent" {
+    const result = try moduleFmtsStable(std.testing.allocator, "t=0|>(0|>(\t\t\r\tJ).packages\r.p).y()", false);
+    defer std.testing.allocator.free(result);
+}
+
 test "multiline pipe grouped in a pipe target expands like other parenthesized pipes" {
     const expected = "t = 0\n\t|> (\n\t\t0\n\t\t\t|> a\n\t).p.y()\n";
     const inputs = [_][]const u8{
@@ -7161,6 +7179,26 @@ test "multiline pipe grouped in a pipe target expands like other parenthesized p
         .{ .input = "t = 0 |> (0\n|> a # c\n).p.y()", .expected = "t = 0\n\t|> (\n\t\t0\n\t\t\t|> a # c\n\t).p.y()\n" },
         .{ .input = "t = 0 |> (0 |> a).p.y()", .expected = "t = 0 |> (0 |> a).p.y()\n" },
         .{ .input = "t = 0 |> (0\n|> a\n.p()).y()", .expected = "t = 0\n\t|> (\n\t\t0\n\t\t\t|> a\n\t).p().y()\n" },
+        .{ .input = "t = 0 |> (0\n|> a\n.p)?", .expected = "t = 0\n\t|> (\n\t\t0\n\t\t\t|> a\n\t).p?\n" },
+        .{ .input = "t = 0 |> (0\n|> a\n.p?)", .expected = "t = 0\n\t|> (\n\t\t0\n\t\t\t|> a\n\t).p?\n" },
+        .{ .input = "t = 0 |> (0\n|> a).p?", .expected = "t = 0\n\t|> (\n\t\t0\n\t\t\t|> a\n\t).p?\n" },
+        .{ .input = "t = 0 |> (0\n|> a\n.p)", .expected = "t = 0\n\t|> (\n\t\t0\n\t\t\t|> a\n\t).p\n" },
+        .{ .input = "t = 0 |> (0\n|> a\n.0)?", .expected = "t = 0\n\t|> (\n\t\t0\n\t\t\t|> a\n\t).0?\n" },
+        .{ .input = "t = 0 |> (0\n|> a\n.p)?.q", .expected = "t = 0\n\t|> (\n\t\t0\n\t\t\t|> a\n\t).p?.q\n" },
+    };
+    for (cases) |case| {
+        const result = try moduleFmtsStable(std.testing.allocator, case.input, false);
+        defer std.testing.allocator.free(result);
+        try std.testing.expectEqualStrings(case.expected, result);
+    }
+}
+
+test "tuple access parenthesizes a multiline pipe receiver like a field access does" {
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "t = (0\n|> a).0", .expected = "t = (\n\t0\n\t\t|> a\n).0\n" },
+        .{ .input = "t = (0\n|> a).p", .expected = "t = (\n\t0\n\t\t|> a\n).p\n" },
+        .{ .input = "t = (0 |> a).0", .expected = "t = (0 |> a).0\n" },
+        .{ .input = "t = 0 |> (0\n|> a).0", .expected = "t = 0\n\t|> (\n\t\t0\n\t\t\t|> a\n\t).0\n" },
     };
     for (cases) |case| {
         const result = try moduleFmtsStable(std.testing.allocator, case.input, false);
