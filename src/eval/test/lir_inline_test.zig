@@ -12198,6 +12198,9 @@ fn mainFieldReadTakes(allocator: Allocator, lowered: *const lir.CheckedPipeline.
         for (stmts) |stmt_id| {
             const stmt = store.getCFStmtImmediate(stmt_id);
             if (stmt.* != .assign_ref or stmt.assign_ref.op.kind != .field) continue;
+            // Residual field releases inserted by ARC dismantle (such as early
+            // field-death releases of unread fields) are not source field reads.
+            if (store.stmtOriginKind(stmt_id).isArcInserted()) continue;
             const taken = store.stmtRowOrDefault(stmt.assign_ref.extra).take_kind == .take;
             const tag = layouts.getLayout(store.getLocal(stmt.assign_ref.target).layout_idx).tag;
             if (tag == .struct_) counts.struct_takes += @intFromBool(taken);
