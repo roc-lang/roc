@@ -862,12 +862,51 @@ pub const PublicModuleTarget = struct {
     }
 };
 
+const ImportSourcePathProblem = union(enum) {
+    not_public,
+    incorrect_spelling,
+    outside_package,
+    /// The logical module already registered for the same canonical source
+    /// file. Borrowed from `PackageState.physical_module_paths`.
+    physical_alias: []const u8,
+};
+
+const ImportSourceKey = struct {
+    logical_name: []const u8,
+    path: []const u8,
+
+    const Context = struct {
+        pub fn hash(_: Context, key: ImportSourceKey) u64 {
+            var hasher = std.hash.Wyhash.init(0);
+            hasher.update(key.logical_name);
+            hasher.update(&.{0});
+            hasher.update(key.path);
+            return hasher.final();
+        }
+
+        pub fn eql(_: Context, a: ImportSourceKey, b: ImportSourceKey) bool {
+            return std.mem.eql(u8, a.logical_name, b.logical_name) and std.mem.eql(u8, a.path, b.path);
+        }
+    };
+};
+
+const ImportSourceOutcomes = std.HashMapUnmanaged(
+    ImportSourceKey,
+    ?ImportSourcePathProblem,
+    ImportSourceKey.Context,
+    std.hash_map.default_max_load_percentage,
+);
+
 /// State of a package in the workspace
 pub const PackageState = struct {
-    /// Canonical paths accepted while resolving imports. Recorded at the
-    /// validation boundary, never reconstructed from the solved program.
-    pub const SourcePathCheck = struct { path: []const u8, canonical: []const u8, spelling_checked: bool = false };
-    source_path_checks: std.ArrayList(SourcePathCheck) = .empty,
+    /// The package source root, canonicalized once by the first import
+    /// source-path validation that needs it.
+    const CanonicalSourceRoot = union(enum) { path: []const u8, unavailable };
+    canonical_source_root: ?CanonicalSourceRoot = null,
+    /// Outcome of validating each (logical module, source path) pair. A module
+    /// imported by many modules reaches validation once per import edge, and
+    /// validation reads the filesystem, so each pair is validated once.
+    import_source_outcomes: ImportSourceOutcomes = .empty,
     /// Package name (alias in workspace)
     name: []const u8,
     /// Root directory for the package
@@ -918,11 +957,16 @@ pub const PackageState = struct {
     }
 
     pub fn deinit(self: *PackageState, gpa: Allocator) void {
-        for (self.source_path_checks.items) |entry| {
-            gpa.free(entry.path);
-            gpa.free(entry.canonical);
+        if (self.canonical_source_root) |root| switch (root) {
+            .path => |path| gpa.free(path),
+            .unavailable => {},
+        };
+        var outcome_it = self.import_source_outcomes.keyIterator();
+        while (outcome_it.next()) |key| {
+            gpa.free(key.logical_name);
+            gpa.free(key.path);
         }
-        self.source_path_checks.deinit(gpa);
+        self.import_source_outcomes.deinit(gpa);
         if (comptime trace_build) {
             std.debug.print("[PKG DEINIT] {s}: deiniting {} modules\n", .{ self.name, self.modules.items.len });
         }
@@ -5661,7 +5705,7 @@ pub const Coordinator = struct {
         std.debug.assert(current_env.fileDependenciesSettled());
         if (!resolvedDirectImportsHaveCheckedOutput(current_env, imported_artifacts)) return false;
         const cache_key = self.checkedModuleCacheKey(current_env, imported_artifacts, platform_requirement_context, explicit_roots, mod.validation) catch {
-            manager.stats.recordMiss();
+            manager.recordMissFor(.checked);
             return false;
         };
 
@@ -5689,7 +5733,7 @@ pub const Coordinator = struct {
         if (!manager.config.enabled) return false;
 
         const entries_dir = self.cache_entry_dirs.checked orelse {
-            manager.stats.recordMiss();
+            manager.recordMissFor(.checked);
             return false;
         };
 
@@ -5731,7 +5775,7 @@ pub const Coordinator = struct {
         const old_had_artifact = mod.checkedArtifact() != null;
         const source = if (old_had_artifact)
             module_alloc.dupe(u8, current_env.common.source) catch {
-                manager.stats.recordInvalidation();
+                manager.recordInvalidationFor(.checked);
                 return false;
             }
         else
@@ -5742,7 +5786,7 @@ pub const Coordinator = struct {
         const serialized_ptr: *ModuleEnv.Serialized = @ptrCast(@alignCast(env_buffer.ptr));
         if (base.checks_cache_contents) serialized_ptr.validate(env_buffer.len) catch coordinatorInvariant("a checked cache entry's module environment fails validation", .{});
         const cached_env = module_alloc.create(ModuleEnv) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         cached_env.* = serialized_ptr.deserializeInPlace(
@@ -5753,7 +5797,7 @@ pub const Coordinator = struct {
             .sealed,
         ) catch {
             module_alloc.destroy(cached_env);
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         var cached_env_owned = true;
@@ -5768,7 +5812,7 @@ pub const Coordinator = struct {
         // Restore the environment's runtime interner and method tables for
         // import checking and diagnostics. The checked columns remain frozen.
         check.TypedCIR.prepareRuntimeEnv(module_alloc, cached_env) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         // Identical modules in different packages share this entry, so the
@@ -5782,38 +5826,38 @@ pub const Coordinator = struct {
             artifact_serialized.validateLayout(artifact_buffer.len) catch coordinatorInvariant("a checked cache entry's artifact body fails validation", .{});
         }
         const cached_reports = loadCachedReports(null, bodies.reports_body) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
 
         // Reserve everything publication needs, so nothing after the artifact
         // takes ownership of the entry and source can fail.
         const artifact_ptr = module_alloc.create(CheckedModuleArtifact) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         var artifact_ptr_owned = true;
         defer if (artifact_ptr_owned) module_alloc.destroy(artifact_ptr);
         if (old_had_artifact) {
             self.retired_checked_artifacts.ensureUnusedCapacity(self.gpa, 1) catch {
-                manager.stats.recordInvalidation();
+                manager.recordInvalidationFor(.checked);
                 return false;
             };
         }
         self.checked_artifact_index.ensureUnusedCapacity(1) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         const semantic = &(mod.semantic orelse
             coordinatorInvariant("checked cache install for module '{s}' without semantic state", .{mod.name}));
         const sealed_keys = check.CheckedArtifact.SealedTypeKeys.create(module_alloc, self.roc_ctx.std_io, cached_env) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         var sealed_keys_owned = true;
         defer if (sealed_keys_owned) sealed_keys.destroy();
         const synthesized_keys = check.CheckedArtifact.SynthesizedTypeKeys.create(module_alloc, self.roc_ctx.std_io, @intCast(artifact_serialized.checked_types.roots.len)) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         var synthesized_keys_owned = true;
@@ -5824,7 +5868,7 @@ pub const Coordinator = struct {
             cached_env,
             artifact_serialized.checked_procedure_templates.promoted.deserialize(@intFromPtr(artifact_buffer.ptr)),
         ) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         var body_analyses_owned = true;
@@ -6250,8 +6294,9 @@ pub const Coordinator = struct {
         // diagnostics/watch inputs, but never revive the failed module.
         if (mod.completedWithFailure()) return .halted;
 
-        // Imported modules are registered when their edge is scheduled. The
-        // package root has no incoming edge, so register it here as well. A
+        // Imported modules are registered when their edge is scheduled, so for
+        // them this reuses that edge's validation outcome. The package root has
+        // no incoming edge, so this is where it is registered. A
         // source-dir override deliberately places that root outside the import
         // source tree and therefore has no physical identity in that tree.
         if (mod.source_dir_override == null) {
@@ -6355,13 +6400,6 @@ pub const Coordinator = struct {
         try mod.rejected_imports.append(self.gpa, owned);
     }
 
-    const ImportSourcePathProblem = union(enum) {
-        not_public,
-        incorrect_spelling,
-        outside_package,
-        physical_alias: []const u8,
-    };
-
     fn appendInvalidImportReport(
         self: *Coordinator,
         mod: *ModuleState,
@@ -6410,8 +6448,28 @@ pub const Coordinator = struct {
 
     /// Validate the single source target selected by the parsed import. Missing
     /// files deliberately continue to the parse task so the ordinary exact-path
-    /// diagnostic and watch state are produced.
+    /// diagnostic and watch state are produced. Each (logical module, path)
+    /// pair is validated once per package; later edges reuse its outcome.
     fn validateImportSourcePath(
+        self: *Coordinator,
+        pkg: *PackageState,
+        logical_name: []const u8,
+        path: []const u8,
+    ) Allocator.Error!?ImportSourcePathProblem {
+        const key: ImportSourceKey = .{ .logical_name = logical_name, .path = path };
+        if (pkg.import_source_outcomes.get(key)) |outcome| return outcome;
+
+        const outcome = try self.computeImportSourcePathProblem(pkg, logical_name, path);
+
+        const owned_name = try self.gpa.dupe(u8, logical_name);
+        errdefer self.gpa.free(owned_name);
+        const owned_path = try self.gpa.dupe(u8, path);
+        errdefer self.gpa.free(owned_path);
+        try pkg.import_source_outcomes.put(self.gpa, .{ .logical_name = owned_name, .path = owned_path }, outcome);
+        return outcome;
+    }
+
+    fn computeImportSourcePathProblem(
         self: *Coordinator,
         pkg: *PackageState,
         logical_name: []const u8,
@@ -6424,11 +6482,18 @@ pub const Coordinator = struct {
         else
             pkg.root_dir;
 
-        const canonical_root = self.roc_ctx.canonicalize(package_root, self.gpa) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.FileNotFound, error.AccessDenied, error.IoError => return .outside_package,
+        if (pkg.canonical_source_root == null) {
+            pkg.canonical_source_root = if (self.roc_ctx.canonicalize(package_root, self.gpa)) |canonical_root|
+                .{ .path = canonical_root }
+            else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.FileNotFound, error.AccessDenied, error.IoError => .unavailable,
+            };
+        }
+        const canonical_root = switch (pkg.canonical_source_root.?) {
+            .path => |root| root,
+            .unavailable => return .outside_package,
         };
-        defer self.gpa.free(@constCast(canonical_root));
         const canonical_path = self.roc_ctx.canonicalize(path, self.gpa) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.FileNotFound => return null,
@@ -6437,16 +6502,6 @@ pub const Coordinator = struct {
         defer self.gpa.free(@constCast(canonical_path));
 
         if (!pathIsWithinRoot(canonical_path, canonical_root)) return .outside_package;
-
-        if (self.track_watch_inputs) {
-            for ([_][]const u8{ package_root, path }, [_][]const u8{ canonical_root, canonical_path }) |input, canonical_input| {
-                const owned_input = try self.gpa.dupe(u8, input);
-                errdefer self.gpa.free(owned_input);
-                const owned_canonical = try self.gpa.dupe(u8, canonical_input);
-                errdefer self.gpa.free(owned_canonical);
-                try pkg.source_path_checks.append(self.gpa, .{ .path = owned_input, .canonical = owned_canonical });
-            }
-        }
 
         const lexical_path = try std.fs.path.resolve(self.gpa, &.{path});
         defer self.gpa.free(lexical_path);
@@ -6466,7 +6521,6 @@ pub const Coordinator = struct {
                 }
             }
             if (!has_exact_spelling) return .incorrect_spelling;
-            if (self.track_watch_inputs) pkg.source_path_checks.items[pkg.source_path_checks.items.len - 1].spelling_checked = true;
         }
 
         if (pkg.physical_module_paths.get(canonical_path)) |existing| {
@@ -7639,7 +7693,7 @@ pub const Coordinator = struct {
             .canonicalized_cache_hits = self.canonicalized_cache_hits,
             .canonicalized_cache_misses = self.canonicalized_cache_misses,
             .canonicalized_cache_stores = if (self.cache_manager) |manager|
-                @intCast(manager.stats.canonicalized_stores)
+                manager.canonicalized_stores.load(.monotonic)
             else
                 0,
             .modules_compiled = self.modules_compiled,
@@ -11617,9 +11671,11 @@ test "canonicalized module cache hits every module on a second compile and produ
     try std.testing.expect(first.build.canonicalized_cache_misses > 0);
     try std.testing.expect(first.cache.canonicalized_stores > 0);
     try std.testing.expectEqual(@as(u64, 0), first.cache.canonicalized_store_failures);
+    try std.testing.expectEqual(first.cache.canonicalized_stores, first.build.canonicalized_cache_stores);
 
     var second = try compileAppFacts(allocator, cache_dir, app_path);
     defer second.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 0), second.build.canonicalized_cache_stores);
 
     // Every module the first build canonicalized is loaded from the cache the
     // second time, and nothing is canonicalized again.
@@ -15428,4 +15484,68 @@ test "aborting compile-time preparation joins submitted tasks and drops queued p
     try std.testing.expectEqual(@as(usize, 0), objects.programs.items.len);
     try std.testing.expectEqual(@as(usize, 0), objects.program_ids.count());
     try std.testing.expectEqual(@as(usize, 0), objects.program_completions.items.len);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13519
+// The coordinator thread's checked-cache lookup records its miss in the
+// manager's stats, which worker threads update concurrently. The miss must be
+// recorded under `stats_mutex`, so while another thread holds that mutex the
+// lookup's miss cannot land.
+test "a checked cache miss records its stats under the manager's stats mutex" {
+    if (comptime !threads_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var coord = try Coordinator.init(
+        allocator,
+        .single_threaded,
+        1,
+        roc_target.RocTarget.detectNative(),
+        undefined,
+        "test",
+        null,
+        CoreCtx.os(allocator, allocator, io),
+        .lss,
+    );
+    defer coord.deinit();
+    var manager = CacheManager.init(allocator, .{ .enabled = true }, coord.roc_ctx);
+    defer manager.deinit();
+    coord.cache_manager = &manager;
+    defer coord.cache_manager = null;
+    // No checked entries directory: the lookup is a miss before it reads any
+    // module state.
+    try std.testing.expect(coord.cache_entry_dirs.checked == null);
+
+    const Lookup = struct {
+        coord: *Coordinator,
+        installed: bool = true,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            var pkg: PackageState = undefined;
+            var mod: ModuleState = undefined;
+            var env: ModuleEnv = undefined;
+            var context: checked_cache_entry.Context = undefined;
+            self.installed = self.coord.installCachedCheckedArtifact(&pkg, &mod, checkedModuleCacheTestKey(1), &env, &context);
+            self.done.store(true, .release);
+        }
+    };
+
+    manager.stats_mutex.lockUncancelable(io);
+    var locked = true;
+    defer if (locked) manager.stats_mutex.unlock(io);
+    var lookup = Lookup{ .coord = &coord };
+    const thread = try std.Thread.spawn(.{}, Lookup.run, .{&lookup});
+    // A lookup that records without the mutex finishes while it is held.
+    var waited_ms: usize = 0;
+    while (!lookup.done.load(.acquire) and waited_ms < 250) : (waited_ms += 1) {
+        std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+    }
+    const misses_while_locked = @atomicLoad(u64, &manager.stats.misses, .acquire);
+    manager.stats_mutex.unlock(io);
+    locked = false;
+    thread.join();
+
+    try std.testing.expectEqual(@as(u64, 0), misses_while_locked);
+    try std.testing.expect(!lookup.installed);
+    try std.testing.expectEqual(@as(u64, 1), manager.stats.misses);
 }
