@@ -919,8 +919,9 @@ speculation_counts: SpeculationCounts = @splat(@splat(0)),
 literal_rule_counts: [2]u32 = @splat(0),
 /// Scratch for `literalTypingRuleCovers`: the literal parts still to match.
 literal_rule_pairs: std.ArrayListUnmanaged(LiteralRulePair) = .empty,
-/// Scratch for `copyExpectedShape`: the closed tag rows' extensions the copy
-/// opened, registered with the copy's other fresh variables.
+/// Scratch for an `.opened` expected-shape copy (`ClosedRowCopy`): the
+/// closed tag rows' extensions the copy opened, which its projection reads
+/// once the copy has related.
 expected_shape_opened_exts: std.ArrayListUnmanaged(Instantiator.OpenedClosedExt) = .empty,
 /// Scratch for `widenedReachCopy`: one row's tags, gathered along its
 /// extension chain.
