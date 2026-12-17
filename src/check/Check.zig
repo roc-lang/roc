@@ -32040,9 +32040,18 @@ fn stepPatternCheck(
                             .list_length = @intCast(elems.len),
                             .last_elem_idx = ModuleEnv.nodeIdxFrom(state.last_elem),
                         } });
-                        // If we errored, check the rest of the elements without comparing
-                        // to the elem_var to catch their individual errors
-                        if (result.isEstablished()) state.last_elem = elems[checked_index] else state.phase = .remaining;
+                        // A failed element relation rejects the pattern: the
+                        // element type is now `.err`, and a list type built
+                        // from it must never be related to the scrutinee.
+                        // The remaining elements are still checked, without
+                        // comparing them to the element type, so their own
+                        // errors are reported.
+                        if (result.isEstablished()) {
+                            state.last_elem = elems[checked_index];
+                        } else {
+                            valid.* = false;
+                            state.phase = .remaining;
+                        }
                     },
                     .remaining => {},
                     .rest => unreachable, // state.phase != .rest was checked above
