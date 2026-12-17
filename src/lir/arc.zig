@@ -12188,8 +12188,8 @@ test "RC scalar field read of a borrowed struct view does not keep its consumed 
     const make_record = try f.assignStruct(record, &.{ items, inner }, read_view);
     const make_inner = try f.assignStruct(inner, &.{ label, flag }, make_record);
     const make_flag = try f.assignI64(flag, 1, make_inner);
-    const make_label = try f.assignStr(label, "label", make_flag);
-    const body = try f.assignStr(items, "items", make_label);
+    const make_label = try f.assignLiteralStr(label, "label", make_flag);
+    const body = try f.assignLiteralStr(items, "items", make_label);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
 
