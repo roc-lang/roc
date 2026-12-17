@@ -123,13 +123,13 @@ reachable:
   per-iteration cache directory, and asserts after each step that the warm
   cached build produces identical reports, lowered LIR procedures, static data
   values, and frozen static data as a cold `--no-cache` build.
-- `fuzz-cache-decode` dispatches on its first byte across the compiler's binary
-  and text persistence decoders (checked-module and pairing envelopes,
-  canonicalized parse-stage records, `CacheModule`, Boxy object cache, source
-  import inventory, package resolution sidecars, `roc install` manifests, cached
-  test outcomes, base58/unbundle streams, `LirImage`, `UnitImage`, `UnitPieces`,
-  `RunImage`, and cache artifact framing), requiring clean error/null rejection
-  without crashes, panics, or leaks on arbitrary bytes.
+- `fuzz-cache-decode` dispatches on its first byte across the binary and text
+  persistence decoders that must reject arbitrary bytes (`CacheModule`, package
+  resolution sidecars, `roc install` manifests, base58/unbundle streams,
+  `LirImage`, `RunImage`, and cache artifact framing), requiring clean
+  error/null rejection without crashes, panics, or leaks. Cache entries past
+  their length framing are read as written, so their decoders are not fuzzed
+  (design.md "Cache storage").
 - `fuzz-eval` generates well-typed multi-module Roc programs and a pure root
   expression gated on a runtime `dbg` seed barrier (preventing compile-time
   constant folding), lowers them across every `(strategy, opt)` combination
