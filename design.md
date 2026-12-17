@@ -20064,7 +20064,9 @@ is filed per strategy only because of its stored images, Stored Images).
   field is an edge (`LiteralEdge.omission`, by the omission's index in
   `record_omitted_defaults`) instantiating that scheme at the field's type
   at the construction: the image of each variable is the type at its
-  position there (`defaultInstanceSubstitution`), published with the edge
+  position there (`defaultInstanceSubstitution`), and the image of a row
+  variable is the construction's row less the fields or tags the default's
+  type lists. The substitution is published with the edge
   (`omission_substs`) so `.boxy` can enter the default's frame along a
   literal chain. A construction inside a generic body forwards, as any
   edge does. The default's literal requirements are published with its
@@ -20072,9 +20074,11 @@ is filed per strategy only because of its stored images, Stored Images).
   instantiates them as it does an imported template's. A template holding
   a construction that omits the field reads the roots of the default's
   edges as its own (`literal_argument_demand`), since every evaluation of
-  the template materializes the default. Under `.boxy` the default's worker
-  takes its literal arguments after its descriptors, and a construction
-  passes its edge's; a derived parser materializing the default for a
+  the template materializes the default, and each omission names its
+  default's declaring artifact (`omission_defaults`) so the compile-time
+  root graph walks the default's references there. Under `.boxy` the
+  default's worker takes its literal arguments after its descriptors, and
+  a construction passes its edge's; a derived parser materializing the default for a
   missing field, which checking recorded no edge for, derives them from the
   field's type.
 - A use of an exact procedure alias is an edge to the alias's entry wrapper,
