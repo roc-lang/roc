@@ -230,7 +230,7 @@ pub fn createValidationReport(
         .valid => unreachable, // Should not create report for valid result
 
         .missing_targets_section => |info| {
-            var report = try Report.init(allocator, "Missing Targets Section", "Platform headers must include a targets section that specifies which targets this platform supports and what files to link.", .runtime_error);
+            var report = try Report.init(allocator, "Missing Targets Section", "Platform headers must include a targets section that specifies which targets this platform supports and what files to link.", .runtime_error, .build);
 
             try report.document.addText("In ");
             try report.document.addAnnotated(info.platform_path, .path);
@@ -255,7 +255,7 @@ pub fn createValidationReport(
         .missing_files_directory => |info| {
             const headline = try std.fmt.allocPrint(allocator, "The targets section specifies files directory {s} but this directory doesn't exist.", .{info.files_dir});
             defer allocator.free(headline);
-            var report = try Report.init(allocator, "Missing Files Directory", headline, .runtime_error);
+            var report = try Report.init(allocator, "Missing Files Directory", headline, .runtime_error, .build);
 
             try report.document.addText("Create the directory structure:");
             try report.document.addLineBreak();
@@ -271,7 +271,7 @@ pub fn createValidationReport(
         .missing_target_file => |info| {
             const headline = try std.fmt.allocPrint(allocator, "The targets section declares file {s} for target {s} but this file doesn't exist.", .{ info.file_path, @tagName(info.target) });
             defer allocator.free(headline);
-            var report = try Report.init(allocator, "Missing Target File", headline, .runtime_error);
+            var report = try Report.init(allocator, "Missing Target File", headline, .runtime_error, .build);
 
             try report.document.addText("Expected file at: ");
             try report.document.addAnnotated(info.expected_full_path, .path);
@@ -286,7 +286,7 @@ pub fn createValidationReport(
         .extra_file => |info| {
             const headline = try std.fmt.allocPrint(allocator, "Found file {s} in target directory for {s} but this file isn't declared in the targets section.", .{ info.file_path, @tagName(info.target) });
             defer allocator.free(headline);
-            var report = try Report.init(allocator, "Extra File In Targets", headline, .warning);
+            var report = try Report.init(allocator, "Extra File In Targets", headline, .warning, .build);
 
             try report.document.addText("This file will not be included in the bundle.");
             try report.document.addLineBreak();
@@ -297,7 +297,7 @@ pub fn createValidationReport(
         },
 
         .empty_targets => |info| {
-            var report = try Report.initWithPath(allocator, "Empty Targets Section", "The targets section in ", info.platform_path, " is empty, so this platform does not declare any compiler-built targets.", .runtime_error);
+            var report = try Report.initWithPath(allocator, "Empty Targets Section", "The targets section in ", info.platform_path, " is empty, so this platform does not declare any compiler-built targets.", .runtime_error, .build);
 
             try report.document.addText("An empty targets section is only valid for tools that supply their own host, such as `roc glue`.");
             try report.document.addLineBreak();
@@ -310,7 +310,7 @@ pub fn createValidationReport(
         .unsupported_target => |info| {
             const after = try std.fmt.allocPrint(allocator, " does not support the {s} target.", .{@tagName(info.requested_target)});
             defer allocator.free(after);
-            var report = try Report.initWithPath(allocator, "Unsupported Target", "The platform at ", info.platform_path, after, .runtime_error);
+            var report = try Report.initWithPath(allocator, "Unsupported Target", "The platform at ", info.platform_path, after, .runtime_error, .build);
 
             if (info.supported_targets.len > 0) {
                 try report.document.addText("Supported targets:");
@@ -377,7 +377,7 @@ pub fn createValidationReport(
         .missing_cross_compile_host => |info| {
             const headline = try std.fmt.allocPrint(allocator, "Cannot cross-compile for {s}: the platform doesn't provide a pre-built host library for this target.", .{@tagName(info.target)});
             defer allocator.free(headline);
-            var report = try Report.init(allocator, "Missing Host Library For Cross Compilation", headline, .runtime_error);
+            var report = try Report.init(allocator, "Missing Host Library For Cross Compilation", headline, .runtime_error, .build);
 
             try report.document.addText("Expected host library at:");
             try report.document.addLineBreak();
@@ -402,7 +402,7 @@ pub fn createValidationReport(
         .unsupported_glibc_cross => |info| {
             const headline = try std.fmt.allocPrint(allocator, "Cross-compilation to glibc targets ({s}) is not supported on {s}.", .{ @tagName(info.target), info.host_os });
             defer allocator.free(headline);
-            var report = try Report.init(allocator, "GLIBC Cross Compilation Not Supported", headline, .runtime_error);
+            var report = try Report.init(allocator, "GLIBC Cross Compilation Not Supported", headline, .runtime_error, .build);
 
             try report.document.addText("glibc targets require dynamic linking with libc symbols that");
             try report.document.addLineBreak();
@@ -421,7 +421,7 @@ pub fn createValidationReport(
         },
 
         .no_platform_found => |info| {
-            var report = try Report.initWithPath(allocator, "No Platform Found", "The file ", info.app_path, " doesn't have a platform.", .runtime_error);
+            var report = try Report.initWithPath(allocator, "No Platform Found", "The file ", info.app_path, " doesn't have a platform.", .runtime_error, .build);
 
             try report.document.addText("Every Roc application needs a platform. Add a platform declaration:");
             try report.document.addLineBreaks(2);
@@ -437,7 +437,7 @@ pub fn createValidationReport(
         .invalid_target => |info| {
             const headline = try std.fmt.allocPrint(allocator, "The target {s} is not a valid build target.", .{info.target_str});
             defer allocator.free(headline);
-            var report = try Report.init(allocator, "Invalid Target", headline, .runtime_error);
+            var report = try Report.init(allocator, "Invalid Target", headline, .runtime_error, .build);
 
             try report.document.addText("Valid targets are:");
             for (RocTarget.roster) |line| {
@@ -462,7 +462,7 @@ pub fn createValidationReport(
         .linker_failed => |info| {
             const headline = try std.fmt.allocPrint(allocator, "Failed to create executable: {s}.", .{info.reason});
             defer allocator.free(headline);
-            var report = try Report.init(allocator, "Linker Failed", headline, .runtime_error);
+            var report = try Report.init(allocator, "Linker Failed", headline, .runtime_error, .build);
 
             try report.document.addText("This may indicate:");
             try report.document.addLineBreak();
@@ -477,7 +477,7 @@ pub fn createValidationReport(
         },
 
         .linker_not_available => {
-            var report = try Report.init(allocator, "Linker Not Available", "The LLD linker is not available.", .runtime_error);
+            var report = try Report.init(allocator, "Linker Not Available", "The LLD linker is not available.", .runtime_error, .build);
 
             try report.document.addText("This typically occurs when running a test executable");
             try report.document.addLineBreak();
@@ -496,7 +496,7 @@ pub fn createValidationReport(
             else
                 try std.fmt.allocPrint(allocator, "The program crashed with exception code: 0x{X}.", .{info.exit_code});
             defer allocator.free(headline);
-            var report = try Report.init(allocator, "Process Crashed", headline, .runtime_error);
+            var report = try Report.init(allocator, "Process Crashed", headline, .runtime_error, .build);
 
             try report.document.addText("This is likely a bug in the Roc compiler.");
             try report.document.addLineBreaks(2);
@@ -526,7 +526,7 @@ pub fn createValidationReport(
 
             const headline = try std.fmt.allocPrint(allocator, "The program was killed by signal {d}: {s}.", .{ info.signal, signal_name });
             defer allocator.free(headline);
-            var report = try Report.init(allocator, "Process Killed By Signal", headline, .runtime_error);
+            var report = try Report.init(allocator, "Process Killed By Signal", headline, .runtime_error, .build);
 
             try report.document.addText("This is likely a bug in the Roc compiler.");
             try report.document.addLineBreaks(2);
