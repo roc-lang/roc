@@ -3221,7 +3221,7 @@ const Pass = struct {
                                     .field_access => |field| field.receiver,
                                     .tuple_access => |access| access.tuple,
                                     .local => |local| break if (live.contains(local)) local else null,
-                                    else => break null,
+                                    .unit, .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .@"unreachable", .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => break null,
                                 };
                                 try chain.append(arena, current);
                                 current = receiver;
@@ -3232,7 +3232,7 @@ const Pass = struct {
                                 break :site;
                             }
                         },
-                        else => {},
+                        .unit, .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .@"unreachable", .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => {},
                     }
                     try Ast.appendChildren(arena, program, expr_id, &children);
                 },
@@ -3340,7 +3340,7 @@ const Pass = struct {
                     try steps.append(arena, .{ .field = program.fieldAccessSegmentAt(field.segments, segment_index).field });
                 },
                 .tuple_access => |tuple_access| try steps.append(arena, .{ .elem = tuple_access.elem_index }),
-                else => Common.invariant("a projection chain held an expression that is not an access"),
+                .local, .unit, .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .@"unreachable", .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => Common.invariant("a projection chain held an expression that is not an access"),
             }
             count.* = @intCast(steps.items.len);
         }
