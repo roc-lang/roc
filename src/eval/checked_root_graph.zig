@@ -657,10 +657,12 @@ pub const Walker = struct {
             .requirement => |requirement| try self.pushTemplate(artifact.checked_procedure_templates.templateRef(artifact.key.digest(), requirement.template)),
             .canonical => |template| try self.pushTemplate(artifact.checked_procedure_templates.templateRef(artifact.key.digest(), template)),
             // A construction's omission instantiates the default's scheme:
-            // walk the default's own refs when this module declares it.
-            .omission => |omission| if (artifact.checked_procedure_templates.localOmissionDefault(omission)) |ordinal| {
-                const refs = artifact.checked_procedure_templates.default_schemes.items()[ordinal].value_refs;
-                for (artifact.resolved_value_refs.template_refs.items()[refs.start..][0..refs.len]) |ref_id| try self.walkRef(artifact.resolved_value_refs.get(ref_id).ref);
+            // walk the default's own refs, in the module declaring it.
+            .omission => |omission| {
+                const default = artifact.checked_procedure_templates.omissionDefault(omission);
+                const declaring = self.modules[self.moduleOf(default.artifact) orelse return];
+                const refs = declaring.checked_procedure_templates.defaultScheme(default.expr_node).value_refs;
+                for (declaring.resolved_value_refs.template_refs.items()[refs.start..][0..refs.len]) |ref_id| try self.walkRef(declaring.resolved_value_refs.get(ref_id).ref);
             },
         }
     }

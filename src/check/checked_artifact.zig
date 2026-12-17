@@ -1870,10 +1870,15 @@ const CompileTimeRequestScheduler = struct {
             .requirement => |requirement| try self.collectTemplateDependencies(self.procedure_templates.templateRef(self.artifact_key.digest(), requirement.template)),
             .canonical => |template| try self.collectTemplateDependencies(self.procedure_templates.templateRef(self.artifact_key.digest(), template)),
             // A construction's omission instantiates the default's scheme:
-            // walk the default's own refs when this module declares it.
-            .omission => |omission| if (self.procedure_templates.localOmissionDefault(omission)) |ordinal| {
-                const refs = self.procedure_templates.default_schemes.items()[ordinal].value_refs;
-                try self.collectRefDependencies(self.resolved_value_refs.template_refs.items()[refs.start..][0..refs.len]);
+            // walk the default's own refs when this module declares it. A
+            // default another module declares reads only that module's
+            // values, which complete before this module's roots.
+            .omission => |omission| {
+                const default = self.procedure_templates.omissionDefault(omission);
+                if (default.artifact.eql(self.artifact_key.digest())) {
+                    const refs = self.procedure_templates.defaultScheme(default.expr_node).value_refs;
+                    try self.collectRefDependencies(self.resolved_value_refs.template_refs.items()[refs.start..][0..refs.len]);
+                }
             },
         }
     }
@@ -18644,21 +18649,18 @@ const CheckedTemplateRefCollector = struct {
             );
         }
         const raw = @backingInt(expr_id);
-        switch (data) {
-            // Each field a construction omits materializes its default there:
-            // an edge instantiating the default's scheme.
-            .record, .empty_record => {
-                const all = bodies.recordOmittedDefaults();
-                const omitted = bodies.recordOmittedDefaultsOf(expr_id);
-                if (omitted.len != 0) {
-                    const first: u32 = @intCast(omitted.ptr - all.ptr);
-                    for (0..omitted.len) |offset| try self.omission_sites.append(self.allocator, .{
-                        .omission = first + @as(u32, @intCast(offset)),
-                        .scope = self.currentScope(),
-                    });
-                }
-            },
-            else => {},
+        // Each field a construction omits materializes its default there:
+        // an edge instantiating the default's scheme.
+        if (data == .record or data == .empty_record) {
+            const all = bodies.recordOmittedDefaults();
+            const omitted = bodies.recordOmittedDefaultsOf(expr_id);
+            if (omitted.len != 0) {
+                const first: u32 = @intCast(omitted.ptr - all.ptr);
+                for (0..omitted.len) |offset| try self.omission_sites.append(self.allocator, .{
+                    .omission = first + @as(u32, @intCast(offset)),
+                    .scope = self.currentScope(),
+                });
+            }
         }
         switch (data) {
             .lookup_local, .lookup_external, .lookup_required => {
@@ -19435,9 +19437,8 @@ pub const CheckedProcedureTemplateTable = struct {
     /// The scheme of each defaulted-field expression this module declares
     /// (design.md "Defaulted Fields"), by expression node, ascending.
     default_schemes: collections.SafeList(DefaultScheme) = .{},
-    /// Each omission of a field whose default this module declares, by
-    /// omission, ascending.
-    local_omissions: collections.SafeList(LocalOmission) = .{},
+    /// The default each omission materializes, indexed by omission.
+    omission_defaults: collections.SafeList(OmissionDefault) = .{},
     /// Each omission's instance of its default's scheme, by omission,
     /// ascending.
     omission_substs: collections.SafeList(OmissionSubst) = .{},
@@ -19474,7 +19475,7 @@ pub const CheckedProcedureTemplateTable = struct {
         literal_use_edges: SerializedSlice(LiteralEdgeEntry) = .{},
         literal_omission_edges: SerializedSlice(LiteralEdgeEntry) = .{},
         default_schemes: SerializedSlice(DefaultScheme) = .{},
-        local_omissions: SerializedSlice(LocalOmission) = .{},
+        omission_defaults: SerializedSlice(OmissionDefault) = .{},
         omission_substs: SerializedSlice(OmissionSubst) = .{},
         dispatch_relation_kinds: SerializedSlice(DispatchRelationKind) = .{},
         dispatch_scopes: SerializedSlice(DispatchRefScope) = .{},
@@ -19847,16 +19848,9 @@ pub const CheckedProcedureTemplateTable = struct {
         return @intCast(index);
     }
 
-    /// The index in `default_schemes` of the default omission `omission`
-    /// of this module materializes, when this module declares it.
-    pub fn localOmissionDefault(self: *const CheckedProcedureTemplateTable, omission: u32) ?u32 {
-        const entries = self.local_omissions.items();
-        const index = std.sort.binarySearch(LocalOmission, entries, omission, struct {
-            fn order(target: u32, item: LocalOmission) std.math.Order {
-                return std.math.order(target, item.omission);
-            }
-        }.order) orelse return null;
-        return entries[index].default;
+    /// The default omission `omission` of this module materializes.
+    pub fn omissionDefault(self: *const CheckedProcedureTemplateTable, omission: u32) OmissionDefault {
+        return self.omission_defaults.items()[omission];
     }
 
     /// The instance omission `omission` of this module gives its default's
@@ -22887,7 +22881,7 @@ fn flattenCheckedTagUnion(allocator: Allocator, store: *const CheckedTypeStore, 
 /// is erroneous, every variable below that position takes the error.
 fn defaultInstanceSubstitution(
     allocator: Allocator,
-    store: *const CheckedTypeStore,
+    store: *CheckedTypeStore,
     formal: CheckedTypeId,
     actual: CheckedTypeId,
     vars: []const CheckedTypeId,
@@ -22958,35 +22952,31 @@ fn defaultInstanceSubstitution(
             continue;
         }
         switch (formal_payload) {
-            .alias => |alias| switch (actual_payload) {
-                .alias => |actual_alias| {
-                    if (alias.args.len != actual_alias.args.len) checkedArtifactInvariant("a default's type and its field's type differ in an alias's arity", .{});
-                    for (alias.args, actual_alias.args) |arg, actual_arg| try pending.append(allocator, .{ .formal = arg, .actual = actual_arg });
-                    try pending.append(allocator, .{ .formal = alias.backing, .actual = actual_alias.backing });
-                },
-                else => try pending.append(allocator, .{ .formal = alias.backing, .actual = pair.actual }),
+            // The same alias on both sides pairs its arguments; any other
+            // pairing is the alias's backing against the actual.
+            .alias => |alias| if (actual_payload == .alias and actual_payload.alias.name == alias.name and actual_payload.alias.origin_module == alias.origin_module) {
+                const actual_alias = actual_payload.alias;
+                if (alias.args.len != actual_alias.args.len) checkedArtifactInvariant("a default's type and its field's type differ in an alias's arity", .{});
+                for (alias.args, actual_alias.args) |arg, actual_arg| try pending.append(allocator, .{ .formal = arg, .actual = actual_arg });
+                try pending.append(allocator, .{ .formal = alias.backing, .actual = actual_alias.backing });
+            } else {
+                try pending.append(allocator, .{ .formal = alias.backing, .actual = pair.actual });
             },
             .nominal => |nominal| {
-                const actual_nominal = switch (actual_payload) {
-                    .nominal => |value| value,
-                    else => checkedArtifactInvariant("a default's type and its field's type differ in shape (nominal)", .{}),
-                };
+                if (actual_payload != .nominal) checkedArtifactInvariant("a default's type and its field's type differ in shape (nominal)", .{});
+                const actual_nominal = actual_payload.nominal;
                 if (nominal.args.len != actual_nominal.args.len) checkedArtifactInvariant("a default's type and its field's type differ in a nominal's arity", .{});
                 for (nominal.args, actual_nominal.args) |arg, actual_arg| try pending.append(allocator, .{ .formal = arg, .actual = actual_arg });
             },
             .tuple => |items| {
-                const actual_items = switch (actual_payload) {
-                    .tuple => |value| value,
-                    else => checkedArtifactInvariant("a default's type and its field's type differ in shape (tuple)", .{}),
-                };
+                if (actual_payload != .tuple) checkedArtifactInvariant("a default's type and its field's type differ in shape (tuple)", .{});
+                const actual_items = actual_payload.tuple;
                 if (items.len != actual_items.len) checkedArtifactInvariant("a default's type and its field's type differ in a tuple's arity", .{});
                 for (items, actual_items) |item, actual_item| try pending.append(allocator, .{ .formal = item, .actual = actual_item });
             },
             .function => |function| {
-                const actual_function = switch (actual_payload) {
-                    .function => |value| value,
-                    else => checkedArtifactInvariant("a default's type and its field's type differ in shape (function)", .{}),
-                };
+                if (actual_payload != .function) checkedArtifactInvariant("a default's type and its field's type differ in shape (function)", .{});
+                const actual_function = actual_payload.function;
                 if (function.args.len != actual_function.args.len) checkedArtifactInvariant("a default's type and its field's type differ in a function's arity", .{});
                 for (function.args, actual_function.args) |arg, actual_arg| try pending.append(allocator, .{ .formal = arg, .actual = actual_arg });
                 try pending.append(allocator, .{ .formal = function.ret, .actual = actual_function.ret });
@@ -22997,12 +22987,19 @@ fn defaultInstanceSubstitution(
                 const formal_ext = try flattenCheckedRecord(allocator, store, pair.formal, &formal_fields);
                 const actual_ext = try flattenCheckedRecord(allocator, store, pair.actual, &actual_fields);
                 for (formal_fields.items) |field| {
-                    const actual_field = for (actual_fields.items) |candidate| {
-                        if (candidate.name == field.name) break candidate;
+                    const index = for (actual_fields.items, 0..) |candidate, index| {
+                        if (candidate.name == field.name) break index;
                     } else checkedArtifactInvariant("a default's type has a record field its field's type lacks", .{});
-                    try pending.append(allocator, .{ .formal = field.ty, .actual = actual_field.ty });
+                    try pending.append(allocator, .{ .formal = field.ty, .actual = actual_fields.items[index].ty });
+                    _ = actual_fields.swapRemove(index);
                 }
-                try pending.append(allocator, .{ .formal = formal_ext, .actual = actual_ext });
+                // The formal row's tail stands for the actual's fields the
+                // formal does not list, then the actual's tail.
+                const residual = if (actual_fields.items.len == 0) actual_ext else try store.appendSyntheticPayloadRoot(allocator, .{ .record = .{
+                    .fields = try dupeOwned(allocator, @as([]const CheckedRecordField, actual_fields.items)),
+                    .ext = actual_ext,
+                } });
+                try pending.append(allocator, .{ .formal = formal_ext, .actual = residual });
             },
             .tag_union => {
                 formal_tags.clearRetainingCapacity();
@@ -23010,13 +23007,21 @@ fn defaultInstanceSubstitution(
                 const formal_ext = try flattenCheckedTagUnion(allocator, store, pair.formal, &formal_tags);
                 const actual_ext = try flattenCheckedTagUnion(allocator, store, pair.actual, &actual_tags);
                 for (formal_tags.items) |tag| {
-                    const actual_tag = for (actual_tags.items) |candidate| {
-                        if (candidate.name == tag.name) break candidate;
+                    const index = for (actual_tags.items, 0..) |candidate, index| {
+                        if (candidate.name == tag.name) break index;
                     } else checkedArtifactInvariant("a default's type has a tag its field's type lacks", .{});
+                    const actual_tag = actual_tags.items[index];
                     if (tag.args.len != actual_tag.args.len) checkedArtifactInvariant("a default's type and its field's type differ in a tag's arity", .{});
                     for (tag.args, actual_tag.args) |arg, actual_arg| try pending.append(allocator, .{ .formal = arg, .actual = actual_arg });
+                    _ = actual_tags.swapRemove(index);
                 }
-                try pending.append(allocator, .{ .formal = formal_ext, .actual = actual_ext });
+                // The formal row's tail stands for the actual's tags the
+                // formal does not list, then the actual's tail.
+                const residual = if (actual_tags.items.len == 0) actual_ext else try store.appendSyntheticPayloadRoot(allocator, .{ .tag_union = .{
+                    .tags = try dupeOwned(allocator, @as([]const CheckedTag, actual_tags.items)),
+                    .ext = actual_ext,
+                } });
+                try pending.append(allocator, .{ .formal = formal_ext, .actual = residual });
             },
             .pending, .err, .flex, .rigid, .empty_record, .empty_tag_union, .field_kind => unreachable, // handled above
         }
@@ -24170,15 +24175,16 @@ fn publishLiteralArgumentRoots(
             }
             site_start = root.omission_end;
         }
-        var local_omissions = std.ArrayListUnmanaged(LocalOmission).empty;
-        defer local_omissions.deinit(allocator);
-        for (module_env.record_omitted_defaults.items(), 0..) |omitted, omission| {
+        const omission_defaults = try allocator.alloc(OmissionDefault, module_env.record_omitted_defaults.len());
+        errdefer allocator.free(omission_defaults);
+        for (module_env.record_omitted_defaults.items(), omission_defaults) |omitted, *out| {
             const origin = try names.internModuleIdentity(module_env.moduleIdentityHash(omitted.origin_module));
-            if (origin != self_origin) continue;
-            try local_omissions.append(allocator, .{ .omission = @intCast(omission), .default = templates.defaultSchemeIndex(omitted.default_expr_node) });
+            const artifact = if (origin == self_origin) owner_artifact else (dependencyViewByIdentity(import_views, names.moduleIdentityBytes(origin)) orelse
+                checkedArtifactInvariant("an omitted default's declaring module has no checked view", .{})).key.digest();
+            out.* = .{ .artifact = artifact, .expr_node = omitted.default_expr_node };
         }
-        templates.local_omissions.deinit(allocator);
-        templates.local_omissions = .fromOwnedSlice(try local_omissions.toOwnedSlice(allocator));
+        templates.omission_defaults.deinit(allocator);
+        templates.omission_defaults = .fromOwnedSlice(omission_defaults);
     }
 
     // Inspection's use of each `to_inspect` override this module declares is
@@ -24627,15 +24633,25 @@ fn publishLiteralArgumentRoots(
             allocator.free(default_holders);
         }
         @memset(default_holders, .empty);
-        {
-            var changed = true;
+        if (default_roots.len != 0) {
+            // The edges materializing this module's defaults, with their
+            // defaults' indices: the only edges the fixpoint revisits.
+            var default_edges = std.ArrayListUnmanaged(struct { edge: u32, target: u32 }).empty;
+            defer default_edges.deinit(allocator);
+            for (edges.items, 0..) |edge, edge_index| switch (edge.callee) {
+                .default => |default| if (default.artifact.eql(owner_artifact)) try default_edges.append(allocator, .{
+                    .edge = @intCast(edge_index),
+                    .target = templates.defaultSchemeIndex(default.expr_node),
+                }),
+                .template, .scope => {},
+            };
+            var changed = default_edges.items.len != 0;
             while (changed) {
                 changed = false;
-                for (edges.items, edge_templates.items) |edge, holders| {
-                    const target = switch (edge.callee) {
-                        .default => |default| if (default.artifact.eql(owner_artifact)) templates.defaultSchemeIndex(default.expr_node) else continue,
-                        .template, .scope => continue,
-                    };
+                for (default_edges.items) |default_edge| {
+                    const edge = edges.items[default_edge.edge];
+                    const holders = edge_templates.items[default_edge.edge];
+                    const target = default_edge.target;
                     // A default materializing itself adds no holder.
                     const enclosing: ?u32 = if (edge.scope) |scope| if (scope.default != target) scope.default else null else null;
                     for ([_][]const u32{ holders.items, if (enclosing) |d| default_holders[d].items else &.{} }) |sources| {
@@ -27220,9 +27236,6 @@ pub const LiteralArgSource = union(enum(u8)) {
     unbound,
 };
 
-/// The literal arguments of one edge, in the instantiated scheme's
-/// literal requirement order: a range into
-/// `CheckedProcedureTemplateTable.literal_edge_args_pool`.
 /// A defaulted-field expression's scheme (design.md "Defaulted Fields"):
 /// the expression is checked once, at a fresh copy of its field's type, and
 /// every construction that omits the field instantiates that type at the
@@ -27250,14 +27263,17 @@ pub const OmissionSubst = struct {
     len: u32,
 };
 
-/// A record construction's omission of a field whose default this module
-/// declares: the omission's index in `record_omitted_defaults` and the
-/// default's index in `CheckedProcedureTemplateTable.default_schemes`.
-pub const LocalOmission = struct {
-    omission: u32,
-    default: u32,
+/// The default a record construction's omission of a field materializes:
+/// the artifact of the module declaring it, whose
+/// `CheckedProcedureTemplateTable.defaultScheme` names it by `expr_node`.
+pub const OmissionDefault = struct {
+    artifact: canonical.ArtifactRef,
+    expr_node: u32,
 };
 
+/// The literal arguments of one edge, in the instantiated scheme's
+/// literal requirement order: a range into
+/// `CheckedProcedureTemplateTable.literal_edge_args_pool`.
 pub const LiteralEdgeEntry = struct {
     /// The edge's evidence node or use expression, as `@backingInt`.
     key: u32,
@@ -41047,6 +41063,7 @@ fn isSliceField(comptime FT: type) bool {
 /// every field is byte-identical (incl. padding) after relocation. Validates the
 /// per-field serialize/deserialize wiring for any POD element shape.
 fn expectAllSliceStoreRoundTrips(comptime Store: type) artifact_serialize.TestError!void {
+    @setEvalBranchQuota(4000);
     const gpa = std.testing.allocator;
     var store: Store = .{};
     inline for (@typeInfo(Store).@"struct".field_names) |field_name| {
@@ -41886,8 +41903,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x59, 0x6D, 0x50, 0xA1, 0x50, 0xFA, 0x19, 0xB0, 0x2B, 0x51, 0xC9, 0x51, 0x4B, 0xCC, 0xA6, 0x13,
-        0x0D, 0x39, 0xE6, 0x7B, 0x52, 0xE4, 0x81, 0xA0, 0x33, 0xA3, 0x26, 0xC9, 0xE0, 0xEB, 0x30, 0x32,
+        0x92, 0x12, 0x89, 0xFE, 0xE1, 0xC8, 0x1F, 0xE1, 0xDB, 0x88, 0xF7, 0xA9, 0xEA, 0x92, 0x19, 0x56,
+        0x7B, 0xA9, 0x9C, 0xEE, 0x02, 0xF4, 0x5A, 0xC9, 0x42, 0xF5, 0x52, 0x15, 0x3E, 0xDF, 0xB0, 0x7A,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }

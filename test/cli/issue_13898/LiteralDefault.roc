@@ -39,3 +39,22 @@ expect {
 	props = make({})
 	(props.reader.read)(1) == "Open"
 }
+
+# The default's type mentions an open record row: the construction's extra
+# fields are the row variable's instance.
+RowProps(r) := {
+	title : Sig({ x : U64, ..r }) ?? "Row",
+}
+
+row_closed : RowProps({ y : Str })
+row_closed = {}
+
+make_row : {} -> RowProps(r)
+make_row = |_| {}
+
+expect Sig.text(row_closed.title) == "Row"
+expect {
+	props : RowProps({ z : U8 })
+	props = make_row({})
+	Sig.text(props.title) == "Row"
+}
