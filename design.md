@@ -14469,13 +14469,14 @@ reach (Sealed Result Rows). An open row of a generic body stays dynamic: its
 descriptor is a type table word whose recipe names its explicit tags and its
 row variable, and an instantiation fixes the row variable to the type the
 checker recorded for it at that use (`Builder.boundTypesAt`). Substituting it
-into the open row lists each label once (checking related a label's
-occurrences, so they have one payload type), so the word's layout is the actual row's
-committed layout. One variable can extend several rows that name different
-tags (a `?` composition's tail is also the whole error row of the `where`
-result it composes), and at a use it can hold a tag a row it extends already
-names, so no residual of one row stands for it. Only a use with no recorded
-instantiation (a platform's use of a procedure the app provides) fixes a row
+into the open row lists each label once (the checker related a label's
+occurrences, so they have one payload type), so the word's layout is the
+actual row's committed layout. One variable can extend several rows that name
+different tags (a `?` composition's tail is also the whole error row of the
+`where` result it composes), and at a use it can hold a tag a row it extends
+already names, so no residual of one row stands for it. A use with no
+recorded instantiation (a platform's use of a procedure the app provides, a
+field default, a polymorphic constant's canonical instantiation) fixes a row
 variable to the residual of the actual row (the actual row's tags the open
 row does not name). A `where` result
 opened per use is such an open row. A ground value that flows into an
@@ -14505,11 +14506,11 @@ digests of their payload types when the row is lowered
 (`Lowerer.orderRepeatedLabels`), so two rows holding the same variants are one
 Lambda Mono type. A checked row lists a label once, but a scheme's row can
 extend a variable that an instantiation binds to a row naming one of the same
-labels; `.boxy`'s substitution lists such a label once, whose occurrences
-checking related to one payload type, so the row means what its normalized
-checked row means. Every row a
-descriptor or the runtime sees is such a substituted row, so they treat a
-label named twice in one row as a compiler bug.
+labels; `.boxy`'s substitution lists such a label once (the checker related
+its occurrences to one payload type), so the row means what its normalized
+checked row means. Every row a descriptor or the runtime sees is such a
+substituted row, so they treat a label named twice in one row as a compiler
+bug.
 
 **The host boundary.** A host is compiled before the Roc program against the
 rows its declarations wrote, so a host row cannot join a wider one. Every tag
