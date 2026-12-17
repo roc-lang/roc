@@ -12561,8 +12561,7 @@ fn bindBindingSchemeVar(self: *Self, scheme_var: Var, alias_var: Var) Allocator.
 /// quantified variable.
 fn typeHasGeneralizedVar(self: *Self, root_var: Var) Allocator.Error!bool {
     const AnyGeneralized = struct {
-        fn stop(_: @This(), class: Var, desc: types_mod.Descriptor) Allocator.Error!bool {
-            _ = class;
+        fn stop(_: @This(), _: Var, desc: types_mod.Descriptor) Allocator.Error!bool {
             return desc.rank == .generalized;
         }
     };
