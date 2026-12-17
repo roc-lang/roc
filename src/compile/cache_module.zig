@@ -4,6 +4,7 @@
 //! allowing fast serialization and deserialization of ModuleEnv and CIR data.
 
 const std = @import("std");
+const base = @import("base");
 const can = @import("can");
 const collections = @import("collections");
 const ctx_mod = @import("ctx");
@@ -154,6 +155,34 @@ pub const CacheModule = struct {
             .header = header,
             .data = @as([]align(SERIALIZATION_ALIGNMENT.toByteUnits()) const u8, @alignCast(data)),
         };
+    }
+
+    /// Restore ModuleEnv from the cached data
+    /// `module_basename` is the source-visible final path segment, not the
+    /// logical import path. Both it and `source` must remain valid for the
+    /// lifetime of the restored ModuleEnv.
+    pub fn restore(self: *const CacheModule, allocator: Allocator, module_basename: []const u8, source: []const u8) (Allocator.Error || error{BufferTooSmall})!*ModuleEnv {
+        // The entire data section contains the serialized ModuleEnv
+        const serialized_data = self.data;
+
+        // The ModuleEnv.Serialized should be at the beginning of the data
+        // Note: Check against Serialized size, not ModuleEnv size, since we're deserializing from Serialized format
+        if (serialized_data.len < @sizeOf(ModuleEnv.Serialized)) {
+            return error.BufferTooSmall;
+        }
+
+        // Get pointer to the serialized ModuleEnv
+        const deserialized_ptr = @as(*ModuleEnv.Serialized, @ptrCast(@alignCast(@constCast(serialized_data.ptr))));
+        // Only Debug builds check what the entry holds, and a failed check is
+        // a compiler invariant (design.md "Cache storage").
+        if (base.checks_cache_contents) deserialized_ptr.validate(serialized_data.len) catch base.invariant("a cached module environment fails validation", .{});
+
+        // The env is relocated in place, so its lists borrow this module's data.
+        const module_env_ptr = try allocator.create(ModuleEnv);
+        errdefer allocator.destroy(module_env_ptr);
+        module_env_ptr.* = try deserialized_ptr.deserializeInPlace(@intFromPtr(serialized_data.ptr), allocator, source, module_basename, .sealed);
+
+        return module_env_ptr;
     }
 
     /// A loaded cache entry file, memory-mapped or read onto the heap, whose
