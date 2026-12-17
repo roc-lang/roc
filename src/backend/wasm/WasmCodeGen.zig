@@ -10328,11 +10328,6 @@ fn generateDynElemLowLevel(self: *Self, assign: anytype) Allocator.Error!void {
         "WASM/codegen invariant violated: low-level {s} has no element-descriptor form",
         .{@tagName(assign.op)},
     );
-    if (list_op == .map_can_reuse and !extra.interchangeable.get(self.getLayoutStore().targetUsize())) {
-        // The in-place branch is statically dead on wasm32.
-        try self.emitI32Const(0);
-        return self.bindReturnedScalar(dst, .i32);
-    }
 
     const request_slot = try self.allocStackMemory(comptime wasm32StructSize(BoxyListOpRequest), 8);
     const request = try self.emitFpOffsetToNewLocal(request_slot);
@@ -10395,6 +10390,10 @@ fn generateDynElemLowLevel(self: *Self, assign: anytype) Allocator.Error!void {
     };
     try self.emitTargetAddress(t);
     try self.emitRequestStore(request, "out", .i32, 0);
+    if (list_op == .map_can_reuse) {
+        try self.emitProcLocal(GuardedList.at(all_args, 1));
+        try self.emitRequestStore(request, "ret_desc", .i32, 0);
+    }
     if (list_op == .replace_unsafe) {
         if (dynamic_target) {
             try self.emitProcLocal(self.localDyn(dst).?.desc);

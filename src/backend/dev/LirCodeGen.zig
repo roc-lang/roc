@@ -18928,15 +18928,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 "LIR/codegen invariant violated: low-level {s} has no element-descriptor form",
                 .{@tagName(assign.op)},
             );
-            if (list_op == .map_can_reuse and !extra.interchangeable.get(self.layout_store.targetUsize())) {
-                // The in-place branch is statically dead on this width.
-                const slot = self.codegen.allocStackSlot(8);
-                const reg = try self.allocTempGeneral();
-                try self.emitLoadImm(widths.scalar_width, reg, 0);
-                try self.emitStore(widths.scalar_width, frame_ptr, slot, reg);
-                self.codegen.freeGeneral(reg);
-                return self.bindAssignedLocal(dst_local, self.stackLocationForLayout(self.localLayout(dst_local), slot));
-            }
             if (list_op == .get_unsafe or list_op == .map_extract_unsafe) {
                 return self.emitDynListGetUnsafe(dst_local, elem_desc, GuardedList.at(all_args, 0), GuardedList.at(all_args, 1));
             }
@@ -19012,6 +19003,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             };
             try self.emitTargetAddress(dst, reg);
             try self.emitStore(widths.word_width, frame_ptr, req + runtimeFieldOffset(Request, .out), reg);
+            if (list_op == .map_can_reuse) {
+                try self.emitLoad(widths.word_width, reg, frame_ptr, self.localSlot(GuardedList.at(all_args, 1)));
+                try self.emitStore(widths.word_width, frame_ptr, req + runtimeFieldOffset(Request, .ret_desc), reg);
+            }
             if (list_op == .replace_unsafe) {
                 if (dynamic_target) {
                     try self.emitLoad(widths.word_width, reg, frame_ptr, self.localSlot(self.localDyn(dst_local).?.desc));
