@@ -34848,6 +34848,14 @@ exactly, and reserves a thread stack guarantee for the handler to run in;
 every other exception continues to the next handler. The FreeBSD and NetBSD
 runtimes install no handlers.
 
+A compiler built with `-Daudit-allocator` gives the macOS runtime the auditing
+allocator in `src/default_platform/audit_allocator.zig` in place of `malloc`.
+Every allocation ends against an inaccessible page inside one reserved range
+of addresses, and no address is handed out twice, so an access after an
+allocation's release faults, and so does one past its end once it reaches
+that page. The runtime's fault handler never takes a fault in that range for
+a stack overflow, whatever its distance from the stack pointer.
+
 A native object the LLVM backend builds needs nothing from its platform but
 the `roc_*` symbols. LLVM's code generator lowers some operations to calls
 after optimization: block copies and fills to `memcpy`, `memmove` and

@@ -377,6 +377,14 @@ const jobs = [_]Job{
     // limit; this catches growth before the website's nightly bump does.
     .{ .name = "run-check-echo-wasm-size", .placement = .primary_host },
     .{ .name = "run-test-eval-host-effects", .kind = .harness },
+    .{
+        .name = "run-test-audit-allocator",
+        .skip_reason = if (builtin.os.tag == .macos) null else "the auditing allocator is part of the macOS default platform runtime\n",
+    },
+    .{
+        .name = "run-test-heap-safety-differential",
+        .skip_reason = if (builtin.os.tag == .windows) "the runner has not been run under Git Bash\n" else null,
+    },
     .{ .name = "run-test-playground", .kind = .harness },
     .{ .name = "run-test-cli", .kind = .harness },
     .{ .name = "run-test-cli-platforms-boxy", .kind = .harness },
