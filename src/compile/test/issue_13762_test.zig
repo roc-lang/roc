@@ -9,12 +9,17 @@ const roc_target = @import("roc_target");
 const compile_build = @import("../compile_build.zig");
 const BuildEnv = compile_build.BuildEnv;
 
+const CheckModuleError = compile_build.InitError ||
+    compile_build.BuildRootError ||
+    std.Io.Dir.WriteFileError ||
+    std.Io.Dir.RealPathFileAllocError;
+
 const ReportCounts = struct {
     duplicate_field: usize = 0,
     name_not_in_scope: usize = 0,
 };
 
-fn checkModuleReports(source: []const u8) !ReportCounts {
+fn checkModuleReports(source: []const u8) CheckModuleError!ReportCounts {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp_dir = std.testing.tmpDir(.{});
