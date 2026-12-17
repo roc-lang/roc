@@ -783,22 +783,6 @@ const StaticInitializerMachine = struct {
         return value;
     }
 
-    /// The value of stored image `image_id` at `value_layout`, a box whose
-    /// payload is at the image's own layout: where a recursive type closes
-    /// its recursion, its layout holds the value behind a box, and the image
-    /// is of the value itself. The image is frozen into an allocation the
-    /// box points to. Null when the payload is at another layout.
-    fn freezeBoxedImage(self: *StaticInitializerMachine, store_: *const Checked.ConstStore, image_id: check.ConstStore.ConstImageId, value_layout: layout.Idx) MaterializationError!?*SymbolicValue {
-        if (self.layoutValue(value_layout).tag != .box) return null;
-        const abi = self.layouts().builtinBoxAbi(value_layout);
-        const payload_layout = abi.elem_layout_idx orelse return null;
-        if (!try self.canFreezeBlock(store_.image(image_id), payload_layout)) return null;
-        const payload = try self.freezeImage(store_, image_id, payload_layout);
-        const allocation = try self.addAllocation(payload_layout, abi.elem_size, abi.elem_alignment, abi.contains_refcounted, null);
-        try self.copyInto(allocation.payload, 0, payload, abi.elem_size);
-        return try self.pointerValue(value_layout, allocation.id, 0);
-    }
-
     /// Whether this program's layout `value_layout` is the layout whose
     /// content digest is `digest`.
     fn sameLayout(self: *StaticInitializerMachine, value_layout: layout.Idx, digest: [32]u8) Allocator.Error!bool {
@@ -1219,8 +1203,6 @@ const StaticInitializerMachine = struct {
             if (value_layout.tag == .zst) return;
             const value = if (try self.canFreezeBlock(store_.image(image), write.request.layout_idx))
                 try self.freezeImage(store_, image, write.request.layout_idx)
-            else if (try self.freezeBoxedImage(store_, image, write.request.layout_idx)) |boxed|
-                boxed
             else
                 try self.reencodeImage(module, store_, image, write.request.plan, write.request.layout_idx);
             return try self.copyInto(write.dest, write.offset, value, self.layouts().layoutSize(value_layout));
