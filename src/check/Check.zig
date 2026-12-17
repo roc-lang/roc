@@ -9928,13 +9928,14 @@ fn unifyNominalConstructorBacking(
 /// Runs at binding roots: top-level defs (`CIR.Def.Idx`), local bindings
 /// (`CIR.Pattern.Idx`), and standalone checked expressions (`CIR.Expr.Idx`,
 /// REPL roots), once the settled walk has found a cycle. Returns whether the
-/// root's type was rejected (and set to `.err`); every variable a rejected
-/// root's type reaches is added to `reported`.
+/// root's type was rejected; every variable a rejected root's type reaches is
+/// added to `reported`, and each variable it sets to `.err` to `rejected`.
 fn checkForInfiniteType(
     self: *Self,
     comptime Idx: anytype,
     idx: Idx,
     reported: *collections.DenseMap(Var, void),
+    rejected: *std.ArrayListUnmanaged(Var),
 ) std.mem.Allocator.Error!bool {
     const trace = tracy.trace(@src());
     defer trace.end();
@@ -9967,7 +9968,13 @@ fn checkForInfiniteType(
         .infinite => .{ .infinite_recursion = data },
     });
     try occurs.collectReachable(self.types, &self.occurs_scratch, var_, reported);
+    // The cycle itself becomes `.err` too, as in `rejectSettledInfiniteTypes`,
+    // so no checked type holds it: a use's instantiated copy of the rejected
+    // type and every other type that reaches the cycle reaches the error.
+    try self.types.setVarContent(err_var, .err);
     try self.types.setVarContent(var_, .err);
+    try rejected.append(self.gpa, err_var);
+    try rejected.append(self.gpa, var_);
     return true;
 }
 
@@ -11038,14 +11045,15 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
 
     var reported = collections.DenseMap(Var, void).init(self.gpa);
     defer reported.deinit();
-    if (repl_root) |expr_idx| _ = try self.checkForInfiniteType(CIR.Expr.Idx, expr_idx, &reported);
-    var rejected_defs = collections.DenseMap(CIR.Def.Idx, void).init(self.gpa);
-    defer rejected_defs.deinit();
-    try self.checkBindingRootsForInfiniteTypes(&reported, &rejected_defs);
-    try self.retireDispatchesOfRejectedDefs(&rejected_defs, env);
-
     var rejected: std.ArrayListUnmanaged(Var) = .empty;
     defer rejected.deinit(self.gpa);
+    if (repl_root) |expr_idx| _ = try self.checkForInfiniteType(CIR.Expr.Idx, expr_idx, &reported, &rejected);
+    var rejected_defs = collections.DenseMap(CIR.Def.Idx, void).init(self.gpa);
+    defer rejected_defs.deinit();
+    try self.checkBindingRootsForInfiniteTypes(&reported, &rejected_defs, &rejected);
+    try self.retireDispatchesOfRejectedDefs(&rejected_defs, env);
+
+    const rooted_count = rejected.items.len;
     for (cycles) |cycle| {
         if (reported.contains(self.types.resolveVar(cycle.head).var_)) continue;
         // A row the settled walk rejected may have broken the cycle.
@@ -11067,9 +11075,10 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
         try occurs.collectReachable(self.types, &self.occurs_scratch, cycle.head, &reported);
         try rejected.append(self.gpa, err_var);
     }
-    for (rejected.items) |var_| {
+    for (rejected.items[rooted_count..]) |var_| {
         try self.types.setVarContent(var_, .err);
     }
+    try self.retireNodesReachingRejectedTypes(rejected.items);
 }
 
 /// One type variable flowing into another through a recorded scheme use
@@ -11426,6 +11435,7 @@ fn checkBindingRootsForInfiniteTypes(
     self: *Self,
     reported: *collections.DenseMap(Var, void),
     rejected_defs: *collections.DenseMap(CIR.Def.Idx, void),
+    rejected: *std.ArrayListUnmanaged(Var),
 ) std.mem.Allocator.Error!void {
     const trace = tracy.trace(@src());
     defer trace.end();
@@ -11439,7 +11449,7 @@ fn checkBindingRootsForInfiniteTypes(
     // root's binders carry parts of it, so the statement and every use of its
     // binders become runtime errors, as for a rejected pattern/RHS relation.
     for (self.local_binding_roots.items) |root| {
-        if (!try self.checkForInfiniteType(CIR.Pattern.Idx, root.pattern, reported)) continue;
+        if (!try self.checkForInfiniteType(CIR.Pattern.Idx, root.pattern, reported, rejected)) continue;
         const initialized = root.initialized orelse continue;
         try self.erroneous_value_exprs.put(self.gpa, initialized.expr, {});
         try self.erroneous_statements.put(self.gpa, initialized.statement, .some(initialized.expr));
@@ -11447,10 +11457,188 @@ fn checkBindingRootsForInfiniteTypes(
     }
     for (0..self.cir.all_defs.span.len) |def_offset| {
         const def_idx = self.cir.store.defAt(self.cir.all_defs, def_offset);
-        if (try self.checkForInfiniteType(CIR.Def.Idx, def_idx, reported)) {
+        if (try self.checkForInfiniteType(CIR.Def.Idx, def_idx, reported, rejected)) {
             try rejected_defs.put(def_idx, {});
         }
     }
+}
+
+/// Retire every node whose type reaches a type the infinite-type check set to
+/// `.err` (`rejected`), so no lowered node holds the error (design.md "Every
+/// Rejection Is Explicit Recovery"). Rejecting a binding root retires its own
+/// initializer and binders, but the rejected types are solved classes that
+/// other expressions share: a sibling `match` branch joined with a branch that
+/// reads the rejected binding, or a scrutinee whose items a branch pattern
+/// binds and a branch applies to itself (`match [] { [p, ..] => p(p), ... }`).
+/// Each such expression becomes a runtime error that evaluates its operands up
+/// to the first erroneous one, each binding or loop whose pattern reaches the
+/// error binds nothing, and a `match` with such a branch pattern is retired,
+/// since its scrutinee reaches the error too. A top-level definition whose own
+/// type reaches it was rejected as a root, or holds only runtime errors.
+///
+/// Only a module with an infinite type runs this, so it may visit the whole
+/// type store: it inverts the store's type edges once and marks every variable
+/// that reaches a rejected one, then reads each node's mark.
+fn retireNodesReachingRejectedTypes(self: *Self, rejected: []const Var) std.mem.Allocator.Error!void {
+    if (rejected.len == 0) return;
+    const trace = tracy.trace(@src());
+    defer trace.end();
+
+    const var_count = self.types.len();
+    // Every edge from a variable's type to a variable it contains, as the
+    // error walk (`varContainsError`) follows them, keyed by the contained
+    // variable's root.
+    const Edge = struct {
+        child: u32,
+        parent: u32,
+
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            return a.child < b.child;
+        }
+    };
+    var edges: std.ArrayListUnmanaged(Edge) = .empty;
+    defer edges.deinit(self.gpa);
+    var children: std.ArrayListUnmanaged(Var) = .empty;
+    defer children.deinit(self.gpa);
+    for (0..var_count) |slot| {
+        const var_: Var = @fromBackingInt(@intCast(slot));
+        const resolved = self.types.resolveVar(var_);
+        if (resolved.var_ != var_) continue;
+        children.clearRetainingCapacity();
+        switch (resolved.desc.content) {
+            .err, .flex, .rigid, .field_presence => continue,
+            .alias => |alias| {
+                try children.append(self.gpa, self.types.getAliasBackingVar(alias));
+                try children.appendSlice(self.gpa, self.types.sliceAliasArgs(alias));
+            },
+            .structure => |flat_type| switch (flat_type) {
+                .tuple => |tuple| try children.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
+                .nominal_type => |nominal| try children.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
+                .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                    try children.appendSlice(self.gpa, self.types.sliceVars(func.args));
+                    try children.append(self.gpa, func.ret);
+                },
+                .record => |record| {
+                    for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                        try children.append(self.gpa, presence.typeVar());
+                        if (presence.presenceVar()) |presence_var| try children.append(self.gpa, presence_var);
+                    }
+                    try children.append(self.gpa, record.ext);
+                },
+                .tag_union => |tag_union| {
+                    for (self.types.getTagsSlice(tag_union.tags).items(.args)) |tag_args| {
+                        try children.appendSlice(self.gpa, self.types.sliceVars(tag_args));
+                    }
+                    try children.append(self.gpa, tag_union.ext);
+                },
+                .empty_record, .empty_tag_union => continue,
+            },
+        }
+        for (children.items) |child| {
+            try edges.append(self.gpa, .{ .child = @backingInt(self.types.resolveVar(child).var_), .parent = @intCast(slot) });
+        }
+    }
+    std.sort.pdq(Edge, edges.items, {}, Edge.lessThan);
+    // `edge_starts[v]` is the first edge whose child is `v`.
+    const edge_starts = try self.gpa.alloc(u32, var_count + 1);
+    defer self.gpa.free(edge_starts);
+    {
+        var edge_index: u32 = 0;
+        for (edge_starts, 0..) |*start, slot| {
+            while (edge_index < edges.items.len and edges.items[edge_index].child < slot) edge_index += 1;
+            start.* = edge_index;
+        }
+    }
+
+    var reaches = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, var_count);
+    defer reaches.deinit(self.gpa);
+    var queue: std.ArrayListUnmanaged(u32) = .empty;
+    defer queue.deinit(self.gpa);
+    for (rejected) |var_| {
+        const root = @backingInt(self.types.resolveVar(var_).var_);
+        if (reaches.isSet(root)) continue;
+        reaches.set(root);
+        try queue.append(self.gpa, root);
+    }
+    var head: usize = 0;
+    while (head < queue.items.len) : (head += 1) {
+        const child = queue.items[head];
+        for (edges.items[edge_starts[child]..edge_starts[child + 1]]) |edge| {
+            if (reaches.isSet(edge.parent)) continue;
+            reaches.set(edge.parent);
+            try queue.append(self.gpa, edge.parent);
+        }
+    }
+
+    const Reach = struct {
+        fn of(check: *Self, set: *const std.DynamicBitSetUnmanaged, node: anytype) bool {
+            return set.isSet(@backingInt(check.types.resolveVar(ModuleEnv.varFrom(node)).var_));
+        }
+    };
+    var retired: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+    defer retired.deinit(self.gpa);
+    const tags = self.cir.store.nodes.field(.tag);
+    for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
+        if (isExprNodeTag(tag)) {
+            const expr_idx: CIR.Expr.Idx = @fromBackingInt(@intCast(node_slot));
+            const kind = self.cir.store.exprKind(expr_idx);
+            if (kind == .e_runtime_error) continue;
+            const owns_rejected_pattern = switch (kind) {
+                .e_match => blk: {
+                    const match = self.cir.store.exprView(expr_idx).e_match.decode();
+                    for (self.cir.store.sliceMatchBranches(match.branches)) |branch_idx| {
+                        const branch = self.cir.store.getMatchBranch(branch_idx);
+                        for (self.cir.store.sliceMatchBranchPatterns(branch.patterns)) |branch_pattern_idx| {
+                            if (Reach.of(self, &reaches, self.cir.store.getMatchBranchPattern(branch_pattern_idx).pattern)) break :blk true;
+                        }
+                    }
+                    break :blk false;
+                },
+                .e_for => Reach.of(self, &reaches, self.cir.store.exprView(expr_idx).e_for.decode().patt),
+                else => false,
+            };
+            if (owns_rejected_pattern or Reach.of(self, &reaches, expr_idx)) {
+                try retired.append(self.gpa, expr_idx);
+            }
+        } else if (isStatementNodeTag(tag)) {
+            const stmt_idx: CIR.Statement.Idx = @fromBackingInt(@intCast(node_slot));
+            const pattern, const value = switch (self.cir.store.statementKind(stmt_idx)) {
+                .s_decl => blk: {
+                    const decl = self.cir.store.statementView(stmt_idx).s_decl;
+                    break :blk .{ decl.get(.pattern), decl.get(.expr) };
+                },
+                inline .s_var, .s_reassign => |kind| blk: {
+                    const binding = @field(self.cir.store.statementView(stmt_idx), @tagName(kind));
+                    break :blk .{ binding.get(.pattern_idx), binding.get(.expr) };
+                },
+                .s_var_uninitialized => .{ self.cir.store.statementView(stmt_idx).s_var_uninitialized.get(.pattern_idx), null },
+                .s_for => .{ self.cir.store.statementView(stmt_idx).s_for.get(.patt), null },
+                .s_crash, .s_dbg, .s_expr, .s_expect, .s_while, .s_infinite_loop, .s_breakable_loop, .s_break, .s_return, .s_import, .s_alias_decl, .s_nominal_decl, .s_where_alias_decl, .s_type_anno, .s_type_var_alias, .s_runtime_error => continue,
+            };
+            if (!Reach.of(self, &reaches, pattern)) continue;
+            // A value that reaches the error too is retired with the
+            // statement, which still evaluates it up to where it crashes.
+            if (value) |value_expr| if (Reach.of(self, &reaches, value_expr)) {
+                const recorded = try self.erroneous_statements.getOrPut(self.gpa, stmt_idx);
+                if (!recorded.found_existing) recorded.value_ptr.* = .some(value_expr);
+            };
+            try self.rejectPatternFailureOwner(ModuleEnv.nodeIdxFrom(stmt_idx));
+        } else if (tag == .def) {
+            const def_idx: CIR.Def.Idx = @fromBackingInt(@intCast(node_slot));
+            const def = self.cir.store.getDef(def_idx);
+            // A definition named by one identifier is a binding root, rejected
+            // above when its own type reaches the error.
+            if (self.patternNodeTag(def.pattern) == .pattern_identifier) continue;
+            if (Reach.of(self, &reaches, def.pattern)) try self.rejectPatternFailureOwner(@fromBackingInt(@intCast(node_slot)));
+        }
+    }
+    // Every retired expression is an erroneous operand before any of them
+    // records the operands it still evaluates.
+    for (retired.items) |expr_idx| {
+        self.call_operand_type_error_exprs.items[nodeSlot(expr_idx)] = true;
+        try self.markErroneousValueExpr(expr_idx);
+    }
+    for (retired.items) |expr_idx| try self.recordRetiredOperandSequence(expr_idx);
 }
 
 /// Retire every static dispatch this module resolved to a definition the

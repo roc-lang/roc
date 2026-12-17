@@ -15705,7 +15705,10 @@ own types still does. A module without an infinite type pays only the walk it
 already makes for rows. When the walk closed a cycle, each binding root
 (the REPL expression, then local bindings, then definitions) is checked with
 the occurs check, which follows the same edges, and the tightest root whose
-type reaches a cycle reports it by name and becomes `.err`. A cycle no
+type reaches a cycle reports it by name and becomes `.err`, and so does the
+variable where the occurs check closed the cycle, so no checked type holds
+it: a use's instantiated copy of a rejected definition's type, which a
+retired expression may still carry, reaches the error instead of the cycle. A cycle no
 rejected root's type reaches, such as one in a lambda passed straight to a
 call, is reported at the output root whose walk found it, and one of the
 cycle's variables becomes `.err` after every report has its snapshot.
@@ -15715,6 +15718,22 @@ then; it is rejected now at the expression that owns it, with no report of
 its own (`Check.retireDispatchesOfRejectedDefs`), exactly as a dispatch to an
 imported definition whose type is an error is rejected at selection. A use by
 name is retired by the erroneous-use sweep the same way.
+
+Each type that becomes `.err` here is a solved class that other nodes can
+share, so rejecting the root alone is not explicit recovery for them (Every
+Rejection Is Explicit Recovery). In `match [] { [] => ["a"], [p, ..] => p(p) }`
+the cycle is `p`'s type, which is the scrutinee's item type, and in a
+`match` whose branches are `(6, "")` and `(v19, "")` a rejected `v19` shares
+its type with the `6`. Once every rejected type is `.err`, every node whose
+type reaches one of them is retired (`Check.retireNodesReachingRejectedTypes`):
+an expression becomes a runtime error that evaluates its operands up to the
+first erroneous one, a binding or loop whose pattern reaches the error binds
+nothing, and a `match` with such a branch pattern is retired, since its
+scrutinee reaches the error too. A top-level definition named by one
+identifier is itself a binding root, so its type reaches the error only when
+it was rejected above or when its right-hand side is retired here. Only a
+module with an infinite type pays for this: it inverts the type store's
+edges once and marks every variable that reaches a rejected one.
 
 Normalization needs no metadata on type variables and adds no work where no
 label repeats: detection rides on the unifier's gather, the key writer's row
