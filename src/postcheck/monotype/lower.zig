@@ -53470,7 +53470,7 @@ const BodyContext = struct {
                 self.instantiation.deinit();
                 self.instantiation = previous_instantiation;
             }
-            return try self.lowerExprAtTypeCell(ExprSite.read(default_expr), field_cell);
+            return try self.lowerDefaultExprAtCell(default_expr, field_cell);
         }
         const declaring_view = self.builder.moduleForIdentityHash(origin_hash) orelse
             Common.invariant("defaulted field's declaring module was not present in the lowering input");
@@ -53504,7 +53504,27 @@ const BodyContext = struct {
             self.in_default_expr = previous_in_default_expr;
             self.restoreBinderEnvironment(saved_binders);
         }
-        return try self.lowerExprAtTypeCell(ExprSite.read(default_expr), field_cell);
+        return try self.lowerDefaultExprAtCell(default_expr, field_cell);
+    }
+
+    /// Lower a default expression, under the fresh instantiation context its
+    /// materialization entered, at the field it fills. The default's checked
+    /// type is related to the field first: its type variables are the
+    /// default's own copies of the declaration's parameters, and the field
+    /// fixes them for this materialization exactly as a request fixes a
+    /// template's, before any call inside the default is requested.
+    fn lowerDefaultExprAtCell(
+        self: *BodyContext,
+        default_expr: CIR.Expr.Idx,
+        field_cell: DraftTypeCell,
+    ) Allocator.Error!DraftExprId {
+        const site = ExprSite.read(default_expr);
+        try relateRequestComponent(
+            self.graph,
+            try field_cell.toGraphNode(self.graph),
+            try self.instNode(checkedExpr(self.view, site).ty),
+        );
+        return try self.lowerExprAtTypeCell(site, field_cell);
     }
 
     /// A default expression is a root outside every procedure template, with
