@@ -614,14 +614,14 @@ pub const Writer = struct {
     /// of the part itself, at the layout its type alone decides (design.md
     /// "Stored Images").
     fn recursionPayload(self: *Writer, plan: LirProgram.ConstPlanId, layout_idx: layout.Idx, value: Value) struct { layout_idx: layout.Idx, value: Value } {
+        const boxed = self.program.layouts.getLayout(layout_idx);
+        if (boxed.tag != .box) return .{ .layout_idx = layout_idx, .value = value };
         var structural = plan;
         while (true) switch (self.constPlan(structural).*) {
             .named => |named| structural = named.backing,
             .box => return .{ .layout_idx = layout_idx, .value = value },
             .pending, .layout_only, .zst, .scalar, .str, .list, .tuple, .record, .tag_union, .fn_value, .erased_fn, .boxy_fn => break,
         };
-        const boxed = self.program.layouts.getLayout(layout_idx);
-        if (boxed.tag != .box) return .{ .layout_idx = layout_idx, .value = value };
         const payload = self.readBoxDataPointer(value) orelse writerInvariant("a recursive type's box held a null payload pointer");
         return .{ .layout_idx = boxed.getIdx(), .value = .{ .ptr = payload } };
     }
