@@ -7299,7 +7299,7 @@ pub const MonoLlvmCodeGen = struct {
             .crash_on_overflow, .overflows => {
                 const overflow_result = try self.emitIntegerOverflowBinary(entry.operation, lhs, rhs, operand_layout);
                 if (entry.mode == .crash_on_overflow) {
-                    try self.emitCrashIf(overflow_result.overflowed, checkedOverflowMessage(entry.op));
+                    try self.emitCrashIf(overflow_result.overflowed, checkedOverflowMessage(entry.op, operand_layout));
                     try self.storeLocalScalar(target, operand_layout, overflow_result.value);
                 } else {
                     try self.storeLocalBool(target, overflow_result.overflowed);
@@ -7390,7 +7390,7 @@ pub const MonoLlvmCodeGen = struct {
             const rhs_is_neg_one = wip.icmp(.eq, rhs, neg_one, "") catch return error.OutOfMemory;
             const min_div_neg_one = wip.bin(.@"and", lhs_is_lowest, rhs_is_neg_one, "") catch return error.OutOfMemory;
             if (plain_op == .num_div_by or plain_op == .num_div_trunc_by) {
-                try self.emitCrashIf(min_div_neg_one, checkedOverflowMessage(checked_op));
+                try self.emitCrashIf(min_div_neg_one, checkedOverflowMessage(checked_op, target_layout));
             } else if (plain_op != .num_rem_by and plain_op != .num_mod_by) {
                 unreachable; // emitNumericBinary calls this only for div_by, div_trunc_by, rem_by, and mod_by
             }
@@ -7625,7 +7625,7 @@ pub const MonoLlvmCodeGen = struct {
                 ) catch return error.OutOfMemory;
                 const negated = wip.extractValue(overflow_result, &.{0}, "") catch return error.OutOfMemory;
                 const overflowed = wip.extractValue(overflow_result, &.{1}, "") catch return error.OutOfMemory;
-                try self.emitCrashIf(overflowed, checkedOverflowMessage(checked));
+                try self.emitCrashIf(overflowed, CheckedArithmetic.overflowMessageForLayout(checked, target_layout) orelse unreachable); // checked is num_negate_checked, which overflowMessageForLayout always names
                 break :blk negated;
             }
             break :blk wip.neg(value, "") catch return error.OutOfMemory;
@@ -8125,6 +8125,25 @@ pub const MonoLlvmCodeGen = struct {
                     try self.storeSimdLocal(target, try self.callIntrinsic("llvm.x86.sse2.pmadd.wd", try self.simdRawType(32, 4), &.{ vector_ty, vector_ty }, &.{ lhs, rhs }));
                     return;
                 }
+                // NEON has no single pair-dot instruction for i16 lanes:
+                // SMULL and SMULL2 widen-multiply each half into four i32
+                // lanes, and ADDP adds adjacent lanes across both halves.
+                if (self.isAarch64Simd()) {
+                    const lhs = try self.loadSimdLocal(GuardedList.at(args, 0));
+                    const rhs = try self.loadSimdLocal(GuardedList.at(args, 1));
+                    const half_ty = try self.simdRawType(16, 4);
+                    const wide_ty = try self.simdRawType(32, 4);
+                    const low = try self.callIntrinsic("llvm.aarch64.neon.smull.v4i32", wide_ty, &.{ half_ty, half_ty }, &.{
+                        try self.simdShuffleHalf(lhs, vector, false),
+                        try self.simdShuffleHalf(rhs, vector, false),
+                    });
+                    const high = try self.callIntrinsic("llvm.aarch64.neon.smull.v4i32", wide_ty, &.{ half_ty, half_ty }, &.{
+                        try self.simdShuffleHalf(lhs, vector, true),
+                        try self.simdShuffleHalf(rhs, vector, true),
+                    });
+                    try self.storeSimdLocal(target, try self.callIntrinsic("llvm.aarch64.neon.addp.v4i32", wide_ty, &.{ wide_ty, wide_ty }, &.{ low, high }));
+                    return;
+                }
                 const lhs = try self.simdExtendVector(try self.loadSimdLocal(GuardedList.at(args, 0)), 32, 8, true);
                 const rhs = try self.simdExtendVector(try self.loadSimdLocal(GuardedList.at(args, 1)), 32, 8, true);
                 const products = wip.bin(.mul, lhs, rhs, "") catch return error.OutOfMemory;
@@ -8139,17 +8158,16 @@ pub const MonoLlvmCodeGen = struct {
                     try self.storeSimdLocal(target, try self.callIntrinsic("llvm.x86.ssse3.pmadd.ub.sw.128", try self.simdRawType(16, 8), &.{ vector_ty, vector_ty }, &.{ lhs, rhs }));
                     return;
                 }
-                // A u8*i8 product fits in i16, but the sum of two products
-                // does not. Accumulate in i32 lanes and saturate before
-                // narrowing, matching PMADDUBSW rather than wrapping early.
-                const lhs = try self.simdExtendVector(try self.loadSimdLocal(GuardedList.at(args, 0)), 32, 16, false);
-                const rhs = try self.simdExtendVector(try self.loadSimdLocal(GuardedList.at(args, 1)), 32, 16, true);
+                // Every u8*i8 product lies in [-32640, 32385], so it is exact
+                // in i16 lanes, and a saturating i16 add of the even and odd
+                // products equals the clamped exact sum PMADDUBSW computes.
+                const lhs = try self.simdExtendVector(try self.loadSimdLocal(GuardedList.at(args, 0)), 16, 16, false);
+                const rhs = try self.simdExtendVector(try self.loadSimdLocal(GuardedList.at(args, 1)), 16, 16, true);
                 const products = wip.bin(.mul, lhs, rhs, "") catch return error.OutOfMemory;
                 const even = try self.simdPairShuffle(products, 16, false);
                 const odd = try self.simdPairShuffle(products, 16, true);
-                const sums = wip.bin(.add, even, odd, "") catch return error.OutOfMemory;
-                const clamped = try self.simdClampVector(sums, 32, 8, -32768, 32767, true);
-                try self.storeSimdLocal(target, wip.cast(.trunc, clamped, try self.simdRawType(16, 8), "") catch return error.OutOfMemory);
+                const result_ty = try self.simdRawType(16, 8);
+                try self.storeSimdLocal(target, wip.callIntrinsic(.normal, .none, .@"sadd.sat", &.{result_ty}, &.{ even, odd }, "") catch return error.OutOfMemory);
             },
             .simd_sad => {
                 // PSADBW is SSE2, so it is available at every x86 CPU level.
@@ -16408,8 +16426,8 @@ fn isIntegerLayout(layout_idx: layout.Idx) bool {
         layout_idx == .u128 or layout_idx == .i128;
 }
 
-fn checkedOverflowMessage(op: lir.LowLevel) []const u8 {
-    return CheckedArithmetic.overflowMessage(op) orelse llvmInvariantFmt("checked op {t} has no overflow message", .{op});
+fn checkedOverflowMessage(op: lir.LowLevel, operand_layout: layout.Idx) []const u8 {
+    return CheckedArithmetic.overflowMessageForLayout(op, operand_layout) orelse llvmInvariantFmt("checked op {t} has no overflow message for layout {d}", .{ op, @backingInt(operand_layout) });
 }
 
 fn checkedZeroDenominatorMessage(op: lir.LowLevel, layout_idx: layout.Idx) []const u8 {
