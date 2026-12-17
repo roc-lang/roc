@@ -446,15 +446,17 @@ test "a parameter read only by its own recursive call is unread" {
     const passed_along = try program.local();
     const kept = try program.local();
     const inner = try program.local();
+    // The procedure about to be added calls itself.
+    const recursive_id: LirProcSpecId = @fromBackingInt(@intCast(store.procSpecCount()));
     const recursive_ret = try store.addCFStmt(.{ .ret = .{ .value = kept } }, .test_fixture);
     const recursive_call = try store.addCFStmt(.{ .assign_call = .{
         .target = inner,
-        .proc = @fromBackingInt(0),
+        .proc = recursive_id,
         .args = try store.addLocalSpan(&.{ passed_along, kept }),
         .next = recursive_ret,
     } }, .test_fixture);
     const recursive = try program.proc(&.{ passed_along, kept }, recursive_call);
-    try std.testing.expectEqual(@as(u32, 0), @backingInt(recursive));
+    try std.testing.expectEqual(recursive_id, recursive);
 
     const x = try program.local();
     const result = try program.local();
