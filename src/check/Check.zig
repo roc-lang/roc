@@ -21652,7 +21652,27 @@ fn reportPolymorphicTopLevelValues(self: *Self) std.mem.Allocator.Error!void {
         if (self.isBindingSchemeVar(pattern_var)) {
             try self.markErroneousValuePattern(def.pattern);
             try self.markErroneous(def_var);
+        } else if (self.cir.store.patternKind(def.pattern) != .assign) {
+            try self.retirePolymorphicDestructureBinders(def.pattern);
         }
+    }
+}
+
+/// Retire each name a reported top-level destructure binds whose own type
+/// still reaches a requirement-carrying variable. A destructured name never
+/// generalizes, so its uses record no instantiation and carry no evidence,
+/// while its compile-time root's scheme is the name's own type, which still
+/// quantifies that requirement: no use can supply the evidence the root's
+/// entry takes (Every Rejection Is Explicit Recovery). The retired name's
+/// extraction root is pruned and every use of it becomes a runtime error. A
+/// name whose own type is concrete keeps its value.
+fn retirePolymorphicDestructureBinders(self: *Self, pattern: CIR.Pattern.Idx) std.mem.Allocator.Error!void {
+    var bindings = std.ArrayList(PatternBinding).empty;
+    defer bindings.deinit(self.gpa);
+    try self.collectPatternBindings(pattern, &bindings);
+    for (bindings.items) |binding| {
+        if (!try self.varHasUnresolvedStaticDispatchConstraintsAlone(ModuleEnv.varFrom(binding.pattern_idx))) continue;
+        try self.markErroneousValuePattern(binding.pattern_idx);
     }
 }
 

@@ -649,3 +649,29 @@ test "value binding generalization: a recursion at a growing type that reads a p
     defer test_env.deinit();
     try test_env.assertOneTypeError("Polymorphic Recursion");
 }
+
+// A destructure that canonicalization does not split into one def per name
+// (here `_` keeps the tuple whole) is a weak value: its names never
+// generalize, so a requirement a use gives one of them is reported as a
+// Polymorphic Value (design.md "Value Bindings Generalize By Expression").
+// A destructured name with a concrete type is not reported.
+
+test "value binding generalization: a destructured name a use gives a requirement is a polymorphic value" {
+    var test_env = try TestEnv.init("Test",
+        \\(a, n, _) = ([], "x", {})
+        \\
+        \\b = a == a
+        \\c = Str.concat(n, "y")
+    );
+    defer test_env.deinit();
+    try test_env.assertOneTypeError("Polymorphic Value");
+}
+
+test "value binding generalization: destructured names used at one type are accepted" {
+    try expectAccepted(
+        \\(a, n, _) = ([], "x", {})
+        \\
+        \\b = List.append(a, 1.U8) == [1]
+        \\c = Str.concat(n, "y")
+    );
+}

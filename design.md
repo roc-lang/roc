@@ -7120,7 +7120,16 @@ constrains a variable it introduces (`f : {..a} where [a.g : a -> Str]` /
 constrained variable. Such a reported binding is retired (Every Rejection Is
 Explicit Recovery): its name is erroneous, so every use is a runtime error,
 and its own solved class is erroneous, so its compile-time root's type holds
-no quantified requirement. A variable without a requirement is never weak at the top level: the
+no quantified requirement. A reported destructure (one canonicalization did
+not split into a def per name, such as `(a, _) = ([], {})`) is weak, yet each
+name it binds has a compile-time root whose scheme is that name's own type,
+while no use of the name records an instantiation to supply that scheme's
+evidence. Every name of a reported destructure whose own type still reaches
+a requirement is therefore retired the same way, by name only
+(`Check.retirePolymorphicDestructureBinders`): its extraction root is pruned
+and every use of it is a runtime error. Its solved class stays shared with
+its uses, and a name of the destructure whose type is concrete keeps its
+value. A variable without a requirement is never weak at the top level: the
 constant quantifies it, and each use instantiates it (`expect empty == []`
 compares the `expect`'s own instance, whose item type nothing else fixes, so
 it is decided; Decided Variables).
