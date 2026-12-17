@@ -26101,6 +26101,54 @@ groups, generalized groups, instantiated references, distinct instances (sum
 and maximum), and the functions and expressions further instances lower
 against the program's expressions.
 
+### First-Order Functions
+
+Most functions of a program never touch a function value: no function type
+occurs in their arguments, capture slots or result, or in the type of any
+expression of their bodies, and no `fn_ref` anywhere names them. Solving
+such a function's body cannot change any type. Every type it relates is
+callable-free, and a callable-free type whose tag rows no row join can
+change is one shared clone wherever it occurs (Row Joins), so each relation
+in the body unites a class with itself. Its group's scheme would be empty,
+since nothing in its function types reaches a callable slot a reference could
+see: a direct call does not read the callee's callable slot, and no function
+value names it. Lambda Solved therefore leaves such a group's bodies unsolved
+and does not generalize it. It still registers the functions' types and
+claims them for the group, and references to them relate those registered
+types directly. Finalization gives every expression and pattern of an
+unsolved body the shared clone of its Monotype, exactly as it types an
+expression no body reaches (Lambda Solving), which is the type solving
+would have given it. Instance discovery and LIR lowering read those types
+like any other; they have no second typing path.
+
+Which functions are first-order is computed in the walk over the bodies that
+already finds the binding groups (`Lifted.Program.bindingGroupsClassified`),
+from Lambda Solved's per-Monotype bits for "contains a function type" and
+"contains a tag row" (`ReachabilityMasks`), computed once per solve
+invocation. The walk keeps two bits per function in `BindingGroups`:
+`first_order`, and `row_free` for a first-order function none of whose types
+holds a tag row.
+
+A tag row does not disqualify a function, but a row a join can change does.
+The row-joined Monotypes are found from the join edges before any body is
+solved (Row Joins), so the solve leaves unsolved every first-order group none
+of whose types is row-joined. Joins mark every Monotype containing a joined
+one, so the types of the body's expressions and the function's signature are
+all it reads: the walk records each first-order function's distinct
+row-bearing types (`BindingGroups.rowTypes`), and a row-free function needs
+no check at all.
+
+Debug builds check, for every first-order function, that each local it
+binds or reads holds no function type (`Lifted.Program.FirstOrderLocals`).
+A local may hold a tag row, even in a row-free function: a local that an
+expression or pattern relates holds a part of a type the walk recorded, and
+a join marks every type containing a joined one; a local nothing relates,
+such as an uninitialized `var` whose only reassignment is erroneous, keeps
+the type it is given before any body is solved, whether or not its body is
+solved. The developer-only
+`ROC_LAMBDA_SOLVE_STATS` diagnostic counts the unsolved groups
+(`bypassed_groups`).
+
 ### Erased Callable Requirements
 
 In `.lss`, `erased` callable requirements are explicit data entering Lambda
