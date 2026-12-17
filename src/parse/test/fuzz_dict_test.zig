@@ -159,13 +159,16 @@ test "fuzz dictionary spells every keyword" {
     var entries = try readEntries(gpa);
     defer freeEntries(gpa, &entries);
 
-    for (Token.keywords.keys()) |keyword| {
-        const found = for (entries.items) |entry| {
-            if (std.mem.eql(u8, entry, keyword)) break true;
-        } else false;
-        if (!found) {
-            std.debug.print("roc.dict has no entry for the keyword \"{s}\"\n", .{keyword});
-            return error.MissingKeyword;
+    const keyword_tables = [_][]const []const u8{ Token.keywords.keys(), Token.header_keywords.keys() };
+    for (keyword_tables) |keywords| {
+        for (keywords) |keyword| {
+            const found = for (entries.items) |entry| {
+                if (std.mem.eql(u8, entry, keyword)) break true;
+            } else false;
+            if (!found) {
+                std.debug.print("roc.dict has no entry for the keyword \"{s}\"\n", .{keyword});
+                return error.MissingKeyword;
+            }
         }
     }
 }
