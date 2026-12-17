@@ -674,9 +674,11 @@ pub fn ReservedColumns(comptime T: type, comptime density: Density) type {
                 return @field(self.columns, field_names[0]).len;
             }
 
-            /// Every column holds the same number of rows. Called by
-            /// `validateSerializedRelocations` after each column's extent is
-            /// validated. Constant time.
+            /// Every column holds the same number of rows, as `serialize`
+            /// writes them. Called by `validateSerializedRelocations` after
+            /// each column's extent is validated, which only Debug builds
+            /// run over cache entries (`base.checks_cache_contents`), where a
+            /// failure is a compiler invariant. Constant time.
             pub fn validateShape(self: *const Serialized) error{CorruptArtifact}!void {
                 const row_count = self.len();
                 inline for (field_names) |name| {
@@ -971,10 +973,11 @@ test "serialized lists reject inconsistent extents" {
 }
 
 // repro for https://github.com/roc-lang/roc/issues/13537
-// Cache validation walks serialized headers through
-// `validateSerializedRelocations`, which must reject columns whose row
-// counts disagree.
-test "cache validation rejects serialized columns whose row counts disagree" {
+// Debug builds check every cache entry they load through
+// `validateSerializedRelocations`, which must report columns whose row
+// counts disagree, so a writer that broke the columns' lockstep trips the
+// invariant on load.
+test "debug cache checks report serialized columns whose row counts disagree" {
     const serde_validation = @import("serde_validation.zig");
     const Columns = ReservedColumns(Row, .dense);
     var columns: Columns.Serialized = .{ .columns = .{

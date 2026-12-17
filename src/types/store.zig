@@ -4860,7 +4860,10 @@ pub const Store = struct {
         _padding: [6]u8 = @splat(0),
 
         /// Each slot has one union rank and each descriptor one root meta,
-        /// so those lists grow in lockstep. Constant time.
+        /// so those lists grow in lockstep. Checked by
+        /// `validateSerializedRelocations`, which only Debug builds run over
+        /// cache entries (`base.checks_cache_contents`), where a failure is a
+        /// compiler invariant. Constant time.
         pub fn validateShape(self: *const Serialized) error{CorruptArtifact}!void {
             if (self.union_ranks.len != self.slots.words.len) return error.CorruptArtifact;
             if (self.root_metas.len() != self.descs.backing.len()) return error.CorruptArtifact;
@@ -7185,7 +7188,7 @@ test "Store.Serialized roundtrip" {
     try std.testing.expectEqual(field_presence, writable_fields.items(.presence)[1].presenceVar());
 }
 
-test "Store.Serialized validation rejects lockstep lists of different lengths" {
+test "debug cache checks report a Store.Serialized whose lockstep lists differ in length" {
     const gpa = std.testing.allocator;
     const CompactWriter = collections.CompactWriter;
 
@@ -7205,14 +7208,17 @@ test "Store.Serialized validation rejects lockstep lists of different lengths" {
     const loaded: *Store.Serialized = @ptrCast(@alignCast(bytes.ptr));
     try collections.validateSerializedRelocations(Store.Serialized, loaded, bytes.len);
 
-    // A slot without a union rank. The shortened list still lies inside the buffer.
+    // A header a writer bug left with a slot without a union rank. The
+    // shortened list still lies inside the buffer, so only the shape check
+    // reports it.
     loaded.union_ranks.len -= 1;
     loaded.union_ranks.capacity -= 1;
     try std.testing.expectError(error.CorruptArtifact, collections.validateSerializedRelocations(Store.Serialized, loaded, bytes.len));
     loaded.union_ranks.len += 1;
     loaded.union_ranks.capacity += 1;
 
-    // A descriptor without a root meta, every root meta column shortened alike.
+    // A header a writer bug left with a descriptor without a root meta,
+    // every root meta column shortened alike.
     inline for (comptime std.meta.fieldNames(@TypeOf(loaded.root_metas.columns))) |name| {
         @field(loaded.root_metas.columns, name).len -= 1;
         @field(loaded.root_metas.columns, name).capacity -= 1;

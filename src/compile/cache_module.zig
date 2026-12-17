@@ -156,32 +156,6 @@ pub const CacheModule = struct {
         };
     }
 
-    /// Restore ModuleEnv from the cached data
-    /// `module_basename` is the source-visible final path segment, not the
-    /// logical import path. Both it and `source` must remain valid for the
-    /// lifetime of the restored ModuleEnv.
-    pub fn restore(self: *const CacheModule, allocator: Allocator, module_basename: []const u8, source: []const u8) (Allocator.Error || error{ BufferTooSmall, CorruptSerializedModuleEnv })!*ModuleEnv {
-        // The entire data section contains the serialized ModuleEnv
-        const serialized_data = self.data;
-
-        // The ModuleEnv.Serialized should be at the beginning of the data
-        // Note: Check against Serialized size, not ModuleEnv size, since we're deserializing from Serialized format
-        if (serialized_data.len < @sizeOf(ModuleEnv.Serialized)) {
-            return error.BufferTooSmall;
-        }
-
-        // Get pointer to the serialized ModuleEnv
-        const deserialized_ptr = @as(*ModuleEnv.Serialized, @ptrCast(@alignCast(@constCast(serialized_data.ptr))));
-        deserialized_ptr.validate(serialized_data.len) catch return error.CorruptSerializedModuleEnv;
-
-        // The env is relocated in place, so its lists borrow this module's data.
-        const module_env_ptr = try allocator.create(ModuleEnv);
-        errdefer allocator.destroy(module_env_ptr);
-        module_env_ptr.* = try deserialized_ptr.deserializeInPlace(@intFromPtr(serialized_data.ptr), allocator, source, module_basename, .sealed);
-
-        return module_env_ptr;
-    }
-
     /// A loaded cache entry file, memory-mapped or read onto the heap, whose
     /// payload lies between the file's length prefix and length trailer.
     pub const CacheData = struct {
