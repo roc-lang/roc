@@ -3910,8 +3910,12 @@ Iteration maps the dictionary's entry iterator to its keys without materializing
 a key list. Folds traverse the entries directly. `from_iter` consumes the
 iterator's explicit length hint for initial capacity and inserts each yielded
 item, ignoring `Skip` steps. `reserve` takes an additional item count;
-`capacity` reports the hash table's growth threshold. `clear` preserves that
-capacity, while `release_excess_capacity` rebuilds for the live item count.
+`capacity` reports how many items the set holds before growing: the smaller of
+the entry list's room and the hash table's growth threshold, which rounds up to
+a power of two and so can exceed the room `with_capacity` or `reserve` gave the
+entries. `clear` keeps that capacity for a unique set; a shared one clears to an
+empty set with capacity 0 without allocating, as `List.clear` does.
+`release_excess_capacity` rebuilds for the live item count.
 
 ## Source Parsing Boundary
 
@@ -10408,6 +10412,16 @@ to reconstruct this category.
 Ordinary calls and method dispatches to the same intrinsic consume this exact
 identity through one Monotype lowering path. A call-site intrinsic never becomes
 an ordinary procedure specialization merely because static dispatch selected it.
+Only a use of the intrinsic as a function value
+(`.map(Encoding.FieldName.name)`, or the intrinsic passed to a helper that
+calls it) specializes its wrapper procedure. Monotype lowers that
+specialization's body through the same call-site body generator, over the
+specialization's parameters (`lowerCallsiteIntrinsicWrapperAtNode`); Boxy
+lowers the wrapper's worker through `Codec.lowerIntrinsic`. The
+specialization's request is the callable request, so the body defers exactly
+as a call's does, and a `ParseTagUnionSpec.parse` body generates its payload
+parsers under the codec contract the specialization inherits from the use that
+requested it.
 Direct-call result queries apply the intrinsic's declared result source to the
 same callable request used by call-site lowering. They do not draft the wrapper's
 placeholder body to obtain a result type.
@@ -12826,10 +12840,18 @@ this order.
 Analysis exhaustion is explicit. A bounded query returns `proven`,
 `disproven`, or `unknown_budget_exhausted`; only `proven` authorizes a rewrite.
 Hard generated-code limits may decline proven work, but they never change a
-rewrite-legality result. Exact function uses, source-return presence, and
-tail-self-call summaries are collected together as `ProgramProcedureUsage`;
-worker localization collects a fresh snapshot after each graph mutation instead
-of performing independent per-candidate body scans. A source-relative early
+rewrite-legality result. Exact function uses are kept in one program-wide
+inventory, `ProgramProcedureUsage`, counted once. Worker localization keeps it
+exact as it moves each worker's body into its caller: it removes the uses of
+the worker's body, adds the uses of the moved copy, and unreaches exactly the
+functions no root reaches any more. Localizing K workers therefore walks the
+bodies that move rather than the whole program K times. Only when a moved copy
+drops a reference the worker's body made does it also search the functions
+reachable from the dropped ones, stopping at seeds and at the caller, which
+stay reached. Debug builds check the
+kept inventory against a fresh count once localization finishes. A worker's
+tail-self-call summary is taken from its body when the worker is considered,
+after every earlier localization. A source-relative early
 `return` still prevents procedure-to-join localization until lifted returns
 carry explicit continuation targets.
 
@@ -24517,8 +24539,7 @@ closure or lambda. Each is a kind `checkedExprDivergence` never marks
 divergent, which a compile-time check beside the classification enforces.
 Its value is never used and its evaluation cannot be observed, so lowering
 requests no value, type, layout, callable, or specialization for it: a direct
-callee of a divergent call is not materialized as a procedure value (an
-intrinsic wrapper must only ever lower through a checked direct call), and a
+callee of a divergent call is not materialized as a procedure value, and a
 callee whose checked type holds the error type is never instantiated. A
 computed callee or an argument that can call, print, or crash still
 evaluates in source order. The walk stops at the first divergent operand: no
@@ -29336,7 +29357,11 @@ completed plans to rebuild statement chains:
   earliest point its precise lifetime permits on each path. Early placement
   is required, not optional: it bounds liveness growth from borrowing and
   returns refcounts to 1 before later mutation points, preserving in-place
-  mutation in the runtime uniqueness checks.
+  mutation in the runtime uniqueness checks. The stored field units of a
+  dismantlable container are placed the same way, field by field: a field
+  nothing observes any more is released there even while the container is
+  still read for other fields or its scalar bytes (field-death points, in
+  Field Takes From Dying Aggregates).
 - owned binding that is never used: dropped immediately after creation.
 - reassignable local write (`replace_existing`): the previous resource ends
   at the write (decremented unless moved), and the write starts a fresh
@@ -29461,10 +29486,13 @@ ordinary parameter the body never reads before rebinding it is dead where the
 body begins, like every other unit of the meet the body does not read, so it
 stays out of the keep-set and each arrival releases it at its jump, right after
 the value was produced; keeping it would hold the value until the body exits,
-across everything the body does first. A maybe-initialized parameter is always
+across everything the body does first. An ordinary parameter the body does
+read is, from there on, an owned binding like any other: it is released right
+after the last read of its liveness group on each path, not at the body's next
+split or exit. A maybe-initialized parameter is always
 placed, conditionally: its producer makes the overwrite of the cell the
 lifetime end of the previous payload, even on a solved-borrowed binding that
-no arrival owns. A parameter counts as
+no arrival owns, so it is the one parameter no read ends. A parameter counts as
 freshly owned in the body only when every arrival hands it a new unit: back
 edges are excluded from the general meet because they conform at emission by
 releasing down to the keep, but a parameter a back edge leaves alone re-enters
@@ -29882,7 +29910,7 @@ is needed. A nonempty
 capability retains every outcome row, including zero masks on consuming paths.
 
 The initial closed capability is deliberately exact and total. It applies only
-to a direct Roc procedure whose result is an RC-bearing tag union or
+to a direct Roc procedure whose result is a multi-variant RC-bearing tag union or
 descriptor-backed result storage, whose every normal return is reached with one
 statically known tag-constructor discriminant for the current binding of the
 returned local, and whose ownership-neutral
@@ -30275,7 +30303,8 @@ is owned when some branch moves `data` whole, and the branch that reads its
 fields still updates them in place.
 
 A tag union qualifies through a payload view. The union must be owned, bound
-exactly once by a value-producing statement, and not a join parameter, and
+once (an owned parameter never reassigned in the body, or a local bound once by
+a value-producing statement), and not a join parameter, and
 every occurrence of it must be a discriminant read, a borrowed pure alias, an
 operand-position whole use, or exactly one borrowed `tag_payload_struct` view
 that owns every refcounted byte of the union (the union's other variants carry
@@ -30804,18 +30833,53 @@ it. The certifier needs no rule for it: a retained aggregate that dismantles
 one unit while an intact surplus unit is consumed whole is a form it already
 certifies.
 
-Emission changes in exactly three places. A take emits no retain at its read or
+A field can also die while its container lives on with no whole use at all.
+`{ list, tag } = make(n)` binds `list` as a borrowed read of the record, and
+a read of `tag` placed after the last use of `list` (inlining places
+projections at their uses) keeps the record read; left to the record's
+ordinary release, the list stays allocated, and shared with anything that
+copied it, until that read. The same holds for `{ input, keep }` when `keep`
+is read after `input`'s last use. A field-death point is a point past which a
+refcounted field is observed on no path while the container is still
+observed, by another field, a whole use, or a scalar read under the spare mask
+bit: right after the container's definition, right after a straight-line
+statement that observes the dying field, or where a successor of a control
+split that observes it begins. A point after which nothing observes the
+container is its ordinary death and needs none. The observations are the same
+backward solution that demotes takes and masks whole-move sites: a point in a
+loop that does not re-run the container's definition observes itself again
+and releases nothing, the definition reached through a back edge starts a
+fresh value whose observations do not reach back past it, and a write of a
+join-parameter container ends the old value's observations, so no point is
+placed after such a write. Each point's mask names every field nothing
+observes from there on. Emission releases the masked fields the path still
+holds, after the point's statement or on its branch's entry, and removes them
+from the residual mask; the container stays present with its remaining fields
+or as a representation shell for its later reads. This is the
+earliest-placement rule applied to the stored units of a dismantlable
+container, which the per-edge residual state already tracks as independent
+resources: the RC statements are the ones the container's death would have
+emitted for those fields, moved to where each field's lifetime ends, and join
+normalization settles a field one path released and another did not exactly
+as it settles a take. Points are solved for struct containers that hold
+their unit in every emission and have no view holding slots; held views,
+tag-union payload views and projected containers keep their ordinary release.
+A container whose only plan is its field-death points still commits its
+field domain, so its eventual death dismantles whatever residual remains.
+
+Emission changes in exactly four places. A take emits no retain at its read or
 operand: the value's unit is the container's stored unit for that field,
 moved rather than duplicated. A use-point operand whose path no longer holds
 the field retains instead. A whole-move site that retains releases its masked
-fields right after the retain. The container's release becomes its dismantling: at the
+fields right after the retain. A field-death point releases its masked fields
+the path still holds. The container's release becomes its dismantling: at the
 point its whole-value `decref` would have been placed, emission instead reads
 each refcounted field that was not taken into a fresh temporary and releases
 that temporary, using the field layout's helper and the container's
 atomicity. Fields that were taken need nothing: their units continue in the
 take targets, which are ordinary owned locals, or in the consumers of the
-use-point operands. Liveness, death placement, and
-path balancing are untouched.
+use-point operands. Liveness, the container's own death placement, and path
+balancing are untouched.
 
 Like precise lifetimes, take solving is order-sensitive and therefore runs in
 the ARC stage against the solved modes rather than inside the mode fixpoint.
@@ -30925,6 +30989,8 @@ or source names:
 - a retained whole move at a committed whole-move site with mask `D` requires
   `R(a) = F(a)`, gives the receiver a retained unit of every field, dismantles
   `D` before the receiver runs, and leaves `R'(a) = F(a) - D`
+- releasing the fields `D` of a committed field-death point emits one field
+  read and release for every `f in D ∩ R(a)` and leaves `R'(a) = R(a) - D`
 - dismantling a residual `S` emits one field read and release for every
   `f in S`, then leaves `R'(a) = empty`
 - rebinding a name first settles its exact residual state; it cannot silently
@@ -31525,7 +31591,11 @@ their paths—in place keeps an allocation whose count was already 1, and
 the copy path returns a fresh one—and so do the ops that always allocate
 their outermost result, including the slicing ops whose inner items
 share (`result_shares_args` describes the inner sharing; uniqueness is a
-property of the outermost allocation alone). As with the other masks, an op
+property of the outermost allocation alone). A mutating op has no third
+path: arguments that ask for no change (a swap of one index with itself, a
+copy of a range onto itself, an append of nothing, a reverse of a single
+item) still take the in-place or copy path, so a shared input comes back as
+a copy rather than as itself. As with the other masks, an op
 without the mask contributes nothing and its results stay conservatively
 non-unique; the analysis never guesses from an op's name or shape.
 
