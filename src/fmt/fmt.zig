@@ -1975,6 +1975,12 @@ const Formatter = struct {
         expand: bool,
         phase: u8 = 0,
         indent: u32 = 0,
+        /// A multiline pipe inside the parentheses is laid out the way every
+        /// other parenthesized multiline pipe is: opened and closed on lines
+        /// of their own, with the pipe indented inside. A reparse reads the
+        /// parentheses a field access writes around its pipe receiver as the
+        /// pipe target's grouping, so both must agree.
+        expanded_pipe: bool = false,
         /// The pipe target's kept grouping. When it is `expr`, the
         /// parentheses written are its source parentheses and hold the
         /// comments inside them.
@@ -2163,21 +2169,25 @@ const Formatter = struct {
             // targets up front; the output state below catches nested terminal
             // strings without a recursive layout prepass.
             try fmt.push('(');
+            f.expanded_pipe = fmt.ast.store.getExpr(f.expr) == .arrow_call and
+                try fmt.nodeWillBeMultiline(AST.Expr.Idx, f.expr);
             const expr_start = fmt.nodeRegion(@backingInt(f.expr)).start;
             if (f.kept_group == f.expr and fmt.hasCommentBefore(expr_start)) {
                 fmt.curr_indent += 1;
                 _ = try fmt.flushCommentsBeforeWithSpacing(expr_start, .{ .after_block_open = true });
                 try fmt.ensureNewline();
                 try fmt.pushIndent();
-            } else if (f.expand) {
+            } else if (f.expand or f.expanded_pipe) {
                 fmt.curr_indent += 1;
                 try fmt.newlineIndent();
             }
-            return call(exprFrame(f.expr, .{ .behavior = .no_indent_on_access, .kept_pipe_target_group = f.kept_group }));
+            const behavior: ExprFormatBehavior = if (f.expanded_pipe) .normal else .no_indent_on_access;
+            return call(exprFrame(f.expr, .{ .behavior = behavior, .kept_pipe_target_group = f.kept_group }));
         }
         Formatter.discardRegion(result.region);
         const close_round = fmt.nodeRegion(@backingInt(f.expr)).end;
-        if (f.kept_group == f.expr and fmt.hasCommentBefore(close_round)) {
+        const close_has_comment = f.kept_group == f.expr and fmt.hasCommentBefore(close_round);
+        if (close_has_comment) {
             fmt.curr_indent = f.indent + 1;
             _ = try fmt.flushCommentsBeforeWithSpacing(close_round, .{ .before_block_close = true });
             fmt.curr_indent = f.indent;
@@ -2185,7 +2195,9 @@ const Formatter = struct {
             try fmt.pushIndent();
         }
         fmt.curr_indent = f.indent;
-        if (result.ends_with_multiline_string_line or fmt.has_multiline_string) {
+        if (f.expanded_pipe) {
+            if (!close_has_comment) try fmt.newlineIndent();
+        } else if (result.ends_with_multiline_string_line or fmt.has_multiline_string) {
             try fmt.newlineIndent();
         }
         try fmt.push(')');
@@ -7115,6 +7127,45 @@ test "multiline pipe result postfix preserves boundary comments" {
             "\t.first()\n",
         result,
     );
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13772
+// A pipe target grouping a multiline inner pipe with a newline-separated field
+// access must format to output that formatting again leaves unchanged.
+test "issue 13772: multiline inner pipe with field access in a pipe target is idempotent" {
+    const result = try moduleFmtsStable(std.testing.allocator, "t = 0 |> (0\n|> a\n.p).y()\n", false);
+    defer std.testing.allocator.free(result);
+}
+
+test "issue 13772: inner pipe with comment and field access in a pipe target is idempotent" {
+    const result = try moduleFmtsStable(std.testing.allocator, "t=0|>(0|>(M\n# c\n).p\n.q).y()\n", false);
+    defer std.testing.allocator.free(result);
+}
+
+test "multiline pipe grouped in a pipe target expands like other parenthesized pipes" {
+    const expected = "t = 0\n\t|> (\n\t\t0\n\t\t\t|> a\n\t).p.y()\n";
+    const inputs = [_][]const u8{
+        "t = 0 |> (0\n|> a\n.p).y()\n",
+        "t = 0 |> (0\n|> a).p.y()\n",
+        expected,
+    };
+    for (inputs) |input| {
+        const result = try moduleFmtsStable(std.testing.allocator, input, false);
+        defer std.testing.allocator.free(result);
+        try std.testing.expectEqualStrings(expected, result);
+    }
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "t = 0 |> (0\n|> a)", .expected = "t = 0\n\t|> (\n\t\t0\n\t\t\t|> a\n\t)\n" },
+        .{ .input = "t = 0 |> (0\n|> a)(1)", .expected = "t = 0\n\t|> (\n\t\t0\n\t\t\t|> a\n\t)(1)\n" },
+        .{ .input = "t = 0 |> (# c\n0\n|> a).p.y()", .expected = "t = 0\n\t|> ( # c\n\t\t0\n\t\t\t|> a\n\t).p.y()\n" },
+        .{ .input = "t = 0 |> (0\n|> a # c\n).p.y()", .expected = "t = 0\n\t|> (\n\t\t0\n\t\t\t|> a # c\n\t).p.y()\n" },
+        .{ .input = "t = 0 |> (0 |> a).p.y()", .expected = "t = 0 |> (0 |> a).p.y()\n" },
+    };
+    for (cases) |case| {
+        const result = try moduleFmtsStable(std.testing.allocator, case.input, false);
+        defer std.testing.allocator.free(result);
+        try std.testing.expectEqualStrings(case.expected, result);
+    }
 }
 
 test "integer field receiver separated by carriage return is idempotent" {
