@@ -2026,10 +2026,9 @@ const ParamObservations = struct {
         container: LIR.LocalId,
         stmt: LIR.CFStmtId,
     ) ?@FieldType(LIR.CFStmt, "assign_call") {
-        const call = switch (store.getCFStmtImmediate(stmt).*) {
-            .assign_call => |call| call,
-            else => return null,
-        };
+        const stmt_value = store.getCFStmtImmediate(stmt).*;
+        if (stmt_value != .assign_call) return null;
+        const call = stmt_value.assign_call;
         if (call.target == container or solution.isPinnedProc(call.proc)) return null;
         const callee_spec = store.getProcSpecImmediate(call.proc);
         if (callee_spec.arcBody() == null) return null;
@@ -4921,10 +4920,9 @@ pub fn compute(
                     const union_whole_uses: []const LIR.CFStmtId = if (union_root) |root_entry| root_entry.whole_uses.items else &.{};
                     for (candidate.whole_uses.items) |stmt| {
                         const bits: u64 = if (lent_full) |full| lent: {
-                            const call = switch (store.getCFStmtImmediate(stmt).*) {
-                                .assign_call => |call| call,
-                                else => break :lent ~@as(u64, 0),
-                            };
+                            const stmt_value = store.getCFStmtImmediate(stmt).*;
+                            if (stmt_value != .assign_call) break :lent ~@as(u64, 0);
+                            const call = stmt_value.assign_call;
                             if (component_of_proc[@backingInt(call.proc)] == component) break :lent ~@as(u64, 0);
                             // A position whose owned variant takes a field
                             // receives the container whole.

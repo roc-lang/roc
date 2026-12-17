@@ -386,7 +386,7 @@ const TestProgram = struct {
         try PruneProcParams.run(std.testing.allocator, &self.store, &entered, null);
     }
 
-    fn expectArgs(self: *TestProgram, span: LIR.LocalSpan, expected: []const LocalId) !void {
+    fn expectArgs(self: *TestProgram, span: LIR.LocalSpan, expected: []const LocalId) error{TestExpectedEqual}!void {
         const actual = self.store.getLocalSpan(span);
         try std.testing.expectEqual(expected.len, actual.len);
         for (expected, 0..) |expected_local, index| try std.testing.expectEqual(expected_local, GuardedList.at(actual, index));
