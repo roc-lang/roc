@@ -59268,9 +59268,12 @@ fn constrainInterpolationPartToStr(self: *Self, part: InterpolationPartMetadata,
     return false;
 }
 
-/// `failure_expr` is the use site that instantiated this constraint, when it
-/// came from a generalized definition. A rejected part then poisons that use,
-/// leaving the definition and the use's own result type intact.
+/// `failure_expr` is the failure expression of the queued entry carrying this
+/// constraint. A source interpolation's own constraint fails at that
+/// interpolation, whichever entry carries it: the unification that grounded
+/// its target, and the entry that queued it as a consequence, do not own its
+/// conversion (`sourceInterpolationOf`). A copy an instantiation made fails at
+/// that use, leaving the definition and the use's own result type intact.
 fn satisfyBuiltinStrInterpolation(
     self: *Self,
     dispatcher_var: Var,
@@ -59301,7 +59304,8 @@ fn satisfyBuiltinStrInterpolation(
 
     if (did_err) {
         try self.markStaticDispatchRejected(constraint);
-        try self.poisonConstraintFailureSource(dispatcher_var, constraint, failure_expr orelse self.instantiatedInterpolationOwner(constraint));
+        const owner = self.sourceInterpolationOf(constraint) orelse failure_expr orelse self.instantiatedInterpolationOwner(constraint);
+        try self.poisonConstraintFailureSource(dispatcher_var, constraint, owner);
         return true;
     }
     // `Str.from_interpolation`'s assembler receives `Iter(Str)`, so the
@@ -59328,6 +59332,18 @@ fn interpolationPartReportRegion(
         else
             self.getRegionAt(constraint.fn_var),
     };
+}
+
+/// The interpolation whose own `from_interpolation` constraint this is, or
+/// null for a copy an instantiation or import made. Copies keep the source's
+/// provenance but get fresh callable variables, so only the source constraint
+/// carries the callable stamped on its interpolation.
+fn sourceInterpolationOf(self: *const Self, constraint: StaticDispatchConstraint) ?CIR.Expr.Idx {
+    if (self.types.getInterpolationMetadata(constraint.interpolationIdx()).regions != .this_module) return null;
+    const expr_idx = constraintIntroExpr(constraint) orelse return null;
+    if (self.cir.store.exprKind(expr_idx) != .e_interpolation) return null;
+    const stamped_fn_var = self.cir.store.exprView(expr_idx).e_interpolation.get(.constraint_fn_var) orelse return null;
+    return if (stamped_fn_var == constraint.fn_var) expr_idx else null;
 }
 
 /// The use that instantiated this generalized interpolation copy, if it is
