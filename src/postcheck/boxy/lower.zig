@@ -4049,6 +4049,10 @@ pub const Program = struct {
             return try self.rootRestoreWorker(module_index, root, ty);
         if (payload == .pending and !argument.validate_only and self.evaluatesRoot(module_index, root))
             return try self.rootSlotThunkWorker(module_index, root, ty);
+        // A polymorphic constant's body runs only in its instance root's own
+        // evaluation (design.md "Polymorphic Constants"): a read restores the
+        // stored instance or reads the evaluating program's slot.
+        if (argument.site.kind == .constant_instance) invariant("a polymorphic constant's instance is read from a root this program neither stores nor evaluates");
         const wrapper = self.wrapper_by_root.get(.{ .module = module_index, .root = root }) orelse
             invariant("a literal argument root has no entry wrapper");
         return try self.methodEntryWorker(try self.templateRefWorker(wrapper));
@@ -4203,8 +4207,11 @@ pub const Program = struct {
     /// `ty` (design.md "Polymorphic Constants"), for a read whose instance
     /// no checked edge names: a frame deriving its literal arguments from
     /// its types, or a dictionary entry. Every root of one constant at one
-    /// type holds one value, so any of them serves. A sealed root is one of
-    /// them: its type's variables no use fixes take their one sealed type
+    /// type holds one value, so any of them whose value this program has
+    /// serves: a stored root, or one this program evaluates. A root of a
+    /// module whose evaluation comes after this program's (an app's root,
+    /// read by the platform's evaluation) has neither. A sealed root is one
+    /// of them: its type's variables no use fixes take their one sealed type
     /// here, as they do in the reading frame (design.md "Literal
     /// Arguments").
     pub fn constantInstance(self: *Program, site: checked.LiteralSite, ty: TypeId) Allocator.Error!?RootSlotKey {
@@ -4216,6 +4223,11 @@ pub const Program = struct {
                 for (view.view.compile_time_roots.roots.items()) |root| {
                     const argument = root.literal_argument orelse continue;
                     if (argument.site.kind != .constant_instance) continue;
+                    switch (root.payloadFor(.boxy)) {
+                        .const_node => {},
+                        .pending, .unevaluated => if (!self.evaluatesRoot(view.index, root.id)) continue,
+                        .fn_value, .discarded, .expect, .runtime => continue,
+                    }
                     const root_ty = try self.converter().convert(view.index, root.checked_type, .{ .module = view.index, .vars = &.{}, .bound = &.{} });
                     const entry = try instances.getOrPut(self.allocator, .{ .module = argument.site.module.bytes, .constant = argument.site.node, .ty = root_ty });
                     if (!entry.found_existing) entry.value_ptr.* = .{ .module = view.index, .root = root.id };

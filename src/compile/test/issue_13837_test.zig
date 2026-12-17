@@ -4,9 +4,9 @@
 //! constant `Items.empty` at the same closed type, and the platform module
 //! `Count` makes the platform's compile-time evaluation run before the app's.
 //! Whatever order the modules' keys sort in, the program checks cleanly and
-//! lowers through Monotype. The key order follows every module's bytes, so the
-//! test lowers the files as given and with each of 40 trailing comments
-//! appended to every file.
+//! lowers under both specialization strategies. The key order follows every
+//! module's bytes, so the test lowers the files as given and with each of 40
+//! trailing comments appended to every file.
 const std = @import("std");
 const harness = @import("lower_to_lir_harness.zig");
 
@@ -77,6 +77,7 @@ fn expectVariantLowers(suffix: []const u8) !void {
     defer gpa.free(app_path);
 
     try harness.expectAppPathLowersToMonotype(app_path);
+    try harness.expectAppPathLowersToLirWithOptions(app_path, .{ .specialization_strategy = .boxy });
 }
 
 test "issue 13837: a polymorphic constant read by the platform and the app lowers in every module key order" {
