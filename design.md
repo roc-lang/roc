@@ -16457,8 +16457,12 @@ copy stands for a fresh instance, so it carries none of the flags that record
 what happened to the source's own classes, such as a defaulting decision or a
 rejection. It does so only while the instance is still ground, since a ground
 type changes later only by being poisoned, so a ground instance is still the
-one the source settled to; an instance that is no longer ground, or that holds
-a row not closed directly, is never frozen and its source never replays. The
+one the source settled to; an instance that is no longer ground, that holds
+a row not closed directly, or whose graph has a cycle, is never frozen and its
+source never replays. The freeze walks nominal types through their arguments
+only, so a cycle it finds is an infinite or anonymously recursive type, which
+the settled infinite-type check rejects and poisons: it is not the type the
+source settles to. The
 source's scheme-use substitution is restated over the copy; its
 nested-requirement callables stay the source's own. The replay walks the
 frozen instance and the edge's callable together. Where the callable already
