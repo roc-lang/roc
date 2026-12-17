@@ -24657,12 +24657,16 @@ fn collectAnnotationTypeAnnos(
                     try pending.append(allocator, method.anno);
                 },
                 // A where alias reference's arguments are generated in place
-                // (`stepRigidAnnoGen`), so its node tree must be
-                // reset like any other. This matters when an argument's rigid
-                // var occurs nowhere else in the annotation: its node is the
-                // primary occurrence, and a stale rigid left behind here fails
-                // to re-unify on the body pass.
-                .w_alias => |alias| try pending.append(allocator, alias.alias),
+                // (`stepRigidAnnoGen`), and a rejected receiver is generated
+                // where it is written (`nextRejectedOwnerPart`), so their node
+                // trees must be reset like any other. This matters when a
+                // rigid var occurs nowhere else in the annotation: its node is
+                // the primary occurrence, and a stale rigid left behind here
+                // fails to re-unify on the body pass.
+                .w_alias => |alias| {
+                    try pending.append(allocator, alias.var_);
+                    try pending.append(allocator, alias.alias);
+                },
                 .w_malformed => {},
             }
         }
