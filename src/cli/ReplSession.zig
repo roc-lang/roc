@@ -1559,7 +1559,7 @@ fn renderAstDiagnostics(
 }
 
 fn renderFallbackParseDiagnostic(self: *ReplSession, source: []const u8, report_config: reporting.ReportingConfig) (Allocator.Error || error{WriteFailed})![]u8 {
-    var report = try reporting.Report.init(self.allocator, "Parse Error", "The REPL input could not be parsed.", .runtime_error);
+    var report = try reporting.Report.init(self.allocator, "Parse Error", "The REPL input could not be parsed.", .runtime_error, .source);
     defer report.deinit();
     if (source.len > 0) {
         try report.document.addLineBreak();
@@ -2998,6 +2998,32 @@ test "Repl - issue 10491 integer overflow reports compile-time crash and continu
     switch (recovered) {
         .output => |output| try testing.expectEqualStrings("2.0", output),
         .diagnostic, .runtime_crash, .none, .exit => return error.TestUnexpectedResult,
+    }
+}
+
+// Dec is a fixed-point decimal, so a Dec sum or difference that leaves Dec's
+// range crashes compile-time evaluation with the Decimal message for its
+// operation, not an integer's.
+test "Repl - Dec addition and subtraction overflow report Decimal compile-time crashes" {
+    var repl = try testRepl(.interpreter);
+    defer repl.deinit();
+    const config = reporting.ReportingConfig.initForTesting();
+
+    const cases = [_]struct { source: []const u8, message: []const u8 }{
+        .{ .source = "Dec.highest + 1.0", .message = "Decimal addition overflowed!" },
+        .{ .source = "Dec.lowest - 1.0", .message = "Decimal subtraction overflowed!" },
+    };
+    for (cases) |case| {
+        const overflow = try repl.stepWithConfig(case.source, config);
+        defer overflow.deinit(testing.allocator);
+        switch (overflow) {
+            .diagnostic => |message| {
+                try testing.expect(std.mem.find(u8, message, "crashed during compile-time evaluation") != null);
+                try testing.expect(std.mem.find(u8, message, case.message) != null);
+                try testing.expect(std.mem.find(u8, message, "Integer") == null);
+            },
+            .output, .runtime_crash, .none, .exit => return error.TestUnexpectedResult,
+        }
     }
 }
 
