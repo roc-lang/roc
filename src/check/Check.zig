@@ -29975,9 +29975,14 @@ fn stepAnnoGen(self: *Self, frame: *AnnoGenFrame, input: ?TypeGenResult, env: *E
                     .annotation => |anno_ctx| blk: {
                         const where_span = anno_ctx.where orelse break :blk &.{};
                         for (self.cir.store.sliceWhereClauseOwners(where_span)) |owner| {
-                            if (owner.rigid_var == @backingInt(anno_idx) and owner.owned_by_annotation) {
-                                break :blk self.cir.store.sliceWhereClausesForOwner(owner);
-                            }
+                            if (owner.rigid_var != @backingInt(anno_idx)) continue;
+                            if (owner.owned_by_annotation) break :blk self.cir.store.sliceWhereClausesForOwner(owner);
+                            // A receiver this where clause declares but the
+                            // annotation does not connect is reported
+                            // (`stepOwnersGen`) and has no type, so nothing
+                            // that names it reports again.
+                            try self.markErroneous(anno_var);
+                            return anno_gen_done;
                         }
                         break :blk &.{};
                     },
