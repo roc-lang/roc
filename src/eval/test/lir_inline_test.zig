@@ -13383,7 +13383,6 @@ test "issue 10354 undefined identifier in expression does not panic monotype low
         error.Canceled,
         error.CompilationFailed,
         error.ConnectionResetByPeer,
-        error.CorruptArtifact,
         error.Crash,
         error.CreateFileMappingFailed,
         error.DevBackendUnavailable,
