@@ -214,7 +214,7 @@ test "a module cache buffer that ends before its data section is a compiler inva
     try base.death_test.expectPanic("a module cache buffer is shorter than its header", viewTruncatedModuleCache, .{});
 }
 
-fn viewTruncatedModuleCache() void {
+fn viewTruncatedModuleCache() error{}!void {
     var buf: [Header.data_offset - 1]u8 align(CacheModule.SERIALIZATION_ALIGNMENT.toByteUnits()) = @splat(0);
     _ = CacheModule.fromMappedMemory(&buf);
 }
