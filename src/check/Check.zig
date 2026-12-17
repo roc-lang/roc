@@ -20168,12 +20168,20 @@ fn enterDeferredEntryConstraint(
             .loop_derived => ownership.entry.relation_owner,
         } else ownership.entry.relation_owner;
     }
-    if (site) |current| return siteFailureExpr(current, ownership.entry);
-    return explicitDeferredConstraintFailureExpr(ownership.entry);
+    const failure_expr = if (site) |current| siteFailureExpr(current, ownership.entry) else explicitDeferredConstraintFailureExpr(ownership.entry);
+    // An expression's own dispatch resolves as when the expression checks
+    // itself; any other relation's resolution is a use of what its failure
+    // expression names.
+    self.instantiation_source_expr = if (site) |current| switch (current.kind) {
+        .own => current.expr,
+        .own_derived, .loop_derived, .use_owned => failure_expr,
+    } else failure_expr;
+    return failure_expr;
 }
 
 /// Return to the entry's own ownership once its constraints are resolved.
 fn leaveDeferredEntryConstraints(self: *Self, env: *Env, ownership: *DeferredEntryOwnership) Allocator.Error!void {
+    self.instantiation_source_expr = explicitDeferredConstraintFailureExpr(ownership.entry);
     if (ownership.site == null) return;
     self.passOnDeferredEntryFailureExpr(env, ownership);
     try self.claimRecordedProblems();
@@ -58342,7 +58350,7 @@ fn resumeStaticDispatchDrain(
     // The drain resolves queued obligations, whose owners are recorded on
     // their entries (`DeferredEntryOwnership`), not the expression whose
     // checking happens to run the drain: an obligation a unification here
-    // creates belongs to the entry being resolved, so no use is ambient.
+    // creates belongs to the use the entry being resolved records, if any.
     const discarded_rhs_before = self.discarded_binding_rhs_expr;
     const instantiation_source_before = self.instantiation_source_expr;
     self.discarded_binding_rhs_expr = null;
@@ -58627,6 +58635,12 @@ inline fn processDeferredDispatchEntryRelations(
     // scheme's. One entry can carry relations several schemes created.
     const active_scheme_root_before = self.active_scheme_root;
     defer self.active_scheme_root = active_scheme_root_before;
+    // Likewise, a requirement its resolution leaves behind belongs to the use
+    // the entry records, never to the expression whose checking runs the
+    // drain (`enterDeferredEntryConstraint` narrows it per relation).
+    const instantiation_source_before = self.instantiation_source_expr;
+    defer self.instantiation_source_expr = instantiation_source_before;
+    self.instantiation_source_expr = explicitDeferredConstraintFailureExpr(deferred_constraint);
     const retained_top = self.scratch_deferred_static_dispatch_constraints.top();
     const scheme_owned_codecs_top = self.scratch_scheme_owned_codec_fns.items.len;
     defer self.scratch_scheme_owned_codec_fns.shrinkRetainingCapacity(scheme_owned_codecs_top);
