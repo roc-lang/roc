@@ -10073,8 +10073,11 @@ evaluated. In `g = [1].map(|_n| g, h)` the wrong-arity call is replaced
 while it is checked, and its error reaches the lambda's result only later,
 through the lambda's reference to `g`, which shares the call's type, so the
 runtime error then evaluates `[1]` and crashes where it would evaluate the
-lambda, rather than lowering a lambda of an erroneous type. A module whose type store
-never held an error skips the sweep.
+lambda, rather than lowering a lambda of an erroneous type. A module whose
+type store never held an error skips the sweep, and within one sweep a type
+variable found to reach no error is never walked again
+(`Check.ErrorReachSweep`), so the sweep is linear in the module's operands
+and their types.
 
 A retired expression still evaluates strictly. When an expression is retired
 because an operand is erroneous (here or by the error-typed-value rule), the

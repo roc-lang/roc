@@ -19915,6 +19915,8 @@ fn replaceExprWithRuntimeErrorAfterOperands(
 fn endEvaluatedOperandsAtLateErroneousOperands(self: *Self) Allocator.Error!void {
     // A store that has never held error content has no type to reach one.
     if (!self.types.mayContainErrorState()) return;
+    var sweep: ErrorReachSweep = .init(self.gpa);
+    defer sweep.deinit();
     const count = self.runtime_errors_after_operands.items.len;
     var index: usize = 0;
     while (index < count) : (index += 1) {
@@ -19923,7 +19925,7 @@ fn endEvaluatedOperandsAtLateErroneousOperands(self: *Self) Allocator.Error!void
         const evaluated = self.cir.store.sliceExpr(runtime_error.evaluated);
         const erroneous_index = for (evaluated, 0..) |operand, operand_index| {
             if (self.cir.store.exprKind(operand) == .e_runtime_error or self.erroneous_value_exprs.contains(operand)) continue;
-            if (try self.varReachesError(ModuleEnv.varFrom(operand))) break operand_index;
+            if (try self.varReachesErrorInSweep(&sweep, ModuleEnv.varFrom(operand))) break operand_index;
         } else continue;
         const start: u32 = @intCast(self.retired_operand_pool.items.len);
         defer self.retired_operand_pool.shrinkRetainingCapacity(start);
@@ -45291,20 +45293,22 @@ fn retireConsumersOfLateErroneousOperands(self: *Self) Allocator.Error!void {
     if (!self.types.mayContainErrorState()) return;
     var operands: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
     defer operands.deinit(self.gpa);
+    var sweep: ErrorReachSweep = .init(self.gpa);
+    defer sweep.deinit();
     var consumers = self.relation_operands.iterator();
     while (consumers.next()) |entry| {
         if (!entry.value_ptr.evaluates_operands) continue;
-        _ = try self.retireConsumerOfLateErroneousOperand(entry.key_ptr.*, &operands);
+        _ = try self.retireConsumerOfLateErroneousOperand(entry.key_ptr.*, &operands, &sweep);
     }
     var index: usize = 0;
     while (index < self.late_rejectable_operand_consumers.items.len) {
         switch (self.late_rejectable_operand_consumers.items[index]) {
-            .expr => |expr_idx| if (!try self.retireConsumerOfLateErroneousOperand(expr_idx, &operands)) {
+            .expr => |expr_idx| if (!try self.retireConsumerOfLateErroneousOperand(expr_idx, &operands, &sweep)) {
                 index += 1;
                 continue;
             },
             .statement => |statement| {
-                if (!try self.varReachesError(ModuleEnv.varFrom(statement.operand))) {
+                if (!try self.varReachesErrorInSweep(&sweep, ModuleEnv.varFrom(statement.operand))) {
                     index += 1;
                     continue;
                 }
@@ -45318,19 +45322,62 @@ fn retireConsumersOfLateErroneousOperands(self: *Self) Allocator.Error!void {
     }
 }
 
+/// Whether operands' types reach an error, across one sweep over a module's
+/// operands. A walk that finds no error visited only variables that reach
+/// none, so later walks of the sweep stop at them, and each variable that
+/// reaches no error is walked at most once per sweep. The sweep reads types
+/// it does not change.
+const ErrorReachSweep = struct {
+    /// Variables a completed walk found to reach no error.
+    clean: collections.EpochBitSet(Var, .unlisted),
+    /// The variables the current walk has visited.
+    walk: collections.EpochBitSet(Var, .insertion),
+
+    fn init(gpa: Allocator) ErrorReachSweep {
+        return .{ .clean = .init(gpa), .walk = .init(gpa) };
+    }
+
+    fn deinit(self: *ErrorReachSweep) void {
+        self.clean.deinit();
+        self.walk.deinit();
+    }
+
+    /// The visited set of one walk (`visitOnce`): a variable already found
+    /// clean counts as visited.
+    const Visit = struct {
+        sweep: *ErrorReachSweep,
+
+        pub fn testAndInsert(self: *Visit, var_: Var) Allocator.Error!bool {
+            if (self.sweep.clean.contains(var_)) return true;
+            return self.sweep.walk.testAndInsert(var_);
+        }
+    };
+};
+
+/// Whether `root_var` reaches an error, in a walk of `sweep`.
+fn varReachesErrorInSweep(self: *Self, sweep: *ErrorReachSweep, root_var: Var) Allocator.Error!bool {
+    sweep.walk.clearRetainingCapacity();
+    var visit: ErrorReachSweep.Visit = .{ .sweep = sweep };
+    if (try self.varContainsError(root_var, &visit)) return true;
+    var walked = sweep.walk.keyIterator();
+    while (walked.next()) |var_| try sweep.clean.insert(var_.*);
+    return false;
+}
+
 /// Retire `expr_idx` when an operand it evaluates has a type that reaches an
 /// error (`retireConsumersOfLateErroneousOperands`), returning whether it did.
 fn retireConsumerOfLateErroneousOperand(
     self: *Self,
     expr_idx: CIR.Expr.Idx,
     operands: *std.ArrayListUnmanaged(CIR.Expr.Idx),
+    sweep: *ErrorReachSweep,
 ) Allocator.Error!bool {
     if (self.erroneous_value_exprs.contains(expr_idx)) return false;
     if (self.cir.store.exprKind(expr_idx) == .e_runtime_error) return false;
     operands.clearRetainingCapacity();
     try self.appendEvaluationOperands(expr_idx, operands);
     const erroneous = for (operands.items) |operand| {
-        if (try self.varReachesError(ModuleEnv.varFrom(operand))) break operand;
+        if (try self.varReachesErrorInSweep(sweep, ModuleEnv.varFrom(operand))) break operand;
     } else return false;
     self.call_operand_type_error_exprs.items[nodeSlot(erroneous)] = true;
     try self.markErroneousValueExpr(expr_idx);
