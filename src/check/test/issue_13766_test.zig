@@ -7,7 +7,7 @@
 
 const TestEnv = @import("./TestEnv.zig");
 
-fn expectRowKindConflict(source: []const u8, start_column: u32) !void {
+fn expectRowKindConflict(source: []const u8, start_column: u32) TestEnv.TestEnvError!void {
     var env = try TestEnv.init("Platform", source);
     defer env.deinit();
     try env.assertOneTypeErrorHighlightsWithin("Type Mismatch", .{ .line = 2, .start_column = start_column, .end_column = start_column + 1 });
