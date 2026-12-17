@@ -4,8 +4,7 @@
 //! to it must not retain `s.bytes`. The list handed to `List.set` therefore
 //! stays unique and is updated in place. This holds regardless of how large
 //! `advance`'s body is: the trailing `+ 0` must not change whether the list is
-//! retained before `List.set`. A helper that does read the list, directly or
-//! through another call, still needs the retain.
+//! retained before `List.set`.
 const std = @import("std");
 const collections = @import("collections");
 const layout = @import("layout");
@@ -14,14 +13,13 @@ const harness = @import("lower_to_lir_harness.zig");
 
 const GuardedList = collections.GuardedList;
 
-fn source(comptime helpers: []const u8, comptime advance_result: []const u8) []const u8 {
+fn source(comptime advance_result: []const u8) []const u8 {
     return
     \\pad = |x| x + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0
     \\
-    ++ helpers ++
-        \\advance = |s| {
-        \\    x = s.tick + 1
-        \\
+    \\advance = |s| {
+    \\    x = s.tick + 1
+    \\
     ++ "    " ++ advance_result ++ "\n" ++
         \\}
         \\
@@ -34,6 +32,61 @@ fn source(comptime helpers: []const u8, comptime advance_result: []const u8) []c
         \\    Ok({})
         \\}
     ;
+}
+
+/// Fails when any reachable statement increfs a local that is later passed as
+/// `List.set`'s list argument.
+fn expectListSetListNotRetained(
+    store: *const lir.LirStore,
+    _: *const layout.Store,
+) harness.LowerToLirHarnessError!void {
+    const allocator = std.testing.allocator;
+    var set_lists = collections.DenseMap(lir.LIR.LocalId, void).init(allocator);
+    defer set_lists.deinit();
+    var increfs: std.ArrayList(lir.LIR.LocalId) = .empty;
+    defer increfs.deinit(allocator);
+
+    var pending: std.ArrayList(lir.LIR.CFStmtId) = .empty;
+    defer pending.deinit(allocator);
+    var seen = collections.DenseMap(lir.LIR.CFStmtId, void).init(allocator);
+    defer seen.deinit();
+    for (store.getProcSpecs()) |proc| {
+        if (proc.body.get()) |body| try pending.append(allocator, body);
+    }
+    while (pending.pop()) |id| {
+        if ((try seen.getOrPut(id)).found_existing) continue;
+        const stmt = store.getCFStmt(id);
+        if (stmt == .incref) try increfs.append(allocator, stmt.incref.value);
+        if (stmt == .assign_low_level and stmt.assign_low_level.op == .list_set) {
+            const args = store.getLocalSpan(stmt.assign_low_level.args);
+            _ = try set_lists.getOrPut(GuardedList.at(args, 0));
+        }
+        try lir.BodyClone.appendSuccessors(store, &pending, id, allocator);
+    }
+
+    var retained: usize = 0;
+    for (increfs.items) |value| {
+        if (set_lists.get(value) != null) retained += 1;
+    }
+    try std.testing.expect(set_lists.count() > 0);
+    if (retained != 0) std.debug.print("{d} incref(s) of List.set's list argument\n", .{retained});
+    try std.testing.expectEqual(@as(usize, 0), retained);
+}
+
+test "issue 13702: a helper reading only tick does not retain the list before List.set" {
+    try harness.expectLirInspectionWithOptions(
+        source("x |> pad |> pad |> pad |> pad |> pad"),
+        .{ .inline_mode = .wrappers },
+        expectListSetListNotRetained,
+    );
+}
+
+test "issue 13702: a trailing + 0 in the helper does not retain the list before List.set" {
+    try harness.expectLirInspectionWithOptions(
+        source("(x |> pad |> pad |> pad |> pad |> pad) + 0"),
+        .{ .inline_mode = .wrappers },
+        expectListSetListNotRetained,
+    );
 }
 
 /// The recursive shape from the issue: each step sets one byte of the
@@ -87,6 +140,27 @@ const recursive_source =
     \\}
 ;
 
+/// A record a call returns has no shape SpecConstr can see at the helper's
+/// call, so the helper receives it whole and reads only its `tick`.
+const returned_record_source =
+    \\pad = |x| x + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0
+    \\
+    \\make = |n| { bytes: List.repeat(n.to_u8_wrap(), 98304), tick: (n |> pad |> pad |> pad |> pad |> pad) + 0 }
+    \\
+    \\advance = |s| {
+    \\    x = s.tick + 1
+    \\    (x |> pad |> pad |> pad |> pad |> pad) + 0
+    \\}
+    \\
+    \\main! = |args| {
+    \\    s = make(args.len())
+    \\    bytes = s.bytes.set(1, 3)?
+    \\    tick = advance(s)
+    \\    echo!("${bytes.get(1)?.to_str()}/${tick.to_str()}")
+    \\    Ok({})
+    \\}
+;
+
 /// How many reachable `incref`s retain a local that is later passed as
 /// `List.set`'s list argument.
 fn listSetRetains(store: *const lir.LirStore) harness.LowerToLirHarnessError!usize {
@@ -122,34 +196,13 @@ fn listSetRetains(store: *const lir.LirStore) harness.LowerToLirHarnessError!usi
     return retained;
 }
 
-fn expectListSetListNotRetained(
-    store: *const lir.LirStore,
-    _: *const layout.Store,
-) harness.LowerToLirHarnessError!void {
-    try std.testing.expectEqual(@as(usize, 0), try listSetRetains(store));
-}
-
+/// Fails unless some reachable statement increfs a local that is later
+/// passed as `List.set`'s list argument.
 fn expectListSetListRetained(
     store: *const lir.LirStore,
     _: *const layout.Store,
 ) harness.LowerToLirHarnessError!void {
     try std.testing.expect(try listSetRetains(store) > 0);
-}
-
-test "issue 13702: a helper reading only tick does not retain the list before List.set" {
-    try harness.expectLirInspectionWithOptions(
-        source("", "x |> pad |> pad |> pad |> pad |> pad"),
-        .{ .inline_mode = .wrappers },
-        expectListSetListNotRetained,
-    );
-}
-
-test "issue 13702: a trailing + 0 in the helper does not retain the list before List.set" {
-    try harness.expectLirInspectionWithOptions(
-        source("", "(x |> pad |> pad |> pad |> pad |> pad) + 0"),
-        .{ .inline_mode = .wrappers },
-        expectListSetListNotRetained,
-    );
 }
 
 test "issue 13702: a recursive step lending its old state to a tick-only helper does not retain the list" {
@@ -160,9 +213,17 @@ test "issue 13702: a recursive step lending its old state to a tick-only helper 
     );
 }
 
+test "issue 13702: a helper receiving a returned record whole and reading only tick does not retain the list" {
+    try harness.expectLirInspectionWithOptions(
+        returned_record_source,
+        .{ .inline_mode = .wrappers },
+        expectListSetListNotRetained,
+    );
+}
+
 test "issue 13702: a helper that reads the list keeps the retain before List.set" {
     try harness.expectLirInspectionWithOptions(
-        source("", "(x |> pad |> pad |> pad |> pad |> pad) + s.bytes.len() + 0"),
+        source("(x |> pad |> pad |> pad |> pad |> pad) + s.bytes.len() + 0"),
         .{ .inline_mode = .wrappers },
         expectListSetListRetained,
     );
@@ -170,41 +231,12 @@ test "issue 13702: a helper that reads the list keeps the retain before List.set
 
 test "issue 13702: a helper that lends the record to one reading the list keeps the retain" {
     try harness.expectLirInspectionWithOptions(
-        source(
+        comptime source("(x |> pad |> pad |> pad |> pad |> pad) + count(s) + 0") ++
+            \\
             \\count = |s| (s.bytes.len() |> pad |> pad |> pad |> pad |> pad) + 0
             \\
-            \\
-        , "(x |> pad |> pad |> pad |> pad |> pad) + count(s) + 0"),
+        ,
         .{ .inline_mode = .wrappers },
         expectListSetListRetained,
-    );
-}
-
-/// A record a call returns has no shape SpecConstr can see at the helper's
-/// call, so the helper receives it whole and reads only its `tick`.
-const returned_record_source =
-    \\pad = |x| x + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0
-    \\
-    \\make = |n| { bytes: List.repeat(n.to_u8_wrap(), 98304), tick: (n |> pad |> pad |> pad |> pad |> pad) + 0 }
-    \\
-    \\advance = |s| {
-    \\    x = s.tick + 1
-    \\    (x |> pad |> pad |> pad |> pad |> pad) + 0
-    \\}
-    \\
-    \\main! = |args| {
-    \\    s = make(args.len())
-    \\    bytes = s.bytes.set(1, 3)?
-    \\    tick = advance(s)
-    \\    echo!("${bytes.get(1)?.to_str()}/${tick.to_str()}")
-    \\    Ok({})
-    \\}
-;
-
-test "issue 13702: a helper receiving a returned record whole and reading only tick does not retain the list" {
-    try harness.expectLirInspectionWithOptions(
-        returned_record_source,
-        .{ .inline_mode = .wrappers },
-        expectListSetListNotRetained,
     );
 }
