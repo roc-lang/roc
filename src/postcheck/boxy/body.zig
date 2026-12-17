@@ -3105,8 +3105,8 @@ pub const Builder = struct {
         // the reuse argument holds, or takes it, so that the captures of a
         // closure handed over unshared reach the body unshared and its field
         // reads move them out.
-        const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = record_desc, .storage = .frame } });
-        self.store.getLocalPtr(record).product = try self.productShapeFields(leading, worker.capture_types, &.{}, &.{});
+        const record_product = try self.productShapeFields(leading, worker.capture_types, &.{}, &.{});
+        const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = record_desc, .storage = .frame }, .product = record_product });
         self.captures_after_frame = true;
         try self.emitCaptureRead(try self.captureLoadStmt(record, capture_ptr));
         for (worker.capture_types, 0..) |ty, index| {
