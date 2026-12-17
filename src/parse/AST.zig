@@ -53,22 +53,27 @@ source_rejected: bool = false,
 pub fn regionIsMultiline(self: *AST, region: TokenizedRegion) bool {
     if (region.start >= region.end) return false;
 
-    // Check if there's a newline in the source text between start and end tokens
-    const start_region = self.tokens.resolve(region.start);
-    const end_region = self.tokens.resolve(region.end - 1);
-
-    const source_start = start_region.start.offset;
-    const source_end = end_region.end.offset;
-
-    // Look for line breaks in the source text. A carriage return is invalid
-    // Roc source, but formatting a comment terminated by one emits a newline,
-    // so it must make the same multiline layout decision on the first pass.
-    for (self.env.source[source_start..source_end]) |c| {
-        if (c == '\n' or c == '\r') {
-            return true;
-        }
+    const source = self.env.source;
+    const regions = self.tokens.tokens.items(.region);
+    var gap_start = regions[region.start].start.offset;
+    for (regions[region.start..region.end]) |token_region| {
+        const token_start = @max(gap_start, token_region.start.offset);
+        if (triviaBreaksLine(source[gap_start..token_start])) return true;
+        if (std.mem.indexOfScalar(u8, source[token_start..token_region.end.offset], '\n') != null) return true;
+        gap_start = @max(gap_start, token_region.end.offset);
     }
 
+    return false;
+}
+
+/// Whether formatting the trivia between two tokens ends a line. A newline
+/// does, and so does a comment, whose line the formatter always ends, even
+/// when a lone carriage return terminates it. Any other lone carriage return
+/// is invalid Roc source that the formatter removes, so it does not.
+fn triviaBreaksLine(trivia: []const u8) bool {
+    for (trivia) |c| {
+        if (c == '\n' or c == '#') return true;
+    }
     return false;
 }
 

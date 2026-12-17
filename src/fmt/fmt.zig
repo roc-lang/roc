@@ -7123,6 +7123,15 @@ test "integer field receiver separated by carriage return is idempotent" {
     try std.testing.expectEqualStrings("a = ((0).e)\n", result);
 }
 
+test "issue 13771: method call receiver separated by carriage return is idempotent" {
+    // Repro for https://github.com/roc-lang/roc/issues/13771
+    // A lone `\r` is not printed as a line break before `.p(J)`, so the
+    // enclosing parens must stay compact on the first pass too.
+    const result = try moduleFmtsStable(std.testing.allocator, "t = (s\r.p(J)).y\n", false);
+    defer std.testing.allocator.free(result);
+    try std.testing.expectEqualStrings("t = (s.p(J)).y\n", result);
+}
+
 test "issue 11244: comment between a tuple receiver and its field access is idempotent" {
     // Repro for https://github.com/roc-lang/roc/issues/11244
     const result = try moduleFmtsStable(std.testing.allocator,
