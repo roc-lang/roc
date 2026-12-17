@@ -18773,9 +18773,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             };
         }
 
-        /// A list operation a `.boxy` generic body emits: its last argument is
-        /// the element descriptor, and its list, element, and result operands
-        /// may be dynamic locals, read and written through their addresses.
         /// An erased worker's dynamic capture record loaded into its frame
         /// storage, borrowed or taken (`roc_desc_capture_load`); the only
         /// low-level operation with a dynamic target and no element
@@ -18800,6 +18797,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.finishTarget(assign.target, dst);
         }
 
+        /// A list operation a `.boxy` generic body emits: its last argument is
+        /// the element descriptor, and its list, element, and result operands
+        /// may be dynamic locals, read and written through their addresses.
         fn generateDynElemLowLevel(self: *Self, assign: anytype) Allocator.Error!void {
             try self.spillAllVectorLocals();
             const all_args = self.store.getLocalSpan(assign.args);

@@ -7989,6 +7989,52 @@ test "certify rejects a second acquisition from an empty erased shell" {
     try testing.expect(std.mem.find(u8, f.diag.message(), "only be taken once") != null);
 }
 
+/// An erased worker that reads its capture pointer twice: a borrowed load
+/// into a local of `first_layout`, then a take of a string record.
+fn certifyCaptureTakeAfterBorrowedLoad(f: *CertifyTest, first_layout: layout_mod.Idx) !void {
+    const owner = try f.local(try f.layouts.insertErasedCallable());
+    const capture = try f.local(.opaque_ptr);
+    const args = try f.store.addLocalSpan(&.{ capture, owner });
+    const first = try f.local(first_layout);
+    const record = try f.local(.str);
+    const take_op = LIR.LowLevel.erased_capture_take;
+    const take = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = record,
+        .op = take_op,
+        .args = args,
+        .rc_effect = try f.store.addRcEffect(take_op.rcEffect()),
+        .next = try f.decrefStmt(owner, f.store.getLocal(owner).layout_idx, try f.ret(record)),
+    } }, .test_fixture);
+    const load_op = LIR.LowLevel.erased_capture_load_borrowed;
+    const body = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = first,
+        .op = load_op,
+        .args = args,
+        .rc_effect = try f.store.addRcEffect(load_op.rcEffect()),
+        .next = take,
+    } }, .test_fixture);
+    const plan = try f.store.internErasedCallArgsPlan(&f.layouts, &.{});
+    const proc = f.store.getProcSpecPtr(try f.addProc(&.{ capture, owner }, body, .str));
+    proc.abi = .erased_callable;
+    proc.erased_capture_arg = .of(capture);
+    proc.erased_reuse_arg = .of(owner);
+    proc.erased_call_args = .of(plan);
+    try f.certify();
+}
+
+test "certify accepts a capture take beside a borrowed load of words that own nothing" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try certifyCaptureTakeAfterBorrowedLoad(&f, .opaque_ptr);
+}
+
+test "certify rejects a capture take beside a borrowed load of refcounted captures" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyCaptureTakeAfterBorrowedLoad(&f, .str));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "exclusive use of the capture pointer") != null);
+}
+
 test "certify rejects releasing a transferred deferred call's owner again" {
     var f = try CertifyTest.init(testing.allocator);
     defer f.deinit();
