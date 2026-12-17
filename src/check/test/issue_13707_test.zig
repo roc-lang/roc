@@ -42,3 +42,22 @@ test "issue 13707: closure checked against a pure item type keeps its enclosing 
     defer env.deinit();
     try env.assertNoErrors();
 }
+
+test "issue 13707: closure in a record field checked against an effectful type keeps its enclosing function generic" {
+    var env = try TestEnv.init("Shared",
+        \\Shared := [].{
+        \\    keep : { run : () => Str } -> Str
+        \\    keep = |_| "kept"
+        \\
+        \\    show = |f, n| keep({ run: || f(n) })
+        \\
+        \\    small : (U8 -> Str), U8 -> Str
+        \\    small = |g, x| show(g, x)
+        \\
+        \\    large : (U16 => Str), U16 -> Str
+        \\    large = |g, x| show(g, x)
+        \\}
+    );
+    defer env.deinit();
+    try env.assertNoErrors();
+}
