@@ -52,15 +52,17 @@ EndOfFile,
 ~~~
 # PARSE
 ~~~clojure
-(e-malformed (reason "expr_dot_suffix_not_allowed"))
+(e-incomplete-access
+	(e-ident (raw "person")))
 ~~~
 # FORMATTED
 ~~~roc
-
+person.
 ~~~
 # CANONICALIZE
 ~~~clojure
-(e-runtime-error (tag "expr_syntax_error"))
+(e-runtime-error (tag "expr_syntax_error")
+	(e-runtime-error (tag "ident_not_in_scope")))
 ~~~
 # TYPES
 ~~~clojure

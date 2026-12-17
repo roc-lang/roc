@@ -568,8 +568,8 @@ const Pass = struct {
                 .e_lookup_external,
                 .e_lookup_required,
                 .e_crash,
-                .e_runtime_error,
                 => {},
+                .e_runtime_error => try self.appendSpan(self.env.store.exprView(expr_idx).e_runtime_error.get(.evaluated)),
             }
         }
     }

@@ -38,10 +38,14 @@ fn failure(errno: anytype) OutputError {
     return error.Unexpected;
 }
 
-/// The temporary name beside `dest_path` an output is written under.
-fn tempName(arena: Allocator, dest_path: []const u8, pid: anytype) Allocator.Error![:0]const u8 {
+/// The `attempt`th temporary name beside `dest_path` an output is written
+/// under. The name is only ever created exclusively, never opened, followed
+/// as a symbolic link or removed while something else has it: when a file
+/// already has the name, whether a killed build's or anyone else's, the
+/// output takes the next attempt's name instead.
+fn tempName(arena: Allocator, dest_path: []const u8, pid: anytype, attempt: u32) Allocator.Error![:0]const u8 {
     const dir = std.fs.path.dirname(dest_path);
-    return std.fmt.allocPrintSentinel(arena, "{s}{s}.{s}.{d}.roc-link", .{ if (dir == null) "" else dir.?, if (dir == null) "" else std.fs.path.sep_str, std.fs.path.basename(dest_path), pid }, 0);
+    return std.fmt.allocPrintSentinel(arena, "{s}{s}.{s}.{d}.{d}.roc-link", .{ if (dir == null) "" else dir.?, if (dir == null) "" else std.fs.path.sep_str, std.fs.path.basename(dest_path), pid, attempt }, 0);
 }
 
 /// A Linux output: an anonymous file where the filesystem has them.
@@ -51,6 +55,8 @@ pub const LinuxOutputFile = struct {
     dest: [:0]const u8,
     /// The temporary name the file is linked under before the rename.
     temp: [:0]const u8,
+    /// Which of `tempName`'s names `temp` is.
+    attempt: u32 = 0,
     /// Whether the file already has `temp` as its name.
     named: bool,
     /// How far from the start `copyHost` and `writeStart` have written.
@@ -67,15 +73,30 @@ pub const LinuxOutputFile = struct {
         const dir = std.fs.path.dirname(dest_path) orelse ".";
         const dir_z = try arena.dupeSentinel(u8, dir, 0);
         const dest = try arena.dupeSentinel(u8, dest_path, 0);
-        const temp = try tempName(arena, dest_path, linux.getpid());
+        const temp = try tempName(arena, dest_path, linux.getpid(), 0);
         const anonymous = linux.openat(linux.AT.FDCWD, dir_z, .{ .ACCMODE = .RDWR, .TMPFILE = true, .DIRECTORY = true, .CLOEXEC = true }, 0o777);
         const anonymous_errno = linux.errno(anonymous);
         if (anonymous_errno == .SUCCESS) return .{ .fd = @intCast(anonymous), .dest = dest, .temp = temp, .named = false };
         // Without anonymous files on this filesystem, a named file stands in.
         if (anonymous_errno != .OPNOTSUPP and anonymous_errno != .ISDIR) return failure(anonymous_errno);
-        const named = linux.openat(linux.AT.FDCWD, temp, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o777);
-        if (linux.errno(named) != .SUCCESS) return failure(linux.errno(named));
-        return .{ .fd = @intCast(named), .dest = dest, .temp = temp, .named = true };
+        var self: LinuxOutputFile = .{ .fd = -1, .dest = dest, .temp = temp, .named = true };
+        while (true) {
+            const named = linux.openat(linux.AT.FDCWD, self.temp, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o777);
+            const errno = linux.errno(named);
+            if (errno == .SUCCESS) {
+                self.fd = @intCast(named);
+                return self;
+            }
+            if (errno == .INTR) continue;
+            if (errno != .EXIST) return failure(errno);
+            try self.nextTemp(arena);
+        }
+    }
+
+    /// Move `temp` on to the next name, when a file already has it.
+    fn nextTemp(self: *LinuxOutputFile, arena: Allocator) Allocator.Error!void {
+        self.attempt += 1;
+        self.temp = try tempName(arena, self.dest, linux.getpid(), self.attempt);
     }
 
     /// Begin the output as `bytes`, which are `source`'s contents at its
@@ -178,9 +199,7 @@ pub const LinuxOutputFile = struct {
                 if (errno == .SUCCESS) break;
                 if (errno == .INTR) continue;
                 if (errno != .EXIST) return failure(errno);
-                // A temporary name a killed build left behind.
-                const unlinked = linux.unlinkat(linux.AT.FDCWD, self.temp, 0);
-                if (linux.errno(unlinked) != .SUCCESS) return failure(linux.errno(unlinked));
+                try self.nextTemp(arena);
             }
             self.named = true;
         }
@@ -209,6 +228,10 @@ pub const PosixOutputFile = struct {
     dest: [:0]const u8,
     /// The temporary name the file has before the rename.
     temp: [:0]const u8,
+    /// Which of `tempName`'s names `temp` is.
+    attempt: u32 = 0,
+    /// Holds the temporary names.
+    arena: Allocator,
     size: u64 = 0,
 
     pub const Error = OutputError;
@@ -217,17 +240,33 @@ pub const PosixOutputFile = struct {
     /// directory cannot hold it.
     pub fn create(arena: Allocator, dest_path: []const u8) Error!PosixOutputFile {
         const dest = try arena.dupeSentinel(u8, dest_path, 0);
-        const temp = try tempName(arena, dest_path, std.c.getpid());
-        var self: PosixOutputFile = .{ .fd = -1, .dest = dest, .temp = temp };
+        const temp = try tempName(arena, dest_path, std.c.getpid(), 0);
+        var self: PosixOutputFile = .{ .fd = -1, .dest = dest, .temp = temp, .arena = arena };
         try self.open();
         return self;
     }
 
+    /// Create a new, empty file under `temp`, or under a later name when a
+    /// file already has it.
     fn open(self: *PosixOutputFile) Error!void {
-        const fd = std.c.open(self.temp, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o777));
-        if (fd < 0) return failure(std.posix.errno(fd));
-        self.fd = fd;
-        self.size = 0;
+        while (true) {
+            const fd = std.c.open(self.temp, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o777));
+            if (fd >= 0) {
+                self.fd = fd;
+                self.size = 0;
+                return;
+            }
+            const errno = std.posix.errno(fd);
+            if (errno == .INTR) continue;
+            if (errno != .EXIST) return failure(errno);
+            try self.nextTemp();
+        }
+    }
+
+    /// Move `temp` on to the next name, when a file already has it.
+    fn nextTemp(self: *PosixOutputFile) Allocator.Error!void {
+        self.attempt += 1;
+        self.temp = try tempName(self.arena, self.dest, std.c.getpid(), self.attempt);
     }
 
     /// Begin the output as `bytes`, which are `source`'s contents at its
@@ -240,24 +279,33 @@ pub const PosixOutputFile = struct {
         if (source.offset != 0) return self.writeAt(bytes, 0);
         const source_z = try gpa.dupeSentinel(u8, source.path, 0);
         defer gpa.free(source_z);
+        // A clone keeps the record's mode; the output is an executable
+        // created like any other file, so it takes the mode the file
+        // `create` made was given.
+        var created: std.c.Stat = undefined;
+        const stat = std.c.fstat(self.fd, &created);
+        if (stat != 0) return failure(std.posix.errno(stat));
+        const mode: std.c.mode_t = created.mode & 0o777;
         // A clone needs a destination that does not exist yet.
         _ = std.c.close(self.fd);
         self.fd = -1;
         _ = std.c.unlink(self.temp);
-        const rc = clonefile(source_z, self.temp, 0);
-        if (rc == 0) {
-            const fd = std.c.open(self.temp, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+        const errno = while (true) {
+            const rc = clonefile(source_z, self.temp, 0);
+            if (rc == 0) break std.posix.E.SUCCESS;
+            const clone_errno = std.posix.errno(rc);
+            if (clone_errno == .INTR) continue;
+            if (clone_errno != .EXIST) break clone_errno;
+            try self.nextTemp();
+        };
+        if (errno == .SUCCESS) {
+            const fd = std.c.open(self.temp, .{ .ACCMODE = .RDWR, .NOFOLLOW = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
             if (fd < 0) return failure(std.posix.errno(fd));
             self.fd = fd;
-            // A clone keeps the record's mode; the output is an executable
-            // created like any other file.
-            const mask = std.c.umask(0o022);
-            _ = std.c.umask(mask);
-            const chmod = std.c.fchmod(fd, @as(std.c.mode_t, 0o777) & ~mask);
+            const chmod = std.c.fchmod(fd, mode);
             if (chmod != 0) return failure(std.posix.errno(chmod));
             return self.resize(bytes.len);
         }
-        const errno = std.posix.errno(rc);
         if (errno != .OPNOTSUPP and errno != .XDEV and errno != .INVAL) return failure(errno);
         try self.open();
         return self.writeAt(bytes, 0);
@@ -339,7 +387,7 @@ const win32 = struct {
     const GENERIC_WRITE: DWORD = 0x4000_0000;
     const FILE_SHARE_READ: DWORD = 0x1;
     const FILE_SHARE_DELETE: DWORD = 0x4;
-    const CREATE_ALWAYS: DWORD = 2;
+    const CREATE_NEW: DWORD = 1;
     const FILE_ATTRIBUTE_NORMAL: DWORD = 0x80;
     const PAGE_READONLY: DWORD = 0x02;
     const PAGE_READWRITE: DWORD = 0x04;
@@ -351,6 +399,7 @@ const win32 = struct {
     const ERROR_PATH_NOT_FOUND: DWORD = 3;
     const ERROR_ACCESS_DENIED: DWORD = 5;
     const ERROR_SHARING_VIOLATION: DWORD = 32;
+    const ERROR_FILE_EXISTS: DWORD = 80;
     const ERROR_HANDLE_DISK_FULL: DWORD = 39;
     const ERROR_DISK_FULL: DWORD = 112;
     const OVERLAPPED = extern struct { internal: usize = 0, internal_high: usize = 0, offset: DWORD, offset_high: DWORD, event: ?HANDLE = null };
@@ -416,25 +465,36 @@ pub const WindowsOutputFile = struct {
     /// directory cannot hold it.
     pub fn create(arena: Allocator, dest_path: []const u8) Error!WindowsOutputFile {
         const dest = try arena.dupeSentinel(u8, dest_path, 0);
-        const temp = try tempName(arena, dest_path, win32.GetCurrentProcessId());
         const dest_w = std.unicode.wtf8ToWtf16LeAllocZ(arena, dest) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.InvalidWtf8 => error.FileNotFound,
         };
-        const temp_w = std.unicode.wtf8ToWtf16LeAllocZ(arena, temp) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.InvalidWtf8 => error.FileNotFound,
-        };
+        var attempt: u32 = 0;
+        var temp_w = try tempNameW(arena, dest, attempt);
         var retry: WindowsRetry = .{};
         while (true) {
-            const handle = win32.CreateFileW(temp_w, win32.GENERIC_READ | win32.GENERIC_WRITE, win32.FILE_SHARE_READ | win32.FILE_SHARE_DELETE, null, win32.CREATE_ALWAYS, win32.FILE_ATTRIBUTE_NORMAL, null);
+            const handle = win32.CreateFileW(temp_w, win32.GENERIC_READ | win32.GENERIC_WRITE, win32.FILE_SHARE_READ | win32.FILE_SHARE_DELETE, null, win32.CREATE_NEW, win32.FILE_ATTRIBUTE_NORMAL, null);
             if (handle != std.os.windows.INVALID_HANDLE_VALUE) return .{ .handle = handle, .dest = dest, .dest_w = dest_w, .temp_w = temp_w };
-            const err = win32.failure(win32.GetLastError());
+            const code = win32.GetLastError();
+            if (code == win32.ERROR_FILE_EXISTS) {
+                attempt += 1;
+                temp_w = try tempNameW(arena, dest, attempt);
+                continue;
+            }
+            const err = win32.failure(code);
             switch (err) {
                 error.AccessDenied => if (!retry.wait()) return err,
                 error.NoSpaceLeft, error.FileNotFound, error.Unexpected, error.OutOfMemory => return err,
             }
         }
+    }
+
+    fn tempNameW(arena: Allocator, dest_path: []const u8, attempt: u32) Error![:0]const u16 {
+        const temp = try tempName(arena, dest_path, win32.GetCurrentProcessId(), attempt);
+        return std.unicode.wtf8ToWtf16LeAllocZ(arena, temp) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidWtf8 => error.FileNotFound,
+        };
     }
 
     /// Begin the output as `bytes`, the host's bytes of `source`.
@@ -545,6 +605,31 @@ test "the temporary name sits beside the destination" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const sep = std.fs.path.sep_str;
-    try std.testing.expectEqualStrings("out" ++ sep ++ ".app.7.roc-link", try tempName(arena, "out" ++ sep ++ "app", 7));
-    try std.testing.expectEqualStrings(".app.7.roc-link", try tempName(arena, "app", 7));
+    try std.testing.expectEqualStrings("out" ++ sep ++ ".app.7.0.roc-link", try tempName(arena, "out" ++ sep ++ "app", 7, 0));
+    try std.testing.expectEqualStrings(".app.7.2.roc-link", try tempName(arena, "app", 7, 2));
+}
+
+test "an output never touches a file that already has its temporary name" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
+    const dest = try std.fs.path.join(arena, &.{ dir, "app" });
+
+    // Someone else's file under the first temporary name the output would
+    // take.
+    const pid = if (builtin.os.tag == .windows) win32.GetCurrentProcessId() else if (builtin.os.tag == .linux) linux.getpid() else std.c.getpid();
+    const planted = std.fs.path.basename(try tempName(arena, dest, pid, 0));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = planted, .data = "not yours" });
+
+    var output = try OutputFile.create(arena, dest);
+    try output.writeStart("output");
+    try output.publish(arena);
+
+    const kept = try tmp.dir.readFileAlloc(std.testing.io, planted, arena, .limited(64));
+    try std.testing.expectEqualStrings("not yours", kept);
+    const published = try tmp.dir.readFileAlloc(std.testing.io, "app", arena, .limited(64));
+    try std.testing.expectEqualStrings("output", published);
 }
