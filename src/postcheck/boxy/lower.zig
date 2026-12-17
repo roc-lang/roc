@@ -430,9 +430,10 @@ pub const WorkerKey = union(enum) {
     /// The erased entry of a method bound to a computed callable
     /// (`MethodTargetKind.callable_binding`): it takes the method's
     /// arguments as its argument record, restores the binding's function
-    /// value, and calls it. A dictionary or descriptor holds this entry, so
-    /// composing one never evaluates the binding's root (design.md
-    /// "Procedure Aliases").
+    /// value, and calls it. Its type table is the binding's entry
+    /// wrapper's, at the instance the composing dictionary names. A
+    /// dictionary or descriptor holds this entry, so composing one never
+    /// evaluates the binding's root (design.md "Procedure Aliases").
     callable_eval_entry: CallableEvalBinding,
     /// The static row conversion of `module` from the closed type `from` to
     /// the closed type `to`, whose rows widen `from`'s along the coercion's

@@ -73,8 +73,6 @@ pub fn lowerWorker(program: *Program, id: WorkerId) Allocator.Error!void {
     program.worker(id).needs = try builder.finishNeeds();
 }
 
-/// One unit of pending lowering work on the builder's task stack.
-
 /// What reads a callable-eval binding's value, which supplies the
 /// requirements its entry wrapper takes when the binding's type keeps a
 /// variable one is on (design.md "Procedure Aliases").
@@ -94,6 +92,8 @@ const CallableEvalRead = union(enum) {
     /// callable-derived instance's are.
     types,
 };
+
+/// One unit of pending lowering work on the builder's task stack.
 pub const Task = union(enum) {
     /// Lower an expression as its parent reads it: a row-coerced result
     /// through its coercion (`lowerRowCoercion`).
