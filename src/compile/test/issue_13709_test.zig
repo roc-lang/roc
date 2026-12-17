@@ -84,7 +84,7 @@ test "issue 13709 speed-mode multi-list record update retains neither list" {
     try harness.expectLirInspectionWithOptions(source, speed_options, inspect);
 }
 
-/// Prefix functions of `step` read nested record fields and tuple elements:
+/// Prefix functions of `step` read nested record fields and tuple items:
 /// one run reads `o.inner` whole beside `o.inner.a`, so its argument is
 /// `o.inner` and it reads the field inside, and the others read `o.c`,
 /// `o.t.0` and `o.t.1`. The program must compute the same values it does
@@ -178,7 +178,7 @@ fn countPrefixFunctions(app_body: []const u8, opts: harness.LirLoweringOptions) 
     return metrics.prefix_functions;
 }
 
-test "issue 13709 prefix functions reading nested fields and tuple elements compute the same values" {
+test "issue 13709 prefix functions reading nested fields and tuple items compute the same values" {
     try std.testing.expect(try countPrefixFunctions(nested_source, speed_options) >= 3);
     try harness.runLoweredInspection(nested_source, speed_options, expectExitsZero);
     try harness.runLoweredInspection(nested_source, .{}, expectExitsZero);

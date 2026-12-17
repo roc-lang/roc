@@ -3132,20 +3132,20 @@ const Pass = struct {
         arg: Ast.ExprId,
     };
 
-    /// One step of a path into a value: a record field or a tuple element.
-    const ProjectionStep = union(enum) {
+    /// One step of a path into a value: a record field or a tuple item.
+    const AccessStep = union(enum) {
         field: names.RecordFieldNameId,
-        elem: u32,
+        item: u32,
     };
 
-    /// A read of a live-in through record field and tuple element accesses.
-    const ProjectionSite = struct {
+    /// A read of a live-in through record field and tuple item accesses.
+    const AccessRead = struct {
         root: Ast.LocalId,
         /// The accesses from the one reading the live-in outward.
         chain: []const Ast.ExprId,
         /// The steps the whole chain takes, and how many steps each access
         /// of `chain` has taken once it is read.
-        steps: []const ProjectionStep,
+        steps: []const AccessStep,
         reached: []const u32,
         /// The step count of the path the prefix function takes for it.
         cut: u32 = 0,
@@ -3154,19 +3154,19 @@ const Pass = struct {
         /// The access in `chain` that takes the step ending the cut path,
         /// and how many of its own segments lie before the cut, zero when
         /// the cut ends with the access.
-        fn cutAccess(site: ProjectionSite) struct { index: usize, inside: u32 } {
+        fn cutAccess(site: AccessRead) struct { index: usize, inside: u32 } {
             for (site.reached, 0..) |count, index| {
                 if (count < site.cut) continue;
                 if (count == site.cut) return .{ .index = index, .inside = 0 };
                 const before: u32 = if (index == 0) 0 else site.reached[index - 1];
                 return .{ .index = index, .inside = site.cut - before };
             }
-            Common.invariant("a projection cut lay beyond its access chain");
+            Common.invariant("an access cut lay beyond its access chain");
         }
     };
 
     /// The parameters of the prefix function for a run reading `live_ins`.
-    /// A live-in the run reads only through record field and tuple element
+    /// A live-in the run reads only through record field and tuple item
     /// accesses is not a parameter: the prefix function takes the parts it
     /// reads instead. Each read takes the shortest access path of any read
     /// of that live-in that begins its own path, so no chosen path begins
@@ -3188,7 +3188,7 @@ const Pass = struct {
         for (live_ins) |local| try live.put(arena, local, {});
         // Live-ins read whole, and every access read of a live-in.
         var whole: collections.DenseMapUnmanaged(Ast.LocalId, void) = .empty;
-        var sites: std.ArrayList(ProjectionSite) = .empty;
+        var sites: std.ArrayList(AccessRead) = .empty;
         var stack: std.ArrayList(Ast.ExprChild) = .empty;
         var children: std.ArrayList(Ast.ExprChild) = .empty;
         var chain: std.ArrayList(Ast.ExprId) = .empty;
@@ -3228,7 +3228,7 @@ const Pass = struct {
                             };
                             if (root) |root_local| {
                                 std.mem.reverse(Ast.ExprId, chain.items);
-                                try sites.append(arena, try self.projectionSite(arena, root_local, chain.items));
+                                try sites.append(arena, try self.accessRead(arena, root_local, chain.items));
                                 break :site;
                             }
                         },
@@ -3256,7 +3256,7 @@ const Pass = struct {
 
         var params: std.ArrayList(PrefixParam) = .empty;
         // The path each parameter takes from its live-in, for a projected one.
-        var param_paths: std.ArrayList([]const ProjectionStep) = .empty;
+        var param_paths: std.ArrayList([]const AccessStep) = .empty;
         for (live_ins) |local| {
             if (whole.contains(local)) {
                 try params.append(arena, .{
@@ -3273,7 +3273,7 @@ const Pass = struct {
                 site.param = for (param_paths.items[first_param..], first_param..) |param_path, param_index| {
                     if (param_path.len == path.len and stepsBegin(path, param_path)) break @intCast(param_index);
                 } else new_param: {
-                    try params.append(arena, try self.projectionParam(site.*));
+                    try params.append(arena, try self.accessParam(site.*));
                     try param_paths.append(arena, path);
                     break :new_param @intCast(params.items.len - 1);
                 };
@@ -3303,7 +3303,7 @@ const Pass = struct {
 
     /// The parameter for the part `site`'s cut path reaches: a fresh local
     /// the template reads, and the source body's access of the part.
-    fn projectionParam(self: *Pass, site: ProjectionSite) Common.LowerError!PrefixParam {
+    fn accessParam(self: *Pass, site: AccessRead) Common.LowerError!PrefixParam {
         const program = self.program;
         const cut = site.cutAccess();
         const access = site.chain[cut.index];
@@ -3330,17 +3330,17 @@ const Pass = struct {
         };
     }
 
-    fn projectionSite(self: *Pass, arena: Allocator, root: Ast.LocalId, chain: []const Ast.ExprId) Allocator.Error!ProjectionSite {
+    fn accessRead(self: *Pass, arena: Allocator, root: Ast.LocalId, chain: []const Ast.ExprId) Allocator.Error!AccessRead {
         const program = self.program;
-        var steps: std.ArrayList(ProjectionStep) = .empty;
+        var steps: std.ArrayList(AccessStep) = .empty;
         const reached = try arena.alloc(u32, chain.len);
         for (chain, reached) |access, *count| {
             switch (program.getExpr(access).data) {
                 .field_access => |field| for (0..field.segments.len) |segment_index| {
                     try steps.append(arena, .{ .field = program.fieldAccessSegmentAt(field.segments, segment_index).field });
                 },
-                .tuple_access => |tuple_access| try steps.append(arena, .{ .elem = tuple_access.elem_index }),
-                .local, .unit, .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .@"unreachable", .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => Common.invariant("a projection chain held an expression that is not an access"),
+                .tuple_access => |tuple_access| try steps.append(arena, .{ .item = tuple_access.elem_index }),
+                .local, .unit, .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .@"unreachable", .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => Common.invariant("an access chain held an expression that is not an access"),
             }
             count.* = @intCast(steps.items.len);
         }
@@ -16022,7 +16022,7 @@ fn recordFieldType(program: *const Ast.Program, ty: Type.TypeId, name: names.Rec
 }
 
 /// Whether `path` begins with every step of `prefix`.
-fn stepsBegin(path: []const Pass.ProjectionStep, prefix: []const Pass.ProjectionStep) bool {
+fn stepsBegin(path: []const Pass.AccessStep, prefix: []const Pass.AccessStep) bool {
     if (prefix.len > path.len) return false;
     for (path[0..prefix.len], prefix) |step, prefix_step| {
         if (!std.meta.eql(step, prefix_step)) return false;

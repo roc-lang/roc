@@ -12670,7 +12670,7 @@ into a prefix function, reserved then and written like a worker in the
 source function's root context, and the source body becomes the same
 statements with a binding of the run's live-out to a call on its live-ins in
 place of each run. A live-in the run reads only through record field and
-tuple element accesses is not passed whole: the call passes the parts it
+tuple item accesses is not passed whole: the call passes the parts it
 reads, each the shortest access path of a read that no other read's shorter
 path begins, so no two arguments share a part. Passed whole, a record would
 keep every field alive across the call, and a field a later run updates
