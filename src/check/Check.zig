@@ -892,6 +892,12 @@ retired_operand_pool: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
 /// `replaceExprWithRuntimeErrorAfterOperands`, kept with their capacity like
 /// `row_union_scratch`.
 kept_operands_scratch: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
+/// Every expression `replaceExprWithRuntimeErrorAfterOperands` replaced with
+/// a runtime error that evaluates operands. An evaluated operand's type can
+/// come to reach an error after the replacement, and the erroneous-value
+/// sweep then ends the evaluated operands before it
+/// (`endEvaluatedOperandsAtLateErroneousOperands`).
+runtime_errors_after_operands: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
 /// Annotations that describe host-boundary values (hosted lambdas and
 /// `provides` defs). Their rows are generated as written—implicit polarity
 /// opening does not apply across the host boundary. Populated once per check
@@ -2099,6 +2105,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .retired_operand_sequences = .keyed,
     .retired_operand_pool = .keyed,
     .kept_operands_scratch = .scratch,
+    .runtime_errors_after_operands = .settled,
     .host_boundary_annotations = .input,
     .implicit_open_exts = .keyed,
     .bounding_annotation = .lexical,
@@ -19892,6 +19899,40 @@ fn replaceExprWithRuntimeErrorAfterOperands(
     self.retireInvalidatedRecordDefaults(expr_idx);
     const evaluated = try self.cir.store.appendExprSpan(kept);
     try self.cir.store.replaceExprWithRuntimeErrorAfter(expr_idx, diagnostic_idx, evaluated);
+    try self.runtime_errors_after_operands.append(self.gpa, expr_idx);
+}
+
+/// End the evaluated operands of each runtime error that evaluates operands
+/// before the first one whose type has come to reach an error since the
+/// runtime error replaced its expression, exactly as
+/// `replaceExprWithRuntimeErrorAfterOperands` ends them when the operand's
+/// type reaches an error at the replacement: such an operand is itself
+/// erroneous, so the crash happens where it would be evaluated. A lambda the
+/// runtime error evaluates can come to have an erroneous type this way when
+/// its body reads the value the runtime error replaced (`g = [1].map(|_n| g,
+/// h)` relates `g` to the rejected call's type, which becomes `.err` when
+/// the call is retired).
+fn endEvaluatedOperandsAtLateErroneousOperands(self: *Self) Allocator.Error!void {
+    // A store that has never held error content has no type to reach one.
+    if (!self.types.mayContainErrorState()) return;
+    const count = self.runtime_errors_after_operands.items.len;
+    var index: usize = 0;
+    while (index < count) : (index += 1) {
+        const expr_idx = self.runtime_errors_after_operands.items[index];
+        const runtime_error = self.cir.store.exprAs(expr_idx, .e_runtime_error) orelse continue;
+        const evaluated = self.cir.store.sliceExpr(runtime_error.evaluated);
+        const erroneous_index = for (evaluated, 0..) |operand, operand_index| {
+            if (self.cir.store.exprKind(operand) == .e_runtime_error or self.erroneous_value_exprs.contains(operand)) continue;
+            if (try self.varReachesError(ModuleEnv.varFrom(operand))) break operand_index;
+        } else continue;
+        const start: u32 = @intCast(self.retired_operand_pool.items.len);
+        defer self.retired_operand_pool.shrinkRetainingCapacity(start);
+        try self.retired_operand_pool.appendSlice(self.gpa, evaluated[0 .. erroneous_index + 1]);
+        try self.replaceExprWithRuntimeErrorAfterOperands(expr_idx, runtime_error.diagnostic, .{ .start = start, .len = @intCast(erroneous_index + 1) });
+    }
+    // Each runtime error ended above was appended again, and is already
+    // listed.
+    self.runtime_errors_after_operands.shrinkRetainingCapacity(count);
 }
 
 fn literalDispatchPlanMatchesConstraint(
@@ -45255,27 +45296,6 @@ fn retireConsumersOfLateErroneousOperands(self: *Self) Allocator.Error!void {
         if (!entry.value_ptr.evaluates_operands) continue;
         _ = try self.retireConsumerOfLateErroneousOperand(entry.key_ptr.*, &operands);
     }
-    // An operand a retired expression still evaluates is itself erroneous
-    // once its type reaches an error, exactly as checking makes an
-    // expression erroneous when its type reaches one as it finishes: a
-    // lambda whose body reads a value retired since, say. The expression
-    // then evaluates its operands only up to that one.
-    var resequenced: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
-    defer resequenced.deinit(self.gpa);
-    var sequences = self.retired_operand_sequences.iterator();
-    while (sequences.next()) |entry| {
-        const sequence = entry.value_ptr.*;
-        for (self.retired_operand_pool.items[sequence.start..][0..sequence.len]) |operand| {
-            if (self.call_operand_type_error_exprs.items[nodeSlot(operand)]) continue;
-            if (self.cir.store.exprKind(operand) == .e_runtime_error) continue;
-            if (!try self.varReachesError(ModuleEnv.varFrom(operand))) continue;
-            self.call_operand_type_error_exprs.items[nodeSlot(operand)] = true;
-            try self.markErroneousValueExpr(operand);
-            try resequenced.append(self.gpa, entry.key_ptr.*);
-            break;
-        }
-    }
-    for (resequenced.items) |expr_idx| try self.recordRetiredOperandSequence(expr_idx);
     var index: usize = 0;
     while (index < self.late_rejectable_operand_consumers.items.len) {
         switch (self.late_rejectable_operand_consumers.items[index]) {
@@ -45333,6 +45353,7 @@ fn retireErroneousLookupOccurrence(self: *Self, expr_idx: CIR.Expr.Idx) Allocato
 fn poisonErroneousValueExprs(self: *Self) Allocator.Error!void {
     try self.retireForLoopsOverLateRejectedIterables();
     try self.retireConsumersOfLateErroneousOperands();
+    try self.endEvaluatedOperandsAtLateErroneousOperands();
 
     var rejected_defs = self.rejected_destructure_defs.iterator();
     while (rejected_defs.next()) |entry| {
