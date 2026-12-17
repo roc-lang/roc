@@ -198,18 +198,13 @@ pub fn expect(self: *Parser, expected: Token.Tag) error{ExpectedNotFound}!void {
     self.advance();
 }
 
-/// Whether the token at `pos` is the header keyword `keyword`: a `LowerIdent`
+/// Whether the current token is the header keyword `keyword`: a `LowerIdent`
 /// spelled like it. Header keywords are ordinary names outside the header, so
 /// the tokenizer never gives them keyword tags; see `Token.header_keywords`.
-fn isHeaderKeywordAt(self: *Parser, pos: Token.Idx, comptime keyword: Token.Tag) bool {
+fn peekHeaderKeyword(self: *Parser, comptime keyword: Token.Tag) bool {
     const text = comptime Token.keywordText(keyword) orelse @compileError(@tagName(keyword) ++ " is not a keyword token");
     comptime std.debug.assert(Token.header_keywords.get(text) == keyword);
-    return self.peekAt(pos) == .LowerIdent and std.mem.eql(u8, self.tokenText(pos), text);
-}
-
-/// Whether the current token is the header keyword `keyword`.
-fn peekHeaderKeyword(self: *Parser, comptime keyword: Token.Tag) bool {
-    return self.isHeaderKeywordAt(self.pos, keyword);
+    return self.peek() == .LowerIdent and std.mem.eql(u8, self.tokenText(self.pos), text);
 }
 
 /// Accept the current token as the header keyword `keyword`: retag it with
