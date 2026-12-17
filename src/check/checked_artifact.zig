@@ -23398,12 +23398,26 @@ fn publishLiteralArgumentRoots(
     // Own sites: each open literal conversion plan is an literal requirement of the
     // innermost scheme around it: a template's, or a defaulted-field
     // expression's.
+    // Only an open literal conversion plan is an own site; the others need
+    // no scope key.
+    const isOwnSite = struct {
+        fn get(table: *const static_dispatch.StaticDispatchPlanTable, plan_id: static_dispatch.StaticDispatchPlanId) bool {
+            const plan = table.plans.items()[@backingInt(plan_id)];
+            if (literalKindOfPlan(table, plan) == null) return false;
+            return switch (plan.resolution) {
+                .evidence_dependent, .direct_parametric => true,
+                .direct_closed, .checked_error, .@"unreachable", .structural => false,
+                .direct_pending => checkedArtifactInvariant("a literal conversion plan was left pending at literal argument publication", .{}),
+            };
+        }
+    }.get;
     const OwnSite = struct { plan: static_dispatch.StaticDispatchPlanId, key: ScopeKey };
     var own_sites = std.ArrayListUnmanaged(OwnSite).empty;
     defer own_sites.deinit(allocator);
     for (templates.templates.items(), 0..) |template, template_index| {
         const start = template.static_dispatch_plans.start;
         for (plans.template_refs.items()[start..][0..template.static_dispatch_plans.len], 0..) |plan_id, i| {
+            if (!isOwnSite(plans, plan_id)) continue;
             try own_sites.append(allocator, .{ .plan = plan_id, .key = scopeKeyOf(@intCast(template_index), template_iterator_refs.plan_scopes[start + i]) });
         }
     }
@@ -23411,22 +23425,21 @@ fn publishLiteralArgumentRoots(
         const span = template_iterator_refs.default_plan_refs;
         var plan_start: u32 = 0;
         for (default_roots, 0..) |root, ordinal| {
-            for (plan_start..root.plan_end) |i| try own_sites.append(allocator, .{
-                .plan = plans.template_refs.items()[span.start + i],
-                .key = defaultScopeKey(@intCast(ordinal), template_iterator_refs.plan_scopes[span.start + i]),
-            });
+            for (plan_start..root.plan_end) |i| {
+                const plan_id = plans.template_refs.items()[span.start + i];
+                if (!isOwnSite(plans, plan_id)) continue;
+                try own_sites.append(allocator, .{
+                    .plan = plan_id,
+                    .key = defaultScopeKey(@intCast(ordinal), template_iterator_refs.plan_scopes[span.start + i]),
+                });
+            }
             plan_start = root.plan_end;
         }
     }
     {
         for (own_sites.items) |own_site| {
             const plan = plans.plans.items()[@backingInt(own_site.plan)];
-            const kind = literalKindOfPlan(plans, plan) orelse continue;
-            switch (plan.resolution) {
-                .evidence_dependent, .direct_parametric => {},
-                .direct_closed, .checked_error, .@"unreachable", .structural => continue,
-                .direct_pending => checkedArtifactInvariant("a literal conversion plan was left pending at literal argument publication", .{}),
-            }
+            const kind = literalKindOfPlan(plans, plan).?;
             const key = own_site.key;
             const entry = try scope_states.getOrPut(allocator, key);
             if (!entry.found_existing) entry.value_ptr.* = .{};
