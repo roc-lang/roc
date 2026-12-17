@@ -23466,10 +23466,8 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: Fx, env: *Env) std.m
     // and every use of it is erroneous at the use. An annotation-only or
     // hosted declaration has no right-hand side to evaluate.
     const annotation_erroneous = if (applied_annotation) |annotation_idx| self.cir.store.getAnnotation(annotation_idx).erroneous else false;
-    const has_body = switch (self.cir.store.exprKind(def.expr)) {
-        .e_anno_only, .e_hosted_lambda => false,
-        else => true,
-    };
+    const def_expr_kind = self.cir.store.exprKind(def.expr);
+    const has_body = def_expr_kind != .e_anno_only and def_expr_kind != .e_hosted_lambda;
     const value_always_crashes = (applied_annotation == null or (annotation_erroneous and has_body)) and platform_required == null and !def_does_fx.isEffectful() and
         self.patternNodeTag(def.pattern) == .pattern_identifier and
         !def_is_function and
@@ -33689,10 +33687,8 @@ const ExprCheckFrame = struct {
             // every reference to one with an erroneous annotation is already
             // erroneous at the reference, and a hosted declaration stays the
             // declaration the platform's hosted section maps.
-            const names_value = switch (checker.cir.store.exprKind(self.expr_idx)) {
-                .e_anno_only, .e_hosted_lambda => false,
-                else => true,
-            };
+            const expr_kind = checker.cir.store.exprKind(self.expr_idx);
+            const names_value = expr_kind != .e_anno_only and expr_kind != .e_hosted_lambda;
             if (names_value and (!annotation_result.isEstablished() or annotation_erroneous)) {
                 // Suppression by an erroneous annotation does not establish
                 // the relation either; its executable value must be retired.
