@@ -3734,7 +3734,7 @@ pub const SyntaxChecker = struct {
                     resolved_module_name = resolveModuleAlias(module_env, module_name);
                 }
                 // Get completions from the specified module
-                try builder.addModuleMemberCompletions(module_lookup_env, resolved_module_name, module_env_opt);
+                try builder.addModuleMemberCompletions(module_lookup_env, build.absolute_path, resolved_module_name, module_env_opt);
 
                 // Always add tag completions for nominal types, not just as fallback.
                 // This handles e.g. `Record.` where Record is both a module and a nominal type.

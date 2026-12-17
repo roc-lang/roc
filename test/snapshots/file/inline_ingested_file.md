@@ -100,7 +100,7 @@ NO CHANGE
 			(e-lookup-external
 				(builtin))
 			(e-runtime-error (tag "erroneous_value_expr"))))
-	(s-import (mod "Json")
+	(s-import (mod "Json") (alias "Json")
 		(exposes)))
 ~~~
 # TYPES
