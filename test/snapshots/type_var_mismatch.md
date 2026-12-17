@@ -36,7 +36,7 @@ TYPE MISMATCH - type_var_mismatch.md:7:9:7:11
 		(document
 			(source-region (file "type_var_mismatch.md") (start 7 9) (end 7 11) (annotation error) (line-text "\titem = 42"))
 			(line-break)
-			(reflow "The type was determined to be non-numeric here:")
+			(reflow "It gets that type from here:")
 			(line-break)
 			(source-region (file "type_var_mismatch.md") (start 11 34) (end 11 38) (annotation error) (line-text "\tresult = List.first(list).ok_or(item)"))
 			(line-break)

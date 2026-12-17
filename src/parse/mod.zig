@@ -1737,3 +1737,39 @@ test "a return whose removal would join its value to a multiline string is not r
         try std.testing.expectEqual(case.redundant.len, found);
     }
 }
+
+test "issue 13604: call argument end diagnostic spaces its example and omits the found-token sentence" {
+    // Repro for https://github.com/roc-lang/roc/issues/13604: the "expected call
+    // argument end" diagnostic puts a blank line between "For example:" and its
+    // code example, and does not end with an "I found ... here." sentence.
+    const reporting = @import("reporting");
+    const gpa = std.testing.allocator;
+    const source =
+        \\x = Sparkline.bars(prices 100.0, 28.0, color)
+    ;
+
+    var env = try CommonEnv.init(gpa, source);
+    defer env.deinit(gpa);
+
+    const ast = try file(gpa, &env);
+    defer ast.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), ast.parse_diagnostics.items.len);
+    try std.testing.expectEqual(AST.Diagnostic.Tag.expected_expr_apply_close_round, ast.parse_diagnostics.items[0].tag);
+
+    var report = try ast.parseDiagnosticToReport(&env, ast.parse_diagnostics.items[0], gpa, "main.roc");
+    defer report.deinit();
+
+    var writer = std.Io.Writer.Allocating.init(gpa);
+    defer writer.deinit();
+    try reporting.renderReportToPlain(&report, &writer.writer, .{
+        .color_preference = .never,
+        .is_tty = false,
+        .render_target = .color_terminal,
+        .max_line_width = 80,
+    });
+    const rendered = writer.written();
+
+    try std.testing.expect(std.mem.find(u8, rendered, "For example:\n\n    add(1, 2)") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "I found") == null);
+}

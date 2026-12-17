@@ -36,7 +36,7 @@ INVALID TUPLE ACCESS - fuzz_hang_004.md:1:27:1:35
 		(document
 			(source-region (file "fuzz_hang_004.md") (start 1 10) (end 1 11) (annotation error) (line-text "s={match 0{[]=>[][]=>{{()}{}.70000}}}a=||{}"))
 			(line-break)
-			(reflow "The type was determined to be non-numeric here:")
+			(reflow "It gets that type from here:")
 			(line-break)
 			(source-region (file "fuzz_hang_004.md") (start 1 12) (end 1 14) (annotation error) (line-text "s={match 0{[]=>[][]=>{{()}{}.70000}}}a=||{}"))
 			(line-break)

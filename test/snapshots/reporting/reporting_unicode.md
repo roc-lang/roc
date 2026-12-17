@@ -22,13 +22,23 @@ TYPE MISMATCH - reporting_unicode.md:2:12:2:25
 		(document
 			(source-region (file "reporting_unicode.md") (start 2 12) (end 2 25) (annotation error) (line-text "greeting = \"héllo 🐢\""))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "U64")
-			(annotation-end))))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or another type with a")
+			(reflow " ")
+			(annotated code "from_quote")
+			(reflow " ")
+			(reflow "method."))))
 ~~~
 # CLI
 ~~~text
@@ -39,9 +49,12 @@ This string literal is being used where a non-string type is needed.
 greeting = "héllo 🐢"
            ^^^^^^^^^^
 
-The type was determined to be:
+Other code expects this to have the type:
 
     U64
+
+String literals can only have the type Str, or another type with a from_quote
+method.
 
 ~~~
 # MARKDOWN
@@ -53,9 +66,11 @@ greeting = "héllo 🐢"
 ```
            ^^^^^^^^^^
 
-The type was determined to be:
+Other code expects this to have the type:
 
     U64
+
+String literals can only have the type `Str`, or another type with a `from_quote` method.
 
 ~~~
 # HTML
@@ -67,9 +82,11 @@ This string literal is being used where a non-string type is needed.<br>
 <div class="source-region"><pre class="error">greeting = &quot;héllo 🐢&quot;
            ^^^^^^^^^^
 </pre></div><br>
-The type was determined to be:<br>
+Other code expects this to have the type:<br>
 <br>
-<pre class="code-block">&nbsp;&nbsp;&nbsp;&nbsp;U64</pre></div>
+<pre class="code-block">&nbsp;&nbsp;&nbsp;&nbsp;U64</pre><br>
+<br>
+String literals can only have the type <code class="code">Str</code>, or another type with a <code class="code">from_quote</code> method.</div>
 </div>
 ~~~
 # LSP
@@ -78,7 +95,9 @@ This string literal is being used where a non-string type is needed.
 greeting = "héllo 🐢"
            ^^^^^^^^^^
 
-The type was determined to be:
+Other code expects this to have the type:
 
   U64
+
+String literals can only have the type Str, or another type with a from_quote method.
 ~~~
