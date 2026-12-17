@@ -1879,13 +1879,17 @@ pub const Def = struct {
     /// a static-data request thunk or a procedure-binding root, identified by
     /// the checked request that produced it. Null when `fn_id` is present.
     root_identity: ?names.TypeDigest = null,
+    /// Where the function is defined: the lambda it was written as, or for a
+    /// function that is not a source lambda, the expression it evaluates.
+    /// Debug info names this as the procedure's declaration.
+    decl_loc: base.SourceLoc,
     args: Span(TypedLocal),
     body: FnBody,
     ret: Type.TypeId,
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(Def) == 68);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(Def) == 80);
 }
 
 /// Body availability for a top-level or generated Monotype definition.
@@ -1924,13 +1928,17 @@ pub const NestedDef = struct {
     /// The function specialization this definition lowers, whose
     /// `Fn.source` is the definition's function template.
     fn_id: FnId,
+    /// Where the function is defined: the lambda it was written as, or for a
+    /// function that is not a source lambda, the expression it evaluates.
+    /// Debug info names this as the procedure's declaration.
+    decl_loc: base.SourceLoc,
     args: Span(TypedLocal),
     body: ExprId,
     ret: Type.TypeId,
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(NestedDef) == 24);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(NestedDef) == 36);
 }
 
 /// Source procedure names for runtime diagnostics, keyed by generated symbol.
@@ -2838,6 +2846,11 @@ pub const ProgramBuilder = struct {
         return id;
     }
 
+    /// The source location `addExpr` recorded for `id`.
+    pub fn exprLoc(self: *const ProgramBuilder, id: ExprId) base.SourceLoc {
+        return self.expr_locs.get(@backingInt(id));
+    }
+
     pub fn exprsView(self: *const ProgramBuilder) []const Expr {
         return self.exprs.unsafeRawItemsForView();
     }
@@ -3479,6 +3492,7 @@ test "monotype call target verifier checks local slots" {
         try program.defs.append(std.testing.allocator, .{
             .symbol = undefined, // symbol is not inspected by the call-target verifier
             .fn_id = .some(fn_id),
+            .decl_loc = base.SourceLoc.none,
             .args = Span(TypedLocal).empty(),
             .body = .{ .hosted = .empty() },
             .ret = unit_ty,

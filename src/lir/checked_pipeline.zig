@@ -271,9 +271,9 @@ pub const TargetConfig = struct {
     zero_dict_seed: bool = false,
     /// Allow `List.map` and `List.update` to reuse a unique input list's
     /// allocation. Map additionally requires interchangeable input and output
-    /// element layouts. Optimized builds enable this; dev builds and
-    /// compile-time evaluation leave it off so the in-place branches are
-    /// dropped during lowering.
+    /// element layouts. Every `.boxy` build and optimized `.lss` builds enable
+    /// this; unoptimized `.lss` builds leave it off so the in-place branches
+    /// are dropped during lowering.
     list_in_place_map: bool = false,
     /// Record each platform entrypoint's host boundary digest in its root
     /// metadata. Only consumers that compare host interfaces across hot
