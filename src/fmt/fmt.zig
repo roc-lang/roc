@@ -7160,6 +7160,7 @@ test "multiline pipe grouped in a pipe target expands like other parenthesized p
         .{ .input = "t = 0 |> (# c\n0\n|> a).p.y()", .expected = "t = 0\n\t|> ( # c\n\t\t0\n\t\t\t|> a\n\t).p.y()\n" },
         .{ .input = "t = 0 |> (0\n|> a # c\n).p.y()", .expected = "t = 0\n\t|> (\n\t\t0\n\t\t\t|> a # c\n\t).p.y()\n" },
         .{ .input = "t = 0 |> (0 |> a).p.y()", .expected = "t = 0 |> (0 |> a).p.y()\n" },
+        .{ .input = "t = 0 |> (0\n|> a\n.p()).y()", .expected = "t = 0\n\t|> (\n\t\t0\n\t\t\t|> a\n\t).p().y()\n" },
     };
     for (cases) |case| {
         const result = try moduleFmtsStable(std.testing.allocator, case.input, false);
