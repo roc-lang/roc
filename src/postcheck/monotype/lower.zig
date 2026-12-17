@@ -15574,7 +15574,7 @@ const Builder = struct {
 
             const lowered = (try ctx.runLower(.{ .callsite_intrinsic = try ctx.boxLowerTask(BodyContext.CallsiteIntrinsicTask, .{
                 .intrinsic = boundary.intrinsic,
-                .checked_expr_id = boundary.checked_expr_id,
+                .site = boundary.site,
                 .source_fn_ty = boundary.source_fn_ty,
                 .operands = boundary.operands,
                 .callable_node = boundary.callable_node,
@@ -18846,25 +18846,39 @@ const DraftDeferredStructuralSerialization = struct {
     lexical: DraftCodecLexicalContext,
 };
 
+/// The operands of one call-site intrinsic body: the checked arguments of a
+/// direct call or a method dispatch, which the body lowers itself, or the
+/// parameters of the intrinsic's wrapper procedure, already lowered, when the
+/// intrinsic is used as a function value (`.map(Encoding.FieldName.name)`).
+const CallsiteIntrinsicOperands = union(enum) {
+    direct_call: []const CIR.Expr.Idx,
+    dispatch: []const static_dispatch.StaticDispatchOperand,
+    wrapper_params: DraftSpan(DraftExprId),
+};
+
+/// Where a call-site intrinsic body is generated: in place of a checked call
+/// or dispatch expression, or as the whole body of the intrinsic's wrapper
+/// procedure specialization. Functions the body generates take their identity
+/// from it.
+const CallsiteIntrinsicSite = union(enum) {
+    checked_call: ExprSite,
+    wrapper_body,
+};
+
 /// One call-site intrinsic whose callable request still carried unresolved
 /// component cells at body-lowering time (e.g. a `FieldName(shape)` whose
 /// shape row stays widenable until final sealing). The reservation keeps the
 /// callable's result node live; emission lowers the intrinsic body under the
 /// frozen final-type sealer.
-const CheckedIntrinsicOperands = union(enum) {
-    direct_call: []const CIR.Expr.Idx,
-    dispatch: []const static_dispatch.StaticDispatchOperand,
-};
-
 const DraftDeferredCallsiteIntrinsic = struct {
     view: ModuleView,
     owner_template: names.ProcTemplate,
     owner: DraftOwner,
     expr: DraftExprId,
     intrinsic: checked.IntrinsicId,
-    checked_expr_id: ExprSite,
+    site: CallsiteIntrinsicSite,
     source_fn_ty: checked.CheckedTypeId,
-    operands: CheckedIntrinsicOperands,
+    operands: CallsiteIntrinsicOperands,
     pre_lowered_args: ?DraftSpan(DraftExprId),
     callable_node: NodeId,
     evidence: EvidenceChain,
@@ -31130,7 +31144,7 @@ const BodyContext = struct {
                     .field_names_iter,
                     .field_names_for_size,
                     .field_name,
-                    => Common.invariant("encoding intrinsic wrapper must lower through a checked direct call"),
+                    => try self.lowerCallsiteIntrinsicWrapperAtNode(wrapper.intrinsic, template.checked_fn_root, fn_node, ret_cell),
                 };
             },
         };
@@ -35921,13 +35935,13 @@ const BodyContext = struct {
 
     const InterpolationLet = struct { pat: DraftPatId, value: DraftExprId };
 
-    /// A call-site intrinsic whose arguments lower as child tasks, in
+    /// A call-site intrinsic whose checked arguments lower as child tasks, in
     /// argument order, before its generated body.
     const CallsiteIntrinsicTask = struct {
         intrinsic: checked.IntrinsicId,
-        checked_expr_id: ExprSite,
+        site: CallsiteIntrinsicSite,
         source_fn_ty: checked.CheckedTypeId,
-        operands: CheckedIntrinsicOperands,
+        operands: CallsiteIntrinsicOperands,
         /// The callable request node: at a call site, the initial node the
         /// intrinsic's result source refines when the task starts.
         callable_node: NodeId,
@@ -40265,7 +40279,7 @@ const BodyContext = struct {
             frame.cursor = 4;
             return try requestLowerBoxed(self, .callsite_intrinsic, CallsiteIntrinsicTask{
                 .intrinsic = intrinsic,
-                .checked_expr_id = dispatchPlanSite(self.view, plan_id),
+                .site = .{ .checked_call = dispatchPlanSite(self.view, plan_id) },
                 .source_fn_ty = plan.callable_ty,
                 .operands = .{ .dispatch = plan_args },
                 .callable_node = callable_node,
@@ -41778,7 +41792,7 @@ const BodyContext = struct {
         const source_fn_ty = self.directCallInstantiationSourceFnType(target, call.sourceFnTy(self.view));
         return .{ .callsite_intrinsic = try self.boxLowerTask(CallsiteIntrinsicTask, .{
             .intrinsic = intrinsic,
-            .checked_expr_id = checked_expr_id,
+            .site = .{ .checked_call = checked_expr_id },
             .source_fn_ty = source_fn_ty,
             .operands = .{ .direct_call = call.args },
             .callable_node = try self.directCallTypeNode(checked_ret_ty, call, source_fn_ty, expected_ret_node),
@@ -41786,20 +41800,27 @@ const BodyContext = struct {
         }) };
     }
 
+    /// The number of operands a call-site intrinsic's body takes.
+    fn callsiteIntrinsicArity(intrinsic: checked.IntrinsicId) usize {
+        return intrinsic.callsiteArity() orelse
+            Common.invariant("non-call-site intrinsic reached call-site lowering");
+    }
+
     /// Return checked expression operands for a call-site intrinsic without
-    /// allocating. Method dispatch is valid here only when every operand is a
+    /// allocating; a wrapper body's operands are its parameters, which have
+    /// none. Method dispatch is valid here only when every operand is a
     /// source expression; compiler-generated dispatch operands have their own
     /// explicit lowering protocols.
     fn checkedCallsiteIntrinsicArgs(
         _: *BodyContext,
         intrinsic: checked.IntrinsicId,
-        operands: CheckedIntrinsicOperands,
+        operands: CallsiteIntrinsicOperands,
         storage: *[checked.IntrinsicId.max_callsite_arity]CIR.Expr.Idx,
     ) []const CIR.Expr.Idx {
-        const expected_arity: usize = intrinsic.callsiteArity() orelse
-            Common.invariant("non-call-site intrinsic reached call-site lowering");
+        const expected_arity = callsiteIntrinsicArity(intrinsic);
         const actual_arity = switch (operands) {
             inline .direct_call, .dispatch => |args| args.len,
+            .wrapper_params => |params| params.len,
         };
         if (actual_arity != expected_arity) {
             Common.invariant("checked call-site intrinsic had an unexpected arity");
@@ -41818,12 +41839,13 @@ const BodyContext = struct {
                 }
                 break :blk storage.*[0..expected_arity];
             },
+            .wrapper_params => &.{},
         };
     }
 
     /// Apply the checked intrinsic's result source to its callable request.
-    /// Result queries and call-site lowering share these exact graph relations;
-    /// the intrinsic wrapper never supplies an ordinary procedure body.
+    /// Result queries, call-site lowering, and the intrinsic's wrapper body
+    /// share these exact graph relations.
     fn callsiteIntrinsicRequestNode(
         self: *BodyContext,
         intrinsic: checked.IntrinsicId,
@@ -41840,19 +41862,61 @@ const BodyContext = struct {
         };
     }
 
-    /// Lower every syntax form for a call-site intrinsic through one exact
-    /// monomorphic body generator. The checked callable request owns the
-    /// specialization cells; neither source syntax nor the intrinsic wrapper
-    /// is a later type authority.
+    /// The body of a call-site intrinsic used as a function value
+    /// (`.map(Encoding.FieldName.name)`), whose wrapper procedure is then
+    /// specialized like any other: the body a checked call generates in
+    /// place, over the specialization's parameters. The specialization's
+    /// request is the callable request, so the body defers exactly as a
+    /// call's does, and a `ParseTagUnionSpec.parse` body generates its
+    /// payload parsers under the codec contract the specialization inherits
+    /// from the use that requested it.
+    fn lowerCallsiteIntrinsicWrapperAtNode(
+        self: *BodyContext,
+        intrinsic: checked.IntrinsicId,
+        source_fn_ty: checked.CheckedTypeId,
+        fn_node: NodeId,
+        ret_cell: DraftTypeCell,
+    ) Allocator.Error!LoweredTemplateBody {
+        const fn_nodes = try self.graph.functionNodes(fn_node);
+        const arity = callsiteIntrinsicArity(intrinsic);
+        if (fn_nodes.args.len != arity) Common.invariant("call-site intrinsic wrapper specialization had an unexpected arity");
+
+        var params: [checked.IntrinsicId.max_callsite_arity]DraftTypedLocal = undefined;
+        var param_exprs: [checked.IntrinsicId.max_callsite_arity]DraftExprId = undefined;
+        for (fn_nodes.args, params[0..arity], param_exprs[0..arity]) |arg_node, *param, *param_expr| {
+            const cell = DraftTypeCell.fromGraphNode(arg_node);
+            const local = try self.addLocalWithBinderCell(self.builder.symbols.fresh(), cell, null);
+            param.* = .{ .local = local, .ty = cell };
+            param_expr.* = try self.addExprWithTypeCell(cell, .{ .local = local });
+        }
+        const body = (try self.runLower(.{ .callsite_intrinsic = try self.boxLowerTask(CallsiteIntrinsicTask, .{
+            .intrinsic = intrinsic,
+            .site = .wrapper_body,
+            .source_fn_ty = source_fn_ty,
+            .operands = .{ .wrapper_params = try self.draft.addExprSpan(param_exprs[0..arity]) },
+            .callable_node = fn_node,
+        }) })).exprValue();
+        return .{
+            .args = try self.draft.addTypedLocalSpan(params[0..arity]),
+            .body = body,
+            .ret = ret_cell,
+        };
+    }
+
+    /// Lower every syntax form for a call-site intrinsic, and its wrapper
+    /// body, through one exact monomorphic body generator. The checked
+    /// callable request owns the specialization cells; neither source syntax
+    /// nor the intrinsic wrapper is a later type authority.
     fn stepCallsiteIntrinsic(self: *BodyContext, task: *CallsiteIntrinsicTask, input: ?LowerResult) Allocator.Error!LowerStep {
         switch (task.stage) {
             .start => {
                 var checked_arg_storage: [checked.IntrinsicId.max_callsite_arity]CIR.Expr.Idx = undefined;
                 task.args = try self.allocator.dupe(CIR.Expr.Idx, self.checkedCallsiteIntrinsicArgs(task.intrinsic, task.operands, &checked_arg_storage));
+                const arity = callsiteIntrinsicArity(task.intrinsic);
                 if (task.deferred_body) |deferred| {
                     if (deferred.pre_lowered_args) |span| {
                         const lowered = self.exprSpan(span);
-                        if (lowered.len != task.args.len) Common.invariant("ParseTagUnionSpec.parse pre-lowered argument arity differed from its checked call");
+                        if (lowered.len != arity) Common.invariant("deferred call-site intrinsic pre-lowered argument arity differed from the intrinsic's");
                         try self.beginCallsiteIntrinsicBody(task);
                         @memcpy(task.lowered_args[0..lowered.len], lowered);
                         return try self.finishCallsiteIntrinsic(task);
@@ -41862,9 +41926,13 @@ const BodyContext = struct {
                 }
                 task.callable_node = try self.callsiteIntrinsicRequestNode(task.intrinsic, task.callable_node);
                 const callable = try self.graph.functionNodes(task.callable_node);
-                if (callable.args.len != task.args.len) {
+                if (callable.args.len != arity) {
                     Common.invariant("checked call-site intrinsic request had an unexpected arity");
                 }
+                const wrapper_params: ?DraftSpan(DraftExprId) = switch (task.operands) {
+                    .wrapper_params => |params| params,
+                    .direct_call, .dispatch => null,
+                };
 
                 if (!self.frozen_sealed_emission) {
                     var unresolved = !try self.graph.typeIsResolved(callable.ret);
@@ -41878,7 +41946,10 @@ const BodyContext = struct {
                         // Structural tag-union parsing always generates a codec
                         // body, so it follows the same prepare/freeze/emit
                         // boundary whether or not this particular request
-                        // happens to be resolved yet.
+                        // happens to be resolved yet. A wrapper body's
+                        // parameters sit at the request's own cells, so they
+                        // have no checked operands to relate and prepare.
+                        if (wrapper_params) |params| return loweredExprStep(try self.deferCallsiteIntrinsic(task, params));
                         task.stage = .deferred_prepared;
                         return requestLowerTask(self, try self.hostedEvidenceTask(.{ .prepare_span = .{
                             .checked_exprs = task.args,
@@ -41887,8 +41958,17 @@ const BodyContext = struct {
                     }
                     // Other intrinsics defer only while their request still
                     // owns live row defaults such as an open
-                    // `FieldName(shape)` row.
-                    if (unresolved) return loweredExprStep(try self.deferCallsiteIntrinsic(task, null));
+                    // `FieldName(shape)` row. A wrapper body's operands are
+                    // its parameters, already lowered.
+                    if (unresolved) return loweredExprStep(try self.deferCallsiteIntrinsic(task, wrapper_params));
+                }
+                if (wrapper_params) |params| {
+                    // The parameters are the specialization's request cells,
+                    // so a FieldNames parameter already holds whatever
+                    // representation the request carries.
+                    try self.beginCallsiteIntrinsicBody(task);
+                    @memcpy(task.lowered_args[0..arity], self.exprSpan(params));
+                    return try self.finishCallsiteIntrinsic(task);
                 }
                 // A `FieldNames` operation reads the generated representation
                 // of its subject, and the subject expression is what carries
@@ -41970,7 +42050,7 @@ const BodyContext = struct {
             .owner = self.draft.current_owner,
             .expr = expr,
             .intrinsic = task.intrinsic,
-            .checked_expr_id = task.checked_expr_id,
+            .site = task.site,
             .source_fn_ty = task.source_fn_ty,
             .operands = task.operands,
             .pre_lowered_args = pre_lowered_args,
@@ -41993,10 +42073,11 @@ const BodyContext = struct {
     /// body lowering every node is already resolved.
     fn beginCallsiteIntrinsicBody(self: *BodyContext, task: *CallsiteIntrinsicTask) Allocator.Error!void {
         const callable = try self.graph.functionNodes(task.callable_node);
-        if (task.args.len > checked.IntrinsicId.max_callsite_arity or callable.args.len != task.args.len) {
+        const arity = callsiteIntrinsicArity(task.intrinsic);
+        if (callable.args.len != arity) {
             Common.invariant("call-site intrinsic body had an unexpected arity");
         }
-        for (callable.args, task.arg_tys[0..task.args.len]) |arg_node, *arg_ty| {
+        for (callable.args, task.arg_tys[0..arity]) |arg_node, *arg_ty| {
             arg_ty.* = try self.currentPhaseTypeForNode(arg_node);
         }
         task.ret_ty = try self.currentPhaseTypeForNode(callable.ret);
@@ -42023,18 +42104,18 @@ const BodyContext = struct {
     }
 
     fn finishCallsiteIntrinsic(self: *BodyContext, task: *CallsiteIntrinsicTask) Allocator.Error!LowerStep {
-        const args = task.args;
-        const arg_tys = task.arg_tys[0..args.len];
-        const lowered_args = task.lowered_args[0..args.len];
+        const arity = callsiteIntrinsicArity(task.intrinsic);
+        const arg_tys = task.arg_tys[0..arity];
+        const lowered_args = task.lowered_args[0..arity];
         const ret_ty = task.ret_ty;
         const lowered = switch (task.intrinsic) {
-            .parse_tag_union => try self.lowerParseTagUnionDecode(args, arg_tys, ret_ty, lowered_args),
-            .field_names_rename_fields => try self.lowerFieldNamesRenameFieldNames(args, arg_tys, ret_ty, lowered_args),
-            .field_names_shortest_name => try self.lowerFieldNamesNameBound(args, arg_tys, ret_ty, .shortest, lowered_args),
-            .field_names_longest_name => try self.lowerFieldNamesNameBound(args, arg_tys, ret_ty, .longest, lowered_args),
-            .field_names_iter => try self.lowerFieldNamesIter(task.checked_expr_id, task.source_fn_ty, args, arg_tys, ret_ty, .all, lowered_args),
-            .field_names_for_size => try self.lowerFieldNamesIter(task.checked_expr_id, task.source_fn_ty, args, arg_tys, ret_ty, .for_size, lowered_args),
-            .field_name => try self.lowerFieldName(args, arg_tys, ret_ty, lowered_args),
+            .parse_tag_union => try self.lowerParseTagUnionDecode(arg_tys, ret_ty, lowered_args),
+            .field_names_rename_fields => try self.lowerFieldNamesRenameFieldNames(arg_tys, ret_ty, lowered_args),
+            .field_names_shortest_name => try self.lowerFieldNamesNameBound(arg_tys, ret_ty, .shortest, lowered_args),
+            .field_names_longest_name => try self.lowerFieldNamesNameBound(arg_tys, ret_ty, .longest, lowered_args),
+            .field_names_iter => try self.lowerFieldNamesIter(task.site, task.source_fn_ty, arg_tys, ret_ty, .all, lowered_args),
+            .field_names_for_size => try self.lowerFieldNamesIter(task.site, task.source_fn_ty, arg_tys, ret_ty, .for_size, lowered_args),
+            .field_name => try self.lowerFieldName(arg_tys, ret_ty, lowered_args),
             .str_inspect, .structural_eq => unreachable, // call-site intrinsic tasks carry only intrinsics with a callsiteArity, which excludes these
         };
         if (task.deferred_body == null) {
@@ -42802,12 +42883,11 @@ const BodyContext = struct {
 
     fn lowerFieldNamesRenameFieldNames(
         self: *BodyContext,
-        args: []const CIR.Expr.Idx,
         arg_tys: []const Type.TypeId,
         ret_ty: Type.TypeId,
         lowered_args: []const DraftExprId,
     ) Allocator.Error!DraftExprId {
-        if (args.len != 2 or arg_tys.len != 2) Common.invariant("FieldNames.rename_fields reached Monotype with an unexpected arity");
+        if (arg_tys.len != 2 or lowered_args.len != 2) Common.invariant("FieldNames.rename_fields reached Monotype with an unexpected arity");
         self.assertSameType(arg_tys[0], ret_ty, "FieldNames.rename_fields result type differed from its field set argument");
 
         const fields_value = lowered_args[0];
@@ -42993,13 +43073,12 @@ const BodyContext = struct {
 
     fn lowerFieldNamesNameBound(
         self: *BodyContext,
-        args: []const CIR.Expr.Idx,
         arg_tys: []const Type.TypeId,
         ret_ty: Type.TypeId,
         bound: FieldNameBound,
         lowered_args: []const DraftExprId,
     ) Allocator.Error!DraftExprId {
-        if (args.len != 1 or arg_tys.len != 1) Common.invariant("FieldNames name bound reached Monotype with an unexpected arity");
+        if (arg_tys.len != 1 or lowered_args.len != 1) Common.invariant("FieldNames name bound reached Monotype with an unexpected arity");
         if (!self.typeHasBuiltinOwner(ret_ty, .u64)) Common.invariant("FieldNames name bound result was not U64");
 
         const fields_value = lowered_args[0];
@@ -43050,12 +43129,11 @@ const BodyContext = struct {
 
     fn lowerFieldName(
         self: *BodyContext,
-        args: []const CIR.Expr.Idx,
         arg_tys: []const Type.TypeId,
         ret_ty: Type.TypeId,
         lowered_args: []const DraftExprId,
     ) Allocator.Error!DraftExprId {
-        if (args.len != 1 or arg_tys.len != 1) Common.invariant("Field.name reached Monotype with an unexpected arity");
+        if (arg_tys.len != 1 or lowered_args.len != 1) Common.invariant("Field.name reached Monotype with an unexpected arity");
         if (!self.typeHasBuiltinOwner(ret_ty, .str)) Common.invariant("Field.name result was not Str");
 
         const field_ty = arg_tys[0];
@@ -43310,9 +43388,8 @@ const BodyContext = struct {
 
     fn lowerFieldNamesIter(
         self: *BodyContext,
-        checked_expr_id: ExprSite,
+        site: CallsiteIntrinsicSite,
         checked_source_ty: checked.CheckedTypeId,
-        args: []const CIR.Expr.Idx,
         arg_tys: []const Type.TypeId,
         ret_ty: Type.TypeId,
         mode: FieldNamesIterMode,
@@ -43322,7 +43399,7 @@ const BodyContext = struct {
             .all => 1,
             .for_size => 2,
         };
-        if (args.len != expected_arity or arg_tys.len != expected_arity) Common.invariant("FieldNames iterator reached Monotype with an unexpected arity");
+        if (arg_tys.len != expected_arity or lowered_args.len != expected_arity) Common.invariant("FieldNames iterator reached Monotype with an unexpected arity");
 
         const shape_ty = self.fieldsShapeType(arg_tys[0]);
         const fields = try GuardedList.dupe(self.allocator, Type.Field, self.recordFieldsForShape(shape_ty));
@@ -43364,7 +43441,7 @@ const BodyContext = struct {
             size_local,
             arg_tys,
             checked_source_ty,
-            checked_expr_id,
+            site,
         );
         if (mode == .for_size) {
             const size_value = lowered_args[1];
@@ -43558,7 +43635,7 @@ const BodyContext = struct {
         size_local: ?DraftLocalId,
         arg_tys: []const Type.TypeId,
         checked_source_ty: checked.CheckedTypeId,
-        source_expr_id: ExprSite,
+        site: CallsiteIntrinsicSite,
     ) Allocator.Error!DraftExprId {
         const fields_backing_ty = namedBackingType(self.typeStore(), fields_ty) orelse
             Common.invariant("generated FieldNames value expected a named backing type");
@@ -43586,7 +43663,7 @@ const BodyContext = struct {
             step_ret_ty,
             if (size_local) |local| FieldNamesSizeFilter{ .local = local, .ty = arg_tys[1] } else null,
             checked_source_ty,
-            source_expr_id,
+            site,
         );
         const body_with_items = try self.wrapLet(items_local, info.items_field.ty, items_expr, body, iter_ty);
         const field_pat = try self.addPat(.{
@@ -43624,7 +43701,7 @@ const BodyContext = struct {
         step_ret_ty: Type.TypeId,
         size_filter: ?FieldNamesSizeFilter,
         checked_source_ty: checked.CheckedTypeId,
-        source_expr_id: ExprSite,
+        site: CallsiteIntrinsicSite,
     ) Allocator.Error!DraftExprId {
         const mode: FieldNamesIterMode = if (size_filter == null) .all else .for_size;
         const Level = struct { index: usize, len: DraftExprId };
@@ -43643,7 +43720,7 @@ const BodyContext = struct {
             scan = index + 1;
         };
         const done_level = levels.pop().?;
-        const done_step = try self.lowerFieldNamesDoneStep(checked_source_ty, source_expr_id, done_start, mode, step_fn_ty, step_ret_ty);
+        const done_step = try self.lowerFieldNamesDoneStep(checked_source_ty, site, done_start, mode, step_fn_ty, step_ret_ty);
         var rest_expr = try self.lowerGeneratedIterRecord(iter_ty, backing_ty, done_level.len, done_step);
 
         while (levels.pop()) |level| {
@@ -43655,7 +43732,7 @@ const BodyContext = struct {
             const step_expr = if (size_filter) |filter|
                 try self.lowerFieldNamesSizeFilteredStep(
                     checked_source_ty,
-                    source_expr_id,
+                    site,
                     level.index,
                     item_expr,
                     rest_expr,
@@ -43667,7 +43744,7 @@ const BodyContext = struct {
             else
                 try self.lowerFieldNamesOneStep(
                     checked_source_ty,
-                    source_expr_id,
+                    site,
                     level.index,
                     item_expr,
                     rest_expr,
@@ -43746,7 +43823,7 @@ const BodyContext = struct {
     fn lowerFieldNamesDoneStep(
         self: *BodyContext,
         checked_source_ty: checked.CheckedTypeId,
-        source_expr_id: ExprSite,
+        site: CallsiteIntrinsicSite,
         index: usize,
         mode: FieldNamesIterMode,
         step_fn_ty: Type.TypeId,
@@ -43760,13 +43837,13 @@ const BodyContext = struct {
             .name = done_tag.name,
             .payloads = .empty(),
         } } });
-        return try self.lowerFieldNamesStepLambda(checked_source_ty, source_expr_id, index, mode, step_fn_ty, body);
+        return try self.lowerFieldNamesStepLambda(checked_source_ty, site, index, mode, step_fn_ty, body);
     }
 
     fn lowerFieldNamesOneStep(
         self: *BodyContext,
         checked_source_ty: checked.CheckedTypeId,
-        source_expr_id: ExprSite,
+        site: CallsiteIntrinsicSite,
         index: usize,
         item_expr: DraftExprId,
         rest_expr: DraftExprId,
@@ -43787,13 +43864,13 @@ const BodyContext = struct {
             .payloads = try self.addExprSpan(&[_]DraftExprId{one_payload}),
         } } });
 
-        return try self.lowerFieldNamesStepLambda(checked_source_ty, source_expr_id, index, .all, step_fn_ty, one_body);
+        return try self.lowerFieldNamesStepLambda(checked_source_ty, site, index, .all, step_fn_ty, one_body);
     }
 
     fn lowerFieldNamesSizeFilteredStep(
         self: *BodyContext,
         checked_source_ty: checked.CheckedTypeId,
-        source_expr_id: ExprSite,
+        site: CallsiteIntrinsicSite,
         index: usize,
         item_expr: DraftExprId,
         rest_expr: DraftExprId,
@@ -43843,7 +43920,7 @@ const BodyContext = struct {
             try self.wrapLet(rest_local, rest_ty, rest_expr, try self.ifExpr(cond, one_body, skip_body, step_ret_ty), step_ret_ty),
             step_ret_ty,
         );
-        return try self.lowerFieldNamesStepLambda(checked_source_ty, source_expr_id, index, .for_size, step_fn_ty, body);
+        return try self.lowerFieldNamesStepLambda(checked_source_ty, site, index, .for_size, step_fn_ty, body);
     }
 
     fn lowerGeneratedIterRecord(
@@ -43987,7 +44064,7 @@ const BodyContext = struct {
     fn lowerFieldNamesStepLambda(
         self: *BodyContext,
         checked_source_ty: checked.CheckedTypeId,
-        source_expr_id: ExprSite,
+        site: CallsiteIntrinsicSite,
         index: usize,
         mode: FieldNamesIterMode,
         step_fn_ty: Type.TypeId,
@@ -43996,7 +44073,7 @@ const BodyContext = struct {
         const fn_id = try self.addFn(.{
             .fn_def = .{ .checked_generated = self.owner_template },
             .source_fn_ty = checked_source_ty,
-            .source_fn_key = generatedFieldNamesIterStepKey(self.current_fn_key, source_expr_id, index, mode),
+            .source_fn_key = generatedFieldNamesIterStepKey(self.current_fn_key, site, index, mode),
             .mono_fn_ty = step_fn_ty,
         });
         return try self.addExpr(.{ .ty = step_fn_ty, .data = .{ .lambda = .{
@@ -47566,12 +47643,11 @@ const BodyContext = struct {
 
     fn lowerParseTagUnionDecode(
         self: *BodyContext,
-        args: []const CIR.Expr.Idx,
         arg_tys: []const Type.TypeId,
         ret_ty: Type.TypeId,
         lowered_args: []const DraftExprId,
     ) Allocator.Error!DraftExprId {
-        if (args.len != 2 or arg_tys.len != 2) Common.invariant("ParseTagUnionSpec.parse reached Monotype with an unexpected arity");
+        if (arg_tys.len != 2 or lowered_args.len != 2) Common.invariant("ParseTagUnionSpec.parse reached Monotype with an unexpected arity");
         const ret_info = self.tryInfo(ret_ty);
 
         const value_name = try self.nameStoreMut().internRecordFieldLabel("value");
@@ -74101,17 +74177,28 @@ fn encoderForFirstFieldCaptureId() usize {
     return 1;
 }
 
+/// A FieldNames iterator step's identity: the function its body is generated
+/// in, where in that function, and which step. A wrapper body generates one
+/// iterator, so its function alone places it.
 fn generatedFieldNamesIterStepKey(
     current_fn_key: names.TypeDigest,
-    source_expr_id: ExprSite,
+    site: CallsiteIntrinsicSite,
     index: usize,
     mode: FieldNamesIterMode,
 ) names.TypeDigest {
     var hasher = TypeDigestHasher.init();
-    hasher.update("roc.generated_fields_iter_step");
-    hasher.update(&current_fn_key.bytes);
-    var source_expr_bytes = std.mem.nativeToLittle(u32, @backingInt(source_expr_id));
-    hasher.update(std.mem.asBytes(&source_expr_bytes));
+    switch (site) {
+        .checked_call => |source_expr_id| {
+            hasher.update("roc.generated_fields_iter_step");
+            hasher.update(&current_fn_key.bytes);
+            var source_expr_bytes = std.mem.nativeToLittle(u32, @backingInt(source_expr_id));
+            hasher.update(std.mem.asBytes(&source_expr_bytes));
+        },
+        .wrapper_body => {
+            hasher.update("roc.generated_fields_iter_step.wrapper_body");
+            hasher.update(&current_fn_key.bytes);
+        },
+    }
     var index_bytes = std.mem.nativeToLittle(u64, @intCast(index));
     hasher.update(std.mem.asBytes(&index_bytes));
     const mode_byte: u8 = switch (mode) {
