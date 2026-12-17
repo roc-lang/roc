@@ -58339,6 +58339,18 @@ fn resumeStaticDispatchDrain(
     const numeric_pass_before = self.draining_numeric_default_pass;
     self.draining_numeric_default_pass = is_numeric_default_pass;
     defer self.draining_numeric_default_pass = numeric_pass_before;
+    // The drain resolves queued obligations, whose owners are recorded on
+    // their entries (`DeferredEntryOwnership`), not the expression whose
+    // checking happens to run the drain: an obligation a unification here
+    // creates belongs to the entry being resolved, so no use is ambient.
+    const discarded_rhs_before = self.discarded_binding_rhs_expr;
+    const instantiation_source_before = self.instantiation_source_expr;
+    self.discarded_binding_rhs_expr = null;
+    self.instantiation_source_expr = null;
+    defer {
+        self.discarded_binding_rhs_expr = discarded_rhs_before;
+        self.instantiation_source_expr = instantiation_source_before;
+    }
     // A waiting obligation re-deferred in one kind of pass says nothing about
     // the other kind.
     if (is_numeric_default_pass) {
