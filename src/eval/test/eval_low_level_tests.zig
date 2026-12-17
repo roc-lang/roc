@@ -851,9 +851,48 @@ pub const tests = [_]TestCase{
         .expected = .{ .inspect_str = "True" },
     },
     .{
+        // Rounding by floor(x + 0.5) rounds the sum itself: the largest float
+        // below one half became 1, and an odd integer just past the last
+        // fractional binade became the next even integer.
+        .name = "low_level - float round_to_*_try rounds halfway away from zero exactly",
+        .source =
+        \\{
+        \\    (
+        \\        F64.round_to_i64_try(F64.from_bits(4602678819172646911)),
+        \\        F64.round_to_i64_try(F64.from_bits(13826050856027422719)),
+        \\        F64.round_to_u64_try(4503599627370497.0),
+        \\        F64.round_to_i64_try(-4503599627370497.0),
+        \\        F32.round_to_i32_try(F32.from_bits(1056964607)),
+        \\        F32.round_to_u32_try(8388609.0),
+        \\        F32.round_to_u8_try(F32.from_bits(3204448255)),
+        \\        F32.round_to_i32_try(-8388609.0),
+        \\        (F64.round_to_i64_try(2.5), F64.round_to_i64_try(-2.5), F64.round_to_i64_try(0.5), F64.round_to_i64_try(-0.5)),
+        \\        (F32.round_to_i32_try(2.5), F32.round_to_i32_try(-2.5), F32.round_to_u8_try(254.5), F32.round_to_u8_try(255.5)),
+        \\        (F64.round_to_i64_try(F64.div_by(1.0, 0.0)), F64.round_to_i64_try(F64.div_by(0.0, 0.0)), F32.round_to_i32_try(F32.div_by(-1.0, 0.0))),
+        \\    )
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(Ok(0), Ok(0), Ok(4503599627370497), Ok(-4503599627370497), Ok(0), Ok(8388609), Ok(0), Ok(-8388609), (Ok(3), Ok(-3), Ok(1), Ok(-1)), (Ok(3), Ok(-3), Ok(255), Err(OutOfRange)), (Err(OutOfRange), Err(OutOfRange), Err(OutOfRange)))" },
+    },
+    .{
         .name = "low_level - Dec.abs lowest crashes on overflow",
         .source = "Dec.abs(Dec.lowest)",
         .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "low_level - Dec.negate lowest crashes on overflow",
+        .source = "Dec.negate(Dec.lowest)",
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "low_level - unary minus on Dec.lowest crashes on overflow",
+        .source = "{\n    x = Dec.lowest\n    -x\n}",
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "low_level - Dec.negate just above lowest is exact",
+        .source = "Dec.negate(Dec.from_attos(I128.lowest + 1)) == Dec.highest",
+        .expected = .{ .inspect_str = "True" },
     },
     .{
         .name = "low_level - Dec.lowest divided by negative one crashes on overflow",
@@ -2685,6 +2724,52 @@ pub const tests = [_]TestCase{
         \\}
         ,
         .expected = .{ .inspect_str = "True" },
+    },
+    .{
+        // RFC 8259 `ws` is space, tab, LF and CR only; a vertical tab, form
+        // feed, no-break space or line separator is not JSON whitespace
+        // anywhere around a tag object, including after an empty payload.
+        .name = "low_level - Json tag objects reject non-JSON whitespace around an empty payload",
+        .source =
+        \\{
+        \\    p : Str -> Try([Empty, One(Str)], [InvalidJson(Str)])
+        \\    p = |s| Json.parse(s)
+        \\    ok = p("{\"Empty\":{}}") == Ok(Empty) and p(" \t\r\n{ \"Empty\" : { \t\r\n} \t\r\n} \t\r\n") == Ok(Empty) and p("{\"One\":\"x\" \t\r\n}") == Ok(One("x"))
+        \\    rejected = ["\u(0B)", "\u(0C)", "\u(A0)", "\u(2028)"].map(|ws| [
+        \\        p("{\"Empty\":{}${ws}}").is_err(),
+        \\        p("{\"Empty\":{} ${ws} }").is_err(),
+        \\        p("{\"Empty\":{${ws}}}").is_err(),
+        \\        p("{\"Empty\":${ws}{}}").is_err(),
+        \\        p("{\"Empty\":{}}${ws}").is_err(),
+        \\        p("{\"One\":\"x\"${ws}}").is_err(),
+        \\    ])
+        \\    (ok, rejected)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(True, [[True, True, True, True, True, True], [True, True, True, True, True, True], [True, True, True, True, True, True], [True, True, True, True, True, True]])" },
+    },
+    .{
+        // Header values drop surrounding optional whitespace (RFC 9110 OWS:
+        // spaces and horizontal tabs) and keep every other character.
+        .name = "low_level - HttpHeader values trim only spaces and tabs",
+        .source =
+        \\{
+        \\    h : Str -> Try({ content_length : U64, host : Str }, [BadHeader, MissingHeader(Str)])
+        \\    h = |s| Encoding.HttpHeader.parse(s)
+        \\    line : Str -> Try(Str, [BadHeader, MissingHeader(Str)])
+        \\    line = |s| Encoding.HttpHeader.parse(s)
+        \\    ok = h("Content-Length: \t 12 \t\r\nHost:\t x y \r\n\r\n") == Ok({ content_length: 12, host: "x y" }) and line(" \t x \t\r\n") == Ok("x")
+        \\    kept = ["\u(0B)", "\u(0C)", "\u(A0)", "\u(2028)"].map(|ws| [
+        \\        h("Content-Length: 1\r\nHost: ${ws}x\r\n") == Ok({ content_length: 1, host: "${ws}x" }),
+        \\        h("Content-Length: 1\r\nHost: x${ws} \r\n") == Ok({ content_length: 1, host: "x${ws}" }),
+        \\        h("Content-Length: ${ws}1\r\nHost: x\r\n") == Err(BadHeader),
+        \\        h("Content-Length: 1${ws}\r\nHost: x\r\n") == Err(BadHeader),
+        \\        line(" ${ws}x${ws} ") == Ok("${ws}x${ws}"),
+        \\    ])
+        \\    (ok, kept)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(True, [[True, True, True, True, True], [True, True, True, True, True], [True, True, True, True, True], [True, True, True, True, True]])" },
     },
     .{
         .name = "low_level - from_str_prefix issue 7010 expects",
