@@ -10064,13 +10064,16 @@ infinite, leaves that use's type reaching the error, and the sweep retires
 the access or the `dbg` that reads it, which then evaluates its operands up to
 that one and crashes there. Only the consumer is retired: its own type is
 left as checking solved it, because consumers of it already related to it.
-Likewise an operand that a retired expression still evaluates is itself
-retired once its type reaches an error, exactly as checking retires an
-expression whose type reaches an error when it finishes, and the expression
-then evaluates its operands only up to that one: in `g = [1].map(|_n| g, h)`
-the wrong-arity call is retired, its error reaches the lambda's result
-through the lambda's reference to `g`, and the call crashes at the lambda
-rather than lowering a lambda of an erroneous type. A module whose type store
+Likewise a runtime error's evaluated operands end before the first one
+whose type has come to reach an error since the runtime error replaced its
+expression (`Check.endEvaluatedOperandsAtLateErroneousOperands`), exactly as
+they end before one whose type reaches an error at the replacement: such an
+operand is itself erroneous, so the crash happens where it would be
+evaluated. In `g = [1].map(|_n| g, h)` the wrong-arity call is replaced
+while it is checked, and its error reaches the lambda's result only later,
+through the lambda's reference to `g`, which shares the call's type, so the
+runtime error then evaluates `[1]` and crashes where it would evaluate the
+lambda, rather than lowering a lambda of an erroneous type. A module whose type store
 never held an error skips the sweep.
 
 A retired expression still evaluates strictly. When an expression is retired
