@@ -273,7 +273,7 @@ DOES NOT EXIST - fuzz_crash_023.md:190:2:190:14
 DOES NOT EXIST - fuzz_crash_023.md:191:2:191:14
 TYPE MISMATCH - fuzz_crash_023.md:70:5:70:8
 TYPE MISMATCH - fuzz_crash_023.md:99:3:99:8
-TYPE MISMATCH - fuzz_crash_023.md:99:3:99:8
+TYPE MISMATCH - fuzz_crash_023.md:101:3:101:8
 TYPE MISMATCH - fuzz_crash_023.md:84:2:84:2
 DECLARATION HAS NO VALUE - fuzz_crash_023.md:178:47:178:71
 TYPE MISMATCH - fuzz_crash_023.md:150:3:150:6
