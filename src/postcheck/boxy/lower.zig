@@ -5498,9 +5498,19 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
 }
 
 /// Whether checking rejected `template`'s signature: it has no type to lower
-/// at, and every use of it is a runtime error of its own.
+/// at, and every use of it is a runtime error of its own. The signature is
+/// the function type together with its where clause's method signatures
+/// (the evidence parameters' callable and dispatcher types), every type
+/// `Program.templateScope` converts; a rejected method signature makes the
+/// whole annotation erroneous (design.md "Every Rejection Is Explicit
+/// Recovery").
 fn templateRejected(program: *Program, view: *const types.ModuleView, template: checked.CheckedProcedureTemplate) Allocator.Error!bool {
-    return try program.hasError(view.index, template.checked_fn_root);
+    if (try program.hasError(view.index, template.checked_fn_root)) return true;
+    for (view.view.checked_procedure_templates.templateEvidenceParams(&template)) |param| {
+        if (try program.hasError(view.index, param.callable_ty)) return true;
+        if (try program.hasError(view.index, param.dispatcher_ty)) return true;
+    }
+    return false;
 }
 
 /// Whether a module unit emits `template` (design.md "Per-Module Output"):
