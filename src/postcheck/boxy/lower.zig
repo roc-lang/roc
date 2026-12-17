@@ -384,12 +384,8 @@ pub const WorkerKey = union(enum) {
     /// captures.
     /// `captured_scheme` is set for a local procedure's function value whose
     /// own scheme's instantiation it captures (a value compile-time
-    /// evaluation stored) rather than taking per call. `bound` is set for
-    /// a lambda lowered at its construction's types (`Worker.own_bound`);
-    /// a stored function value names the generic worker, which takes the
-    /// same inputs, so each identity names one body however lowering
-    /// reaches it.
-    lambda: struct { module: ModuleIndex, expr: ExprId, outer: WorkerId, captured_scheme: bool = false, bound: bool = false, reuse: ReuseKind = .none },
+    /// evaluation stored) rather than taking per call.
+    lambda: struct { module: ModuleIndex, expr: ExprId, outer: WorkerId, captured_scheme: bool = false, reuse: ReuseKind = .none },
     /// The erased-callable entry of a template worker that a dictionary
     /// names: it takes the method's arguments as its argument record, the
     /// target's hidden descriptors and dictionaries as its captures, and
@@ -1324,7 +1320,6 @@ pub const Program = struct {
                 }
                 hashWord(&hasher, site.ordinal);
                 hasher.update(&[_]u8{@intFromBool(lambda.captured_scheme)});
-                hasher.update(&[_]u8{@intFromBool(lambda.bound)});
                 try self.hashReuseKind(&hasher, lambda.reuse);
             },
             .method_entry => |target| {
@@ -2502,7 +2497,7 @@ pub const Program = struct {
         else
             null;
         const scope = own orelse empty_scope;
-        const key: WorkerKey = .{ .lambda = .{ .module = outer_worker.module, .expr = lambda_expr, .outer = outer, .captured_scheme = if (own) |scheme| scheme.per_call == false and (try self.isLocalProc(outer_worker.module, lambda_expr)) else false, .bound = own_bound != null } };
+        const key: WorkerKey = .{ .lambda = .{ .module = outer_worker.module, .expr = lambda_expr, .outer = outer, .captured_scheme = if (own) |scheme| scheme.per_call == false and (try self.isLocalProc(outer_worker.module, lambda_expr)) else false } };
         if (self.worker_ids.get(key)) |existing| return existing;
         const scheme_vars = if (own) |scheme| try std.mem.concat(self.arena.allocator(), checked.CheckedTypeId, &.{ outer_worker.scheme_vars, scheme.scheme_vars }) else outer_worker.scheme_vars;
         // A lambda binds each variable its creator's scope binds (an integer
