@@ -28,7 +28,7 @@ NO CHANGE
 # CANONICALIZE
 ~~~clojure
 (e-call
-	(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "20193") (target-def "20193"))
+	(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "20257") (target-def "20257"))
 	(e-runtime-error (tag "ident_not_in_scope")))
 ~~~
 # TYPES
