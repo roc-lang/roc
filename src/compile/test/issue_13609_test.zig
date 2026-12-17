@@ -230,3 +230,23 @@ fn expectDestructureNames(lowered: *const lir.CheckedPipeline.LoweredProgram) ha
     try expectProcNamed(lowered, "greet");
     try expectProcNamed(lowered, "double");
 }
+
+fn expectNoProcNamed(lowered: *const lir.CheckedPipeline.LoweredProgram, unexpected: []const u8) harness.LowerToLirHarnessError!void {
+    const store = &lowered.lir_result.store;
+    for (0..store.getProcSpecs().len) |index| {
+        const name = store.procDebugName(@fromBackingInt(@intCast(index))) orelse continue;
+        if (std.mem.eql(u8, name, unexpected)) {
+            std.debug.print("a procedure is named `{s}`\n", .{unexpected});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "issue 13609: a default's worker is named after its type and field (boxy)" {
+    try harness.runLoweredInspection(defaulted_field_source, .{ .specialization_strategy = .boxy }, expectDefaultWorkerName);
+}
+
+fn expectDefaultWorkerName(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLirHarnessError!void {
+    try expectProcNamed(lowered, "Pt.f.default");
+    try expectNoProcNamed(lowered, "boxy.default");
+}

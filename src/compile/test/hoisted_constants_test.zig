@@ -3189,3 +3189,86 @@ test "issue 11376: packed products stay compact in both lowering strategies" {
         }
     }
 }
+
+test "issue 13609: a local function a hoisted block declares keeps its enclosing function's name" {
+    const gpa = std.testing.allocator;
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    try writeEchoPlatform(tmp_dir.dir);
+    // `x`'s block is closed, so a compile-time root of its own evaluates it.
+    // That root calls `g`, a local function capturing nothing that is
+    // promoted to a procedure of its own, without declaring it, so `g` is
+    // named by `outer`, which does. The block is evaluated at compile time,
+    // so the name is read from the checked module.
+    try tmp_dir.dir.writeFile(std.testing.io, .{
+        .sub_path = "main.roc",
+        .data =
+        \\app [main!] { pf: platform "./.roc_echo_platform/main.roc" }
+        \\
+        \\import pf.Echo
+        \\
+        \\outer : U64 -> U64
+        \\outer = |n| {
+        \\    x = {
+        \\        g = |a| a + 1.U64
+        \\        g(41.U64)
+        \\    }
+        \\    x + n
+        \\}
+        \\
+        \\main! = |args| {
+        \\    Echo.line!(Str.inspect(outer(List.len(args))))
+        \\    Ok({})
+        \\}
+        ,
+    });
+    const app_path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, "main.roc", gpa);
+    defer gpa.free(app_path);
+
+    var arena_impl = collections.SingleThreadArena.init(gpa);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const builtin_modules = try sharedBuiltinModules();
+
+    var coord = try Coordinator.init(
+        gpa,
+        .single_threaded,
+        1,
+        roc_target.RocTarget.detectNative(),
+        builtin_modules,
+        build_options.compiler_compatibility_id,
+        null,
+        CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
+    );
+    defer coord.deinit();
+    coord.enable_hosted_transform = true;
+
+    try coord.start();
+    try coord.discoverAppFromPath(arena, .{ .entry_path = app_path });
+    try coord.coordinatorLoop();
+    try coord.finishCheckedProgram(.none);
+
+    try std.testing.expect(!coord.hasUserErrors());
+
+    const artifact = coord.appRootCheckedArtifact();
+    var hoisted_roots: usize = 0;
+    for (artifact.compile_time_roots.roots.items()) |root| {
+        if (root.source == .hoisted) hoisted_roots += 1;
+    }
+    try std.testing.expect(hoisted_roots > 0);
+
+    var promoted_names: std.ArrayList(u8) = .empty;
+    defer promoted_names.deinit(gpa);
+    var found = false;
+    for (artifact.checked_procedure_templates.promoted.items()) |entry| {
+        const name = artifact.canonical_names.exportNameText(entry.source_name.get().?);
+        try promoted_names.print(gpa, "  {s}\n", .{name});
+        if (std.mem.eql(u8, name, "outer.g")) found = true;
+    }
+    if (!found) std.debug.print("no promoted local function named `outer.g`; promoted names:\n{s}", .{promoted_names.items});
+    try std.testing.expect(found);
+}

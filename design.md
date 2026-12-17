@@ -859,9 +859,11 @@ procedure's `ProcIdentity` and of its symbol. Lowering records it for every
 procedure that has one, beside the procedure's source location
 (`LirStore.setProcDebugName`, `LirStore.procLoc`), in every build: recording
 it is not an option a consumer turns on, so no consumer can be handed LIR
-without names. A procedure the compiler generates has no source name, and a
-Boxy worker that is neither a template's nor a lambda's is named for what it
-is (`boxy.adapter`, `boxy.codec.runtime`).
+without names. A procedure the compiler generates has no source name. A Boxy
+worker that evaluates a defaulted field's expression is named for the field,
+`<type>.<field>.default`, and any other Boxy worker that is neither a
+template's nor a lambda's is named for what it is (`boxy.adapter`,
+`boxy.codec.runtime`).
 
 A top-level definition's source name is its export name. A local function or
 lambda is named by checking, beside its nested procedure site
@@ -885,14 +887,16 @@ procedure, so in its place the field supplies the beginning of the name:
 `Pt := { x : U64, f : U64 -> U64 ?? |v| v + 1 }` on a module's first line is
 `Pt.f.lambda@1:36`. A top-level constant is no procedure, but it supplies its
 binder as the beginning of the names inside it, as a function does: the lambda
-a constant `handler = { k = 3; |x| x + k }` evaluates to is `handler.lambda@..`.
-`var` binders and reassignments name their lambdas as declarations do. An
-expression that a compile-time root hoists out of a procedure is reached both
-in that procedure and in the root, and its procedures keep the names the
-procedure gives them. A procedure inside a top-level `expect`, a destructuring
-top-level definition, or a REPL expression has no enclosing name, and its name
-is the part after the dot alone. Every consumer reads these names; none
-derives one.
+a constant `handler = { k = 3; |x| x + k }` evaluates to is
+`handler.lambda@..`. `var` binders and reassignments name their lambdas as
+declarations do. Checking hoists no expression out of a procedure that
+contains a lambda, so the procedures a hoisted root's expression declares,
+such as a top-level destructure's, are reached by that root alone and named by
+it. A lambda a top-level destructure binds directly is a top-level definition,
+named by its binder. Any other procedure inside a top-level `expect`, a
+destructuring top-level definition, or a REPL expression has no enclosing
+name, and its name is the part after the dot alone. Every consumer reads these
+names; none derives one.
 
 Both native backends put the name in debug information as the subprogram's
 name, with the procedure's symbol as its linkage name; a procedure with no
