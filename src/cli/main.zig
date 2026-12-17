@@ -165,6 +165,7 @@ const install_store = @import("install.zig");
 const host_symbols = @import("host_symbols.zig");
 const link_artifacts = @import("link_artifacts.zig");
 const test_outcome_file = @import("test_outcome_file.zig");
+const expect_diagram = @import("expect_diagram.zig");
 const roc_target = @import("target.zig");
 const target_selection = @import("target_selection.zig");
 pub const targets_validator = @import("targets_validator.zig");
@@ -194,6 +195,7 @@ comptime {
         std.testing.refAllDecls(cli_problem);
         std.testing.refAllDecls(link_artifacts);
         std.testing.refAllDecls(test_outcome_file);
+        std.testing.refAllDecls(expect_diagram);
         std.testing.refAllDecls(@import("builder.zig"));
         std.testing.refAllDecls(@import("host_symbols.zig"));
         std.testing.refAllDecls(host_prelink);
@@ -13328,6 +13330,11 @@ const CliTestResultItem = struct {
     transcript: []const CliTestTranscriptEvent = &.{},
     failure_detail: ?[]const u8,
     failure_detail_visibility: CliTestFailureDetailVisibility = .always,
+    /// The diagram of a failed top-level expect's intermediate values, drawn
+    /// in place of its source excerpt and `failure_detail`. Built from the
+    /// current checked module and the execution's `failure_detail`, so a
+    /// reused outcome has it too.
+    diagram: ?expect_diagram.Diagram = null,
 };
 
 const CliModuleTestResult = struct {
@@ -13551,6 +13558,7 @@ const CliTestPlan = struct {
 fn deinitCliTestResultItemPayload(allocator: Allocator, result: CliTestResultItem) void {
     deinitCliTestTranscriptEvents(allocator, result.transcript);
     if (result.failure_detail) |message| allocator.free(message);
+    if (result.diagram) |diagram| diagram.deinit(allocator);
 }
 
 fn deinitCliTestResultItemPayloads(allocator: Allocator, results: []const CliTestResultItem) void {
@@ -13902,10 +13910,16 @@ fn appendReusedCliTestOutcome(
         .message => |message| try ctx.gpa.dupe(u8, message),
     };
     errdefer if (failure_detail) |message| ctx.gpa.free(message);
+    const result_region = if (outcome.region) |region| base.Region.from_raw_offsets(region.start, region.end) else testRootRegion(env, root.source);
+    const diagram = if (outcome.detail == .message and !outcome.passed)
+        try expectFailureDiagram(ctx.gpa, env, root, result_region, failure_detail.?)
+    else
+        null;
     own.appendAssumeCapacity(.{
         .result = if (outcome.passed) .passed else .failed,
         .order = root.order,
-        .region = if (outcome.region) |region| base.Region.from_raw_offsets(region.start, region.end) else testRootRegion(env, root.source),
+        .region = result_region,
+        .diagram = diagram,
         .detail_origin = switch (outcome.detail) {
             .none => .none,
             .source => .source,
@@ -14284,6 +14298,21 @@ fn buildExpectFailureDetail(
     return .{
         .message = try message.toOwnedSlice(allocator),
         .visibility = .always,
+    };
+}
+
+/// The diagram of a top-level expect that failed at `failure_region` with
+/// `message`, when the failure is a diagrammed one (`expect_diagram.plan`).
+fn expectFailureDiagram(
+    allocator: Allocator,
+    env: *const ModuleEnv,
+    root: check.CheckedArtifact.RootRequest,
+    failure_region: base.Region,
+    message: []const u8,
+) Allocator.Error!?expect_diagram.Diagram {
+    return switch (root.source) {
+        .statement => |statement| try expect_diagram.plan(allocator, env, statement, failure_region, message),
+        .def, .expr, .required_binding, .hoisted, .literal, .literal_argument => null,
     };
 }
 
@@ -14720,10 +14749,12 @@ fn copyCliTestResultItem(
     else
         null;
     errdefer if (failure_detail) |message| allocator.free(message);
+    const diagram = if (result.diagram) |diagram| try diagram.clone(allocator) else null;
 
     var copied = result;
     copied.transcript = transcript;
     copied.failure_detail = failure_detail;
+    copied.diagram = diagram;
     return copied;
 }
 
@@ -14919,10 +14950,22 @@ fn runInterpreterTestRoots(
                         break :blk message;
                     },
                 };
+                const diagram = switch (err) {
+                    error.ExpectErr => try expectFailureDiagram(ctx.gpa, run.env, run.root, failure_region, message),
+                    error.Crash,
+                    error.DivisionByZero,
+                    error.InvalidHostedFunctionSignature,
+                    error.OutOfMemory,
+                    error.RuntimeError,
+                    error.UnsupportedHostedFunction,
+                    => null,
+                };
+                errdefer if (diagram) |owned| owned.deinit(ctx.gpa);
                 try results.append(ctx.gpa, .{
                     .result = .failed,
                     .order = run.root.order,
                     .region = failure_region,
+                    .diagram = diagram,
                     .detail_origin = if (failure_detail == null) .none else .execution,
                     .reusable = switch (err) {
                         error.OutOfMemory => false,
@@ -15172,10 +15215,12 @@ fn cliTestResultItemFromEval(
             // whose Err failed the expect.
             const message = try ctx.gpa.dupe(u8, failure.message);
             errdefer ctx.gpa.free(message);
+            const failure_region = base.Region.from_raw_offsets(failure.region_start, failure.region_end);
             return .{
                 .result = .failed,
                 .order = run.root.order,
-                .region = base.Region.from_raw_offsets(failure.region_start, failure.region_end),
+                .region = failure_region,
+                .diagram = try expectFailureDiagram(ctx.gpa, run.env, run.root, failure_region, message),
                 .detail_origin = .execution,
                 .transcript = transcript,
                 .failure_detail = message,
@@ -18812,7 +18857,7 @@ fn renderCliTestResultEntry(
             try stdout_body.print("{s}PASS{s}: {f}:{}\n", .{ green, reset, base.bidi.Display{ .bytes = display_path }, region_info.start_line_idx + 1 });
         },
         .failed => {
-            const region_info = source_env.calcRegionInfo(entry.result.region);
+            const region_info = source_env.calcRegionInfo(if (entry.result.diagram) |diagram| diagram.statement else entry.result.region);
             try printTestProblem(
                 allocator,
                 stderr_body,
@@ -18825,6 +18870,7 @@ fn renderCliTestResultEntry(
                 entry.result.failure_detail_visibility,
                 verbose,
                 report_config,
+                entry.result.diagram,
             );
         },
         .compiler_error => {
@@ -18844,6 +18890,7 @@ fn renderCliTestResultEntry(
                 entry.result.failure_detail_visibility,
                 verbose,
                 report_config,
+                null,
             );
         },
     }
@@ -18933,6 +18980,7 @@ fn printTestProblem(
     failure_detail_visibility: CliTestFailureDetailVisibility,
     verbose: bool,
     report_config: reporting.ReportingConfig,
+    diagram: ?expect_diagram.Diagram,
 ) ReportRenderError!void {
     const src = env.getSourceAll();
 
@@ -18965,15 +19013,28 @@ fn printTestProblem(
     var report = try reporting.Report.init(allocator, label, headline, severity, .build);
     defer report.deinit();
 
-    try report.addSourceContext(region_info, path, src, env.getLineStartsAll());
+    if (diagram) |known| {
+        // The diagram shows the expect's source itself, so the report's
+        // location is all the excerpt would add.
+        try report.setFilePosition(path, .{ .line = region_info.start_line_idx + 1, .column = region_info.start_col_idx + 1 });
+        try report.document.startAnnotation(.code_block);
+        try expect_diagram.render(allocator, &report.document, src, known, report_config.getMaxLineWidth());
+        try report.document.endAnnotation();
+        if (known.detail) |detail| {
+            try report.document.addLineBreak();
+            try report.addErrorMessage(detail);
+        }
+    } else {
+        try report.addSourceContext(region_info, path, src, env.getLineStartsAll());
 
-    const should_print_detail = switch (failure_detail_visibility) {
-        .always => true,
-        .verbose_only => verbose,
-    };
-    if (should_print_detail) {
-        if (failure_detail) |msg| {
-            if (severity.isError()) try report.addErrorMessage(msg) else try report.addWarningMessage(msg);
+        const should_print_detail = switch (failure_detail_visibility) {
+            .always => true,
+            .verbose_only => verbose,
+        };
+        if (should_print_detail) {
+            if (failure_detail) |msg| {
+                if (severity.isError()) try report.addErrorMessage(msg) else try report.addWarningMessage(msg);
+            }
         }
     }
 
