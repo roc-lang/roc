@@ -1588,6 +1588,7 @@ pub fn parseCheckModule(
         auto_imported_types,
         builtin_ctx,
     );
+    errdefer checker.deinit();
     checker.fixupTypeWriter();
     for (executable_roots) |root| {
         const root_def_idx = czer.explicitRootDefByName(root.name) orelse base.invariant("eval helper invariant violated: explicit executable root `{s}` was not found", .{root.name});
@@ -1599,7 +1600,6 @@ pub fn parseCheckModule(
             },
         }
     }
-    errdefer checker.deinit();
     var check_timer = try StageTimer.start();
     try checker.checkFile();
     const check_elapsed = check_timer.read();
@@ -2811,8 +2811,9 @@ fn boolRootWorker(args: *BoolRootWorkerArgs) void {
         if (index >= state.calls.len) break;
 
         const call = state.calls[index];
-        const worker_start = args.worker_index * state.worker_expect_stride;
-        const expect_start = worker_start + call.expect_site_base;
+        // A worker runs one call at a time, and the call's counters are
+        // cleared once read, so each call counts from the worker's start.
+        const expect_start = args.worker_index * state.worker_expect_stride;
         const expect_end = expect_start + call.expect_site_count;
         state.results[index] = callBoolRoot(
             state.allocator,
@@ -2883,12 +2884,14 @@ fn runBoolRootCalls(
 
     const worker_count = optimizedTestWorkerCount(calls.len, max_workers);
     var total_expect_sites: usize = 0;
+    var call_expect_sites: usize = 0;
     for (calls) |call| {
         const call_end = std.math.add(usize, call.expect_site_base, call.expect_site_count) catch return error.OutOfMemory;
         total_expect_sites = @max(total_expect_sites, call_end);
+        call_expect_sites = @max(call_expect_sites, call.expect_site_count);
     }
     const cache_line_words = std.atomic.cache_line / @sizeOf(u64);
-    const worker_expect_stride = std.mem.alignForward(usize, total_expect_sites, cache_line_words);
+    const worker_expect_stride = std.mem.alignForward(usize, call_expect_sites, cache_line_words);
     const worker_counter_len = std.math.mul(usize, worker_count, worker_expect_stride) catch return error.OutOfMemory;
     const worker_expect_passed = try allocator.alignedAlloc(
         u64,
@@ -3293,11 +3296,6 @@ pub fn lirInterpreterTranscript(allocator: Allocator, lowered: *const LoweredPro
     defer allocator.free(arg_layouts);
 
     var outcome: InterpreterOutcome = undefined;
-    var outcome_owned = true;
-    errdefer if (outcome_owned) switch (outcome) {
-        .output => |bytes| allocator.free(bytes),
-        .aborted => |aborted| if (aborted.message) |msg| allocator.free(msg),
-    };
     if (interp.eval(.{ .proc_id = lowered.mainProc(), .arg_layouts = arg_layouts })) |result| {
         const ret_layout = lowered.view.store.getProcSpecImmediate(lowered.mainProc()).ret_layout;
         outcome = .{ .output = try InspectedRun.copyReturnedRocStr(
@@ -3321,6 +3319,11 @@ pub fn lirInterpreterTranscript(allocator: Allocator, lowered: *const LoweredPro
         },
         error.UnsupportedHostedFunction, error.InvalidHostedFunctionSignature => base.invariant("eval helper invariant violated: interpreter transcript evaluation reported {s}", .{@errorName(err)}),
     }
+    var outcome_owned = true;
+    errdefer if (outcome_owned) switch (outcome) {
+        .output => |bytes| allocator.free(bytes),
+        .aborted => |aborted| if (aborted.message) |msg| allocator.free(msg),
+    };
 
     var dbg_list = std.ArrayList([]u8).empty;
     errdefer {
