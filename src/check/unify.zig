@@ -696,7 +696,12 @@ const Unifier = struct {
                         return Content{ .structure = FlatType{ .fn_pure = .{ .args = func.args, .ret = func.ret } } };
                     },
                     .fn_effectful => |func| {
-                        return Content{ .structure = FlatType{ .fn_effectful = try self.funcForMerge(vars, func) } };
+                        // An effectful function's effect is decided: no
+                        // dependency can change it, so the merged type
+                        // carries none. Kept, they would make the functions
+                        // they name reachable from this type, holding them
+                        // back from generalizing wherever it is shared.
+                        return Content{ .structure = FlatType{ .fn_effectful = .{ .args = func.args, .ret = func.ret } } };
                     },
                     .fn_unbound => |func| {
                         return Content{ .structure = FlatType{ .fn_unbound = try self.funcForMerge(vars, func) } };
