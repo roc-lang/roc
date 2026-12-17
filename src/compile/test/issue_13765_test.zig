@@ -7,7 +7,7 @@
 
 const expectLowersToLirWithOptions = @import("lower_to_lir_harness.zig").expectLowersToLirWithOptions;
 
-test "issue 13765: an alias referring to a redeclared nested nominal reports the redeclaration" {
+test "issue 13765: an alias inside a nested type of a shadowing block-local type is not a redeclaration" {
     const source =
         \\U := [].{
         \\    B : U8
