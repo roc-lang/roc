@@ -14,6 +14,10 @@ const Allocator = std.mem.Allocator;
 const OptionalU32 = collections.OptionalU32;
 const Self = @This();
 
+/// Debug-only count of membership probes into one value's lifetime: each
+/// query of whether a position lies in its occupied ranges.
+pub var lifetime_probes: @import("arc_state.zig").WorkCounter = .{};
+
 allocator: Allocator,
 /// Each local's index in `values`, by local id. Planning hands one map from
 /// plan to plan (see `Indexes`).
@@ -29,6 +33,10 @@ ranges: std.ArrayList(Range) = .empty,
 // Solving's working storage, kept with the plan so a plan reused for the
 // next procedure (see `Indexes`) allocates only past its earlier sizes.
 blocks: std.ArrayList(Block) = .empty,
+/// Every block's last position, ascending: the blocks in layout order. Only a
+/// block's last node can have a successor other than the node at the next
+/// position.
+block_lasts: std.ArrayList(u32) = .empty,
 block_states: std.ArrayList(BlockState) = .empty,
 loop_epochs: collections.EpochSet(u32, .stamps, .internal) = .{},
 units: std.ArrayList(Unit) = .empty,
@@ -200,6 +208,7 @@ pub fn deinit(self: *Self) void {
     self.slots.deinit(a);
     self.ranges.deinit(a);
     self.blocks.deinit(a);
+    self.block_lasts.deinit(a);
     self.block_states.deinit(a);
     self.loop_epochs.deinit(a);
     self.units.deinit(a);
@@ -472,6 +481,7 @@ fn appendBlock(self: *Self, blocks: *std.ArrayList(Block), first: u32, position:
         current = next;
     }
     try blocks.append(self.allocator, .{ .first = first, .start = start, .end = position.* });
+    try self.block_lasts.append(self.allocator, position.* - 1);
 }
 fn accessLess(self: *Self, a: Access, b: Access) bool {
     if (a.value != b.value) return a.value < b.value;
@@ -611,7 +621,7 @@ const BlockStructure = struct {
         // order of blocks does not change which values interfere.
         {
             var position: u32 = 0;
-            for (blocks_by_loop) |block_index| {
+            for (blocks_by_loop, plan.block_lasts.items) |block_index, *last| {
                 const block = &blocks[block_index];
                 const start = position;
                 var current = block.first;
@@ -628,6 +638,7 @@ const BlockStructure = struct {
                 }
                 block.start = start;
                 block.end = position;
+                last.* = position - 1;
             }
         }
         const first_position = try allocator.alloc(u32, loop_count);
@@ -914,6 +925,7 @@ pub fn solve(self: *Self) Allocator.Error!void {
 pub fn solveLifetimes(self: *Self) Allocator.Error!void {
     const blocks = &self.blocks;
     blocks.clearRetainingCapacity();
+    self.block_lasts.clearRetainingCapacity();
     var position: u32 = 0;
     for (self.nodes.items, 0..) |n, i| {
         if (n.block != .none) continue;
@@ -1096,6 +1108,7 @@ pub fn appendLifetimeBoundaries(self: *const Self, entry: u32, out: *std.ArrayLi
     const position_nodes = try self.allocator.alloc(u32, self.nodes.items.len);
     defer self.allocator.free(position_nodes);
     for (self.nodes.items, 0..) |n, i| position_nodes[n.position] = @intCast(i);
+    const block_lasts = self.block_lasts.items;
     const accesses = self.accesses.items;
     var begin: usize = 0;
     while (begin < accesses.len) {
@@ -1115,16 +1128,43 @@ pub fn appendLifetimeBoundaries(self: *const Self, entry: u32, out: *std.ArrayLi
             while (i < lifetime.accesses.len and lifetime.accesses[i].node == at) : (i += 1) {
                 writes = writes or lifetime.accesses[i].write;
             }
-            if (writes and !lifetime.liveIn(at)) try out.append(self.allocator, .{ .node = at, .value = value, .kind = .start });
-        }
-        for (lifetime.ranges) |range| {
-            for (range.start..range.end) |position| {
-                var successors = self.nodeSuccessors(position_nodes[position]);
-                while (successors.next()) |successor| {
-                    if (!lifetime.liveIn(successor)) try out.append(self.allocator, .{ .node = successor, .value = value, .kind = .end });
-                }
+            if (!writes or lifetime.liveIn(at)) continue;
+            try out.append(self.allocator, .{ .node = at, .value = value, .kind = .start });
+            // Inside a block, `at`'s only predecessor is the node at the
+            // previous position. If the value is occupied there, that node's
+            // edge to `at` lies inside one of the value's ranges, where the
+            // range scan below does not look.
+            const position = self.nodePosition(at);
+            if (position != self.blocks.items[self.nodeBlock(at)].start and lifetime.occupied(position - 1)) {
+                try out.append(self.allocator, .{ .node = at, .value = value, .kind = .end });
             }
         }
+        // Inside a range, a node that is not its block's last has one
+        // successor, at the next position, which the range also covers. The
+        // value is occupied there, so it is live in unless that node writes it
+        // without reading it, which the access scan above handles. Only the
+        // range's last position and the block exits before it remain.
+        var k: usize = 0;
+        for (lifetime.ranges) |range| {
+            k += std.sort.lowerBound(u32, block_lasts[k..], range.start, orderU32);
+            while (k < block_lasts.len and block_lasts[k] < range.end - 1) : (k += 1) {
+                try self.appendLifetimeEnds(lifetime, value, position_nodes[block_lasts[k]], out);
+            }
+            try self.appendLifetimeEnds(lifetime, value, position_nodes[range.end - 1], out);
+        }
+    }
+}
+
+fn orderU32(key: u32, item: u32) std.math.Order {
+    return std.math.order(key, item);
+}
+
+/// Append an end of `value`'s lifetime at each successor of `at` that does
+/// not find it live.
+fn appendLifetimeEnds(self: *const Self, lifetime: Lifetime, value: u32, at: u32, out: *std.ArrayList(Boundary)) Allocator.Error!void {
+    var successors = self.nodeSuccessors(at);
+    while (successors.next()) |successor| {
+        if (!lifetime.liveIn(successor)) try out.append(self.allocator, .{ .node = successor, .value = value, .kind = .end });
     }
 }
 
@@ -1157,6 +1197,7 @@ const Lifetime = struct {
     }
 
     fn occupied(self: Lifetime, position: u32) bool {
+        if (@import("builtin").mode == .debug) lifetime_probes.increment();
         var low: usize = 0;
         var high: usize = self.ranges.len;
         while (low < high) {
@@ -1730,4 +1771,139 @@ test "issue 12819 cyclic alias proposals retain independent storage" {
     try plan.solveAliasLifetimes(first);
     try std.testing.expectEqual(@as(u32, 0), plan.representative(0));
     try std.testing.expectEqual(@as(u32, 1), plan.representative(1));
+}
+
+/// Lifetime probes `appendLifetimeBoundaries` makes for `value_count` values
+/// that are each written by the first node of a straight-line chain of
+/// `chain_len` statements and read by its last node.
+fn straightLineBoundaryProbes(chain_len: u32, value_count: u32) (Allocator.Error || error{TestExpectedEqual})!u64 {
+    var plan = init(std.testing.allocator);
+    defer plan.deinit();
+    for (0..chain_len + 1) |_| _ = try plan.node();
+    for (0..chain_len) |i| try plan.edge(@intCast(i), @intCast(i + 1));
+    for (0..value_count) |v| {
+        try plan.access(0, testLocal(@intCast(v)), false, true);
+        try plan.access(chain_len, testLocal(@intCast(v)), true, false);
+    }
+    for (plan.values.items) |*v| v.size = 8;
+    try plan.solveLifetimes();
+    var boundaries: std.ArrayList(Boundary) = .empty;
+    defer boundaries.deinit(std.testing.allocator);
+    const before = lifetime_probes.read();
+    try plan.appendLifetimeBoundaries(0, &boundaries);
+    const probes = lifetime_probes.read() - before;
+    // Each value starts at the first node; the last node has no successor
+    // at which to end it.
+    try std.testing.expectEqual(@as(usize, value_count), boundaries.items.len);
+    return probes;
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13526
+// Each value has one range, two accesses and no interior block exit, so
+// finding its boundaries should cost the same however many statements its
+// one range spans. Probing every statement inside the range makes the work
+// grow linearly with the chain instead.
+test "issue 13526 lifetime boundaries do not probe every statement of a live range" {
+    if (@import("builtin").mode != .debug) return;
+    const values = 16;
+    const short = try straightLineBoundaryProbes(1000, values);
+    const long = try straightLineBoundaryProbes(4000, values);
+    if (long > short + short / 2) {
+        std.debug.print(
+            "lifetime boundary probes grew with chain length: {d} at 1000 statements, {d} at 4000\n",
+            .{ short, long },
+        );
+    }
+    try std.testing.expect(long <= short + short / 2);
+}
+
+fn boundaryLess(_: void, a: Boundary, b: Boundary) bool {
+    if (a.value != b.value) return a.value < b.value;
+    if (a.node != b.node) return a.node < b.node;
+    return @backingInt(a.kind) < @backingInt(b.kind);
+}
+
+// The boundary scan visits only range ends, block exits and write-only
+// accesses. It must find exactly the boundaries that checking every successor
+// of every position inside every range finds.
+test "lifetime boundaries match a scan of every position in every range" {
+    var rng = std.Random.DefaultPrng.init(0x13526);
+    const random = rng.random();
+    for (0..300) |_| {
+        var plan = init(std.testing.allocator);
+        defer plan.deinit();
+        const count = 24;
+        const locals_count = 5;
+        for (0..count) |_| _ = try plan.node();
+        for (0..count) |i| {
+            if (random.boolean()) try plan.access(@intCast(i), testLocal(random.uintLessThan(u32, locals_count)), true, false);
+            if (random.boolean()) try plan.access(@intCast(i), testLocal(random.uintLessThan(u32, locals_count)), false, true);
+        }
+        var successors = @as([count]u32, @splat(0));
+        for (0..count - 1) |i| {
+            if (random.uintLessThan(u8, 8) != 0) {
+                try plan.edge(@intCast(i), @intCast(i + 1));
+                successors[i] |= @as(u32, 1) << @intCast(i + 1);
+            }
+            if (random.uintLessThan(u8, 4) == 0) {
+                const next = 1 + random.uintLessThan(u32, count - 1);
+                if (successors[i] & (@as(u32, 1) << @intCast(next)) == 0) {
+                    try plan.edge(@intCast(i), next);
+                    successors[i] |= @as(u32, 1) << @intCast(next);
+                }
+            }
+        }
+        for (plan.values.items) |*v| v.size = 8;
+        try plan.solveLifetimes();
+
+        var actual: std.ArrayList(Boundary) = .empty;
+        defer actual.deinit(std.testing.allocator);
+        try plan.appendLifetimeBoundaries(0, &actual);
+
+        var expected: std.ArrayList(Boundary) = .empty;
+        defer expected.deinit(std.testing.allocator);
+        var position_nodes = @as([count]u32, @splat(0));
+        for (plan.nodes.items, 0..) |n, i| position_nodes[n.position] = @intCast(i);
+        const accesses = plan.sortedAccesses();
+        var begin: usize = 0;
+        while (begin < accesses.len) {
+            const value = accesses[begin].value;
+            var end = begin;
+            while (end < accesses.len and accesses[end].value == value) : (end += 1) {}
+            defer begin = end;
+            const value_accesses = accesses[begin..end];
+            if (plan.liveIn(value, value_accesses, 0)) continue;
+            for (value_accesses) |value_access| {
+                if (value_access.write and !plan.liveIn(value, value_accesses, value_access.node)) {
+                    try expected.append(std.testing.allocator, .{ .node = value_access.node, .value = value, .kind = .start });
+                }
+            }
+            for (plan.liveRanges(value)) |range| {
+                for (range.start..range.end) |position| {
+                    var it = plan.nodeSuccessors(position_nodes[position]);
+                    while (it.next()) |successor| {
+                        if (!plan.liveIn(value, value_accesses, successor)) {
+                            try expected.append(std.testing.allocator, .{ .node = successor, .value = value, .kind = .end });
+                        }
+                    }
+                }
+            }
+        }
+        std.mem.sort(Boundary, actual.items, {}, boundaryLess);
+        std.mem.sort(Boundary, expected.items, {}, boundaryLess);
+        // A node's accesses to one value give at most one start there.
+        expected.shrinkRetainingCapacity(dedupe(expected.items));
+        actual.shrinkRetainingCapacity(dedupe(actual.items));
+        try std.testing.expectEqualSlices(Boundary, expected.items, actual.items);
+    }
+}
+
+fn dedupe(items: []Boundary) usize {
+    var count: usize = 0;
+    for (items) |item| {
+        if (count > 0 and std.meta.eql(items[count - 1], item)) continue;
+        items[count] = item;
+        count += 1;
+    }
+    return count;
 }

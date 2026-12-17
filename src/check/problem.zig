@@ -28,6 +28,8 @@ pub const TypePair = types.TypePair;
 pub const InterpolationTie = types.InterpolationTie;
 pub const MethodConflict = types.MethodConflict;
 pub const StrConversion = types.StrConversion;
+pub const StrMethod = types.StrMethod;
+pub const PendingStrMethods = types.PendingStrMethods;
 pub const IncompatiblePlatformRequirement = types.IncompatiblePlatformRequirement;
 pub const CrossModuleImport = types.CrossModuleImport;
 
@@ -114,6 +116,9 @@ pub const EffectfulTopLevel = types.EffectfulTopLevel;
 pub const EffectfulComptimeExpression = types.EffectfulComptimeExpression;
 pub const EffectfulExpect = types.EffectfulExpect;
 pub const EffectfulFunctionName = types.EffectfulFunctionName;
+pub const EffectCause = types.EffectCause;
+pub const FunctionEffectCause = types.FunctionEffectCause;
+pub const EffectfulBody = types.EffectfulBody;
 
 // Comptime errors
 pub const ComptimeOrigin = types.ComptimeOrigin;
