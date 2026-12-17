@@ -101,10 +101,10 @@ fn expectNoInlineOwnership(store: *const lir.LirStore, layouts: *const layout.St
 
     // With no inlining, the four platform wrappers transfer their Box into
     // the one concrete Box.unbox procedure. In particular, there is no Box
-    // retain extending the lender across the update call. Retains elsewhere
-    // belong to checked-list ownership schedules, not to the Box lender.
+    // retain extending the lender across the update call, and each wrapper
+    // dismantles the update's result record, so no list is retained either.
     try std.testing.expectEqual(@as(usize, 0), total.box_retain);
-    try std.testing.expect(total.list_retain > 0);
+    try std.testing.expectEqual(@as(usize, 0), total.list_retain);
 
     // This combined graph also reaches unconditional base collection helpers
     // through controls that the runtime allocation loop does not execute, so
@@ -120,8 +120,7 @@ fn expectNoInlineOwnership(store: *const lir.LirStore, layouts: *const layout.St
     // The divergent pattern adapter exercises pairwise residual masks: Set
     // consumes points, Append consumes trail, and Other forwards the intact
     // model. Every edge the host wrapper reaches stays retain-free in
-    // no-inline mode. The wrapper itself retains the model it hands back
-    // from the update's result record, which is not a dismantled container.
+    // no-inline mode.
     const pattern_active = try countReachableFromCallees(
         store,
         layouts,

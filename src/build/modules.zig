@@ -446,7 +446,7 @@ pub const ModuleType = enum {
             },
             .echo_platform => .{
                 .root = "src/echo_platform/mod.zig",
-                .deps = &.{ .builtins, .roc_args },
+                .deps = &.{ .builtins, .roc_args, .host_alloc },
                 .tests = .{ .unit = .{} },
             },
             .docs => .{
@@ -461,7 +461,7 @@ pub const ModuleType = enum {
             },
             .glue => .{
                 .root = "src/glue/mod.zig",
-                .deps = &.{ .base, .collections, .parse, .compile, .can, .check, .reporting, .echo_platform, .builtins, .roc_target, .types, .layout, .backend, .eval, .lir, .build_options, .boxy_runtime },
+                .deps = &.{ .base, .collections, .parse, .compile, .can, .check, .reporting, .echo_platform, .builtins, .roc_target, .types, .layout, .backend, .eval, .lir, .build_options, .boxy_runtime, .unbundle },
                 .extra_imports = &.{"compiler_platform_sources"},
                 .tests = .{ .unit = .{ .aggregators = &.{"glue tests"} } },
             },

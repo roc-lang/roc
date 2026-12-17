@@ -101,18 +101,20 @@ pub fn prepareLayouts(store: *const LirStore, layouts: *layout_mod.Store) Resour
 pub fn runProc(store: *LirStore, layouts: *const layout_mod.Store, proc_id: LIR.LirProcSpecId, scratch_allocator: Allocator) ResourceError!?Report {
     var scratch = Scratch.init(scratch_allocator);
     defer scratch.deinit();
-    return runProcWithScratch(store, layouts, proc_id, &scratch);
+    var next_join = body_clone.firstFreshJoinPoint(store);
+    return runProcWithScratch(store, layouts, proc_id, &scratch, &next_join);
 }
 
 /// Detection and rewrite storage one executor lane retains across
 /// procedures; only empty storage survives a procedure.
 pub const LaneScratch = Scratch;
 
-/// `runProc` with lane-retained storage.
-pub fn runProcWithScratch(store: *LirStore, layouts: *const layout_mod.Store, proc_id: LIR.LirProcSpecId, scratch: *Scratch) ResourceError!?Report {
+/// `runProc` with lane-retained storage. The loop a rewrite builds takes
+/// the fresh join identity `next_join` holds, and `next_join` moves past it.
+pub fn runProcWithScratch(store: *LirStore, layouts: *const layout_mod.Store, proc_id: LIR.LirProcSpecId, scratch: *Scratch, next_join: *u32) ResourceError!?Report {
     std.debug.assert(store.tail_call_builder == null);
     defer scratch.release();
-    return transformProc(store, layouts, proc_id, scratch);
+    return transformProc(store, layouts, proc_id, scratch, next_join);
 }
 
 /// Apply TRMC/TCE to every eligible proc in the store.
@@ -122,11 +124,12 @@ pub fn run(store: *LirStore, layouts: *layout_mod.Store) ResourceError!void {
 
     var scratch = Scratch.init(store.allocator);
     defer scratch.deinit();
+    var next_join = body_clone.firstFreshJoinPoint(store);
     const proc_count = store.procSpecCount();
     var proc_index: usize = 0;
     while (proc_index < proc_count) : (proc_index += 1) {
         const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(proc_index));
-        if (try runProcWithScratch(store, layouts, proc_id, &scratch)) |report| {
+        if (try runProcWithScratch(store, layouts, proc_id, &scratch, &next_join)) |report| {
             reportProc(store, layouts, proc_id, report);
         }
     }
@@ -137,6 +140,7 @@ fn transformProc(
     layouts: *const layout_mod.Store,
     proc_id: LIR.LirProcSpecId,
     scratch: *Scratch,
+    next_join: *u32,
 ) ResourceError!?Report {
     const proc = store.getProcSpecImmediate(proc_id);
     if (proc.body == .none or proc.hosted.get() != null or proc.abi != .roc) return null;
@@ -166,13 +170,15 @@ fn transformProc(
     if (construct_count == 0 and tail_count == 0) return null;
     if (builtin.mode == .debug) detection.assertRewrittenStmtsUnshared();
 
+    const loop: JoinPointId = @fromBackingInt(next_join.*);
+    next_join.* = std.math.add(u32, next_join.*, 1) catch invariant("{s}", .{"join-point id space exhausted"});
     if (construct_count > 0) {
-        var transform = Transform.init(scratch.gpa, store, layouts, proc_id, &detection);
+        var transform = Transform.init(scratch.gpa, store, layouts, proc_id, &detection, loop);
         defer transform.deinit();
         try transform.applyTrmc();
         store.getProcSpecPtr(proc_id).tail_transform = .trmc;
     } else {
-        var transform = Transform.init(scratch.gpa, store, layouts, proc_id, &detection);
+        var transform = Transform.init(scratch.gpa, store, layouts, proc_id, &detection, loop);
         defer transform.deinit();
         try transform.applyTce();
         store.getProcSpecPtr(proc_id).tail_transform = .tce;
@@ -281,6 +287,10 @@ const Edge = union(enum) {
     switch_default: CFStmtId,
     switch_continuation: CFStmtId,
     initialized_payload_branch: struct { stmt: CFStmtId, initialized: bool },
+    str_match_hit: CFStmtId,
+    str_match_miss: CFStmtId,
+    str_match_set_arm: struct { stmt: CFStmtId, index: u32 },
+    str_match_set_miss: CFStmtId,
 };
 
 const CandidateState = enum {
@@ -449,7 +459,6 @@ const Detection = struct {
     /// Set when the proc exceeds a pass limit; the proc is left untouched.
     bail: bool = false,
     joins: *collections.DenseMap(JoinPointId, JoinInfo),
-    max_join_id: u32 = 0,
 
     fn init(store: *LirStore, layouts: *const layout_mod.Store, proc_id: LIR.LirProcSpecId, scratch: *Scratch) Detection {
         scratch.beginProc();
@@ -541,7 +550,6 @@ const Detection = struct {
             if (stmt == .join) {
                 const s = stmt.join;
                 try self.joins.put(s.id, .{ .params = s.params, .body = s.body });
-                self.max_join_id = @max(self.max_join_id, @backingInt(s.id));
             } else if (stmt == .ret) {
                 try self.scratch.rets.append(gpa, item.stmt);
             }
@@ -572,16 +580,16 @@ const Detection = struct {
                     try work.append(gpa, .{ .stmt = s.initialized_branch, .edge = .{ .initialized_payload_branch = .{ .stmt = item.stmt, .initialized = true } } });
                 },
                 .str_match => |s| {
-                    try work.append(gpa, .{ .stmt = s.on_miss, .edge = .{ .switch_default = item.stmt } });
-                    try work.append(gpa, .{ .stmt = s.on_match, .edge = .{ .switch_branch = .{ .stmt = item.stmt, .index = 0 } } });
+                    try work.append(gpa, .{ .stmt = s.on_miss, .edge = .{ .str_match_miss = item.stmt } });
+                    try work.append(gpa, .{ .stmt = s.on_match, .edge = .{ .str_match_hit = item.stmt } });
                 },
                 .str_match_set => |s| {
-                    try work.append(gpa, .{ .stmt = s.on_miss, .edge = .{ .switch_default = item.stmt } });
+                    try work.append(gpa, .{ .stmt = s.on_miss, .edge = .{ .str_match_set_miss = item.stmt } });
                     const arms = self.store.getStrMatchArms(s.arms);
                     var i = arms.len;
                     while (i > 0) {
                         i -= 1;
-                        try work.append(gpa, .{ .stmt = GuardedList.at(arms, i).on_match, .edge = .{ .switch_branch = .{ .stmt = item.stmt, .index = @intCast(i) } } });
+                        try work.append(gpa, .{ .stmt = GuardedList.at(arms, i).on_match, .edge = .{ .str_match_set_arm = .{ .stmt = item.stmt, .index = @intCast(i) } } });
                     }
                 },
                 .jump, .ret, .crash, .expect_err, .runtime_error, .comptime_exhaustiveness_failed => {},
@@ -902,9 +910,10 @@ const Detection = struct {
             .stmt_next => |stmt| self.isSharedPath(stmt),
             .join_body => |stmt| self.isSharedPath(stmt),
             .join_remainder => |stmt| self.isSharedPath(stmt),
-            inline .switch_branch, .initialized_payload_branch => |info| self.isSharedPath(info.stmt),
+            inline .switch_branch, .initialized_payload_branch, .str_match_set_arm => |info| self.isSharedPath(info.stmt),
             .switch_default => |stmt| self.isSharedPath(stmt),
             .switch_continuation => |stmt| self.isSharedPath(stmt),
+            .str_match_hit, .str_match_miss, .str_match_set_miss => |stmt| self.isSharedPath(stmt),
         };
     }
 
@@ -961,7 +970,7 @@ const Transform = struct {
     hole: LocalId = undefined,
     head: LocalId = undefined,
 
-    fn init(gpa: Allocator, store: *LirStore, layouts: *const layout_mod.Store, proc_id: LIR.LirProcSpecId, detection: *const Detection) Transform {
+    fn init(gpa: Allocator, store: *LirStore, layouts: *const layout_mod.Store, proc_id: LIR.LirProcSpecId, detection: *const Detection, loop: JoinPointId) Transform {
         return .{
             .gpa = gpa,
             .store = store,
@@ -973,10 +982,7 @@ const Transform = struct {
             .ready_moves = &detection.scratch.ready_moves,
             .old_args = &.{},
             .move_targets = &detection.scratch.move_targets,
-            .join_id = if (store.getProcSpecImmediate(proc_id).tail_calls.get()) |sites|
-                sites.loop
-            else
-                @fromBackingInt(@intCast(detection.max_join_id + 1)),
+            .join_id = loop,
         };
     }
 
@@ -1481,6 +1487,13 @@ const Transform = struct {
                     switch_stmt.uninitialized_branch = replacement;
                 }
             },
+            .str_match_hit => |stmt| self.store.getCFStmtPtr(stmt).str_match.on_match = replacement,
+            .str_match_miss => |stmt| self.store.getCFStmtPtr(stmt).str_match.on_miss = replacement,
+            .str_match_set_arm => |info| {
+                const arms = self.store.getCFStmtImmediate(info.stmt).str_match_set.arms;
+                GuardedList.atPtr(self.store.getStrMatchArmsMut(arms), info.index).on_match = replacement;
+            },
+            .str_match_set_miss => |stmt| self.store.getCFStmtPtr(stmt).str_match_set.on_miss = replacement,
         }
     }
 };
