@@ -3908,7 +3908,7 @@ fn mergedBorrowTargets(solver: *const Solver) SolveError!std.bit_set.DynamicBitS
         const local = switch (fact) {
             .aggregate_unit => |unit| unit.target,
             .immortal => |local| local,
-            else => continue,
+            .fresh, .multi, .borrow, .alias, .join_write, .demand, .consuming_result, .complete_projection, .call_result => continue,
         };
         const target = solver.domain.indexOf(local) orelse continue;
         targets.set(target);
@@ -3940,8 +3940,9 @@ fn appendDefSources(solver: *const Solver, index: u32, sources: *std.ArrayList(u
     }
 }
 
-/// A merged borrow (a single-unit aggregate or a join parameter) borrows
-/// only while nothing consumes it or a value read through it. A consumed
+/// A merged borrow (a single-unit aggregate, an immortal value or a join
+/// parameter) borrows only while nothing consumes it or a value read through
+/// it. A consumed
 /// borrow is retained where it is consumed and its lenders are released at
 /// their own deaths; owning the merged borrow instead moves its sources'
 /// units into it, so the consumer (or a complete read of the aggregate's

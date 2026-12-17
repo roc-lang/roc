@@ -589,8 +589,8 @@ const BorrowChildEdge = struct { local: u32, next: OptionalU32 };
 
 /// A tag union whose stored units may be taken through one payload view. Any
 /// occurrence of the root other than its definition, a discriminant read, a
-/// borrowed pure alias, the view itself, or an operand-position whole use
-/// disqualifies it.
+/// payload read holding no refcounted data, a borrowed pure alias, the view
+/// itself, or an operand-position whole use disqualifies it.
 const UnionRoot = struct {
     /// The latest definition, present once `def_count` is nonzero.
     def_stmt: collections.OptionalId(LIR.CFStmtId) = .none,

@@ -28702,7 +28702,11 @@ branches.
   such as `Err(BadUtf8)` in a union whose other variants hold strings) holds
   no allocation. Neither needs a lender: such a binding is borrowed with no
   anchor unless something demands it, in which case it is owned exactly as
-  before, with a unit that no runtime count ever observes.
+  before, with a unit that no runtime count ever observes. Borrowing it is an
+  option like a merged borrow's (below), so a consumption that demands a
+  merged borrow demands it too: `Err(Stopped)` returned by a procedure whose
+  return is owned is owned from its definition and moved out, rather than
+  borrowed and retained at the return.
   `immortal_locals` still elides the RC statements an owned literal
   receives; this rule only stops ARC from creating them for values nothing
   consumes.
@@ -30204,10 +30208,14 @@ fields still updates them in place.
 A tag union qualifies through a payload view. The union must be owned, bound
 once (an owned parameter never reassigned in the body, or a local bound once by
 a value-producing statement), and not a join parameter, and
-every occurrence of it must be a discriminant read, a borrowed pure alias, an
-operand-position whole use, or exactly one borrowed `tag_payload_struct` view
-that owns every refcounted byte of the union (the union's other variants carry
-none). That view is the struct candidate, judged by the struct rules above;
+every occurrence of it must be a discriminant read, a payload read holding no
+refcounted data, a borrowed pure alias, an operand-position whole use, or
+exactly one borrowed `tag_payload_struct` view that owns every refcounted byte
+of the union (the union's other variants carry none). A payload read holding
+no refcounted data reads the union's inline bytes, which every take leaves in
+place, so like a discriminant read it observes none of the union's slots:
+`?` reads the `Err` payload on its error edge, and that read must not keep
+the `Ok` record's fields from leaving the dying result. That view is the struct candidate, judged by the struct rules above;
 its takes spend the union's unit, and the union is the container ARC releases
 residually. No discriminant read of the union needs to exist: the residual
 dispatch reads the discriminant into its own `u32` scratch local, the width of
