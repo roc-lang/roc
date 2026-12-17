@@ -30466,8 +30466,8 @@ of the union (the union's other variants carry none). A payload read holding
 no refcounted data reads the union's inline bytes, which every take leaves in
 place, so like a discriminant read it observes none of the union's slots:
 `?` reads the `Err` payload on its error edge, and that read must not keep
-the `Ok` record's fields from leaving the dying result. That view is the struct candidate, judged by the struct rules above;
-its takes spend the union's unit, and the union is the container ARC releases
+the `Ok` record's fields from leaving the dying result. That view is the
+struct candidate, judged by the struct rules above; its takes spend the union's unit, and the union is the container ARC releases
 residually. No discriminant read of the union needs to exist: the residual
 dispatch reads the discriminant into its own `u32` scratch local, the width of
 every LIR tag id, so a payload view with no guarding switch, because tag
