@@ -31585,10 +31585,10 @@ or not the backend can schedule the loop as one block.
 allocating an output list when the input and output item representations are
 interchangeable in one allocation. Fully concrete items require the same
 stride, allocation alignment class, and refcounted-items header shape.
-Dynamic items additionally require the same item descriptor local and
-therefore the same descriptor behavior. Two distinct dynamic types are not
-interchangeable merely because both are dynamic: their descriptors can
-require different payload layouts and RC header shapes. The hidden header in front of a
+Dynamic items require the same three facts of their descriptors, compared
+where the map runs (`TypeDesc.listItemsInterchangeable`). Two distinct dynamic
+types are not interchangeable merely because both are dynamic: their
+descriptors can require different payload layouts and RC header shapes. The hidden header in front of a
 list's data and the alignment handed to the allocator both derive from this
 explicit representation data, so reusing an allocation across incompatible
 descriptors would make item drops or the final free reconstruct the wrong
@@ -31659,14 +31659,19 @@ copies. At direct LIR lowering, where representations and layouts are committed,
 the primitive lowers to a constant 0 whenever the representations are not
 interchangeable (or the optimization is off), so the runtime check never runs
 for a pair it could corrupt. Target-independent LIR carries this eligibility for
-both pointer widths and each backend resolves the bit for its target.
+both pointer widths and each backend resolves the bit for its target. When
+either item type is open in a `.boxy` body, the primitive instead takes both
+item descriptors, the output's and then the input's, and answers 1 only when
+they are interchangeable and the list is uniquely owned and not a slice.
 
 The in-place branch itself is dropped before it reaches LIR whenever the item
 representations are not interchangeable or the optimization is disabled
-(`TargetConfig.list_in_place_map`, on for `--opt=size`/`--opt=speed`, off for
-dev, interpreter, and compile-time evaluation), so ineligible map
-specializations never carry dead in-place machinery and dev builds
-lower exactly the copy path. The fold is one instance of a layout-resolved
+(`TargetConfig.list_in_place_map`), so ineligible map specializations never
+carry dead in-place machinery. Under `.lss` it is on for
+`--opt=size`/`--opt=speed` and off otherwise, since each item type pays for its
+own copy of the loop, so unoptimized builds lower exactly the copy path. Under
+`.boxy` it is always on, compile-time evaluation included: every open call
+shares one body, which keeps both branches. The fold is one instance of a layout-resolved
 match: a `match` whose scrutinee calls a Builtin wrapper of a low-level whose
 answer committed layouts decide (`list_map_can_reuse`, whose decided answer is
 only ever 0, and `list_item_size_at_most`, which the list sort matches on to
@@ -31676,8 +31681,8 @@ compiler operation from producer IR and keep only the arm the decided answer
 selects; neither infers the site from source names or resulting LIR shape. The
 fold uses the same layout decision as the primitive. Different
 fully concrete types may keep the branch when their layouts are
-interchangeable; descriptor-bearing types may keep it only when their
-descriptor representation identity is the same. The debug Lambda Mono
+interchangeable; a `.boxy` body keeps it for open item types, whose
+descriptors decide at run time. The debug Lambda Mono
 materializer runs before layout selection and cannot recompute that decision;
 instead, direct lowering records each statically resolved match site, with
 the answer it assumed, as explicit data and the verifier replays the record, so
