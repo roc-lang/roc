@@ -14984,7 +14984,6 @@ const EvidencePass = struct {
                 .checked_error => continue,
                 .success => {},
             }
-            if (!solution.is_function) continue;
 
             if (solution.scheme_use) |record| {
                 self.current_chain = &.{};
@@ -23635,33 +23634,43 @@ fn publishLiteralArgumentRoots(
         try collector.nodes(node, null, module.def(target.def_idx).expr.idx);
     }
 
-    // The platform's invocation of each app procedure that satisfies a
-    // requirement instantiates the procedure's scheme at the types checking
+    // The platform's invocation of each app binding that satisfies a
+    // requirement instantiates the binding's scheme at the types checking
     // solved for it.
     for (requirement_solutions, requirement_root_substs) |solution, subst| {
-        if (solution.outcome != .success or !solution.is_function) continue;
+        if (solution.outcome != .success) continue;
         const top_level = top_level_values.lookupByDef(solution.def) orelse continue;
-        const binding = switch (top_level.value) {
-            .procedure_binding => |binding| binding,
-            .const_ref => continue,
-        };
-        const body = top_level_procedure_bindings.get(binding).body;
-        const template = switch (body) {
-            .direct_template => |direct| switch (direct.template) {
-                .checked => |template| template,
-                .lifted, .synthetic => continue,
+        const template: canonical.ProcedureTemplateRef, const invokes: PlatformRequirementEdge.Invoked = switch (top_level.value) {
+            .procedure_binding => |binding| switch (top_level_procedure_bindings.get(binding).body) {
+                .direct_template => |direct| switch (direct.template) {
+                    .checked => |template| .{ template, .procedure },
+                    .lifted, .synthetic => continue,
+                },
+                // A binding that is not itself a procedure (`main! = run!`)
+                // is invoked through its entry wrapper, whose scheme is the
+                // binding's.
+                .callable_eval_template => |id| .{ (wrappers.lookupByRoot(callable_eval_templates.get(id).root) orelse continue).template, .entry_wrapper },
+                .checked_error => continue,
             },
-            // A binding that is not itself a procedure (`main! = run!`) is
-            // invoked through its entry wrapper, whose scheme is the
-            // binding's.
-            .callable_eval_template => |id| (wrappers.lookupByRoot(callable_eval_templates.get(id).root) orelse continue).template,
-            .checked_error => continue,
+            // A required value (design.md "Platform-Required Values") is
+            // read through its entry wrapper too: its type can name a
+            // variable nothing in the app pins, which the wrapper's scheme
+            // quantifies, so the platform's read supplies the wrapper's
+            // literal arguments at the solved requirement.
+            .const_ref => |const_ref| blk: {
+                const pattern = switch (const_ref.owner) {
+                    .top_level_binding => |top_level_binding| top_level_binding.pattern,
+                    .hoisted_root => checkedArtifactInvariant("a platform requirement's value is a hoisted constant", .{}),
+                };
+                const root = roots.lookupIdByPattern(pattern) orelse continue;
+                break :blk .{ (wrappers.lookupByRoot(root) orelse continue).template, .entry_wrapper };
+            },
         };
         try collector.add(.{
             .key = .{ .requirement = .{
                 .requires_idx = solution.requires_idx,
                 .template = template.template,
-                .invokes = if (body == .callable_eval_template) .entry_wrapper else .procedure,
+                .invokes = invokes,
             } },
             .callee = .{ .template = template },
             .subst = plans.site_substitutions.items()[subst.start..][0..subst.len],
