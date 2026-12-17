@@ -55,25 +55,22 @@ pub fn regionIsMultiline(self: *AST, region: TokenizedRegion) bool {
 
     const source = self.env.source;
     const regions = self.tokens.tokens.items(.region);
-    var gap_start = regions[region.start].start.offset;
-    for (regions[region.start..region.end]) |token_region| {
-        const token_start = @max(gap_start, token_region.start.offset);
-        if (triviaBreaksLine(source[gap_start..token_start])) return true;
-        if (std.mem.indexOfScalar(u8, source[token_start..token_region.end.offset], '\n') != null) return true;
+    const span = source[regions[region.start].start.offset..regions[region.end - 1].end.offset];
+    if (std.mem.indexOfScalar(u8, span, '\n') != null) return true;
+
+    // Without a newline, only a comment terminated by a lone carriage return
+    // ends a line: the formatter ends every comment's line, and removes any
+    // other lone carriage return, which is invalid Roc source. A comment
+    // needs such a terminator here, so look for comments only when the span
+    // has a carriage return, and only between tokens, where `#` starts one.
+    if (std.mem.indexOfScalar(u8, span, '\r') == null) return false;
+    var gap_start = regions[region.start].end.offset;
+    for (regions[region.start + 1 .. region.end]) |token_region| {
+        const gap_end = @max(gap_start, token_region.start.offset);
+        if (std.mem.indexOfScalar(u8, source[gap_start..gap_end], '#') != null) return true;
         gap_start = @max(gap_start, token_region.end.offset);
     }
 
-    return false;
-}
-
-/// Whether formatting the trivia between two tokens ends a line. A newline
-/// does, and so does a comment, whose line the formatter always ends, even
-/// when a lone carriage return terminates it. Any other lone carriage return
-/// is invalid Roc source that the formatter removes, so it does not.
-fn triviaBreaksLine(trivia: []const u8) bool {
-    for (trivia) |c| {
-        if (c == '\n' or c == '#') return true;
-    }
     return false;
 }
 
