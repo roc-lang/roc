@@ -45257,7 +45257,7 @@ fn retireConsumersOfLateErroneousOperands(self: *Self) Allocator.Error!void {
     var consumers = self.relation_operands.iterator();
     while (consumers.next()) |entry| {
         if (!entry.value_ptr.evaluates_operands) continue;
-        try self.retireConsumerOfLateErroneousOperand(entry.key_ptr.*, &operands);
+        _ = try self.retireConsumerOfLateErroneousOperand(entry.key_ptr.*, &operands);
     }
     var index: usize = 0;
     while (index < self.late_rejectable_operand_consumers.items.len) {
