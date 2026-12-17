@@ -42,6 +42,7 @@ fn countMethodResolutionVisit() void {
 const MethodOwnerLookup = struct {
     owner: CIR.Statement.Idx,
     type_name: []const u8,
+    origin_module: base.ModuleIdentity.Idx,
     builtin_origin: bool,
 };
 
@@ -616,65 +617,6 @@ pub const CompletionBuilder = struct {
 
     // Record Field Completions
 
-    /// Add record field completions for a record variable access (e.g., "myRecord.").
-    pub fn addRecordFieldCompletions(
-        self: *CompletionBuilder,
-        module_env: *ModuleEnv,
-        variable_name: []const u8,
-        variable_start: u32,
-    ) Allocator.Error!void {
-        self.logDebug("addRecordFieldCompletions: looking for '{s}' at offset {d}", .{ variable_name, variable_start });
-
-        // Look up the definition by name in top-level defs/statements.
-        // We use def/stmt lookup rather than ScopeMap bindings because the
-        // binding's pattern_idx may come from incomplete code and lack full
-        // type info (especially when using snapshots).
-
-        // Check top-level definitions
-        const defs_slice = module_env.store.sliceDefs(module_env.all_defs);
-        self.logDebug("addRecordFieldCompletions: checking {d} top-level defs", .{defs_slice.len});
-
-        for (defs_slice) |def_idx| {
-            const def = module_env.store.getDef(def_idx);
-            const pattern = module_env.store.getSourcePattern(def.pattern);
-
-            const ident_idx = patternIdent(pattern) orelse continue;
-
-            const name = module_env.getIdentText(ident_idx);
-            self.logDebug("addRecordFieldCompletions: def '{s}' pattern={} has_annotation={}", .{ name, def.pattern, def.annotation != null });
-            if (std.mem.eql(u8, name, variable_name)) {
-                self.logDebug("addRecordFieldCompletions: FOUND def '{s}' pattern={} annotation={?}", .{ name, def.pattern, def.annotation });
-
-                // Found the definition - get its type and extract record fields
-                const type_var = ModuleEnv.varFrom(def.pattern);
-                self.logDebug("addRecordFieldCompletions: type_var for def={}", .{type_var});
-                try self.addFieldsFromTypeVar(module_env, type_var);
-                return;
-            }
-        }
-
-        // Check statements (apps use statements for definitions)
-        const statements_slice = module_env.store.sliceStatements(module_env.all_statements);
-        self.logDebug("addRecordFieldCompletions: checking {d} statements", .{statements_slice.len});
-        for (statements_slice) |stmt_idx| {
-            const stmt = module_env.store.getSourceStatement(stmt_idx);
-            const pattern_idx = module_lookup.getDeclarationPattern(stmt) orelse continue;
-
-            const pattern = module_env.store.getSourcePattern(pattern_idx);
-            const ident_idx = patternIdent(pattern) orelse continue;
-
-            const name = module_env.getIdentText(ident_idx);
-            self.logDebug("addRecordFieldCompletions: stmt '{s}'", .{name});
-            if (std.mem.eql(u8, name, variable_name)) {
-                self.logDebug("addRecordFieldCompletions: FOUND stmt '{s}'", .{name});
-                // Found the definition - get its type and extract record fields
-                const type_var = ModuleEnv.varFrom(pattern_idx);
-                try self.addFieldsFromTypeVar(module_env, type_var);
-                return;
-            }
-        }
-    }
-
     /// Extract and add record fields from a type variable.
     pub fn addFieldsFromTypeVar(self: *CompletionBuilder, module_env: *ModuleEnv, type_var: types.Var) Allocator.Error!void {
         const type_store = &module_env.types;
@@ -788,48 +730,6 @@ pub const CompletionBuilder = struct {
         }
     }
 
-    /// Resolve a record field's type variable from a receiver type.
-    ///
-    /// This unwraps aliases to find records and returns the field's type var
-    /// for chained access resolution (e.g., myrec.subrec.).
-    pub fn getFieldTypeVarFromTypeVar(
-        _: *CompletionBuilder,
-        module_env: *ModuleEnv,
-        type_var: types.Var,
-        field_name: []const u8,
-    ) ?types.Var {
-        const type_store = &module_env.types;
-
-        var resolved = type_store.resolveVar(type_var);
-        var content = resolved.desc.content;
-
-        var steps: usize = 0;
-        while (steps < 8) : (steps += 1) {
-            if (content.unwrapRecord()) |record| {
-                return findFieldVarInRecord(module_env, record, field_name);
-            }
-
-            if (std.meta.activeTag(content) == .alias) {
-                const backing_var = type_store.getAliasBackingVar(content.alias);
-                resolved = type_store.resolveVar(backing_var);
-                content = resolved.desc.content;
-                continue;
-            }
-            if (std.meta.activeTag(content) != .structure or std.meta.activeTag(content.structure) != .nominal_type) break;
-
-            // Row/tuple structure is declaration data: unwrap through the
-            // declaration's backing template (formals appear as rigid vars).
-            const decl_idx = type_store.lookupNominalDecl(content.structure.nominal_type) orelse break;
-            const decl = type_store.getNominalDecl(decl_idx);
-            if (!decl.isValid()) break;
-            resolved = type_store.resolveVar(decl.backing);
-            content = resolved.desc.content;
-            continue;
-        }
-
-        return null;
-    }
-
     /// Recursively extract fields from type content, unwrapping aliases.
     fn addFieldsFromContent(
         self: *CompletionBuilder,
@@ -931,104 +831,7 @@ pub const CompletionBuilder = struct {
         };
     }
 
-    /// Find the type var for a specific field within a record.
-    fn findFieldVarInRecord(module_env: *ModuleEnv, record: types.Record, field_name: []const u8) ?types.Var {
-        const type_store = &module_env.types;
-        const fields_slice = type_store.getRecordFieldsSlice(record.fields);
-        const field_names = fields_slice.items(.name);
-        const field_presences = fields_slice.items(.presence);
-
-        for (field_names, field_presences) |field_name_idx, field_presence| {
-            const name = module_env.getIdentText(field_name_idx);
-            if (std.mem.eql(u8, name, field_name)) {
-                return field_presence.typeVar();
-            }
-        }
-
-        return null;
-    }
-
     // Method Completions
-
-    /// Add method completions for static dispatch (e.g., "value.method()").
-    pub fn addMethodCompletions(
-        self: *CompletionBuilder,
-        module_env: *ModuleEnv,
-        variable_name: []const u8,
-        variable_start: u32,
-    ) Allocator.Error!void {
-        self.logDebug("addMethodCompletions: looking for '{s}' at offset {d}", .{ variable_name, variable_start });
-
-        const bindings = try self.scopeBindings(module_env);
-        self.logDebug("addMethodCompletions: scope has {d} bindings", .{bindings.len});
-
-        // Find the binding with matching name that's visible at the variable position
-        var found_binding: ?scope_map.Binding = null;
-        for (bindings) |binding| {
-            const name = module_env.getIdentText(binding.ident);
-            const is_visible = scope_map.ScopeMap.isVisibleAt(binding, variable_start);
-            if (!is_visible) continue;
-            if (std.mem.eql(u8, name, variable_name)) {
-                self.logDebug("addMethodCompletions: FOUND binding '{s}'", .{name});
-                found_binding = binding;
-                break;
-            }
-        }
-
-        // Also check top-level definitions
-        if (found_binding == null) {
-            const defs_slice = module_env.store.sliceDefs(module_env.all_defs);
-            self.logDebug("addMethodCompletions: checking {d} top-level defs", .{defs_slice.len});
-            for (defs_slice) |def_idx| {
-                const def = module_env.store.getDef(def_idx);
-                const pattern = module_env.store.getSourcePattern(def.pattern);
-
-                const ident_idx = patternIdent(pattern) orelse continue;
-
-                const name = module_env.getIdentText(ident_idx);
-                if (std.mem.eql(u8, name, variable_name)) {
-                    self.logDebug("addMethodCompletions: FOUND def '{s}'", .{name});
-                    // Found the definition - get its type and find methods
-                    const type_var = ModuleEnv.varFrom(def.pattern);
-                    try self.addMethodsFromTypeVar(module_env, type_var);
-                    return;
-                }
-            }
-        }
-
-        // Also check statements (apps use statements for definitions)
-        if (found_binding == null) {
-            const statements_slice = module_env.store.sliceStatements(module_env.all_statements);
-            self.logDebug("addMethodCompletions: checking {d} statements", .{statements_slice.len});
-            for (statements_slice) |stmt_idx| {
-                const stmt = module_env.store.getSourceStatement(stmt_idx);
-                const pattern_idx = module_lookup.getDeclarationPattern(stmt) orelse continue;
-
-                const pattern = module_env.store.getSourcePattern(pattern_idx);
-                const ident_idx = patternIdent(pattern) orelse continue;
-
-                const name = module_env.getIdentText(ident_idx);
-                if (std.mem.eql(u8, name, variable_name)) {
-                    self.logDebug("addMethodCompletions: FOUND stmt '{s}'", .{name});
-                    // Found the definition - get its type and find methods
-                    const type_var = ModuleEnv.varFrom(pattern_idx);
-                    try self.addMethodsFromTypeVar(module_env, type_var);
-                    return;
-                }
-            }
-        }
-
-        if (found_binding) |binding| {
-            self.logDebug("addMethodCompletions: using binding pattern_idx={}", .{binding.pattern_idx});
-            if (self.findExprTypeForPattern(module_env, binding.pattern_idx)) |type_var| {
-                try self.addMethodsFromTypeVar(module_env, type_var);
-                return;
-            }
-            // Get the type of this binding and find methods
-            const type_var = ModuleEnv.varFrom(binding.pattern_idx);
-            try self.addMethodsFromTypeVar(module_env, type_var);
-        }
-    }
 
     /// Extract methods available for a type variable and add them as completions.
     pub fn addMethodsFromTypeVar(self: *CompletionBuilder, module_env: *ModuleEnv, type_var: types.Var) Allocator.Error!void {
@@ -1049,12 +852,14 @@ pub const CompletionBuilder = struct {
                 if (content.alias.source_decl.toOptional()) |source_decl| .{
                     .owner = @fromBackingInt(@intCast(source_decl)),
                     .type_name = module_env.getIdentText(content.alias.ident.ident_idx),
+                    .origin_module = content.alias.origin_module,
                     .builtin_origin = content.alias.source_decl.originIsBuiltin(),
                 } else null
             else if (std.meta.activeTag(content) == .structure and std.meta.activeTag(content.structure) == .nominal_type)
                 if (content.structure.nominal_type.sourceDeclOptional()) |source_decl| .{
                     .owner = @fromBackingInt(@intCast(source_decl)),
                     .type_name = module_env.getIdentText(content.structure.nominal_type.ident.ident_idx),
+                    .origin_module = content.structure.nominal_type.origin_module,
                     .builtin_origin = content.structure.nominal_type.originIsBuiltin(),
                 } else null
             else
@@ -1063,17 +868,14 @@ pub const CompletionBuilder = struct {
             if (method_owner_opt) |method_owner| {
                 self.logDebug("addMethodsFromTypeVar: owner={} name={s}", .{ method_owner.owner, method_owner.type_name });
 
-                // Route builtin type methods through the builtin module env to ensure
-                // completions include real Builtin.roc backing data.
-                if (self.builtin_module_env) |builtin_env| {
-                    if (method_owner.builtin_origin) {
-                        try self.addMethodsForOwnerInEnv(builtin_env, method_owner);
-                    } else {
-                        try self.addMethodsForOwnerInEnv(module_env, method_owner);
-                    }
-                } else {
-                    try self.addMethodsForOwnerInEnv(module_env, method_owner);
-                }
+                // The owner is a statement of the module that declares the
+                // type: the builtin module for a builtin type, the imported
+                // module for an imported one.
+                const owner_env = if (method_owner.builtin_origin)
+                    self.builtin_module_env
+                else
+                    module_lookup.moduleEnvForIdentity(self.module_handle.envPtr(), module_env, method_owner.origin_module);
+                if (owner_env) |env| try self.addMethodsForOwnerInEnv(env, method_owner);
             }
 
             switch (content) {
@@ -1136,35 +938,6 @@ pub const CompletionBuilder = struct {
                 .detail = detail,
             });
         }
-    }
-
-    /// Find the type of an expression for a pattern.
-    fn findExprTypeForPattern(self: *CompletionBuilder, module_env: *ModuleEnv, pattern_idx: CIR.Pattern.Idx) ?types.Var {
-        const defs_slice = module_env.store.sliceDefs(module_env.all_defs);
-        for (defs_slice) |def_idx| {
-            const def = module_env.store.getDef(def_idx);
-            if (def.pattern == pattern_idx) {
-                self.logDebug("findExprTypeForPattern: def expr for pattern_idx={} expr_idx={}", .{ pattern_idx, def.expr });
-                return ModuleEnv.varFrom(def.expr);
-            }
-        }
-
-        const statements_slice = module_env.store.sliceStatements(module_env.all_statements);
-        for (statements_slice) |stmt_idx| {
-            const stmt = module_env.store.getSourceStatement(stmt_idx);
-            const stmt_parts = getStatementParts(stmt);
-            if (stmt_parts.pattern) |stmt_pattern_idx| {
-                if (stmt_pattern_idx == pattern_idx) {
-                    if (stmt_parts.expr) |expr_idx| {
-                        self.logDebug("findExprTypeForPattern: stmt expr for pattern_idx={} expr_idx={}", .{ pattern_idx, expr_idx });
-                        return ModuleEnv.varFrom(expr_idx);
-                    }
-                }
-            }
-        }
-
-        self.logDebug("findExprTypeForPattern: no expr for pattern_idx={}", .{pattern_idx});
-        return null;
     }
 
     /// Add the methods of one source declaration owner. Canonicalization
