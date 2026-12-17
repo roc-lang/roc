@@ -1048,8 +1048,22 @@ generate_roc_list_generic =
 	\\        /// Allocate a new list with space for `length` elements.
 	\\        pub fn allocate(length: usize, roc_host: *RocHost) Self {
 	\\            if (length == 0) return empty();
-	\\            const data_bytes = length * @sizeOf(T);
-	\\            const total = data_bytes + header_bytes;
+	\\            const env: *RocEnv = @ptrCast(@alignCast(roc_host.env));
+	\\            // An untrusted `length` must not overflow the element-bytes, header,
+	\\            // or shifted-capacity arithmetic; a wrapped size would under-allocate
+	\\            // while the list header still claimed `length` elements.
+	\\            const data_bytes = std.math.mul(usize, length, @sizeOf(T)) catch {
+	\\                env.roc_io.writeStderr("RocList.allocate: allocation element bytes overflow\\n");
+	\\                env.roc_io.onFatal();
+	\\            };
+	\\            const total = std.math.add(usize, data_bytes, header_bytes) catch {
+	\\                env.roc_io.writeStderr("RocList.allocate: allocation size overflow\\n");
+	\\                env.roc_io.onFatal();
+	\\            };
+	\\            const capacity_encoded = std.math.shlExact(usize, length, 1) catch {
+	\\                env.roc_io.writeStderr("RocList.allocate: capacity does not fit shifted representation\\n");
+	\\                env.roc_io.onFatal();
+	\\            };
 	\\            const base: [*]u8 = @ptrCast(roc_host.roc_alloc(roc_host, total, alloc_align));
 	\\            const data_ptr = base + header_bytes;
 	\\            const rc: *isize = @ptrFromInt(@intFromPtr(data_ptr) - @sizeOf(isize));
@@ -1061,7 +1075,7 @@ generate_roc_list_generic =
 	\\            return .{
 	\\                .elements_ptr = @ptrCast(@alignCast(data_ptr)),
 	\\                .length = length,
-	\\                .capacity_or_alloc_ptr = length << 1,
+	\\                .capacity_or_alloc_ptr = capacity_encoded,
 	\\            };
 	\\        }
 	\\
@@ -2837,9 +2851,20 @@ generate_roc_str =
 	\\            ptr[@sizeOf(Self) - 1] = @as(u8, @intCast(slice.len)) | 0b1000_0000;
 	\\            return result;
 	\\        } else {
+	\\            const env: *RocEnv = @ptrCast(@alignCast(roc_host.env));
 	\\            const ptr_width = @sizeOf(usize);
 	\\            const extra_bytes = ptr_width;
-	\\            const total = extra_bytes + slice.len;
+	\\            // An untrusted `slice.len` must not overflow the header add or the
+	\\            // shifted-capacity encoding; a wrapped size would under-allocate
+	\\            // while the string header still claimed `slice.len` bytes.
+	\\            const total = std.math.add(usize, extra_bytes, slice.len) catch {
+	\\                env.roc_io.writeStderr("RocStr.fromSlice: allocation size overflow\\n");
+	\\                env.roc_io.onFatal();
+	\\            };
+	\\            const capacity_encoded = std.math.shlExact(usize, slice.len, 1) catch {
+	\\                env.roc_io.writeStderr("RocStr.fromSlice: capacity does not fit shifted representation\\n");
+	\\                env.roc_io.onFatal();
+	\\            };
 	\\            const base: [*]u8 = @ptrCast(roc_host.roc_alloc(roc_host, total, @alignOf(usize)));
 	\\            const data_ptr = base + extra_bytes;
 	\\            const rc: *isize = @ptrFromInt(@intFromPtr(data_ptr) - @sizeOf(isize));
@@ -2847,7 +2872,7 @@ generate_roc_str =
 	\\            @memcpy(data_ptr[0..slice.len], slice.ptr[0..slice.len]);
 	\\            return .{
 	\\                .bytes = data_ptr,
-	\\                .capacity_or_alloc_ptr = slice.len << 1,
+	\\                .capacity_or_alloc_ptr = capacity_encoded,
 	\\                .length = slice.len,
 	\\            };
 	\\        }
