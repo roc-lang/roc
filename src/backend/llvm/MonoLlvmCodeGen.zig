@@ -13668,6 +13668,18 @@ pub const MonoLlvmCodeGen = struct {
                         try self.nullPtr(),
                         try self.nullPtr(),
                     }));
+                } else if (c.frame != null and c.heap_if_refcounted) {
+                    // Placed by the runtime from the capture record's
+                    // descriptor.
+                    try self.bindWord(target, try self.callBoxyRuntime("roc_desc_closure_frame_or_heap", ptr_ty, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{
+                        worker.toValue(builder),
+                        try self.bytesAddress(c.capture),
+                        try self.dynAddress(c.frame.?),
+                        try self.nullPtr(),
+                        try self.nullPtr(),
+                        try self.nullPtr(),
+                        try self.nullPtr(),
+                    }));
                 } else if (c.frame) |frame| {
                     try self.bindWord(target, try self.callBoxyRuntime("roc_desc_closure_frame", ptr_ty, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{
                         worker.toValue(builder),

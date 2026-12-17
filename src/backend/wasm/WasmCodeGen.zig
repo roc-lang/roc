@@ -10140,9 +10140,19 @@ fn generateDyn(self: *Self, target_or_null: ?ProcLocalId, op: LIR.DynOp) Allocat
             try self.emitBytesAddress(c.capture);
             try self.emitBindingGet(try self.procLocalBinding(frame));
             // No hot-reload header or drop on wasm.
-            try self.emitI32Const(0);
-            try self.emitI32Const(0);
-            try self.emitBoxyRuntimeCall(.closure_frame);
+            if (c.heap_if_refcounted) {
+                // Placed by the runtime from the capture record's
+                // descriptor.
+                try self.emitI32Const(0);
+                try self.emitI32Const(0);
+                try self.emitI32Const(0);
+                try self.emitI32Const(0);
+                try self.emitBoxyRuntimeCall(.closure_frame_or_heap);
+            } else {
+                try self.emitI32Const(0);
+                try self.emitI32Const(0);
+                try self.emitBoxyRuntimeCall(.closure_frame);
+            }
             try self.bindReturnedScalar(dst, .i32);
         } else {
             try self.emitProcTableIndex(c.proc);

@@ -3201,6 +3201,14 @@ pub const Interpreter = struct {
         }
     }
 
+    /// Whether the dynamic capture record `capture` holds reference-counted
+    /// data, by the descriptor in its first word.
+    fn captureHoldsRefcounted(self: *LirInterpreter, frame: *const Frame, capture: LocalId) Error!bool {
+        const record = try self.localBytes(frame, capture);
+        const record_desc: *const boxy.TypeDesc = @ptrFromInt(@as(*const usize, @ptrCast(@alignCast(record))).*);
+        return record_desc.flags.contains_refcounted;
+    }
+
     /// Call the erased callable `closure` in the uniform erased-callable
     /// ABI, as the native erased-call runtime does: an interpreted callee
     /// learns that its caller makes the calls it leaves pending.
@@ -8877,10 +8885,13 @@ pub const Interpreter = struct {
                 boxy.compiled.adapt(plan, dst, src, &self.roc_ops);
                 try self.finishResultStorage(frame, stmt_id, target, dst);
             },
-            .closure => |c| if (c.frame) |storage| {
+            // A closure placed at run time is built in its frame storage
+            // when its capture record holds no reference-counted data, and
+            // otherwise on the heap, as one without frame storage is.
+            .closure => |c| if (c.frame != null and !(c.heap_if_refcounted and try self.captureHoldsRefcounted(frame, c.capture))) {
                 const record = try self.localBytes(frame, c.capture);
                 const record_desc: *const boxy.TypeDesc = @ptrFromInt(@as(*const usize, @ptrCast(@alignCast(record))).*);
-                const data = try self.localBytes(frame, storage);
+                const data = try self.localBytes(frame, c.frame.?);
                 @as(*isize, @ptrCast(@alignCast(data - @sizeOf(usize)))).* = builtins.utils.REFCOUNT_FRAME;
                 self.writeInterpreterClosure(data, c.proc, record, record_desc, null);
                 try self.setWordTarget(frame, stmt_id, target, @intFromPtr(data));
