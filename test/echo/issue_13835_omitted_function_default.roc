@@ -52,11 +52,11 @@ main! = |_args| {
     through_fn = enabled({})
     local : Props({})
     local = {}
-    echo!(if through_fn({}) "through a function: yes" else "through a function: no")
-    echo!(if (local.enabled)({}) "local: yes" else "local: no")
+    echo!(if through_fn({}) "through a function: yes\n" else "through a function: no\n")
+    echo!(if (local.enabled)({}) "local: yes\n" else "local: no\n")
     render_direct = direct.render
-    echo!("direct: ${render_direct({ outer: {}, index: 0 })}")
+    echo!("direct: ${render_direct({ outer: {}, index: 0 })}\n")
     render_nested = nested.render
-    echo!("nested: ${render_nested({})}")
+    echo!("nested: ${render_nested({})}\n")
     Ok({})
 }
