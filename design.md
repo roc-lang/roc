@@ -30663,7 +30663,10 @@ retracts these marks with them. A canonicalized read is classified by that
 same commitment: under a representative holding a take it is an occurrence of
 the representative (a whole use when its target is emitted owned, a
 transparent alias when it stays borrowed), and otherwise it stays an ordinary
-field read of its root.
+field read of its root. A target solved owned holds the unit its definition
+gave it whichever way the read is settled, so the reads made through it are
+never reads of the representative, whose unit the alias may already have
+moved.
 A deferred read is settled by the candidate its source resolves to, which is
 the root or any candidate between the root and a projected container below it.
 Candidates are therefore solved representatives first, and each projected
