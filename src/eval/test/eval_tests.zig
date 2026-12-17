@@ -6991,6 +6991,21 @@ const core_tests = [_]TestCase{
         .expected = .{ .inspect_str = "Ok(4)" },
     },
     .{
+        .name = "inspect: I64.until reports an exact length past I64.highest",
+        .source = "(I64.until(I64.lowest, I64.highest).len_if_known(), I64.until(-1, I64.highest).len_if_known())",
+        .expected = .{ .inspect_str = "(Ok(18446744073709551615), Ok(9223372036854775808))" },
+    },
+    .{
+        .name = "inspect: I64.to reports an exact length past I64.highest and Err(Unknown) past U64.highest",
+        .source = "(I64.to(I64.lowest, I64.highest - 1).len_if_known(), I64.to(I64.lowest, I64.highest).len_if_known())",
+        .expected = .{ .inspect_str = "(Ok(18446744073709551615), Err(Unknown))" },
+    },
+    .{
+        .name = "inspect: I128.to and I128.until report exact lengths up to U64.highest",
+        .source = "(I128.to(-1, 18446744073709551613).len_if_known(), I128.to(-1, 18446744073709551614).len_if_known(), I128.until(-1, 18446744073709551614).len_if_known(), I128.until(-1, 18446744073709551615).len_if_known())",
+        .expected = .{ .inspect_str = "(Ok(18446744073709551615), Err(Unknown), Ok(18446744073709551615), Err(Unknown))" },
+    },
+    .{
         .name = "inspect: Iter.step_by of 0 has known length zero",
         .source = "Iter.len_if_known([1.I64, 2, 3].iter().step_by(0))",
         .expected = .{ .inspect_str = "Ok(0)" },
@@ -7104,6 +7119,117 @@ const core_tests = [_]TestCase{
         \\}
         ,
         .expected = .{ .inspect_str = "[(3, \"three\"), (2, \"two\")]" },
+    },
+    // `Dict.capacity` is the number of entries a dictionary holds before
+    // growing, so filling a table up to it must not touch the allocator. The
+    // bucket table rounds up to a power of two, so its growth threshold can
+    // exceed the room in the entry list; these counts catch a capacity that
+    // reports the threshold instead.
+    .{
+        .name = "Dict.with_capacity fills to its reported capacity without growing",
+        .source =
+        \\{
+        \\    table : Dict(U64, U64)
+        \\    table = Dict.with_capacity(5)
+        \\    cap = table.capacity()
+        \\    var $d = table
+        \\    for k in (0.U64).until(cap) {
+        \\        $d = $d.insert(k, k)
+        \\    }
+        \\    if cap >= 5 and $d.len() == cap { "ok" } else { "bad" }
+        \\}
+        ,
+        // The entry list and the bucket table.
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 2 } },
+    },
+    .{
+        .name = "Dict.reserve fills to its reported capacity without growing",
+        .source =
+        \\{
+        \\    table : Dict(U64, U64)
+        \\    table = Dict.empty().reserve(5)
+        \\    cap = table.capacity()
+        \\    var $d = table
+        \\    for k in (0.U64).until(cap) {
+        \\        $d = $d.insert(k, k)
+        \\    }
+        \\    if cap >= 5 and $d.len() == cap { "ok" } else { "bad" }
+        \\}
+        ,
+        // The entry list and the bucket table.
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 2 } },
+    },
+    .{
+        .name = "Dict.release_excess_capacity fills to its reported capacity without growing",
+        .source =
+        \\{
+        \\    start : Dict(U64, U64)
+        \\    start = Dict.with_capacity(64)
+        \\    var $full = start
+        \\    for k in (0.U64).until(5) {
+        \\        $full = $full.insert(k, k)
+        \\    }
+        \\    table = $full.release_excess_capacity()
+        \\    cap = table.capacity()
+        \\    var $d = table
+        \\    for k in (5.U64).until(cap) {
+        \\        $d = $d.insert(k, k)
+        \\    }
+        \\    if cap >= 5 and $d.len() == cap { "ok" } else { "bad" }
+        \\}
+        ,
+        // The first table's entry list and buckets, then the trimmed entry
+        // list and the rebuilt bucket table.
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 4 } },
+    },
+    .{
+        .name = "Dict.clear of a unique table keeps the capacity it reports",
+        .source =
+        \\{
+        \\    table : Dict(U64, U64)
+        \\    table = Dict.with_capacity(5).insert(100, 100)
+        \\    cleared = table.clear()
+        \\    cap = cleared.capacity()
+        \\    var $d = cleared
+        \\    for k in (0.U64).until(cap) {
+        \\        $d = $d.insert(k, k)
+        \\    }
+        \\    if cap >= 5 and $d.len() == cap { "ok" } else { "bad" }
+        \\}
+        ,
+        // The entry list and the bucket table, kept through the clear.
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 2 } },
+    },
+    .{
+        .name = "Dict.clear of a shared table clears to no capacity without allocating",
+        .source =
+        \\{
+        \\    original : Dict(U64, U64)
+        \\    original = Dict.with_capacity(5).insert(100, 100)
+        \\    cleared = original.clear()
+        \\    if cleared.capacity() == 0 and cleared.is_empty() and original.len() == 1 and original.get(100) == Ok(100) { "ok" } else { "bad" }
+        \\}
+        ,
+        // Only the original's entry list and bucket table: the cleared
+        // dictionary neither copies the buckets nor reserves entries.
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 2 } },
+    },
+    .{
+        .name = "Set.with_capacity fills to its reported capacity without growing",
+        .source =
+        \\{
+        \\    set : Set(U64)
+        \\    set = Set.with_capacity(13)
+        \\    cap = set.capacity()
+        \\    var $s = set
+        \\    for k in (0.U64).until(cap) {
+        \\        $s = $s.insert(k)
+        \\    }
+        \\    if cap >= 13 and $s.len() == cap { "ok" } else { "bad" }
+        \\}
+        ,
+        // The entry list and the bucket table.
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 2 } },
     },
     .{
         .name = "inspect: Set.fold sums the values",
@@ -7750,6 +7876,35 @@ const core_tests = [_]TestCase{
         .expected = .{ .inspect_str = "(True, True, True, True, True, True, True, True, True, True, True, True, True)" },
     },
     .{
+        // Flooring a quotient that was first truncated toward zero to 18
+        // places loses a negative fraction lying beyond the 18th place.
+        .name = "inspect: Dec.div_floor_by floors the exact quotient",
+        .source =
+        \\{
+        \\    (
+        \\        Dec.div_floor_by(Dec.from_attos(-20_000_000_000_000_000_001), 10.0) == -3.0,
+        \\        Dec.div_floor_by(Dec.from_attos(20_000_000_000_000_000_001), -10.0) == -3.0,
+        \\        Dec.div_floor_by(Dec.from_attos(-1), 3.0) == -1.0,
+        \\        Dec.div_floor_by(Dec.from_attos(-1), Dec.from_attos(-3)) == 0.0,
+        \\        Dec.div_floor_by(Dec.from_attos(20_000_000_000_000_000_001), 10.0) == 2.0,
+        \\        Dec.div_floor_by(Dec.lowest, 2.0) == -85070591730234615866.0,
+        \\        Dec.div_floor_by(Dec.from_attos(-100_000_000_000_000_000_000), Dec.from_attos(-1)) == 100_000_000_000_000_000_000.0,
+        \\    )
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(True, True, True, True, True, True, True)" },
+    },
+    .{
+        .name = "inspect: Dec.div_floor_by by zero crashes",
+        .source = "Dec.div_floor_by(1.0, 0.0)",
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "inspect: Dec.div_floor_by crashes when the floor does not fit",
+        .source = "Dec.div_floor_by(Dec.lowest, Dec.from_attos(-1))",
+        .expected = .{ .crash = {} },
+    },
+    .{
         .name = "inspect: try APIs unify with open error rows",
         .source =
         \\{
@@ -8031,6 +8186,31 @@ const core_tests = [_]TestCase{
         \\}
         ,
         .expected = .{ .inspect_str = "(Ok(5), Ok(0), Ok(0), Ok(1), Ok(5), Ok(0), Ok(100), Err(Unknown), Err(Unknown), Err(Unknown), Ok(4))" },
+    },
+    .{
+        // Dec range lengths are exact counts of attos: a quotient whose
+        // fraction lies beyond 18 places still counts its last member, a tiny
+        // step over a wide range reports Err(Unknown) instead of overflowing
+        // the Dec quotient, and bounds whose difference overflows a Dec still
+        // report a length that fits in a U64.
+        .name = "inspect: Dec range lengths are exact in attos",
+        .source =
+        \\{
+        \\    just_over_two = Dec.from_attos(2_000_000_000_000_000_001)
+        \\    huge_step = Dec.from_attos(10_000_000_000_000_000_000_000_000_000_000_000_000)
+        \\    (
+        \\        Dec.range_len_if_known(0.0, just_over_two, 2.0, Exclusive),
+        \\        Range.len_if_known(Dec.range_exclusive_to(0.0, just_over_two).step_by(2.0)),
+        \\        List.from_iter(Dec.range_exclusive_to(0.0, just_over_two).step_by(2.0).iter()),
+        \\        Dec.range_len_if_known(0.0, 1000.0, Dec.from_attos(1), Inclusive),
+        \\        Range.len_if_known(Dec.range_inclusive_to(0.0, 1000.0).step_by(Dec.from_attos(1))),
+        \\        Dec.range_len_if_known(Dec.lowest, Dec.highest, huge_step, Inclusive),
+        \\        List.len(List.from_iter(Dec.range_inclusive_to(Dec.lowest, Dec.highest).step_by(huge_step).iter())),
+        \\        Dec.range_len_if_known(Dec.lowest, Dec.highest, Dec.from_attos(1), Inclusive),
+        \\    )
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(Ok(2), Ok(2), [0.0, 2.0], Err(Unknown), Err(Unknown), Ok(35), 35, Err(Unknown))" },
     },
     .{
         .name = "inspect: collect over a Dec range uses its exact hint",
@@ -8439,6 +8619,8 @@ const core_tests = [_]TestCase{
     .{ .name = "inspect: dec round lowest overflows", .source = "Dec.round_try(Dec.lowest)", .expected = .{ .inspect_str = "Err(Overflow)" } },
     .{ .name = "inspect: dec round near highest ok", .source = "Dec.round_try(170141183460469231731.4)", .expected = .{ .inspect_str = "Ok(170141183460469231731.0)" } },
     .{ .name = "inspect: dec round crashes on overflow", .source = "Dec.round(Dec.highest)", .expected = .{ .crash = {} } },
+    .{ .name = "inspect: dec addition crashes on overflow", .source = "Dec.highest + 1.0", .expected = .{ .crash = {} } },
+    .{ .name = "inspect: dec subtraction crashes on overflow", .source = "Dec.lowest - 1.0", .expected = .{ .crash = {} } },
     .{ .name = "inspect: dec floor positive", .source = "Dec.floor(2.7)", .expected = .{ .inspect_str = "2.0" } },
     .{ .name = "inspect: dec floor negative", .source = "Dec.floor(-2.1)", .expected = .{ .inspect_str = "-3.0" } },
     .{ .name = "inspect: dec floor whole negative", .source = "Dec.floor(-2.0)", .expected = .{ .inspect_str = "-2.0" } },
