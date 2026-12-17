@@ -854,6 +854,7 @@ const CustomCase = enum {
     glue_symbols_zig,
     glue_symbols_c,
     glue_single_tag_multi_payload,
+    glue_tag_discriminant_padding,
     glue_zero_sized_values,
     glue_opaque_ownership,
     glue_application_only_requires,
@@ -3029,6 +3030,7 @@ const glue_cases = [_]CliCase{
     .{ .id = 0, .suite = .glue, .name = "ZigGlue rejects a linker symbol it cannot declare", .body = .{ .custom = .glue_symbols_zig } },
     .{ .id = 0, .suite = .glue, .name = "CGlue rejects a linker symbol it cannot declare", .body = .{ .custom = .glue_symbols_c } },
     .{ .id = 0, .suite = .glue, .name = "issue 13348: a one-tag union with several payloads is a struct of them in every generator", .body = .{ .custom = .glue_single_tag_multi_payload } },
+    .{ .id = 0, .suite = .glue, .name = "issue 13716: a tag union whose discriminant sits in its payload padding has Roc's layout in every generator", .body = .{ .custom = .glue_tag_discriminant_padding } },
     .{ .id = 0, .suite = .glue, .name = "glue regression: a zero-sized value is no parameter, result, or struct member in any generator", .body = .{ .custom = .glue_zero_sized_values } },
     .{ .id = 0, .suite = .glue, .name = "glue regression: a value holding an opaque Roc value has no host release in any generator", .body = .{ .custom = .glue_opaque_ownership } },
     .{ .id = 0, .suite = .glue, .name = "issue 11504: application requirements are not glue roots", .body = .{ .custom = .glue_application_only_requires } },
@@ -7885,6 +7887,7 @@ fn runCustomCase(
         .glue_symbols_zig => customGlueSymbolsZig(io, allocator, &env, &timer, timeout_ms),
         .glue_symbols_c => customGlueSymbolsC(io, allocator, &env, &timer, timeout_ms),
         .glue_single_tag_multi_payload => customGlueSingleTagMultiPayload(io, allocator, &env, &timer, timeout_ms),
+        .glue_tag_discriminant_padding => customGlueTagDiscriminantPadding(io, allocator, &env, &timer, timeout_ms),
         .glue_zero_sized_values => customGlueZeroSizedValues(io, allocator, &env, &timer, timeout_ms),
         .glue_opaque_ownership => customGlueOpaqueOwnership(io, allocator, &env, &timer, timeout_ms),
         .glue_application_only_requires => customGlueApplicationOnlyRequires(io, allocator, &env, &timer, timeout_ms),
@@ -23029,6 +23032,30 @@ fn customGlueMutuallyRecursiveGenerics(io: std.Io, allocator: Allocator, env: *c
         \\    expectSame(@FieldType(Result(SU64U64.payload_sdone), "_0"), u64);
         \\    expectSame(@FieldType(Result(SU64U64.payload_sdone), "_1"), u64);
         \\    expectSame(Pointee(Result(SU64U64.payload_more)), SU64U64);
+        \\}
+        ,
+    })) |failure| return failure;
+    return null;
+}
+
+fn customGlueTagDiscriminantPadding(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    // Issue 13716: on 64-bit targets `Try(Dec, Str)` has a 24-byte `Str`
+    // payload and a 16-byte, 16-aligned `Dec` payload. Roc places the
+    // discriminant at offset 24, inside the payload's alignment padding, so the
+    // whole union is 32 bytes. Every generator must describe that layout; each
+    // generated file asserts it, and the Zig checks below state it again.
+    if (checkGlueOutput(io, allocator, env, timer, timeout_ms, "test/glue/tag-discriminant-padding/main.roc", .{
+        .zig = &.{},
+        .c = &.{},
+        .rust = &.{},
+        .zig_checks =
+        \\const Entry = @typeInfo(@TypeOf(abi.entry_0)).@"fn".return_type.?;
+        \\comptime {
+        \\    if (@sizeOf(usize) == 8) {
+        \\        if (@sizeOf(Entry) != 32) @compileError("Try(Dec, Str) must be 32 bytes on 64-bit targets");
+        \\        if (@alignOf(Entry) != 16) @compileError("Try(Dec, Str) must be 16-aligned on 64-bit targets");
+        \\        if (@offsetOf(Entry, "tag") != 24) @compileError("Try(Dec, Str) must store its tag at offset 24 on 64-bit targets");
+        \\    }
         \\}
         ,
     })) |failure| return failure;
