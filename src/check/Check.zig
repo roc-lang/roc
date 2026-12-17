@@ -19788,8 +19788,8 @@ fn rejectTopLevelDestructure(self: *Self, def: CIR.Def, diagnostic: CIR.Diagnost
     }
 }
 
-/// Record an unannotated top-level value that always crashes. Its name binds
-/// nothing, and a selected root of its own evaluates its right-hand side for
+/// Record a top-level value that always crashes and is unannotated, or
+/// annotated only erroneously. Its name binds nothing, and a selected root of its own evaluates its right-hand side for
 /// its effects, up to where it crashes, and archives nothing.
 fn recordValuelessTopLevelValue(self: *Self, def: CIR.Def) Allocator.Error!void {
     try self.markErroneousValuePattern(def.pattern);
