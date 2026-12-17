@@ -3351,6 +3351,7 @@ const Pass = struct {
             .reached = reached,
         };
     }
+
     /// Write every reserved prefix function's body; whether any was written.
     fn writePendingPrefixFns(self: *Pass) Common.LowerError!bool {
         var wrote = false;

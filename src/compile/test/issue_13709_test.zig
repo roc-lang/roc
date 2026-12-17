@@ -8,6 +8,7 @@
 //! iteration.
 const std = @import("std");
 const collections = @import("collections");
+const eval = @import("eval");
 const lir = @import("lir");
 const layout = @import("layout");
 const harness = @import("lower_to_lir_harness.zig");
@@ -81,4 +82,104 @@ fn inspect(store: *const lir.LirStore, _: *const layout.Store) harness.LowerToLi
 
 test "issue 13709 speed-mode multi-list record update retains neither list" {
     try harness.expectLirInspectionWithOptions(source, speed_options, inspect);
+}
+
+/// Prefix functions of `step` read nested record fields and tuple elements:
+/// one run reads `o.inner` whole beside `o.inner.a`, so its argument is
+/// `o.inner` and it reads the field inside, and the others read `o.c`,
+/// `o.t.0` and `o.t.1`. The program must compute the same values it does
+/// without SpecConstr.
+const nested_source =
+    \\Inner : { a : List(U64), b : List(U64) }
+    \\Outer : { inner : Inner, c : List(U64), t : (List(U64), U64) }
+    \\
+    \\count : Inner -> U64
+    \\count = |r| List.len(r.a) + List.len(r.b)
+    \\
+    \\step : Outer, U64 -> Try(Outer, [Failed])
+    \\step = |o, i| {
+    \\    a1 = match List.set(o.inner.a, 0, i + count(o.inner)) { Ok(x) => x, Err(_) => [] }
+    \\    c1 = match List.set(o.c, 0, i + o.t.1) { Ok(x) => x, Err(_) => [] }
+    \\    t1 = match List.set(o.t.0, 1, i) { Ok(x) => x, Err(_) => [] }
+    \\    Ok({ inner: { a: a1, b: o.inner.b }, c: c1, t: (t1, o.t.1 + 1) })
+    \\}
+    \\
+    \\run : U64 -> Outer
+    \\run = |n| {
+    \\    var $o = { inner: { a: [0, 0], b: [5] }, c: [0], t: ([0, 0], 1) }
+    \\    var $i = 0
+    \\    while $i < n {
+    \\        $o = match step($o, $i) { Ok(x) => x, Err(_) => { inner: { a: [], b: [] }, c: [], t: ([], 0) } }
+    \\        $o = match step($o, $i) { Ok(x) => x, Err(_) => { inner: { a: [], b: [] }, c: [], t: ([], 0) } }
+    \\        $i = $i + 1
+    \\    }
+    \\    $o
+    \\}
+    \\
+    \\main! = |args| {
+    \\    if run(args.len() + 2) == { inner: { a: [4, 0], b: [5] }, c: [5], t: ([0, 1], 5) } {
+    \\        Ok({})
+    \\    } else {
+    \\        Err(Exit(1))
+    \\    }
+    \\}
+;
+
+fn expectExitsZero(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLirHarnessError!void {
+    const exit_code = runMain(lowered) catch |err| {
+        std.log.err("issue 13709 nested program failed: {s}", .{@errorName(err)});
+        return error.TestUnexpectedResult;
+    };
+    std.testing.expectEqual(@as(i8, 0), exit_code) catch return error.TestUnexpectedResult;
+}
+
+fn runMain(lowered: *const lir.CheckedPipeline.LoweredProgram) (eval.LirInterpreter.Error || eval.RuntimeHostEnv.LeakError)!i8 {
+    var host = eval.RuntimeHostEnv.init(std.testing.allocator);
+    defer host.deinit();
+    const program = &lowered.lir_result;
+    var static_data = try harness.interpreterStaticData(lowered);
+    defer if (static_data) |*data| data.deinit();
+    var static_strings = try eval.LirInterpreter.buildStaticStrings(std.testing.allocator, &program.store);
+    defer static_strings.deinit();
+    var interpreter = try eval.LirInterpreter.init(
+        std.testing.allocator,
+        &program.store,
+        &program.layouts,
+        static_strings.view(),
+        host.get_ops(),
+    );
+    defer interpreter.deinit();
+    if (static_data) |*data| {
+        data.install(&interpreter);
+        data.ownByInterpreter(&interpreter);
+    }
+    const root_id = program.root_procs.items[0];
+    const root = program.store.getProcSpec(root_id);
+    const args = program.store.getLocalSpan(root.args);
+    const arg_layout = program.store.getLocal(lir.LirStore.GuardedList.at(args, 0)).layout_idx;
+    var empty_args = [_]usize{ 0, 0, 0 };
+    var exit_code: i8 = -1;
+    _ = try interpreter.eval(.{
+        .proc_id = root_id,
+        .arg_layouts = &.{arg_layout},
+        .ret_layout = root.ret_layout,
+        .arg_ptr = @ptrCast(&empty_args),
+        .ret_ptr = @ptrCast(&exit_code),
+    });
+    try host.checkForLeaks();
+    return exit_code;
+}
+
+fn countPrefixFunctions(app_body: []const u8, opts: harness.LirLoweringOptions) harness.LowerToLirHarnessError!u64 {
+    var metrics: lir.CheckedPipeline.SpecConstrParallelMetrics = .{};
+    var with_metrics = opts;
+    with_metrics.spec_constr_parallel_metrics_out = &metrics;
+    try harness.expectLowersToLirWithOptions(app_body, with_metrics);
+    return metrics.prefix_functions;
+}
+
+test "issue 13709 prefix functions reading nested fields and tuple elements compute the same values" {
+    try std.testing.expect(try countPrefixFunctions(nested_source, speed_options) >= 3);
+    try harness.runLoweredInspection(nested_source, speed_options, expectExitsZero);
+    try harness.runLoweredInspection(nested_source, .{}, expectExitsZero);
 }
