@@ -8462,9 +8462,14 @@ const Inserter = struct {
         if (root != self.unitOf(local)) return null;
         if (!owned.contains(root)) return null;
         // Dismantle analysis commits a whole-move site's root as a container
-        // in the same step that records the site, and an owned-only
-        // container is in the owned set only in emissions that own it.
-        const container = self.dismantleFor(root) orelse arcInvariant("ARC whole-move residual had no committed container");
+        // in the same step that records the site. An owned-only container
+        // dismantles only in the emissions that bind its root owned
+        // (`dismantleFor`); in any other, the operand keeps its ordinary
+        // whole retain.
+        const container = self.dismantleFor(root) orelse {
+            if (self.dismantles.ownedOnlyContainerOf(root) == null) arcInvariant("ARC whole-move residual had no committed container");
+            return null;
+        };
         // Another position lending the same value reads the callee's unit
         // of these fields, which the callee may release first.
         if (span) |operands| {

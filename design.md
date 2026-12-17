@@ -30677,7 +30677,10 @@ again. Sites are solved for struct containers, held views and projected
 containers alike. A tag union's payload view has none. A container nothing
 takes from commits a plan for its sites alone only when it holds its unit in
 every emission: a borrowed parameter would otherwise earn an owned variant
-whose one difference is where a retained unit is released. A fresh struct
+whose one difference is where a retained unit is released. The sites of an
+owned-only container, which also takes, apply only in the emissions that bind
+its root owned; in any other the operand keeps its ordinary whole retain, as
+the container keeps its whole release. A fresh struct
 that stores the container whole is a site too, at the field holding it: the
 aggregate owns what it stores, so the field is an owned position, whether
 lowering stores the container itself or an owned binding of it. Low-level
