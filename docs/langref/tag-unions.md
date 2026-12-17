@@ -265,10 +265,10 @@ union type you wrote out in an annotation. An annotation means exactly the type 
 ```roc
 Light := [Red, Green]
 
-pick_inferred = |n| if n > 0 Red else Green
+pick_inferred = |n| if (n > 0) Red else Green
 
 pick : U64 -> [Red, Green]
-pick = |n| if n > 0 Red else Green
+pick = |n| if (n > 0) Red else Green
 
 a : Light
 a = pick_inferred(1) # This is fine.

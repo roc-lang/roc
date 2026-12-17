@@ -6882,10 +6882,10 @@ rejected:
 
 ```roc
 depth : U64, a -> U64
-depth = |n, x| if n == 0 0 else 1 + depth(n - 1, [x])
+depth = |n, x| if (n == 0) 0 else 1 + depth(n - 1, [x])
 
 swap : U64, a, b -> U64
-swap = |n, x, y| if n == 0 0 else 1 + swap(n - 1, y, x)
+swap = |n, x, y| if (n == 0) 0 else 1 + swap(n - 1, y, x)
 ```
 
 This is the rule nominal type declarations follow for their own recursion (a
@@ -7144,7 +7144,7 @@ values : U64 }`, and `Wide := { a : U8, note ?: Str }`:
   lift what the returned function builds; `build = |xs| xs.map(|x| { key:
   x })` lifts the records its unknown receiver's callback builds.
 - `f = |{ x }| x` takes a `Point := { x : U8 }` or a plain record;
-  `keep = |r| if c r else { count: 0 }` returns a `Counter` for a `Counter`.
+  `keep = |r| if (c) r else { count: 0 }` returns a `Counter` for a `Counter`.
 - `r : Row = make_row(1, 2)` and `product(row)` with
   `product = |{ columns, values }| columns * values` are type mismatches:
   `Row` stores its values with padding the record does not have.
@@ -7154,7 +7154,7 @@ values : U64 }`, and `Wide := { a : U8, note ?: Str }`:
   on `make_a` whose record has `note`, builds it with that field.
 
 A use's copy that meets a literal's own tail in the same function
-(`if c make(1) else { a: 2 }`) is one class carrying the copy's restriction:
+(`if (c) make(1) else { a: 2 }`) is one class carrying the copy's restriction:
 the literal joins a record its binding did not build, so neither gains a
 field there.
 
@@ -7417,7 +7417,7 @@ consumed by that expression and is not generalized on its own
 quantified variables into the enclosing expression's type and give that
 expression a scheme, and Monotype would meet a nested function whose scheme
 belongs to no binding it lowers (issue 12016). Its variables instead stay at
-the enclosing rank, so `f = if c |x| x else |x| x` is weak, and a record
+the enclosing rank, so `f = if (c) |x| x else |x| x` is weak, and a record
 field or list item holding such a conditional stores the lambdas without a
 construction edge. Evidence for such a lambda's requirements on a variable
 checking left unquantified comes from its callable-derived dispatch scope
@@ -7442,7 +7442,7 @@ introduced variable a requirement (`Check.topLevelValueAnnotationIsRejected`):
 binding's annotation is rejected by the rules below:
 
 - A local `xs : List(b)` / `xs = []` whose `b` no enclosing annotation
-  introduced, a local `f : a -> a` / `f = if c |x| x else |x| x`, and a
+  introduced, a local `f : a -> a` / `f = if (c) |x| x else |x| x`, and a
   local `pair : (List(a), U8)` are all rejected.
 - A type variable the annotation looks up from an enclosing annotation is not
   introduced by it: inside `f : a -> List(a)`, a local `empty : List(a)` /
@@ -15102,7 +15102,7 @@ that part unannotated infers. A type variable written `_e` is the variable
 `e`; the underscore only silences the unused-variable warning, and checking
 never reads it. So a function whose body builds only `Ok` keeps its error
 row generalized whatever its annotation spells it as:
-`f : U64 -> Try(U64, _)` with `f = |n| if n == 0 Ok(0.U64) else Ok(n)` is
+`f : U64 -> Try(U64, _)` with `f = |n| if (n == 0) Ok(0.U64) else Ok(n)` is
 `U64 -> Try(U64, _a)`, and each use relates its own instance of `_a`, so one
 use can be `Try(U64, [B])` and another `Try(U64, [C(Str)])`.
 
@@ -15288,7 +15288,7 @@ is an ordinary nominal type everywhere else in checking.
 A TAGLESS open contribution into an unannotated result becomes the result's
 residual tail. The composed row's heads never flow back into it, so a
 forwarded callback's error row stays the callback's own:
-`fetch = |send, url| { response = send(url)?; if response == 0 Err(Bad(url)) else Ok(response) }`
+`fetch = |send, url| { response = send(url)?; if (response == 0) Err(Bad(url)) else Ok(response) }`
 infers `(a -> Try(ok, err)), a -> Try(ok, [Bad(a), ..err])`, exactly the
 signature an author can annotate, and accepts a callback whose row is closed
 (an annotated value's, Value Rows: Uses Share One Row) without `Bad`.
@@ -16235,7 +16235,7 @@ method purposes: a literal a function builds, a record pattern without `..`,
 a tag union an exhaustive match or a closed tag pattern closes, and a row an
 annotation writes without `..` (its implicit Polarity opening included).
 A row variable that joins such a record makes it no less plain: in
-`keep = |l| { _ = l.id; if c l else { id: 1 } }` the parameter's field-use row
+`keep = |l| { _ = l.id; if (c) l else { id: 1 } }` the parameter's field-use row
 meets the literal's uncommitted tail, the merged class is that uncommitted
 tail, and `keep`'s type has no row variable to carry a requirement, so a
 method call on it is decided at the definition and comparing or hashing it
