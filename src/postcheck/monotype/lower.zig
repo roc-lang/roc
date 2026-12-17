@@ -8244,6 +8244,7 @@ const Builder = struct {
         self.program.setDef(job.reservation.def, .{
             .symbol = job.reservation.symbol,
             .fn_id = .some(job.reservation.fn_id),
+            .decl_loc = self.program.exprLoc(body),
             .args = args,
             .body = .{ .roc = body },
             .ret = fn_data.ret,
@@ -8739,6 +8740,7 @@ const Builder = struct {
         const def = try self.program.addDef(.{
             .symbol = self.symbols.fresh(),
             .root_identity = try self.staticDataRequestIdentity(type_view, request, ret_ty),
+            .decl_loc = self.program.exprLoc(body),
             .args = Ast.Span(Ast.TypedLocal).empty(),
             .body = .{ .roc = body },
             .ret = ret_ty,
@@ -9026,6 +9028,7 @@ const Builder = struct {
             .symbol = self.symbols.fresh(),
             .fn_id = null,
             .identity_seed = .{ .kind = "procedure-use-root", .extra = procedureUseRootIdentity(request, try procedureUseSourceFnKey(view, procedure), source_module) },
+            .decl_loc = body_draft.expr_locs.items[@backingInt(body)],
             .args = try body_draft.addTypedLocalSpan(args),
             .body = .{ .roc = body },
             .ret = ret_cell,
@@ -9140,6 +9143,7 @@ const Builder = struct {
         return try self.program.addDef(.{
             .symbol = self.symbols.fresh(),
             .root_identity = self.procedureBindingRootIdentity(view, binding_id, fn_ty),
+            .decl_loc = self.program.exprLoc(body),
             .args = try self.program.addTypedLocalSpan(args),
             .body = .{ .roc = body },
             .ret = fn_data.ret,
@@ -9210,6 +9214,7 @@ const Builder = struct {
         return try self.program.addDef(.{
             .symbol = self.symbols.fresh(),
             .root_identity = self.procedureBindingRootIdentity(view, binding_id, fn_ty),
+            .decl_loc = self.program.exprLoc(sealed.ids.expr(body)),
             .args = sealed.ids.typedLocalSpan(arg_span),
             .body = .{ .roc = sealed.ids.expr(body) },
             .ret = fn_data.ret,
@@ -9968,6 +9973,7 @@ const Builder = struct {
             const def_id = try self.program.addDef(.{
                 .symbol = symbol,
                 .fn_id = .some(fn_id),
+                .decl_loc = base.SourceLoc.none,
                 .args = Ast.Span(Ast.TypedLocal).empty(),
                 .body = .{ .hosted = .empty() },
                 .ret = functionShape(&self.program.types, lower_fn_ty, "procedure template root type was not a function").ret,
@@ -10268,6 +10274,7 @@ const Builder = struct {
                     self.program.setDef(reservation.def, .{
                         .symbol = reservation.symbol,
                         .fn_id = .some(reservation.fn_id),
+                        .decl_loc = self.program.exprLoc(body),
                         .args = args,
                         .body = .{ .roc = body },
                         .ret = fn_data.ret,
@@ -10285,6 +10292,7 @@ const Builder = struct {
                 self.program.setDef(reservation.def, .{
                     .symbol = reservation.symbol,
                     .fn_id = .some(reservation.fn_id),
+                    .decl_loc = base.SourceLoc.none,
                     .args = args,
                     .body = .{ .hosted = try self.hostedSignatureVars(view, declared_source_fn_ty, lower_fn_ty) },
                     .ret = fn_data.ret,
@@ -10696,6 +10704,7 @@ const Builder = struct {
             self.program.setDef(job.reservation.def, .{
                 .symbol = job.reservation.symbol,
                 .fn_id = .some(job.reservation.fn_id),
+                .decl_loc = self.program.exprLoc(body),
                 .args = args,
                 .body = .{ .roc = body },
                 .ret = fn_data.ret,
@@ -11583,6 +11592,7 @@ const Builder = struct {
         self.program.setDef(pending.reservation.def, .{
             .symbol = pending.reservation.symbol,
             .fn_id = .some(pending.reservation.fn_id),
+            .decl_loc = body_ids.sourceLoc(pending.lowered.decl_loc),
             .args = body_ids.typedLocalSpan(pending.lowered.args),
             .body = .{ .roc = body_ids.expr(pending.lowered.body) },
             .ret = sealed_fn_data.ret,
@@ -12058,6 +12068,7 @@ const Builder = struct {
         _ = try source_ctx.draft.addNestedDef(.{
             .symbol = symbol,
             .fn_id = .{ .draft = fn_id },
+            .decl_loc = lowered.decl_loc,
             .args = lowered.args,
             .body = lowered.body,
             .ret = completed_ret_cell,
@@ -12243,6 +12254,7 @@ const Builder = struct {
         source_ctx.draft.setDef(top_level_def, .{
             .symbol = spec.symbol,
             .fn_id = .{ .draft = fn_id },
+            .decl_loc = lowered.decl_loc,
             .args = lowered.args,
             .body = .{ .roc = lowered.body },
             .ret = completed_ret_cell,
@@ -14722,6 +14734,7 @@ const Builder = struct {
         _ = try source_ctx.draft.addNestedDef(.{
             .symbol = draft.symbol,
             .fn_id = .{ .draft = draft.fn_id },
+            .decl_loc = lowered.decl_loc,
             .args = lowered.args,
             .body = lowered.body,
             .ret = completed_ret_cell,
@@ -16581,6 +16594,7 @@ const Builder = struct {
             .fn_template = pending.fn_template,
             .root_ty = root_ty,
             .lowered = .{
+                .decl_loc = pending.lowered.decl_loc,
                 .args = pending.lowered.args,
                 .body = pending.lowered.body,
                 .ret = lowered_ret,
@@ -17263,12 +17277,15 @@ fn optionalFieldSlotForType(
 }
 
 const LoweredTemplateBody = struct {
+    /// Where the lowered function is defined (`Ast.Def.decl_loc`).
+    decl_loc: base.SourceLoc,
     args: DraftSpan(DraftTypedLocal),
     body: DraftExprId,
     ret: DraftTypeCell,
 };
 
 const SealedLoweredTemplateBody = struct {
+    decl_loc: base.SourceLoc,
     args: DraftSpan(DraftTypedLocal),
     body: DraftExprId,
     ret: Type.TypeId,
@@ -17935,6 +17952,7 @@ const DraftDef = struct {
     /// Inputs for the content identity of a definition that has no function
     /// specialization, digested once its types are sealed.
     identity_seed: ?IdentitySeed = null,
+    decl_loc: base.SourceLoc,
     args: DraftSpan(DraftTypedLocal),
     body: DraftFnBody,
     ret: DraftTypeCell,
@@ -17982,6 +18000,7 @@ const DraftNestedDef = struct {
     /// The function specialization this definition lowers, whose
     /// `DraftFn.source` is the definition's function template.
     fn_id: DraftFnTarget,
+    decl_loc: base.SourceLoc,
     args: DraftSpan(DraftTypedLocal),
     body: DraftExprId,
     ret: DraftTypeCell,
@@ -21756,6 +21775,7 @@ const BodyDraftStore = struct {
                 .symbol = def.symbol,
                 .fn_id = .of(sealed_fn_id),
                 .root_identity = root_identity,
+                .decl_loc = ids.sourceLoc(def.decl_loc),
                 .args = sealed_args,
                 .body = ids.fnBody(def.body),
                 .ret = sealed_ret,
@@ -21768,6 +21788,7 @@ const BodyDraftStore = struct {
             program.nested_defs.appendAssumeCapacity(.{
                 .symbol = def.symbol,
                 .fn_id = ids.fnTarget(def.fn_id),
+                .decl_loc = ids.sourceLoc(def.decl_loc),
                 .args = ids.typedLocalSpan(def.args),
                 .body = ids.expr(def.body),
                 .ret = try def.ret.sealCommitted(committed_types),
@@ -27680,6 +27701,7 @@ const BodyContext = struct {
                 self.draft.setDef(def.def_id, .{
                     .symbol = self.builder.symbols.fresh(),
                     .identity_seed = .{ .kind = "inspect-helper", .cells = .{ DraftTypeCell.fromSealed(def.value_ty), DraftTypeCell.fromSealed(str_ty), null, null } },
+                    .decl_loc = self.exprLoc(input.?.expr),
                     .args = args,
                     .body = .{ .roc = input.?.expr },
                     .ret = try self.draftTypeCell(str_ty),
@@ -31123,10 +31145,14 @@ const BodyContext = struct {
                     .row_coerce,
                     .for_,
                     .run_low_level,
-                    => .{
-                        .args = .empty(),
-                        .body = try self.lowerExprAtTypeCell(ExprSite.read(root_expr), ret_cell),
-                        .ret = ret_cell,
+                    => value_blk: {
+                        const body = try self.lowerExprAtTypeCell(ExprSite.read(root_expr), ret_cell);
+                        break :value_blk .{
+                            .decl_loc = self.exprLoc(body),
+                            .args = .empty(),
+                            .body = body,
+                            .ret = ret_cell,
+                        };
                     },
                 };
             },
@@ -32153,7 +32179,7 @@ const BodyContext = struct {
             break :blk ret_cell;
         };
         self.draft.exprs.items[@backingInt(body)].ty = produced_ret_cell;
-        return .{ .args = .empty(), .body = body, .ret = produced_ret_cell };
+        return .{ .decl_loc = self.exprLoc(body), .args = .empty(), .body = body, .ret = produced_ret_cell };
     }
 
     fn instantiateTemplateDispatchRelations(
@@ -32370,6 +32396,7 @@ const BodyContext = struct {
                 try self.deferInspectAtNode(local_expr, arg_node, ret_ty),
         };
         return .{
+            .decl_loc = self.exprLoc(body),
             .args = try self.draft.addTypedLocalSpan(&.{.{ .local = arg_local, .ty = arg_cell }}),
             .body = body,
             .ret = ret_cell,
@@ -32400,6 +32427,7 @@ const BodyContext = struct {
             .deferred => |operand_node| try self.deferStructuralEqOperandsAtNode(ret_ty, operand_node, lhs, rhs, false),
         };
         return .{
+            .decl_loc = self.exprLoc(body),
             .args = try self.draft.addTypedLocalSpan(&.{
                 .{ .local = lhs_local, .ty = lhs_cell },
                 .{ .local = rhs_local, .ty = rhs_cell },
@@ -33426,6 +33454,7 @@ const BodyContext = struct {
             };
         }
         return .{
+            .decl_loc = self.builder.current_loc,
             .args = try self.draft.addTypedLocalSpan(args),
             .body = try self.runtimeCrashExprAtCell(ret_cell, Common.unimplemented_declaration_crash),
             .ret = ret_cell,
@@ -33442,6 +33471,8 @@ const BodyContext = struct {
         saved_binders: ?std.ArrayList(BinderRestore) = null,
         saved_propagation: bool,
         lambda_id: ExprSite,
+        /// The lambda's own location, where its function is defined.
+        decl_loc: base.SourceLoc,
         checked_body: ExprSite,
         ret_cell: DraftTypeCell,
         /// The result this lambda's returns name.
@@ -33559,6 +33590,7 @@ const BodyContext = struct {
         var lowering = LambdaLowering{
             .saved_propagation = saved_propagation,
             .lambda_id = lambda_id,
+            .decl_loc = try self.sourceLocFor(self.sourceRegionForExpr(checkedExpr(self.view, lambda_id))),
             .checked_body = ExprSite.read(checked_body),
             .ret_cell = ret_cell,
             .return_output = return_output,
@@ -33719,6 +33751,7 @@ const BodyContext = struct {
         const body_ret_cell = lowering.body_ret_cell;
         var body = switch (lowering.body) {
             .immediate_result => |result| return .{
+                .decl_loc = lowering.decl_loc,
                 .args = result.args,
                 .body = result.body,
                 .ret = result.ret,
@@ -33780,6 +33813,7 @@ const BodyContext = struct {
         self.draft.return_targets.items[@backingInt(lowering.return_output)] = produced_ret_cell;
 
         return .{
+            .decl_loc = lowering.decl_loc,
             .args = try self.draft.addTypedLocalSpan(lowering.args),
             .body = body,
             .ret = produced_ret_cell,
@@ -41896,6 +41930,7 @@ const BodyContext = struct {
             .args = try self.draft.addTypedLocalSpan(params[0..arity]),
             .body = body,
             .ret = ret_cell,
+            .decl_loc = self.exprLoc(body),
         };
     }
 
@@ -46006,6 +46041,7 @@ const BodyContext = struct {
             .symbol = self.builder.symbols.fresh(),
             .fn_id = null,
             .identity_seed = .{ .kind = "parse-shape-helper", .cells = .{ DraftTypeCell.fromSealed(shape_ty), DraftTypeCell.fromSealed(encoding_ty), DraftTypeCell.fromSealed(state_ty), DraftTypeCell.fromSealed(ret_ty) } },
+            .decl_loc = self.exprLoc(body),
             .args = try self.addTypedLocalSpan(args),
             .body = .{ .roc = body },
             .ret = try self.draftTypeCell(ret_ty),
@@ -53422,7 +53458,9 @@ const BodyContext = struct {
             // lexical binder entries into its local-procedure declaration
             // contexts and trip the one-context-per-binder invariant.
             const saved_binders = try self.enterFreshBinderEnvironment(self.view.bodies.nodeCount());
+            const previous_evidence = self.enterDefaultRootEvidence();
             defer {
+                self.evidence = previous_evidence;
                 self.restoreBinderEnvironment(saved_binders);
                 self.in_default_expr = previous_in_default_expr;
                 self.instantiation.deinit();
@@ -53456,11 +53494,26 @@ const BodyContext = struct {
         const saved_binders = try self.enterFreshBinderEnvironment(declaring_view.bodies.nodeCount());
         const previous_in_default_expr = self.in_default_expr;
         self.in_default_expr = true;
+        const previous_evidence = self.enterDefaultRootEvidence();
         defer {
+            self.evidence = previous_evidence;
             self.in_default_expr = previous_in_default_expr;
             self.restoreBinderEnvironment(saved_binders);
         }
         return try self.lowerExprAtTypeCell(ExprSite.read(default_expr), field_cell);
+    }
+
+    /// A default expression is a root outside every procedure template, with
+    /// no enclosing scheme (design.md "Defaulted Fields"): its nested sites
+    /// sit at the root lexical scope, and its dispatch evidence is chain-free.
+    /// Materializing it inside a generalized local function of the consuming
+    /// body therefore lowers it under an empty root frame rather than that
+    /// function's frame. Returns the consuming body's chain for the caller to
+    /// restore.
+    fn enterDefaultRootEvidence(self: *BodyContext) EvidenceChain {
+        const previous = self.evidence;
+        self.evidence = rootEvidence(self.owner_template, &.{});
+        return previous;
     }
 
     /// The explicit `??` identity carried by a field in `record_ty`.
@@ -55341,6 +55394,7 @@ const BodyContext = struct {
             .symbol = self.builder.symbols.fresh(),
             .fn_id = null,
             .identity_seed = .{ .kind = "literal-root", .extra = literalRootIdentity(self.view.key, expr_id) },
+            .decl_loc = self.exprLoc(value),
             .args = try self.addTypedLocalSpan(&.{}),
             .body = .{ .roc = value },
             .ret = value_cell,
@@ -61388,6 +61442,7 @@ const BodyContext = struct {
             .symbol = self.builder.symbols.fresh(),
             .fn_id = null,
             .identity_seed = .{ .kind = "encode-shape-helper", .cells = .{ DraftTypeCell.fromSealed(task.value_ty), DraftTypeCell.fromSealed(task.inputs.encoding_ty), DraftTypeCell.fromSealed(task.state_ty), DraftTypeCell.fromSealed(task.ret_ty) } },
+            .decl_loc = self.exprLoc(body),
             .args = try self.addTypedLocalSpan(args),
             .body = .{ .roc = body },
             .ret = try self.draftTypeCell(task.ret_ty),
@@ -66440,6 +66495,7 @@ const BodyContext = struct {
                 self.draft.setDef(def.def_id, .{
                     .symbol = self.builder.symbols.fresh(),
                     .identity_seed = .{ .kind = @typeName(D), .cells = .{ DraftTypeCell.fromSealed(def.value_ty), DraftTypeCell.fromSealed(ctx.result_ty), null, null } },
+                    .decl_loc = self.exprLoc(input.?.expr),
                     .args = args,
                     .body = .{ .roc = input.?.expr },
                     .ret = try self.draftTypeCell(ctx.result_ty),
@@ -77485,8 +77541,6 @@ test "issue 12616 recursive completion and inhabitation survive interleaving and
     produced_items[1] = try graph.newNode(.{ .list = scalar });
     const other_a = try graph.newNode(.{ .box = scalar });
     const other_b = try graph.newNode(.{ .box = scalar });
-    const live_before = allocations.allocated_bytes - allocations.freed_bytes;
-    const allocations_before = allocations.allocations;
     const memos = try fixture.ctx.ensureMemos();
     try std.testing.expectEqual(.mismatch, try fixture.ctx.requestCompletionRelation(request, produced, &memos.analysis_memo));
     try std.testing.expectEqual(.unchanged, try fixture.ctx.requestCompletionRelation(other_a, other_b, &memos.analysis_memo));
@@ -77494,7 +77548,6 @@ test "issue 12616 recursive completion and inhabitation survive interleaving and
     const bytes = memos.analysis_memo.proofs.retainedPayloadBytes();
     const allocated = allocations.allocations;
     const total_allocated_bytes = allocations.allocated_bytes;
-    std.debug.print("12616 monotype: pairs={d} inhabitation_nodes={d} facts={d} payload_bytes={d} query_owned_bytes={d} query_allocations={d}; 512 A/B repetitions allocate and expand nothing\n", .{ initial.completion_pair_expansions, initial.inhabitation_node_expansions, memos.analysis_memo.proofs.proven.count(), bytes, allocations.allocated_bytes - allocations.freed_bytes - live_before, allocated - allocations_before });
     for (0..512) |_| {
         try std.testing.expect(!try fixture.ctx.resultCompletesRequest(request, produced));
         try std.testing.expect(!try fixture.ctx.resultCompletesRequest(other_a, other_b));

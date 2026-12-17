@@ -4530,7 +4530,7 @@ fn expectCaptureCalleeAnchor(self: *Self, callee: AST.Expr.Idx) Region {
     switch (ast_callee) {
         .ident => |ident| return self.expectCaptureNameAnchor(ident.token),
         .tag => |tag| return self.expectCaptureNameAnchor(tag.token),
-        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => {
+        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => {
             const region = self.parse_ir.tokenizedRegionToRegion(ast_callee.to_tokenized_region());
             return .{ .start = region.start, .end = .{ .offset = @min(region.start.offset + 1, region.end.offset) } };
         },
@@ -4588,7 +4588,7 @@ fn enterExpectCapturePosition(
                     }
                     break :value null;
                 },
-                .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_without_else, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .for_expr, .malformed => {},
+                .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_without_else, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .for_expr, .malformed => {},
             }
         }
         break :value try self.planExpectValueCapture(capture, expr, source_region);
@@ -4670,7 +4670,7 @@ fn planExpectValueCapture(
                     for (self.parse_ir.store.exprSlice(call.args)) |arg| try self.markExpectCapturePosition(capture, arg, .{});
                     return .{ .anchor = self.expectCaptureNameAnchor(call.method_token) };
                 },
-                .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .record_updater, .field_access, .tuple_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => return .{ .anchor = self.expectCaptureCalleeAnchor(arrow.right) },
+                .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .record_updater, .field_access, .tuple_access, .incomplete_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => return .{ .anchor = self.expectCaptureCalleeAnchor(arrow.right) },
             }
         },
         .bin_op => |bin_op| {
@@ -4723,6 +4723,7 @@ fn planExpectValueCapture(
         .@"return",
         .block,
         .for_expr,
+        .incomplete_access,
         .malformed,
         => return null,
     }
@@ -11177,7 +11178,6 @@ const DefiniteInitAnalyzer = struct {
             .e_empty_list,
             .e_empty_record,
             .e_zero_argument_tag,
-            .e_runtime_error,
             .e_ellipsis,
             .e_anno_only,
             .e_derived_method,
@@ -11185,6 +11185,7 @@ const DefiniteInitAnalyzer = struct {
             .e_lambda,
             .e_hosted_lambda,
             => return .{ .done = true },
+            .e_runtime_error => seqJob(null, self.can.env.store.exprView(expr_idx).e_runtime_error.get(.evaluated), null),
             .e_crash => return .{ .done = false },
             .e_break => {
                 try breaks.append(self.allocator, try state.clone(self.allocator));
@@ -12136,11 +12137,16 @@ fn scanLoopExitFacts(self: *Self, body: Expr.Idx) std.mem.Allocator.Error!LoopEx
                     .e_empty_list,
                     .e_empty_record,
                     .e_zero_argument_tag,
-                    .e_runtime_error,
                     .e_ellipsis,
                     .e_anno_only,
                     .e_derived_method,
                     => {},
+                    .e_runtime_error => {
+                        const runtime_error = self.env.store.exprView(expr_frame.idx).e_runtime_error.decode();
+                        for (self.env.store.sliceExpr(runtime_error.evaluated)) |operand| {
+                            try pending.append(stack_allocator, .{ .expr = .{ .idx = operand, .loop_depth = expr_frame.loop_depth } });
+                        }
+                    },
                 }
             },
             .stmt => |stmt_frame| {
@@ -13056,6 +13062,13 @@ fn runExprKernel(
                         .region = self.parse_ir.tokenizedRegionToRegion(e.region),
                         .free_vars_start = self.scratch_free_vars.top(),
                         .elem_token = e.elem_token,
+                    });
+                    try stacks.push(.parse, frame_allocator, .{ .idx = e.expr, .target = .scratch });
+                },
+                .incomplete_access => |e| {
+                    try stacks.push(.finish_incomplete_access, frame_allocator, .{
+                        .region = self.parse_ir.tokenizedRegionToRegion(e.region),
+                        .free_vars_start = self.scratch_free_vars.top(),
                     });
                     try stacks.push(.parse, frame_allocator, .{ .idx = e.expr, .target = .scratch });
                 },
@@ -14454,6 +14467,23 @@ fn runExprKernel(
             const free_vars_span = self.scratch_free_vars.spanFrom(state.free_vars_start);
             child_slots.shrinkRetainingCapacity(result_start);
             try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = expr_idx, .free_vars = free_vars_span, .diverges = can_tuple.diverges });
+
+            continue :expr_kernel_loop .dispatch;
+        },
+        .finish_incomplete_access => {
+            const state = stacks.take(.finish_incomplete_access);
+            const result_start = child_slots.items.len - 1;
+            const can_receiver = child_slots.items[result_start].expr;
+
+            // The parser already reported the access. Its receiver is a
+            // complete expression, evaluated before the access crashes.
+            const expr_idx = try self.env.pushRuntimeErrorExprAfter(Diagnostic{ .expr_syntax_error = .{
+                .region = state.region,
+            } }, &.{can_receiver.idx});
+
+            const free_vars_span = self.scratch_free_vars.spanFrom(state.free_vars_start);
+            child_slots.shrinkRetainingCapacity(result_start);
+            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = expr_idx, .free_vars = free_vars_span, .diverges = can_receiver.diverges });
 
             continue :expr_kernel_loop .dispatch;
         },
@@ -17701,6 +17731,7 @@ const ExprKernelLabel = enum {
     finish_crash,
     finish_return,
     finish_tuple_access,
+    finish_incomplete_access,
     finish_unary,
     finish_suffix_single_question,
     finish_bin_op,
@@ -17971,6 +18002,11 @@ const ExprFinishUnaryWork = struct {
     operator: Token.Idx,
 };
 
+const ExprFinishIncompleteAccessWork = struct {
+    region: Region,
+    free_vars_start: u32,
+};
+
 const ExprFinishSuffixSingleQuestionWork = struct {
     region: Region,
     free_vars_start: u32,
@@ -18225,6 +18261,7 @@ fn exprKernelPayload(comptime label: ExprKernelLabel) type {
         .finish_crash => ExprFinishCrashWork,
         .finish_return => ExprFinishReturnWork,
         .finish_tuple_access => ExprFinishTupleAccessWork,
+        .finish_incomplete_access => ExprFinishIncompleteAccessWork,
         .finish_unary => ExprFinishUnaryWork,
         .finish_suffix_single_question => ExprFinishSuffixSingleQuestionWork,
         .finish_bin_op => ExprFinishBinOpWork,
@@ -18317,6 +18354,7 @@ const ExprKernelWork = struct {
                 .finish_crash,
                 .finish_return,
                 .finish_tuple_access,
+                .finish_incomplete_access,
                 .finish_unary,
                 .finish_suffix_single_question,
                 .finish_bin_op,

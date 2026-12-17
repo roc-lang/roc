@@ -1376,12 +1376,14 @@ pub const Builder = struct {
         };
     }
 
-    /// Locate the worker's procedure at the expression its body lowers, as
-    /// the specialized lowering locates a procedure at its body. Debug info
-    /// scopes the body's statements to this location's file; glue workers,
-    /// with no source body, stay unlocated.
-    fn locateProc(self: *Builder, body: ExprId) void {
-        const loc = self.program.sourceLoc(self.module, self.bodies().exprRegion(body));
+    /// Locate the worker's procedure where its function is defined: the
+    /// lambda it was written as, or the expression a worker that is not a
+    /// lambda evaluates, as the specialized lowering locates a procedure
+    /// (`Mono.Def.decl_loc`). Debug info names this as the procedure's
+    /// declaration and scopes the body's statements to its file; glue
+    /// workers, with no source definition, stay unlocated.
+    fn locateProc(self: *Builder, definition: ExprId) void {
+        const loc = self.program.sourceLoc(self.module, self.bodies().exprRegion(definition));
         self.store.setProcLoc(self.currentWorker().proc, loc);
     }
 
@@ -2402,7 +2404,7 @@ pub const Builder = struct {
                     .lambda => {
                         const lambda = self.bodies().exprDataOf(root_expr, .lambda);
                         if (lambda.args.len != params.len) invariant("a template's lambda arity differs from its signature");
-                        self.locateProc(lambda.body);
+                        self.locateProc(root_expr);
                         for (lambda.args, params, worker.params) |pattern, param, param_ty| try self.bindPattern(pattern, param, param_ty);
                         try self.tasks.append(self.allocator, .ret);
                         // The body's value is built at the function's result
@@ -2657,7 +2659,7 @@ pub const Builder = struct {
             .lambda => self.bodies().exprDataOf(lambda_expr, .lambda),
             .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a lambda worker's expression is not a lambda"),
         };
-        self.locateProc(lambda.body);
+        self.locateProc(lambda_expr);
         if (worker.direct) return try self.lowerDirectLambdaBody(lambda);
         self.entry_hole = try self.newHole();
         const entry = self.entry_hole;
