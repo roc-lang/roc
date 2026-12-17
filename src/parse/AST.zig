@@ -66,9 +66,11 @@ pub fn regionIsMultiline(self: *AST, region: TokenizedRegion) bool {
     if (std.mem.findScalar(u8, span, '\r') == null) return false;
     var gap_start = regions[region.start].end.offset;
     for (regions[region.start + 1 .. region.end]) |token_region| {
-        const gap_end = @max(gap_start, token_region.start.offset);
-        if (std.mem.findScalar(u8, source[gap_start..gap_end], '#') != null) return true;
-        gap_start = @max(gap_start, token_region.end.offset);
+        if (token_region.start.offset < gap_start) {
+            base.invariant("AST invariant violated: token at offset {d} starts before the previous token ends at {d}", .{ token_region.start.offset, gap_start });
+        }
+        if (std.mem.findScalar(u8, source[gap_start..token_region.start.offset], '#') != null) return true;
+        gap_start = token_region.end.offset;
     }
 
     return false;

@@ -7132,6 +7132,12 @@ test "issue 13771: method call receiver separated by carriage return is idempote
     try std.testing.expectEqualStrings("t = (s.p(J)).y\n", result);
 }
 
+test "a hash inside a string does not make a later lone carriage return a line break" {
+    const result = try moduleFmtsStable(std.testing.allocator, "t = (\"#\"\r.p(J)).y\n", false);
+    defer std.testing.allocator.free(result);
+    try std.testing.expectEqualStrings("t = (\"#\".p(J)).y\n", result);
+}
+
 test "issue 11244: comment between a tuple receiver and its field access is idempotent" {
     // Repro for https://github.com/roc-lang/roc/issues/11244
     const result = try moduleFmtsStable(std.testing.allocator,
