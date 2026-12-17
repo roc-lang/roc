@@ -45,7 +45,7 @@ TYPE MISMATCH - if_then_else_9.md:6:2:6:3
 		(document
 			(source-region (file "if_then_else_9.md") (start 2 2) (end 2 3) (annotation error) (line-text "\t1"))
 			(line-break)
-			(reflow "The type was determined to be non-numeric here:")
+			(reflow "It gets that type from here:")
 			(line-break)
 			(source-region (file "if_then_else_9.md") (start 3 14) (end 5 2) (annotation error) (line-text "} else if 10 { # Comment after else open\n\tA\n} else { # Comment after else open"))
 			(line-break)
@@ -65,7 +65,7 @@ TYPE MISMATCH - if_then_else_9.md:6:2:6:3
 		(document
 			(source-region (file "if_then_else_9.md") (start 6 2) (end 6 3) (annotation error) (line-text "\t3"))
 			(line-break)
-			(reflow "The type was determined to be non-numeric here:")
+			(reflow "It gets that type from here:")
 			(line-break)
 			(source-region (file "if_then_else_9.md") (start 5 8) (end 7 2) (annotation error) (line-text "} else { # Comment after else open\n\t3\n}"))
 			(line-break)

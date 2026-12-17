@@ -345,6 +345,15 @@ pub const FieldRestitutionArg = struct {
     refinement: LIR.CFStmtId,
 };
 
+/// Where a container's dead fields are released: right after a statement,
+/// or where a successor of a control split begins.
+pub const FieldDeathPoint = struct {
+    stmt: LIR.CFStmtId,
+    edge: Edge,
+
+    pub const Edge = enum(u8) { after, entry };
+};
+
 /// Per-procedure dismantling decisions consumed while emitting ARC operations.
 pub const Dismantles = struct {
     arena: base.SingleThreadArena,
@@ -396,6 +405,16 @@ pub const Dismantles = struct {
     /// the receiver runs, so the receiver holds their only unit, and keeps
     /// the rest as its residual.
     whole_move_residuals: std.AutoHashMapUnmanaged(CallArg, Take) = .empty,
+    /// Points past which some refcounted field of a container is observed on
+    /// no path, while the container is still read afterwards: right after a
+    /// statement that observes the container (or defines it), or where a
+    /// successor of a control split begins. Each entry's mask names the
+    /// container's fields that nothing observes from that point on. Emission
+    /// releases the ones the path still holds there, as the field-level form
+    /// of the earliest-placement rule, instead of waiting for the
+    /// container's last read, which may only read its scalar bytes or other
+    /// fields.
+    field_deaths: std.AutoHashMapUnmanaged(FieldDeathPoint, []const Take) = .empty,
     /// Exact field-place destinations for outcome-conditioned argument
     /// restitution. Entries exist only when the projection binding has no
     /// operand use other than this call and the call result has the closed,
@@ -427,6 +446,7 @@ pub const Dismantles = struct {
         self.operand_takes.deinit(gpa);
         self.owned_only_operand_takes.deinit(gpa);
         self.whole_move_residuals.deinit(gpa);
+        self.field_deaths.deinit(gpa);
         self.projection_units.deinit();
         self.complete_takes.deinit();
         self.projection_aliases.deinit();
@@ -456,6 +476,17 @@ pub const Dismantles = struct {
     pub fn wholeMoveResidualAt(self: *const Dismantles, stmt: LIR.CFStmtId, position: usize) ?Take {
         const position8 = std.math.cast(u8, position) orelse return null;
         return self.whole_move_residuals.get(.{ .stmt = stmt, .position = position8 });
+    }
+
+    /// The containers whose fields die right after `stmt`.
+    pub fn fieldDeathsAfter(self: *const Dismantles, stmt: LIR.CFStmtId) []const Take {
+        return self.field_deaths.get(.{ .stmt = stmt, .edge = .after }) orelse &.{};
+    }
+
+    /// The containers whose fields die where `stmt` begins a successor of a
+    /// control split.
+    pub fn fieldDeathsAtEntry(self: *const Dismantles, stmt: LIR.CFStmtId) []const Take {
+        return self.field_deaths.get(.{ .stmt = stmt, .edge = .entry }) orelse &.{};
     }
 
     pub fn containerOf(self: *const Dismantles, local: LIR.LocalId) ?Container {
@@ -558,7 +589,8 @@ const BorrowChildEdge = struct { local: u32, next: OptionalU32 };
 
 /// A tag union whose stored units may be taken through one payload view. Any
 /// occurrence of the root other than its definition, a discriminant read, a
-/// borrowed pure alias, or the view itself disqualifies it.
+/// borrowed pure alias, the view itself, or an operand-position whole use
+/// disqualifies it.
 const UnionRoot = struct {
     /// The latest definition, present once `def_count` is nonzero.
     def_stmt: collections.OptionalId(LIR.CFStmtId) = .none,
@@ -572,6 +604,17 @@ const UnionRoot = struct {
     view: OptionalU32 = .none,
     variant_index: u32 = 0,
     tag_discriminant: u32 = 0,
+    /// Statements consuming or observing the union as one value: moved into
+    /// an aggregate or a call, returned, join-carried, or bound by an owned
+    /// same-value binding. Each observes every slot of the payload view, so
+    /// the payload view's dataflow rejects any take that could run before
+    /// one, exactly as it does for a struct container's whole uses.
+    whole_uses: std.ArrayList(LIR.CFStmtId) = .empty,
+    /// Call and low-level results solved borrowed from the union as one
+    /// value. Each mention of one, and of every binding borrowed onward from
+    /// it, observes every slot of the payload view, exactly as a struct
+    /// container's lent results do.
+    lent_results: std.ArrayList(LIR.LocalId) = .empty,
 };
 
 /// The nearest candidate above an access-path read, once a walk has passed
@@ -720,6 +763,11 @@ const Analysis = struct {
             candidate.lent_results.deinit(self.gpa);
         }
         self.view_candidates.deinit(self.gpa);
+        var union_roots = self.union_roots.valueIterator();
+        while (union_roots.next()) |entry| {
+            entry.whole_uses.deinit(self.gpa);
+            entry.lent_results.deinit(self.gpa);
+        }
         self.union_roots.deinit(self.gpa);
         self.view_root.deinit(self.gpa);
         self.alias_root.deinit(self.gpa);
@@ -820,6 +868,17 @@ const Analysis = struct {
         self.disqualify(local);
     }
 
+    /// A local whose value nothing may dismantle, though no statement uses
+    /// it whole: the container it stands for, or its view, keeps every slot.
+    fn keepWhole(self: *Analysis, local: LIR.LocalId) Error!void {
+        try self.touchUnion(local);
+        if (self.isView(local)) {
+            self.viewCandidateOf(local).disqualified = true;
+            return;
+        }
+        self.disqualify(local);
+    }
+
     /// The container a view local stands for once its view holds its slots.
     fn viewCandidateOf(self: *Analysis, local: LIR.LocalId) *Candidate {
         return self.view_candidates.getPtr(self.view_head.get(@backingInt(local))) orelse
@@ -831,7 +890,7 @@ const Analysis = struct {
     /// eligible; the dataflow rejects takes that could run before it.
     fn useWholeAt(self: *Analysis, local: LIR.LocalId, stmt: LIR.CFStmtId) Error!void {
         try self.noteMention(stmt, local);
-        try self.touchUnion(local);
+        try self.useUnionWholeAt(local, stmt);
         if (self.isView(local)) {
             try self.viewCandidateOf(local).whole_uses.append(self.gpa, stmt);
             return;
@@ -848,6 +907,10 @@ const Analysis = struct {
         if (!self.rc_local[@backingInt(target)] or !self.solution.isBorrowed(target)) return;
         const lender = self.solution.borrowSourceOf(target) orelse return;
         const root = self.solution.unitLocalOf(lender);
+        if (self.unionRootOf(root)) |root_index| {
+            const entry = try self.unionEntryOf(root_index);
+            try entry.lent_results.append(self.gpa, target);
+        }
         const candidate = (try self.entryOf(root)) orelse return;
         try candidate.lent_results.append(self.gpa, target);
     }
@@ -907,6 +970,20 @@ const Analysis = struct {
         const root_index = self.unionRootOf(local) orelse self.unionViewOf(local) orelse return;
         const entry = try self.unionEntryOf(root_index);
         entry.disqualified = true;
+    }
+
+    /// An operand-position whole use of a tag union root (or of an alias
+    /// sharing its unit) keeps it eligible: the payload view's dataflow
+    /// rejects every take that could run before the use. A tag-union view
+    /// holds no unit until its container commits its take, so a whole use
+    /// of one ends its chance to dismantle.
+    fn useUnionWholeAt(self: *Analysis, local: LIR.LocalId, stmt: LIR.CFStmtId) Error!void {
+        if (self.unionRootOf(local)) |root_index| {
+            const entry = try self.unionEntryOf(root_index);
+            try entry.whole_uses.append(self.gpa, stmt);
+            return;
+        }
+        try self.touchUnion(local);
     }
 
     /// An owned projection of the complete active payload can spend the union's
@@ -1046,9 +1123,12 @@ const Analysis = struct {
         // is a view of its one slot: nothing reads through it except an
         // ownership-complete payload view, which carries the union's whole
         // unit, so it is held exactly when that payload reaches a consuming
-        // operand, and it dismantles no further.
+        // operand, and it dismantles no further. A boxable field is no view:
+        // its slots can sit in one recursion box, which only a take of the
+        // whole field releases.
         const target_layout_tag = self.layouts.getLayout(self.store.getLocal(target).layout_idx).tag;
         const view = self.state[target_index] == .unknown and
+            !ProductFields.of(self.store, self.layouts, source).?.at(field_idx).boxable and
             self.rc_local[target_index] and
             self.solution.isBorrowed(target) and
             !self.is_param[target_index] and
@@ -1167,7 +1247,7 @@ const Analysis = struct {
             const union_alias = self.solution.isBorrowed(target) and
                 self.unionRootOf(source) != null and
                 self.unionRootOf(source) == self.unionRootOf(target);
-            if (!union_alias) try self.touchUnion(source);
+            if (!union_alias) try self.useUnionWholeAt(source, stmt);
             // Binding the alias reads the source's stored units here.
             try self.noteMention(stmt, source);
             if (try self.entryOf(root)) |candidate| try candidate.whole_uses.append(self.gpa, stmt);
@@ -1751,7 +1831,110 @@ const ReadKind = struct {
     visited: bool = false,
     /// A consuming operand of a borrowed read's binding rather than a read.
     site: bool = false,
+    /// A whole use of the tag union a payload view dismantles, and nothing
+    /// else. The flow follows every path from the view's definition, so a
+    /// use it never reaches runs after no take and observes nothing taken.
+    union_whole_use: bool = false,
 };
+
+/// A point past which some of a container's refcounted fields are observed
+/// on no path while the container is still read afterwards.
+const FieldDeathSite = struct {
+    point: FieldDeathPoint,
+    /// The container's fields nothing observes from the point on.
+    mask: u64,
+};
+
+/// Whether a statement is a control split, whose successors each begin a
+/// branch that releases on entry what it never reads.
+fn isControlSplit(store: *const LirStore, stmt: LIR.CFStmtId) bool {
+    return switch (store.getCFStmtImmediate(stmt).*) {
+        .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set => true,
+        .init_uninitialized,
+        .assign_ref,
+        .assign_literal,
+        .assign_call,
+        .assign_call_erased,
+        .assign_packed_erased_fn,
+        .assign_low_level,
+        .assign_list,
+        .assign_struct,
+        .assign_tag,
+        .store_struct,
+        .store_tag,
+        .set_local,
+        .debug,
+        .expect,
+        .expect_err,
+        .dyn,
+        .runtime_error,
+        .comptime_exhaustiveness_failed,
+        .incref,
+        .decref,
+        .decref_if_initialized,
+        .free,
+        .join,
+        .jump,
+        .ret,
+        .crash,
+        => false,
+    };
+}
+
+/// The points where fields of the container `local` die before the container
+/// does, from its solved future field observations. A field that no path
+/// observes past a point holds a stored unit nothing will read again, so it
+/// is released there, the field-level form of the earliest-placement rule,
+/// instead of waiting for the container's last read, which may read only
+/// other fields or the container's scalar bytes. The points are right after
+/// the container's definition, right after a straight-line statement that
+/// observes one of the dying fields, and where a successor of a control
+/// split that observes one of them begins. A point after which nothing
+/// observes the container at all is its ordinary death and needs no site.
+fn collectFieldDeaths(
+    gpa: Allocator,
+    store: *const LirStore,
+    future_fields: *const FutureFields,
+    graph: FutureFields.ProcGraph,
+    local: LIR.LocalId,
+    reads: *const collections.DenseMap(LIR.CFStmtId, ReadKind),
+    definition: ?LIR.CFStmtId,
+    rc_mask: u64,
+    sites: *std.ArrayList(FieldDeathSite),
+) Error!void {
+    if (definition) |def_stmt| {
+        if (body_clone.linearNextOrNull(store.getCFStmtImmediate(def_stmt).*)) |next| {
+            const later = future_fields.observed(next);
+            const dead = rc_mask & ~later;
+            if (later != 0 and dead != 0) try sites.append(gpa, .{ .point = .{ .stmt = def_stmt, .edge = .after }, .mask = dead });
+        }
+    }
+    var read_it = reads.constIterator();
+    while (read_it.next()) |read| {
+        const stmt_id = read.key_ptr.*;
+        if (definition) |def_stmt| if (stmt_id == def_stmt) continue;
+        const stmt = store.getCFStmtImmediate(stmt_id).*;
+        // Past a write of the container itself the observations are of the
+        // value it writes, whose own fields the write supplies afresh.
+        if (stmt == .set_local and stmt.set_local.target == local) continue;
+        const next = body_clone.linearNextOrNull(stmt) orelse continue;
+        const later = future_fields.observed(next);
+        const dead = rc_mask & ~later;
+        if (later == 0 or (dead & read.value_ptr.bit) == 0) continue;
+        try sites.append(gpa, .{ .point = .{ .stmt = stmt_id, .edge = .after }, .mask = dead });
+    }
+    for (future_fields.nodes.items) |node| {
+        if (node.observed == 0) continue;
+        const dead = rc_mask & ~node.observed;
+        if (dead == 0) continue;
+        for (future_fields.predecessorsOf(graph, node.stmt)) |edge| {
+            if (!isControlSplit(store, edge.source)) continue;
+            if ((future_fields.observed(edge.source) & dead) == 0) continue;
+            try sites.append(gpa, .{ .point = .{ .stmt = node.stmt, .edge = .entry }, .mask = dead });
+            break;
+        }
+    }
+}
 
 /// A statement that gives a receiver one unit of every field of the
 /// container being solved: an owned direct-call position, or an owned
@@ -2750,10 +2933,15 @@ fn operandSiteUse(
                 const bit = arc_sig.paramBit(position).?;
                 // A borrowed position takes a field only through the
                 // callee's owned variant, which only a call within the
-                // callee's emission unit may demand.
+                // callee's emission unit may demand. A call writing a
+                // borrowed join parameter through a return that borrows this
+                // position keeps the position borrowed: the parameter holds
+                // no unit on any path into its join.
+                const keeps_borrowed_return = sig.ret_mode == .borrowed and (sig.ret_lenders & bit) != 0 and
+                    solution.isJoinParam(stmt.target) and solution.isBorrowed(stmt.target);
                 const consumes = switch (sig.paramMode(position)) {
                     .owned => true,
-                    .borrowed => !solution.isPinnedProc(stmt.proc) and arc_solve.sharesEmissionUnit(store, owner, stmt.proc) and (param_benefits[@backingInt(stmt.proc)] & bit) != 0,
+                    .borrowed => !keeps_borrowed_return and !solution.isPinnedProc(stmt.proc) and arc_solve.sharesEmissionUnit(store, owner, stmt.proc) and (param_benefits[@backingInt(stmt.proc)] & bit) != 0,
                 };
                 if (!consumes) return null;
                 found = .{ .operand = arg, .position = @intCast(position), .next = stmt.next };
@@ -3060,6 +3248,19 @@ fn forestHasOperandSite(
         for (analysis.mentions.group(borrower)) |mention| {
             const stmt: LIR.CFStmtId = @fromBackingInt(mention);
             if (operandSiteUse(store, solution, analysis, owner, param_benefits, rc_local, forest_mark, root, stmt) != null) return true;
+        }
+    }
+    return false;
+}
+
+/// Whether a member of the marked borrow forest is returned. In an owned
+/// emission of a procedure whose borrowed return its parameter lends, that
+/// return owns its value, so it consumes the field the forest reads.
+fn forestReturns(store: *const LirStore, analysis: *const Analysis, forest: []const u32, forest_mark: []const bool) bool {
+    for (forest) |borrower| {
+        for (analysis.mentions.group(borrower)) |mention| {
+            const stmt = store.getCFStmtImmediate(@fromBackingInt(mention));
+            if (stmt.* == .ret and forest_mark[@backingInt(stmt.ret.value)]) return true;
         }
     }
     return false;
@@ -3761,6 +3962,14 @@ pub fn compute(
         }
     }
 
+    // A borrowed join parameter or several-lender call result anchors on
+    // the solved lenders it reads through; a take from any of them would
+    // move a unit the merged borrow still reads. They stay whole.
+    var merge_lenders = solution.merge_lender.iterator(.{});
+    while (merge_lenders.next()) |local_index| {
+        try analysis.keepWhole(@fromBackingInt(@intCast(local_index)));
+    }
+
     analysis.mentions = try analysis.mention_builder.buildReversed(gpa);
     analysis.mention_builder.deinit(gpa);
 
@@ -3879,6 +4088,8 @@ pub fn compute(
     defer operand_sites.deinit(gpa);
     var whole_move_sites = std.ArrayList(WholeMoveSite).empty;
     defer whole_move_sites.deinit(gpa);
+    var death_sites = std.ArrayList(FieldDeathSite).empty;
+    defer death_sites.deinit(gpa);
     // Per read of the container being solved: whether it defines a view whose
     // borrow forest has a consuming operand (see `operandSiteUse`).
     var view_demand = std.ArrayList(bool).empty;
@@ -4111,6 +4322,7 @@ pub fn compute(
         operand_take: CallArg,
         owned_only_operand_take: CallArg,
         whole_move_residual: CallArg,
+        field_death: FieldDeathPoint,
         container: LIR.LocalId,
         owned_only_container: LIR.LocalId,
         path_take: LIR.LocalId,
@@ -4205,6 +4417,7 @@ pub fn compute(
                         .operand_take => |call_arg| _ = result.operand_takes.remove(call_arg),
                         .owned_only_operand_take => |call_arg| _ = result.owned_only_operand_takes.remove(call_arg),
                         .whole_move_residual => |call_arg| _ = result.whole_move_residuals.remove(call_arg),
+                        .field_death => |point| _ = result.field_deaths.remove(point),
                         .container => |local| _ = result.containers.remove(local),
                         .owned_only_container => |local| _ = result.owned_only_containers.remove(local),
                         .path_take => |local| path_takes.unmark(local),
@@ -4265,7 +4478,8 @@ pub fn compute(
 
                 // A payload view dismantles its tag union: the view holds no unit of
                 // its own, but an ownership-complete view of a root that dies whole,
-                // is defined once, and is otherwise only aliased or discriminated
+                // is bound once (a parameter never redefined in the body, or a local
+                // defined once), and is otherwise only aliased or discriminated
                 // spends the root's unit through its fields.
                 const union_root: ?*UnionRoot = if (entry.view) null else if (analysis.view_root.items[@backingInt(local)].get()) |view_root| blk: {
                     const root_entry = analysis.union_roots.getPtr(view_root) orelse continue :candidates;
@@ -4277,7 +4491,11 @@ pub fn compute(
                         root_entry.def_count = 1;
                         root_entry.def_stmt = analysis.view_candidates.getPtr(view_root).?.def_stmt;
                     }
-                    if (root_entry.disqualified or root_entry.def_count != 1 or root_entry.view != OptionalU32.some(@backingInt(local))) continue :candidates;
+                    const single_binding = if (analysis.is_param[view_root])
+                        root_entry.def_count == 0
+                    else
+                        root_entry.def_count == 1;
+                    if (root_entry.disqualified or !single_binding or root_entry.view != OptionalU32.some(@backingInt(local))) continue :candidates;
                     break :blk root_entry;
                 } else null;
 
@@ -4392,7 +4610,15 @@ pub fn compute(
                         local);
                 for (candidate.reads.items) |read| {
                     var demanded = false;
-                    if (read.view and solution.isBorrowed(read.target)) {
+                    // An owned emission of a procedure whose parameter
+                    // lends its borrowed return owns that return, so a
+                    // field the return carries leaves the parameter there.
+                    if (container_owned_only and solution.isBorrowed(read.target) and solution.sigOf(@fromBackingInt(@intCast(owner))).ret_mode == .borrowed) {
+                        try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, @backingInt(read.target));
+                        demanded = forestReturns(store, &analysis, forest.items, forest_mark);
+                        for (forest.items) |borrower| forest_mark[borrower] = false;
+                    }
+                    if (!demanded and read.view and solution.isBorrowed(read.target)) {
                         try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, @backingInt(read.target));
                         demanded = forestHasOperandSite(store, solution, @fromBackingInt(@intCast(owner)), &analysis, operand_benefits, rc_local, forest.items, forest_mark, @backingInt(read.target));
                         for (forest.items) |borrower| forest_mark[borrower] = false;
@@ -4424,7 +4650,15 @@ pub fn compute(
                 // unit, but it keeps the container read after a whole move.
                 // With a mask bit to spare, such reads are observed under
                 // it; without one, every whole move counts as read again.
-                const shell_bit: u64 = if (whole_move_sites.items.len != 0 and pieces.items.len < 64) @as(u64, 1) << 63 else 0;
+                // A container that holds its unit in every emission can also
+                // release a field nothing observes any more while it is still
+                // read, which needs those scalar reads observed too. Views,
+                // tag-union payload views, and projected containers keep
+                // their ordinary releases.
+                const death_eligible = union_root == null and !entry.view and
+                    analysis.projected_root[@backingInt(local)] == .none and
+                    !solution.isBorrowed(local) and pieces.items.len < 64;
+                const shell_bit: u64 = if ((whole_move_sites.items.len != 0 or death_eligible) and pieces.items.len < 64) @as(u64, 1) << 63 else 0;
                 var ret_must: u64 = ~@as(u64, 0);
                 var saw_ret = false;
                 const taken_mask: u64 = attempt: while (true) {
@@ -4499,7 +4733,9 @@ pub fn compute(
                     }
                     // A whole use behaves like a borrow of every field at once: no take
                     // may run before it on any path, so the value it moves or observes
-                    // is the intact container.
+                    // is the intact container. A whole use of the union a payload
+                    // view dismantles is a whole use of the view's slots.
+                    const union_whole_uses: []const LIR.CFStmtId = if (union_root) |root_entry| root_entry.whole_uses.items else &.{};
                     for (candidate.whole_uses.items) |stmt| {
                         const slot = try read_kinds.getOrPut(stmt);
                         if (slot.found_existing) {
@@ -4509,11 +4745,22 @@ pub fn compute(
                             slot.value_ptr.* = .{ .bit = ~@as(u64, 0), .consuming = false };
                         }
                     }
+                    for (union_whole_uses) |stmt| {
+                        const slot = try read_kinds.getOrPut(stmt);
+                        if (slot.found_existing) {
+                            slot.value_ptr.bit = ~@as(u64, 0);
+                            slot.value_ptr.consuming = false;
+                            slot.value_ptr.union_whole_use = false;
+                        } else {
+                            slot.value_ptr.* = .{ .bit = ~@as(u64, 0), .consuming = false, .union_whole_use = true };
+                        }
+                    }
                     // A result lent by the container as one value reads stored
                     // units the lender does not name, so each mention of it, and
                     // of every binding borrowed onward from it, is a borrow of
                     // every field at once, exactly like a whole use.
-                    for (candidate.lent_results.items) |lent| {
+                    const union_lent_results: []const LIR.LocalId = if (union_root) |root_entry| root_entry.lent_results.items else &.{};
+                    for ([_][]const LIR.LocalId{ candidate.lent_results.items, union_lent_results }) |lent_results| for (lent_results) |lent| {
                         try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, @backingInt(lent));
                         for (forest.items) |borrower| {
                             forest_mark[borrower] = false;
@@ -4521,7 +4768,7 @@ pub fn compute(
                                 try read_kinds.put(@fromBackingInt(mention), .{ .bit = ~@as(u64, 0), .consuming = false });
                             }
                         }
-                    }
+                    };
                     // A borrowed field read binds a name that reads the field's stored
                     // unit at every later mention, without holding a unit of its own, and
                     // every binding borrowed onward from it does the same. Each such
@@ -4558,6 +4805,7 @@ pub fn compute(
                                     else
                                         null;
                                     const slot = try read_kinds.getOrPut(stmt);
+                                    if (slot.found_existing) slot.value_ptr.union_whole_use = false;
                                     if (site_use) |use| {
                                         if (!slot.found_existing) {
                                             slot.value_ptr.* = .{ .bit = bit, .consuming = true, .site = true };
@@ -4606,13 +4854,23 @@ pub fn compute(
                     candidate_mask &= rc_mask;
                     ret_must = ~@as(u64, 0);
                     saw_ret = false;
+                    death_sites.clearRetainingCapacity();
+                    // A view holding its slots reads them itself, so its
+                    // container's observations do not cover them. An outcome
+                    // receipt hides the observations past its restoring
+                    // edges, which only a committed take makes right, so a
+                    // container with one keeps its ordinary release.
+                    const wants_deaths = death_eligible and held_views.count() == 0 and
+                        field_restitutions.items.len == 0 and read_kinds.count() != 0;
                     const solved_mask: u64 = solve: {
-                        if (candidate_mask == 0 and whole_move_sites.items.len == 0) break :solve 0;
+                        if (candidate_mask == 0 and whole_move_sites.items.len == 0 and !wants_deaths) break :solve 0;
                         var poison: u64 = 0;
                         // A borrowed payload view supplies no unit of its own. Only producing
                         // its union root again restores fresh fields across a loop back edge;
-                        // recreating the view still observes the same stored units.
-                        const fresh_def = if (union_root) |root| root.def_stmt.get().? else candidate.def_stmt.get();
+                        // recreating the view still observes the same stored units. An owned
+                        // parameter has no defining statement in the body, so no loop back
+                        // edge can restore its fields.
+                        const fresh_def = if (union_root) |root| root.def_stmt.get() else candidate.def_stmt.get();
                         const redefinition: ?LIR.CFStmtId = if (candidate.join_starts.items.len == 0) fresh_def else null;
                         try future_fields.compute(gpa, store, solution, local, proc_graphs[owner], &read_kinds, field_restitutions.items, redefinition);
                         for (candidate.reads.items) |read| {
@@ -4643,6 +4901,7 @@ pub fn compute(
                             site.mask = if (observed == 0 and shell_bit != 0) 0 else rc_mask & ~observed;
                             whole_move_mask |= site.mask;
                         }
+                        if (wants_deaths) try collectFieldDeaths(gpa, store, &future_fields, proc_graphs[owner], local, &read_kinds, redefinition, rc_mask, &death_sites);
                         if (candidate_mask == 0 and whole_move_mask == 0) break :solve 0;
                         body_states.clearRetainingCapacity();
                         flow_frames.clearRetainingCapacity();
@@ -4770,7 +5029,7 @@ pub fn compute(
                         // its field keeps ordinary retains and residual release.
                         var kinds_it = read_kinds.valueIterator();
                         while (kinds_it.next()) |kind| {
-                            if (!kind.visited) poison |= kind.bit;
+                            if (!kind.visited and !kind.union_whole_use) poison |= kind.bit;
                         }
 
                         poison |= forced_poison;
@@ -4798,7 +5057,7 @@ pub fn compute(
                 };
                 var whole_move_mask: u64 = 0;
                 for (whole_move_sites.items) |site| whole_move_mask |= site.mask;
-                if (taken_mask == 0 and whole_move_mask == 0) continue;
+                if (taken_mask == 0 and whole_move_mask == 0 and death_sites.items.len == 0) continue;
 
                 // Accepted. The committed field-place domain is the layout's
                 // refcounted slots. ARC owns the path-sensitive residual mask
@@ -4965,6 +5224,14 @@ pub fn compute(
                     const key = CallArg{ .stmt = site.stmt, .position = site.position };
                     try result.whole_move_residuals.put(gpa, key, .{ .root = local, .field_mask = site.mask });
                     try undo.append(gpa, .{ .whole_move_residual = key });
+                }
+                for (death_sites.items) |site| {
+                    const existing = result.field_deaths.get(site.point) orelse &.{};
+                    const entries = try result.arena.allocator().alloc(Take, existing.len + 1);
+                    @memcpy(entries[0..existing.len], existing);
+                    entries[existing.len] = .{ .root = local, .field_mask = site.mask };
+                    try result.field_deaths.put(gpa, site.point, entries);
+                    try undo.append(gpa, .{ .field_death = site.point });
                 }
             }
 
