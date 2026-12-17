@@ -22830,12 +22830,15 @@ fn literalRequirementVariableIsBound(
     return false;
 }
 
-/// The type of field `label` in the record type `ty`, through aliases and the
-/// record's extension; null when the record has no such field.
-fn checkedRecordFieldType(store: *const CheckedTypeStore, ty: CheckedTypeId, label: canonical.RecordFieldLabelId) ?CheckedTypeId {
+/// The type of field `label` of a record construction whose type is `ty`:
+/// through aliases, the record's extension, and a nominal the construction
+/// is lifted to, whose backing is instantiated at the nominal's arguments;
+/// null when the record has no such field.
+fn constructionFieldType(allocator: Allocator, store: *CheckedTypeStore, ty: CheckedTypeId, label: canonical.RecordFieldLabelId) Allocator.Error!?CheckedTypeId {
     var current = ty;
     while (true) switch (store.payload(current)) {
         .alias => |alias| current = alias.backing,
+        .nominal => |nominal| current = try store.ensureInstantiatedNominalBackingRootForPayload(allocator, nominal) orelse return null,
         .record => |record| {
             for (0..record.fields.len()) |index| {
                 const field = record.fields.get(index);
@@ -22843,7 +22846,7 @@ fn checkedRecordFieldType(store: *const CheckedTypeStore, ty: CheckedTypeId, lab
             }
             current = record.ext;
         },
-        .pending, .err, .flex, .rigid, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union, .field_kind => return null,
+        .pending, .err, .flex, .rigid, .tuple, .function, .empty_record, .tag_union, .empty_tag_union, .field_kind => return null,
     };
 }
 
@@ -24114,7 +24117,7 @@ fn publishLiteralArgumentRoots(
                 const omitted = body_types.recordOmittedDefaults()[site.omission];
                 const checked_omission = body_types.recordOmittedDefault(omitted);
                 const origin = checked_omission.default.origin() orelse checkedArtifactInvariant("an omitted default has no origin module", .{});
-                const field_ty = checkedRecordFieldType(type_store, body_types.exprType(omitted.expr), checked_omission.field_name) orelse
+                const field_ty = try constructionFieldType(gpa, type_store, body_types.exprType(omitted.expr), checked_omission.field_name) orelse
                     checkedArtifactInvariant("a construction omitting a defaulted field has no such field in its type", .{});
                 const own = origin == self_origin;
                 var artifact = owner;
