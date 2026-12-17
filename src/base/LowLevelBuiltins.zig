@@ -309,6 +309,7 @@ pub fn cryptoOp(op: LowLevel) BuiltinFn {
         .{ LowLevel.crypto_blake3_hasher_empty, BuiltinFn.crypto_blake3_hasher_empty },
         .{ LowLevel.crypto_blake3_hasher_write, BuiltinFn.crypto_blake3_hasher_write },
         .{ LowLevel.crypto_blake3_hasher_finish, BuiltinFn.crypto_blake3_hasher_finish },
+        .{ LowLevel.crypto_digest_is_eq, BuiltinFn.crypto_digest_is_eq },
     });
 }
 
