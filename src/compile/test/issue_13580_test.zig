@@ -1,9 +1,11 @@
 //! Regression test for https://github.com/roc-lang/roc/issues/13580.
 //!
-//! A module with a `Json.Parseable` requirement on a row type, used from a
-//! function with a concrete annotation whose call is evaluated as a
-//! compile-time root, checks without errors under Boxy compile-time
-//! evaluation (the default for `roc check`).
+//! `check = |{}| Q.ready(view)` depends on nothing at runtime, but the
+//! generated `Json.Parseable` requirement of `view`'s record type is published
+//! on `check`'s scheme, so its evidence is a parameter each use of `check`
+//! supplies. The program checks without errors under Boxy compile-time
+//! evaluation (the default for `roc check`), which needs `Q.ready(view)` to
+//! stay in `check`'s body instead of becoming a caller-less compile-time root.
 const std = @import("std");
 const roc_target = @import("roc_target");
 const compile_build = @import("../compile_build.zig");
