@@ -17653,12 +17653,19 @@ Construction-site materialization is PER SPECIALIZATION: each
 locally-declared default is a CIR expression of its declaring module, named
 by `DefaultId.expr_node`, and that expression is the
 SINGLE source of value: every construction site that omits the field
-lowers it inline at the site's field monotype (`defaultedFieldValueAt` in
+lowers it inline at the site's field monotype (`defaultedFieldValueAtCell` in
 src/postcheck/monotype/lower.zig; boxy mirrors it). Each materialization lowers
 the declaring module's checked default expression under its own FRESH
 `TypeInstantiationContext`: a default is its own instantiation, so two
 omission sites in one body may demand different specializations and must
-never share the consuming body's memoized checked-type nodes. Boxy
+never share the consuming body's memoized checked-type nodes. Before lowering
+anything, the materialization relates the default expression's checked type,
+instantiated in that context, to the field: the type's variables are the
+default's own copies of the declaration's parameters, and the field fixes them
+exactly as a request fixes a template's. Every call inside the default is
+therefore requested at the field's types, including a call whose result is a
+function over a parameter (`enabled : (ctx -> Bool) ?? const(Bool.True)`),
+which relating the call's produced value to the field would not fix. Boxy
 materialization is likewise BINDER-ISOLATED: every materialization gets
 fresh binder and lambda state for the declaring module's pattern-binder
 space, so even a same-module default materialized twice in one procedure
