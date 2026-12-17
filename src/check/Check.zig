@@ -55742,8 +55742,9 @@ noinline fn recordDispatchReplaySource(self: *Self, fn_var: Var) Allocator.Error
 /// Freeze a copy of a settled source's ground instance for replayed edges to
 /// share (design.md "Concrete dispatch replay"), and name that copy in the
 /// source's scheme-use substitution. Null when the instance holds a row that
-/// is not closed directly or a cycle, or the substitution names a variable that is
-/// neither in the instance nor one of the source's own nested requirements.
+/// is not closed directly or a cycle, or the substitution names a variable
+/// that is neither in the instance nor one of the source's own nested
+/// requirements.
 fn freezeDispatchReplaySource(
     self: *Self,
     instantiation: DispatchTargetInstantiation,
@@ -69172,7 +69173,9 @@ fn markStaticDispatchFnRejected(self: *Self, fn_var: Var) Allocator.Error!void {
 /// Find the source region of the string literal whose `from_quote` or
 /// `from_interpolation` constraint resolved into `dispatcher_var`, for error
 /// reporting. A `from_quote` constraint carries no region, but the literal's
-/// dispatch plan records its source node; an interpolation carries its own.
+/// dispatch plan records its source node and the constraint's own callable,
+/// which tells it apart from every other literal sharing its receiver; an
+/// interpolation carries its own region.
 fn stringLiteralRegionForDispatcher(self: *Self, constraint: StaticDispatchConstraint, dispatcher_var: Var) ?Region {
     switch (constraint.origin.literalKind() orelse return null) {
         .numeral => return null,
@@ -69180,16 +69183,29 @@ fn stringLiteralRegionForDispatcher(self: *Self, constraint: StaticDispatchConst
         .quote => {},
     }
     const dispatcher_root = self.types.resolveVar(dispatcher_var).var_;
-    const plan = self.matchingLiteralDispatchPlan(
+    const plan = self.constraintLiteralDispatchPlan(
         self.cir.store.literalDispatchPlans(),
-        .quote,
+        constraint,
         dispatcher_root,
-    ) orelse self.matchingLiteralDispatchPlan(
+    ) orelse self.constraintLiteralDispatchPlan(
         self.retired_literal_dispatch_plans.items,
-        .quote,
+        constraint,
         dispatcher_root,
     ) orelse return null;
     return self.cir.store.getNodeRegion(@fromBackingInt(@intCast(plan.node_idx)));
+}
+
+/// The dispatch plan of the literal occurrence whose conversion is `constraint`.
+fn constraintLiteralDispatchPlan(
+    self: *Self,
+    plans: []const LiteralDispatchPlan,
+    constraint: StaticDispatchConstraint,
+    dispatcher_root: Var,
+) ?LiteralDispatchPlan {
+    for (plans) |plan| {
+        if (self.literalDispatchPlanMatchesConstraint(plan, constraint, dispatcher_root)) return plan;
+    }
+    return null;
 }
 
 const ReportedConstraintError = struct {
