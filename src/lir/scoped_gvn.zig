@@ -1071,9 +1071,10 @@ fn processAssignRef(
     try internSimpleKey(s, key, a.target, stats);
 }
 
-/// A field read whose target is written more than once cannot become an
-/// alias, but it can read the field's SSA local instead of the struct, so
-/// that every field read of a struct whose fields are all SSA leaves it.
+/// A field read whose target is a plain local written more than once cannot
+/// become an alias, but it can read the field's SSA local instead of the
+/// struct, so that every field read of a struct whose fields are all SSA
+/// leaves it.
 fn rewriteFieldReadIntoWrittenLocal(
     s: *const Scratch,
     store: *LirStore,
@@ -1083,6 +1084,9 @@ fn rewriteFieldReadIntoWrittenLocal(
     stats: *Stats,
 ) void {
     if (a.op.kind != .field or !isSsa(s, store, a.op.source)) return;
+    if (s.join_params_set.contains(a.target) or s.mutated_dest.contains(a.target)) return;
+    const target_info = store.getLocal(a.target);
+    if (target_info.dyn != null or target_info.product != .none) return;
     const known = s.known_struct.get(a.op.source) orelse return;
     const target_layout = store.getLocal(a.target).layout_idx;
     const field_local = forwardableField(s, store, layouts, known, a.op.index, target_layout) orelse return;
@@ -3059,6 +3063,35 @@ test "ScopedGvn keeps refcounted field reads on a struct that another field read
     const fields = store.getLocalSpan(store.getCFStmt(mk_out).assign_struct.fields);
     try testing.expectEqual(names_read, GuardedList.at(fields, 0));
     try testing.expectEqual(extra_read, GuardedList.at(fields, 1));
+
+    _ = try Arc.insert(&store, &layouts, .{ .roots = &.{proc_id} });
+}
+
+test "ScopedGvn turns a field read into a local written twice into a copy of the field's local" {
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(testing.allocator, .u64);
+    defer layouts.deinit();
+
+    // `s = { names, count }` with both fields SSA. `x` is written twice, so
+    // its read of `s.names` cannot become an alias; it reads `names` instead,
+    // so no read of `s` remains and `s` is deleted.
+    const list_u64 = try layouts.insertList(.u64);
+    const pair_layout = try layouts.putCaptureStruct(&.{ list_u64, .u64 });
+    const names = try store.addLocal(.{ .layout_idx = list_u64 });
+    const count = try store.addLocal(.{ .layout_idx = .u64 });
+    const x = try store.addLocal(.{ .layout_idx = list_u64 });
+    const s = try store.addLocal(.{ .layout_idx = pair_layout });
+
+    const ret_x = try store.addCFStmt(.{ .ret = .{ .value = x } }, .test_fixture);
+    const read_names = try store.addCFStmt(.{ .assign_ref = .{ .target = x, .op = LIR.RefOp.field(s, 0), .next = ret_x } }, .test_fixture);
+    const mk_s = try store.addCFStmt(.{ .assign_struct = .{ .target = s, .fields = try store.addLocalSpan(&.{ names, count }), .next = read_names } }, .test_fixture);
+    const proc_id = try addProc(&store, &.{ names, count, x }, &.{ names, count, x, s }, &.{}, mk_s, list_u64);
+
+    const stats = try run(testing.allocator, &store, &layouts, null);
+    try testing.expectEqual(@as(usize, 1), stats.beta_reductions);
+    try testing.expectEqual(LIR.RefOp.local(names), store.getCFStmt(read_names).assign_ref.op);
+    try testing.expectEqual(read_names, store.getProcSpecImmediate(proc_id).body.get().?);
 
     _ = try Arc.insert(&store, &layouts, .{ .roots = &.{proc_id} });
 }
