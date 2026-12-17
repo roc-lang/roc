@@ -1,11 +1,11 @@
 //! Regression tests for https://github.com/roc-lang/roc/issues/13767.
 //!
-//! An arithmetic binop whose operand is a lambda literal, stored inside an
-//! aggregate (tuple, list, record, tag payload), is checked the same way as
-//! the bare binop `|q| q + (|| 0)`: checking completes and reports one
-//! `Missing Method` problem (a function has no `plus`/`times` method),
-//! instead of hitting the `storedValueVar` "generalized root must be a
-//! scheme" invariant.
+//! An arithmetic or unary-minus operand that is a lambda literal is consumed
+//! by its operator without being instantiated, so it is not generalized. An
+//! operator expression holding one, stored inside an aggregate (tuple, list,
+//! record, tag payload), is checked the same way as the bare operator
+//! `|q| q + (|| 0)`: checking reports one `Missing Method` problem (a
+//! function has no `plus`/`times`/`negate` method).
 
 const TestEnv = @import("./TestEnv.zig");
 
@@ -37,4 +37,12 @@ test "issue 13767: lambda operand of + inside a tag payload" {
 
 test "issue 13767: lambda left operand of * inside a list" {
     try expectOneMissingMethod("p = |q| [(|| 0) * q]");
+}
+
+test "issue 13767: lambda operand of unary minus inside a tuple" {
+    try expectOneMissingMethod("p = |q| (-(|| 0), q)");
+}
+
+test "issue 13767: identity lambda operand of + inside a tuple" {
+    try expectOneMissingMethod("p = |q| ((|x| x) + q, 1)");
 }
