@@ -3001,6 +3001,32 @@ test "Repl - issue 10491 integer overflow reports compile-time crash and continu
     }
 }
 
+// Dec is a fixed-point decimal, so a Dec sum or difference that leaves Dec's
+// range crashes compile-time evaluation with the Decimal message for its
+// operation, not an integer's.
+test "Repl - Dec addition and subtraction overflow report Decimal compile-time crashes" {
+    var repl = try testRepl(.interpreter);
+    defer repl.deinit();
+    const config = reporting.ReportingConfig.initForTesting();
+
+    const cases = [_]struct { source: []const u8, message: []const u8 }{
+        .{ .source = "Dec.highest + 1.0", .message = "Decimal addition overflowed!" },
+        .{ .source = "Dec.lowest - 1.0", .message = "Decimal subtraction overflowed!" },
+    };
+    for (cases) |case| {
+        const overflow = try repl.stepWithConfig(case.source, config);
+        defer overflow.deinit(testing.allocator);
+        switch (overflow) {
+            .diagnostic => |message| {
+                try testing.expect(std.mem.find(u8, message, "crashed during compile-time evaluation") != null);
+                try testing.expect(std.mem.find(u8, message, case.message) != null);
+                try testing.expect(std.mem.find(u8, message, "Integer") == null);
+            },
+            .output, .runtime_crash, .none, .exit => return error.TestUnexpectedResult,
+        }
+    }
+}
+
 // Repro for https://github.com/roc-lang/roc/issues/10063: the annotated
 // function value should render without evaluating its constrained body.
 test "Repl - issue 10063 nested iterator where constraints" {
