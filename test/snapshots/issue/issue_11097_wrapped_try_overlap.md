@@ -196,17 +196,7 @@ NO CHANGE
 						(e-empty_record))))))
 	(d-let
 		(p-assign (ident "use"))
-		(e-call (constraint-fn-var 316)
-			(e-lookup-local
-				(p-assign (ident "run")))
-			(e-lambda
-				(args
-					(p-underscore))
-				(e-tag (name "Err")
-					(args
-						(e-tag (name "PersistFailed")
-							(args
-								(e-tag (name "Foo"))))))))))
+		(e-runtime-error (tag "erroneous_value_expr"))))
 ~~~
 # TYPES
 ~~~clojure
