@@ -11476,9 +11476,11 @@ fn retireDispatchesOfRejectedDefs(
 /// retired exactly as one whose type a relation rejected: an expression
 /// becomes a runtime error, a statement that binds such a pattern binds
 /// nothing, and a definition whose type reaches one is rejected with the
-/// definitions the check rejected itself. Only the outermost construct is
-/// retired; the code inside it is never lowered. The report belongs to the
-/// rejected root or cycle, so nothing here reports.
+/// definitions the check rejected itself. A lookup is never retired here: its
+/// binder is, and the erroneous-use sweep then retires the lookup, so a call
+/// still evaluates its operands up to the first retired one. Only the
+/// outermost construct is retired; the code inside it is never lowered. The
+/// report belongs to the rejected root or cycle, so nothing here reports.
 fn retireCodeReachingRejectedTypes(
     self: *Self,
     rejected: []const Var,
@@ -11611,9 +11613,10 @@ const RejectedTypeSweep = struct {
 
     fn expr(self: *RejectedTypeSweep, expr_idx: CIR.Expr.Idx) Allocator.Error!void {
         const checker = self.checker;
-        if (checker.cir.store.exprKind(expr_idx) == .e_runtime_error) return;
+        const kind = checker.cir.store.exprKind(expr_idx);
+        if (kind == .e_runtime_error) return;
         if (checker.erroneous_value_exprs.contains(expr_idx)) return;
-        if (!exprIsLookup(checker.cir.store.exprKind(expr_idx)) and
+        if (!exprIsLookup(kind) and
             try self.reach.reaches(checker, ModuleEnv.varFrom(expr_idx)))
         {
             return checker.markErroneousValueExpr(expr_idx);
@@ -11641,7 +11644,8 @@ const RejectedTypeSweep = struct {
     /// and those are retired where evaluation reaches them.
     fn exprIsLookup(kind: CIR.Expr.Kind) bool {
         return switch (kind) {
-            .e_lookup_local, .e_lookup_external, .e_deferred_import_ref, .e_lookup_associated_local, .e_lookup_associated, .e_lookup_associated_resolved, .e_lookup_required => true,
+            .e_deferred_import_ref => base.invariant("check invariant violated: deferred import reference reached checking", .{}),
+            .e_lookup_local, .e_lookup_external, .e_lookup_associated_local, .e_lookup_associated, .e_lookup_associated_resolved, .e_lookup_required => true,
             .e_num, .e_frac_f32, .e_frac_f64, .e_dec, .e_dec_small, .e_num_from_numeral, .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_str, .e_bytes_literal, .e_list, .e_empty_list, .e_tuple, .e_match, .e_if, .e_call, .e_record, .e_empty_record, .e_block, .e_tag, .e_nominal, .e_nominal_external, .e_zero_argument_tag, .e_closure, .e_lambda, .e_binop, .e_unary_minus, .e_field_access, .e_method_call, .e_dispatch_call, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_method_call, .e_type_dispatch_call, .e_tuple_access, .e_runtime_error, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_anno_only, .e_derived_method, .e_return, .e_break, .e_for, .e_hosted_lambda, .e_run_low_level => false,
         };
     }

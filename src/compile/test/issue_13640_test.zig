@@ -2,9 +2,9 @@
 //!
 //! A `Dict.update` callback that returns a bare number where a
 //! `Try(v, [Missing])` is required, after reading the entry with `ok_or`, is a
-//! type error. The compiler reports it and still lowers the program, which
-//! crashes at runtime, to LIR under boxy specialization instead of faulting
-//! during boxy lowering.
+//! type error. The compiler reports it and still lowers the program to LIR
+//! under boxy specialization, where the ill-typed code crashes at runtime,
+//! instead of faulting during boxy lowering.
 const base = @import("base");
 const harness = @import("lower_to_lir_harness.zig");
 
