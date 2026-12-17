@@ -53,14 +53,14 @@ const items_source =
     \\
 ;
 
-fn writeWithSuffix(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, source: []const u8, suffix: []const u8) !void {
+fn writeWithSuffix(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, source: []const u8, suffix: []const u8) harness.LowerToLirHarnessError!void {
     const gpa = std.testing.allocator;
     const data = try std.mem.concat(gpa, u8, &.{ source, suffix });
     defer gpa.free(data);
     try dir.writeFile(io, .{ .sub_path = sub_path, .data = data });
 }
 
-fn expectVariantLowers(suffix: []const u8) !void {
+fn expectVariantLowers(suffix: []const u8) harness.LowerToLirHarnessError!void {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
