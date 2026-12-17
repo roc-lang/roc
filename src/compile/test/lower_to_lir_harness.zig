@@ -189,6 +189,12 @@ pub const LirLoweringOptions = struct {
     inline_mode: lir.CheckedPipeline.InlineMode = .none,
     spec_constr_clone_inlining: lir.CheckedPipeline.SpecConstrCloneInlining = .all_calls,
     consume_dead_boxes: bool = false,
+    /// Enable the LIR optimizations an optimized (`--opt=speed` or
+    /// `--opt=size`) build turns on, as `src/cli/lowering_policy.zig` does:
+    /// ARC mode specialization, scoped GVN, pure-statement sinking, tag
+    /// reachability, thread-confined reference counting, immortal string
+    /// literals, and omitted inline expects.
+    optimized_lir: bool = false,
     /// Restore eligible stored constants as internal readonly static values,
     /// the way a linked output does.
     include_internal_static_data: bool = false,
@@ -1274,6 +1280,13 @@ fn loweringTarget(opts: LirLoweringOptions) lir.CheckedPipeline.TargetConfig {
         .spec_constr_clone_inlining = opts.spec_constr_clone_inlining,
         .prove_uniqueness = true,
         .consume_dead_boxes = opts.consume_dead_boxes,
+        .specialize_arc_modes = opts.optimized_lir,
+        .scoped_gvn = opts.optimized_lir,
+        .sink_pure = opts.optimized_lir,
+        .tag_reachability = opts.optimized_lir,
+        .thread_confined_rc = opts.optimized_lir,
+        .immortal_string_literals = opts.optimized_lir,
+        .inline_expects = if (opts.optimized_lir) .omit else .run,
         .list_in_place_map = opts.list_in_place_map,
         .prove_ranges = opts.prove_ranges,
         .work_metrics = opts.work_metrics_out,

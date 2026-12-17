@@ -822,15 +822,25 @@ const Analysis = struct {
     }
 
     /// The container a source local stands for: itself, or its alias root.
+    /// An owned projection holds a unit of its own, so it stands for itself
+    /// even when a dominating representative reads the same place.
     fn resolveRoot(self: *Analysis, local: LIR.LocalId) LIR.LocalId {
         const index = @backingInt(local);
-        if (self.projected_container[index].get()) |container| {
-            if (container != index) return @fromBackingInt(container);
+        if (self.projectionRepresentativeOf(local)) |representative| {
+            if (self.solution.isBorrowed(local)) return representative;
         }
         if (self.state[index] == .transparent_alias or self.state[index] == .view) {
             return @fromBackingInt(self.alias_root.get(index));
         }
         return local;
+    }
+
+    /// The dominating complete read of the same place that `local`'s
+    /// complete read was canonicalized to, when that is another local.
+    fn projectionRepresentativeOf(self: *const Analysis, local: LIR.LocalId) ?LIR.LocalId {
+        const container = self.projected_container[@backingInt(local)].get() orelse return null;
+        if (container == @backingInt(local)) return null;
+        return @fromBackingInt(container);
     }
 
     fn isView(self: *const Analysis, local: LIR.LocalId) bool {
@@ -1037,8 +1047,18 @@ const Analysis = struct {
     /// or an explicit initialization edge of a join cell.
     fn noteDef(self: *Analysis, local: LIR.LocalId, stmt: LIR.CFStmtId) Error!void {
         const index = @backingInt(local);
-        if (self.projected_container[index].get()) |container| {
-            if (container != index) return;
+        if (self.projectionRepresentativeOf(local)) |representative| {
+            // A projection canonicalized to a dominating representative is
+            // defined by that representative's plan: a borrowed one reads
+            // through it, and an owned one is a whole use of it, which it
+            // may be materialized as an alias of. The owned one holds a unit
+            // of its own, so its own reads are no reads of the
+            // representative, and it is no container: which definition it
+            // keeps is settled only once the representative is solved.
+            if (!self.solution.isBorrowed(local)) {
+                if (try self.entryOf(representative)) |candidate| try candidate.whole_uses.append(self.gpa, stmt);
+            }
+            return;
         }
         if (self.state[index] == .transparent_alias or self.state[index] == .view) {
             // A second definition of an alias re-points it; the root can no
@@ -1170,8 +1190,8 @@ const Analysis = struct {
     /// A complete read canonicalized to a dominating representative. If the
     /// representative commits a plan, the read is materialized as a pure
     /// alias of it and is scanned as that alias now: a target solved owned
-    /// is a whole use of the representative, and a borrowed target reads
-    /// through it.
+    /// is a whole use of the representative (recorded at its definition,
+    /// see `noteDef`), and a borrowed target reads through it.
     /// The root defers the read until the representative's plan is known;
     /// the representative's plan never depends on the root's, so solving
     /// representatives first settles every deferred read exactly once. The
@@ -1180,9 +1200,6 @@ const Analysis = struct {
     /// before it, and a mention of the representative here would poison the
     /// root's own take when the read rejoins its field reads.
     fn noteEquivalencedRead(self: *Analysis, stmt: LIR.CFStmtId, root: LIR.LocalId, slots: SlotRange, target: LIR.LocalId, representative: LIR.LocalId) Error!void {
-        if (!self.solution.isBorrowed(target)) {
-            if (try self.entryOf(representative)) |candidate| try candidate.whole_uses.append(self.gpa, stmt);
-        }
         const root_candidate = (try self.entryOf(root)) orelse return;
         try root_candidate.equivalenced_reads.append(self.gpa, .{
             .read = .{ .stmt = stmt, .target = target, .slots = slots },
