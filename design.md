@@ -20645,7 +20645,13 @@ A unit's calls compile against the export interfaces other units recorded, so
 a unit lowers only after the unit of every module its lowering sees (its
 checked module's lowering visibility, the modules of
 `collectImportedArtifactViews`): a lowering names workers only of modules it
-sees. Its dependencies (`Coordinator.unitDependencyKeys`) are its direct
+sees. A module sees the public API dependencies of every module it sees, and
+a module's public API dependencies hold the owner of every type its checked
+types name, not only those its signatures and referenced values reach: an
+importer fills the type tables of the module's generic workers from the
+needs their unit exports, and those needs name the types the workers' bodies
+use, such as a local annotated with a nominal type of a module the importer
+does not import. A unit's dependencies (`Coordinator.unitDependencyKeys`) are its direct
 imports and every seen module outside its import closure; a seen module inside
 the closure is a dependency of a dependency, whose unit is done before the
 dependency's. A module sees a module outside its import closure when a type

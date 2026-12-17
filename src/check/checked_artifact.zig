@@ -31997,6 +31997,19 @@ fn collectPublicApiDependencies(
         try closure_dependencies.appendClosure(exported_const_templates.rowClosure(template));
     }
 
+    // An importer lowers this module's generic workers' bodies at its own
+    // types (Boxy fills their type tables from the needs their unit exports),
+    // and those bodies can name a type whose module neither the signatures
+    // nor the values the bodies reference reach: a local annotated with
+    // another module's nominal type, or a binder whose type is fixed by a
+    // call checking rejected. The origin rows name the owner of every module
+    // identity this module's sealed types hold, so every such type's module
+    // is a dependency.
+    for (checked_types.sealed_origins.items()) |origin| {
+        if (origin.has_owner == 0) continue;
+        try appendPublicApiClosureDependencyKey(allocator, artifact_key, builtin_artifact, &keys, origin.owner);
+    }
+
     const artifacts = try keys.toOwnedSlice(allocator);
     errdefer allocator.free(artifacts);
     const type_owner_artifacts = try type_owner_keys.toOwnedSlice(allocator);
