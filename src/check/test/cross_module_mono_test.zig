@@ -59,7 +59,7 @@ const MonoTestEnv = struct {
     const Self = @This();
 
     /// Initialize a single module test environment
-    pub fn init(module_name: []const u8, source: []const u8) (Allocator.Error || error{CorruptEmbeddedBuiltins})!Self {
+    pub fn init(module_name: []const u8, source: []const u8) Allocator.Error!Self {
         const gpa = testing.allocator;
         const roc_ctx = CoreCtx.testing(gpa, gpa);
 

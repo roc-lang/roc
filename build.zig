@@ -2757,6 +2757,7 @@ pub fn build(b: *std.Build) void {
     // storage, and `decompress` must run before any blob is read.
     const builtins_source_str =
         \\const std = @import("std");
+        \\const base = @import("base");
         \\const root = @import("root");
         \\const generated_indices = @import("builtin_indices");
         \\
@@ -2797,24 +2798,26 @@ pub fn build(b: *std.Build) void {
         \\var decompressed = !compressed;
         \\
         \\/// Fill the blobs from `root.roc_compressed_builtins`; a no-op once done or
-        \\/// when the blobs are embedded raw. Not thread-safe.
-        \\pub fn decompress() error{CorruptEmbeddedBuiltins}!void {
+        \\/// when the blobs are embedded raw. Not thread-safe. The frames are data the
+        \\/// build wrote into the compiler, so a frame that does not decode to its blob
+        \\/// is a compiler invariant (design.md "Cache storage").
+        \\pub fn decompress() void {
         \\    if (!compressed) return;
         \\    if (decompressed) return;
         \\    const frames = root.roc_compressed_builtins;
-        \\    try decompressInto(frames.builtin_bin, &decompressed_storage.builtin_bin, builtin_bin_raw.len);
-        \\    try decompressInto(frames.builtin_source, &decompressed_storage.builtin_source, builtin_source_raw.len);
-        \\    try decompressInto(frames.builtin_artifact_bin, &decompressed_storage.builtin_artifact_bin, builtin_artifact_bin_raw.len);
+        \\    decompressInto(frames.builtin_bin, &decompressed_storage.builtin_bin, builtin_bin_raw.len);
+        \\    decompressInto(frames.builtin_source, &decompressed_storage.builtin_source, builtin_source_raw.len);
+        \\    decompressInto(frames.builtin_artifact_bin, &decompressed_storage.builtin_artifact_bin, builtin_artifact_bin_raw.len);
         \\    decompressed = true;
         \\}
         \\
-        \\fn decompressInto(frame: []const u8, storage: []u8, len: usize) error{CorruptEmbeddedBuiltins}!void {
+        \\fn decompressInto(frame: []const u8, storage: []u8, len: usize) void {
         \\    var in: std.Io.Reader = .fixed(frame);
         \\    var out: std.Io.Writer = .fixed(storage);
         \\    // The whole output stays buffered, so any window size fits.
         \\    var zstd: std.compress.zstd.Decompress = .init(&in, &.{}, .{ .window_len = std.math.maxInt(u32) });
-        \\    const n = zstd.reader.streamRemaining(&out) catch return error.CorruptEmbeddedBuiltins;
-        \\    if (n != len) return error.CorruptEmbeddedBuiltins;
+        \\    const n = zstd.reader.streamRemaining(&out) catch base.invariant("an embedded builtins frame does not decode", .{});
+        \\    if (base.checks_cache_contents and n != len) base.invariant("an embedded builtins frame decodes to another length than its blob", .{});
         \\}
         \\
         \\pub const builtin_indices_raw = generated_indices.builtin_indices_raw;
@@ -2837,6 +2840,7 @@ pub fn build(b: *std.Build) void {
     compiled_builtins_module.addImport("builtin_indices", b.createModule(.{
         .root_source_file = builtin_compiler.builtin_indices_zig,
     }));
+    compiled_builtins_module.addImport("base", roc_modules.base);
 
     const bytebox = b.dependency("bytebox", .{
         .target = target,

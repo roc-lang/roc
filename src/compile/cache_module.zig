@@ -4,6 +4,7 @@
 //! allowing fast serialization and deserialization of ModuleEnv and CIR data.
 
 const std = @import("std");
+const base = @import("base");
 const can = @import("can");
 const collections = @import("collections");
 const ctx_mod = @import("ctx");
@@ -37,42 +38,10 @@ pub const Header = struct {
     /// Padding to ensure alignment
     _padding: [4]u8 = @as([4]u8, @splat(0)),
 
-    /// Error specific to initializing a Header from bytes
-    pub const InitError = error{
-        PartialRead,
-        InvalidMagic,
-        InvalidVersionHash,
-    };
-
     /// Where the data section starts: the header, padded so the data keeps the
     /// serialization alignment. Writers and readers both use this, so a buffer
     /// is never checked against one size and sliced at another.
     pub const data_offset = std.mem.alignForward(usize, @sizeOf(Header), collections.SERIALIZATION_ALIGNMENT.toByteUnits());
-
-    /// Verify that the given buffer begins with a valid Header and holds the
-    /// whole data section it describes.
-    pub fn initFromBytes(buf: []align(@alignOf(Header)) u8) InitError!*Header {
-        if (buf.len < data_offset) {
-            return InitError.PartialRead;
-        }
-
-        const header = @as(*Header, @ptrCast(buf.ptr));
-
-        // The buffer might not contain complete data after the header
-        if (buf.len - data_offset < header.data_size) {
-            return InitError.PartialRead;
-        }
-
-        // Validate magic
-        if (header.magic != CACHE_MAGIC) return InitError.InvalidMagic;
-
-        // Validate version hash
-        if (!std.mem.eql(u8, &header.version_hash, &cache_versioning.module_env_layout)) {
-            return InitError.InvalidVersionHash;
-        }
-
-        return header;
-    }
 };
 
 /// Memory-mapped cache that can be read directly from disk
@@ -136,17 +105,19 @@ pub const CacheModule = struct {
         return cache_data;
     }
 
-    /// Load a cache from memory-mapped data
-    pub fn fromMappedMemory(mapped_data: []align(SERIALIZATION_ALIGNMENT.toByteUnits()) const u8) (Allocator.Error || error{ BufferTooSmall, InvalidMagicNumber, CacheVersionHashMismatch })!CacheModule {
-        // Validates the magic, the version hash, and that the buffer holds the
-        // whole data section.
-        const header = Header.initFromBytes(@constCast(mapped_data)) catch |err| {
-            return switch (err) {
-                error.PartialRead => error.BufferTooSmall,
-                error.InvalidMagic => error.InvalidMagicNumber,
-                error.InvalidVersionHash => error.CacheVersionHashMismatch,
-            };
-        };
+    /// View cache bytes this compiler wrote with `create`. They are checked
+    /// only in Debug builds (design.md "Cache storage"), where a mismatch is
+    /// a compiler invariant.
+    pub fn fromMappedMemory(mapped_data: []align(SERIALIZATION_ALIGNMENT.toByteUnits()) const u8) CacheModule {
+        if (base.checks_cache_contents and mapped_data.len < Header.data_offset) {
+            base.invariant("a module cache buffer is shorter than its header", .{});
+        }
+        const header: *const Header = @ptrCast(mapped_data.ptr);
+        if (base.checks_cache_contents) {
+            if (mapped_data.len - Header.data_offset < header.data_size) base.invariant("a module cache buffer is shorter than the data section its header records", .{});
+            if (header.magic != CACHE_MAGIC) base.invariant("a module cache buffer does not start with the cache magic number", .{});
+            if (!std.mem.eql(u8, &header.version_hash, &cache_versioning.module_env_layout)) base.invariant("a module cache buffer was written with another module environment layout", .{});
+        }
 
         const data = mapped_data[Header.data_offset..][0..header.data_size];
 
@@ -160,19 +131,14 @@ pub const CacheModule = struct {
     /// `module_basename` is the source-visible final path segment, not the
     /// logical import path. Both it and `source` must remain valid for the
     /// lifetime of the restored ModuleEnv.
-    pub fn restore(self: *const CacheModule, allocator: Allocator, module_basename: []const u8, source: []const u8) (Allocator.Error || error{ BufferTooSmall, CorruptSerializedModuleEnv })!*ModuleEnv {
+    pub fn restore(self: *const CacheModule, allocator: Allocator, module_basename: []const u8, source: []const u8) Allocator.Error!*ModuleEnv {
         // The entire data section contains the serialized ModuleEnv
         const serialized_data = self.data;
 
-        // The ModuleEnv.Serialized should be at the beginning of the data
-        // Note: Check against Serialized size, not ModuleEnv size, since we're deserializing from Serialized format
-        if (serialized_data.len < @sizeOf(ModuleEnv.Serialized)) {
-            return error.BufferTooSmall;
-        }
-
-        // Get pointer to the serialized ModuleEnv
         const deserialized_ptr = @as(*ModuleEnv.Serialized, @ptrCast(@alignCast(@constCast(serialized_data.ptr))));
-        deserialized_ptr.validate(serialized_data.len) catch return error.CorruptSerializedModuleEnv;
+        if (base.checks_cache_contents) {
+            deserialized_ptr.validate(serialized_data.len) catch base.invariant("a module cache buffer's module environment fails validation", .{});
+        }
 
         // The env is relocated in place, so its lists borrow this module's data.
         const module_env_ptr = try allocator.create(ModuleEnv);
@@ -243,16 +209,12 @@ pub const CacheModule = struct {
     };
 };
 
-test "fromMappedMemory rejects a buffer that ends before the data section starts" {
-    // A header that claims no data, in a buffer one byte short of the data offset.
+test "a module cache buffer that ends before its data section is a compiler invariant" {
+    if (!base.checks_cache_contents) return error.SkipZigTest;
+    try base.death_test.expectPanic("a module cache buffer is shorter than its header", viewTruncatedModuleCache, .{});
+}
+
+fn viewTruncatedModuleCache() void {
     var buf: [Header.data_offset - 1]u8 align(CacheModule.SERIALIZATION_ALIGNMENT.toByteUnits()) = @splat(0);
-    const header: *Header = @ptrCast(&buf);
-    header.* = .{
-        .magic = CACHE_MAGIC,
-        .version_hash = cache_versioning.module_env_layout,
-        .data_size = 0,
-        .error_count = 0,
-        .warning_count = 0,
-    };
-    try std.testing.expectError(error.BufferTooSmall, CacheModule.fromMappedMemory(&buf));
+    _ = CacheModule.fromMappedMemory(&buf);
 }

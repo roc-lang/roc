@@ -4554,11 +4554,13 @@ pub const Serialized = extern struct {
         gpa: std.mem.Allocator,
         source: []const u8,
         module_basename: []const u8,
-    ) (std.mem.Allocator.Error || error{CorruptSerializedModuleEnv})!Self {
+    ) std.mem.Allocator.Error!Self {
         std.debug.assert(@intFromPtr(self) == @intFromPtr(backing.ptr));
-        if (self.imports.imports.len != 0) return error.CorruptSerializedModuleEnv;
-        if (self.imports.import_idents.len != 0) return error.CorruptSerializedModuleEnv;
-        if (self.imports.resolved_modules.len != 0) return error.CorruptSerializedModuleEnv;
+        if (base.checks_cache_contents and
+            (self.imports.imports.len != 0 or self.imports.import_idents.len != 0 or self.imports.resolved_modules.len != 0))
+        {
+            base.invariant("the embedded Builtin module records imports", .{});
+        }
         // The view's lists hold mutable item pointers, so this is where the
         // bytes' constness is dropped. Nothing writes through a static view;
         // an optimized native build keeps the bytes in read-only data, where a

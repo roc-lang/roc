@@ -9826,7 +9826,6 @@ const ExpectSingleNominalBackingPayloadError = Allocator.Error || error{
     WriteFailed,
     TestExpectedEqual,
     TestUnexpectedResult,
-    CorruptEmbeddedBuiltins,
     ExpectedNominalStatement,
     ExpectedNominalRoot,
     ExpectedNominalPayload,
@@ -34798,12 +34797,12 @@ pub const CheckedModuleArtifact = struct {
         /// env blob is relocated/owned separately and injected here, never serialized.
         /// `gpa` is retained only by the sub-stores that keep an allocator for their
         /// build-only fields (`canonical_names`, `const_store`).
-        /// L-10 whole-artifact validation pass. Bounds-check every relocatable
-        /// marker's `(offset, len)` against the `backing`-buffer length BEFORE
-        /// `deserialize` materializes any aliasing slice, so a truncated or corrupt
-        /// blob (builtin trailer / disk cache) fails cleanly instead of producing
-        /// dangling out-of-bounds slices. Callers run this immediately after casting
-        /// the buffer to `*const Serialized` and before `deserialize`.
+        /// Whole-artifact validation, run only in Debug builds (design.md "Cache
+        /// storage"), where a failure is a compiler invariant. Bounds-checks every
+        /// relocatable marker's `(offset, len)` against the `backing`-buffer length
+        /// before `deserialize` materializes any aliasing slice, and checks every
+        /// compile-time debug observation and root-read row. Callers run this right
+        /// after casting the buffer to `*const Serialized` and before `deserialize`.
         pub fn validate(self: *const Serialized, backing_len: usize) error{CorruptArtifact}!void {
             try self.validateLayout(backing_len);
             const base_addr = @intFromPtr(self);
@@ -34890,7 +34889,8 @@ pub const CheckedModuleArtifact = struct {
     const serialized_layout_version: u32 = 119;
 
     /// Comptime fingerprint of `Serialized`'s layout. It is appended to the baked
-    /// builtin artifact blob and validated on load (`expectSerializedVersion`), and
+    /// builtin artifact blob and checked on load in Debug builds
+    /// (`expectSerializedVersion`), and
     /// the compiler's cache versioning folds it into the admission hash of every
     /// cache entry holding an artifact body, so an artifact serialized by a compiler
     /// with a different `Serialized` layout is rejected rather than relocated into a
@@ -34906,9 +34906,9 @@ pub const CheckedModuleArtifact = struct {
         artifact_serialize.assertSerializedRelocatable(Serialized);
     }
 
-    /// Validate a version hash read from a serialized artifact (builtin blob trailer
-    /// or cache header) against the running compiler's `SERIALIZED_VERSION_HASH`.
-    pub fn expectSerializedVersion(found: *const [32]u8) bool {
+    /// Whether a version hash read from the builtin blob's trailer is the
+    /// running compiler's `SERIALIZED_VERSION_HASH`.
+    fn expectSerializedVersion(found: *const [32]u8) bool {
         // Manual byte compare: `std.mem.eql` is banned in src/check (raw byte
         // comparison is a type-checker-identity footgun); a fixed-length hash
         // compare here is unambiguous.
@@ -34921,43 +34921,30 @@ pub const CheckedModuleArtifact = struct {
     /// Length of the version trailer the builtin baker appends to its blob.
     pub const VERSION_TRAILER_LEN = SERIALIZED_VERSION_HASH.len;
 
-    /// The baked builtin blob is laid out `[serialized bytes][version trailer]`: the
-    /// baker (`builtin_compiler`) writes the `Serialized` at offset 0 and appends
-    /// `SERIALIZED_VERSION_HASH` as a trailer. This validates that trailer against the
-    /// running compiler's layout hash and returns the serialized prefix to relocate,
-    /// keeping the one place that knows the trailer's position. A stale or truncated
-    /// blob is rejected rather than relocated into a mismatched struct.
-    pub fn splitVersionTrailer(blob: []const u8) error{ CorruptBuiltinArtifact, BuiltinArtifactVersionMismatch }![]const u8 {
-        if (blob.len < VERSION_TRAILER_LEN) return error.CorruptBuiltinArtifact;
-        const serialized_len = blob.len - VERSION_TRAILER_LEN;
-        // The serialized prefix must be at least a whole `Serialized` header—the loader
-        // `@ptrCast`s it to `*const Serialized`. This mirrors the disk-cache loader's
-        // `< @sizeOf(Serialized)` floor so a truncated builtin blob is a clean error, not
-        // an out-of-bounds read.
-        if (serialized_len < @sizeOf(Serialized)) return error.CorruptBuiltinArtifact;
-        if (!expectSerializedVersion(blob[serialized_len..][0..VERSION_TRAILER_LEN])) {
-            return error.BuiltinArtifactVersionMismatch;
-        }
-        return blob[0..serialized_len];
-    }
-
     /// The compiler's embedded Builtin artifact, viewed in place over its
     /// baked blob (`[serialized bytes][version trailer]`) with `module_env` as
     /// its environment. Every compilation in the process shares the blob, so
     /// nothing writes through the view.
+    ///
+    /// The blob is data the build wrote into the compiler, so its trailer and
+    /// contents are checked only in Debug builds (design.md "Cache storage"),
+    /// where a mismatch is a compiler invariant.
     pub fn viewStaticBuiltin(
         blob: []align(CompactWriter.SERIALIZATION_ALIGNMENT.toByteUnits()) const u8,
         gpa: Allocator,
         module_env: ModuleEnvStorage,
-    ) error{ CorruptBuiltinArtifact, BuiltinArtifactVersionMismatch, CorruptArtifact }!CheckedModuleArtifact {
-        const serialized_bytes = try splitVersionTrailer(blob);
+    ) CheckedModuleArtifact {
+        if (base.checks_cache_contents) {
+            if (blob.len < VERSION_TRAILER_LEN + @sizeOf(Serialized)) checkedArtifactInvariant("the embedded Builtin artifact is shorter than its header and version trailer", .{});
+            if (!expectSerializedVersion(blob[blob.len - VERSION_TRAILER_LEN ..][0..VERSION_TRAILER_LEN])) checkedArtifactInvariant("the embedded Builtin artifact was baked with another artifact layout", .{});
+        }
         // The sub-stores' lists hold mutable item pointers, so this is where
         // the blob's constness is dropped. Nothing writes through a static
         // view; an optimized native build keeps the blob in read-only data,
         // where a write faults.
-        const backing: []align(CompactWriter.SERIALIZATION_ALIGNMENT.toByteUnits()) u8 = @constCast(blob[0..serialized_bytes.len]);
+        const backing: []align(CompactWriter.SERIALIZATION_ALIGNMENT.toByteUnits()) u8 = @constCast(blob[0 .. blob.len - VERSION_TRAILER_LEN]);
         const serialized: *const Serialized = @ptrCast(backing.ptr);
-        try serialized.validate(backing.len);
+        if (base.checks_cache_contents) serialized.validate(backing.len) catch checkedArtifactInvariant("the embedded Builtin artifact fails validation", .{});
         return serialized.deserializeStatic(backing, gpa, module_env);
     }
 
@@ -36097,8 +36084,8 @@ pub const CheckedModuleArtifact = struct {
 
     pub fn verifyComplete(self: *const CheckedModuleArtifact) Allocator.Error!void {
         if (self.evaluation_state != .finalized) checkedArtifactInvariant("complete checked module still awaits evaluation", .{});
-        self.compile_time_debug.validate(self.compile_time_roots.roots.items().len) catch checkedArtifactInvariant("compile-time debug observation has an invalid root or message range", .{});
         if (builtin.mode != .debug) return;
+        self.compile_time_debug.validate(self.compile_time_roots.roots.items().len) catch checkedArtifactInvariant("compile-time debug observation has an invalid root or message range", .{});
 
         verifyRootRequestSubsets(self.root_requests);
         self.verifyMethodIntrinsicRuntimeTargets();
@@ -39321,7 +39308,7 @@ const ProvidedExportKindExpectation = struct {
 fn expectProvidedExportKind(
     source: []const u8,
     expected: ProvidedExportKindExpectation,
-) (@import("test/TestEnv.zig").TestEnvError || CompileTimeFinalizer.Error || error{ CorruptArtifact, CorruptBuiltinArtifact, BuiltinArtifactVersionMismatch })!void {
+) (@import("test/TestEnv.zig").TestEnvError || CompileTimeFinalizer.Error || error{CorruptArtifact})!void {
     const TestEnv = @import("test/TestEnv.zig");
     const compiled_builtins = @import("compiled_builtins");
     const allocator = std.testing.allocator;
@@ -39332,7 +39319,7 @@ fn expectProvidedExportKind(
 
     // The baked builtin artifact is the published form of the builtin module
     // `test_env` checked against, so it serves as the real direct import.
-    var builtin_artifact = try CheckedModuleArtifact.viewStaticBuiltin(compiled_builtins.builtin_artifact_bin, allocator, .{ .static_builtin = test_env.builtin_module.env });
+    var builtin_artifact = CheckedModuleArtifact.viewStaticBuiltin(compiled_builtins.builtin_artifact_bin, allocator, .{ .static_builtin = test_env.builtin_module.env });
     try builtin_artifact.attachSealedTypes(allocator, std.testing.io);
     defer builtin_artifact.deinitRetainingModuleEnv(allocator);
 
@@ -41350,6 +41337,22 @@ test "template dispatch classification separates direct calls from graph relatio
     try std.testing.expectEqual(plan_3, plans.dispatch_relation_refs.items()[1]);
 }
 
+test "an embedded Builtin artifact baked with another layout is a compiler invariant" {
+    if (!base.checks_cache_contents) return error.SkipZigTest;
+    try base.death_test.expectPanic("the embedded Builtin artifact was baked with another artifact layout", viewBuiltinArtifactWithForeignTrailer, .{});
+}
+
+fn viewBuiltinArtifactWithForeignTrailer() Allocator.Error!void {
+    const compiled_builtins = @import("compiled_builtins");
+    const gpa = std.testing.allocator;
+    const blob = try gpa.alignedAlloc(u8, CompactWriter.SERIALIZATION_ALIGNMENT, compiled_builtins.builtin_artifact_bin.len);
+    defer gpa.free(blob);
+    @memcpy(blob, compiled_builtins.builtin_artifact_bin);
+    blob[blob.len - 1] ^= 0xff;
+    var module_env: ModuleEnv = undefined;
+    _ = CheckedModuleArtifact.viewStaticBuiltin(blob, gpa, .{ .static_builtin = &module_env });
+}
+
 test "publishing a module releases each resource exactly once under allocation failure" {
     const TestEnv = @import("test/TestEnv.zig");
     const compiled_builtins = @import("compiled_builtins");
@@ -41363,7 +41366,7 @@ test "publishing a module releases each resource exactly once under allocation f
     );
     var artifact_owns_module = false;
     errdefer if (!artifact_owns_module) builtin_module.deinit();
-    var builtin_artifact = try CheckedModuleArtifact.viewStaticBuiltin(compiled_builtins.builtin_artifact_bin, gpa, .{ .static_builtin = builtin_module.env });
+    var builtin_artifact = CheckedModuleArtifact.viewStaticBuiltin(compiled_builtins.builtin_artifact_bin, gpa, .{ .static_builtin = builtin_module.env });
     try builtin_artifact.attachSealedTypes(gpa, std.testing.io);
     artifact_owns_module = true;
     defer builtin_artifact.deinit(gpa);
