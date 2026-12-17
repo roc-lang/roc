@@ -28587,15 +28587,22 @@ generates constraints per statement:
   the load's owner: the allocation holding the capture bytes whenever the
   caller transferred it. When a worker needs ownership of a refcounted
   record, ARC's `erased_capture_take` acquires the captures independently
-  of the allocation's lifetime. A dynamic capture record is loaded the same
-  way, into a `frame` dynamic local whose product shape names its leading
-  words and its captures (`dynamicCaptures`), so the worker's reads of its
-  captures are field reads of an owned record, which ARC turns into takes
-  when the record dies there. Its dynamic layout may hold refcounted data,
-  so ARC selects the take for it as for a refcounted closed layout, and the
-  runtime's `roc_desc_capture_load` retains it through its descriptor, which
-  does nothing for a record holding none. Reading just the descriptor of a
-  dynamic capture does not acquire the record it describes.
+  of the allocation's lifetime. A dynamic capture record is read twice
+  (`dynamicCaptures`). Its leading words (its descriptor, its capacity, and
+  the table words its captures' descriptors compose from) own nothing and
+  size the frame region, so the entry chain first loads them as a closed
+  record of words, which ARC borrows. Once the frame region is placed, the
+  whole record is loaded the same way as a closed one, into a `frame`
+  dynamic local whose product shape names its leading words and its
+  captures, so the worker's reads of its captures are field reads of an
+  owned record, which ARC turns into takes when the record dies there. Its
+  dynamic layout may hold refcounted data, so ARC selects the take for it
+  as for a refcounted closed layout, and the runtime's
+  `roc_desc_capture_load` retains it through its descriptor, which does
+  nothing for a record holding none. A take must otherwise be the only
+  read of the capture pointer, since on the unique path the record's bytes
+  no longer own the values they encode; the certifier admits the borrowed
+  load of words that own nothing beside it, which observes none of them.
   If the transfer is a unique heap allocation, its child units move directly
   to the body; only a reusable shell remains. The shell still owns any
   interpreter or hot-reload generation reference and must be repacked or

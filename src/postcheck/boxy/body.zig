@@ -3048,11 +3048,6 @@ pub const Builder = struct {
         }
     }
 
-    /// Read a dynamic capture record at `capture_ptr`: its descriptor word,
-    /// the descriptor and dictionary words (which the captured values'
-    /// descriptors compose from), then the captured values. Returns
-    /// the capture values in the closed record's order: values, descriptors,
-    /// dictionaries.
     /// The argument record of a generalized local procedure: its own
     /// scope's descriptors and dictionaries, which vary per call, then its
     /// explicit arguments. The leading words are read through a descriptor
@@ -3077,8 +3072,10 @@ pub const Builder = struct {
         return record;
     }
 
-    /// The captures of a dynamic capture record: its `word_count` words
-    /// after its own descriptor and capacity, then its values.
+    /// Read a dynamic capture record at `capture_ptr`: its own descriptor
+    /// and capacity, then `word_count` descriptor and dictionary words
+    /// (which the captured values' descriptors compose from), then the
+    /// captured values. Returns the values, then the words.
     pub fn dynamicCaptures(self: *Builder, worker: lower.Worker, capture_ptr: LocalId, word_count: usize) Allocator.Error![]LocalId {
         // The leading words own nothing and determine every descriptor, so
         // the entry chain reads them as a closed record of words.
@@ -3100,6 +3097,7 @@ pub const Builder = struct {
         // before them, and before the record's ownership shape names their
         // descriptors.
         if (word_count != 0) try self.beginTable(values[worker.capture_types.len]);
+        if (worker.capture_types.len == 0) return values;
         // The whole record is loaded as a closed one is, into frame storage
         // once the frame region exists: ARC borrows it from the allocation
         // the reuse argument holds, or takes it, so that the captures of a
