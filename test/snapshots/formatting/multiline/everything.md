@@ -212,8 +212,8 @@ NON EXHAUSTIVE MATCH - everything.md:94:2:94:7
 			(annotated symbol-unqualified "b")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If this variable is intentionally unused, rename it to ")
-			(annotated symbol-unqualified "_b")
+			(reflow "If this field's value is intentionally unused, write the field as ")
+			(annotated code "b: _b")
 			(reflow ".")
 			(line-break)
 			(source-region (file "everything.md") (start 108 5) (end 108 6) (annotation error) (line-text "\t\t\t\tb,"))))

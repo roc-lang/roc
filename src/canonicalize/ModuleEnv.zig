@@ -854,6 +854,57 @@ pub const InspectOverrideInstance = extern struct {
     }
 };
 
+/// One record of the capture report a top-level `expect` builds when it
+/// fails (design.md "Expect Failure Diagrams"). Canonicalization appends a
+/// root's records in the order it creates their nodes, so the list is sorted
+/// by `node` and each root's records are contiguous.
+pub const ExpectCapture = extern struct {
+    /// The top-level `s_expect` statement the record belongs to.
+    expect_stmt: u32,
+    /// The node the record describes: the capture block of a `value` or
+    /// `region`, the `e_expect_err` of a `try_site` or `root_site`, the
+    /// statement of a `slot_decl`.
+    node_idx: u32,
+    kind: u32,
+    /// For a `value` or `region`, the capture slot it writes. For a
+    /// `try_site` or `root_site`, how many slots its failure message lists:
+    /// the slots that exist when control can reach it. For a `slot_decl`,
+    /// the `{}` expression inside its initial value, which the checker turns
+    /// the declaration into when it rejects the slot's type.
+    slot: u32,
+    /// Where a `value`'s diagram line hangs: the token that names it.
+    anchor_start: u32,
+    anchor_end: u32,
+    /// The whole source expression: the captured value, the conditionally
+    /// evaluated region, the `?` expression, or the expect's final expression.
+    region_start: u32,
+    region_end: u32,
+
+    /// Stored capture records.
+    pub const SafeList = collections.SafeList(@This());
+
+    /// What a record describes.
+    pub const Kind = enum(u32) {
+        /// An intermediate value of the final expression.
+        value,
+        /// Source that only runs on some paths: a branch, or the right side
+        /// of `and`/`or`. Its slot records whether control entered it.
+        region,
+        /// A `?` whose `Err` fails the expect.
+        try_site,
+        /// The final expression evaluating to `False`.
+        root_site,
+        /// The `s_var` statement that declares one capture slot. It binds no
+        /// source name, so it is not a binding root of the program.
+        slot_decl,
+    };
+
+    /// Decode the record's kind.
+    pub fn kindOf(self: ExpectCapture) Kind {
+        return @fromBackingInt(self.kind);
+    }
+};
+
 /// Resolved type target for an explicit numeric suffix such as `123.U64` or
 /// `123.Custom`. Canonicalization records this once from scope resolution;
 /// checking consumes it directly instead of looking up the suffix text again.
@@ -1309,6 +1360,8 @@ numeral_literals: NumeralLiteral.SafeList,
 numeral_nodes: NumeralNodeIndex,
 /// Scope-resolved explicit numeric suffix targets attached by canonicalization.
 numeric_suffix_targets: NumericSuffixTarget.SafeList,
+/// Capture records of every diagrammed top-level `expect`, sorted by node.
+expect_captures: ExpectCapture.SafeList,
 /// Constrained-scheme uses recorded by checking for static-dispatch evidence;
 /// consumed at checked-module publication.
 scheme_uses: SchemeUseRecord.SafeList,
@@ -1766,6 +1819,7 @@ pub fn initWithSourceDigest(
         .numeral_literals = try NumeralLiteral.SafeList.initCapacity(gpa, 8),
         .numeral_nodes = try NumeralNodeIndex.init(gpa),
         .numeric_suffix_targets = try NumericSuffixTarget.SafeList.initCapacity(gpa, 8),
+        .expect_captures = try ExpectCapture.SafeList.initCapacity(gpa, 8),
         .scheme_uses = try SchemeUseRecord.SafeList.initCapacity(gpa, 8),
         .scheme_use_pairs = try SchemeUsePair.SafeList.initCapacity(gpa, 8),
         .dispatch_relation_merges = try DispatchRelationMerge.SafeList.initCapacity(gpa, 0),
@@ -1834,6 +1888,7 @@ pub fn deinit(self: *Self) void {
     self.numeral_literals.deinit(self.gpa);
     self.numeral_nodes.deinit(self.gpa);
     self.numeric_suffix_targets.deinit(self.gpa);
+    self.expect_captures.deinit(self.gpa);
     self.scheme_uses.deinit(self.gpa);
     self.scheme_use_pairs.deinit(self.gpa);
     self.dispatch_relation_merges.deinit(self.gpa);
@@ -2533,10 +2588,23 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             try report.headline.addUnqualifiedSymbol(owned_ident);
             try report.headline.addReflowingText(" is defined here and then never used.");
 
-            try report.document.addReflowingText("If this variable is intentionally unused, rename it to ");
-            const ident_with_underscore = try std.fmt.allocPrint(allocator, "_{s}", .{owned_ident});
-            defer allocator.free(ident_with_underscore);
-            try report.document.addUnqualifiedSymbol(ident_with_underscore);
+            switch (data.binder) {
+                .variable => {
+                    try report.document.addReflowingText("If this variable is intentionally unused, rename it to ");
+                    const ident_with_underscore = try std.fmt.allocPrint(allocator, "_{s}", .{owned_ident});
+                    defer allocator.free(ident_with_underscore);
+                    try report.document.addUnqualifiedSymbol(ident_with_underscore);
+                },
+                .shorthand_record_field => {
+                    // A shorthand field's binder is immutable, so its
+                    // underscore name drops any `$` the field label has.
+                    try report.document.addReflowingText("If this field's value is intentionally unused, write the field as ");
+                    const binder_name = std.mem.trimStart(u8, owned_ident, "$");
+                    const field_with_underscore = try std.fmt.allocPrint(allocator, "{s}: _{s}", .{ owned_ident, binder_name });
+                    defer allocator.free(field_with_underscore);
+                    try report.document.addInlineCode(field_with_underscore);
+                },
+            }
             try report.document.addReflowingText(".");
 
             try report.document.addLineBreak();
@@ -4393,6 +4461,7 @@ pub const Serialized = extern struct {
     numeral_literals: NumeralLiteral.SafeList.Serialized,
     numeral_nodes: NumeralNodeIndex.Serialized,
     numeric_suffix_targets: NumericSuffixTarget.SafeList.Serialized,
+    expect_captures: ExpectCapture.SafeList.Serialized,
     scheme_uses: SchemeUseRecord.SafeList.Serialized,
     scheme_use_pairs: SchemeUsePair.SafeList.Serialized,
     dispatch_relation_merges: DispatchRelationMerge.SafeList.Serialized,
@@ -4529,6 +4598,7 @@ pub const Serialized = extern struct {
         try self.numeral_literals.serialize(&env.numeral_literals, allocator, writer);
         try self.numeral_nodes.serialize(&env.numeral_nodes, allocator, writer);
         try self.numeric_suffix_targets.serialize(&env.numeric_suffix_targets, allocator, writer);
+        try self.expect_captures.serialize(&env.expect_captures, allocator, writer);
         try self.scheme_uses.serialize(&env.scheme_uses, allocator, writer);
         try self.scheme_use_pairs.serialize(&env.scheme_use_pairs, allocator, writer);
         try self.dispatch_relation_merges.serialize(&env.dispatch_relation_merges, allocator, writer);
@@ -4648,6 +4718,7 @@ pub const Serialized = extern struct {
             .numeral_literals = self.numeral_literals.deserializeInto(base_addr),
             .numeral_nodes = self.numeral_nodes.deserializeInto(base_addr),
             .numeric_suffix_targets = self.numeric_suffix_targets.deserializeInto(base_addr),
+            .expect_captures = self.expect_captures.deserializeInto(base_addr),
             .scheme_uses = self.scheme_uses.deserializeInto(base_addr),
             .scheme_use_pairs = self.scheme_use_pairs.deserializeInto(base_addr),
             .dispatch_relation_merges = self.dispatch_relation_merges.deserializeInto(base_addr),
@@ -4848,6 +4919,48 @@ fn findSortedByNode(comptime T: type, entries: []const T, raw_node: u32) ?T {
     const slot = sortedNodeSlot(T, entries, raw_node);
     if (slot < entries.len and entries[slot].node_idx == raw_node) return entries[slot];
     return null;
+}
+
+/// Record one capture of a diagrammed top-level `expect`. Canonicalization
+/// creates the nodes these describe in increasing order.
+pub fn recordExpectCapture(self: *Self, capture: ExpectCapture) std.mem.Allocator.Error!void {
+    if (builtin.mode == .debug) {
+        const recorded = self.expect_captures.items();
+        if (recorded.len != 0) std.debug.assert(recorded[recorded.len - 1].node_idx < capture.node_idx);
+    }
+    _ = try self.expect_captures.append(self.gpa, capture);
+}
+
+/// Whether block `expr_idx` binds one captured value of a diagrammed
+/// `expect`: its first statement binds the source expression the block
+/// stands for.
+pub fn blockIsExpectValueCapture(self: *const Self, expr_idx: CIR.Expr.Idx) bool {
+    const captures = self.expect_captures.items();
+    if (captures.len == 0) return false;
+    const capture = findSortedByNode(ExpectCapture, captures, @backingInt(nodeIdxFrom(expr_idx))) orelse return false;
+    return capture.kindOf() == .value;
+}
+
+/// When statement `stmt_idx` declares a capture slot of a diagrammed
+/// `expect`, the `{}` expression inside the slot's initial value.
+pub fn expectSlotDeclUnit(self: *const Self, stmt_idx: CIR.Statement.Idx) ?CIR.Expr.Idx {
+    const captures = self.expect_captures.items();
+    if (captures.len == 0) return null;
+    const capture = findSortedByNode(ExpectCapture, captures, @backingInt(nodeIdxFrom(stmt_idx))) orelse return null;
+    if (capture.kindOf() != .slot_decl) return null;
+    return @fromBackingInt(capture.slot);
+}
+
+/// The capture records of top-level `expect` statement `stmt_idx`, in node
+/// order. Empty when the expect is not diagrammed.
+pub fn expectCapturesOf(self: *const Self, stmt_idx: CIR.Statement.Idx) []const ExpectCapture {
+    const captures = self.expect_captures.items();
+    const raw_stmt = @backingInt(stmt_idx);
+    var start: usize = 0;
+    while (start < captures.len and captures[start].expect_stmt != raw_stmt) start += 1;
+    var end = start;
+    while (end < captures.len and captures[end].expect_stmt == raw_stmt) end += 1;
+    return captures[start..end];
 }
 
 /// Record that `node_idx` names a rank-1 polymorphic value scheme. This is

@@ -73,84 +73,131 @@ const Exit = union(enum) {
 /// literal with the `bool` layout is a payload-free tag whose discriminant is
 /// its value.
 pub fn runProc(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Allocator, joins: *body_clone.JoinParamIndex) ResourceError!void {
+    var stats: WorkStats = .{};
+    try runProcWithStats(store, proc, allocator, joins, &stats);
+}
+
+/// Deterministic work counts for scaling tests.
+const WorkStats = struct {
+    /// Statements the procedure analyses, the scope checks and the exit
+    /// probes visit.
+    statement_visits: usize = 0,
+    /// Analyses of the whole procedure.
+    rounds: usize = 0,
+};
+
+fn runProcWithStats(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Allocator, joins: *body_clone.JoinParamIndex, stats: *WorkStats) ResourceError!void {
     const body = body_clone.rewritableProcBody(store, proc) orelse return;
-    // Each rewrite deletes at least one join-parameter write, so the loop
-    // runs at most once per such write.
-    // One arena serves every rewrite; each analysis starts from its reset.
+    // A round analyzes the procedure in one walk and tries every jump in
+    // turn, rewriting each edge it can thread. A rewrite keeps the analysis
+    // exact for the jumps after it, apart from `tag_defs`, which can lack a
+    // tag whose other definition the rewrite deleted; that only rejects an
+    // edge. A rewrite can also make an edge the round already rejected
+    // threadable, so rounds repeat, each analyzing afresh, until one rewrites
+    // nothing. Each rewrite deletes at least one join-parameter write, so the
+    // rounds end.
     var arena = collections.SingleThreadArena.init(allocator);
     defer arena.deinit();
+    // What one jump's check allocates, given back before the next jump.
+    var scratch = collections.SingleThreadArena.init(allocator);
+    defer scratch.deinit();
     while (true) {
         _ = arena.reset(.retain_capacity);
-        var analysis = try Analysis.init(store, body, arena.allocator());
-        const candidate = try analysis.findCandidate() orelse return;
-        try analysis.apply(candidate, joins);
+        stats.rounds += 1;
+        var analysis = try Analysis.init(store, body, arena.allocator(), stats);
+        var rewrote = false;
+        for (analysis.jumps.items) |jump| {
+            _ = scratch.reset(.retain_capacity);
+            analysis.scratch = scratch.allocator();
+            const candidate = try analysis.candidateAt(jump) orelse continue;
+            try analysis.apply(candidate, joins);
+            rewrote = true;
+        }
+        if (!rewrote) return;
     }
 }
 
 const Analysis = struct {
     store: *LirStore,
     body: CFStmtId,
+    stats: *WorkStats,
+    /// Holds the analysis, which lasts the round.
     allocator: Allocator,
+    /// Holds what checking or rewriting one jump allocates.
+    scratch: Allocator,
     joins: collections.DenseMap(LIR.JoinPointId, CFStmtId),
     /// The unique structural predecessor of every statement that has one.
     single_pred: collections.DenseMap(CFStmtId, CFStmtId),
-    /// Statements with more than one structural predecessor.
-    shared: collections.DenseMap(CFStmtId, void),
+    /// Statements with more than one structural predecessor, and those
+    /// predecessors.
+    shared: collections.DenseMap(CFStmtId, std.ArrayList(CFStmtId)),
     /// Discriminants of payload-free tags bound exactly once.
     tag_defs: collections.DenseMap(LocalId, u32),
     reads: body_clone.ReadCounts,
+    /// Every jump to a join with parameters, in walk order: the edges a
+    /// round tries to thread.
+    jumps: std.ArrayList(CFStmtId),
 
-    fn init(store: *LirStore, body: CFStmtId, allocator: Allocator) ResourceError!Analysis {
+    /// Analyze the procedure in one walk.
+    fn init(store: *LirStore, body: CFStmtId, allocator: Allocator, stats: *WorkStats) ResourceError!Analysis {
         var self: Analysis = .{
             .store = store,
             .body = body,
+            .stats = stats,
             .allocator = allocator,
+            .scratch = allocator,
             .joins = collections.DenseMap(LIR.JoinPointId, CFStmtId).init(allocator),
             .single_pred = collections.DenseMap(CFStmtId, CFStmtId).init(allocator),
-            .shared = collections.DenseMap(CFStmtId, void).init(allocator),
+            .shared = collections.DenseMap(CFStmtId, std.ArrayList(CFStmtId)).init(allocator),
             .tag_defs = collections.DenseMap(LocalId, u32).init(allocator),
-            .reads = try body_clone.countReachableReadsWithAllocator(store, body, allocator),
+            .reads = .{ .counts = collections.DenseMap(LocalId, u32).init(allocator) },
+            .jumps = .empty,
         };
-        var defs = try body_clone.countReachableDefsWithAllocator(store, body, allocator);
+        var defs: body_clone.ReadCounts = .{ .counts = collections.DenseMap(LocalId, u32).init(allocator) };
+        // Payload-free tags, kept once the walk has counted every
+        // definition of their targets.
+        var tags = std.ArrayList(struct { target: LocalId, discriminant: u32 }).empty;
         var successors = std.ArrayList(CFStmtId).empty;
         var walk = try body_clone.ReachableStmts.initWithAllocator(store, body, allocator);
         while (try walk.next()) |stmt_id| {
+            stats.statement_visits += 1;
             const stmt = store.getCFStmtImmediate(stmt_id);
+            try body_clone.addStmtReads(store, &self.reads, stmt.*);
+            try body_clone.addStmtDefs(store, &defs, stmt.*);
             if (stmt.* == .join) {
                 try self.joins.put(stmt.join.id, stmt_id);
+            } else if (stmt.* == .jump) {
+                // A jump lies inside the join it targets, which the walk
+                // reached first.
+                const target = self.store.getCFStmtImmediate(self.joins.get(stmt.jump.target).?).join;
+                if (target.params.len != 0) try self.jumps.append(allocator, stmt_id);
             } else if (stmt.* == .assign_tag) {
                 const tag = stmt.assign_tag;
-                if (tag.payload == null and defs.get(tag.target) == 1) {
-                    try self.tag_defs.put(tag.target, tag.discriminant);
-                }
+                if (tag.payload == null) try tags.append(allocator, .{ .target = tag.target, .discriminant = tag.discriminant });
             } else if (stmt.* == .assign_literal) {
                 const literal = stmt.assign_literal;
                 if (boolLiteralDiscriminant(store, literal.value)) |discriminant| {
-                    if (defs.get(literal.target) == 1) try self.tag_defs.put(literal.target, discriminant);
+                    try tags.append(allocator, .{ .target = literal.target, .discriminant = discriminant });
                 }
             }
             successors.clearRetainingCapacity();
             try body_clone.appendSuccessors(store, &successors, stmt_id, allocator);
             for (successors.items) |successor| {
-                if (self.shared.contains(successor)) continue;
-                if (self.single_pred.fetchRemove(successor)) |_| {
-                    try self.shared.put(successor, {});
+                if (self.shared.getPtr(successor)) |preds| {
+                    try preds.append(allocator, stmt_id);
+                } else if (self.single_pred.fetchRemove(successor)) |first| {
+                    var preds = std.ArrayList(CFStmtId).empty;
+                    try preds.appendSlice(allocator, &.{ first.value, stmt_id });
+                    try self.shared.put(successor, preds);
                 } else {
                     try self.single_pred.put(successor, stmt_id);
                 }
             }
         }
-        return self;
-    }
-
-    fn findCandidate(self: *Analysis) ResourceError!?Candidate {
-        var walk = try body_clone.ReachableStmts.initWithAllocator(self.store, self.body, self.allocator);
-        while (try walk.next()) |stmt_id| {
-            const stmt = self.store.getCFStmtImmediate(stmt_id);
-            if (stmt.* != .jump) continue;
-            if (try self.candidateAt(stmt_id)) |candidate| return candidate;
+        for (tags.items) |tag| {
+            if (defs.get(tag.target) == 1) try self.tag_defs.put(tag.target, tag.discriminant);
         }
-        return null;
+        return self;
     }
 
     /// The edge ending at `jump_id`, when threading it is exact.
@@ -159,8 +206,8 @@ const Analysis = struct {
         const first_target = self.store.getCFStmtImmediate(jump_id).jump.target;
 
         // The values the edge passes to its target join's parameters.
-        var env = Env.init(self.allocator);
-        var pending = Env.init(self.allocator);
+        var env = Env.init(self.scratch);
+        var pending = Env.init(self.scratch);
         for (chain[0 .. chain.len - 1]) |stmt_id| {
             const stmt = self.store.getCFStmt(stmt_id);
             if (stmt == .set_local) {
@@ -173,10 +220,10 @@ const Analysis = struct {
         // Forwarded parameters the edge does not pass unchanged, which hold
         // a different value on the threaded path, and the definitions the
         // threaded path skips, which hold none.
-        var changed = collections.DenseMap(LocalId, void).init(self.allocator);
-        var skipped = collections.DenseMap(LocalId, void).init(self.allocator);
+        var changed = collections.DenseMap(LocalId, void).init(self.scratch);
+        var skipped = collections.DenseMap(LocalId, void).init(self.scratch);
         var target = first_target;
-        var visited = collections.DenseMap(LIR.JoinPointId, void).init(self.allocator);
+        var visited = collections.DenseMap(LIR.JoinPointId, void).init(self.scratch);
         const exit = while (true) {
             if ((try visited.getOrPut(target)).found_existing) return null;
             const join_stmt = self.joins.get(target) orelse return null;
@@ -292,14 +339,14 @@ const Analysis = struct {
     /// run changes no other path.
     fn edgeChain(self: *Analysis, jump_id: CFStmtId) ResourceError![]CFStmtId {
         var reversed = std.ArrayList(CFStmtId).empty;
-        try reversed.append(self.allocator, jump_id);
+        try reversed.append(self.scratch, jump_id);
         var cursor = jump_id;
         while (true) {
             if (self.shared.contains(cursor)) break;
             const pred = self.single_pred.get(cursor) orelse break;
             if (!edgeStatement(self.store, self.store.getCFStmt(pred))) break;
             if (self.shared.contains(pred)) break;
-            try reversed.append(self.allocator, pred);
+            try reversed.append(self.scratch, pred);
             cursor = pred;
         }
         std.mem.reverse(CFStmtId, reversed.items);
@@ -319,7 +366,7 @@ const Analysis = struct {
 
     fn resolveSpan(self: *Analysis, env: *const Env, span: LIR.LocalSpan) ResourceError![]const Value {
         const locals = self.store.getLocalSpan(span);
-        const values = try self.allocator.alloc(Value, locals.len);
+        const values = try self.scratch.alloc(Value, locals.len);
         for (values, 0..) |*value, index| value.* = self.resolve(env, GuardedList.at(locals, index));
         return values;
     }
@@ -343,14 +390,21 @@ const Analysis = struct {
     /// the declaration `scope`. When it is not, `scope` lexically encloses
     /// every occurrence of `stmt`, so a jump there may target it.
     fn reachableOutside(self: *Analysis, stmt: CFStmtId, scope: CFStmtId) ResourceError!bool {
-        var seen = collections.DenseMap(CFStmtId, void).init(self.allocator);
+        // Search back from `stmt` through structural predecessors for the
+        // procedure body, never past `scope`.
+        var seen = collections.DenseMap(CFStmtId, void).init(self.scratch);
         var work = std.ArrayList(CFStmtId).empty;
-        try work.append(self.allocator, self.body);
+        try work.append(self.scratch, stmt);
         while (work.pop()) |current| {
-            if (current == stmt) return true;
-            if (current == scope) continue;
+            if (current == scope and current != stmt) continue;
+            if (current == self.body) return true;
             if ((try seen.getOrPut(current)).found_existing) continue;
-            try body_clone.appendSuccessors(self.store, &work, current, self.allocator);
+            self.stats.statement_visits += 1;
+            if (self.single_pred.get(current)) |pred| {
+                try work.append(self.scratch, pred);
+            } else if (self.shared.get(current)) |preds| {
+                try work.appendSlice(self.scratch, preds.items);
+            }
         }
         return false;
     }
@@ -375,17 +429,18 @@ const Analysis = struct {
         changed: *const collections.DenseMap(LocalId, void),
         skipped: *const collections.DenseMap(LocalId, void),
     ) ResourceError!bool {
-        var probe: ExitProbe = .{ .analysis = self, .skipped = skipped, .differs = collections.DenseMap(LocalId, Difference).init(self.allocator) };
+        var probe: ExitProbe = .{ .analysis = self, .skipped = skipped, .differs = collections.DenseMap(LocalId, Difference).init(self.scratch) };
         var params = changed.constIterator();
         while (params.next()) |entry| try probe.differs.put(entry.key_ptr.*, .whole);
-        var seen = collections.DenseMap(CFStmtId, void).init(self.allocator);
+        var seen = collections.DenseMap(CFStmtId, void).init(self.scratch);
         var work = std.ArrayList(CFStmtId).empty;
         while (true) {
             probe.marked_param = false;
             seen.clearRetainingCapacity();
-            try work.append(self.allocator, exit_body);
+            try work.append(self.scratch, exit_body);
             while (work.pop()) |current| {
                 if ((try seen.getOrPut(current)).found_existing) continue;
+                self.stats.statement_visits += 1;
                 const stmt = self.store.getCFStmtImmediate(current);
                 body_clone.forEachStmtRead(self.store, stmt.*, &probe, ExitProbe.noteSkipped);
                 if (probe.hit) return true;
@@ -395,9 +450,9 @@ const Analysis = struct {
                 }
                 if (stmt.* == .jump) {
                     const target = self.joins.get(stmt.jump.target) orelse return true;
-                    try work.append(self.allocator, self.store.getCFStmtImmediate(target).join.body);
+                    try work.append(self.scratch, self.store.getCFStmtImmediate(target).join.body);
                 } else {
-                    try body_clone.appendSuccessors(self.store, &work, current, self.allocator);
+                    try body_clone.appendSuccessors(self.store, &work, current, self.scratch);
                 }
             }
             if (!probe.marked_param) return false;
@@ -413,9 +468,9 @@ const Analysis = struct {
             .arm => |arm| try self.outlineArm(arm.switch_stmt, arm.arm, joins),
         };
         const chain = candidate.chain;
-        const removed = try self.allocator.alloc(bool, chain.len);
+        const removed = try self.scratch.alloc(bool, chain.len);
         @memset(removed, false);
-        var remaining = collections.DenseMap(LocalId, u32).init(self.allocator);
+        var remaining = collections.DenseMap(LocalId, u32).init(self.scratch);
         for (chain[0 .. chain.len - 1], 0..) |stmt_id, index| {
             const stmt = self.store.getCFStmtImmediate(stmt_id);
             if (stmt.* == .set_local) removed[index] = true;
@@ -432,6 +487,11 @@ const Analysis = struct {
                 removed[index] = true;
             }
             body_clone.forEachStmtRead(self.store, stmt.*, &remaining, releaseRead);
+        }
+        // Later jumps of the round decide which of their edge definitions
+        // stay from the reads that remain.
+        for (chain[0 .. chain.len - 1], removed[0 .. chain.len - 1]) |stmt_id, gone| {
+            if (gone) body_clone.forEachStmtRead(self.store, self.store.getCFStmt(stmt_id), &self.reads.counts, releaseRead);
         }
 
         const old_jump = chain[chain.len - 1];
@@ -454,7 +514,7 @@ const Analysis = struct {
         var switch_stmt = self.store.getCFStmtImmediate(switch_id).switch_stmt;
         const enter = try self.store.addCFStmt(.{ .jump = .{ .target = exit } }, self.store.stmtOrigin(arm));
         const old_branches = self.store.getCFSwitchBranches(switch_stmt.branches);
-        const branches = try self.allocator.alloc(LIR.CFSwitchBranch, old_branches.len);
+        const branches = try self.scratch.alloc(LIR.CFSwitchBranch, old_branches.len);
         for (branches, 0..) |*branch, index| {
             branch.* = GuardedList.at(old_branches, index);
             if (branch.body == arm) branch.body = enter;
@@ -464,7 +524,24 @@ const Analysis = struct {
         const remainder = try self.store.addCFStmt(.{ .switch_stmt = switch_stmt }, origin);
         const join: @FieldType(LIR.CFStmt, "join") = .{ .id = exit, .params = .empty(), .body = arm, .remainder = remainder };
         try self.store.replaceCFStmt(switch_id, .{ .join = join }, origin);
-        try joins.record(join);
+        try joins.record(self.store, join);
+        try self.joins.put(exit, switch_id);
+        // The arm keeps its predecessor, now the join; the switch's other
+        // successors move under the switch's copy.
+        try self.single_pred.put(remainder, switch_id);
+        try self.single_pred.put(enter, remainder);
+        var successors = std.ArrayList(CFStmtId).empty;
+        try body_clone.appendSuccessors(self.store, &successors, remainder, self.scratch);
+        for (successors.items) |successor| {
+            if (successor == enter) continue;
+            if (self.single_pred.getPtr(successor)) |pred| {
+                if (pred.* == switch_id) pred.* = remainder;
+            } else if (self.shared.getPtr(successor)) |preds| {
+                for (preds.items) |*pred| {
+                    if (pred.* == switch_id) pred.* = remainder;
+                }
+            }
+        }
         return exit;
     }
 };
@@ -525,7 +602,7 @@ const ExitProbe = struct {
             },
             .assign_struct => |assign| {
                 const locals = store.getLocalSpan(assign.fields);
-                const fields = try probe.analysis.allocator.alloc(?Difference, locals.len);
+                const fields = try probe.analysis.scratch.alloc(?Difference, locals.len);
                 var any = false;
                 for (fields, 0..) |*field, index| {
                     field.* = probe.differs.get(GuardedList.at(locals, index));
@@ -669,11 +746,36 @@ const FlagLoop = struct {
 /// the parameter of a join after the loop that the exit writes every loop
 /// variable into. The tuple shapes also give the merge body the unit value a
 /// statement-position assignment produces.
-fn flagLoop(exit_reads: enum { steps, done, tuple_steps, tuple_done, carried_steps, carried_done }, true_flag: enum { tag, bool_literal }, header_test: enum { discriminant, bool_not, bool_not_inline_exit }) Allocator.Error!FlagLoop {
+fn flagLoop(exit_reads: ExitReads, true_flag: TrueFlag, header_test: HeaderTest) Allocator.Error!FlagLoop {
     var store = LirStore.init(testing.allocator);
     errdefer store.deinit();
     var joins = body_clone.JoinParamIndex.init(testing.allocator);
     defer joins.deinit();
+    const loop = try addFlagLoop(&store, &joins, exit_reads, true_flag, header_test, null);
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(0),
+        .args = .empty(),
+        .body = .some(loop.body),
+        .ret_layout = loop.ret_layout,
+    }, .none);
+    return .{ .store = store, .proc = proc, .done_arm = loop.done_arm, .exit = loop.exit, .merge = loop.merge, .first_fresh_join = joins.next_join_point };
+}
+
+const ExitReads = enum { steps, done, tuple_steps, tuple_done, carried_steps, carried_done };
+const TrueFlag = enum { tag, bool_literal };
+const HeaderTest = enum { discriminant, bool_not, bool_not_inline_exit };
+
+/// One flag loop of `flagLoop`'s shape, whose exit continues at `then`, or
+/// returns its value when `then` is null.
+fn addFlagLoop(
+    store: *LirStore,
+    joins: *body_clone.JoinParamIndex,
+    exit_reads: ExitReads,
+    true_flag: TrueFlag,
+    header_test: HeaderTest,
+    then: ?CFStmtId,
+) Allocator.Error!struct { body: CFStmtId, done_arm: CFStmtId, exit: LIR.JoinPointId, merge: LIR.JoinPointId, ret_layout: @import("layout").Idx } {
     const header = joins.freshJoinPoint();
     const exit = joins.freshJoinPoint();
     const loop_body = joins.freshJoinPoint();
@@ -685,22 +787,22 @@ fn flagLoop(exit_reads: enum { steps, done, tuple_steps, tuple_done, carried_ste
             return try s.addLocal(.{ .layout_idx = layout_idx });
         }
     }.add;
-    const done = try local(&store, .bool);
-    const state = try local(&store, .u64);
-    const steps = try local(&store, .u64);
-    const merge_done = try local(&store, .bool);
-    const merge_state = try local(&store, .u64);
-    const merge_steps = try local(&store, .u64);
+    const done = try local(store, .bool);
+    const state = try local(store, .u64);
+    const steps = try local(store, .u64);
+    const merge_done = try local(store, .bool);
+    const merge_state = try local(store, .u64);
+    const merge_steps = try local(store, .u64);
 
     // Loop exit.
     const reads_steps = exit_reads == .steps or exit_reads == .tuple_steps or exit_reads == .carried_steps;
-    const exit_value = try local(&store, if (reads_steps) .u64 else .bool);
-    const ret = try store.addCFStmt(.{ .ret = .{ .value = exit_value } }, .test_fixture);
+    const exit_value = try local(store, if (reads_steps) .u64 else .bool);
+    const ret = then orelse try store.addCFStmt(.{ .ret = .{ .value = exit_value } }, .test_fixture);
     // The join after the loop, for the shapes that carry every loop variable
     // into it: its parameters, and the read of the one the exit uses.
-    const after_done = try local(&store, .bool);
-    const after_state = try local(&store, .u64);
-    const after_steps = try local(&store, .u64);
+    const after_done = try local(store, .bool);
+    const after_state = try local(store, .u64);
+    const after_steps = try local(store, .u64);
     const after_body = try store.addCFStmt(.{ .assign_ref = .{
         .target = exit_value,
         .op = .local(if (reads_steps) after_steps else after_done),
@@ -721,7 +823,7 @@ fn flagLoop(exit_reads: enum { steps, done, tuple_steps, tuple_done, carried_ste
         } }, .test_fixture),
         .tuple_steps, .tuple_done => blk: {
             // The pass reads no layouts, so the tuple's local takes any.
-            const tuple = try local(&store, .u64);
+            const tuple = try local(store, .u64);
             const read = try store.addCFStmt(.{ .assign_ref = .{
                 .target = exit_value,
                 .op = .field(tuple, if (reads_steps) 2 else 0),
@@ -739,20 +841,20 @@ fn flagLoop(exit_reads: enum { steps, done, tuple_steps, tuple_done, carried_ste
     const back_edge = try store.addCFStmt(.{ .jump = .{ .target = header } }, .test_fixture);
     var forward = back_edge;
     for ([_]LocalId{ steps, state, done }, [_]LocalId{ merge_steps, merge_state, merge_done }) |header_param, merge_param| {
-        const copy = try local(&store, store.getLocal(merge_param).layout_idx);
+        const copy = try local(store, store.getLocal(merge_param).layout_idx);
         forward = try store.addCFStmt(.{ .set_local = .{ .target = header_param, .value = copy, .mode = .initialize_join_param, .next = forward } }, .test_fixture);
         forward = try store.addCFStmt(.{ .assign_ref = .{ .target = copy, .op = .local(merge_param), .next = forward } }, .test_fixture);
     }
     if (exit_reads == .tuple_steps or exit_reads == .tuple_done) {
-        const unit = try local(&store, .zst);
+        const unit = try local(store, .zst);
         forward = try store.addCFStmt(.{ .assign_struct = .{ .target = unit, .fields = .empty(), .next = forward } }, .test_fixture);
     }
 
     // `Done`: the flag becomes True, the rest of the state is unchanged.
     const done_jump = try store.addCFStmt(.{ .jump = .{ .target = merge } }, .test_fixture);
-    const true_tag = try local(&store, .bool);
-    const same_state = try local(&store, .u64);
-    const same_steps = try local(&store, .u64);
+    const true_tag = try local(store, .bool);
+    const same_state = try local(store, .u64);
+    const same_steps = try local(store, .u64);
     var done_arm = done_jump;
     done_arm = try store.addCFStmt(.{ .set_local = .{ .target = merge_steps, .value = same_steps, .mode = .initialize_join_param, .next = done_arm } }, .test_fixture);
     done_arm = try store.addCFStmt(.{ .set_local = .{ .target = merge_state, .value = same_state, .mode = .initialize_join_param, .next = done_arm } }, .test_fixture);
@@ -766,9 +868,9 @@ fn flagLoop(exit_reads: enum { steps, done, tuple_steps, tuple_done, carried_ste
 
     // `Next`: the flag is unchanged and the state is replaced.
     const next_jump = try store.addCFStmt(.{ .jump = .{ .target = merge } }, .test_fixture);
-    const same_done = try local(&store, .bool);
-    const next_state = try local(&store, .u64);
-    const next_steps = try local(&store, .u64);
+    const same_done = try local(store, .bool);
+    const next_state = try local(store, .u64);
+    const next_steps = try local(store, .u64);
     var next_arm = next_jump;
     next_arm = try store.addCFStmt(.{ .set_local = .{ .target = merge_steps, .value = next_steps, .mode = .initialize_join_param, .next = next_arm } }, .test_fixture);
     next_arm = try store.addCFStmt(.{ .set_local = .{ .target = merge_state, .value = next_state, .mode = .initialize_join_param, .next = next_arm } }, .test_fixture);
@@ -793,10 +895,10 @@ fn flagLoop(exit_reads: enum { steps, done, tuple_steps, tuple_done, carried_ste
     // Header: `while !$done`, either testing the flag's discriminant or
     // testing `bool_not` of the flag. With `bool_not_inline_exit` the switch
     // runs the loop body and the exit in its arms, with no joins for either.
-    const flag_copy = try local(&store, .bool);
+    const flag_copy = try local(store, .bool);
     const header_entry = switch (header_test) {
         .discriminant => blk: {
-            const flag_discriminant = try local(&store, .u32);
+            const flag_discriminant = try local(store, .u32);
             const test_flag = try store.addCFStmt(.{ .switch_stmt = .{
                 .cond = flag_discriminant,
                 .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = try store.addCFStmt(.{ .jump = .{ .target = exit } }, .test_fixture) }}),
@@ -806,7 +908,7 @@ fn flagLoop(exit_reads: enum { steps, done, tuple_steps, tuple_done, carried_ste
             break :blk try store.addCFStmt(.{ .assign_ref = .{ .target = flag_copy, .op = .local(done), .next = read_discriminant } }, .test_fixture);
         },
         .bool_not, .bool_not_inline_exit => blk: {
-            const not_done = try local(&store, .bool);
+            const not_done = try local(store, .bool);
             const test_flag = try store.addCFStmt(.{ .switch_stmt = .{
                 .cond = not_done,
                 .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = if (header_test == .bool_not_inline_exit)
@@ -840,9 +942,9 @@ fn flagLoop(exit_reads: enum { steps, done, tuple_steps, tuple_done, carried_ste
 
     // Entry.
     const enter = try store.addCFStmt(.{ .jump = .{ .target = header } }, .test_fixture);
-    const initial_done = try local(&store, .bool);
-    const initial_state = try local(&store, .u64);
-    const initial_steps = try local(&store, .u64);
+    const initial_done = try local(store, .bool);
+    const initial_state = try local(store, .u64);
+    const initial_steps = try local(store, .u64);
     var entry = enter;
     entry = try store.addCFStmt(.{ .set_local = .{ .target = steps, .value = initial_steps, .mode = .initialize_join_param, .next = entry } }, .test_fixture);
     entry = try store.addCFStmt(.{ .set_local = .{ .target = state, .value = initial_state, .mode = .initialize_join_param, .next = entry } }, .test_fixture);
@@ -866,15 +968,7 @@ fn flagLoop(exit_reads: enum { steps, done, tuple_steps, tuple_done, carried_ste
         } }, .test_fixture),
         .steps, .done, .tuple_steps, .tuple_done => header_join,
     };
-
-    const proc = try store.addProcSpec(.{
-        .name = store.freshSyntheticSymbol(),
-        .identity = LIR.ProcIdentity.forTest(0),
-        .args = .empty(),
-        .body = .some(body),
-        .ret_layout = store.getLocal(exit_value).layout_idx,
-    }, .none);
-    return .{ .store = store, .proc = proc, .done_arm = done_arm, .exit = exit, .merge = merge, .first_fresh_join = joins.next_join_point };
+    return .{ .body = body, .done_arm = done_arm, .exit = exit, .merge = merge, .ret_layout = store.getLocal(exit_value).layout_idx };
 }
 
 test "known tag jump sends a flag loop's exit edge straight to the exit" {
@@ -983,4 +1077,130 @@ test "known tag jump keeps an inline exit arm in place when the exit reads the f
     const edge = fixture.doneEdge();
     try testing.expectEqual(fixture.merge, edge.target);
     try testing.expect(edge.writes_params);
+}
+
+/// Bytes live at once through this allocator, at most.
+const PeakBytesAllocator = struct {
+    child: Allocator,
+    live_bytes: usize = 0,
+    peak_bytes: usize = 0,
+
+    fn allocator(self: *PeakBytesAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn grow(self: *PeakBytesAllocator, old_len: usize, new_len: usize) void {
+        self.live_bytes = self.live_bytes - old_len + new_len;
+        self.peak_bytes = @max(self.peak_bytes, self.live_bytes);
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *PeakBytesAllocator = @ptrCast(@alignCast(ctx));
+        const result = self.child.rawAlloc(len, alignment, ret_addr);
+        if (result != null) self.grow(0, len);
+        return result;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *PeakBytesAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        self.grow(memory.len, new_len);
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *PeakBytesAllocator = @ptrCast(@alignCast(ctx));
+        const result = self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        if (result != null) self.grow(memory.len, new_len);
+        return result;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *PeakBytesAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+        self.grow(memory.len, 0);
+    }
+};
+
+/// A procedure whose argument selects one of `count` flag loops, each
+/// returning what its exit reads.
+const FlagLoopSwitch = struct {
+    store: LirStore,
+    joins: body_clone.JoinParamIndex,
+    proc: LIR.LirProcSpecId,
+
+    fn init(count: usize, exit_reads: ExitReads) Allocator.Error!FlagLoopSwitch {
+        var store = LirStore.init(testing.allocator);
+        errdefer store.deinit();
+        var joins = body_clone.JoinParamIndex.init(testing.allocator);
+        errdefer joins.deinit();
+        var branches = std.ArrayList(LIR.CFSwitchBranch).empty;
+        defer branches.deinit(testing.allocator);
+        var ret_layout: @import("layout").Idx = .u64;
+        for (0..count) |index| {
+            const loop = try addFlagLoop(&store, &joins, exit_reads, .tag, .discriminant, null);
+            ret_layout = loop.ret_layout;
+            try branches.append(testing.allocator, .{ .value = index, .body = loop.body });
+        }
+        const selector = try store.addLocal(.{ .layout_idx = .u64 });
+        const fallback = try store.addLocal(.{ .layout_idx = ret_layout });
+        const root = try store.addCFStmt(.{ .switch_stmt = .{
+            .cond = selector,
+            .branches = try store.addCFSwitchBranches(branches.items),
+            .default_branch = try store.addCFStmt(.{ .ret = .{ .value = fallback } }, .test_fixture),
+        } }, .test_fixture);
+        const proc = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(0),
+            .args = .empty(),
+            .body = .some(root),
+            .ret_layout = ret_layout,
+        }, .none);
+        return .{ .store = store, .joins = joins, .proc = proc };
+    }
+
+    fn deinit(self: *FlagLoopSwitch) void {
+        self.joins.deinit();
+        self.store.deinit();
+    }
+};
+
+fn testThreadingWork(count: usize) (ResourceError || error{TestExpectedEqual})!WorkStats {
+    var loops = try FlagLoopSwitch.init(count, .steps);
+    defer loops.deinit();
+    var stats: WorkStats = .{};
+    try runProcWithStats(&loops.store, loops.proc, testing.allocator, &loops.joins, &stats);
+    // One round threads every loop's exit edge, and one finds nothing left.
+    try testing.expectEqual(@as(usize, 2), stats.rounds);
+    return stats;
+}
+
+test "known tag jump work grows linearly with the edges it threads" {
+    const small = try testThreadingWork(16);
+    const medium = try testThreadingWork(32);
+    const large = try testThreadingWork(64);
+    // Doubling the loops, and with them the procedure, at most about
+    // doubles the work; rebuilding the analysis after every rewrite
+    // quadruples it.
+    try testing.expect(medium.statement_visits * 2 <= small.statement_visits * 5);
+    try testing.expect(large.statement_visits * 2 <= medium.statement_visits * 5);
+}
+
+fn testRejectingScratch(count: usize) ResourceError!usize {
+    var loops = try FlagLoopSwitch.init(count, .done);
+    defer loops.deinit();
+    var peak: PeakBytesAllocator = .{ .child = testing.allocator };
+    try runProc(&loops.store, loops.proc, peak.allocator(), &loops.joins);
+    return peak.peak_bytes;
+}
+
+test "known tag jump scratch stays proportional to the procedure while it rejects many edges" {
+    // Every loop's exit reads the flag its exit edge sets, so each exit
+    // edge is checked in full and rejected.
+    const small = try testRejectingScratch(16);
+    const large = try testRejectingScratch(128);
+    // Eight times the procedure needs at most about eight times the scratch,
+    // up to the arenas' doubling growth; keeping every rejected edge's
+    // scratch until the round ends needs about sixty-four times as much.
+    try testing.expect(large <= 16 * small);
 }

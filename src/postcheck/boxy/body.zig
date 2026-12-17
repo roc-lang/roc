@@ -3978,12 +3978,12 @@ pub const Builder = struct {
                 const expr = self.bodies().expr(fail.expr);
                 const rendered = try self.closedLocal(.str);
                 try self.emitDyn(rendered, .{ .inspect = .{ .value = value, .desc = try self.opDescOf(fail.value, .inspect), .names = try self.namesOf(fail.value) } });
-                const prefix_text = try std.fmt.allocPrint(self.allocator, "The `?` operator in `{s}` evaluated an `Err` inside an `expect`. The value was: Err(", .{self.bodies().text(expr.data.expect_err.snippet)});
+                const prefix_text = try base.expect_err_message.prefix(self.allocator, self.bodies().text(expr.data.expect_err.snippet));
                 defer self.allocator.free(prefix_text);
                 const with_value = try self.closedLocal(.str);
                 try self.emitLowLevel(with_value, .str_append, &.{ try self.strLiteral(prefix_text), rendered });
                 const message = try self.closedLocal(.str);
-                try self.emitLowLevel(message, .str_append, &.{ with_value, try self.strLiteral(")") });
+                try self.emitLowLevel(message, .str_append, &.{ with_value, try self.strLiteral(base.expect_err_message.suffix) });
                 try self.emitTerminal(.{ .expect_err = .{ .message = message, .region = expr.source_region } });
                 try self.pushValue(try self.localOf(try self.exprType(fail.expr), .frame));
             },
@@ -10055,9 +10055,10 @@ pub const Builder = struct {
         const answer: u8 = switch (op) {
             .list_map_can_reuse => blk: {
                 if (arg_types.len != 2) invariant("list_map_can_reuse takes a list and a type-only output list");
-                const decision = try self.listMapInterchangeable(arg_types[0], arg_types[1]);
-                if (decision.open) return null;
-                break :blk if (!decision.widths.get(.u32) and !decision.widths.get(.u64)) 0 else return null;
+                break :blk switch (try self.listMapReuse(arg_types[0], arg_types[1])) {
+                    .never => 0,
+                    .layouts, .descriptors => return null,
+                };
             },
             // Its answer is computed where it runs.
             .list_item_size_at_most => return null,
@@ -10083,13 +10084,18 @@ pub const Builder = struct {
 
     /// Per pointer width, whether a `List.map` from a list of type
     /// `input_list` to its returned list, of type `output_list`, may reuse
-    /// its input's allocation: never when the optimization is disabled or an
-    /// element type is open (`open`: no committed layout to compare where
-    /// this body is lowered), otherwise when the element layouts are
-    /// interchangeable on that width.
-    fn listMapInterchangeable(self: *Builder, input_list: TypeId, output_list: TypeId) Allocator.Error!struct { widths: layout.WidthValues(bool), output_elem: ?layout.Idx, open: bool = false } {
-        const none = layout.WidthValues(bool).both(false, false);
-        if (!self.program.list_in_place_map) return .{ .widths = none, .output_elem = null };
+    /// its input's allocation: never when the optimization is disabled,
+    /// otherwise when the element layouts are interchangeable on that width.
+    /// An open element type has no committed layout to compare where this
+    /// body is lowered, so the descriptors of both decide where it runs.
+    const ListMapReuse = union(enum) {
+        never,
+        layouts: struct { widths: layout.WidthValues(bool), output_elem: layout.Idx },
+        descriptors: struct { input_elem: TypeId, output_elem: TypeId },
+    };
+
+    fn listMapReuse(self: *Builder, input_list: TypeId, output_list: TypeId) Allocator.Error!ListMapReuse {
+        if (!self.program.list_in_place_map) return .never;
         const store = &self.program.store;
         const in_elem = switch (store.get(try self.structuralType(input_list))) {
             .list => |elem| elem,
@@ -10099,38 +10105,44 @@ pub const Builder = struct {
             .list => |elem| elem,
             .primitive, .empty_record, .record, .tuple, .tag_union, .box, .nominal, .function, .variable => invariant("list_map_can_reuse's output list operand is not a List"),
         };
-        if (!try self.closed(in_elem) or !try self.closed(out_elem)) return .{ .widths = none, .output_elem = null, .open = true };
+        if (!try self.closed(in_elem) or !try self.closed(out_elem)) return .{ .descriptors = .{ .input_elem = in_elem, .output_elem = out_elem } };
         const layouts = &self.program.result.layouts;
         const in_idx = layouts.runtimeRepresentationLayoutIdx(try self.program.layouts.layoutOf(in_elem));
         const out_idx = layouts.runtimeRepresentationLayoutIdx(try self.program.layouts.layoutOf(out_elem));
-        return .{ .widths = layout.WidthValues(bool).both(
+        const widths = layout.WidthValues(bool).both(
             layouts.listItemsInterchangeableAt(in_idx, out_idx, .u32),
             layouts.listItemsInterchangeableAt(in_idx, out_idx, .u64),
-        ), .output_elem = out_idx };
+        );
+        if (!widths.get(.u32) and !widths.get(.u64)) return .never;
+        return .{ .layouts = .{ .widths = widths, .output_elem = out_idx } };
     }
 
     /// Whether `List.map` may reuse its input's allocation: the input and
-    /// output element layouts must be interchangeable in one allocation (the
-    /// same rule `.lss` applies), per pointer width, before the runtime
-    /// uniqueness check decides. Elements of open types have no committed
-    /// layout to compare, so their lists are never reused.
+    /// output elements must be interchangeable in one allocation (the same
+    /// rule `.lss` applies) before the runtime uniqueness check decides.
     pub fn listMapCanReuse(self: *Builder, args: []const LocalId, input_list: TypeId, output_list: TypeId, result_ty: TypeId) Allocator.Error!LocalId {
         if (args.len != 1) invariant("list_map_can_reuse takes one runtime operand, the list");
         const target = try self.localOf(result_ty, .frame);
-        const decision = try self.listMapInterchangeable(input_list, output_list);
-        if (!decision.widths.get(.u32) and !decision.widths.get(.u64)) {
-            try self.emitLinear(.{ .assign_literal = .{ .target = target, .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u8 } }, .next = undefined } });
-            return target;
-        }
+        const extra: LIR.LowLevelExtra, const operands = switch (try self.listMapReuse(input_list, output_list)) {
+            .never => {
+                try self.emitLinear(.{ .assign_literal = .{ .target = target, .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u8 } }, .next = undefined } });
+                return target;
+            },
+            .layouts => |layouts| .{
+                .{ .interchangeable = layouts.widths, .map_output_elem = .some(layouts.output_elem) },
+                try self.store.addLocalSpan(args),
+            },
+            .descriptors => |elems| .{
+                .{ .dyn_elem_desc = true },
+                try self.store.addLocalSpan(&.{ args[0], try self.descOf(elems.output_elem), try self.descOf(elems.input_elem) }),
+            },
+        };
         try self.emitLinear(.{ .assign_low_level = .{
             .target = target,
             .op = .list_map_can_reuse,
             .rc_effect = try self.store.addRcEffect(LIR.LowLevel.list_map_can_reuse.rcEffect()),
-            .extra = try self.store.addStmtRow(LIR.LowLevelExtra, .{
-                .interchangeable = decision.widths,
-                .map_output_elem = .some(decision.output_elem.?),
-            }),
-            .args = try self.store.addLocalSpan(args),
+            .extra = try self.store.addStmtRow(LIR.LowLevelExtra, extra),
+            .args = operands,
             .next = undefined,
         } });
         return target;

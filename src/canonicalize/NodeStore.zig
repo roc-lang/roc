@@ -465,7 +465,7 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "local_reference_before_definition", .tag = .diag_local_reference_before_definition, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "erroneous_value_use", .tag = .diag_erroneous_value_use, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "qualified_ident_does_not_exist", .tag = .diag_qualified_ident_does_not_exist, .payload = "diag_single_ident", .names = &.{"ident"} },
-    .{ .cir = "unused_variable", .tag = .diag_unused_variable, .payload = "diag_single_ident", .names = &.{"ident"} },
+    .{ .cir = "unused_variable", .tag = .diag_unused_variable, .payload = "diag_two_idents", .names = &.{ "ident", "binder" } },
     .{ .cir = "used_underscore_variable", .tag = .diag_used_underscore_variable, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "exposed_but_not_implemented", .tag = .diagnostic_exposed_but_not_implemented, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "mutually_recursive_local_definitions", .tag = .diag_mutually_recursive_local_definitions, .payload = "diag_two_idents", .names = &.{ "ident1", "ident2" } },
@@ -3253,6 +3253,23 @@ pub fn replaceStatementWithRuntimeError(
     evaluated: CIR.Expr.Span,
 ) Allocator.Error!void {
     try store.replaceSourceNodeWithRuntimeError(@fromBackingInt(@backingInt(stmt_idx)), diagnostic_idx, evaluated);
+}
+
+/// Replaces the declaration of a capture slot the checker rejected
+/// (design.md "Expect Failure Diagrams") with the expression statement
+/// `expr_idx`. The declaration is synthesized, so no source node is kept.
+pub fn replaceExpectSlotDeclWithExprStatement(
+    store: *NodeStore,
+    stmt_idx: CIR.Statement.Idx,
+    expr_idx: CIR.Expr.Idx,
+) void {
+    const node_idx: Node.Idx = @fromBackingInt(@backingInt(stmt_idx));
+    std.debug.assert(store.nodes.get(node_idx).tag == .statement_var);
+    var node = Node.init(.statement_expr);
+    node.setPayload(.{ .statement_single_expr = .{
+        .expr = @backingInt(expr_idx),
+    } });
+    store.nodes.set(node_idx, node);
 }
 
 /// Replace a rejected literal leaf while retaining the surrounding definition
