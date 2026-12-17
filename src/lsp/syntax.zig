@@ -1153,11 +1153,12 @@ pub const SyntaxChecker = struct {
             }
         }
 
-        // Format the type as a string
+        // Format the type, moving a `where` clause too long for one line onto
+        // lines of its own
         var type_writer = try hover_type_env.initTypeWriter();
         defer type_writer.deinit();
 
-        try type_writer.write(hover_type_var, .one_line);
+        try type_writer.write(hover_type_var, .wrap);
         const type_str = type_writer.get();
 
         // Extract documentation for the definition/pattern at this location.
