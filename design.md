@@ -6284,7 +6284,14 @@ reached through that child when the child's own generalization visits it at
 its lowered rank. Otherwise a younger variable beneath an older value's row,
 such as the tail of a top-level value's tag row widened by a generalized
 function's use, would be quantified by that function while the value still
-shares it. Pinned by `src/check/test/issue_13011_test.zig`, the rank tests
+shares it. A node created at generalized rank lowers nothing: it is part of a
+scheme, which a pattern meets directly when it destructures a value alias
+(`{ c, .. } = rec`), and a child at an ordinary rank is a variable the scheme
+shares with every use of it, such as a weak constant's numeral. Generalized
+rank is not an outer rank, so making that child generalized would quantify a
+variable no generalization chose, and the numeral would no longer default
+with the constant. Pinned by `src/compile/test/issue_13760_test.zig`. The
+younger-child rule is pinned by `src/check/test/issue_13011_test.zig`, the rank tests
 in `src/check/test/unify_test.zig`, and `test/cli/Issue13011StoreWrites.roc`.
 
 ### Type Store Pools
