@@ -9,7 +9,13 @@ const roc_target = @import("roc_target");
 const compile_build = @import("../compile_build.zig");
 const BuildEnv = compile_build.BuildEnv;
 
-fn undeclaredTypeReports(source: []const u8) !usize {
+/// Every error the setup of a checked build can return.
+const BuildError = std.Io.Dir.WriteFileError ||
+    std.Io.Dir.RealPathFileAllocError ||
+    compile_build.InitError ||
+    std.mem.Allocator.Error;
+
+fn undeclaredTypeReports(source: []const u8) BuildError!usize {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp_dir = std.testing.tmpDir(.{});

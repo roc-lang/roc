@@ -11,7 +11,13 @@ const BuildEnv = compile_build.BuildEnv;
 
 const ReportCounts = struct { infinite: usize, not_in_scope: usize };
 
-fn checkWithBoxy(source: []const u8) !ReportCounts {
+/// Every error the setup of a checked build can return.
+const BuildError = std.Io.Dir.WriteFileError ||
+    std.Io.Dir.RealPathFileAllocError ||
+    compile_build.InitError ||
+    std.mem.Allocator.Error;
+
+fn checkWithBoxy(source: []const u8) BuildError!ReportCounts {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp_dir = std.testing.tmpDir(.{});
