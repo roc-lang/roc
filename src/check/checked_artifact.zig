@@ -24192,7 +24192,7 @@ fn publishLiteralArgumentRoots(
             }
             site_start = root.omission_end;
         }
-        const omission_defaults = try allocator.alloc(OmissionDefault, module_env.record_omitted_defaults.len());
+        const omission_defaults = try allocator.alloc(OmissionDefault, module_env.record_omitted_defaults.items().len);
         errdefer allocator.free(omission_defaults);
         for (module_env.record_omitted_defaults.items(), omission_defaults) |omitted, *out| {
             const origin = try names.internModuleIdentity(module_env.moduleIdentityHash(omitted.origin_module));
