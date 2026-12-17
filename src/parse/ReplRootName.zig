@@ -14,6 +14,7 @@ len: usize,
 const base_name = "main";
 const max_suffix_digits = 20;
 
+/// The name, as it is written in source.
 pub fn slice(self: *const Self) []const u8 {
     return self.buf[0..self.len];
 }
