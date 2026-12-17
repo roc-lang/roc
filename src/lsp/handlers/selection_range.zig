@@ -335,6 +335,9 @@ fn collectContainingRegionsFromExpr(
         .tuple_access => |ta| {
             try collectContainingRegionsFromExpr(allocator, ast, ta.expr, target_offset, regions);
         },
+        .incomplete_access => |access| {
+            try collectContainingRegionsFromExpr(allocator, ast, access.expr, target_offset, regions);
+        },
         .record => |r| {
             const fields = ast.store.recordFieldSlice(r.fields);
             for (fields) |field_idx| {
