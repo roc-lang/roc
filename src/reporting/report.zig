@@ -256,7 +256,12 @@ pub const Report = struct {
     /// a definition the file lacks). Renderers name it in place of a position.
     /// Owned by `owned_strings`.
     file: ?[]const u8,
+    /// The 1-based position in `file` the report is about, for a report that
+    /// shows the source there itself instead of through a source region.
+    file_position: ?FilePosition = null,
     allocator: Allocator,
+
+    pub const FilePosition = struct { line: u32, column: u32 };
 
     pub fn init(allocator: Allocator, title: []const u8, headline: []const u8, severity: Severity, cause: Cause) Allocator.Error!Report {
         assertValidTitleAndDescription(title, headline);
@@ -310,6 +315,13 @@ pub const Report = struct {
     /// source region already names its file there, so it never has one.
     pub fn setFile(self: *Report, path: []const u8) Allocator.Error!void {
         self.file = try self.addOwnedString(path);
+    }
+
+    /// Mark the report as being about one position in `path`, whose source
+    /// the report's own content shows.
+    pub fn setFilePosition(self: *Report, path: []const u8, position: FilePosition) Allocator.Error!void {
+        try self.setFile(path);
+        self.file_position = position;
     }
 
     /// Render the report to the specified writer and target format.
