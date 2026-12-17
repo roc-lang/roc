@@ -18412,10 +18412,12 @@ Other solved-graph mutations:
   is never unified with either row's structure. A nominal application keeps
   its backing closed, yet publication opens the backing of every application
   it publishes, so the walk also opens the backing of each application it
-  reaches whose declaration puts labels in front of a type variable
-  (`validateSettledNominalBackings`): `T([B(U8)])` with
-  `T(r) := [A([B, ..r])]` builds `[B, ..[B(U8)]]`, a conflicting tag, and the
-  application becomes `err`. Alias declarations, which no
+  reaches whose declaration ends a row at a type variable, unless every
+  argument is a variable or a row of that row's kind holding none of its
+  labels (`validateSettledNominalBackings`): `T([B(U8)])` with
+  `T(r) := [A([B, ..r])]` builds `[B, ..[B(U8)]]`, a conflicting tag, and
+  `T({ a : U8 })` builds a tag row ending in a record, invalid content; either
+  way the application becomes `err`. Alias declarations, which no
   value reaches, apply the same rule in `validateAliasRows`.
 - `omitRowLabels` (`setVarContent`)—policy: Row Union Normalization
   (above). Rewrites the row part holding an outer copy of a repeated label to
