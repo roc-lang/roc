@@ -59,7 +59,6 @@ pub fn queryFailureName(err: SyntaxQueryError) Allocator.Error![]const u8 {
         error.AntivirusInterference,
         error.BadPathName,
         error.Canceled,
-        error.CorruptArtifact,
         error.DeviceBusy,
         error.FileBusy,
         error.FileNotFound,

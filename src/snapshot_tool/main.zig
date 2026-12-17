@@ -114,7 +114,6 @@ const SnapshotError =
     std.Io.File.Writer.Error ||
     error{
         BuiltinModuleLeakedInSnapshots,
-        BufferTooSmall,
         CacheRoundTripValidationFailed,
         ErrFinalizingHTMLWriter,
         MissingBuiltinModule,
@@ -4496,14 +4495,12 @@ fn isTypeCheckError(err: SnapshotError) bool {
         error.BadSectionHeader,
         error.BitcodeParseError,
         error.BrokenPipe,
-        error.BufferTooSmall,
         error.BuiltinLowLevelAnnotationMustBeFunction,
         error.BuiltinModuleLeakedInSnapshots,
         error.CacheRoundTripValidationFailed,
         error.Canceled,
         error.CompilationFailed,
         error.ConnectionResetByPeer,
-        error.CorruptArtifact,
         error.Crash,
         error.CreateFileMappingFailed,
         error.CurrentDirUnlinked,

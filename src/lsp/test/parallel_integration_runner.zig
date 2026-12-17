@@ -127,7 +127,6 @@ fn runSingleTest(io: std.Io, allocator: Allocator, spec: integration.Spec, _: u6
         error.Canceled,
         error.ConcurrencyUnavailable,
         error.ConnectionResetByPeer,
-        error.CorruptArtifact,
         error.DeviceBusy,
         error.DiskQuota,
         error.DuplicateField,
