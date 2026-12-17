@@ -1,18 +1,17 @@
-//! Regression test for issue #13688.
+//! A platform's read of an unannotated required value whose body reads a
+//! polymorphic constant at a type naming a variable from another app binding.
 
 const std = @import("std");
 const base = @import("base");
 const harness = @import("lower_to_lir_harness.zig");
 
 test "issue 13688: unannotated required value calling a function from a polymorphic record constant lowers" {
-    // Repro for https://github.com/roc-lang/roc/issues/13688.
     // `init!` is unannotated and returns `[]`, so `Model` is bound only through
-    // the platform's `for init!` clause. The unannotated required value `view`
-    // calls a function it reads out of the polymorphic top-level record
-    // constant `lens`. The app must lower to LIR under both specialization
-    // strategies; Boxy lowering instead panics because an edge from
-    // `render_for_host!` supplies no literal arguments for its callee's
-    // literal requirement.
+    // the platform's `for init!` clause and `view`'s type still names the list's
+    // element variable. The unannotated required value `view` calls a function
+    // it reads out of the polymorphic top-level record constant `lens`, so
+    // `view`'s entry wrapper has a literal requirement for `lens`'s instance,
+    // which the platform's read of `view` supplies.
     const gpa = std.testing.allocator;
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
