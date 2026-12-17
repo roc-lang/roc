@@ -77,11 +77,16 @@ pub fn siteCodeKeysForOpt(opt: OptLevel) bool {
 }
 
 /// Whether list operations reuse a unique input list's allocation at `opt`
-/// (`TargetConfig.list_in_place_map`).
-pub fn listInPlaceMapForOpt(opt: OptLevel) bool {
-    return switch (opt) {
-        .size, .speed => true,
-        .dev, .interpreter => false,
+/// (`TargetConfig.list_in_place_map`). Under `.boxy` every call shares one
+/// body, so the in-place loop is compiled once; under `.lss` each item type
+/// gets its own copy, which only optimized builds pay for.
+pub fn listInPlaceMapForOpt(opt: OptLevel, specialization_strategy: base.SpecializationStrategy) bool {
+    return switch (specialization_strategy) {
+        .boxy => true,
+        .lss => switch (opt) {
+            .size, .speed => true,
+            .dev, .interpreter => false,
+        },
     };
 }
 
@@ -196,7 +201,7 @@ pub fn checkedRuntimeLoweringConfig(
                 .test_plan => .run,
                 .platform_entrypoints, .linked_output => inlineExpectModeForOpt(opt),
             },
-            .list_in_place_map = listInPlaceMapForOpt(opt),
+            .list_in_place_map = listInPlaceMapForOpt(opt, specialization_strategy),
             .zero_dict_seed = zeroDictSeedForOpt(opt),
             .site_code_keys = siteCodeKeysForOpt(opt),
             .owned_proc_signatures = opt == .dev,
