@@ -109,18 +109,8 @@ const Pass = struct {
         };
     }
 
-    /// A read of a compile-time value whose evaluation can fail: the
-    /// compile-time value guards turn it into a crash when it did, so it is a
-    /// failure, not a pure definition.
     fn readCanFail(self: *const Pass, stmt: LIR.CFStmt) bool {
-        const guarded = self.guarded_reads orelse return false;
-        return switch (stmt) {
-            .assign_literal => |assign| switch (assign.value) {
-                .static_data => |read| guarded.isSet(@backingInt(read.id)),
-                .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .str_literal, .bytes_literal, .proc_ref => false,
-            },
-            .init_uninitialized, .assign_ref, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => false,
-        };
+        return readCanFailIn(self.guarded_reads, stmt);
     }
 
     fn deinit(self: *Pass) void {
@@ -367,10 +357,25 @@ const DefCollector = struct {
     }
 };
 
+/// A read of a compile-time value whose evaluation can fail: the
+/// compile-time value guards turn it into a crash when it did, so it is a
+/// failure, not a pure definition. `guarded_reads` holds the static data slots
+/// whose reads can fail.
+pub fn readCanFailIn(guarded_reads: ?*const std.DynamicBitSetUnmanaged, stmt: LIR.CFStmt) bool {
+    const guarded = guarded_reads orelse return false;
+    return switch (stmt) {
+        .assign_literal => |assign| switch (assign.value) {
+            .static_data => |read| guarded.isSet(@backingInt(read.id)),
+            .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .str_literal, .bytes_literal, .proc_ref => false,
+        },
+        .init_uninitialized, .assign_ref, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => false,
+    };
+}
+
 /// The successor of a statement that only computes its target from its
 /// operands, with no effect, failure, or divergence; null for any other
 /// statement.
-fn pureNext(stmt: LIR.CFStmt) ?CFStmtId {
+pub fn pureNext(stmt: LIR.CFStmt) ?CFStmtId {
     return switch (stmt) {
         .assign_ref => |assign| assign.next,
         .assign_literal => |assign| assign.next,

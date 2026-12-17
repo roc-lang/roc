@@ -51,6 +51,20 @@ const recursive_source =
     \\        3 => x.plus_wrap(4).bitwise_xor(x.shr_wrap(4))
     \\        4 => x.plus_wrap(5).bitwise_xor(x.shr_wrap(5))
     \\        5 => x.plus_wrap(6).bitwise_xor(x.shr_wrap(6))
+    \\        6 => x.plus_wrap(7).bitwise_xor(x.shr_wrap(7))
+    \\        7 => x.plus_wrap(8).bitwise_xor(x.shr_wrap(1))
+    \\        8 => x.plus_wrap(9).bitwise_xor(x.shr_wrap(2))
+    \\        9 => x.plus_wrap(10).bitwise_xor(x.shr_wrap(3))
+    \\        10 => x.plus_wrap(11).bitwise_xor(x.shr_wrap(4))
+    \\        11 => x.plus_wrap(12).bitwise_xor(x.shr_wrap(5))
+    \\        12 => x.plus_wrap(13).bitwise_xor(x.shr_wrap(6))
+    \\        13 => x.plus_wrap(14).bitwise_xor(x.shr_wrap(7))
+    \\        14 => x.plus_wrap(15).bitwise_xor(x.shr_wrap(1))
+    \\        15 => x.plus_wrap(16).bitwise_xor(x.shr_wrap(2))
+    \\        16 => x.plus_wrap(17).bitwise_xor(x.shr_wrap(3))
+    \\        17 => x.plus_wrap(18).bitwise_xor(x.shr_wrap(4))
+    \\        18 => x.plus_wrap(19).bitwise_xor(x.shr_wrap(5))
+    \\        19 => x.plus_wrap(20).bitwise_xor(x.shr_wrap(6))
     \\        _ => x
     \\    }
     \\}
@@ -163,5 +177,34 @@ test "issue 13702: a helper that lends the record to one reading the list keeps 
         , "(x |> pad |> pad |> pad |> pad |> pad) + count(s) + 0"),
         .{ .inline_mode = .wrappers },
         expectListSetListRetained,
+    );
+}
+
+/// A record a call returns has no shape SpecConstr can see at the helper's
+/// call, so the helper receives it whole and reads only its `tick`.
+const returned_record_source =
+    \\pad = |x| x + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0
+    \\
+    \\make = |n| { bytes: List.repeat(n.to_u8_wrap(), 98304), tick: (n |> pad |> pad |> pad |> pad |> pad) + 0 }
+    \\
+    \\advance = |s| {
+    \\    x = s.tick + 1
+    \\    (x |> pad |> pad |> pad |> pad |> pad) + 0
+    \\}
+    \\
+    \\main! = |args| {
+    \\    s = make(args.len())
+    \\    bytes = s.bytes.set(1, 3)?
+    \\    tick = advance(s)
+    \\    echo!("${bytes.get(1)?.to_str()}/${tick.to_str()}")
+    \\    Ok({})
+    \\}
+;
+
+test "issue 13702: a helper receiving a returned record whole and reading only tick does not retain the list" {
+    try harness.expectLirInspectionWithOptions(
+        returned_record_source,
+        .{ .inline_mode = .wrappers },
+        expectListSetListNotRetained,
     );
 }

@@ -1066,6 +1066,10 @@ const ValueInfo = struct {
     lenders: []const ValueId,
     /// True for borrowed proc parameters: live for the whole call by ABI.
     always_live: bool,
+    /// For a borrowed parameter, the slots its callers may have taken before
+    /// the call (`SigTable.unobservedSlots`). The claims on them are the
+    /// caller's to settle, not this body's.
+    lent: ClaimSet = .{},
     /// An immortal value (design.md "Borrows Beyond One Lender"): an image
     /// literal, an aggregate holding no refcounted operand, or a borrowed
     /// call result with no lender. It is always live, and the units left on
@@ -3156,6 +3160,7 @@ const Certifier = struct {
                 }
             }
             ownership_entries_certified += 1;
+            if (units == 0 and claims.eql(self.values.items[value_index].lent)) continue;
             if (!claims.isEmpty()) {
                 // A dismantled value's own unit must still be in hand, and
                 // every refcounted field's stored unit must have been spent
@@ -5561,6 +5566,7 @@ const Certifier = struct {
                                 return self.fail("unobserved slots named for parameter {d} exceed its ownership slots", .{index});
                             }
                             try state.setClaims(value, lent);
+                            self.values.items[value].lent = lent;
                         }
                     },
                 }

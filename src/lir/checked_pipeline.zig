@@ -33,6 +33,7 @@ const TagReachability = @import("tag_reachability.zig");
 const ScopedGvn = @import("scoped_gvn.zig");
 const SinkPure = @import("sink_pure.zig");
 const ReachableProcs = @import("reachable_procs.zig");
+const PruneProcParams = @import("prune_proc_params.zig");
 const DebugPrint = @import("debug_print.zig");
 const PassDump = @import("pass_dump.zig");
 const LIR = core.LIR;
@@ -943,6 +944,8 @@ pub const PassStep = enum {
     tag_reachability,
     /// Dropping procedures and data nothing references, before ARC.
     reachable_procs_before_arc,
+    /// Removing procedure parameters nothing reads, with their arguments.
+    prune_proc_params,
     /// Pre-ARC scoped GVN, beta-reduction, switch folding, and dead-code cleanup.
     scoped_gvn,
     /// Sinking `PureTotal` chains into single switch arms before ARC.
@@ -2416,24 +2419,29 @@ fn finishLoweredOutput(
         PassDump.program(&lowered.lir_result, "after_tag_reachability");
     }
     var reachable_scope = PassStepScope.begin(target.timing, .reachable_procs_before_arc);
-    if (frozen.*) |*data| {
-        try ReachableProcs.runWithFrozen(&lowered.lir_result, data);
-    } else {
-        try ReachableProcs.run(&lowered.lir_result);
-    }
+    var entered = try ReachableProcs.runReportingEntered(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
+    defer entered.deinit(allocator);
     reachable_scope.end();
+    // Compaction renumbered the static data slots, so the slots whose reads
+    // can fail are gathered again.
+    var compact_guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
+    defer if (compact_guarded_reads) |*set| set.deinit(allocator);
+    const compact_guarded: ?*const std.DynamicBitSetUnmanaged = if (compact_guarded_reads) |*set| set else null;
+    // Every mode: an argument the callee never reads is still a use of its
+    // value at the call, which keeps it shared past any consuming use before
+    // the call (design.md "Unread Procedure-Parameter Pruning").
+    var prune_params_scope = PassStepScope.begin(target.timing, .prune_proc_params);
+    try PruneProcParams.run(allocator, &lowered.lir_result.store, &entered, compact_guarded);
+    prune_params_scope.end();
+    PassDump.program(&lowered.lir_result, "after_prune_proc_params");
     if (target.scoped_gvn) {
         var scoped_gvn_scope = PassStepScope.begin(target.timing, .scoped_gvn);
-        var guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
-        defer if (guarded_reads) |*set| set.deinit(allocator);
-        _ = try ScopedGvn.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, if (guarded_reads) |*set| set else null);
+        _ = try ScopedGvn.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, compact_guarded);
         scoped_gvn_scope.end();
     }
     if (target.sink_pure) {
         var sink_pure_scope = PassStepScope.begin(target.timing, .sink_pure);
-        var guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
-        defer if (guarded_reads) |*set| set.deinit(allocator);
-        _ = try SinkPure.run(allocator, &lowered.lir_result.store, if (guarded_reads) |*set| set else null);
+        _ = try SinkPure.run(allocator, &lowered.lir_result.store, compact_guarded);
         sink_pure_scope.end();
     }
     // Every erased call names the allocation root its closure's unit belongs

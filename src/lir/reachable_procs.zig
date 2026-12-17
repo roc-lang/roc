@@ -31,6 +31,29 @@ pub fn runWithFrozen(result: *LirProgram.Result, frozen: *LirProgram.FrozenStati
     try compactProgram(result, frozen);
 }
 
+/// Compact the program as `runWithFrozen` does (as `run` does when
+/// `frozen` is null), and report, in the compact id space, every procedure
+/// something other than a direct call enters: a root, an exported or
+/// compile-time procedure, a static initializer, and every procedure whose
+/// address a statement, plan, or data value takes. Every other retained
+/// procedure is entered only by `assign_call` statements of retained bodies.
+pub fn runReportingEntered(
+    allocator: Allocator,
+    result: *LirProgram.Result,
+    frozen: ?*LirProgram.FrozenStaticData,
+) Allocator.Error!std.bit_set.DynamicBitSetUnmanaged {
+    var pass = try Pass.init(result, frozen);
+    defer pass.deinit();
+    try pass.run();
+    var entered = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, result.store.procSpecCount());
+    for (pass.entered, 0..) |is_entered, old_index| {
+        if (!is_entered) continue;
+        const new = pass.old_to_new.get(old_index) orelse reachableProcInvariant("an entered procedure was not retained");
+        entered.set(@backingInt(new));
+    }
+    return entered;
+}
+
 fn compactProgram(result: *LirProgram.Result, frozen: ?*LirProgram.FrozenStaticData) Allocator.Error!void {
     var pass = try Pass.init(result, frozen);
     defer pass.deinit();
@@ -70,6 +93,8 @@ const Pass = struct {
     store: *LirStore,
     allocator: Allocator,
     reachable: []bool,
+    /// The procedures something other than a direct call reaches.
+    entered: []bool,
     old_to_new: collections.OptionalIndexColumn(LIR.LirProcSpecId),
     reachable_stmts: std.bit_set.DynamicBitSetUnmanaged,
     /// The compact id of each reachable statement; absent for the rest.
@@ -122,6 +147,10 @@ const Pass = struct {
         errdefer allocator.free(reachable);
         @memset(reachable, false);
 
+        const entered = try allocator.alloc(bool, proc_count);
+        errdefer allocator.free(entered);
+        @memset(entered, false);
+
         var old_to_new = try collections.OptionalIndexColumn(LIR.LirProcSpecId).initFilled(allocator, proc_count);
         errdefer old_to_new.deinit(allocator);
 
@@ -172,6 +201,7 @@ const Pass = struct {
             .store = &result.store,
             .allocator = allocator,
             .reachable = reachable,
+            .entered = entered,
             .old_to_new = old_to_new,
             .reachable_stmts = reachable_stmts,
             .old_stmt_to_new = old_stmt_to_new,
@@ -204,6 +234,7 @@ const Pass = struct {
         self.old_stmt_to_new.deinit(self.allocator);
         self.reachable_stmts.deinit(self.allocator);
         self.old_to_new.deinit(self.allocator);
+        self.allocator.free(self.entered);
         self.allocator.free(self.reachable);
     }
 
@@ -258,6 +289,14 @@ const Pass = struct {
     fn markProc(self: *Pass, proc: LIR.LirProcSpecId) Allocator.Error!void {
         const index = @backingInt(proc);
         if (index >= self.reachable.len) reachableProcInvariant("proc reference exceeds proc_specs len");
+        self.entered[index] = true;
+        try self.markCalled(proc);
+    }
+
+    /// Mark a procedure a direct call reaches.
+    fn markCalled(self: *Pass, proc: LIR.LirProcSpecId) Allocator.Error!void {
+        const index = @backingInt(proc);
+        if (index >= self.reachable.len) reachableProcInvariant("proc reference exceeds proc_specs len");
         if (self.reachable[index]) return;
         self.reachable[index] = true;
         try self.proc_queue.append(self.allocator, proc);
@@ -286,8 +325,12 @@ const Pass = struct {
             self.visited_stmts.set(stmt_index);
             self.reachable_stmts.set(stmt_index);
 
-            const refs = stmtRefs(self.store, self.store.getCFStmt(stmt_id));
-            for (refs.procs) |callee| if (callee) |id| try self.markProc(id);
+            const stmt = self.store.getCFStmt(stmt_id);
+            const refs = stmtRefs(self.store, stmt);
+            for (refs.procs) |callee| {
+                const id = callee orelse continue;
+                if (stmt == .assign_call) try self.markCalled(id) else try self.markProc(id);
+            }
             if (refs.static_data) |id| try self.markStaticData(id);
             try BodyClone.appendSuccessors(self.store, &self.stmt_stack, stmt_id, self.allocator);
         }
