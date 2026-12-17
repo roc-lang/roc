@@ -1156,7 +1156,7 @@ fn runReplExpression(
     };
     defer allocator.free(definitions);
 
-    const root_name = eval.Inspected.ReplRootName.fresh(&.{ definitions, input });
+    const root_name = parse.ReplRootName.fresh(&.{ definitions, input });
     const source = std.fmt.allocPrint(allocator, "{s}{s} = || Str.inspect(({s}))\n", .{ definitions, root_name.slice(), input }) catch |err| {
         try writeReplStaticError(response_buffer, @errorName(err), .runtime);
         return;

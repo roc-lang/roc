@@ -887,7 +887,7 @@ pub fn inspectExpressionType(
     const definitions = try self.definitionsSource();
     defer self.allocator.free(definitions);
 
-    const root_name = eval.Inspected.ReplRootName.fresh(&.{ definitions, expr });
+    const root_name = parse.ReplRootName.fresh(&.{ definitions, expr });
     const source = try std.fmt.allocPrint(
         self.allocator,
         "{s}\n{s} = || {{\n{s}\n}}\n",
@@ -1416,7 +1416,7 @@ fn evaluateExpression(self: *ReplSession, expr: []const u8, report_config: repor
     // Checking preserves the REPL semantics of this zero-argument expression
     // root, while checked publication selects its body for compile-time
     // evaluation and archives the resulting Str directly in ConstStore.
-    const root_name = eval.Inspected.ReplRootName.fresh(&.{ definitions, expr });
+    const root_name = parse.ReplRootName.fresh(&.{ definitions, expr });
     const source = try std.fmt.allocPrint(self.allocator, "{s}\n{s} = || Str.inspect((\n{s}\n))\n", .{ definitions, root_name.slice(), expr });
     defer self.allocator.free(source);
     return self.evaluateRootSource(source, root_name.slice(), report_config);
@@ -1428,7 +1428,7 @@ fn evaluateStatement(self: *ReplSession, statement: []const u8, report_config: r
     const definitions = try self.definitionsSource();
     defer self.allocator.free(definitions);
 
-    const root_name = eval.Inspected.ReplRootName.fresh(&.{ definitions, statement });
+    const root_name = parse.ReplRootName.fresh(&.{ definitions, statement });
     const source = try std.fmt.allocPrint(self.allocator, "{s}\n{s} = || {{\n{s}\nStr.inspect({{}})\n}}\n", .{ definitions, root_name.slice(), statement });
     defer self.allocator.free(source);
     return self.evaluateRootSource(source, root_name.slice(), report_config);
@@ -2855,7 +2855,7 @@ test "Repl - a definition named main can be evaluated and used" {
 }
 
 test "Repl - the synthesized root name avoids every word of the session" {
-    const ReplRootName = eval.Inspected.ReplRootName;
+    const ReplRootName = parse.ReplRootName;
     try testing.expectEqualStrings("main", ReplRootName.fresh(&.{ "domain = 1\n", "remaining + mains" }).slice());
     try testing.expectEqualStrings("main_1", ReplRootName.fresh(&.{"main = 1\n"}).slice());
     try testing.expectEqualStrings("main_1", ReplRootName.fresh(&.{ "x = 1\n", "\"${main}\"" }).slice());

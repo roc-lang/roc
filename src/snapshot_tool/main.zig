@@ -4893,8 +4893,8 @@ fn snapshotReplExpressionStep(
     // The input becomes a top-level value, and a second definition inspects
     // it. Neither name occurs in the session's definitions or the input, so
     // neither can shadow a user definition or be referred to by the input.
-    const value_name = eval_mod.Inspected.ReplRootName.fresh(&.{ definitions, input });
-    const root_name = eval_mod.Inspected.ReplRootName.fresh(&.{ definitions, input, value_name.slice() });
+    const value_name = parse.ReplRootName.fresh(&.{ definitions, input });
+    const root_name = parse.ReplRootName.fresh(&.{ definitions, input, value_name.slice() });
     const value_open, const value_close = if (statement_body) .{ "{\n    ", "\n}" } else .{ "", "" };
     const source = try std.fmt.allocPrint(
         allocator,
