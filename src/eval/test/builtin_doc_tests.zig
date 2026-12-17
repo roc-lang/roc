@@ -584,7 +584,12 @@ fn runExpects(allocator: Allocator, source: []const u8) BuiltinDocTestError!?[]u
         const failure: []const u8 = switch (result.outcome) {
             .passed => |passed| if (passed) continue else "evaluated to False",
             .crashed => |crash| crash,
-            .expect_err => |failure| failure.message,
+            // A diagrammed expect that is false reports its captures at the
+            // statement's own region; a `?` reports strictly inside it.
+            .expect_err => |failure| if (failure.region_start == region.start.offset and failure.region_end == region.end.offset)
+                "evaluated to False"
+            else
+                failure.message,
             .checked_error => "reached code that failed type checking",
         };
         if (message.items.len != 0) try message.appendSlice(allocator, "; ");

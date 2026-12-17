@@ -66,7 +66,7 @@ NO CHANGE
 # CANONICALIZE
 ~~~clojure
 (e-call
-	(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "20288") (target-def "20288"))
+	(e-lookup-associated-resolved (source "Bool.not") (builtin))
 	(e-tag (name "C")
 		(args
 			(e-num (value "2")))))
