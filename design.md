@@ -7516,12 +7516,13 @@ A use of a name a destructuring scheme alias binds (`(f, _) = Hooks.pair`,
 `{ twice } = rec`) instantiates the declaration's lookup at that use: the
 evidence pass records the quantified variables of the name's scheme beside
 the use's site substitution (`StaticDispatchPlanTable.destructured_uses`),
-and the use's edge (`LiteralEdge.use` at the use) instantiates the lookup's
-callee at the lookup's substitution with those variables at the use's
-types. The lookup itself is no edge. Boxy lowers the declaration at each use
-and reads the lookup's literal arguments from the use's edge
-(`Builder.destructured_use`); Monotype reads the instance its closed type
-names. A variable of the declaration the name does not mention, and any
+none for a name whose type has no variable (`s` in `(s, _) = pair`), whose
+use instantiates the lookup all the same; and the use's edge
+(`LiteralEdge.use` at the use) instantiates the lookup's callee at the
+lookup's substitution with those variables at the use's types. The lookup
+itself is no edge. Boxy lowers the declaration at each use and reads the
+lookup's literal arguments from the use's edge (`Builder.destructured_use`);
+Monotype reads the instance its closed type names. A variable of the declaration the name does not mention, and any
 variable no scheme around an edge quantifies and that is not decided, is
 fixed by no use: the instance at such a type is a sealed root, as a literal
 there is converted at the sealed type, so every read names an instance.
