@@ -61,7 +61,15 @@ const imports = symbols.runtime_set ++ .{
 const c_imports = symbols.c_memory_set ++ symbols.c_math_set;
 // ELF's GOT anchor is supplied by the linker, not by a platform host.
 // The freestanding shim has no TLS startup and must not import a TLS resolver.
-const linux_imports = c_imports ++ .{"_GLOBAL_OFFSET_TABLE_"};
+// The DWARF unwinders a host may link, referenced weakly: a run image's
+// call frame information is registered with whichever the host has
+// (`backend.dev.FrameRegistration`), and none is required.
+const linux_unwinder_imports = [_][]const u8{
+    "__register_frame",                   "__deregister_frame",
+    "__unw_add_dynamic_eh_frame_section", "__unw_remove_dynamic_eh_frame_section",
+    "__unw_add_dynamic_fde",              "__unw_remove_dynamic_fde",
+};
+const linux_imports = c_imports ++ .{"_GLOBAL_OFFSET_TABLE_"} ++ linux_unwinder_imports;
 const darwin_imports = [_][]const u8{
     // libSystem's IO, mapping, synchronization, TLS and stack-protector ABI.
     "bzero",                 "_NSGetExecutablePath", "__bzero",                "__error",               "__stack_chk_fail",
@@ -72,6 +80,8 @@ const darwin_imports = [_][]const u8{
     "sys_icache_invalidate",
     // The support image's system library calls are resolved by name.
     "dlsym",
+    // libunwind's registration of a run image's call frame information.
+                   "__register_frame",       "__deregister_frame",
 };
 const windows_imports = c_imports ++ .{
     // Kernel32/ntdll APIs used by the mapping and minimal std.Io implementations.

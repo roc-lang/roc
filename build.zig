@@ -1263,17 +1263,6 @@ fn createInstallModule(b: *std.Build, roc_modules: modules.RocModules) *std.Buil
     });
 }
 
-/// The CLI's cached test-outcome file codec (`src/cli/test_outcome_file.zig`)
-/// as a standalone module so fuzzers can exercise `parse` without pulling the CLI.
-fn createTestOutcomeFileModule(b: *std.Build, roc_modules: modules.RocModules) *std.Build.Module {
-    return b.createModule(.{
-        .root_source_file = b.path("src/cli/test_outcome_file.zig"),
-        .imports = &.{
-            .{ .name = "base", .module = roc_modules.base },
-        },
-    });
-}
-
 /// Link into `exe` the table of Boxy unit entries it carries: the table a
 /// Debug host tool builds when `embed` is set, an empty table otherwise. The
 /// table is an object of its own; `exe`'s compilation waits for it, so
@@ -1461,6 +1450,50 @@ fn muslStaticPieStartup(b: *std.Build, target: ResolvedTarget) std.Build.LazyPat
     return obj.getEmittedBin();
 }
 
+/// LLVM's libunwind as a static library, built from the sources the pinned
+/// Zig toolchain ships, one per target. The fx test platform links it on
+/// musl targets for a DWARF unwinder that, like the ones real hosts link,
+/// finds the executable's call frame information through `PT_GNU_EH_FRAME`
+/// and accepts the call frame information of code loaded at run time.
+fn llvmLibunwind(b: *std.Build, target: ResolvedTarget) std.Build.LazyPath {
+    const S = struct {
+        var built: std.StringHashMapUnmanaged(std.Build.LazyPath) = .empty;
+    };
+    const key = target.result.zigTriple(b.allocator) catch @panic("OOM");
+    if (S.built.get(key)) |path| return path;
+    const lib = b.addLibrary(.{
+        .name = b.fmt("unwind_{s}", .{@tagName(target.result.cpu.arch)}),
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = .ReleaseSmall,
+            .pic = true,
+            .link_libc = true,
+            .stack_protector = false,
+        }),
+    });
+    lib.root_module.addIncludePath(std.Build.LazyPath.zig_lib.path(b, "libunwind/include"));
+    const common = [_][]const u8{ "-D_LIBUNWIND_IS_NATIVE_ONLY", "-D_LIBUNWIND_HIDE_SYMBOLS", "-funwind-tables", "-fno-exceptions", "-Wno-bitwise-conditional-parentheses" };
+    lib.root_module.addCSourceFiles(.{
+        .root = std.Build.LazyPath.zig_lib.path(b, "libunwind/src"),
+        .files = &.{ "UnwindLevel1.c", "UnwindLevel1-gcc-ext.c" },
+        .flags = &(common ++ [_][]const u8{"-std=c99"}),
+    });
+    lib.root_module.addCSourceFiles(.{
+        .root = std.Build.LazyPath.zig_lib.path(b, "libunwind/src"),
+        .files = &.{"libunwind.cpp"},
+        .flags = &(common ++ [_][]const u8{ "-std=c++17", "-fno-rtti", "-nostdinc++" }),
+    });
+    lib.root_module.addCSourceFiles(.{
+        .root = std.Build.LazyPath.zig_lib.path(b, "libunwind/src"),
+        .files = &.{ "UnwindRegistersSave.S", "UnwindRegistersRestore.S" },
+        .flags = &common,
+    });
+    const path = FixArchivePaddingStep.create(b, lib.getEmittedBin());
+    S.built.put(b.allocator, key, path) catch @panic("OOM");
+    return path;
+}
+
 /// The `crt0.o` an OpenBSD default-platform executable starts from: `_start`,
 /// which hands the process to libc's `_csu_finish` and then `main`, and the
 /// `.note.openbsd.ident` the kernel requires. Built from the OpenBSD sources
@@ -1587,6 +1620,13 @@ fn buildAndCopyTestPlatformHostLib(
         test_fixtures.copy(copy_step, startup, b.pathJoin(&.{ "test", platform_dir, "platform/targets", target_name, "rcrt1.o" }));
         if (baseline_target_name) |name| {
             test_fixtures.copy(copy_step, startup, b.pathJoin(&.{ "test", platform_dir, "platform/targets", name, "rcrt1.o" }));
+        }
+        if (std.mem.eql(u8, platform_dir, "fx")) {
+            const unwinder = llvmLibunwind(b, target);
+            test_fixtures.copy(copy_step, unwinder, b.pathJoin(&.{ "test", platform_dir, "platform/targets", target_name, "libunwind.a" }));
+            if (baseline_target_name) |name| {
+                test_fixtures.copy(copy_step, unwinder, b.pathJoin(&.{ "test", platform_dir, "platform/targets", name, "libunwind.a" }));
+            }
         }
     }
     if (baseline_archive_path) |path| {
@@ -2179,6 +2219,11 @@ const wasm_static_lib_carts = [_]WasmStaticLibCart{
     .{ .app = "issue_12782_i128_narrow_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_12782_i128_narrow_static_lib_app.wasm", .run_args = &.{ "--expected", "u8=Ok(3) u16=Ok(3) i8=Ok(3) i16=Ok(3) u32=Ok(3) i64=Ok(3) neg_u8=Err(OutOfRange) neg_i8=Ok(-3) big_u8=Err(OutOfRange) big_u16=Ok(300) un_u8=Ok(3) un_i16=Ok(3)" } },
     .{ .app = "issue_12782_i128_narrow_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_12782_i128_narrow_v1_static_lib_app.wasm", .target = "wasm32v1", .run_args = &.{ "--expected", "u8=Ok(3) u16=Ok(3) i8=Ok(3) i16=Ok(3) u32=Ok(3) i64=Ok(3) neg_u8=Err(OutOfRange) neg_i8=Ok(-3) big_u8=Err(OutOfRange) big_u16=Ok(300) un_u8=Ok(3) un_i16=Ok(3)" } },
     .{ .app = "issue_12782_i128_narrow_static_lib_app.roc", .options = &.{"--opt=size"}, .output = "issue_12782_i128_narrow_size_static_lib_app.wasm", .run_args = &.{ "--expected", "u8=Ok(3) u16=Ok(3) i8=Ok(3) i16=Ok(3) u32=Ok(3) i64=Ok(3) neg_u8=Err(OutOfRange) neg_i8=Ok(-3) big_u8=Err(OutOfRange) big_u16=Ok(300) un_u8=Ok(3) un_i16=Ok(3)" } },
+    // A string pattern that misses on its second delimiter leaves the value
+    // the next branch binds intact (#13426).
+    .{ .app = "issue_13426_str_match_miss_capture_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_13426_str_match_miss_capture_static_lib_app.wasm", .run_args = &.{ "--expected", "1 2" } },
+    .{ .app = "issue_13426_str_match_miss_capture_static_lib_app.roc", .options = &.{ "--opt=dev", "--specialize=no" }, .output = "issue_13426_str_match_miss_capture_boxy_static_lib_app.wasm", .run_args = &.{ "--expected", "1 2" } },
+    .{ .app = "issue_13426_str_match_miss_capture_static_lib_app.roc", .options = &.{"--opt=speed"}, .output = "issue_13426_str_match_miss_capture_speed_static_lib_app.wasm", .run_args = &.{ "--expected", "1 2" } },
     // 128-bit division by constants and Dec multiplication by literals give the general results.
     .{ .app = "issue_13120_constant_division_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_13120_constant_division_static_lib_app.wasm", .run_args = &.{ "--expected", "8560023612464098840356332485011982093 -47563564989796574423723 -2467113629631771880881254 306601077135995524505870214127947545914 100545767844800574170399395428677235505 -46929946535769473459149627193122369783" } },
     .{ .app = "issue_13120_constant_division_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_13120_constant_division_v1_static_lib_app.wasm", .target = "wasm32v1", .run_args = &.{ "--expected", "8560023612464098840356332485011982093 -47563564989796574423723 -2467113629631771880881254 306601077135995524505870214127947545914 100545767844800574170399395428677235505 -46929946535769473459149627193122369783" } },
@@ -2253,6 +2298,7 @@ pub fn build(b: *std.Build) void {
     const run_check_match_extension_codegen_step = b.step("run-check-match-extension-codegen", "Check the pinned instruction counts for the match-extension loop");
     const run_check_baseline_codegen_step = b.step("run-check-baseline-codegen", "Check that v1 targets emit no instruction above the architecture baseline");
     const run_check_str_eq_same_allocation_step = b.step("run-check-str-eq-same-allocation", "Check that comparing a string against itself does not read its bytes");
+    const run_check_record_consumer_copies_step = b.step("run-check-record-consumer-copies", "Check that a record costs the same copies whether its consumer is applied to it or passed down to it");
     const build_snapshot_tool_step = b.step("build-snapshot-tool", "Build the snapshot tool");
     const build_valgrind_step = b.step("build-valgrind", "Build roc and the snapshot tool, and copy the native str and int test hosts into the checkout, for the CI Valgrind job");
     const run_check_snapshots_step = b.step("run-check-snapshots", "Regenerate snapshots and fail if tracked snapshots changed");
@@ -3080,6 +3126,11 @@ pub fn build(b: *std.Build) void {
     run_str_eq_same_allocation_check.setCwd(test_fixtures.cachedRoot(&.{build_test_hosts_step}));
     run_str_eq_same_allocation_check.step.dependOn(build_test_hosts_step);
     run_check_str_eq_same_allocation_step.dependOn(&run_str_eq_same_allocation_check.step);
+
+    const run_record_consumer_copies_check = b.addSystemCommand(&.{ "bash", "ci/check_record_consumer_copies.sh" });
+    run_record_consumer_copies_check.addFileArg(fixture_roc);
+    run_record_consumer_copies_check.setCwd(test_fixtures.cachedRoot(&.{}));
+    run_check_record_consumer_copies_step.dependOn(&run_record_consumer_copies_check.step);
 
     // Glue ABI locks compile the generated bindings themselves. Zig is checked
     // for every native architecture/OS plus wasm, C is checked against the
@@ -5488,6 +5539,11 @@ pub fn build(b: *std.Build) void {
                     muslStaticPieStartup(b, fx_host_target),
                     b.pathJoin(&.{ "test/fx/platform/targets", target_dir, "rcrt1.o" }),
                 );
+                test_fixtures.copy(
+                    copy_test_fx_host,
+                    llvmLibunwind(b, fx_host_target),
+                    b.pathJoin(&.{ "test/fx/platform/targets", target_dir, "libunwind.a" }),
+                );
             }
         }
 
@@ -6062,7 +6118,6 @@ fn addFuzzLane(
     fuzz_obj.root_module.addImport("compiled_builtins", compiled_builtins_module);
     fuzz_obj.root_module.addImport("lowering_policy", createLoweringPolicyModule(b, roc_modules));
     fuzz_obj.root_module.addImport("cli_install", createInstallModule(b, roc_modules));
-    fuzz_obj.root_module.addImport("test_outcome_file", createTestOutcomeFileModule(b, roc_modules));
     fuzz_obj.root_module.addImport("builtin_surface_table", builtin_surface_table_module);
     fuzz_obj.step.dependOn(&write_compiled_builtins.step);
     add_tracy(b, roc_modules.build_options, fuzz_obj, target, false, tracy);
@@ -6165,8 +6220,11 @@ fn addVendoredAfl(b: *std.Build, target: ResolvedTarget) ?VendoredAfl {
     compiler_rt.root_module.addIncludePath(afl_src.path("include"));
     compiler_rt.root_module.addIncludePath(afl_src.path("instrumentation"));
 
-    // The tools run on the build host, whatever the fuzz target is. Their
-    // sources and flags follow AFL++'s GNUmakefile (without Python and zlib).
+    // The musl release ships these tools alongside the fuzzers. Using the
+    // host ABI on a glibc runner would make the bundle depend on its loader.
+    const tool_target = if (target.result.abi.isMusl()) target else hostToolTarget(b, .fast);
+
+    // The tools' sources and flags follow AFL++'s GNUmakefile (without Python and zlib).
     const tools = b.step("build-afl-tools", "Build the AFL++ command line tools into zig-out/AFLplusplus/bin");
     const bin_dir = "AFLplusplus/bin";
     const tool_flags: []const []const u8 = &.{
@@ -6200,7 +6258,7 @@ fn addVendoredAfl(b: *std.Build, target: ResolvedTarget) ?VendoredAfl {
         const tool = b.addExecutable(.{
             .name = spec.name,
             .root_module = b.createModule(.{
-                .target = hostToolTarget(b, .fast),
+                .target = tool_target,
                 .optimize = .fast,
                 .link_libc = true,
             }),
@@ -6278,6 +6336,33 @@ fn linkAflFuzzExe(
 const program_object_strip = true;
 const program_object_omit_frame_pointer: ?bool = null;
 
+/// Every native object Roc links into programs carries asynchronous unwind
+/// tables, so unwinders, debuggers and profilers walk through its frames at
+/// any instruction: Zig's default leaves them out on some targets, such as
+/// Linux without libc. WebAssembly has no unwind tables.
+fn programObjectUnwindTables(target: ResolvedTarget) ?std.builtin.UnwindTables {
+    return if (target.result.cpu.arch.isWasm()) null else .async;
+}
+
+/// Choose the backend of a native object Roc links into programs: LLVM,
+/// whatever the compiler's own build mode. Zig's self-hosted backends leave
+/// out a stripped object's unwind tables, and a program object is both
+/// stripped and required to carry them (`programObjectUnwindTables`).
+/// A test executable that links the machine-code shim links it as a host's
+/// link does, with LLD: the shim imports its process's unwinder weakly
+/// (`FrameRegistration`), and LLD resolves a weak import nothing defines to
+/// null, where Zig's self-hosted ELF linker rejects it.
+fn linkShimLikeHost(step: *Step.Compile, target: ResolvedTarget) void {
+    if (target.result.ofmt != .elf) return;
+    step.use_llvm = true;
+    step.use_lld = true;
+}
+
+fn configureProgramObject(step: *Step.Compile, target: ResolvedTarget) void {
+    configureBackend(step, target);
+    if (!target.result.cpu.arch.isWasm()) step.use_llvm = true;
+}
+
 /// The builtins object the evaluator merges into the wasm modules it compiles
 /// for `target`, as a module exposing its bytes.
 fn addEvalWasmRuntimeModules(
@@ -6346,11 +6431,12 @@ fn addMachineCodeShimLib(
             .optimize = optimize,
             .strip = program_object_strip,
             .omit_frame_pointer = program_object_omit_frame_pointer,
+            .unwind_tables = programObjectUnwindTables(target),
             .pic = true,
         }),
         .linkage = .static,
     });
-    configureBackend(machine_code_shim_lib, target);
+    configureProgramObject(machine_code_shim_lib, target);
     if (target.result.os.tag == .linux and target.result.cpu.arch.isArm()) {
         // RocOps crash aborts in platform hosts; no foreign exceptions cross
         // this boundary. Stack tracing is disabled by shim_io as well. Do not
@@ -6449,6 +6535,7 @@ fn addMachineCodeShimLinkCheck(
         }),
     });
     configureBackend(consumer, target);
+    linkShimLikeHost(consumer, target);
     consumer.root_module.addImport("builtins", roc_modules.builtins);
     consumer.root_module.addOptions("boundary_test_options", options);
     consumer.root_module.addObject(host);
@@ -6611,6 +6698,7 @@ fn addBuiltinsObject(
             .optimize = optimize,
             .strip = program_object_strip,
             .omit_frame_pointer = program_object_omit_frame_pointer,
+            .unwind_tables = programObjectUnwindTables(target),
             // Linked into programs, which define no stack probe for a Debug
             // build's large frames to call.
             .stack_check = false,
@@ -6623,7 +6711,7 @@ fn addBuiltinsObject(
     // the builtins it reaches.
     obj.link_function_sections = true;
     obj.link_data_sections = true;
-    configureBackend(obj, target);
+    configureProgramObject(obj, target);
     return obj;
 }
 
@@ -6665,6 +6753,7 @@ fn addBoxyRuntimeObject(
             .optimize = .ReleaseFast,
             .strip = program_object_strip,
             .omit_frame_pointer = program_object_omit_frame_pointer,
+            .unwind_tables = programObjectUnwindTables(target),
             .pic = !wasm_stack_checks,
         }),
     });
@@ -6679,7 +6768,7 @@ fn addBoxyRuntimeObject(
     // the runtime it reaches.
     obj.link_function_sections = true;
     obj.link_data_sections = true;
-    configureBackend(obj, target);
+    configureProgramObject(obj, target);
     return obj;
 }
 
@@ -6799,11 +6888,12 @@ fn addMainExe(
             .optimize = optimize,
             .strip = program_object_strip,
             .omit_frame_pointer = program_object_omit_frame_pointer,
+            .unwind_tables = programObjectUnwindTables(target),
             .pic = true, // Enable Position Independent Code for PIE compatibility
         }),
         .linkage = .static,
     });
-    configureBackend(interpreter_shim_lib, target);
+    configureProgramObject(interpreter_shim_lib, target);
     // Keep compiler-only modules out of this runtime archive. In particular,
     // bundle links libc through zstd even when its source is never imported.
     interpreter_shim_lib.root_module.addImport("base", roc_modules.base);
@@ -6888,6 +6978,7 @@ fn addMainExe(
             .filters = test_filters,
         });
         configureBackend(machine_code_shim_test, target);
+        linkShimLikeHost(machine_code_shim_test, target);
         roc_modules.addAll(machine_code_shim_test);
         machine_code_shim_test.root_module.addImport("vendor_parse_float", roc_modules.vendor_parse_float);
         machine_code_shim_test.root_module.addImport("vendor_ryu", roc_modules.vendor_ryu);
@@ -6926,6 +7017,7 @@ fn addMainExe(
                 }),
             });
             configureBackend(boundary_link_test, target);
+            linkShimLikeHost(boundary_link_test, target);
             boundary_link_test.root_module.addImport("builtins", roc_modules.builtins);
             boundary_link_test.root_module.addOptions("boundary_test_options", options);
             boundary_link_test.root_module.addObject(machine_code_shim_test_host);

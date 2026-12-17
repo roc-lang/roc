@@ -726,6 +726,10 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
             // Stamp a build id so stripped copies of the binary can be
             // matched back to their debug info.
             try args.append("--build-id");
+            // Index the call frame information (`.eh_frame_hdr`, found by
+            // its `PT_GNU_EH_FRAME` program header), which unwinders walking
+            // the loaded objects look up a return address in.
+            try args.append("--eh-frame-hdr");
             if (elf_pie) {
                 std.debug.assert(!is_shared_lib);
                 try args.append("-pie");
@@ -883,6 +887,10 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
             // Stamp a build id so stripped copies of the binary can be
             // matched back to their debug info.
             try args.append("--build-id");
+            // Index the call frame information (`.eh_frame_hdr`, found by
+            // its `PT_GNU_EH_FRAME` program header), which unwinders walking
+            // the loaded objects look up a return address in.
+            try args.append("--eh-frame-hdr");
             // Match what each BSD's own toolchain produces: relocations
             // resolved eagerly at load and their section mapped read-only
             // afterwards.
