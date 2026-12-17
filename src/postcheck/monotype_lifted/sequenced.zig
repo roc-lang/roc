@@ -355,7 +355,6 @@ pub const TestProgram = struct {
     pub fn function(self: *TestProgram, body: Ast.ExprId) Allocator.Error!Ast.FnId {
         defer self.next_symbol += 1;
         return try self.program.addFn(.{
-            .decl_loc = .none,
             .symbol = @fromBackingInt(@intCast(self.next_symbol)),
             .args = .empty(),
             .captures = .empty(),

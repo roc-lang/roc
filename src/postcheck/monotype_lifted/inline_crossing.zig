@@ -1820,7 +1820,6 @@ const TestProgram = struct {
         defer capture_locals.deinit(self.program.allocator);
         for (captures) |c| try capture_locals.append(self.program.allocator, .{ .local = c, .ty = self.ty });
         self.program.setFn(id, .{
-            .decl_loc = .none,
             .shapes = self.program.finishFnShapes(.{}),
             .symbol = self.symbol(),
             .args = try self.program.addTypedLocalSpan(arg_locals.items),

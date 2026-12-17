@@ -28,6 +28,8 @@ pub const TypePair = types.TypePair;
 pub const InterpolationTie = types.InterpolationTie;
 pub const MethodConflict = types.MethodConflict;
 pub const StrConversion = types.StrConversion;
+pub const StrMethod = types.StrMethod;
+pub const PendingStrMethods = types.PendingStrMethods;
 pub const IncompatiblePlatformRequirement = types.IncompatiblePlatformRequirement;
 pub const CrossModuleImport = types.CrossModuleImport;
 

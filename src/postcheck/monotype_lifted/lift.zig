@@ -620,21 +620,17 @@ const Lifter = struct {
             },
             .hosted => |vars| .{ .hosted = vars },
         };
-        var source = if (def.fn_id.get()) |source_fn_id| self.defSource(source_fn_id, def.fn_def) else null;
+        var source = if (def.fn_id.get()) |source_fn_id| self.source.fnSource(source_fn_id) else null;
         if (source) |*template| template.frozen_fn = def.fn_id;
         self.output.setFn(fn_id, .{
             .symbol = def.symbol,
-            .source = source,
-            // A served body already passed this normalization. Its scope is
-            // part of source identity even though no body remains to rewrite.
-            .root_identity = def.root_identity,
-            .decl_loc = def.decl_loc,
             .args = def.args,
             .captures = .empty(),
             .body = body,
             .ret = def.ret,
             .shapes = shapes,
         });
+        self.output.setFnIdentity(fn_id, .{ .source = source, .root_identity = def.root_identity, .decl_loc = def.decl_loc });
         try self.initialized_fns.put(fn_id, {});
     }
 
@@ -643,18 +639,17 @@ const Lifter = struct {
         try self.rewriteExpr(fn_id, def.body);
         const shapes = self.output.finishFnShapes(outer_shapes);
         const capture_span = try self.output.addTypedLocalSpan(self.fn_captures[@backingInt(fn_id)]);
-        var source = self.nestedSource(def.fn_id, def.fn_def);
+        var source = self.source.fnSource(def.fn_id);
         source.frozen_fn = .some(def.fn_id);
         self.output.setFn(fn_id, .{
             .symbol = def.symbol,
-            .source = source,
-            .decl_loc = def.decl_loc,
             .args = def.args,
             .captures = capture_span,
             .body = .{ .roc = def.body },
             .ret = def.ret,
             .shapes = shapes,
         });
+        self.output.setFnIdentity(fn_id, .{ .source = source, .decl_loc = def.decl_loc });
         try self.initialized_fns.put(fn_id, {});
     }
 
@@ -1121,14 +1116,13 @@ const Lifter = struct {
         source.frozen_fn = .some(lambda.fn_id);
         self.output.setFn(fn_id, .{
             .symbol = self.symbols.fresh(),
-            .source = source,
-            .decl_loc = finish.decl_loc,
             .args = lambda.args,
             .captures = capture_span,
             .body = .{ .roc = lambda.body },
             .ret = functionRet(&self.output.types, finish.ty),
             .shapes = shapes,
         });
+        self.output.setFnIdentity(fn_id, .{ .source = source, .decl_loc = finish.decl_loc });
         try self.initialized_fns.put(fn_id, {});
     }
 
@@ -1246,24 +1240,6 @@ const Lifter = struct {
     ) Allocator.Error!Ast.Span(Ast.CaptureOperand) {
         const explicit = self.output.fnDefCaptureSpan(explicit_span);
         return try self.captureOperandSpanForSlots(self.fn_captures[@backingInt(fn_id)], explicit, call_expr);
-    }
-
-    fn defSource(self: *Lifter, mono_fn_id: Mono.FnId, expected: ?Mono.FnTemplate) ?Mono.FnTemplate {
-        const source = self.source.fnSource(mono_fn_id);
-        if (expected) |template| {
-            if (!std.meta.eql(source, template)) {
-                Common.invariant("Monotype definition source disagreed with its function specialization source");
-            }
-        }
-        return source;
-    }
-
-    fn nestedSource(self: *Lifter, mono_fn_id: Mono.FnId, expected: Mono.FnTemplate) Mono.FnTemplate {
-        const source = self.source.fnSource(mono_fn_id);
-        if (!std.meta.eql(source, expected)) {
-            Common.invariant("Monotype nested definition source disagreed with its function specialization source");
-        }
-        return source;
     }
 };
 
@@ -2821,7 +2797,6 @@ test "checkCaptureInvariants accepts a well-formed capture and catches a corrupt
     const cap_local = try program.addLocalWithBinder(@fromBackingInt(@intCast(1)), ty, binder);
     const cap_span = try program.addTypedLocalSpan(&.{.{ .local = cap_local, .ty = ty }});
     const fn_id = try program.addFn(.{
-        .decl_loc = .none,
         .symbol = @fromBackingInt(@intCast(1)),
         .args = Ast.Span(Ast.TypedLocal).empty(),
         .captures = cap_span,
@@ -2900,7 +2875,6 @@ test "capture finalization supplies the caller's active binder local" {
 
     const callee_body = try program.addExpr(.{ .ty = ty, .data = .{ .local = captured_outer } });
     const callee = try program.addFn(.{
-        .decl_loc = .none,
         .symbol = @fromBackingInt(@intCast(1)),
         .args = .empty(),
         .captures = .empty(),
@@ -2914,7 +2888,6 @@ test "capture finalization supplies the caller's active binder local" {
         .captures = .empty(),
     } } });
     _ = try program.addFn(.{
-        .decl_loc = .none,
         .symbol = @fromBackingInt(@intCast(2)),
         .args = try program.addTypedLocalSpan(&.{.{ .local = active_arg, .ty = ty }}),
         .captures = .empty(),
@@ -2954,7 +2927,6 @@ test "capture finalization preserves explicitly keyed capture permutation" {
         .data = .{ .tuple = try program.addExprSpan(&.{ first_capture_ref, second_capture_ref }) },
     });
     const callee = try program.addFn(.{
-        .decl_loc = .none,
         .symbol = @fromBackingInt(@intCast(3)),
         .args = .empty(),
         .captures = .empty(),
@@ -2975,7 +2947,6 @@ test "capture finalization preserves explicitly keyed capture permutation" {
         .captures = operands,
     } } });
     const caller = try program.addFn(.{
-        .decl_loc = .none,
         .symbol = @fromBackingInt(@intCast(6)),
         .args = try program.addTypedLocalSpan(&.{
             .{ .local = first_arg, .ty = ty },
@@ -3097,7 +3068,6 @@ test "capture graph does not activate an operand for a removed target slot" {
     const stale_slots = try program.addTypedLocalSpan(&.{.{ .local = stale_capture, .ty = ty }});
     const callee_body = try program.addExpr(.{ .ty = ty, .data = .unit });
     const callee = try program.addFn(.{
-        .decl_loc = .none,
         .symbol = @fromBackingInt(@intCast(1)),
         .args = .empty(),
         .captures = stale_slots,
@@ -3115,7 +3085,6 @@ test "capture graph does not activate an operand for a removed target slot" {
         .captures = supplied_span,
     } } });
     const caller = try program.addFn(.{
-        .decl_loc = .none,
         .symbol = @fromBackingInt(@intCast(2)),
         .args = .empty(),
         .captures = .empty(),
@@ -3145,7 +3114,6 @@ test "a program retaining declared captures keeps a slot its body no longer read
     const declared_slots = try program.addTypedLocalSpan(&.{.{ .local = declared, .ty = ty }});
     const callee_body = try program.addExpr(.{ .ty = ty, .data = .unit });
     const callee = try program.addFn(.{
-        .decl_loc = .none,
         .symbol = @fromBackingInt(@intCast(1)),
         .args = .empty(),
         .captures = declared_slots,
@@ -3165,7 +3133,6 @@ test "a program retaining declared captures keeps a slot its body no longer read
         .captures = supplied_span,
     } } });
     const caller = try program.addFn(.{
-        .decl_loc = .none,
         .symbol = @fromBackingInt(@intCast(3)),
         .args = caller_args,
         .captures = .empty(),
@@ -3196,7 +3163,6 @@ test "capture recomputation excludes replaced bodies from the active invariant" 
     const stale_slots = try program.addTypedLocalSpan(&.{.{ .local = stale_capture, .ty = ty }});
     const callee_body = try program.addExpr(.{ .ty = ty, .data = .unit });
     const callee = try program.addFn(.{
-        .decl_loc = .none,
         .symbol = @fromBackingInt(@intCast(1)),
         .args = .empty(),
         .captures = stale_slots,
@@ -3250,7 +3216,6 @@ test "capture graph propagates recursive captures with a worklist" {
         .captures = .empty(),
     } } });
     program.setFn(first, .{
-        .decl_loc = .none,
         .symbol = @fromBackingInt(@intCast(1)),
         .args = .empty(),
         .captures = .empty(),
@@ -3258,7 +3223,6 @@ test "capture graph propagates recursive captures with a worklist" {
         .ret = ty,
     });
     program.setFn(second, .{
-        .decl_loc = .none,
         .symbol = @fromBackingInt(@intCast(2)),
         .args = .empty(),
         .captures = .empty(),
@@ -3306,7 +3270,6 @@ fn buildRewrittenCaptureProgram(allocator: Allocator, rewrite: bool) Allocator.E
     const first_value = try program.addExpr(.{ .ty = ty, .data = .{ .local = first } });
     const second_value = try program.addExpr(.{ .ty = ty, .data = .{ .local = second } });
     const callee_fn: Ast.Fn = .{
-        .decl_loc = .none,
         .symbol = @fromBackingInt(@intCast(1)),
         .args = .empty(),
         .captures = .empty(),
@@ -3319,7 +3282,6 @@ fn buildRewrittenCaptureProgram(allocator: Allocator, rewrite: bool) Allocator.E
         .captures = .empty(),
     } } });
     const caller = try program.addFn(.{
-        .decl_loc = .none,
         .symbol = @fromBackingInt(@intCast(2)),
         .args = .empty(),
         .captures = .empty(),
@@ -3390,7 +3352,6 @@ test "if_initialized_payload reads its payload as a free local" {
     // The closure body contains the switch but neither binds nor otherwise
     // reads `payload`; the enclosing function binds it as an argument.
     const closure = try program.addFn(.{
-        .decl_loc = .none,
         .symbol = @fromBackingInt(@intCast(1)),
         .args = .empty(),
         .captures = .empty(),
@@ -3402,7 +3363,6 @@ test "if_initialized_payload reads its payload as a free local" {
         .captures = .empty(),
     } } });
     const enclosing = try program.addFn(.{
-        .decl_loc = .none,
         .symbol = @fromBackingInt(@intCast(2)),
         .args = try program.addTypedLocalSpan(&.{.{ .local = payload, .ty = ty }}),
         .captures = .empty(),

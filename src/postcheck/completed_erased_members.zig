@@ -25,12 +25,11 @@ pub const CompletedErasedMembers = struct {
     /// its target entry by.
     const Key = struct {
         frozen_fn: ?u32,
-        frozen_worker: ?[96]u8,
         frozen_context: ?Program.FrozenCallableContext,
     };
 
     fn keyOf(template: Program.FnTemplate) Key {
-        return .{ .frozen_fn = template.frozen_fn.get(), .frozen_worker = template.frozen_worker, .frozen_context = template.frozen_context };
+        return .{ .frozen_fn = template.frozen_fn.get(), .frozen_context = template.frozen_context };
     }
 
     /// Records every erased callable a completed value in `program`'s frozen
