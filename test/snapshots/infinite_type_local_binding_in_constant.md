@@ -143,9 +143,9 @@ n = d.len()
 (can-ir
 	(d-let
 		(p-assign (ident "d"))
-		(e-dispatch-call (method "update") (constraint-fn-var 238)
+		(e-dispatch-call (method "update") (constraint-fn-var 239)
 			(receiver
-				(e-call (constraint-fn-var 236)
+				(e-call (constraint-fn-var 237)
 					(e-lookup-external
 						(builtin))))
 			(args
@@ -160,7 +160,7 @@ n = d.len()
 							(e-runtime-error (tag "erroneous_value_expr"))))))))
 	(d-let
 		(p-assign (ident "n"))
-		(e-dispatch-call (method "len") (constraint-fn-var 291)
+		(e-dispatch-call (method "len") (constraint-fn-var 293)
 			(receiver
 				(e-runtime-error (tag "erroneous_value_use")))
 			(args))))

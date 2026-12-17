@@ -118,9 +118,9 @@ NO CHANGE
 (can-ir
 	(d-let
 		(p-assign (ident "d"))
-		(e-dispatch-call (method "update") (constraint-fn-var 232)
+		(e-dispatch-call (method "update") (constraint-fn-var 233)
 			(receiver
-				(e-call (constraint-fn-var 230)
+				(e-call (constraint-fn-var 231)
 					(e-lookup-external
 						(builtin))))
 			(args
@@ -128,7 +128,7 @@ NO CHANGE
 				(e-lambda
 					(args
 						(p-assign (ident "value")))
-					(e-dispatch-call (method "ok_or") (constraint-fn-var 258)
+					(e-dispatch-call (method "ok_or") (constraint-fn-var 260)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "value"))))
@@ -136,7 +136,7 @@ NO CHANGE
 							(e-runtime-error (tag "erroneous_value_expr"))))))))
 	(d-let
 		(p-assign (ident "n"))
-		(e-dispatch-call (method "len") (constraint-fn-var 284)
+		(e-dispatch-call (method "len") (constraint-fn-var 286)
 			(receiver
 				(e-runtime-error (tag "erroneous_value_use")))
 			(args))))
