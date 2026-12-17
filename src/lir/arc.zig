@@ -5769,7 +5769,11 @@ const Inserter = struct {
         value: LIR.LocalId,
         next: LIR.CFStmtId,
     ) ResourceError!AliasBindTransfer {
-        if (target == value) return .{ .retain_target = false, .release_old_target = false };
+        // A value whose unit is the target's own binding (the target itself,
+        // or a borrowed same-value alias of it) hands the target the unit it
+        // already holds: releasing the old binding would free the value
+        // being written.
+        if (self.unitOf(value) == target) return .{ .retain_target = false, .release_old_target = false };
         // A borrowed join parameter carries no unit, so rebinding it
         // transfers none: one holding a demand hole
         // (`arc_solve.joinParamCarriesUnit`), or one the solve borrowed from
@@ -13153,6 +13157,46 @@ test "RC loop join param the body never reads is released at every arrival" {
         error.ExpectedRcBeforeStop,
         f.expectReachableRcBefore(dispatched.default_branch, .decref, param, .ret),
     );
+}
+
+test "RC loop join param rebound to its own alias keeps its unit across the back edge" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const param = try f.local(.str);
+    const alias = try f.local(.str);
+    const flag = try f.local(.bool);
+    const next_flag = try f.local(.bool);
+    const first_flag = try f.local(.bool);
+    const join_id = f.freshJoinPointId();
+
+    // join j(param, flag) {
+    //   switch flag { 1 => alias = ref.local param; param := alias; flag := 0; jump j
+    //                 _ => ret param } }
+    // remainder: param = fresh; flag := 1; jump j
+    const ret = try f.ret(param);
+    const back_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const rebind_flag = try f.setLocal(flag, next_flag, .initialize_join_param, back_jump);
+    const next_flag_assign = try f.assignI64(next_flag, 0, rebind_flag);
+    const rebind_param = try f.setLocal(param, alias, .initialize_join_param, next_flag_assign);
+    const alias_assign = try f.assignRefLocal(alias, param, rebind_param);
+    const dispatch = try f.switchStmt(flag, alias_assign, ret, null);
+    const entry_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const initialize_flag = try f.setLocal(flag, first_flag, .initialize_join_param, entry_jump);
+    const first_flag_assign = try f.assignI64(first_flag, 1, initialize_flag);
+    const entry_value = try f.assignFreshStr(param, first_flag_assign);
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{ param, flag }),
+        .body = dispatch,
+        .remainder = entry_value,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{}, join, .str);
+    try f.run();
+
+    // The value moves through the alias back into the param and out on
+    // return: nothing is retained or released.
+    try f.expectRc(param, 0, 0, 0);
+    try f.expectRc(alias, 0, 0, 0);
 }
 
 test "RC switch continuation analysis stops at join ownership boundary" {
