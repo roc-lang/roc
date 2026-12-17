@@ -21,6 +21,7 @@ const unicode = std.unicode;
 const testing = std.testing;
 const rcNone = @import("utils.zig").rcNone;
 const utf8 = @import("utf8.zig");
+const delimiter_search = @import("delimiter.zig");
 
 const InPlace = enum(u8) {
     InPlace,
@@ -699,6 +700,18 @@ pub const RocStr = extern struct {
         return update_mode == .InPlace or self.isUnique();
     }
 
+    /// This string as the result of an op whose `RcEffect` claims
+    /// `result_unique` (`base/LowLevel.zig`), checked against the runtime
+    /// count in debug builds; see `RocList.uniqueResult`.
+    pub inline fn uniqueResult(self: RocStr, roc_ops: *RocOps) RocStr {
+        if (comptime builtin.mode == .debug) {
+            if (!self.isUnique()) {
+                utils.builtinInvariant(roc_ops, "an op whose row claims result_unique returned a string another reference still holds");
+            }
+        }
+        return self;
+    }
+
     /// Returns true when this string is a big string holding the only
     /// reference to its allocation, so allocation-resize/reuse paths are safe.
     /// The allocation can extend past the visible value: a string shortened
@@ -992,17 +1005,19 @@ pub fn strSplitOnHelp(
         return;
     }
 
-    var it = std.mem.splitSequence(u8, string.asSlice(), delimiter.asSlice());
+    const source = string.asSlice();
+    const needle = delimiter.asSlice();
+    const plan = delimiter_search.Plan.init(needle);
 
     var i: usize = 0;
     var offset: usize = 0;
-
-    while (it.next()) |zig_slice| : (i += 1) {
-        const slice_offset = @intFromPtr(zig_slice.ptr) - @intFromPtr(string.asSlice().ptr);
-        const roc_slice = substringUnsafe(string, slice_offset, zig_slice.len, roc_ops);
-        array[i] = roc_slice;
-        offset = slice_offset + zig_slice.len + delimiter.len();
+    while (true) : (i += 1) {
+        const end = plan.find(source, offset, needle);
+        array[i] = substringUnsafe(string, offset, end - offset, roc_ops);
+        if (end == source.len) break;
+        offset = end + needle.len;
     }
+    i += 1;
 
     // Correct refcount for all of the splits made.
     string.incref(i, roc_ops); // i == array.len()
@@ -1018,12 +1033,17 @@ pub fn countSegments(string: RocStr, delimiter: RocStr) callconv(.c) usize {
         return 1;
     }
 
-    var it = std.mem.splitSequence(u8, string.asSlice(), delimiter.asSlice());
-    var count: usize = 0;
+    const source = string.asSlice();
+    const needle = delimiter.asSlice();
+    const plan = delimiter_search.Plan.init(needle);
 
-    while (it.next()) |_| : (count += 1) {}
-
-    return count;
+    var count: usize = 1;
+    var offset: usize = 0;
+    while (true) : (count += 1) {
+        const end = plan.find(source, offset, needle);
+        if (end == source.len) return count;
+        offset = end + needle.len;
+    }
 }
 
 /// TODO: Document countUtf8Bytes.
@@ -1138,36 +1158,6 @@ inline fn bytesEqual(a: [*]const u8, b: [*]const u8, len: usize) bool {
     return true;
 }
 
-/// Fast first-occurrence substring search with first-byte + last-byte pre-filtering
-/// and inline `bytesEqual` verification (proven sound by Z3 rule #82).
-fn findBytesFirst(haystack: []const u8, needle: []const u8) ?usize {
-    std.debug.assert(needle.len > 0);
-    if (needle.len > haystack.len) return null;
-    const first = needle[0];
-    if (needle.len == 1) {
-        return std.mem.findScalar(u8, haystack, first);
-    }
-    const last_idx = needle.len - 1;
-    const last = needle[last_idx];
-    const limit = haystack.len - needle.len + 1;
-    const h = haystack.ptr;
-    const d = needle.ptr;
-    var pos: usize = 0;
-    while (pos < limit) {
-        if (limit - pos >= 32) {
-            pos = std.mem.findScalarPos(u8, haystack[0..limit], pos, first) orelse return null;
-        } else {
-            while (pos < limit and h[pos] != first) : (pos += 1) {}
-            if (pos >= limit) return null;
-        }
-        if (h[pos + last_idx] == last and bytesEqual(h + pos + 1, d + 1, needle.len - 2)) {
-            return pos;
-        }
-        pos += 1;
-    }
-    return null;
-}
-
 /// Find the first delimiter occurrence and return seamless slices around it.
 pub fn splitFirst(source: RocStr, delimiter: RocStr, roc_ops: *RocOps) SplitFirstResult {
     const source_bytes = source.asSlice();
@@ -1181,7 +1171,7 @@ pub fn splitFirst(source: RocStr, delimiter: RocStr, roc_ops: *RocOps) SplitFirs
         };
     }
 
-    const index = findBytesFirst(source_bytes, delimiter_bytes) orelse {
+    const index = delimiter_search.findFirst(source_bytes, delimiter_bytes) orelse {
         return .{
             .before = RocStr.empty(),
             .found = false,
@@ -1216,7 +1206,7 @@ pub fn splitLast(source: RocStr, delimiter: RocStr, roc_ops: *RocOps) SplitLastR
         };
     }
 
-    const index = std.mem.findLast(u8, source_bytes, delimiter_bytes) orelse {
+    const index = delimiter_search.Plan.initLast(delimiter_bytes).findLast(source_bytes, delimiter_bytes) orelse {
         return .{
             .before = RocStr.empty(),
             .found = false,
@@ -1498,7 +1488,7 @@ pub fn strConcat(
         // here would break the op's `result_unique` claim (`base/LowLevel.zig`)
         // and let ARC treat a shared allocation as freshly owned; a shared
         // first argument falls through to the copying path below.
-        return arg1;
+        return arg1.uniqueResult(roc_ops);
     } else {
         const combined_length = arg1.len() +| arg2.len();
 
@@ -1522,7 +1512,7 @@ pub fn strConcat(
         // `arg2` may be a seamless slice into the buffer `result` reuses.
         @memmove(dest, src);
 
-        return result;
+        return result.uniqueResult(roc_ops);
     }
 }
 
@@ -1629,7 +1619,9 @@ inline fn smallShiftedUpBytes(words: SmallWords, byte_count: usize) SmallWords {
 
 /// Str.contains
 pub fn strContains(haystack: RocStr, needle: RocStr) callconv(.c) bool {
-    return std.mem.find(u8, haystack.asSlice(), needle.asSlice()) != null;
+    const needle_bytes = needle.asSlice();
+    if (needle_bytes.len == 0) return true;
+    return delimiter_search.findFirst(haystack.asSlice(), needle_bytes) != null;
 }
 
 /// TODO: Document RocListStr.
@@ -1662,21 +1654,22 @@ pub fn strJoinWithC(
 
     const result = @call(.always_inline, strJoinWith, .{ roc_list_str, separator, roc_ops });
 
-    // Decref the consumed list. The list owns each element string, so when it is
-    // unique we decref the elements before freeing the backing allocation.
+    // Release the consumed list. The list owns each element string, so the
+    // release that drops the last reference decrefs the elements before
+    // freeing the backing allocation. That decision comes from the release's
+    // own decrement: two threads holding the last two references could both
+    // read a count of two ahead of releasing, and neither would tear down the
+    // elements.
     //
-    // We do this inline with direct `RocStr.decref` calls rather than handing a
+    // The element loop calls `RocStr.decref` directly rather than handing a
     // `&strDecref` callback to `RocList.decref`. Taking the address of that
     // internal builtin and calling it through a pointer is misresolved by the
     // COFF linker: the function pointer ends up aimed into `.rdata` instead of
     // `.text`, so the element loop never runs and every heap element string
-    // leaks (verified on x64win). Direct calls relocate correctly, and this
-    // mirrors `RocList.decref`'s own element-teardown logic for `List Str`.
+    // leaks (verified on x64win). Direct calls relocate correctly.
     // Full teardown is slice-correct because getAllocationElementCount(true)
-    // returns the whole backing allocation length for seamless slices. This is
-    // intentionally kept as direct RocStr.decref calls rather than a callback
-    // into RocList.decref because COFF misresolved that callback on x64win.
-    if (list.isExclusive(.Immutable, roc_ops)) {
+    // returns the whole backing allocation length for seamless slices.
+    if (list.releaseAllocation(.atomic, roc_ops)) {
         if (list.getAllocationDataPtr(roc_ops)) |source| {
             const count = list.getAllocationElementCount(true, roc_ops);
             const elems: [*]RocStr = utils.alignedPtrCast([*]RocStr, source, @src());
@@ -1685,18 +1678,8 @@ pub fn strJoinWithC(
                 elems[i].decref(roc_ops);
             }
         }
+        list.freeAllocation(@alignOf(RocStr), true, roc_ops);
     }
-    // Free the list's backing allocation. We pass elements_refcounted=true so the
-    // allocation header is located the same way it was at allocation time; the
-    // elements themselves were already decref'd above.
-    utils.decref(
-        list.getAllocationDataPtr(roc_ops),
-        list.capacity_or_alloc_ptr,
-        @alignOf(RocStr),
-        true,
-        .atomic,
-        roc_ops,
-    );
 
     return result;
 }
@@ -2363,7 +2346,7 @@ inline fn strWithAsciiCase(
     for (new_str_bytes) |*c| {
         c.* = convert(c.*);
     }
-    return new_str;
+    return new_str.uniqueResult(roc_ops);
 }
 
 /// Str.with_ascii_lowercased
@@ -2746,11 +2729,11 @@ pub fn reserve(
     // op's `result_unique` claim (`base/LowLevel.zig`) lets ARC treat it as
     // freshly owned, and static data records capacity it has no room for.
     if (string.getCapacity() >= desired_length and string.isExclusive(update_mode)) {
-        return string;
+        return string.uniqueResult(roc_ops);
     } else {
         var output = string.reallocate(desired_length, update_mode, roc_ops);
         output.setLen(old_length);
-        return output;
+        return output.uniqueResult(roc_ops);
     }
 }
 
@@ -2856,7 +2839,7 @@ pub fn strReleaseExcessCapacity(
         // SmallStr has no excess capacity.
         return string;
     } else if (string.canReuseAllocation(update_mode) and string.getCapacity() == old_length) {
-        return string;
+        return string.uniqueResult(roc_ops);
     } else if (old_length == 0) {
         string.decref(roc_ops);
         return RocStr.empty();
@@ -2868,7 +2851,7 @@ pub fn strReleaseExcessCapacity(
         @memcpy(dest_ptr[0..old_length], source_ptr[0..old_length]);
         string.decref(roc_ops);
 
-        return output;
+        return output.uniqueResult(roc_ops);
     }
 }
 
@@ -5909,4 +5892,68 @@ test "Str.reserve hands back only a string nobody else holds" {
     const kept = reserve(unique, 50, .Immutable, ops);
     defer kept.decref(ops);
     try std.testing.expect(kept.bytes == unique.bytes);
+}
+
+/// Bytes compared by `Str.contains`, `Str.split_on` (counting and splitting),
+/// `Str.split_first` and `Str.split_last` on a haystack of `len` copies of
+/// one byte and delimiters of `len / 4` bytes that differ from the haystack
+/// only in their first or only in their last byte, so every alignment matches
+/// all but one delimiter byte.
+fn searchComparisonsForLength(len: usize) (std.mem.Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!usize {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+    const ops = test_env.getOps();
+    const gpa = std.testing.allocator;
+
+    const haystack_bytes = try gpa.alloc(u8, len);
+    defer gpa.free(haystack_bytes);
+    @memset(haystack_bytes, 'a');
+    const forward_bytes = try gpa.alloc(u8, len / 4);
+    defer gpa.free(forward_bytes);
+    @memset(forward_bytes, 'a');
+    forward_bytes[forward_bytes.len - 1] = 'b';
+    const backward_bytes = try gpa.alloc(u8, len / 4);
+    defer gpa.free(backward_bytes);
+    @memset(backward_bytes, 'a');
+    backward_bytes[0] = 'b';
+
+    const haystack = RocStr.init(haystack_bytes.ptr, haystack_bytes.len, ops);
+    defer haystack.decref(ops);
+    const forward = RocStr.init(forward_bytes.ptr, forward_bytes.len, ops);
+    defer forward.decref(ops);
+    const backward = RocStr.init(backward_bytes.ptr, backward_bytes.len, ops);
+    defer backward.decref(ops);
+
+    const before = delimiter_search.test_byte_comparisons;
+    for ([_]RocStr{ forward, backward }) |delimiter| {
+        try std.testing.expect(!strContains(haystack, delimiter));
+        try std.testing.expectEqual(1, countSegments(haystack, delimiter));
+        var segment: [1]RocStr = undefined;
+        strSplitOnHelp(&segment, haystack, delimiter, ops);
+        segment[0].decref(ops);
+        try std.testing.expect(!splitFirst(haystack, delimiter, ops).found);
+        try std.testing.expect(!splitLast(haystack, delimiter, ops).found);
+    }
+    return delimiter_search.test_byte_comparisons - before;
+}
+
+// Reproduces the quadratic substring search from the tooling scaling report.
+// Each search must cost time linear in the haystack, so doubling the haystack
+// and the delimiter at most doubles the bytes compared.
+test "substring searches compare a number of bytes linear in the haystack" {
+    const small = try searchComparisonsForLength(1024);
+    const medium = try searchComparisonsForLength(2048);
+    const large = try searchComparisonsForLength(4096);
+
+    try std.testing.expect(small > 0);
+    const first_increase = medium - small;
+    const second_increase = large - medium;
+    std.testing.expect(second_increase <= 2 * first_increase) catch |err| {
+        std.debug.print(
+            "substring searches compared {d} / {d} / {d} bytes for haystacks of 1024 / 2048 / 4096 bytes; " ++
+                "increases {d} then {d}\n",
+            .{ small, medium, large, first_increase, second_increase },
+        );
+        return err;
+    };
 }

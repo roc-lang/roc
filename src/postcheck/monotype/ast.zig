@@ -340,9 +340,6 @@ pub const FnTemplate = struct {
     /// Identity in the common frozen Monotype owner, stamped by lifting.
     /// Consumer-specific symbols and layout specializations never replace it.
     frozen_fn: collections.OptionalId(FnId) = .none,
-    /// Exact callable worker specialization key, emitted by SpecConstr:
-    /// SHA-256 template, callable-ABI, and capture-ABI digests in that order.
-    frozen_worker: ?[96]u8 = null,
     fn_def: FnDef,
     source_fn_ty: checked.CheckedTypeId,
     source_fn_key: names.TypeDigest,
@@ -403,7 +400,7 @@ pub const FnTemplate = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnTemplate) == 464);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnTemplate) == 368);
 }
 
 /// A specialized Monotype function.
@@ -1880,11 +1877,12 @@ pub const Stmt = union(enum(u8)) {
 /// Top-level or generated Monotype definition.
 pub const Def = struct {
     symbol: Common.Symbol,
-    fn_def: ?FnTemplate = null,
+    /// The function specialization this definition lowers, whose
+    /// `Fn.source` is the definition's function template.
     fn_id: collections.OptionalId(FnId) = .none,
-    /// Content identity of a definition that has no function template: a
-    /// static-data request thunk or a procedure-binding root, identified by
-    /// the checked request that produced it. Null when `fn_def` is present.
+    /// Content identity of a definition that has no function specialization:
+    /// a static-data request thunk or a procedure-binding root, identified by
+    /// the checked request that produced it. Null when `fn_id` is present.
     root_identity: ?names.TypeDigest = null,
     args: Span(TypedLocal),
     body: FnBody,
@@ -1892,7 +1890,7 @@ pub const Def = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(Def) == 536);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(Def) == 68);
 }
 
 /// Body availability for a top-level or generated Monotype definition.
@@ -1928,12 +1926,17 @@ pub const SignatureVarStep = union(enum(u8)) {
 /// Nested function definition discovered before lifting.
 pub const NestedDef = struct {
     symbol: Common.Symbol,
-    fn_def: FnTemplate,
+    /// The function specialization this definition lowers, whose
+    /// `Fn.source` is the definition's function template.
     fn_id: FnId,
     args: Span(TypedLocal),
     body: ExprId,
     ret: Type.TypeId,
 };
+
+comptime {
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(NestedDef) == 24);
+}
 
 /// Source procedure names for runtime diagnostics, keyed by generated symbol.
 /// Procedure debug-name entry.
@@ -2060,7 +2063,8 @@ pub const StoredImageStaticData = struct {
     node: checked.ConstNodeId,
 };
 
-/// The value-form expression `expr` of `module` that its body keeps.
+/// The value-form expression `expr` of `module` that its body keeps, or a
+/// non-empty list that is a part of one.
 pub const InlineLiteralStaticData = struct {
     module: checked.ModuleId,
     expr: can.CIR.Expr.Idx,
@@ -2189,13 +2193,9 @@ pub const ProgramView = struct {
             if (!self.typeRefInBounds(fn_.source.mono_fn_ty)) return .fn_type_out_of_bounds;
         }
         for (self.defs) |def| {
-            if (def.fn_def) |fn_def| {
-                if (!self.typeRefInBounds(fn_def.mono_fn_ty)) return .def_type_out_of_bounds;
-            }
             if (!self.typeRefInBounds(def.ret)) return .def_type_out_of_bounds;
         }
         for (self.nested_defs) |def| {
-            if (!self.typeRefInBounds(def.fn_def.mono_fn_ty)) return .nested_def_type_out_of_bounds;
             if (!self.typeRefInBounds(def.ret)) return .nested_def_type_out_of_bounds;
         }
         for (self.exprs) |expr| {
@@ -2734,10 +2734,6 @@ pub const ProgramBuilder = struct {
 
     pub fn getNestedDef(self: *const ProgramBuilder, id: NestedDefId) NestedDef {
         return self.nested_defs.unsafeRawItemsForView()[@backingInt(id)];
-    }
-
-    pub fn setNestedDefSource(self: *ProgramBuilder, id: NestedDefId, source: FnTemplate) void {
-        self.nested_defs.getPtrImmediate(@backingInt(id)).fn_def = source;
     }
 
     pub fn nestedDefsView(self: *const ProgramBuilder) []const NestedDef {
