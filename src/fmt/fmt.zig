@@ -2079,7 +2079,11 @@ const Formatter = struct {
     ///   the postfix, a multiline string line would continue into it, a tag
     ///   followed by an access reads as a qualified name, an access path
     ///   continues another one, a `?` after a call applies to the completed
-    ///   pipe, and a `?` after a `?` reads as `??`.
+    ///   pipe, and a `?` after a `?` reads as `??`;
+    /// - or the target is a method insertion and its leftmost expression
+    ///   cannot start a pipe target. A method-insertion target is never
+    ///   grouped as a whole, because grouping it would make it an ordinary
+    ///   target, so only these parentheses let it start validly.
     ///
     /// Without a postfix, a grouping that needs parentheses for another
     /// reason gets them from the rules for the whole target.
@@ -2098,6 +2102,7 @@ const Formatter = struct {
         }
 
         const postfix = group.postfix orelse return null;
+        if (pipe.target_kind == .method_call and !fmt.startsPipeTarget(current)) return grouped;
         if (fmt.ast.store.getExpr(current) == .tuple) return grouped;
         const grouped_expr = fmt.ast.store.getExpr(grouped);
         if (grouped_expr == .arrow_call or fmt.postfixReceiverNeedsParens(grouped)) return grouped;
@@ -5253,6 +5258,58 @@ const Formatter = struct {
         };
     }
 
+    /// Whether the parser accepts an expression as the leftmost expression
+    /// of a pipe target written without grouping parentheses: the target
+    /// must start with a name, a tag, `(` or a literal. A named underscore
+    /// counts as a name here because the formatter groups it during
+    /// emission.
+    fn startsPipeTarget(fmt: *Formatter, expr_idx: AST.Expr.Idx) bool {
+        return switch (fmt.ast.store.getExpr(expr_idx)) {
+            .ident,
+            .tag,
+            .int,
+            .frac,
+            .typed_int,
+            .typed_frac,
+            .single_quote,
+            .string_part,
+            .string,
+            .multiline_string,
+            .typed_string,
+            .typed_multiline_string,
+            .list,
+            .tuple,
+            .record,
+            .record_builder,
+            .block,
+            => true,
+            .lambda,
+            .record_updater,
+            .arrow_call,
+            .bin_op,
+            .unary_op,
+            .if_then_else,
+            .if_without_else,
+            .match,
+            .dbg,
+            .crash,
+            .ellipsis,
+            .for_expr,
+            .@"break",
+            .@"return",
+            .malformed,
+            => false,
+            .apply,
+            .field_access,
+            .method_call,
+            .tuple_access,
+            .suffix_single_question,
+            .nominal_apply,
+            .nominal_record,
+            => unreachable, // the leftmost expression of a postfix chain is not a postfix
+        };
+    }
+
     // Whether the complete target/callee needs grouping. Named-underscore
     // heads are grouped during emission, leaving their postfix chain outside.
     fn pipeTargetNeedsParens(fmt: *Formatter, expr_idx: AST.Expr.Idx, kept_group: ?AST.Expr.Idx) bool {
@@ -7322,6 +7379,38 @@ test "issue 11160: pipe method receivers preserve expression grouping" {
         const result = try moduleFmtsStable(std.testing.allocator, case.input, false);
         defer std.testing.allocator.free(result);
         try std.testing.expectEqualStrings(case.expected, result);
+    }
+}
+
+test "issue 13773: method-insertion receivers that cannot start a pipe target keep their parens" {
+    // A pipe target must start with a name, a tag, `(` or a literal, and a
+    // method-insertion target is never grouped as a whole, so the grouping
+    // around a receiver that starts any other way has to stay.
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "x = 0 |> (break).y()", .expected = "x = 0 |> (break).y()\n" },
+        .{ .input = "x = 0 |> (...).y()", .expected = "x = 0 |> (...).y()\n" },
+        .{ .input = "t=0|>(break.0).y()", .expected = "t = 0 |> (break.0).y()\n" },
+        .{ .input = "x = 0 |> (match a { _ => b }).y()", .expected = "x = 0\n\t|> (match a {\n\t\t_ => b\n\t}).y()\n" },
+        .{ .input = "x = 0 |> (...(s.f)).y()", .expected = "x = 0 |> (...(s.f)).y()\n" },
+        .{ .input = "x = 0 |> (return a).y()", .expected = "x = 0 |> (return a).y()\n" },
+        .{ .input = "x = 0 |> (break).y().z()", .expected = "x = 0 |> (break).y().z()\n" },
+        .{ .input = "x = 0 |> ([1]).y()", .expected = "x = 0 |> [1].y()\n" },
+        .{ .input = "x = 0 |> (\"s\").y()", .expected = "x = 0 |> \"s\".y()\n" },
+        .{ .input = "x = 0 |> ({ a: 1 }).y()", .expected = "x = 0 |> { a: 1 }.y()\n" },
+        .{ .input = "x = 0 |> ({\na = 1\na\n}).y()", .expected = "x = 0\n\t|> {\n\t\ta = 1\n\t\ta\n\t}.y()\n" },
+    };
+    for (cases) |case| {
+        const result = try moduleFmtsStable(std.testing.allocator, case.input, false);
+        defer std.testing.allocator.free(result);
+        try std.testing.expectEqualStrings(case.expected, result);
+
+        var env = try ModuleEnv.init(std.testing.allocator, result);
+        defer env.deinit();
+        const ast = try parse.file(std.testing.allocator, &env.common);
+        defer ast.deinit();
+        const statements = ast.store.statementSlice(ast.store.getFile().statements);
+        const pipe = ast.store.getExpr(ast.store.getStatement(statements[0]).decl.body).arrow_call;
+        try std.testing.expectEqual(AST.PipeTargetKind.method_call, pipe.target_kind);
     }
 }
 
