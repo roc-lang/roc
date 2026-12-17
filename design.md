@@ -12176,7 +12176,13 @@ destination, and `local.dyn == null and local.product == .none`):
    that only borrows the field (`List.len`) never shares a binding with a
    read that takes it out of its dying container (`List.set`), which would
    make the shared binding owned and retained at the read;
-3. struct-field and tag discriminant/payload beta-reduction;
+3. struct-field and tag discriminant/payload beta-reduction. A refcounted
+   field is forwarded out of a struct only when every field of the struct is
+   SSA, so every field read leaves the struct (a read into a local written
+   more than once becomes a copy of the field's local). Forwarding one
+   refcounted field while another field read keeps the struct alive would
+   give the value two owners, and ARC would retain it before a consuming
+   update; kept on the struct, the reads let ARC take each field out of it;
 4. constant and branch-dominance `switch_stmt` folding (`continuation == null`);
 5. single-jump non-loop `join` inlining (converting each param's sole
    `set_local(.initialize_join_param)` to `assign_ref(.local)`), uniform

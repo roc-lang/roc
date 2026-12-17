@@ -26,7 +26,10 @@
 //!   to non-refcounted target layouts (`!layouts.containsRefcounted(...)`) and
 //!   never deduplicates `box_unbox`, `assign_list`, or any `LowLevel` op that
 //!   is `.partial`, `.mutatesMemory()`, or `.observesRefcount()`. Copy
-//!   propagation, aggregate beta-reduction, and DCE apply to all layouts.
+//!   propagation, aggregate beta-reduction, and DCE apply to all layouts, but
+//!   a refcounted field is beta-reduced out of a struct only when every field
+//!   of that struct is SSA: then every field read leaves the struct, and the
+//!   struct never holds a value its forwarded read also owns.
 //! - Compile-time value guards & `.boxy` metadata: guarded `static_data`
 //!   literals (`guarded_static_slots`), `Local.dyn.?.desc`,
 //!   `ProductShape.descriptors` and `positions`, `JoinExtra` locals, `switch_initialized_payload`
@@ -775,8 +778,12 @@ fn runScopedDomPass(
 
         switch (stmt) {
             .assign_ref => |a| {
-                if (a.extra == .none and isSsa(s, store, a.target)) {
-                    try processAssignRef(s, store, layouts, stmt_id, a, stats);
+                if (a.extra == .none) {
+                    if (isSsa(s, store, a.target)) {
+                        try processAssignRef(s, store, layouts, stmt_id, a, stats);
+                    } else {
+                        rewriteFieldReadIntoWrittenLocal(s, store, layouts, stmt_id, a, stats);
+                    }
                 }
             },
             .assign_literal => |a| {
@@ -952,14 +959,10 @@ fn processAssignRef(
         },
         .field => {
             if (s.known_struct.get(src)) |struct_stmt_id| {
-                const fields = store.getLocalSpan(store.getCFStmt(struct_stmt_id).assign_struct.fields);
-                if (a.op.index < GuardedList.borrowLen(fields)) {
-                    const field_local = resolveAlias(&s.alias_map, GuardedList.at(fields, a.op.index));
-                    if (isSsa(s, store, field_local) and store.getLocal(field_local).layout_idx == target_layout) {
-                        try pushAlias(s, a.target, field_local);
-                        stats.beta_reductions += 1;
-                        return;
-                    }
+                if (forwardableField(s, store, layouts, struct_stmt_id, a.op.index, target_layout)) |field_local| {
+                    try pushAlias(s, a.target, field_local);
+                    stats.beta_reductions += 1;
+                    return;
                 }
             }
         },
@@ -1005,14 +1008,10 @@ fn processAssignRef(
                             const payload_layout = store.getLocal(payload).layout_idx;
                             if (layouts.getLayout(payload_layout).tag == .struct_) {
                                 if (s.known_struct.get(payload)) |struct_stmt_id| {
-                                    const fields = store.getLocalSpan(store.getCFStmt(struct_stmt_id).assign_struct.fields);
-                                    if (a.op.index < GuardedList.borrowLen(fields)) {
-                                        const field_local = resolveAlias(&s.alias_map, GuardedList.at(fields, a.op.index));
-                                        if (isSsa(s, store, field_local) and store.getLocal(field_local).layout_idx == target_layout) {
-                                            try pushAlias(s, a.target, field_local);
-                                            stats.beta_reductions += 1;
-                                            return;
-                                        }
+                                    if (forwardableField(s, store, layouts, struct_stmt_id, a.op.index, target_layout)) |field_local| {
+                                        try pushAlias(s, a.target, field_local);
+                                        stats.beta_reductions += 1;
+                                        return;
                                     }
                                 }
                                 // Rewrite `.tag_payload(tag, i)` to `.field(payload, i)` so
@@ -1057,6 +1056,55 @@ fn processAssignRef(
         .imm_hi = (@as(u64, a.op.variant_index) << 32) | @as(u64, a.op.tag_discriminant),
     };
     try internSimpleKey(s, key, a.target, stats);
+}
+
+/// A field read whose target is written more than once cannot become an
+/// alias, but it can read the field's SSA local instead of the struct, so
+/// that every field read of a struct whose fields are all SSA leaves it.
+fn rewriteFieldReadIntoWrittenLocal(
+    s: *const Scratch,
+    store: *LirStore,
+    layouts: *const layout_mod.Store,
+    stmt_id: CFStmtId,
+    a: @FieldType(LIR.CFStmt, "assign_ref"),
+    stats: *Stats,
+) void {
+    if (a.op.kind != .field or !isSsa(s, store, a.op.source)) return;
+    const struct_stmt_id = s.known_struct.get(a.op.source) orelse return;
+    const target_layout = store.getLocal(a.target).layout_idx;
+    const field_local = forwardableField(s, store, layouts, struct_stmt_id, a.op.index, target_layout) orelse return;
+    store.getCFStmtPtr(stmt_id).assign_ref.op = LIR.RefOp.local(field_local);
+    stats.beta_reductions += 1;
+}
+
+/// The SSA local that a read of field `index` of the known struct built by
+/// `struct_stmt_id` can be replaced with, or null when the read must stay.
+///
+/// A refcounted field is forwarded only when every field of the struct is an
+/// SSA local, so every projection of the struct is forwarded and the struct
+/// dies. Forwarding one refcounted field while another projection keeps the
+/// struct alive would make the struct and the forwarded local two owners of
+/// one value: ARC would retain it before a consuming use (turning an in-place
+/// update into a copy) and release the struct's field afterward. Kept on the
+/// struct, the projections let ARC take the field out of it.
+fn forwardableField(
+    s: *const Scratch,
+    store: *const LirStore,
+    layouts: *const layout_mod.Store,
+    struct_stmt_id: CFStmtId,
+    index: u32,
+    target_layout: layout_mod.Idx,
+) ?LocalId {
+    const fields = store.getLocalSpan(store.getCFStmt(struct_stmt_id).assign_struct.fields);
+    if (index >= GuardedList.borrowLen(fields)) return null;
+    const field_local = resolveAlias(&s.alias_map, GuardedList.at(fields, index));
+    if (!isSsa(s, store, field_local) or store.getLocal(field_local).layout_idx != target_layout) return null;
+    if (layouts.layoutContainsRefcounted(layouts.getLayout(target_layout))) {
+        for (0..GuardedList.borrowLen(fields)) |i| {
+            if (!isSsa(s, store, resolveAlias(&s.alias_map, GuardedList.at(fields, i)))) return null;
+        }
+    }
+    return field_local;
 }
 
 fn processAssignLiteral(
@@ -2949,6 +2997,45 @@ test "ScopedGvn merges repeated scalar field reads but keeps repeated refcounted
     try testing.expectEqual(list2, GuardedList.at(fields, 1));
     try testing.expectEqual(count1, GuardedList.at(fields, 2));
     try testing.expectEqual(count1, GuardedList.at(fields, 3));
+
+    _ = try Arc.insert(&store, &layouts, .{ .roots = &.{proc_id} });
+}
+
+test "ScopedGvn keeps refcounted field reads on a struct that another field read keeps alive" {
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(testing.allocator, .u64);
+    defer layouts.deinit();
+
+    // `s = { names, extra }` where `extra` is written twice, so its read stays
+    // on `s` and `s` survives. Forwarding the `names` read to `names` would
+    // leave `names` owned both by `s` and by the forwarded read, and ARC would
+    // retain it before the consuming use. Both reads stay on `s`, where ARC can
+    // take each field out of it.
+    const list_u64 = try layouts.insertList(.u64);
+    const pair_layout = try layouts.putCaptureStruct(&.{ list_u64, list_u64 });
+    const names = try store.addLocal(.{ .layout_idx = list_u64 });
+    const extra = try store.addLocal(.{ .layout_idx = list_u64 });
+    const s = try store.addLocal(.{ .layout_idx = pair_layout });
+    const names_read = try store.addLocal(.{ .layout_idx = list_u64 });
+    const extra_read = try store.addLocal(.{ .layout_idx = list_u64 });
+    const out = try store.addLocal(.{ .layout_idx = pair_layout });
+
+    const ret_out = try store.addCFStmt(.{ .ret = .{ .value = out } }, .test_fixture);
+    const mk_out = try store.addCFStmt(.{ .assign_struct = .{ .target = out, .fields = try store.addLocalSpan(&.{ names_read, extra_read }), .next = ret_out } }, .test_fixture);
+    const read_extra = try store.addCFStmt(.{ .assign_ref = .{ .target = extra_read, .op = LIR.RefOp.field(s, 1), .next = mk_out } }, .test_fixture);
+    const read_names = try store.addCFStmt(.{ .assign_ref = .{ .target = names_read, .op = LIR.RefOp.field(s, 0), .next = read_extra } }, .test_fixture);
+    const mk_s = try store.addCFStmt(.{ .assign_struct = .{ .target = s, .fields = try store.addLocalSpan(&.{ names, extra }), .next = read_names } }, .test_fixture);
+    const overwrite_extra = try store.addCFStmt(.{ .set_local = .{ .target = extra, .value = names, .mode = .replace_existing, .next = mk_s } }, .test_fixture);
+    const proc_id = try addProc(&store, &.{ names, extra }, &.{ names, extra, s, names_read, extra_read, out }, &.{}, overwrite_extra, pair_layout);
+
+    const stats = try run(testing.allocator, &store, &layouts, null);
+    try testing.expectEqual(@as(usize, 0), stats.beta_reductions);
+    try testing.expectEqual(LIR.RefOp.field(s, 0), store.getCFStmt(read_names).assign_ref.op);
+    try testing.expectEqual(LIR.RefOp.field(s, 1), store.getCFStmt(read_extra).assign_ref.op);
+    const fields = store.getLocalSpan(store.getCFStmt(mk_out).assign_struct.fields);
+    try testing.expectEqual(names_read, GuardedList.at(fields, 0));
+    try testing.expectEqual(extra_read, GuardedList.at(fields, 1));
 
     _ = try Arc.insert(&store, &layouts, .{ .roots = &.{proc_id} });
 }
