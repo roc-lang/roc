@@ -5500,7 +5500,7 @@ pub const Builder = struct {
                 };
             },
             // A construction's omission of a defaulted field instantiates the
-            // default's scheme at the substitution checking published for it
+            // default's scheme at the substitution checking recorded for it
             // (design.md "Defaulted Fields").
             .omission => |omission| {
                 const omitted = self.bodies().recordOmittedDefault(self.bodies().recordOmittedDefaults()[omission]);
