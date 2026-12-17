@@ -8,7 +8,9 @@
 //! The app region is two segments: one read-and-execute segment holding
 //! the `provides` windows and every image's code block (text, then its
 //! read-only data, without the atoms the program does not reach, then on
-//! AArch64 a veneer per import, `jump_window`), and one read-write segment
+//! AArch64 a veneer per import, `jump_window`, then the call frame
+//! information of the host and the placed code with its index,
+//! `eh_frame_link.zig`), and one read-write segment
 //! holding every image's data and zero-fill. Every reference left in an
 //! image is a patch site the link fills; an import resolves first inside
 //! the app region, then against the host's kept symbols, and an AArch64
@@ -36,9 +38,11 @@ const unit_walk = @import("unit_walk.zig");
 const fanout = @import("patch_fanout.zig");
 const link_output = @import("link_output.zig");
 const jump_window = @import("jump_window.zig");
+const eh_frame_link = @import("eh_frame_link.zig");
 
 const Allocator = std.mem.Allocator;
 const UnitImage = backend.dev.UnitImage;
+const eh_frame = backend.dev.object.eh_frame;
 const Executor = base.post_check_task_executor.Executor;
 
 const page_size: u64 = 4096;
@@ -48,6 +52,7 @@ const page_size: u64 = 4096;
 const aarch64_segment_align: u64 = 65536;
 const sym_size = 24;
 const PT_LOAD = 1;
+const PT_GNU_EH_FRAME = 0x6474e550;
 const PF_X = 1;
 const PF_W = 2;
 const PF_R = 4;
@@ -253,6 +258,46 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         rela_size = host.header.rela_size + count * rela_size_bytes;
         rx_size += rela_size;
     }
+    // The call frame information: the host's records, moved here, then
+    // each placed image's kept records, then a terminator, and the index
+    // over all of their FDEs that `PT_GNU_EH_FRAME` names. The records
+    // are contiguous, as unwinders walk them.
+    // The host's part is what its prelink recorded of it, so a link reads
+    // none of its records.
+    const host_records = host.ehRecords();
+    const eh_records = try gpa.alloc(eh_frame_link.ImageRecords, images.items.len);
+    @memset(eh_records, .{});
+    defer {
+        for (eh_records) |*records| records.deinit(gpa);
+        gpa.free(eh_records);
+    }
+    var app_fde_count: u64 = 0;
+    for (order.items) |index| {
+        eh_records[index] = try eh_frame_link.ImageRecords.plan(gpa, images.items[index].view, reached_atoms[index]);
+        app_fde_count += eh_records[index].fde_count;
+    }
+    const fde_count = host.ehIndex().len + app_fde_count;
+    const app_fdes = try gpa.alloc(eh_frame_link.PlacedFde, @intCast(app_fde_count));
+    defer gpa.free(app_fdes);
+    var eh_frame_vaddr: u64 = 0;
+    var eh_frame_size: u64 = 0;
+    var eh_frame_hdr_vaddr: u64 = 0;
+    const eh_frame_hdr_size: u64 = if (fde_count != 0) eh_frame_link.headerSize(fde_count) else 0;
+    if (fde_count != 0) {
+        rx_size = std.mem.alignForward(u64, rx_size, 8);
+        eh_frame_vaddr = host_prelink.app_base + rx_size;
+        eh_frame_size = host_records.len;
+        for (order.items) |index| {
+            places[index].eh_frame = eh_frame_vaddr + eh_frame_size;
+            places[index].eh_frame_size = eh_records[index].size;
+            eh_frame_size += eh_records[index].size;
+        }
+        eh_frame_size += eh_frame_link.terminator.len;
+        rx_size += eh_frame_size;
+        rx_size = std.mem.alignForward(u64, rx_size, 4);
+        eh_frame_hdr_vaddr = host_prelink.app_base + rx_size;
+        rx_size += eh_frame_hdr_size;
+    }
     const rw_offset = std.mem.alignForward(u64, app_offset + rx_size, segment_align);
     const rw_base = host_prelink.app_base + (rw_offset - app_offset);
     var rw_file_size: u64 = 0;
@@ -357,6 +402,23 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
             try headers.append(gpa, added);
         }
     }
+    if (fde_count != 0) {
+        const unwind = [_]struct { index: u32, name: []const u8, vaddr: u64, size: u64, alignment: u64 }{
+            .{ .index = host.header.eh_frame_index, .name = ".eh_frame", .vaddr = eh_frame_vaddr, .size = eh_frame_size, .alignment = 8 },
+            .{ .index = host.header.eh_frame_hdr_index, .name = ".eh_frame_hdr", .vaddr = eh_frame_hdr_vaddr, .size = eh_frame_hdr_size, .alignment = 4 },
+        };
+        for (unwind) |section| {
+            const offset = app_offset + (section.vaddr - host_prelink.app_base);
+            if (section.index != 0) {
+                const header = &headers.items[section.index];
+                header.addr = section.vaddr;
+                header.offset = offset;
+                header.size = section.size;
+            } else {
+                try headers.append(gpa, .{ .name = try addName(gpa, &names, section.name), .type = SHT_PROGBITS, .flags = SHF_ALLOC, .addr = section.vaddr, .offset = offset, .size = section.size, .link = 0, .info = 0, .addralign = section.alignment, .entsize = 0 });
+            }
+        }
+    }
     const first_global = 1 + app_symbol_count + (if (host_symtab) |symtab| symtab.info -| 1 else 0);
     if (host_symtab != null) {
         const symtab = &headers.items[host.header.symtab_index];
@@ -407,6 +469,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
                 },
                 .host => |vaddr| vaddr,
                 .missing => unreachable, // a missing host symbol failed the link above
+                .unbound => unreachable, // the walk resolved imports with the host
                 .pool => |entry| pool.address(entry, pool_base),
             };
         }
@@ -468,7 +531,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         }
         try fanout.addCopies(gpa, &copy_list, view.strings(), strtab_offset + place.strings);
         try fanout.addRanges(gpa, &symbol_ranges, index, view.symbols().len);
-        try fanout.addRanges(gpa, &site_ranges, index, view.sites().len);
+        try fanout.addRanges(gpa, &site_ranges, index, view.sitesOutsideEhFrame().len);
         try fanout.addRanges(gpa, &ref_ranges, index, view.atoms().len);
     }
     if (host_symtab) |symtab| try fanout.addCopies(gpa, &copy_list, hostBytes(host, symtab.offset + sym_size, symtab.size -| sym_size), symtab_offset + (1 + app_symbol_count) * sym_size);
@@ -492,6 +555,30 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     defer patches.deinit(gpa);
     for (site_ranges.items) |range| try patches.append(gpa, .{ .context = &context, .work = .{ .sites = range } });
     for (ref_ranges.items) |range| try patches.append(gpa, .{ .context = &context, .work = .{ .refs = range } });
+    // The call frame information's records, before the waves: the host's
+    // moved to their new place, then each image's kept ones with their
+    // addresses filled.
+    if (fde_count != 0) {
+        const records_out = mapped[@intCast(context.fileOffsetOf(eh_frame_vaddr))..][0..@intCast(eh_frame_size)];
+        @memcpy(records_out[0..host_records.len], host_records);
+        if (host_records.len != 0 and !eh_frame.moveFields(records_out[0..host_records.len], host.ehMoves(), host.section(host.header.eh_frame_index).addr, eh_frame_vaddr)) {
+            base.invariant("fast dev link invariant violated: the host's call frame pointers no longer fit once moved", .{});
+        }
+        var fde_at: usize = 0;
+        for (order.items) |index| {
+            const place = places[index];
+            const records = eh_records[index];
+            records.write(
+                images.items[index].view,
+                records_out[@intCast(place.eh_frame - eh_frame_vaddr)..][0..place.eh_frame_size],
+                place.eh_frame,
+                BlockCode{ .place = &places[index], .view = images.items[index].view },
+                app_fdes[fde_at..][0..records.fde_count],
+            );
+            fde_at += records.fde_count;
+        }
+        @memcpy(records_out[records_out.len - eh_frame_link.terminator.len ..], &eh_frame_link.terminator);
+    }
     try fanout.runTasks(gpa, executor, Task, copies.items);
     try fanout.runTasks(gpa, executor, Task, patches.items);
     for (copies.items) |task| timing.bytes_written += task.bytes;
@@ -527,8 +614,8 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
             },
             // Zero-fill: the window is already zero.
             .bss => {},
-            .debug_line, .debug_info, .debug_abbrev => unreachable, // image symbols live only in allocated regions
-            .pdata, .xdata => unreachable, // an ELF image carries no unwind regions
+            .debug_line, .debug_info, .debug_abbrev, .eh_frame => unreachable, // image symbols live only in the block, the data and the zero-fill
+            .pdata, .xdata => unreachable, // an ELF image carries no Windows unwind regions
         }
     }
     if (host.positionIndependent()) {
@@ -560,6 +647,21 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     const phdrs = mapped[@intCast(host.header.phdr_offset)..][0 .. host.header.phnum * 56];
     writeLoad(phdrs[host.header.first_spare * 56 ..][0..56], app_offset, host_prelink.app_base, rx_size, rx_size, PF_R | PF_X, segment_align);
     if (rw_mem_size != 0) writeLoad(phdrs[(host.header.first_spare + 1) * 56 ..][0..56], rw_offset, rw_base, rw_file_size, rw_mem_size, PF_R | PF_W, segment_align);
+    if (fde_count != 0) {
+        const hdr_offset = context.fileOffsetOf(eh_frame_hdr_vaddr);
+        eh_frame_link.writeHeader(mapped[@intCast(hdr_offset)..][0..@intCast(eh_frame_hdr_size)], eh_frame_hdr_vaddr, eh_frame_vaddr, host.ehIndex(), app_fdes) catch |err| switch (err) {
+            error.HeaderOutOfRange => unreachable, // the layout keeps every indexed address below `maxInt(i32)`
+        };
+        const entry = phdrs[host.header.eh_frame_phdr * 56 ..][0..56];
+        std.mem.writeInt(u32, entry[0..4], PT_GNU_EH_FRAME, .little);
+        std.mem.writeInt(u32, entry[4..8], PF_R, .little);
+        std.mem.writeInt(u64, entry[8..16], hdr_offset, .little);
+        std.mem.writeInt(u64, entry[16..24], eh_frame_hdr_vaddr, .little);
+        std.mem.writeInt(u64, entry[24..32], eh_frame_hdr_vaddr, .little);
+        std.mem.writeInt(u64, entry[32..40], eh_frame_hdr_size, .little);
+        std.mem.writeInt(u64, entry[40..48], eh_frame_hdr_size, .little);
+        std.mem.writeInt(u64, entry[48..56], 4, .little);
+    }
     var build_id = std.crypto.hash.sha2.Sha256.init(.{});
     build_id.update("roc-fast-dev-link-build-id-v1");
     build_id.update(&host.header.host_digest);
@@ -587,6 +689,17 @@ fn findHostSymbol(context: *const anyopaque, name: []const u8) ?u64 {
     return host.findSymbol(name);
 }
 
+/// The address of the code an image's call frame site names: its block
+/// atom, where the link moved it.
+const BlockCode = struct {
+    place: *const Place,
+    view: UnitImage.View,
+
+    pub fn of(self: BlockCode, site: UnitImage.Site) u64 {
+        return @intCast(@as(i64, @intCast(self.place.block - self.place.shift(self.view, site.target))) + site.addend);
+    }
+};
+
 const Place = struct {
     block: u64 = 0,
     /// The size of the image's compacted block: its reached atoms, in
@@ -599,6 +712,10 @@ const Place = struct {
     veneers: u64 = 0,
     data: u64 = 0,
     bss: u64 = 0,
+    /// The address of the image's kept call frame records
+    /// (`eh_frame_link.ImageRecords`).
+    eh_frame: u64 = 0,
+    eh_frame_size: u32 = 0,
     /// Offsets of the image's fragments in the output debug sections:
     /// abbrev, info, line.
     debug: [3]u64 = .{ 0, 0, 0 },
@@ -611,7 +728,8 @@ const Place = struct {
             .block => self.block,
             .data => self.data,
             .bss => self.bss,
-            .pdata, .xdata => unreachable, // an ELF image carries no unwind regions
+            .eh_frame => self.eh_frame,
+            .pdata, .xdata => unreachable, // an ELF image carries no Windows unwind regions
             .debug_abbrev => self.debug[0],
             .debug_info => self.debug[1],
             .debug_line => self.debug[2],
@@ -708,7 +826,8 @@ const Context = struct {
             .block => self.out[@intCast(self.fileOffsetOf(place.block))..][0..@intCast(place.block_size)],
             .data => self.out[@intCast(self.fileOffsetOf(place.data))..][0..len],
             .bss => &.{},
-            .pdata, .xdata => unreachable, // an ELF image carries no unwind regions
+            .pdata, .xdata => unreachable, // an ELF image carries no Windows unwind regions
+            .eh_frame => unreachable, // a link writes the call frame information with its records (`eh_frame_link.ImageRecords.write`)
             .debug_abbrev => self.out[@intCast(self.debug_offsets[0] + place.debug[0])..][0..len],
             .debug_info => self.out[@intCast(self.debug_offsets[1] + place.debug[1])..][0..len],
             .debug_line => self.out[@intCast(self.debug_offsets[2] + place.debug[2])..][0..len],
@@ -787,8 +906,8 @@ const Task = struct {
                     .block => 0,
                     .data => 1,
                     .bss => 2,
-                    .debug_line, .debug_info, .debug_abbrev => unreachable, // image symbols live only in allocated regions
-                    .pdata, .xdata => unreachable, // an ELF image carries no unwind regions
+                    .debug_line, .debug_info, .debug_abbrev, .eh_frame => unreachable, // image symbols live only in the block, the data and the zero-fill
+                    .pdata, .xdata => unreachable, // an ELF image carries no Windows unwind regions
                 }
             ]), .little);
             std.mem.writeInt(u64, entry[8..16], place.symbolAddress(view, @intCast(range.first + at)), .little);
@@ -803,7 +922,7 @@ const Task = struct {
         const place = context.places[range.image];
         const addresses = context.resolved[range.image];
         const atoms_reached = context.reached_atoms[range.image];
-        for (view.sites()[range.first..][0..range.count]) |site| {
+        for (view.sitesOutsideEhFrame()[range.first..][0..range.count]) |site| {
             if (view.siteAtom(site)) |atom| if (!atoms_reached[atom]) continue;
             const region: UnitImage.Region = @fromBackingInt(site.region);
             const kind: UnitImage.SiteKind = @fromBackingInt(site.kind);
@@ -886,7 +1005,7 @@ fn valueRange(view: UnitImage.View, found: SymbolRef, window: host_prelink.Windo
     return switch (@as(UnitImage.Region, @fromBackingInt(symbol.region))) {
         .data => .{ symbol.value, symbol.value + @min(symbol.size, window.size) },
         .block, .bss => null,
-        .debug_line, .debug_info, .debug_abbrev, .pdata, .xdata => unreachable, // image symbols live only in the block, the data and the zero-fill
+        .debug_line, .debug_info, .debug_abbrev, .eh_frame, .pdata, .xdata => unreachable, // image symbols live only in the block, the data and the zero-fill
     };
 }
 
@@ -901,7 +1020,8 @@ fn relativeSite(view: UnitImage.View, site: UnitImage.Site, atoms_reached: []con
         .block => base.invariant("fast dev link invariant violated: position-independent code holds an absolute word", .{}),
         // Debug words are not loaded.
         .debug_line, .debug_info, .debug_abbrev => return false,
-        .bss, .pdata, .xdata => unreachable, // a site is a field in an ELF image's block, data or debug sections
+        .eh_frame => unreachable, // call frame information holds only PC-relative fields
+        .bss, .pdata, .xdata => unreachable, // a site is a field in an ELF image's block, data, call frame information or debug sections
     }
     if (range) |bounds| return site.offset >= bounds[0] and site.offset + 8 <= bounds[1];
     return true;
@@ -909,7 +1029,7 @@ fn relativeSite(view: UnitImage.View, site: UnitImage.Site, atoms_reached: []con
 
 fn relativeSiteCount(view: UnitImage.View, atoms_reached: []const bool, range: ?[2]u64) u64 {
     var count: u64 = 0;
-    for (view.sites()) |site| count += @intFromBool(relativeSite(view, site, atoms_reached, range));
+    for (view.sitesOutsideEhFrame()) |site| count += @intFromBool(relativeSite(view, site, atoms_reached, range));
     return count;
 }
 
@@ -919,7 +1039,7 @@ fn relativeSiteCount(view: UnitImage.View, atoms_reached: []const bool, range: ?
 /// end of the entries written.
 fn writeRelatives(table: []u8, at_start: usize, r_type: u64, view: UnitImage.View, place: Place, resolved: []const u64, atoms_reached: []const bool, range: ?[2]u64, window_address: u64) usize {
     var at = at_start;
-    for (view.sites()) |site| {
+    for (view.sitesOutsideEhFrame()) |site| {
         if (!relativeSite(view, site, atoms_reached, range)) continue;
         // A block target names its atom, which sits where the compaction
         // moved it; a word in writable data names a reached atom.

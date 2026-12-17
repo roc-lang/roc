@@ -681,41 +681,24 @@ pub fn extractModuleDocsWithOptions(
         .projection = options.public_type,
     }, &entries_list);
 
-    // Build hierarchical structure: move methods under their parent types
-    var i: usize = 0;
-    while (i < entries_list.items.len) {
-        const entry = &entries_list.items[i];
-
-        // Check if this is a method (name contains ".")
-        if (std.mem.findScalarLast(u8, entry.name, '.')) |dot_idx| {
-            const parent_name = entry.name[0..dot_idx];
-            const method_short_name = entry.name[dot_idx + 1 ..];
-
-            // Find parent type in entries_list
-            var parent_idx_opt: ?usize = null;
-            for (entries_list.items, 0..) |*potential_parent, idx| {
-                if (std.mem.eql(u8, potential_parent.name, parent_name)) {
-                    parent_idx_opt = idx;
-                    break;
-                }
-            }
-
-            if (parent_idx_opt) |parent_idx| {
-                const parent = &entries_list.items[parent_idx];
-
-                const method_entry = try moveEntryForReparenting(gpa, entry, method_short_name);
-
-                // Add to parent's children
-                try appendChildEntry(gpa, parent, method_entry);
-
-                // Remove from top-level list (preserving source order)
-                var removed = entries_list.orderedRemove(i);
-                removed.deinit(gpa);
-                continue; // Don't increment i, check same position again
-            }
+    // Build hierarchical structure: move methods under their parent types.
+    // Each dotted entry moves under the first entry still at the top level
+    // whose name is everything before its last dot.
+    {
+        var level = try EntryLevel.init(gpa, try entries_list.toOwnedSlice(gpa));
+        errdefer level.deinit(gpa);
+        for (0..level.entries.items.len) |i| {
+            const entry_name = level.entries.items[i].name;
+            const dot_idx = std.mem.findScalarLast(u8, entry_name, '.') orelse continue;
+            const parent_idx = level.find(entry_name[0..dot_idx]) orelse continue;
+            const children = try level.childLevel(gpa, parent_idx);
+            var method_entry = try level.take(gpa, i, entry_name[dot_idx + 1 ..]);
+            children.append(gpa, method_entry) catch |err| {
+                method_entry.deinit(gpa);
+                return err;
+            };
         }
-
-        i += 1;
+        entries_list = .fromOwnedSlice(try level.finish(gpa));
     }
 
     // Re-parent Builtin opaque type's children to their proper parent types.
@@ -1316,20 +1299,27 @@ fn reparentBuiltinChildren(gpa: Allocator, entries_list: *std.ArrayList(DocModel
         }
     }
     const bi = builtin_idx orelse return;
-    const builtin_children = entries_list.items[bi].children;
 
-    // Process each child—move it under its proper parent
-    for (builtin_children) |child| {
-        try reparentDottedChildInto(gpa, entries_list, child);
+    {
+        var level = try EntryLevel.init(gpa, try entries_list.toOwnedSlice(gpa));
+        errdefer level.deinit(gpa);
+
+        // Move each of the Builtin entry's children under its proper parent,
+        // then remove the Builtin entry itself.
+        const builtin_children = level.entries.items[bi].children;
+        level.entries.items[bi].children = &.{};
+        for (builtin_children, 0..) |child, moved| {
+            reparentDottedChildInto(gpa, &level, child) catch |err| {
+                for (builtin_children[moved + 1 ..]) |*rest| rest.deinit(gpa);
+                gpa.free(builtin_children);
+                return err;
+            };
+        }
+        gpa.free(builtin_children);
+        var builtin_entry = try level.take(gpa, bi, "");
+        builtin_entry.deinit(gpa);
+        entries_list.* = .fromOwnedSlice(try level.finish(gpa));
     }
-
-    // Free the Builtin entry's children array (entries were moved out)
-    gpa.free(builtin_children);
-    entries_list.items[bi].children = try gpa.alloc(DocModel.DocEntry, 0);
-
-    // Remove the Builtin entry itself (preserving source order)
-    var builtin_entry = entries_list.orderedRemove(bi);
-    builtin_entry.deinit(gpa);
 
     // Also strip "Builtin." prefix from top-level entries and re-parent them.
     const prefix = "Builtin.";
@@ -1343,104 +1333,197 @@ fn reparentBuiltinChildren(gpa: Allocator, entries_list: *std.ArrayList(DocModel
         }
     }
 
-    // Second pass: re-parent dotted entries under their parent types
-    var j: usize = 0;
-    while (j < entries_list.items.len) {
-        const entry = &entries_list.items[j];
-        if (std.mem.findScalar(u8, entry.name, '.')) |dot_idx| {
-            const parent_name = entry.name[0..dot_idx];
-            const method_short_name = entry.name[dot_idx + 1 ..];
-
-            var parent_idx_opt: ?usize = null;
-            for (entries_list.items, 0..) |*potential_parent, idx| {
-                if (idx != j and std.mem.eql(u8, potential_parent.name, parent_name)) {
-                    parent_idx_opt = idx;
-                    break;
-                }
-            }
-
-            if (parent_idx_opt) |parent_idx| {
-                const parent_ptr = &entries_list.items[parent_idx];
-                const method_entry = try moveEntryForReparenting(gpa, entry, method_short_name);
-
-                if (std.mem.findScalar(u8, method_short_name, '.')) |_| {
-                    var children_list = std.ArrayList(DocModel.DocEntry).empty;
-                    for (parent_ptr.children) |c| {
-                        try children_list.append(gpa, c);
-                    }
-                    gpa.free(parent_ptr.children);
-                    try reparentDottedChildInto(gpa, &children_list, method_entry);
-                    parent_ptr.children = try children_list.toOwnedSlice(gpa);
-                } else {
-                    try appendChildEntry(gpa, parent_ptr, method_entry);
-                }
-
-                var removed = entries_list.orderedRemove(j);
-                removed.deinit(gpa);
-                continue;
-            }
+    // Second pass: each dotted entry moves under the first other entry still
+    // at the top level whose name is everything before its first dot.
+    var level = try EntryLevel.init(gpa, try entries_list.toOwnedSlice(gpa));
+    errdefer level.deinit(gpa);
+    for (0..level.entries.items.len) |j| {
+        const name = level.entries.items[j].name;
+        const dot_idx = std.mem.findScalar(u8, name, '.') orelse continue;
+        const parent_idx = level.find(name[0..dot_idx]) orelse continue;
+        const children = try level.childLevel(gpa, parent_idx);
+        var method_entry = try level.take(gpa, j, name[dot_idx + 1 ..]);
+        if (std.mem.findScalar(u8, method_entry.name, '.') != null) {
+            try reparentDottedChildInto(gpa, children, method_entry);
+        } else {
+            children.append(gpa, method_entry) catch |err| {
+                method_entry.deinit(gpa);
+                return err;
+            };
         }
-        j += 1;
     }
+    entries_list.* = .fromOwnedSlice(try level.finish(gpa));
 }
 
-/// Recursively re-parent a child with a dotted name into the correct position in children_list.
+/// Place `child` in `level`: a child with a dotted name goes under the first
+/// entry named by everything before its first dot, which is created as an
+/// empty group if missing, keeping only the rest of its name.
 fn reparentDottedChildInto(
     gpa: Allocator,
-    children_list: *std.ArrayList(DocModel.DocEntry),
+    level: *EntryLevel,
     child: DocModel.DocEntry,
 ) Allocator.Error!void {
-    const dot_idx = std.mem.findScalar(u8, child.name, '.') orelse {
-        try children_list.append(gpa, child);
-        return;
-    };
+    var placed = child;
+    errdefer placed.deinit(gpa);
+    var current = level;
+    while (std.mem.findScalar(u8, placed.name, '.')) |dot_idx| {
+        const parent_idx = current.find(placed.name[0..dot_idx]) orelse blk: {
+            const group_name = try gpa.dupe(u8, placed.name[0..dot_idx]);
+            errdefer gpa.free(group_name);
+            try current.append(gpa, .{
+                .name = group_name,
+                .kind = .nominal,
+                .type_signature = null,
+                .doc_comment = null,
+                .children = &.{},
+            });
+            break :blk current.entries.items.len - 1;
+        };
 
-    const parent_name = child.name[0..dot_idx];
-    const remainder = child.name[dot_idx + 1 ..];
-
-    var parent: ?*DocModel.DocEntry = null;
-    for (children_list.items) |*entry| {
-        if (std.mem.eql(u8, entry.name, parent_name)) {
-            parent = entry;
-            break;
-        }
+        const short_name = try gpa.dupe(u8, placed.name[dot_idx + 1 ..]);
+        gpa.free(placed.name);
+        placed.name = short_name;
+        current = try current.childLevel(gpa, parent_idx);
     }
-
-    if (parent == null) {
-        const group_name = try gpa.dupe(u8, parent_name);
-        errdefer gpa.free(group_name);
-        const empty = try gpa.alloc(DocModel.DocEntry, 0);
-        errdefer gpa.free(empty);
-
-        try children_list.append(gpa, DocModel.DocEntry{
-            .name = group_name,
-            .kind = .nominal,
-            .type_signature = null,
-            .doc_comment = null,
-            .children = empty,
-        });
-        parent = &children_list.items[children_list.items.len - 1];
-    }
-
-    const p = parent.?;
-
-    var new_child = child;
-    const short_name = try gpa.dupe(u8, remainder);
-    gpa.free(child.name);
-    new_child.name = short_name;
-
-    if (std.mem.findScalar(u8, remainder, '.')) |_| {
-        var sub_children = std.ArrayList(DocModel.DocEntry).empty;
-        for (p.children) |c| {
-            try sub_children.append(gpa, c);
-        }
-        gpa.free(p.children);
-        try reparentDottedChildInto(gpa, &sub_children, new_child);
-        p.children = try sub_children.toOwnedSlice(gpa);
-    } else {
-        try appendChildEntry(gpa, p, new_child);
-    }
+    try current.append(gpa, placed);
 }
+
+/// One level of the docs entry tree while entries move between levels.
+/// Names are indexed so finding an entry's parent costs the same no matter
+/// how many entries the level holds, and each entry's children collect in a
+/// level of their own until `finish` turns every level back into slices.
+const EntryLevel = struct {
+    const none = std.math.maxInt(usize);
+
+    entries: std.ArrayList(DocModel.DocEntry) = .empty,
+    /// Per entry: the level its children collect in, once it gains one.
+    child_levels: std.ArrayList(?*EntryLevel) = .empty,
+    /// Per entry: whether it moved to another level.
+    taken: std.ArrayList(bool) = .empty,
+    /// Per entry: the next entry with the same name, or `none`.
+    next_same_name: std.ArrayList(usize) = .empty,
+    /// The first entry still in the level with each name.
+    first_by_name: std.StringHashMapUnmanaged(usize) = .empty,
+    /// The last entry with each name, for chaining appends.
+    last_by_name: std.StringHashMapUnmanaged(usize) = .empty,
+
+    /// A level holding `owned`, which the level frees.
+    fn init(gpa: Allocator, owned: []DocModel.DocEntry) Allocator.Error!EntryLevel {
+        var level: EntryLevel = .{ .entries = .fromOwnedSlice(owned) };
+        errdefer level.deinit(gpa);
+        try level.child_levels.ensureTotalCapacity(gpa, owned.len);
+        try level.taken.ensureTotalCapacity(gpa, owned.len);
+        try level.next_same_name.ensureTotalCapacity(gpa, owned.len);
+        for (0..owned.len) |i| try level.index(gpa, i);
+        return level;
+    }
+
+    fn index(level: *EntryLevel, gpa: Allocator, i: usize) Allocator.Error!void {
+        try level.child_levels.append(gpa, null);
+        try level.taken.append(gpa, false);
+        try level.next_same_name.append(gpa, none);
+        const name = level.entries.items[i].name;
+        const last = try level.last_by_name.getOrPut(gpa, name);
+        if (last.found_existing) {
+            level.next_same_name.items[last.value_ptr.*] = i;
+        } else {
+            try level.first_by_name.put(gpa, name, i);
+        }
+        last.value_ptr.* = i;
+    }
+
+    fn append(level: *EntryLevel, gpa: Allocator, entry: DocModel.DocEntry) Allocator.Error!void {
+        try level.entries.append(gpa, entry);
+        level.index(gpa, level.entries.items.len - 1) catch |err| {
+            _ = level.entries.pop();
+            return err;
+        };
+    }
+
+    /// The first entry still in the level named `name`.
+    fn find(level: *const EntryLevel, name: []const u8) ?usize {
+        return level.first_by_name.get(name);
+    }
+
+    /// The level collecting entry `i`'s children, seeded with the children
+    /// it already has.
+    fn childLevel(level: *EntryLevel, gpa: Allocator, i: usize) Allocator.Error!*EntryLevel {
+        if (level.child_levels.items[i]) |child_level| return child_level;
+        const child_level = try gpa.create(EntryLevel);
+        errdefer gpa.destroy(child_level);
+        child_level.* = try EntryLevel.init(gpa, level.entries.items[i].children);
+        level.entries.items[i].children = &.{};
+        level.child_levels.items[i] = child_level;
+        return child_level;
+    }
+
+    /// Moves entry `i` out of the level, renamed to `short_name`, with its
+    /// children complete. What stays behind is freed by `finish`.
+    fn take(level: *EntryLevel, gpa: Allocator, i: usize, short_name: []const u8) Allocator.Error!DocModel.DocEntry {
+        std.debug.assert(!level.taken.items[i]);
+        if (level.child_levels.items[i]) |child_level| {
+            level.entries.items[i].children = try child_level.finish(gpa);
+            gpa.destroy(child_level);
+            level.child_levels.items[i] = null;
+        }
+        const name = level.entries.items[i].name;
+        const moved = try moveEntryForReparenting(gpa, &level.entries.items[i], short_name);
+        level.taken.items[i] = true;
+        const first = level.first_by_name.getPtr(name).?;
+        if (first.* == i) {
+            var next = level.next_same_name.items[i];
+            while (next != none and level.taken.items[next]) next = level.next_same_name.items[next];
+            if (next == none) {
+                _ = level.first_by_name.remove(name);
+            } else {
+                first.* = next;
+            }
+        }
+        return moved;
+    }
+
+    /// The entries still in the level, in order, each with its children,
+    /// and frees the rest of the level.
+    fn finish(level: *EntryLevel, gpa: Allocator) Allocator.Error![]DocModel.DocEntry {
+        for (level.entries.items, level.child_levels.items) |*entry, *child_level| {
+            const children = child_level.* orelse continue;
+            entry.children = try children.finish(gpa);
+            gpa.destroy(children);
+            child_level.* = null;
+        }
+        var kept: usize = 0;
+        for (level.entries.items, level.taken.items) |*entry, taken| {
+            if (taken) {
+                entry.deinit(gpa);
+            } else {
+                level.entries.items[kept] = entry.*;
+                kept += 1;
+            }
+        }
+        level.entries.shrinkRetainingCapacity(kept);
+        const result = try level.entries.toOwnedSlice(gpa);
+        level.deinit(gpa);
+        return result;
+    }
+
+    fn deinit(level: *EntryLevel, gpa: Allocator) void {
+        for (level.entries.items, 0..) |*entry, i| {
+            if (i < level.child_levels.items.len) {
+                if (level.child_levels.items[i]) |child_level| {
+                    child_level.deinit(gpa);
+                    gpa.destroy(child_level);
+                }
+            }
+            entry.deinit(gpa);
+        }
+        level.entries.deinit(gpa);
+        level.child_levels.deinit(gpa);
+        level.taken.deinit(gpa);
+        level.next_same_name.deinit(gpa);
+        level.first_by_name.deinit(gpa);
+        level.last_by_name.deinit(gpa);
+    }
+};
 
 // --- Internal helpers ---
 
@@ -3475,18 +3558,8 @@ fn joinLines(gpa: Allocator, lines: []const []const u8) Allocator.Error![]u8 {
     return result;
 }
 
-/// Append a child entry to a parent's children slice, reallocating in place.
-/// This replaces the repeated pattern of: create ArrayList, copy all old children,
-/// append new child, free old slice, toOwnedSlice.
-fn appendChildEntry(gpa: Allocator, parent: *DocModel.DocEntry, child: DocModel.DocEntry) Allocator.Error!void {
-    const old = parent.children;
-    const new_children = try gpa.alloc(DocModel.DocEntry, old.len + 1);
-    @memcpy(new_children[0..old.len], old);
-    new_children[old.len] = child;
-    gpa.free(old);
-    parent.children = new_children;
-}
-
+/// Moves `entry` out under the name `short_name`, leaving behind a husk
+/// that still owns only its original name.
 fn moveEntryForReparenting(
     gpa: Allocator,
     entry: *DocModel.DocEntry,
@@ -3645,4 +3718,108 @@ test "issue 11592: inferred nested function tag payloads stay compact" {
         try std.testing.expectEqual(DocType.Layout.compact, tag.layout);
         try std.testing.expectEqual(@as(usize, 1), tag.args.len);
     }
+}
+
+/// Counts every byte an allocation or an in-place growth hands out, so the
+/// total measures the work of building the extracted entries.
+const AllocatedBytesCounter = struct {
+    child: Allocator,
+    total_bytes: usize = 0,
+
+    fn allocator(self: *AllocatedBytesCounter) Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            },
+        };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *AllocatedBytesCounter = @ptrCast(@alignCast(ctx));
+        const result = self.child.rawAlloc(len, alignment, ret_addr);
+        if (result != null) self.total_bytes += len;
+        return result;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *AllocatedBytesCounter = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        if (new_len > memory.len) self.total_bytes += new_len - memory.len;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *AllocatedBytesCounter = @ptrCast(@alignCast(ctx));
+        const result = self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        if (result != null and new_len > memory.len) self.total_bytes += new_len - memory.len;
+        return result;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *AllocatedBytesCounter = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+/// Bytes allocated while extracting docs for one type with `method_count` methods.
+fn bytesToExtractTypeWithMethods(method_count: usize) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!usize {
+    const gpa = std.testing.allocator;
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(gpa);
+    try source.appendSlice(gpa, "Builtin :: [].{\n    Owner :: [OwnerTag].{\n");
+    for (0..method_count) |i| {
+        try source.print(gpa, "        m{d:0>5} : Owner -> Owner\n", .{i});
+        try source.print(gpa, "        m{d:0>5} = |value| value\n", .{i});
+    }
+    try source.appendSlice(gpa, "    }\n}\n");
+
+    var env = try ModuleEnv.init(gpa, source.items);
+    defer env.deinit();
+    const ast = try @import("parse").file(gpa, &env.common);
+    defer ast.deinit();
+    try std.testing.expectEqual(0, ast.tokenize_diagnostics.items.len);
+    try std.testing.expectEqual(0, ast.parse_diagnostics.items.len);
+    try env.initCIRFields("Builtin");
+    var can = try @import("can").Can.initBuiltin(@import("can").CoreCtx.testing(gpa, gpa), &env, ast);
+    defer can.deinit();
+    try can.canonicalizeFile();
+    try can.validateForChecking();
+    const diagnostics = try env.getDiagnostics();
+    defer gpa.free(diagnostics);
+    try std.testing.expectEqual(0, diagnostics.len);
+
+    var counter: AllocatedBytesCounter = .{ .child = gpa };
+    var docs = try extractModuleDocsWithOptions(counter.allocator(), &env, "Builtin", null, .{});
+    defer docs.deinit(counter.allocator());
+
+    try std.testing.expectEqual(1, docs.entries.len);
+    try std.testing.expectEqualStrings("Owner", docs.entries[0].name);
+    try std.testing.expectEqual(method_count, docs.entries[0].children.len);
+    return counter.total_bytes;
+}
+
+// Reproduces the quadratic reparenting from the tooling scaling report.
+// Moving each method under its owning type must cost the same for every
+// method, so doubling the methods at most doubles the bytes extraction
+// allocates. Growing the owner's children by one element per method copies
+// the whole list each time, which makes the total quadratic.
+test "issue 13547: reparenting methods under their type allocates linearly in the method count" {
+    const small = try bytesToExtractTypeWithMethods(128);
+    const medium = try bytesToExtractTypeWithMethods(256);
+    const large = try bytesToExtractTypeWithMethods(512);
+
+    const first_increase = medium - small;
+    const second_increase = large - medium;
+    std.testing.expect(second_increase <= 2 * first_increase) catch |err| {
+        std.debug.print(
+            "extraction allocated {d} / {d} / {d} bytes for 128 / 256 / 512 methods; " ++
+                "increases {d} then {d}\n",
+            .{ small, medium, large, first_increase, second_increase },
+        );
+        return err;
+    };
 }

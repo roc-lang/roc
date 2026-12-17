@@ -111,9 +111,19 @@ cd "$repo_root"
 # unchanged on both targets; the limit's setup ahead of the loop and the
 # loop's exit branch take one more instruction on x64musl, 109 to 110, and
 # three more on arm64musl, 90 to 93.
+# A list's byte count is bounded by the largest signed pointer-sized integer,
+# since its capacity word keeps a bit for the seamless-slice tag. The fixture's
+# `List.repeat` length is only known at run time, so its allocation tests that
+# bound: on x64musl a sign test on the length and a cold call to the crash,
+# 110 to 113, with the compare loop unchanged. arm64musl goes from 93 to 91.
+# Releasing an ordinary join parameter right after the join body's last read
+# places the `bytes` decref right after `match_extension`, before comparing its
+# result against `n`, instead of deferring the release to that branch. Both
+# targets keep the pinned eight-byte compare loop and byte tail unchanged:
+# x64musl goes from 113 to 114 and arm64musl goes from 91 to 90.
 expectations=(
-    "x64musl:110"
-    "arm64musl:93"
+    "x64musl:114"
+    "arm64musl:90"
 )
 
 failed=0
