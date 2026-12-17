@@ -10,7 +10,12 @@ const roc_target = @import("roc_target");
 const compile_build = @import("../compile_build.zig");
 const BuildEnv = compile_build.BuildEnv;
 
-fn expectReportsErrors(source: []const u8, strategy: base.SpecializationStrategy) !void {
+const ReportsErrorsTestError = compile_build.InitError ||
+    std.Io.Dir.WriteFileError ||
+    std.Io.Dir.RealPathFileAllocError ||
+    error{TestUnexpectedResult};
+
+fn expectReportsErrors(source: []const u8, strategy: base.SpecializationStrategy) ReportsErrorsTestError!void {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
