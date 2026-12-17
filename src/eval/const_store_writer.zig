@@ -549,7 +549,10 @@ pub const Writer = struct {
         // function type alone, as an empty list of functions does).
         const functions = try self.planFunctions(request.plan);
         const imaged = functions != .lss and !try self.valueHoldsFunction(request) and self.partTypeIsVariableFree(request.ty);
-        if (imaged) return self.fillPartImage(node, request.plan, layout_idx, request.ty, part);
+        if (imaged) {
+            const unboxed = self.recursionPayload(request.plan, layout_idx, part);
+            return self.fillPartImage(node, request.plan, unboxed.layout_idx, request.ty, unboxed.value);
+        }
         const requests_start = self.store_requests.items.len;
         const children = &self.store_requests;
         const finish: StoreFinish = switch (self.constPlan(request.plan).*) {
@@ -603,6 +606,24 @@ pub const Writer = struct {
                 return .{ .layout_idx = boxed.getIdx(), .value = .{ .ptr = payload } };
             },
         }
+    }
+
+    /// The value a part of plan `plan` at `layout_idx` is: where a recursive
+    /// type closes its recursion, its layout holds the part behind a box the
+    /// plan does not name, and the part is that box's payload. An image is
+    /// of the part itself, at the layout its type alone decides (design.md
+    /// "Stored Images").
+    fn recursionPayload(self: *Writer, plan: LirProgram.ConstPlanId, layout_idx: layout.Idx, value: Value) struct { layout_idx: layout.Idx, value: Value } {
+        var structural = plan;
+        while (true) switch (self.constPlan(structural).*) {
+            .named => |named| structural = named.backing,
+            .box => return .{ .layout_idx = layout_idx, .value = value },
+            .pending, .layout_only, .zst, .scalar, .str, .list, .tuple, .record, .tag_union, .fn_value, .erased_fn, .boxy_fn => break,
+        };
+        const boxed = self.program.layouts.getLayout(layout_idx);
+        if (boxed.tag != .box) return .{ .layout_idx = layout_idx, .value = value };
+        const payload = self.readBoxDataPointer(value) orelse writerInvariant("a recursive type's box held a null payload pointer");
+        return .{ .layout_idx = boxed.getIdx(), .value = .{ .ptr = payload } };
     }
 
     /// Store `value` of `plan` at `layout_idx`, of the program's stored type
