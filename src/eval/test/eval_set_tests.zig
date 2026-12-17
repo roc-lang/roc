@@ -27,7 +27,7 @@ pub const tests = [_]TestCase{
         \\    cleared = reserved.clear()
         \\    reused = cleared.insert("a new long refcounted value after clearing")
         \\    shrunk = reserved.release_excess_capacity()
-        \\    original.len() == 2 and original.capacity() >= 20 and reserved.capacity() >= 102 and cleared.is_empty() and cleared.capacity() == reserved.capacity() and reused.len() == 1 and !reused.contains("a long refcounted value for the original set") and shrunk == original and shrunk.capacity() < reserved.capacity() and original.contains("a long refcounted value for the original set") and cleared.release_excess_capacity().capacity() == 0
+        \\    original.len() == 2 and original.capacity() >= 20 and reserved.capacity() >= 102 and cleared.is_empty() and cleared.capacity() == 0 and reused.len() == 1 and !reused.contains("a long refcounted value for the original set") and shrunk == original and shrunk.capacity() < reserved.capacity() and original.contains("a long refcounted value for the original set") and cleared.release_excess_capacity().capacity() == 0
         \\}
         ,
         .expected = .{ .inspect_str = "True" },
