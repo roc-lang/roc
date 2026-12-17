@@ -7516,12 +7516,13 @@ A use of a name a destructuring scheme alias binds (`(f, _) = Hooks.pair`,
 `{ twice } = rec`) instantiates the declaration's lookup at that use: the
 evidence pass records the quantified variables of the name's scheme beside
 the use's site substitution (`StaticDispatchPlanTable.destructured_uses`),
-and the use's edge (`LiteralEdge.use` at the use) instantiates the lookup's
-callee at the lookup's substitution with those variables at the use's
-types. The lookup itself is no edge. Boxy lowers the declaration at each use
-and reads the lookup's literal arguments from the use's edge
-(`Builder.destructured_use`); Monotype reads the instance its closed type
-names. A variable of the declaration the name does not mention, and any
+none for a name whose type has no variable (`s` in `(s, _) = pair`), whose
+use instantiates the lookup all the same; and the use's edge
+(`LiteralEdge.use` at the use) instantiates the lookup's callee at the
+lookup's substitution with those variables at the use's types. The lookup
+itself is no edge. Boxy lowers the declaration at each use and reads the
+lookup's literal arguments from the use's edge (`Builder.destructured_use`);
+Monotype reads the instance its closed type names. A variable of the declaration the name does not mention, and any
 variable no scheme around an edge quantifies and that is not decided, is
 fixed by no use: the instance at such a type is a sealed root, as a literal
 there is converted at the sealed type, so every read names an instance.
@@ -20652,7 +20653,13 @@ A unit's calls compile against the export interfaces other units recorded, so
 a unit lowers only after the unit of every module its lowering sees (its
 checked module's lowering visibility, the modules of
 `collectImportedArtifactViews`): a lowering names workers only of modules it
-sees. Its dependencies (`Coordinator.unitDependencyKeys`) are its direct
+sees. A module sees the public API dependencies of every module it sees, and
+a module's public API dependencies hold the owner of every type its checked
+types name, not only those its signatures and referenced values reach: an
+importer fills the type tables of the module's generic workers from the
+needs their unit exports, and those needs name the types the workers' bodies
+use, such as a local annotated with a nominal type of a module the importer
+does not import. A unit's dependencies (`Coordinator.unitDependencyKeys`) are its direct
 imports and every seen module outside its import closure; a seen module inside
 the closure is a dependency of a dependency, whose unit is done before the
 dependency's. A module sees a module outside its import closure when a type
@@ -28497,6 +28504,18 @@ metadata reads of the copied descriptor require only that saved value. When
 assignment or loop rebinding replaces a list, existing descriptor copies keep
 their saved values.
 
+A field read that yields no refcounted data, out of a concrete struct, is the
+same kind of read: it copies bytes of the struct's saved representation. It
+records no allocation demand and does not extend the liveness of the struct's
+units, nor of the place the struct borrows from. A pure alias of a concrete
+struct whose every use is such a read is a representation alias, exactly as a
+list descriptor alias is, and it carries its source's residual shell. So
+`props = state.props` followed by a call consuming `state` and a later read of
+`props.wide` hands `state` to the call without a retain, and the callee updates
+its lists in place. A read of a refcounted field still needs the unit live. A
+dynamic product's field reads stay ordinary reads, because releasing the
+product reads its descriptor local.
+
 The certifier independently permits metadata reads and descriptor copies from
 bound list representations after their units move or die. It preserves their
 original allocation identity: any later payload read, retain, or ownership
@@ -32499,6 +32518,36 @@ restore is emitted. AArch64 does not treat V8-V15 as a persistent 128-bit
 vector resource because its ABI preserves only their low 64 bits; a live Q
 value is spilled before a call.
 
+Scalar locals may also be resident. An immutable, single-definition, unaliased
+local whose runtime representation is a 64-bit integer, a pointer, Dec, or a
+128-bit integer stays in callee-saved general registers (a register pair for 128
+bits), or as the immediate it was bound to, from its definition through the
+stack plan's live range that the definition starts. Its planned slot remains its
+home. No resident takes the register that a frame-replacing call uses to address
+the caller's stack arguments. Residency lasts only within a straight-line run: a
+statement continues the run only when its one plan successor is its own `next`
+and nothing else reaches that successor; a frame-replacing call never continues
+it. A statement that ends the run writes home every resident that may be read
+after it, at its start, and drops them all once emitted; a branch environment
+capture writes home and drops every resident. Callee-saved registers survive
+calls, so calls write nothing home. Temporaries take caller-saved registers
+first. When none is free, one resident that the current statement has not read
+is written home and its register is reused; failing that, one the statement has
+read is written home and its registers are reused, and its `resident` location
+reads the home slot until the statement ends. A statement may branch or loop
+internally, and a write emitted after that point runs on only some of its paths.
+So before a statement's first internal jump or loop head, every resident held in
+registers is written home, and from then on an eviction chooses only a resident
+already at home; a home written for a read after that point serves only that
+read. A lookup of a resident yields a `resident` location: consumers copy its
+registers or ask for its home, never free or write them, and read them only
+after their last temporary allocation, so the instruction-selection budget below
+holds whatever is resident. A nested helper function compiled partway through a
+statement has no residents of its own and never touches the statement's.
+Narrower integers and booleans are never resident, because their consumers rely
+on the extension that a sized home load performs. The live ranges and positions
+come from the same stack plan solve; residency adds no analysis of its own.
+
 The number of simultaneously live instruction-selection temporaries must be
 bounded by the emitted operation, never by source or layout nesting depth.
 Explicit emission worklists carry stack offsets and reuse their
@@ -35542,13 +35591,19 @@ the `provides` symbols, places the reached images after the host at
 addresses that are a function of their content digests (in an ELF link,
 each run of an image's consecutive reached atoms keeps its bytes together
 and the alignment its image offsets had), resolves imports
-(app region first, then host), fills the output through a shared mapping on
-the compilation's worker threads, writes the provide windows, program
+(app region first, then host), fills the output on the compilation's worker
+threads, writes the provide windows, program
 headers, build id (a hash of the host's and the images' content digests),
 symbol table, debug fragments and section headers, and gives the file its
 name. A fixup writes into the referring site, never into the referent, and
 every region an image owns is disjoint from every other image's, so the
-workers never write the same bytes. Output bytes are a function of the host's
+workers never write the same bytes. The workers write into a shared mapping
+of the file, except on Windows and on a Linux filesystem that cannot
+allocate the file's blocks ahead of time: there they write into a buffer
+holding the bytes written so far, and the finished buffer goes to the file
+in one sequential write. Windows writes a file filled through a mapped view
+back to disk several times more slowly than one written in one pass, and
+starting the program waits for that write-back. Output bytes are a function of the host's
 content, the images' content and nothing else: not of cache state, worker
 count, checkout path or the compiler's build mode.
 
