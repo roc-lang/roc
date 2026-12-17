@@ -663,9 +663,11 @@ pub const ReplRootName = struct {
     }
 
     /// The first of `main`, `main_1`, `main_2`, ... that occurs as a whole
-    /// word in none of `sources`. A word here is a maximal run of ASCII
-    /// letters, digits and underscores, which contains every Roc identifier
-    /// as a run, so a name absent as a word is absent as an identifier.
+    /// word in none of `sources`, where a word is bounded by bytes other than
+    /// ASCII letters, digits and underscores. Every such byte can continue an
+    /// identifier, so wherever a candidate appears as an identifier it also
+    /// appears as a word, and a candidate absent as a word is never written
+    /// as an identifier.
     pub fn fresh(sources: []const []const u8) ReplRootName {
         var name: ReplRootName = .{ .buf = undefined, .len = base_name.len };
         @memcpy(name.buf[0..base_name.len], base_name);
