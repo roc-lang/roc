@@ -10837,6 +10837,14 @@ fn validateSettledNominalBackings(
     }
 }
 
+/// Whether `labels` holds `name`.
+fn identIn(labels: []const Ident.Idx, name: Ident.Idx) bool {
+    for (labels) |label| {
+        if (label == name) return true;
+    }
+    return false;
+}
+
 /// Whether `arg`, put wherever the opening of a declaration with `extension`
 /// puts its arguments, leaves every row it ends valid and without a repeated
 /// label: a type variable, or a row of each kind those rows extend whose
@@ -10854,7 +10862,7 @@ fn argumentExtendsCleanly(self: *Self, arg: Var, extension: ExtendedLabels.Range
                     if (extension.record_rows or kind == .fields) return false;
                     kind = .tags;
                     for (self.types.getTagsSlice(tag_union.tags).items(.name)) |name| {
-                        if (std.mem.findScalar(Ident.Idx, labels, name) != null) return false;
+                        if (identIn(labels, name)) return false;
                     }
                     current = tag_union.ext;
                 },
@@ -10862,7 +10870,7 @@ fn argumentExtendsCleanly(self: *Self, arg: Var, extension: ExtendedLabels.Range
                     if (extension.tag_rows or kind == .tags) return false;
                     kind = .fields;
                     for (self.types.getRecordFieldsSlice(record.fields).items(.name)) |name| {
-                        if (std.mem.findScalar(Ident.Idx, labels, name) != null) return false;
+                        if (identIn(labels, name)) return false;
                     }
                     current = record.ext;
                 },
