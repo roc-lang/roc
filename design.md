@@ -10057,15 +10057,16 @@ iterable, so the loop binds nothing and never iterates, exactly as when the
 rejection was known while the loop was checked.
 
 Every other consumer of an operand's value is retired the same way when its
-operand's type comes to reach an error only after the consumer was checked
-(`Check.retireConsumersOfLateErroneousOperands`): the expressions
+operand comes to be an erroneous value only after the consumer was checked
+(`Check.retireConsumersOfLateErroneousOperands`), by the rule that retires it
+when the operand is erroneous as it is checked: the expressions
 `relation_operands` records as evaluating their operands (calls, accesses,
 operators, and the rest), `dbg` expressions and statements, and expression
 statements. A definition rejected after a use of it was checked, such as
 `f` in `a = f.?x` with `f = |_| a`, where checking `f` later relates it to the
 record the access demanded, or a definition whose type the settled walk finds
-infinite, leaves that use's type reaching the error, and the sweep retires
-the access or the `dbg` that reads it, which then evaluates its operands up to
+infinite, has that use retired as erroneous, and the sweep retires the
+access or the `dbg` that reads it, which then evaluates its operands up to
 that one and crashes there. Only the consumer is retired: its own type is
 left as checking solved it, because consumers of it already related to it.
 Likewise a runtime error's evaluated operands end before the first one
@@ -10078,10 +10079,7 @@ while it is checked, and its error reaches the lambda's result only later,
 through the lambda's reference to `g`, which shares the call's type, so the
 runtime error then evaluates `[1]` and crashes where it would evaluate the
 lambda, rather than lowering a lambda of an erroneous type. A module whose
-type store never held an error skips the sweep, and within one sweep a type
-variable found to reach no error is never walked again
-(`Check.ErrorReachSweep`), so the sweep is linear in the module's operands
-and their types.
+type store never held an error skips the sweep.
 
 A retired expression still evaluates strictly. When an expression is retired
 because an operand is erroneous (here or by the error-typed-value rule), the

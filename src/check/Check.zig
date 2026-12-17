@@ -865,10 +865,10 @@ erroneous_statements: collections.DenseMapUnmanaged(CIR.Statement.Idx, collectio
 /// its iterable and crashes.
 late_rejectable_for_loops: std.ArrayListUnmanaged(LateRejectableForLoop) = .empty,
 /// `dbg` expressions, `dbg` statements, and expression statements whose
-/// operand's type reached no error when they were checked. Each consumes its
+/// operand was no erroneous value when they were checked. Each consumes its
 /// operand's value, as the expressions `relation_operands` records as
 /// evaluating their operands do, and the erroneous-value sweep retires each
-/// one whose operand's type has come to reach an error since
+/// one whose operand has come to be an erroneous value since
 /// (`retireConsumersOfLateErroneousOperands`).
 late_rejectable_operand_consumers: std.ArrayListUnmanaged(LateRejectableOperandConsumer) = .empty,
 /// Top-level destructuring definitions whose pattern was rejected, and
@@ -19915,8 +19915,6 @@ fn replaceExprWithRuntimeErrorAfterOperands(
 fn endEvaluatedOperandsAtLateErroneousOperands(self: *Self) Allocator.Error!void {
     // A store that has never held error content has no type to reach one.
     if (!self.types.mayContainErrorState()) return;
-    var sweep: ErrorReachSweep = .init(self.gpa);
-    defer sweep.deinit();
     const count = self.runtime_errors_after_operands.items.len;
     var index: usize = 0;
     while (index < count) : (index += 1) {
@@ -19925,7 +19923,7 @@ fn endEvaluatedOperandsAtLateErroneousOperands(self: *Self) Allocator.Error!void
         const evaluated = self.cir.store.sliceExpr(runtime_error.evaluated);
         const erroneous_index = for (evaluated, 0..) |operand, operand_index| {
             if (self.cir.store.exprKind(operand) == .e_runtime_error or self.erroneous_value_exprs.contains(operand)) continue;
-            if (try self.varReachesErrorInSweep(&sweep, ModuleEnv.varFrom(operand))) break operand_index;
+            if (try self.varReachesError(ModuleEnv.varFrom(operand))) break operand_index;
         } else continue;
         const start: u32 = @intCast(self.retired_operand_pool.items.len);
         defer self.retired_operand_pool.shrinkRetainingCapacity(start);
@@ -45237,6 +45235,9 @@ fn poisonErroneousValueUses(self: *Self) Allocator.Error!void {
             .region = self.cir.store.getExprRegion(entry.expr_idx),
         } });
         try self.replaceExprWithRuntimeError(entry.expr_idx, diagnostic_idx);
+        // The use reads no value, so a consumer that reads it is retired
+        // (`retireConsumersOfLateErroneousOperands`).
+        self.call_operand_type_error_exprs.items[nodeSlot(entry.expr_idx)] = true;
     }
     if (!occurrences_may_be_poisoned) return;
     for (self.nonlocal_value_lookups.items) |expr_idx| {
@@ -45278,41 +45279,39 @@ fn retireForLoopsOverLateRejectedIterables(self: *Self) Allocator.Error!void {
     }
 }
 
-/// Retire each consumer of an operand's value whose operand's type has come
-/// to reach an error since the consumer was checked, exactly as Erroneous Call
-/// Operand Retirement retires one whose operand's type reaches an error when
-/// it is checked. A definition can be rejected after a use of it was checked
-/// (a later member of its recursive group relates it to a mismatched type,
-/// or the settled walk finds its type infinite), so the use's type reaches
-/// the error only now, and a consumer that reads the use's value would
-/// otherwise reach post-check lowering holding an erroneous type. The
-/// consumer evaluates its operands up to that one and crashes there, and a
-/// consumer of the consumer keeps reading the consumer's own type.
+/// Retire each consumer of an operand's value whose operand has come to be an
+/// erroneous value since the consumer was checked, by the rule Erroneous Call
+/// Operand Retirement applies when the consumer is checked
+/// (`operandIsErroneousValue`). A definition can be rejected after a use of
+/// it was checked (a later member of its recursive group relates it to a
+/// mismatched type, or the settled walk finds its type infinite), so the use
+/// is retired only now, and a consumer that reads the use's value would
+/// otherwise reach post-check lowering holding the use's erroneous type. The
+/// consumer evaluates its operands up to that one and crashes there. Its own
+/// type is left as checking solved it, so a consumer of the consumer reads
+/// that type and evaluates the consumer, which crashes.
 fn retireConsumersOfLateErroneousOperands(self: *Self) Allocator.Error!void {
-    // A store that has never held error content has no type to reach one.
+    // A store that has never held error content has no erroneous value.
     if (!self.types.mayContainErrorState()) return;
     var operands: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
     defer operands.deinit(self.gpa);
-    var sweep: ErrorReachSweep = .init(self.gpa);
-    defer sweep.deinit();
     var consumers = self.relation_operands.iterator();
     while (consumers.next()) |entry| {
         if (!entry.value_ptr.evaluates_operands) continue;
-        _ = try self.retireConsumerOfLateErroneousOperand(entry.key_ptr.*, &operands, &sweep);
+        _ = try self.retireConsumerOfLateErroneousOperand(entry.key_ptr.*, &operands);
     }
     var index: usize = 0;
     while (index < self.late_rejectable_operand_consumers.items.len) {
         switch (self.late_rejectable_operand_consumers.items[index]) {
-            .expr => |expr_idx| if (!try self.retireConsumerOfLateErroneousOperand(expr_idx, &operands, &sweep)) {
+            .expr => |expr_idx| if (!try self.retireConsumerOfLateErroneousOperand(expr_idx, &operands)) {
                 index += 1;
                 continue;
             },
             .statement => |statement| {
-                if (!try self.varReachesErrorInSweep(&sweep, ModuleEnv.varFrom(statement.operand))) {
+                if (!try self.operandIsErroneousValue(statement.operand)) {
                     index += 1;
                     continue;
                 }
-                self.call_operand_type_error_exprs.items[nodeSlot(statement.operand)] = true;
                 try self.markErroneousValueExpr(statement.operand);
                 const recorded = try self.erroneous_statements.getOrPut(self.gpa, statement.statement);
                 if (!recorded.found_existing) recorded.value_ptr.* = .some(statement.operand);
@@ -45322,64 +45321,18 @@ fn retireConsumersOfLateErroneousOperands(self: *Self) Allocator.Error!void {
     }
 }
 
-/// Whether operands' types reach an error, across one sweep over a module's
-/// operands. A walk that finds no error visited only variables that reach
-/// none, so later walks of the sweep stop at them, and each variable that
-/// reaches no error is walked at most once per sweep. The sweep reads types
-/// it does not change.
-const ErrorReachSweep = struct {
-    /// Variables a completed walk found to reach no error.
-    clean: collections.EpochBitSet(Var, .unlisted),
-    /// The variables the current walk has visited.
-    walk: collections.EpochBitSet(Var, .insertion),
-
-    fn init(gpa: Allocator) ErrorReachSweep {
-        return .{ .clean = .init(gpa), .walk = .init(gpa) };
-    }
-
-    fn deinit(self: *ErrorReachSweep) void {
-        self.clean.deinit();
-        self.walk.deinit();
-    }
-
-    /// The visited set of one walk (`visitOnce`): a variable already found
-    /// clean counts as visited.
-    const Visit = struct {
-        sweep: *ErrorReachSweep,
-
-        pub fn testAndInsert(self: *Visit, var_: Var) Allocator.Error!bool {
-            if (self.sweep.clean.contains(var_)) return true;
-            return self.sweep.walk.testAndInsert(var_);
-        }
-    };
-};
-
-/// Whether `root_var` reaches an error, in a walk of `sweep`.
-fn varReachesErrorInSweep(self: *Self, sweep: *ErrorReachSweep, root_var: Var) Allocator.Error!bool {
-    sweep.walk.clearRetainingCapacity();
-    var visit: ErrorReachSweep.Visit = .{ .sweep = sweep };
-    if (try self.varContainsError(root_var, &visit)) return true;
-    var walked = sweep.walk.keyIterator();
-    while (walked.next()) |var_| try sweep.clean.insert(var_.*);
-    return false;
-}
-
-/// Retire `expr_idx` when an operand it evaluates has a type that reaches an
-/// error (`retireConsumersOfLateErroneousOperands`), returning whether it did.
+/// Retire `expr_idx` when an operand it evaluates is an erroneous value
+/// (`retireConsumersOfLateErroneousOperands`), returning whether it did.
 fn retireConsumerOfLateErroneousOperand(
     self: *Self,
     expr_idx: CIR.Expr.Idx,
     operands: *std.ArrayListUnmanaged(CIR.Expr.Idx),
-    sweep: *ErrorReachSweep,
 ) Allocator.Error!bool {
     if (self.erroneous_value_exprs.contains(expr_idx)) return false;
     if (self.cir.store.exprKind(expr_idx) == .e_runtime_error) return false;
     operands.clearRetainingCapacity();
     try self.appendEvaluationOperands(expr_idx, operands);
-    const erroneous = for (operands.items) |operand| {
-        if (try self.varReachesErrorInSweep(sweep, ModuleEnv.varFrom(operand))) break operand;
-    } else return false;
-    self.call_operand_type_error_exprs.items[nodeSlot(erroneous)] = true;
+    if (!try self.callLikeOperandsContainErroneousValue(operands.items)) return false;
     try self.markErroneousValueExpr(expr_idx);
     try self.recordRetiredOperandSequence(expr_idx);
     return true;
@@ -45395,6 +45348,9 @@ fn retireErroneousLookupOccurrence(self: *Self, expr_idx: CIR.Expr.Idx) Allocato
         .region = self.cir.store.getExprRegion(expr_idx),
     } });
     try self.replaceExprWithRuntimeError(expr_idx, diagnostic_idx);
+    // The use's value type is the error, so a consumer that reads it is
+    // retired (`retireConsumersOfLateErroneousOperands`).
+    self.call_operand_type_error_exprs.items[nodeSlot(expr_idx)] = true;
 }
 
 fn poisonErroneousValueExprs(self: *Self) Allocator.Error!void {
