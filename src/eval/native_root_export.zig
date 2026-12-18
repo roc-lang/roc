@@ -121,7 +121,7 @@ pub fn slotFromImage(
         var digests = layout.Digests.init(allocator, &program.layouts);
         defer digests.deinit();
         const digest = try digests.get(slot_layout);
-        if (!std.mem.eql(u8, &digest, &image.layout_digest)) invariant("a slot's layout is not its image's layout");
+        if (!std.meta.eql(digest, image.layout_digest)) invariant("a slot's layout is not its image's layout");
     }
     const root_pointers = std.sort.lowerBound(u32, image.pointers, image.root_size, orderOffset);
     const exports = try allocator.alloc(static_data.StaticDataExport, 2);
@@ -179,7 +179,7 @@ const ImageSymbols = struct {
         return .{
             .offset = offset,
             .target_symbol_name = if (in_root) names.root else names.block,
-            .target = .{ .data_symbol = if (in_root) @fromBackingInt(0) else @fromBackingInt(1) },
+            .target = .{ .data_symbol = @fromBackingInt(@intFromBool(!in_root)) },
             .addend = @intCast(target),
         };
     }

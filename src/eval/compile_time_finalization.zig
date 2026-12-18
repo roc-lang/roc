@@ -8475,7 +8475,8 @@ fn storedAtRootLayout(
     if (root.stored != null or program.layouts.targetUsize() != .u64) return null;
     const node = switch (payload) {
         .const_node => |node| node,
-        else => return null,
+        // A function, an expectation, or a value not stored has no image.
+        .pending, .unevaluated, .fn_value, .discarded, .expect, .runtime => return null,
     };
     const image = module.const_store.imageOf(node) orelse return null;
     return module.const_store.image(image);
