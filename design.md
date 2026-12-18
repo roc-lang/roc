@@ -20622,8 +20622,13 @@ before field-take analysis; copying bytes does not retain contents. ARC moves
 or retains each field and releases untouched fields using the existing product
 rules. No operation frees the caller's frame or the driver's argument packet.
 A hidden table is read using its prefix descriptor before the complete block's
-descriptor and product fields are established. Runtime-sized interior views
-continue to borrow and must still be packed independently for deferred calls.
+descriptor and product fields are established. With no explicit arguments the
+prefix descriptor is the complete block's descriptor and is defined before that
+read, which can be the block's last use and be followed at once by its release.
+With explicit arguments, each is read out of the block after the complete
+descriptor is defined, so the release follows that definition. Runtime-sized
+interior views continue to borrow and must still be packed independently for
+deferred calls.
 
 #### Frame Callables
 
