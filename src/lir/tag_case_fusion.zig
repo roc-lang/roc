@@ -3426,7 +3426,7 @@ test "tag case fusion work per fusion does not grow with the procedure" {
 /// `constant`, and one the procedure receives otherwise.
 const OpaqueEdgeShape = struct { union_joins: u32, tag_builds: u32, jumps_to_union_join: u32 };
 
-fn fuseBesideOpaqueEdge(constant: bool) !OpaqueEdgeShape {
+fn fuseBesideOpaqueEdge(constant: bool) Allocator.Error!OpaqueEdgeShape {
     const testing = std.testing;
     var store = LirStore.init(testing.allocator);
     defer store.deinit();
@@ -3477,7 +3477,9 @@ fn fuseBesideOpaqueEdge(constant: bool) !OpaqueEdgeShape {
     const pass_received = if (constant)
         try store.addCFStmt(.{ .assign_literal = .{
             .target = param,
-            .value = .{ .static_data = .{ .id = @fromBackingInt(0) } },
+            // Fusion reads only that the edge reads static data, never which
+            // datum, and nothing here evaluates the read.
+            .value = .{ .static_data = .{ .id = undefined } },
             .next = jump_opaque,
         } }, .test_fixture)
     else
