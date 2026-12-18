@@ -118,6 +118,12 @@ pub fn slotFromImage(
 ) Allocator.Error![]static_data.StaticDataExport {
     if (program.layouts.targetUsize().size() != image_word_size) invariant("a slot read an image at a width other than the image's");
     if (program.layouts.layoutSize(program.layouts.getLayout(slot_layout)) != image.root_size) invariant("a slot's layout differs in size from its image's root");
+    if (@import("builtin").mode == .debug) {
+        var digests = layout.Digests.init(allocator, &program.layouts);
+        defer digests.deinit();
+        const digest = try digests.get(slot_layout);
+        if (!std.mem.eql(u8, &digest, &image.layout_digest)) invariant("a slot's layout is not its image's layout");
+    }
     const root_pointers = std.sort.lowerBound(u32, image.pointers, image.root_size, orderOffset);
     const exports = try allocator.alloc(static_data.StaticDataExport, 2);
     errdefer allocator.free(exports);
