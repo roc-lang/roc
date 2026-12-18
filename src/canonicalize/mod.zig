@@ -124,6 +124,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_10151_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10338_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12962_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13553_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13600_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13478_test.zig"));
     std.testing.refAllDecls(@import("test/roc_version_test.zig"));
@@ -139,6 +140,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/type_decl_stmt_test.zig"));
     std.testing.refAllDecls(@import("test/try_suffix_test.zig"));
     std.testing.refAllDecls(@import("test/expect_control_flow_test.zig"));
+    std.testing.refAllDecls(@import("test/expect_capture_test.zig"));
     std.testing.refAllDecls(@import("test/local_let_scoping_test.zig"));
     std.testing.refAllDecls(@import("test/uninitialized_var_test.zig"));
     std.testing.refAllDecls(@import("test/while_loop_test.zig"));

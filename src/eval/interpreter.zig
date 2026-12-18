@@ -5165,6 +5165,9 @@ pub const Interpreter = struct {
         /// emits (`LowLevelExtra.dyn_elem_desc`). Its list arguments and
         /// results, and element results, are then the values' bytes.
         elem_desc: ?*const TypeDesc = null,
+        /// For `list_map_can_reuse` with an element descriptor: the output
+        /// list's element descriptor.
+        map_output_desc: ?*const TypeDesc = null,
         /// The descriptor of a dynamic result, for an operation whose result
         /// layout is a record the static layout store does not have.
         ret_desc: ?*const TypeDesc = null,
@@ -5686,9 +5689,6 @@ pub const Interpreter = struct {
                 if (info.width == 0) {
                     break :blk self.listResult(ll, list_val.zeroSizedKeeping(try self.checkedZstLen(@as(u64, list_val.len()) +| count)));
                 }
-                if (count == 0) {
-                    break :blk self.listResult(ll, list_val);
-                }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
                 if (crash_boundary.set() != 0) return self.crashError();
@@ -5867,8 +5867,11 @@ pub const Interpreter = struct {
             .list_map_prepare_reuse => args[0],
             .list_map_can_reuse => blk: {
                 const val = try self.alloc(ll.ret_layout);
-                if (!ll.interchangeable.get(self.layout_store.targetUsize())) {
-                    // The in-place branch is statically dead on this width.
+                const interchangeable = if (ll.elem_desc) |elem_desc|
+                    elem_desc.listItemsInterchangeable(ll.map_output_desc.?)
+                else
+                    ll.interchangeable.get(self.layout_store.targetUsize());
+                if (!interchangeable) {
                     val.write(u8, 0);
                     break :blk val;
                 }
@@ -6026,6 +6029,7 @@ pub const Interpreter = struct {
                         info.width,
                         value_dest_ptr,
                         &builtins.list.copy_fallback,
+                        &self.roc_ops,
                     )
                 else
                     builtins.list.listReplace(
@@ -6071,6 +6075,7 @@ pub const Interpreter = struct {
                         info.width,
                         @ptrCast(old_elem.ptr),
                         &builtins.list.copy_fallback,
+                        &self.roc_ops,
                     )
                 else
                     builtins.list.listReplace(
@@ -7007,6 +7012,8 @@ pub const Interpreter = struct {
         }
         const index: usize = @intCast(ll.args[2].read(u64));
         @memcpy(list.bytes.?[index..][0..16], ll.args[0].ptr[0..16]);
+        // The op's row claims a unique result.
+        std.debug.assert(list.isUnique(&self.roc_ops));
         return self.rocListToValue(list, ll.ret_layout);
     }
 
@@ -7031,6 +7038,8 @@ pub const Interpreter = struct {
         for (ll.args[0].readBytes(16)) |*byte| {
             list = builtins.list.listAppendUnsafe(list, @ptrCast(@constCast(byte)), 1, &builtins.list.copy_fallback);
         }
+        // The op's row claims a unique result.
+        std.debug.assert(list.isUnique(&self.roc_ops));
         return self.rocListToValue(list, ll.ret_layout);
     }
 
@@ -7861,6 +7870,15 @@ pub const Interpreter = struct {
         return self.triggerCrash(message);
     }
 
+    /// Crash for a checked Dec operation whose result left Dec's range. Dec is a
+    /// fixed-point decimal (an i128 count of 10^-18 units), so it gets the
+    /// Decimal message for its operation rather than an integer's.
+    fn checkedDecOverflow(self: *LirInterpreter, op: LIR.LowLevel) Error {
+        const message = CheckedArithmetic.overflowMessageForLayout(op, .dec) orelse
+            return self.invariantFailedError("LIR/interpreter invariant violated: checked op has no Dec overflow message {s}", .{@tagName(op)});
+        return self.triggerCrash(message);
+    }
+
     fn checkedZeroDenominator(self: *LirInterpreter, op: LIR.LowLevel, layout_idx: layout_mod.Idx) Error {
         const message = CheckedArithmetic.zeroDenominatorMessage(op, layout_idx) orelse
             return self.invariantFailedError("LIR/interpreter invariant violated: checked op has no zero denominator message {s}", .{@tagName(op)});
@@ -7893,14 +7911,20 @@ pub const Interpreter = struct {
     fn decBinOp(self: *LirInterpreter, av: i128, bv: i128, op: NumOp, checked_op: ?LIR.LowLevel) Error!i128 {
         return switch (op) {
             .add => if (checked_op) |op_tag|
-                checkedIntAdd(i128, av, bv) orelse return self.checkedOverflow(op_tag)
+                checkedIntAdd(i128, av, bv) orelse return self.checkedDecOverflow(op_tag)
             else
                 av +% bv,
             .sub => if (checked_op) |op_tag|
-                checkedIntSub(i128, av, bv) orelse return self.checkedOverflow(op_tag)
+                checkedIntSub(i128, av, bv) orelse return self.checkedDecOverflow(op_tag)
             else
                 av -% bv,
-            .negate => -%av,
+            .negate => blk: {
+                if (checked_op != null and av == std.math.minInt(i128)) {
+                    const message = CheckedArithmetic.overflowMessageForLayout(checked_op.?, .dec) orelse unreachable; // the only checked negate op is num_negate_checked, which has a Dec overflow message
+                    return self.triggerCrash(message);
+                }
+                break :blk -%av;
+            },
             .abs => blk: {
                 if (checked_op != null and av == std.math.minInt(i128)) {
                     const message = CheckedArithmetic.overflowMessageForLayout(checked_op.?, .dec) orelse unreachable; // the only checked abs op is num_abs_checked, which has a Dec overflow message
@@ -8098,6 +8122,10 @@ pub const Interpreter = struct {
                 };
 
                 if (box_info.elem_size == 0 or (unique_args & 1) != 0 or builtins.utils.isUnique(data_ptr, &self.roc_ops)) {
+                    // An in-place claim is the compiler's proof that nothing
+                    // else holds the box, and the op's row claims a unique
+                    // result.
+                    std.debug.assert(box_info.elem_size == 0 or builtins.utils.isUnique(data_ptr, &self.roc_ops));
                     const result = try self.alloc(ret_layout);
                     self.writeBoxedDataPointer(result, data_ptr);
                     return result;
@@ -8549,6 +8577,7 @@ pub const Interpreter = struct {
             .unique_args = extra.unique_args,
             .interchangeable = extra.interchangeable,
             .elem_desc = elem_desc,
+            .map_output_desc = if (assign.op == .list_map_can_reuse) try self.descAt(frame, GuardedList.at(all_args, 1)) else null,
             .ret_desc = if (target_dynamic) try self.localDesc(frame, assign.target) else null,
         });
         if (target_dynamic) return self.writeDynLocal(frame, assign.target, value.ptr);
