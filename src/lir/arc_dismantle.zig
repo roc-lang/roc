@@ -345,6 +345,15 @@ pub const FieldRestitutionArg = struct {
     refinement: LIR.CFStmtId,
 };
 
+/// Where a container's dead fields are released: right after a statement,
+/// or where a successor of a control split begins.
+pub const FieldDeathPoint = struct {
+    stmt: LIR.CFStmtId,
+    edge: Edge,
+
+    pub const Edge = enum(u8) { after, entry };
+};
+
 /// Per-procedure dismantling decisions consumed while emitting ARC operations.
 pub const Dismantles = struct {
     arena: base.SingleThreadArena,
@@ -396,6 +405,16 @@ pub const Dismantles = struct {
     /// the receiver runs, so the receiver holds their only unit, and keeps
     /// the rest as its residual.
     whole_move_residuals: std.AutoHashMapUnmanaged(CallArg, Take) = .empty,
+    /// Points past which some refcounted field of a container is observed on
+    /// no path, while the container is still read afterwards: right after a
+    /// statement that observes the container (or defines it), or where a
+    /// successor of a control split begins. Each entry's mask names the
+    /// container's fields that nothing observes from that point on. Emission
+    /// releases the ones the path still holds there, as the field-level form
+    /// of the earliest-placement rule, instead of waiting for the
+    /// container's last read, which may only read its scalar bytes or other
+    /// fields.
+    field_deaths: std.AutoHashMapUnmanaged(FieldDeathPoint, []const Take) = .empty,
     /// Exact field-place destinations for outcome-conditioned argument
     /// restitution. Entries exist only when the projection binding has no
     /// operand use other than this call and the call result has the closed,
@@ -427,6 +446,7 @@ pub const Dismantles = struct {
         self.operand_takes.deinit(gpa);
         self.owned_only_operand_takes.deinit(gpa);
         self.whole_move_residuals.deinit(gpa);
+        self.field_deaths.deinit(gpa);
         self.projection_units.deinit();
         self.complete_takes.deinit();
         self.projection_aliases.deinit();
@@ -456,6 +476,17 @@ pub const Dismantles = struct {
     pub fn wholeMoveResidualAt(self: *const Dismantles, stmt: LIR.CFStmtId, position: usize) ?Take {
         const position8 = std.math.cast(u8, position) orelse return null;
         return self.whole_move_residuals.get(.{ .stmt = stmt, .position = position8 });
+    }
+
+    /// The containers whose fields die right after `stmt`.
+    pub fn fieldDeathsAfter(self: *const Dismantles, stmt: LIR.CFStmtId) []const Take {
+        return self.field_deaths.get(.{ .stmt = stmt, .edge = .after }) orelse &.{};
+    }
+
+    /// The containers whose fields die where `stmt` begins a successor of a
+    /// control split.
+    pub fn fieldDeathsAtEntry(self: *const Dismantles, stmt: LIR.CFStmtId) []const Take {
+        return self.field_deaths.get(.{ .stmt = stmt, .edge = .entry }) orelse &.{};
     }
 
     pub fn containerOf(self: *const Dismantles, local: LIR.LocalId) ?Container {
@@ -1805,6 +1836,105 @@ const ReadKind = struct {
     /// use it never reaches runs after no take and observes nothing taken.
     union_whole_use: bool = false,
 };
+
+/// A point past which some of a container's refcounted fields are observed
+/// on no path while the container is still read afterwards.
+const FieldDeathSite = struct {
+    point: FieldDeathPoint,
+    /// The container's fields nothing observes from the point on.
+    mask: u64,
+};
+
+/// Whether a statement is a control split, whose successors each begin a
+/// branch that releases on entry what it never reads.
+fn isControlSplit(store: *const LirStore, stmt: LIR.CFStmtId) bool {
+    return switch (store.getCFStmtImmediate(stmt).*) {
+        .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set => true,
+        .init_uninitialized,
+        .assign_ref,
+        .assign_literal,
+        .assign_call,
+        .assign_call_erased,
+        .assign_packed_erased_fn,
+        .assign_low_level,
+        .assign_list,
+        .assign_struct,
+        .assign_tag,
+        .store_struct,
+        .store_tag,
+        .set_local,
+        .debug,
+        .expect,
+        .expect_err,
+        .dyn,
+        .runtime_error,
+        .comptime_exhaustiveness_failed,
+        .incref,
+        .decref,
+        .decref_if_initialized,
+        .free,
+        .join,
+        .jump,
+        .ret,
+        .crash,
+        => false,
+    };
+}
+
+/// The points where fields of the container `local` die before the container
+/// does, from its solved future field observations. A field that no path
+/// observes past a point holds a stored unit nothing will read again, so it
+/// is released there, the field-level form of the earliest-placement rule,
+/// instead of waiting for the container's last read, which may read only
+/// other fields or the container's scalar bytes. The points are right after
+/// the container's definition, right after a straight-line statement that
+/// observes one of the dying fields, and where a successor of a control
+/// split that observes one of them begins. A point after which nothing
+/// observes the container at all is its ordinary death and needs no site.
+fn collectFieldDeaths(
+    gpa: Allocator,
+    store: *const LirStore,
+    future_fields: *const FutureFields,
+    graph: FutureFields.ProcGraph,
+    local: LIR.LocalId,
+    reads: *const collections.DenseMap(LIR.CFStmtId, ReadKind),
+    definition: ?LIR.CFStmtId,
+    rc_mask: u64,
+    sites: *std.ArrayList(FieldDeathSite),
+) Error!void {
+    if (definition) |def_stmt| {
+        if (body_clone.linearNextOrNull(store.getCFStmtImmediate(def_stmt).*)) |next| {
+            const later = future_fields.observed(next);
+            const dead = rc_mask & ~later;
+            if (later != 0 and dead != 0) try sites.append(gpa, .{ .point = .{ .stmt = def_stmt, .edge = .after }, .mask = dead });
+        }
+    }
+    var read_it = reads.constIterator();
+    while (read_it.next()) |read| {
+        const stmt_id = read.key_ptr.*;
+        if (definition) |def_stmt| if (stmt_id == def_stmt) continue;
+        const stmt = store.getCFStmtImmediate(stmt_id).*;
+        // Past a write of the container itself the observations are of the
+        // value it writes, whose own fields the write supplies afresh.
+        if (stmt == .set_local and stmt.set_local.target == local) continue;
+        const next = body_clone.linearNextOrNull(stmt) orelse continue;
+        const later = future_fields.observed(next);
+        const dead = rc_mask & ~later;
+        if (later == 0 or (dead & read.value_ptr.bit) == 0) continue;
+        try sites.append(gpa, .{ .point = .{ .stmt = stmt_id, .edge = .after }, .mask = dead });
+    }
+    for (future_fields.nodes.items) |node| {
+        if (node.observed == 0) continue;
+        const dead = rc_mask & ~node.observed;
+        if (dead == 0) continue;
+        for (future_fields.predecessorsOf(graph, node.stmt)) |edge| {
+            if (!isControlSplit(store, edge.source)) continue;
+            if ((future_fields.observed(edge.source) & dead) == 0) continue;
+            try sites.append(gpa, .{ .point = .{ .stmt = node.stmt, .edge = .entry }, .mask = dead });
+            break;
+        }
+    }
+}
 
 /// A statement that gives a receiver one unit of every field of the
 /// container being solved: an owned direct-call position, or an owned
@@ -3958,6 +4088,8 @@ pub fn compute(
     defer operand_sites.deinit(gpa);
     var whole_move_sites = std.ArrayList(WholeMoveSite).empty;
     defer whole_move_sites.deinit(gpa);
+    var death_sites = std.ArrayList(FieldDeathSite).empty;
+    defer death_sites.deinit(gpa);
     // Per read of the container being solved: whether it defines a view whose
     // borrow forest has a consuming operand (see `operandSiteUse`).
     var view_demand = std.ArrayList(bool).empty;
@@ -4190,6 +4322,7 @@ pub fn compute(
         operand_take: CallArg,
         owned_only_operand_take: CallArg,
         whole_move_residual: CallArg,
+        field_death: FieldDeathPoint,
         container: LIR.LocalId,
         owned_only_container: LIR.LocalId,
         path_take: LIR.LocalId,
@@ -4284,6 +4417,7 @@ pub fn compute(
                         .operand_take => |call_arg| _ = result.operand_takes.remove(call_arg),
                         .owned_only_operand_take => |call_arg| _ = result.owned_only_operand_takes.remove(call_arg),
                         .whole_move_residual => |call_arg| _ = result.whole_move_residuals.remove(call_arg),
+                        .field_death => |point| _ = result.field_deaths.remove(point),
                         .container => |local| _ = result.containers.remove(local),
                         .owned_only_container => |local| _ = result.owned_only_containers.remove(local),
                         .path_take => |local| path_takes.unmark(local),
@@ -4344,7 +4478,8 @@ pub fn compute(
 
                 // A payload view dismantles its tag union: the view holds no unit of
                 // its own, but an ownership-complete view of a root that dies whole,
-                // is defined once, and is otherwise only aliased or discriminated
+                // is bound once (a parameter never redefined in the body, or a local
+                // defined once), and is otherwise only aliased or discriminated
                 // spends the root's unit through its fields.
                 const union_root: ?*UnionRoot = if (entry.view) null else if (analysis.view_root.items[@backingInt(local)].get()) |view_root| blk: {
                     const root_entry = analysis.union_roots.getPtr(view_root) orelse continue :candidates;
@@ -4356,7 +4491,11 @@ pub fn compute(
                         root_entry.def_count = 1;
                         root_entry.def_stmt = analysis.view_candidates.getPtr(view_root).?.def_stmt;
                     }
-                    if (root_entry.disqualified or root_entry.def_count != 1 or root_entry.view != OptionalU32.some(@backingInt(local))) continue :candidates;
+                    const single_binding = if (analysis.is_param[view_root])
+                        root_entry.def_count == 0
+                    else
+                        root_entry.def_count == 1;
+                    if (root_entry.disqualified or !single_binding or root_entry.view != OptionalU32.some(@backingInt(local))) continue :candidates;
                     break :blk root_entry;
                 } else null;
 
@@ -4511,7 +4650,15 @@ pub fn compute(
                 // unit, but it keeps the container read after a whole move.
                 // With a mask bit to spare, such reads are observed under
                 // it; without one, every whole move counts as read again.
-                const shell_bit: u64 = if (whole_move_sites.items.len != 0 and pieces.items.len < 64) @as(u64, 1) << 63 else 0;
+                // A container that holds its unit in every emission can also
+                // release a field nothing observes any more while it is still
+                // read, which needs those scalar reads observed too. Views,
+                // tag-union payload views, and projected containers keep
+                // their ordinary releases.
+                const death_eligible = union_root == null and !entry.view and
+                    analysis.projected_root[@backingInt(local)] == .none and
+                    !solution.isBorrowed(local) and pieces.items.len < 64;
+                const shell_bit: u64 = if ((whole_move_sites.items.len != 0 or death_eligible) and pieces.items.len < 64) @as(u64, 1) << 63 else 0;
                 var ret_must: u64 = ~@as(u64, 0);
                 var saw_ret = false;
                 const taken_mask: u64 = attempt: while (true) {
@@ -4707,13 +4854,23 @@ pub fn compute(
                     candidate_mask &= rc_mask;
                     ret_must = ~@as(u64, 0);
                     saw_ret = false;
+                    death_sites.clearRetainingCapacity();
+                    // A view holding its slots reads them itself, so its
+                    // container's observations do not cover them. An outcome
+                    // receipt hides the observations past its restoring
+                    // edges, which only a committed take makes right, so a
+                    // container with one keeps its ordinary release.
+                    const wants_deaths = death_eligible and held_views.count() == 0 and
+                        field_restitutions.items.len == 0 and read_kinds.count() != 0;
                     const solved_mask: u64 = solve: {
-                        if (candidate_mask == 0 and whole_move_sites.items.len == 0) break :solve 0;
+                        if (candidate_mask == 0 and whole_move_sites.items.len == 0 and !wants_deaths) break :solve 0;
                         var poison: u64 = 0;
                         // A borrowed payload view supplies no unit of its own. Only producing
                         // its union root again restores fresh fields across a loop back edge;
-                        // recreating the view still observes the same stored units.
-                        const fresh_def = if (union_root) |root| root.def_stmt.get().? else candidate.def_stmt.get();
+                        // recreating the view still observes the same stored units. An owned
+                        // parameter has no defining statement in the body, so no loop back
+                        // edge can restore its fields.
+                        const fresh_def = if (union_root) |root| root.def_stmt.get() else candidate.def_stmt.get();
                         const redefinition: ?LIR.CFStmtId = if (candidate.join_starts.items.len == 0) fresh_def else null;
                         try future_fields.compute(gpa, store, solution, local, proc_graphs[owner], &read_kinds, field_restitutions.items, redefinition);
                         for (candidate.reads.items) |read| {
@@ -4744,6 +4901,7 @@ pub fn compute(
                             site.mask = if (observed == 0 and shell_bit != 0) 0 else rc_mask & ~observed;
                             whole_move_mask |= site.mask;
                         }
+                        if (wants_deaths) try collectFieldDeaths(gpa, store, &future_fields, proc_graphs[owner], local, &read_kinds, redefinition, rc_mask, &death_sites);
                         if (candidate_mask == 0 and whole_move_mask == 0) break :solve 0;
                         body_states.clearRetainingCapacity();
                         flow_frames.clearRetainingCapacity();
@@ -4899,7 +5057,7 @@ pub fn compute(
                 };
                 var whole_move_mask: u64 = 0;
                 for (whole_move_sites.items) |site| whole_move_mask |= site.mask;
-                if (taken_mask == 0 and whole_move_mask == 0) continue;
+                if (taken_mask == 0 and whole_move_mask == 0 and death_sites.items.len == 0) continue;
 
                 // Accepted. The committed field-place domain is the layout's
                 // refcounted slots. ARC owns the path-sensitive residual mask
@@ -5066,6 +5224,14 @@ pub fn compute(
                     const key = CallArg{ .stmt = site.stmt, .position = site.position };
                     try result.whole_move_residuals.put(gpa, key, .{ .root = local, .field_mask = site.mask });
                     try undo.append(gpa, .{ .whole_move_residual = key });
+                }
+                for (death_sites.items) |site| {
+                    const existing = result.field_deaths.get(site.point) orelse &.{};
+                    const entries = try result.arena.allocator().alloc(Take, existing.len + 1);
+                    @memcpy(entries[0..existing.len], existing);
+                    entries[existing.len] = .{ .root = local, .field_mask = site.mask };
+                    try result.field_deaths.put(gpa, site.point, entries);
+                    try undo.append(gpa, .{ .field_death = site.point });
                 }
             }
 

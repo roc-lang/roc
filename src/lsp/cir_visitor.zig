@@ -320,7 +320,6 @@ pub fn CirVisitor(comptime Context: type) type {
                 .e_lookup_associated_resolved,
                 .e_lookup_required,
                 .e_zero_argument_tag,
-                .e_runtime_error,
                 .e_crash,
                 .e_ellipsis,
                 .e_anno_only,
@@ -328,6 +327,15 @@ pub fn CirVisitor(comptime Context: type) type {
                 .e_break,
                 .e_bytes_literal,
                 => {},
+                // A runtime error written in source keeps the operands it
+                // evaluates: an access with nothing after its dot keeps its
+                // receiver.
+                .e_runtime_error => |runtime_error| {
+                    for (store.sliceExpr(runtime_error.evaluated)) |operand_idx| {
+                        self.walkExpr(store, operand_idx);
+                        if (self.stopped) return;
+                    }
+                },
                 .e_deferred_import_ref => base.invariant("compiler invariant violated: deferred import reference reached a stage that runs after import resolution", .{}),
             }
 
