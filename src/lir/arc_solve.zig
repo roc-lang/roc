@@ -1135,9 +1135,9 @@ const Solver = struct {
     binding_facts: std.ArrayList(BindingFact),
     /// Every reachable operation whose result may borrow its one input or own
     /// it at no extra cost: an operation whose owned result consumes its
-    /// input (`list_sublist`) and a single-unit aggregate. Each carries the
-    /// procedure it was lifted from, so the dead-lender transfer can ask
-    /// what its lender does afterwards.
+    /// input (`list_sublist`), a single-unit aggregate, and a list element
+    /// read. Each carries the procedure it was lifted from, so the
+    /// dead-lender demand can ask what its lender does afterwards.
     lender_borrows: std.ArrayList(LenderBorrow),
     visibility_facts: std.ArrayList(VisibilityFact),
     unique_facts: std.ArrayList(UniqueFact),
@@ -4198,7 +4198,10 @@ fn withdrawUnlentReturns(solver: *Solver, binding: *const BindingResult) SolveEr
 /// borrow, one retain of it) moves into the operation, so a consuming slice
 /// releases an emptied list, shrinks a unique list in place and releases the
 /// items it drops at once, an aggregate owns its operand's unit, and the
-/// lender is released at its own last use. A demand removes the borrow's
+/// lender is released at its own last use. A list element read is demanded
+/// only when its lender is consumed before the element is read: it then
+/// retains the element instead of the lender, so the consumer gets the
+/// lender's only unit. A demand removes the borrow's
 /// readers from its lender's place, which can leave another borrow of that
 /// place outliving the rest of it in turn, so the demands are settled to a
 /// fixpoint.

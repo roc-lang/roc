@@ -17144,6 +17144,81 @@ test "RC sublist read after its lender's last read consumes a retained lender" {
     try f.expectRc(list, 1, 1, 0);
 }
 
+test "RC element read before its list is consumed and read after owns the element" {
+    // Issue 13793: an element read out of a list, then read again after an
+    // operation consumes the list, would keep the list live across the
+    // operation, which would then see the list shared and copy it. The
+    // element takes a retained unit instead, and the list's own unit moves
+    // into the operation.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const item = try f.local(.str);
+    const list = try f.local(f.list_str);
+    const index = try f.local(.i64);
+    const elem = try f.local(.str);
+    const range = try f.local(.i64);
+    const slice = try f.local(f.list_str);
+    const ret = try f.ret(slice);
+    const use_elem = try f.expectStmt(elem, ret);
+    const sublist = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = slice,
+        .op = .list_sublist,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_sublist.rcEffect()),
+        .args = try f.span(&.{ list, range }),
+        .next = use_elem,
+    } }, .test_fixture);
+    const range_assign = try f.assignI64(range, 0, sublist);
+    const get = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = elem,
+        .op = .list_get_unsafe,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_get_unsafe.rcEffect()),
+        .args = try f.span(&.{ list, index }),
+        .next = range_assign,
+    } }, .test_fixture);
+    const index_assign = try f.assignI64(index, 0, get);
+    const list_assign = try f.assignList(list, &.{item}, index_assign);
+    const body = try f.assignFreshStr(item, list_assign);
+    _ = try f.addProc(&.{}, body, f.list_str);
+
+    try f.run();
+
+    try testing.expectEqual(LIR.LowLevel.list_sublist, f.reachableLowLevelAssign(slice).op);
+    try f.expectRc(list, 0, 0, 0);
+    try f.expectRc(elem, 1, 1, 0);
+}
+
+test "RC element read after its list's last read without a consumer keeps its borrow" {
+    // Nothing consumes the list before the element's read, so borrowing the
+    // element costs no retain at all, and the list is released after it.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const item = try f.local(.str);
+    const list = try f.local(f.list_str);
+    const index = try f.local(.i64);
+    const elem = try f.local(.str);
+    const result = try f.local(.i64);
+    const ret = try f.ret(result);
+    const result_assign = try f.assignI64(result, 1, ret);
+    const use_elem = try f.expectStmt(elem, result_assign);
+    const use_list = try f.expectStmt(list, use_elem);
+    const get = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = elem,
+        .op = .list_get_unsafe,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_get_unsafe.rcEffect()),
+        .args = try f.span(&.{ list, index }),
+        .next = use_list,
+    } }, .test_fixture);
+    const index_assign = try f.assignI64(index, 0, get);
+    const list_assign = try f.assignList(list, &.{item}, index_assign);
+    const body = try f.assignFreshStr(item, list_assign);
+    _ = try f.addProc(&.{}, body, .i64);
+
+    try f.run();
+
+    try f.expectRc(elem, 0, 0, 0);
+    try f.expectRc(list, 0, 1, 0);
+}
+
 test "RC sublist of a dying unique argument passed to a non-inlined callee consumes the lender" {
     // Repro for https://github.com/roc-lang/roc/issues/11965. The callee
     // returns a sublist of its parameter, like `List.drop_last`. The caller
