@@ -4224,6 +4224,9 @@ fn demandDeadLenderBorrows(solver: *Solver, updates: *BindingUpdates, binding: *
             if (binding.borrowed.isSet(lender)) continue;
             if (binding.extrasOf(target).len != 0) continue;
             if (!unitIsLenders(solver, slice.flow.source, lender)) continue;
+            // Every statement that consumes the lender demands it, so an
+            // element read of an undemanded lender keeps its borrow.
+            if (slice.kind == .payload and !solver.demand[lender]) continue;
             if (order == null or order_proc != slice.proc) {
                 if (order) |*active| active.deinit();
                 order = null;
@@ -4335,12 +4338,19 @@ fn lenderConsumedBeforeBorrowRead(
     lender: u32,
     slice: u32,
 ) SolveError!bool {
+    const allocator = solver.allocator;
     const lender_local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(lender)));
+    var consuming: std.ArrayList(u32) = .empty;
+    defer consuming.deinit(allocator);
     for (order.topology.reads_of.row(lender_local)) |read| {
-        if (!stmtConsumesLocal(solver, binding, @fromBackingInt(read), lender_local, lender)) continue;
-        for (places.row(lender)) |member| {
-            if (member != slice and !borrowsThrough(solver, binding, member, slice)) continue;
-            const local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(member)));
+        if (stmtConsumesLocal(solver, binding, @fromBackingInt(read), lender_local, lender)) try consuming.append(allocator, read);
+    }
+    if (consuming.items.len == 0) return false;
+    // Members outer, so `usesAfter` marks each member's reads once.
+    for (places.row(lender)) |member| {
+        if (member != slice and !borrowsThrough(solver, binding, member, slice)) continue;
+        const local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(member)));
+        for (consuming.items) |read| {
             if (try order.usesAfter(read, local)) return true;
         }
     }
