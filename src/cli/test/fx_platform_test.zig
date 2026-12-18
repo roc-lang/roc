@@ -844,7 +844,7 @@ fn testRocTestSinglePass(opt: []const u8, roc_file: []const u8) FxPlatformTestEr
     defer allocator.free(run_result.stdout);
     defer allocator.free(run_result.stderr);
     try util.checkSuccess(run_result);
-    try testing.expectStringStartsWith(run_result.stdout, "All (1) tests passed in ");
+    try testing.expectStringStartsWith(run_result.stdout, "1 test passed in ");
     try testing.expectEqualStrings("", run_result.stderr);
 }
 
@@ -2799,7 +2799,7 @@ test "roc test passes against the object cache a roc check wrote" {
     defer allocator.free(test_result.stdout);
     defer allocator.free(test_result.stderr);
     try util.checkSuccess(test_result);
-    try testing.expect(std.mem.find(u8, test_result.stdout, "All (1) tests passed") != null);
+    try testing.expect(std.mem.find(u8, test_result.stdout, "1 test passed") != null);
 }
 
 // repro for https://github.com/roc-lang/roc/issues/12693
