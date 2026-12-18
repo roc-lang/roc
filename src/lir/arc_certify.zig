@@ -585,6 +585,25 @@ fn certifyUniqueArgs(
                 if ((unique_args & bit) == 0) continue;
                 const raw = @backingInt(arg);
                 const dense = if (raw < local_to_dense.len()) local_to_dense.get(raw) else null;
+                // A slice bound while the argument, or a value the argument
+                // aliases, stayed in use holds the same allocation, and so
+                // does a result with handles into it, so the argument's
+                // count is above 1 whatever its birth.
+                if (dense) |dense_id| {
+                    var cursor: u32 = @backingInt(dense_id);
+                    var steps: usize = 0;
+                    const held = while (true) : (steps += 1) {
+                        if (uniqueness.held_by_result.isSet(cursor)) break true;
+                        if (steps > uniqueness.read_source.len) break false;
+                        cursor = uniqueness.read_source[cursor].get() orelse break false;
+                    };
+                    if (held) {
+                        diag.context_proc = proc_id;
+                        diag.context_stmt = current;
+                        diag.set("stmt={d}: check-free uniqueness claim on argument {d} (local {d}) whose allocation another result also holds", .{ stmt_index, position, raw });
+                        return error.Certification;
+                    }
+                }
                 // The birth must hold under the parameter positions this
                 // emission's signature seeds born-unique.
                 if (dense) |dense_id| {
@@ -7877,6 +7896,153 @@ test "unique-argument certification rejects a multiply-defined local with a fore
 
     try testing.expectError(error.Certification, f.certifyUniqueArgsOnly());
     try testing.expect(std.mem.find(u8, f.diag.message(), "without a unique birth") != null);
+}
+
+test "unique-argument certification rejects a claim on a list another result holds" {
+    // list = []; slice = slice_of(list, range); grown = reserve(list, count)
+    // with its check claimed redundant. An owned slice bound while the list
+    // stays in use holds the list's allocation, whichever names the slice
+    // and the claim read it through, and so does a string made over the
+    // list's bytes. A
+    // borrowed slice holds the allocation once it, or an alias of it, is
+    // retained; one that is only read holds nothing, and neither does a
+    // slice that is the list's last use.
+    const Slice = enum { owned, owned_then_aliased, owned_through_alias, sharing, borrowed_retained, borrowed_alias_retained, borrowed, last_use };
+    for ([_]Slice{ .owned, .owned_then_aliased, .owned_through_alias, .sharing, .borrowed_retained, .borrowed_alias_retained, .borrowed, .last_use }) |slice_kind| {
+        var f = try CertifyTest.init(testing.allocator);
+        defer f.deinit();
+
+        const list_layout = try f.layouts.insertList(.u8);
+        const range = try f.local(.u64);
+        const count = try f.local(.u64);
+        const list = try f.local(list_layout);
+        const alias = try f.local(list_layout);
+        const sliced = try f.local(list_layout);
+        const slice = try f.local(if (slice_kind == .sharing) .str else list_layout);
+        const grown = try f.local(list_layout);
+
+        const claimed = switch (slice_kind) {
+            .owned_then_aliased, .owned_through_alias => alias,
+            .owned, .sharing, .borrowed_retained, .borrowed_alias_retained, .borrowed, .last_use => list,
+        };
+        const reserve = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = grown,
+            .op = .list_reserve_for_append,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_reserve_for_append.rcEffect()),
+            .args = try f.store.addLocalSpan(&.{ claimed, count }),
+            .extra = try f.store.addOptionalStmtRow(LIR.LowLevelExtra, .{
+                .unique_args = 1,
+            }),
+            .next = try f.ret(grown),
+        } }, .test_fixture);
+        const slice_op: LIR.LowLevel = switch (slice_kind) {
+            .owned, .owned_then_aliased, .owned_through_alias, .last_use => .list_sublist,
+            .sharing => .str_from_utf8_lossy,
+            .borrowed_retained, .borrowed_alias_retained, .borrowed => .list_sublist_borrowed,
+        };
+        const sublist = try f.store.addCFStmt(.{
+            .assign_low_level = .{
+                .target = slice,
+                .op = slice_op,
+                .rc_effect = try f.store.addRcEffect(slice_op.rcEffect()),
+                .args = try f.store.addLocalSpan(switch (slice_kind) {
+                    .sharing => &.{list},
+                    .owned_through_alias => &.{ sliced, range },
+                    .owned, .owned_then_aliased, .borrowed_retained, .borrowed_alias_retained, .borrowed, .last_use => &.{ list, range },
+                }),
+                .extra = try f.store.addOptionalStmtRow(LIR.LowLevelExtra, .{
+                    .unique_args = @intFromBool(slice_kind == .last_use),
+                }),
+                .next = switch (slice_kind) {
+                    .owned, .sharing, .borrowed => reserve,
+                    .borrowed_retained => try f.increfStmt(slice, list_layout, reserve),
+                    .borrowed_alias_retained => try f.store.addCFStmt(.{ .assign_ref = .{
+                        .target = alias,
+                        .op = .local(slice),
+                        .next = try f.increfStmt(alias, list_layout, reserve),
+                    } }, .test_fixture),
+                    // The alias is the list's last use, so it takes the list's
+                    // unit and its birth.
+                    .owned_then_aliased, .owned_through_alias => try f.store.addCFStmt(.{ .assign_ref = .{
+                        .target = alias,
+                        .op = .local(list),
+                        .next = reserve,
+                    } }, .test_fixture),
+                    .last_use => try f.ret(slice),
+                },
+            },
+        }, .test_fixture);
+        // Emission names each operand through an alias of its own: the
+        // slice takes the unit retained for one alias of the list, and the
+        // claim reads the list through another.
+        const first_use = if (slice_kind == .owned_through_alias) try f.store.addCFStmt(.{ .assign_ref = .{
+            .target = sliced,
+            .op = .local(list),
+            .next = try f.increfStmt(sliced, list_layout, sublist),
+        } }, .test_fixture) else sublist;
+        const body = try f.store.addCFStmt(.{ .assign_list = .{
+            .target = list,
+            .elems = LIR.LocalSpan.empty(),
+            .next = first_use,
+        } }, .test_fixture);
+        _ = try f.addProc(&.{ range, count }, body, list_layout);
+
+        switch (slice_kind) {
+            .owned, .owned_then_aliased, .owned_through_alias, .sharing, .borrowed_retained, .borrowed_alias_retained => {
+                try testing.expectError(error.Certification, f.certifyUniqueArgsOnly());
+                try testing.expect(std.mem.find(u8, f.diag.message(), "another result also holds") != null);
+            },
+            .borrowed, .last_use => try f.certifyUniqueArgsOnly(),
+        }
+    }
+}
+
+test "unique-argument certification rejects a claim on a string a retained capture holds" {
+    // text = fresh; match text { "p${rest}" => ..., miss => ... };
+    // upper = uppercased(text) with its check claimed redundant. A capture
+    // views the text's own allocation. An arm that retains the text for its
+    // capture gives the allocation a second holder; an arm whose capture
+    // holds no unit gives it none.
+    for ([_]bool{ false, true }) |retains| {
+        var f = try CertifyTest.init(testing.allocator);
+        defer f.deinit();
+        const text = try f.local(.str);
+        const rest = try f.local(.str);
+        const upper = try f.local(.str);
+
+        const claim = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = upper,
+            .op = .str_with_ascii_uppercased,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_with_ascii_uppercased.rcEffect()),
+            .args = try f.store.addLocalSpan(&.{text}),
+            .extra = try f.store.addOptionalStmtRow(LIR.LowLevelExtra, .{
+                .unique_args = 1,
+            }),
+            .next = try f.ret(upper),
+        } }, .test_fixture);
+        const steps = try f.store.addStrMatchSteps(&[_]LIR.StrMatchStep{.{
+            .capture = .{ .view = rest },
+            .delimiter = try f.store.insertStringView("", 0, 0),
+        }});
+        const match = try f.store.addCFStmt(.{ .str_match = .{
+            .source = text,
+            .on_match = if (retains) try f.increfStmt(text, .str, claim) else claim,
+            .on_miss = claim,
+            .data = try f.store.addStmtRow(LIR.StrMatchData, .{
+                .prefix = try f.store.insertStringView("p", 0, 1),
+                .steps = steps,
+                .end = .tail,
+            }),
+        } }, .test_fixture);
+        _ = try f.addProc(&.{}, try f.assignStr(text, match), .str);
+
+        if (retains) {
+            try testing.expectError(error.Certification, f.certifyUniqueArgsOnly());
+            try testing.expect(std.mem.find(u8, f.diag.message(), "another result also holds") != null);
+        } else {
+            try f.certifyUniqueArgsOnly();
+        }
+    }
 }
 
 test "certify accepts owned binding released once" {

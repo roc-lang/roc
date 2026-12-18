@@ -1618,6 +1618,33 @@ pub const LowLevel = enum(u16) {
         return self.arcBorrowedResultVariant() != null;
     }
 
+    /// What a result that borrows an argument (`result_borrows_args`) is to
+    /// its lender's allocation.
+    pub const BorrowedResult = enum {
+        /// The result borrows no argument.
+        none,
+        /// A view of the lender's own allocation: a slice of a string or
+        /// list. A count added to the result is a count added to the lender.
+        lender_allocation,
+        /// A value stored inside the lender: an item, a box payload, a
+        /// capture. It is another allocation, so a count added to it leaves
+        /// the lender's count as it was.
+        stored_value,
+    };
+
+    /// What this operation's borrowed result is to its lender's allocation.
+    /// Every operation whose row names `result_borrows_args` states one.
+    pub fn borrowedResult(self: LowLevel) BorrowedResult {
+        if (self == .list_sublist_borrowed or
+            self == .str_drop_prefix or
+            self == .str_drop_suffix or
+            self == .str_substring_unsafe) return .lender_allocation;
+        if (self == .list_get_unsafe or
+            self == .box_unbox_borrowed or
+            self == .erased_capture_load_borrowed) return .stored_value;
+        return .none;
+    }
+
     /// Whether this operation joins two strings into one: `str_concat`, the
     /// join a program spells, or `str_append`, the join generated renderings
     /// use. Both have the same result and ownership effect.
@@ -1654,6 +1681,12 @@ pub const LowLevel = enum(u16) {
 test "LowLevel declares no list_split_first or list_split_last op" {
     try std.testing.expect(!@hasField(LowLevel, "list_split_first"));
     try std.testing.expect(!@hasField(LowLevel, "list_split_last"));
+}
+
+test "every operation with a borrowed result states what the result is to its lender" {
+    for (std.enums.values(LowLevel)) |op| {
+        try std.testing.expectEqual(op.rcEffect().result_borrows_args != 0, op.borrowedResult() != .none);
+    }
 }
 
 test "str_append has str_concat's ownership effect" {

@@ -31676,7 +31676,8 @@ row: a callee's result born unique as a whole may still hold fields that
 other values share. A definition that states nothing about the fields (a
 field take, an op's result, a nominal or reinterpreting alias) vetoes every
 field. A borrowed argument position the callee only reads
-(`read_only_params`: no consuming use, no holder-adding occurrence) adds no
+(`read_only_params`: no consuming use, no holder-adding occurrence, and no
+result holding its allocation or one a field read reaches from it) adds no
 holder to the caller's argument; every other borrowed position is treated
 as a holder that may outlive the call.
 
@@ -31696,13 +31697,70 @@ as a field take, must not hand on a unit that the target shares. The place is th
 local anchored on it, which is the place emission keeps alive: a borrowed
 view of the source read after the edge needs the source's allocation, so
 emission retains the transferred value. A store into an aggregate and a
-call's row edge carry an operand's unit under the same rule. The order is
+call's row edge carry an operand's unit under the same rule.
+
+A value that holds an argument's allocation without being a pure alias of
+it is a second holder of that allocation from the statement that makes it.
+There are four kinds:
+
+- A consuming use whose result keeps the consumed unit and may be the
+  argument's own allocation (`result_aliases_consumed_args` without
+  `result_unique`: `list_sublist`, `list_drop_at`, the string trims). The
+  unit goes to a new outer value with no tracked origin. Where the argument
+  is used again, emission retained the argument for the operation. An
+  operation with a borrowing variant is read as the operation emission
+  materializes: the consuming one when its result is solved owned, and
+  otherwise the borrowing one.
+- An operation that leaves its argument with its owner and gives its result
+  handles into the argument's allocation (`result_shares_args`: the string
+  splits, `str_to_utf8`, `str_from_utf8`). The result holds counts the
+  operation itself added.
+- A borrowed result that views its lender's own allocation (`borrowedResult`
+  is `lender_allocation`: `list_sublist_borrowed`, `str_drop_prefix`,
+  `str_drop_suffix`, `str_substring_unsafe`), and a string pattern's capture,
+  which views the matched string. It holds nothing while it is only read.
+  It is a holder once it holds a unit of its own: an owned binding is
+  retained where it is bound, and a borrowed one where a statement consumes
+  it or adds a holder to it. An item, box payload or capture record read out
+  of a lender (`stored_value`) is another allocation and adds no holder to
+  its lender.
+- Whatever a callee keeps of a borrowed argument it does not only read. The
+  call is the statement that makes it.
+
+The holder shares the allocation with every value that names it: the
+argument, the value the argument views or aliases (each source of a view
+that several paths bind), and the lender a borrowed view was cut from, link
+by link. Each of those that is used again after the
+holder's statement loses its uniqueness; one that is never used again keeps
+the claims made before that statement, so a string built in a loop and split
+afterwards is still appended in place.
+
+A value read out of a field without taking it names the field's allocation,
+so a holder of that value holds part of what the container stores. The read
+then counts as a copy of the field with its own unit: a take of that field
+from the same container local that can follow the read does not inherit the
+field's uniqueness. The container, and every local its fields come from (the
+value it views or aliases, the union a payload record was read out of, the
+record a nested one was read out of), is marked as shared with a result, and
+so is each value a join parameter that is so marked receives. That mark
+leaves the local's own origin and its other fields alone; it is what keeps a
+borrowed parameter out of `read_only_params`, so a callee that splits a
+field of its parameter, on any of its paths, adds a holder to the caller's
+record.
+
+The order is
 answered over the procedure's predecessor edges, following jumps through the
 procedure's joins and stopping at a redefinition of the local: the oracle
 marks backward once per local from that local's uses and answers every edge
 of that local from the marks, so the cost is one pass per local rather than
 one walk per use. Reference-counting statements are never uses, so the debug
-certifier re-derives the same verdict from the emitted procedure.
+certifier re-derives the same verdict from the emitted procedure. It holds
+each check-free claim against the births and against these holders: a claim
+on a value used after a holder of its allocation is bound, named directly or
+through a chain of single-source aliases, is rejected. The emitted procedure
+names the consuming operation it chose and states each unit a view holds as
+an `incref` of the view, of a value aliasing it, or of the matched string at
+the head of the arm that binds a capture.
 
 Uniqueness also flows through aggregate fields. Storing a local into a fresh
 struct or tag is the local's consuming use; when the local was unique and the
