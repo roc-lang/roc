@@ -65,6 +65,24 @@ pub const branch_entry_release_test = TestSpec{
     .description = "Regression test: a value a branch never reads is released at the branch entry",
 };
 
+/// A value both arms of a conditional produce reaches the code after it
+/// through a join parameter, and is released right after that code's last
+/// read of it rather than at the next branch or the function's return.
+pub const join_param_release_test = TestSpec{
+    .roc_file = "test/fx/join_param_release.roc",
+    .io_spec = "1>first 1: released|1>second 1: released",
+    .description = "Regression test: a join parameter is released right after the join body's last read",
+};
+
+/// A field of a record is released right after its last read while the
+/// record is still read afterwards, for its other field or, after inlining
+/// places the read at its use, for a number.
+pub const record_field_release_test = TestSpec{
+    .roc_file = "test/fx/record_field_release.roc",
+    .io_spec = "1>first 1: released|1>second 1: released|1>captured 1: released|1>tag 50",
+    .description = "Regression test: a record's field is released right after its last read, not at the record's last read",
+};
+
 /// A loop whose only operation on its list is `append_le_bytes_to`: the
 /// promoter guards each append with a word of slack and runs it unchecked,
 /// so the bytes must match a byte-at-a-time construction across growth.

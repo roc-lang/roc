@@ -17741,19 +17741,23 @@ const EvidencePass = struct {
         if (self.module_index.nodeKind(site_key) != .expr) return;
         const source_node = site_key;
 
-        if (self.value_use_by_node.get(source_node)) |record_idx| {
-            // A use of a name a destructuring scheme alias binds
-            // instantiates the name's scheme; the declaration's lookup is
-            // instantiated there through those variables (design.md
-            // "Polymorphic Constants").
-            switch (rec.ref) {
-                .pattern_binder, .local_value => |binding| if (self.module_index.destructuredAliasDecl(binding.binder) != null) {
+        // A use of a name a destructuring scheme alias binds instantiates
+        // the name's scheme; the declaration's lookup is instantiated there
+        // through those variables (design.md "Polymorphic Constants"). A
+        // name whose type has no variable instantiates no scheme, and its
+        // use still instantiates the lookup, with no variable to fix.
+        switch (rec.ref) {
+            .pattern_binder, .local_value => |binding| if (self.module_index.destructuredAliasDecl(binding.binder) != null) {
+                const formals: artifact_serialize.Span = if (self.value_use_by_node.get(source_node)) |record_idx| blk: {
                     const record = self.module.moduleEnvConst().scheme_uses.items()[record_idx];
-                    const formals = try self.appendSiteSubstitution(@fromBackingInt(@intCast(record.scheme_root)), &.{}, &.{});
-                    try self.destructured_uses.append(self.allocator, .{ .key = site_key, .formals_start = formals.start, .formals_len = formals.len });
-                },
-                .local_param, .local_mutable_version, .local_proc, .selected_hoisted_const, .top_level_const, .imported_const, .top_level_proc, .imported_proc, .hosted_proc, .platform_required_declaration, .platform_required_checked_error, .platform_required_const, .platform_required_proc, .promoted_top_level_proc => {},
-            }
+                    break :blk try self.appendSiteSubstitution(@fromBackingInt(@intCast(record.scheme_root)), &.{}, &.{});
+                } else .{};
+                try self.destructured_uses.append(self.allocator, .{ .key = site_key, .formals_start = formals.start, .formals_len = formals.len });
+            },
+            .local_param, .local_mutable_version, .local_proc, .selected_hoisted_const, .top_level_const, .imported_const, .top_level_proc, .imported_proc, .hosted_proc, .platform_required_declaration, .platform_required_checked_error, .platform_required_const, .platform_required_proc, .promoted_top_level_proc => {},
+        }
+
+        if (self.value_use_by_node.get(source_node)) |record_idx| {
             const procedure_value = switch (rec.ref) {
                 .top_level_proc,
                 .imported_proc,
@@ -22986,9 +22990,22 @@ fn publishLiteralArgumentRoots(
         const body = root.hoisted_body orelse continue;
         if (body == .valueless_binding) try valueless_bindings.put(allocator, body.valueless_binding, {});
     }
+    // The entry wrappers of valueless bindings' constant roots, in template
+    // order. Such a root is never requested, so its wrapper's body is never
+    // lowered: the right-hand side's one evaluation is its valueless-binding
+    // root, whose wrapper holds the right-hand side's edges at that root's
+    // closed instance. The constant's wrapper quantifies the right-hand
+    // side's variables, so holding the same edges would forward their
+    // literal arguments to a scheme no caller instantiates.
+    var valueless_wrappers = std.ArrayListUnmanaged(u32).empty;
+    defer valueless_wrappers.deinit(allocator);
     for (roots.roots.items()) |root| {
         switch (root.kind) {
-            .constant => if (root.pattern.get()) |pattern| if (valueless_bindings.contains(pattern)) continue,
+            .constant => if (root.pattern.get()) |pattern| if (valueless_bindings.contains(pattern)) {
+                const wrapper = wrappers.lookupByRoot(root.id) orelse checkedArtifactInvariant("a valueless binding's constant root has no entry wrapper", .{});
+                if (wrapper.template.artifact.eql(owner_artifact)) try valueless_wrappers.append(allocator, @backingInt(wrapper.template.template));
+                continue;
+            },
             .callable_binding => if (callableEvalTemplateIsAlias(callable_eval_templates, root.id)) continue,
             // A hoisted constant is a local value binding, which is weak
             // (design.md "Value Bindings Generalize By Expression"): every
@@ -23483,7 +23500,7 @@ fn publishLiteralArgumentRoots(
             };
             const lookup_ref = self.resolved_value_refs.lookupIdByExpr(lookup) orelse return null;
             const inner = try self.useInstantiation(self.resolved_value_refs.get(lookup_ref)) orelse return null;
-            const actuals = self.plans.siteSubstitution(record.expr) orelse return null;
+            const actuals = self.plans.siteSubstitution(record.expr) orelse &.{};
             if (actuals.len != formals.len) checkedArtifactInvariant("a destructured use's substitution differs from its name's scheme", .{});
             var substitution = CheckedTypeSubstitution.init(self.allocator, formals, actuals);
             defer substitution.deinit();
@@ -23566,11 +23583,17 @@ fn publishLiteralArgumentRoots(
     // wrapper (the callee's literal requirements are its literal arguments), and it
     // has no generalized-local scope.
     const sealed_template_count = template_iterator_refs.scope_site_spans.len;
+    std.sort.pdq(u32, valueless_wrappers.items, {}, std.sort.asc(u32));
+    var next_valueless: usize = 0;
     for (templates.templates.items(), 0..) |template, template_index| {
         const t: u32 = @intCast(template_index);
         const sealed = template_index < sealed_template_count;
         if (!sealed and template.body != .entry_wrapper) {
             checkedArtifactInvariant("template {d} of {d} ({s}) was published after the dispatch scopes were sealed over {d} templates and is not a literal conversion root's entry wrapper", .{ template_index, templates.templates.items().len, @tagName(template.body), sealed_template_count });
+        }
+        if (next_valueless < valueless_wrappers.items.len and valueless_wrappers.items[next_valueless] == t) {
+            next_valueless += 1;
+            continue;
         }
         const plan_start = template.static_dispatch_plans.start;
         for (plans.template_refs.items()[plan_start..][0..template.static_dispatch_plans.len], 0..) |plan_id, i| {
@@ -31995,6 +32018,19 @@ fn collectPublicApiDependencies(
     }
     for (exported_const_templates.templates.items()) |template| {
         try closure_dependencies.appendClosure(exported_const_templates.rowClosure(template));
+    }
+
+    // An importer lowers this module's generic workers' bodies at its own
+    // types (Boxy fills their type tables from the needs their unit exports),
+    // and those bodies can name a type whose module neither the signatures
+    // nor the values the bodies reference reach: a local annotated with
+    // another module's nominal type, or a binder whose type is fixed by a
+    // call checking rejected. The origin rows name the owner of every module
+    // identity this module's sealed types hold, so every such type's module
+    // is a dependency.
+    for (checked_types.sealed_origins.items()) |origin| {
+        if (origin.has_owner == 0) continue;
+        try appendPublicApiClosureDependencyKey(allocator, artifact_key, builtin_artifact, &keys, origin.owner);
     }
 
     const artifacts = try keys.toOwnedSlice(allocator);
@@ -41174,8 +41210,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0xDD, 0x18, 0x32, 0xF9, 0x05, 0x92, 0x4C, 0xCC, 0xE3, 0xAF, 0xA6, 0xED, 0x2B, 0x0B, 0xA7, 0x9D,
-        0x0A, 0xF4, 0x2E, 0xA1, 0x8B, 0x8E, 0xA7, 0xAE, 0xC8, 0x95, 0xE6, 0x07, 0x27, 0xD5, 0xB1, 0xE7,
+        0x59, 0x6D, 0x50, 0xA1, 0x50, 0xFA, 0x19, 0xB0, 0x2B, 0x51, 0xC9, 0x51, 0x4B, 0xCC, 0xA6, 0x13,
+        0x0D, 0x39, 0xE6, 0x7B, 0x52, 0xE4, 0x81, 0xA0, 0x33, 0xA3, 0x26, 0xC9, 0xE0, 0xEB, 0x30, 0x32,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }
