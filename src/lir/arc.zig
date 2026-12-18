@@ -2242,6 +2242,15 @@ const SwitchSummary = struct {
 const RestoredResource = union(enum) {
     unit: LIR.LocalId,
     field: arc_dismantle.Take,
+    /// The unit handed back for an argument position whose caller kept its
+    /// own unit of the value, or whose unit came from a container's stored
+    /// field that no receipt refills. The restoring edge releases it.
+    release: ReleasedReceipt,
+};
+
+const ReleasedReceipt = struct {
+    local: LIR.LocalId,
+    position: u8,
 };
 
 const RestitutionSwitch = struct {
@@ -2295,6 +2304,9 @@ const SolveSegment = struct {
     /// The segment is one successor of a control split. Units it receives
     /// owned but never reads die at its first statement.
     branch: bool = false,
+    /// Units a call's outcome refinement hands back on this successor that
+    /// no ownership place receives. They are released at its first statement.
+    restitution_releases: []const LIR.LocalId = &.{},
 };
 
 const SolveTask = union(enum) {
@@ -3950,17 +3962,13 @@ const Inserter = struct {
                         for (0..GuardedList.borrowLen(branches)) |branch_index| {
                             const branch = GuardedList.at(branches, branch_index);
                             if (restoration) |restored| {
-                                var branch_owned = cloneOwnedSet(&segment.owned);
-                                try restoreOutcomeResources(&branch_owned, restored.branch_resources[branch_index].items);
-                                try self.pushBranchSolveSegment(tasks, branch.body, &branch_owned, branch_ctx, child_plans.branch_plans[branch_index]);
+                                try self.pushRestoredBranchSolveSegment(tasks, branch.body, &segment.owned, restored.branch_resources[branch_index].items, branch_ctx, child_plans.branch_plans[branch_index]);
                             } else {
                                 try self.pushBranchSolveSegment(tasks, branch.body, &segment.owned, branch_ctx, child_plans.branch_plans[branch_index]);
                             }
                         }
                         if (restoration) |restored| {
-                            var default_owned = cloneOwnedSet(&segment.owned);
-                            try restoreOutcomeResources(&default_owned, restored.default_resources.items);
-                            try self.pushBranchSolveSegment(tasks, switch_stmt.default_branch, &default_owned, branch_ctx, child_plans.default_plan);
+                            try self.pushRestoredBranchSolveSegment(tasks, switch_stmt.default_branch, &segment.owned, restored.default_resources.items, branch_ctx, child_plans.default_plan);
                         } else {
                             try self.pushBranchSolveSegment(tasks, switch_stmt.default_branch, &segment.owned, branch_ctx, child_plans.default_plan);
                         }
@@ -3973,17 +3981,13 @@ const Inserter = struct {
                     for (0..GuardedList.borrowLen(branches)) |branch_index| {
                         const branch = GuardedList.at(branches, branch_index);
                         if (restoration) |restored| {
-                            var branch_owned = cloneOwnedSet(&segment.owned);
-                            try restoreOutcomeResources(&branch_owned, restored.branch_resources[branch_index].items);
-                            try self.pushBranchSolveSegment(tasks, branch.body, &branch_owned, segment.ctx, child_plans.branch_plans[branch_index]);
+                            try self.pushRestoredBranchSolveSegment(tasks, branch.body, &segment.owned, restored.branch_resources[branch_index].items, segment.ctx, child_plans.branch_plans[branch_index]);
                         } else {
                             try self.pushBranchSolveSegment(tasks, branch.body, &segment.owned, segment.ctx, child_plans.branch_plans[branch_index]);
                         }
                     }
                     if (restoration) |restored| {
-                        var default_owned = cloneOwnedSet(&segment.owned);
-                        try restoreOutcomeResources(&default_owned, restored.default_resources.items);
-                        try self.pushBranchSolveSegment(tasks, switch_stmt.default_branch, &default_owned, segment.ctx, child_plans.default_plan);
+                        try self.pushRestoredBranchSolveSegment(tasks, switch_stmt.default_branch, &segment.owned, restored.default_resources.items, segment.ctx, child_plans.default_plan);
                     } else {
                         try self.pushBranchSolveSegment(tasks, switch_stmt.default_branch, &segment.owned, segment.ctx, child_plans.default_plan);
                     }
@@ -4382,7 +4386,39 @@ const Inserter = struct {
                 try owned.set(unit);
             },
             .field => |field| try owned.restoreResidualField(field.root, field.field_mask),
+            .release => {},
         };
+    }
+
+    /// Schedules one restoring successor of a call's outcome refinement: the
+    /// units its outcomes hand back enter their places, and the units no
+    /// place receives are released at its first statement.
+    fn pushRestoredBranchSolveSegment(
+        self: *Inserter,
+        tasks: *std.ArrayList(SolveTask),
+        start: LIR.CFStmtId,
+        owned: *const OwnedSet,
+        resources: []const RestoredResource,
+        ctx: SolveContext,
+        plan_index: u32,
+    ) ResourceError!void {
+        var branch_owned = cloneOwnedSet(owned);
+        try restoreOutcomeResources(&branch_owned, resources);
+        var release_count: usize = 0;
+        for (resources) |resource| {
+            if (resource == .release) release_count += 1;
+        }
+        const releases: []LIR.LocalId = if (release_count == 0) &.{} else try self.solve_allocator.alloc(LIR.LocalId, release_count);
+        release_count = 0;
+        for (resources) |resource| switch (resource) {
+            .release => |receipt| {
+                releases[release_count] = receipt.local;
+                release_count += 1;
+            },
+            .unit, .field => {},
+        };
+        try self.pushBranchSolveSegment(tasks, start, &branch_owned, ctx, plan_index);
+        tasks.items[tasks.items.len - 1].segment.restitution_releases = releases;
     }
 
     fn noteRestitutionBoundaryReads(
@@ -4827,6 +4863,12 @@ const Inserter = struct {
         // A container this successor still reads may hold fields it never
         // observes: they die here too.
         try self.appendFieldDeaths(&segment.owned, self.dismantles.fieldDeathsAtEntry(segment.cursor), &plan.entry_releases, self.solve_allocator);
+        // Returned units no place receives. Materialization emits the last
+        // entry release first, so these run before the releases above end
+        // the caller's own unit of the same value.
+        for (segment.restitution_releases) |local| {
+            try plan.entry_releases.append(self.solve_allocator, .{ .initialized = local });
+        }
     }
 
     fn scheduleSolveJoinProcess(self: *Inserter, tasks: *std.ArrayList(SolveTask), summary: *JoinSummary) ResourceError!void {
@@ -6671,6 +6713,26 @@ const Inserter = struct {
         return mask;
     }
 
+    /// Whether a call to `sig` can carry its outcome convention at all:
+    /// some position needs a receipt, and every position any row names is
+    /// owned, so the callee has a unit to hand back at each of them.
+    /// `receipts` is `outcomeReceiptMask(span, sig)`.
+    fn outcomePositionsOwned(
+        self: *const Inserter,
+        span: LIR.LocalSpan,
+        sig: arc_sig.RcSig,
+        receipts: arc_sig.ParamMask,
+    ) bool {
+        if (receipts == 0) return false;
+        const restitution = self.outcomeRestitutableMask(sig);
+        const args = self.store.getLocalSpan(span);
+        for (0..@min(GuardedList.borrowLen(args), arc_sig.tracked_param_count)) |position| {
+            const bit = arc_sig.paramBit(position).?;
+            if ((restitution & bit) != 0 and sig.paramMode(position) != .owned) return false;
+        }
+        return true;
+    }
+
     /// `receipts` is `outcomeReceiptMask(span, sig)`.
     fn outcomeArgumentsHaveDistinctPlaces(
         self: *const Inserter,
@@ -6703,6 +6765,7 @@ const Inserter = struct {
         return switch (a) {
             .unit => |unit| b == .unit and b.unit == unit,
             .field => |field| b == .field and b.field.root == field.root and b.field.field_mask == field.field_mask,
+            .release => |receipt| b == .release and b.release.local == receipt.local and b.release.position == receipt.position,
         };
     }
 
@@ -6740,7 +6803,7 @@ const Inserter = struct {
         const resource = entry.position_resources[position] orelse return null;
         return switch (resource) {
             .unit => |unit| if (unit != self.unitOf(local)) unit else null,
-            .field => null,
+            .field, .release => null,
         };
     }
 
@@ -7466,9 +7529,9 @@ const Inserter = struct {
         var outcome_sig = callee_sig;
         if (callee) |direct| outcome_sig.outcomes = self.solution.outcomeSpanForCall(self.store, self.current_source_proc, direct);
         const outcome_mask = self.outcomeReceiptMask(span, outcome_sig);
-        const outcome_places_distinct = !outcome_sig.outcomes.isEmpty() and
-            self.outcomeArgumentsHaveDistinctPlaces(span, outcome_sig, outcome_mask);
-        const outcome_refinement = if (outcome_places_distinct)
+        const outcome_positions_owned = !outcome_sig.outcomes.isEmpty() and
+            self.outcomePositionsOwned(span, outcome_sig, outcome_mask);
+        const outcome_refinement = if (outcome_positions_owned)
             try arc_solve.findOutcomeRefinement(self.emission_allocator, self.store, self.layouts, target, next, outcome_sig.outcomes, .absent)
         else
             null;
@@ -7476,11 +7539,15 @@ const Inserter = struct {
         // One outcome span is an atomic calling convention. Preflight every
         // position named by any row before changing the call-entry ownership
         // state. Selecting the span for one argument also makes the callee
-        // return every other named argument on its restituting outcomes, even
-        // when the caller only needs to release that returned unit.
+        // return every other named argument on its restituting outcomes. A
+        // position whose exact unit can return to its place gets a restoring
+        // receipt; every other position keeps the caller's unit, passes the
+        // callee a retained one, and its receipt releases the returned unit
+        // on the restoring edges (design.md "Outcome-Conditioned Argument
+        // Restitution").
         var outcome_required = false;
-        var outcome_admissible = outcome_refinement != null and outcome_mask != 0;
-        var unchecked_outcome_positions = outcome_mask;
+        var receipts = @as([arc_sig.tracked_param_count]?RestoredResource, @splat(null));
+        var receipt_origins = @as([arc_sig.tracked_param_count]?LIR.LocalId, @splat(null));
         // A complete projection read whose root stays live may already have
         // moved the root's unit into one of these arguments, registering that
         // root unit as the resource this refinement returns on its restoring
@@ -7498,23 +7565,26 @@ const Inserter = struct {
                 self.clearOutcomeRestoration(refinement, position);
             }
         }
-        for (0..@min(GuardedList.borrowLen(locals), arc_sig.tracked_param_count)) |position| {
+        if (outcome_refinement != null) for (0..@min(GuardedList.borrowLen(locals), arc_sig.tracked_param_count)) |position| {
             const bit = arc_sig.paramBit(position).?;
             if ((outcome_mask & bit) == 0) continue;
-            unchecked_outcome_positions &= ~bit;
             const local = GuardedList.at(locals, position);
+            const released: RestoredResource = .{ .release = .{ .local = local, .position = @intCast(position) } };
             if (call_stmt) |stmt_id| {
                 if (self.operandTakeForEmission(stmt_id, position) != null) {
                     // The operand carries its container's stored field unit,
                     // and no receipt returns it to that place.
-                    outcome_admissible = false;
+                    receipts[position] = released;
                     continue;
                 }
             }
-            if (callee_sig.paramMode(position) != .owned) {
-                outcome_admissible = false;
-                continue;
-            }
+            // The must-owned set has one bit per ownership place, so only
+            // the first position naming a place can hand its unit back there.
+            const origin = self.outcomeArgumentOrigin(local);
+            receipt_origins[position] = origin;
+            const duplicate_place = for (receipt_origins[0..position]) |earlier| {
+                if (earlier == origin) break true;
+            } else false;
             const owner = self.unitOf(local);
             const field_receipt = if (call_stmt) |stmt_id|
                 self.fieldRestitutionForEmission(stmt_id, position)
@@ -7548,13 +7618,19 @@ const Inserter = struct {
                 next,
                 outcome_sig,
             );
-            const can_transfer = owned.contains(owner) and
+            const can_transfer = !duplicate_place and owned.contains(owner) and
                 (!used_after_call or restitution != null) and
                 !try self.ownedOperandPlaceStaysRead(span, position, callee_sig);
-            if (used_after_call and restitution != null) outcome_required = true;
-            if (restitution == null or !can_transfer) outcome_admissible = false;
-        }
-        outcome_admissible = outcome_admissible and outcome_required and unchecked_outcome_positions == 0;
+            if (restitution != null and can_transfer) {
+                receipts[position] = restitution.?.resource;
+                if (used_after_call) outcome_required = true;
+            } else if (field_receipt != null or root_receipt != null) {
+                arcInvariant("ARC field or root receipt could not return its unit to its ownership place");
+            } else {
+                receipts[position] = released;
+            }
+        };
+        const outcome_admissible = outcome_refinement != null and outcome_required;
         if (any_root_receipt and !outcome_admissible) {
             arcInvariant("ARC complete projection moved a live root unit into a call that did not admit its outcome convention");
         }
@@ -7566,6 +7642,9 @@ const Inserter = struct {
             if (call_stmt) |stmt_id| {
                 if (try self.applyOperandTake(owned, stmt_id, position)) {
                     // The operand carries its container's stored field unit.
+                    if (outcome_admissible and position < arc_sig.tracked_param_count) {
+                        if (receipts[position]) |receipt| try self.registerOutcomeRestoration(outcome_refinement.?, outcome_sig, position, receipt);
+                    }
                     if (callee_sig.paramMode(position) == .borrowed) {
                         const bit = arc_sig.paramBit(position).?;
                         demanded.borrowed_params &= ~bit;
@@ -7648,46 +7727,35 @@ const Inserter = struct {
             else
                 null;
             const root_receipt = if (position < arc_sig.tracked_param_count) root_receipts[position] else null;
-            const used_after_call = field_receipt != null or root_receipt != null or
-                (local != target and try self.groupUsedInPath(next, local));
-            const restored_resource: RestoredResource = if (field_receipt) |receipt| blk: {
-                // A live residual shell can receive its field back. Once the
-                // root resource has ended, the projection binding is the
-                // returned unit's only exact carrier and must be settled as
-                // an ordinary standalone unit on the restituting edge.
-                break :blk if (owned.contains(receipt.place.root))
-                    .{ .field = receipt.place }
-                else
-                    .{ .unit = owner };
-            } else if (root_receipt) |root|
-                .{ .unit = root }
-            else
-                .{ .unit = owner };
-            const restitution: ?OutcomeRestitution = if (!outcome_admissible)
-                null
-            else if (field_receipt) |receipt| blk: {
-                break :blk .{
-                    .refinement = receipt.refinement,
-                    .sig = outcome_sig,
-                    .position = position,
-                    .resource = restored_resource,
-                };
-            } else if (callee != null and outcome_places_distinct and
-                (outcome_mask & (arc_sig.paramBit(position) orelse 0)) != 0)
-                try self.outcomeRestitutionGuard(
-                    root_receipt orelse local,
-                    restored_resource,
-                    position,
-                    target,
-                    next,
-                    outcome_sig,
-                )
+            const receipt: ?RestoredResource = if (outcome_admissible and position < arc_sig.tracked_param_count)
+                receipts[position]
             else
                 null;
+            if (receipt) |resource| {
+                if (resource == .release) {
+                    // The caller keeps its unit; the callee receives a
+                    // retained one, and the restoring edges release the unit
+                    // it hands back.
+                    try self.registerOutcomeRestoration(outcome_refinement.?, outcome_sig, position, resource);
+                    try self.retain_arg_scratch.append(self.lane_allocator, local);
+                    continue;
+                }
+            }
+            const used_after_call = field_receipt != null or root_receipt != null or
+                (local != target and try self.groupUsedInPath(next, local));
+            const restitution: ?OutcomeRestitution = if (receipt) |resource| .{
+                .refinement = outcome_refinement.?,
+                .sig = outcome_sig,
+                .position = position,
+                .resource = resource,
+            } else null;
             const can_transfer = owned.contains(owner) and
                 (!used_after_call or restitution != null) and
                 !try self.ownedOperandPlaceStaysRead(span, position, callee_sig);
-            if (restitution) |claim| try self.setOutcomeRestoration(claim, can_transfer);
+            if (restitution) |claim| {
+                if (!can_transfer) arcInvariant("ARC restoring outcome receipt lost its transferable unit");
+                try self.registerOutcomeRestoration(claim.refinement, claim.sig, claim.position, claim.resource);
+            }
 
             if (can_transfer) {
                 // A dying argument moving into an owned position that is
@@ -18511,37 +18579,38 @@ test "RC outcome restitution releases every returned argument before a nested jo
     const caller = try f.addProc(&.{ first_input, caller_choose, second_input }, caller_body, .i64);
 
     // A second caller uses the second input on the non-restituting success
-    // edge. The complete span is therefore inadmissible even though failure
-    // could restore the first input; this call must keep the base convention.
-    const rejected_first = try f.local(f.list_i64);
-    const rejected_second = try f.local(f.list_i64);
-    const rejected_choose = try f.local(.i64);
-    const rejected_result = try f.local(outcome_layout);
-    const rejected_discriminant = try f.local(.u8);
-    const rejected_output = try f.local(.i64);
-    const rejected_join_id = f.freshJoinPointId();
-    const rejected_ret = try f.ret(rejected_output);
-    const rejected_success_jump = try f.store.addCFStmt(.{ .jump = .{ .target = rejected_join_id } }, .test_fixture);
-    const rejected_success_value = try f.assignI64(rejected_output, 1, rejected_success_jump);
-    const rejected_success = try f.expectStmt(rejected_second, rejected_success_value);
-    const rejected_failure_jump = try f.store.addCFStmt(.{ .jump = .{ .target = rejected_join_id } }, .test_fixture);
-    const rejected_failure_value = try f.assignI64(rejected_output, 0, rejected_failure_jump);
-    const rejected_failure = try f.expectStmt(rejected_first, rejected_failure_value);
-    const rejected_refine = try f.switchStmt(rejected_discriminant, rejected_success, rejected_failure, null);
-    const rejected_read = try f.assignDiscriminant(rejected_discriminant, rejected_result, rejected_refine);
-    const rejected_call = try f.store.addCFStmt(.{ .assign_call = .{
-        .target = rejected_result,
+    // edge, so that position cannot restore its place. Its receipt releases
+    // instead: the callee receives a retained unit, and the failure edge
+    // releases the unit handed back. The first input still restores.
+    const released_first = try f.local(f.list_i64);
+    const released_second = try f.local(f.list_i64);
+    const released_choose = try f.local(.i64);
+    const released_result = try f.local(outcome_layout);
+    const released_discriminant = try f.local(.u8);
+    const released_output = try f.local(.i64);
+    const released_join_id = f.freshJoinPointId();
+    const released_ret = try f.ret(released_output);
+    const released_success_jump = try f.store.addCFStmt(.{ .jump = .{ .target = released_join_id } }, .test_fixture);
+    const released_success_value = try f.assignI64(released_output, 1, released_success_jump);
+    const released_success = try f.expectStmt(released_second, released_success_value);
+    const released_failure_jump = try f.store.addCFStmt(.{ .jump = .{ .target = released_join_id } }, .test_fixture);
+    const released_failure_value = try f.assignI64(released_output, 0, released_failure_jump);
+    const released_failure = try f.expectStmt(released_first, released_failure_value);
+    const released_refine = try f.switchStmt(released_discriminant, released_success, released_failure, null);
+    const released_read = try f.assignDiscriminant(released_discriminant, released_result, released_refine);
+    const released_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = released_result,
         .proc = callee,
-        .args = try f.span(&.{ rejected_first, rejected_choose, rejected_second }),
-        .next = rejected_read,
+        .args = try f.span(&.{ released_first, released_choose, released_second }),
+        .next = released_read,
     } }, .test_fixture);
-    const rejected_body = try f.store.addCFStmt(.{ .join = .{
-        .id = rejected_join_id,
+    const released_body = try f.store.addCFStmt(.{ .join = .{
+        .id = released_join_id,
         .params = LIR.LocalSpan.empty(),
-        .body = rejected_ret,
-        .remainder = rejected_call,
+        .body = released_ret,
+        .remainder = released_call,
     } }, .test_fixture);
-    const rejected_caller = try f.addProc(&.{ rejected_first, rejected_choose, rejected_second }, rejected_body, .i64);
+    const released_caller = try f.addProc(&.{ released_first, released_choose, released_second }, released_body, .i64);
 
     const base_proc_count = f.store.procSpecCount();
     _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
@@ -18550,8 +18619,11 @@ test "RC outcome restitution releases every returned argument before a nested jo
     try testing.expectEqual(@as(usize, 0), f.countRc(first_input, .incref));
     try testing.expectEqual(@as(usize, 0), f.countRc(second_input, .incref));
     try testing.expectEqual(@as(usize, 1), f.countRc(second_input, .decref));
-    try testing.expectEqual(@as(usize, 1), f.countRc(rejected_first, .incref));
-    try testing.expectEqual(@as(usize, 1), f.countRc(rejected_second, .incref));
+    try testing.expectEqual(@as(usize, 0), f.countRc(released_first, .incref));
+    try testing.expectEqual(@as(usize, 1), f.countRc(released_second, .incref));
+    // The success arm's last read, the failure edge's handed-back unit, and
+    // the failure arm's own unit.
+    try testing.expectEqual(@as(usize, 3), f.countRc(released_second, .decref));
 
     var cursor = f.store.getProcSpecImmediate(caller).body.get() orelse return error.MissingCallerBody;
     var remaining = f.store.cfStmtCount() + 1;
@@ -18586,12 +18658,12 @@ test "RC outcome restitution releases every returned argument before a nested jo
     }
     try testing.expect(remaining > 0);
 
-    cursor = f.store.getProcSpecImmediate(rejected_caller).body.get() orelse return error.MissingCallerBody;
+    cursor = f.store.getProcSpecImmediate(released_caller).body.get() orelse return error.MissingCallerBody;
     remaining = f.store.cfStmtCount() + 1;
     while (remaining > 0) : (remaining -= 1) {
         const stmt = f.store.getCFStmt(cursor);
-        if (stmt == .assign_call and stmt.assign_call.target == rejected_result) {
-            try testing.expectEqual(callee, stmt.assign_call.proc);
+        if (stmt == .assign_call and stmt.assign_call.target == released_result) {
+            try testing.expect(stmt.assign_call.proc != callee);
             break;
         }
         cursor = switch (stmt) {
@@ -19277,7 +19349,7 @@ test "RC unrefined outcome uses the unconditional base ownership schedule" {
     try testing.expectEqual(@as(u64, 0), try f.uniqueArgsInProc(callee.proc, callee.changed));
 }
 
-test "RC outcome restitution rejects duplicate and alias-equivalent argument places" {
+test "RC outcome restitution restores a duplicate or alias-equivalent argument place once and releases the rest" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const outcome_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
@@ -19361,11 +19433,16 @@ test "RC outcome restitution rejects duplicate and alias-equivalent argument pla
     const base_proc_count = f.store.procSpecCount();
     _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
 
-    try testing.expectEqual(base_proc_count, f.store.procSpecCount());
+    // The must-owned set has one bit per ownership place, so the first
+    // position restores the place and the second passes a retained unit
+    // whose handed-back copy the failure edge releases. Both calls select
+    // the outcome variant; the callee still sees each list shared.
+    try testing.expectEqual(base_proc_count + 1, f.store.procSpecCount());
     try testing.expectEqual(@as(u64, 0), try f.uniqueArgsInProc(callee, first_changed));
     try testing.expectEqual(@as(u64, 0), try f.uniqueArgsInProc(callee, second_changed));
-    try testing.expect(f.countRc(same_input, .incref) >= 2);
-    try testing.expect(f.countRc(alias_input, .incref) >= 1);
+    try testing.expectEqual(@as(usize, 1), f.countRc(same_input, .incref));
+    try testing.expectEqual(@as(usize, 0), f.countRc(alias_input, .incref));
+    try testing.expectEqual(@as(usize, 1), f.countRc(alias, .incref));
 }
 
 test "RC outcome restitution intersects every outcome represented by the default arm" {

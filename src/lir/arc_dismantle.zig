@@ -4718,11 +4718,15 @@ pub fn compute(
                         const outcomes = solution.outcomeSpanForCall(store, @fromBackingInt(@intCast(owner)), call_stmt.assign_call.proc);
                         const refinement = (try arc_solve.findOutcomeRefinement(gpa, store, layouts, call_stmt.assign_call.target, call_stmt.assign_call.next, outcomes, .absent)) orelse continue;
                         const position_bit = arc_sig.paramBit(position).?;
-                        var any_restitution = false;
+                        var restitutable: arc_sig.ParamMask = 0;
                         for (solution.sigTable().outcomesOf(.{ .outcomes = outcomes })) |outcome| {
-                            any_restitution = any_restitution or (outcome.restituted_params & position_bit) != 0;
+                            restitutable |= outcome.restituted_params;
                         }
-                        if (!any_restitution) continue;
+                        if ((restitutable & position_bit) == 0) continue;
+                        // The caller admits the outcome convention only when
+                        // every position a row names is owned: each one must
+                        // carry a unit the callee can hand back.
+                        if ((restitutable & callee_sig.borrowed_params) != 0) continue;
                         try field_restitutions.append(gpa, .{
                             .call_arg = .{ .stmt = call_stmt_id, .position = position },
                             .projection = read.stmt,
