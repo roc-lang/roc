@@ -31,6 +31,7 @@ const hoist_roots = @import("can").HoistRoots;
 const output_type_roots = @import("output_type_roots.zig");
 const dispatch_evidence = @import("dispatch_evidence.zig");
 const static_dispatch = @import("static_dispatch_registry.zig");
+const var_uses = @import("var_uses.zig");
 
 const CIR = can.CIR;
 const ModuleEnv = can.ModuleEnv;
@@ -41850,7 +41851,9 @@ fn reportDefinitelyInvalidNumericBinopOperand(
         .add => .plus,
         .sub => .minus,
         .mul => .times,
-        .div, .rem, .div_trunc => .div,
+        .div => .div,
+        .rem => .rem,
+        .div_trunc => .div_trunc,
         .lt,
         .gt,
         .le,
@@ -51379,6 +51382,48 @@ fn defaultDecidedRecordStating(self: *const Self, class_record_idx: usize, const
     return class_record_idx;
 }
 
+/// The mutable variable a literal of `kind` at `literal_region` and a
+/// literal of the other kind in the class `root` were passed to, in two
+/// different calls: a `var` is never generalized, so those calls share its
+/// one type, and that is why the two literals must have the same type.
+fn sharedLiteralThroughVar(
+    self: *Self,
+    kind: StaticDispatchConstraint.LiteralKind,
+    literal_region: Region,
+    root: Var,
+) ?problem.UndeterminedType.ThroughVar {
+    const store = &self.cir.store;
+    const reported = var_uses.varCallWithArgument(store, literal_region) orelse return null;
+    const other_plan_kind: LiteralDispatchPlan.Kind = switch (kind) {
+        .numeral => .quote,
+        .quote, .interpolation => .numeral,
+    };
+    for ([_][]const LiteralDispatchPlan{ store.literalDispatchPlans(), self.retired_literal_dispatch_plans.items }) |plans| {
+        for (plans) |plan| {
+            if (!self.literalDispatchPlanMatches(plan, other_plan_kind, root)) continue;
+            const region = store.getNodeRegion(@fromBackingInt(@intCast(plan.node_idx)));
+            if (sameVarOtherCall(store, reported, region)) return .{ .ident = reported.ident, .other_literal_region = region };
+        }
+    }
+    if (kind != .numeral) return null;
+    for (self.default_decided_records.items) |record| {
+        if (self.types.resolveVar(record.var_).var_ != root) continue;
+        for (self.types.sliceStaticDispatchConstraints(record.constraints)) |constraint| {
+            if (constraint.origin.literalKind() != .interpolation) continue;
+            const region = self.firstInterpolationRegion(&.{constraint}) orelse continue;
+            if (sameVarOtherCall(store, reported, region)) return .{ .ident = reported.ident, .other_literal_region = region };
+        }
+    }
+    return null;
+}
+
+/// Whether `region` is an argument of a call to the variable `reported`
+/// calls, other than `reported`'s own call.
+fn sameVarOtherCall(store: *const CIR.NodeStore, reported: var_uses.VarCall, region: Region) bool {
+    const other = var_uses.varCallWithArgument(store, region) orelse return false;
+    return other.binder == reported.binder and other.call != reported.call;
+}
+
 /// The earliest source region among the number literals whose conversions
 /// are in `constraints`, when `kind` is a numeral: each conversion carries
 /// its literal's region.
@@ -51441,6 +51486,7 @@ fn reportUndeterminedType(
             .requirements_snapshot = null,
             .method_name = constraint.fn_name,
             .is_binop = false,
+            .through_var = self.sharedLiteralThroughVar(kind, literal_region, self.types.resolveVar(record.var_).var_),
         } } });
         return;
     }

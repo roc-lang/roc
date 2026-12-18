@@ -258,6 +258,9 @@ pub const Context = union(enum) {
         /// The binary operator expression (for source highlighting)
         binop_expr: CIR.Expr.Idx,
 
+        /// `and` and `or` need `Bool` operands; an arithmetic operator's
+        /// operand is reported when the other operand is a number literal and
+        /// this one's type can't be a number.
         pub const Binop = enum {
             @"and",
             @"or",
@@ -265,12 +268,8 @@ pub const Context = union(enum) {
             minus,
             times,
             div,
-            eq,
-            neq,
-            lt,
-            lte,
-            gt,
-            gte,
+            rem,
+            div_trunc,
         };
     };
 

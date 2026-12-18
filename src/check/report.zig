@@ -16,6 +16,7 @@ const diff = @import("snapshot/diff.zig");
 
 // Import problem types from the problem/ submodule
 const problem_mod = @import("problem.zig");
+const var_uses = @import("var_uses.zig");
 
 const Region = base.Region;
 
@@ -1781,30 +1782,60 @@ pub const ReportBuilder = struct {
         );
     }
 
-    /// Build a report for bool binop type error (and/or)
+    /// Build a report for an operand of `and` or `or` that is not a `Bool`,
+    /// or an arithmetic operand that can't be a number although the other
+    /// operand is a number literal.
     fn buildBinopReport(self: *Self, types: TypePair, actual_region: Region, ctx: Context.BinopContext, side: enum { lhs, rhs }) Allocator.Error!Report {
-        const op_str = if (ctx.operator == .@"or") "or" else "and";
         const side_str = if (side == .lhs) "left" else "right";
-        return try self.makeBadTypeReport(
-            .{ .direct = actual_region },
-            &.{D.bytes("I'm having trouble with this bool operation.")},
-            &.{
-                D.bytes("Both sides of"),
-                D.bytes(op_str).withAnnotation(.inline_code),
-                D.bytes("must be"),
-                D.bytes("Bool").withAnnotation(.inline_code),
-                D.bytes("values, but the"),
-                D.bytes(side_str),
-                D.bytes("side is:"),
-            },
-            types.actual_snapshot,
-            &.{
+        const op_str: []const u8 = switch (ctx.operator) {
+            .@"and" => "and",
+            .@"or" => "or",
+            .plus => "+",
+            .minus => "-",
+            .times => "*",
+            .div => "/",
+            .rem => "%",
+            .div_trunc => "//",
+        };
+        switch (ctx.operator) {
+            .@"and", .@"or" => return try self.makeBadTypeReport(
+                .{ .direct = actual_region },
+                &.{D.bytes("I'm having trouble with this bool operation.")},
                 &.{
-                    D.bytes("Note:").withAnnotation(.underline),
-                    D.bytes("Roc does not have \"truthiness\". You must convert values to bools yourself."),
+                    D.bytes("Both sides of"),
+                    D.bytes(op_str).withAnnotation(.inline_code),
+                    D.bytes("must be"),
+                    D.bytes("Bool").withAnnotation(.inline_code),
+                    D.bytes("values, but the"),
+                    D.bytes(side_str),
+                    D.bytes("side is:"),
                 },
-            },
-        );
+                types.actual_snapshot,
+                &.{
+                    &.{
+                        D.bytes("Note:").withAnnotation(.underline),
+                        D.bytes("Roc does not have \"truthiness\". You must convert values to bools yourself."),
+                    },
+                },
+            ),
+            .plus, .minus, .times, .div, .rem, .div_trunc => return try self.makeBadTypeReport(
+                .{ .direct = actual_region },
+                &.{
+                    D.bytes("I'm having trouble with this"),
+                    D.bytes(op_str).withAnnotation(.binary_operator),
+                    D.bytes("operation."),
+                },
+                &.{
+                    D.bytes("The other side of"),
+                    D.bytes(op_str).withAnnotation(.binary_operator),
+                    D.bytes("is a number, so the"),
+                    D.bytes(side_str),
+                    D.bytes("side must be a number too, but it is:"),
+                },
+                types.actual_snapshot,
+                &.{},
+            ),
+        }
     }
 
     /// Build a report for invalid try operator expression
@@ -2154,6 +2185,14 @@ pub const ReportBuilder = struct {
         const actual_arg_type = types.actual_snapshot;
         const expected_arg_type = types.expected_snapshot;
 
+        var var_hint: [9]Doc = undefined;
+        var var_hints: [1][]const Doc = undefined;
+        const hints: []const []const Doc = if (self.sharedVarCallee(ctx.call_expr)) |var_ident| blk: {
+            var_hint = varNotGeneralizedHint(var_ident);
+            var_hints[0] = &var_hint;
+            break :blk &var_hints;
+        } else &.{};
+
         if (ctx.fn_name) |fn_name_ident| {
             return try self.makeMismatchReport(
                 .{ .focused = .{
@@ -2175,7 +2214,7 @@ pub const ReportBuilder = struct {
                     D.bytes("argument to be:"),
                 },
                 expected_arg_type,
-                &.{},
+                hints,
             );
         } else {
             return try self.makeMismatchReport(
@@ -2193,9 +2232,35 @@ pub const ReportBuilder = struct {
                     D.bytes("argument to be:"),
                 },
                 expected_arg_type,
-                &.{},
+                hints,
             );
         }
+    }
+
+    /// The mutable variable `call` calls, when the program reads it more than
+    /// once: its uses share its one type, so another use may be what gave
+    /// this call's parameter the type it has.
+    fn sharedVarCallee(self: *Self, call: CIR.Expr.Idx) ?Ident.Idx {
+        std.debug.print("DBG13728 call kind={s}\n", .{@tagName(self.can_ir.store.exprKind(call))});
+        const var_call = var_uses.calleeVar(&self.can_ir.store, call) orelse return null;
+        std.debug.print("DBG13728 several={}\n", .{var_uses.hasSeveralReads(&self.can_ir.store, var_call.binder)});
+        if (!var_uses.hasSeveralReads(&self.can_ir.store, var_call.binder)) return null;
+        return var_call.ident;
+    }
+
+    /// Why every use of the mutable variable `ident` shares one type.
+    fn varNotGeneralizedHint(ident: Ident.Idx) [9]Doc {
+        return .{
+            D.bytes("Hint:").withAnnotation(.emphasized),
+            D.ident(ident).withAnnotation(.inline_code),
+            D.bytes("is a mutable variable, and a mutable variable is never generalized, even when it holds a function, so every use of"),
+            D.ident(ident).withAnnotation(.inline_code),
+            D.bytes("shares one type. If it doesn't need to be reassigned, defining it without"),
+            D.bytes("var").withAnnotation(.inline_code),
+            D.bytes("(and without the"),
+            D.bytes("$").withAnnotation(.inline_code),
+            D.bytes("in its name) gives each use its own type."),
+        };
     }
 
     /// Build a report for two operands of one call whose types conflict with
@@ -3924,12 +3989,54 @@ pub const ReportBuilder = struct {
         return report;
     }
 
+    /// A string literal and a number literal were passed to two calls to one
+    /// mutable variable, which has one type, so the literals must share it.
+    fn buildSharedLiteralThroughVar(
+        self: *Self,
+        data: UndeterminedType,
+        through_var: UndeterminedType.ThroughVar,
+    ) Allocator.Error!Report {
+        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error, .source);
+        errdefer report.deinit();
+        const this_literal: []const u8, const other_literal: []const u8 = switch (data.subject) {
+            .string_literal_shared_with_number => .{ "string literal", "number literal" },
+            .number_literal_shared_with_string => .{ "number literal", "string literal" },
+            .number_literal, .string_literal, .value => unreachable, // buildUndeterminedType delegates only shared-literal subjects here
+        };
+        try D.renderSliceInto(&.{
+            D.bytes("This"),
+            D.bytes(this_literal),
+            D.bytes("and a"),
+            D.bytes(other_literal),
+            D.bytes("are both passed to"),
+            D.ident(through_var.ident).withAnnotation(.inline_code),
+            D.bytes(", so they must have the same type, and nothing in this program determines a type that can be both.").withNoPrecedingSpace(),
+        }, self, &report, &report.headline);
+
+        try self.addSourceHighlightRegion(&report, data.region);
+        try report.document.addLineBreak();
+        try D.renderSlice(&.{
+            D.bytes("The"),
+            D.bytes(other_literal),
+            D.bytes("is passed to"),
+            D.ident(through_var.ident).withAnnotation(.inline_code),
+            D.bytes("here:"),
+        }, self, &report);
+        try report.document.addLineBreaks(2);
+        try self.addSourceHighlightRegion(&report, through_var.other_literal_region);
+        try report.document.addLineBreak();
+
+        try D.renderSlice(&varNotGeneralizedHint(through_var.ident), self, &report);
+        return report;
+    }
+
     /// A string literal and a number literal must have the same type, and
     /// nothing in the program says which type that is.
     fn buildUndeterminedSharedLiteralType(
         self: *Self,
         data: UndeterminedType,
     ) Allocator.Error!Report {
+        if (data.through_var) |through_var| return self.buildSharedLiteralThroughVar(data, through_var);
         var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error, .source);
         errdefer report.deinit();
         const headline: []const u8 = switch (data.subject) {
