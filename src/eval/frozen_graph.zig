@@ -252,8 +252,7 @@ pub fn Graph(comptime AllocationKey: type) type {
 /// points at. It has `Graph`'s interface, with every destination in the one
 /// block, so the root freezer writes either form.
 ///
-/// `AllocationKey` declares `hash`, the hash of a key, which the allocation
-/// table reads for every allocation each time it grows.
+/// `AllocationKey` declares `hash`, the hash of a key.
 pub fn ImageGraph(comptime AllocationKey: type) type {
     return struct {
         const Self = @This();
@@ -276,8 +275,9 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
         /// allocation whose payload the word points at, or the root's. Empty
         /// once `finish` lays the allocations out again.
         pointer_targets: std.ArrayList(SymbolId) = .empty,
-        /// The allocation each key names, by its index in `segments`.
-        allocations: std.HashMapUnmanaged(u32, void, AllocationIndex, std.hash_map.default_max_load_percentage) = .empty,
+        /// The allocation each key names, by its index in `segments`, behind
+        /// part of the key's hash (`AllocationEntry`).
+        allocations: std.HashMapUnmanaged(AllocationEntry, void, AllocationIndex, std.hash_map.default_max_load_percentage) = .empty,
         /// The key of each allocation, in block order.
         allocation_keys: std.ArrayList(AllocationKey) = .empty,
         alignment_: u32 = 1,
@@ -293,34 +293,38 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
         /// a pointer word holds. Block offsets are 32-bit (`extend`).
         const Segment = struct { start: u32, end: u32, alignment: u32, payload: u32 };
 
-        /// Hashes an allocation of the table by its key.
-        const AllocationIndex = struct {
-            keys: []const AllocationKey,
+        /// An allocation of the table: the high half of its key's hash, by
+        /// which the table grows without reading the keys, and its index.
+        const AllocationEntry = packed struct(u64) { index: u32, hash: u32 };
 
-            pub fn hash(self: AllocationIndex, index: u32) u64 {
-                return keyHash(self.keys[index]);
+        /// Hashes an allocation of the table by the part of its key's hash
+        /// it holds.
+        const AllocationIndex = struct {
+            pub fn hash(_: AllocationIndex, entry: AllocationEntry) u64 {
+                return spread(entry.hash);
             }
 
-            pub fn eql(_: AllocationIndex, a: u32, b: u32) bool {
-                return a == b;
+            pub fn eql(_: AllocationIndex, a: AllocationEntry, b: AllocationEntry) bool {
+                return a.index == b.index;
             }
         };
 
         /// Finds an allocation of the table by its key.
         const KeyLookup = struct {
             keys: []const AllocationKey,
+            key_hash: u32,
 
-            pub fn hash(_: KeyLookup, key: AllocationKey) u64 {
-                return keyHash(key);
+            pub fn hash(self: KeyLookup, _: AllocationKey) u64 {
+                return spread(self.key_hash);
             }
 
-            pub fn eql(self: KeyLookup, key: AllocationKey, index: u32) bool {
-                return std.meta.eql(key, self.keys[index]);
+            pub fn eql(self: KeyLookup, key: AllocationKey, entry: AllocationEntry) bool {
+                return entry.hash == self.key_hash and std.meta.eql(key, self.keys[entry.index]);
             }
         };
 
-        fn keyHash(key: AllocationKey) u64 {
-            return key.hash();
+        fn spread(key_hash: u32) u64 {
+            return @as(u64, key_hash) *% 0x9E3779B97F4A7C15;
         }
 
         pub fn deinit(self: *Self) void {
@@ -388,16 +392,17 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
         }
 
         pub fn reserveAllocation(self: *Self, key: AllocationKey, byte_count: usize, alignment_: u32, contains_refcounted: bool, element_count: ?usize) Allocator.Error!struct { dest: Destination, fresh: bool } {
-            const entry = try self.allocations.getOrPutContextAdapted(self.allocator, key, KeyLookup{ .keys = self.allocation_keys.items }, AllocationIndex{ .keys = self.allocation_keys.items });
+            const key_hash: u32 = @truncate(key.hash() >> 32);
+            const entry = try self.allocations.getOrPutContextAdapted(self.allocator, key, KeyLookup{ .keys = self.allocation_keys.items, .key_hash = key_hash }, AllocationIndex{});
             if (entry.found_existing) {
-                const index = entry.key_ptr.*;
+                const index = entry.key_ptr.index;
                 return .{ .dest = .{ .symbol = @fromBackingInt(index), .offset = self.segments.items[index].payload }, .fresh = false };
             }
             const index = std.math.cast(u32, self.segments.items.len) orelse {
                 self.allocations.removeByPtr(entry.key_ptr);
                 return error.OutOfMemory;
             };
-            entry.key_ptr.* = index;
+            entry.key_ptr.* = .{ .index = index, .hash = key_hash };
             errdefer self.allocations.removeByPtr(entry.key_ptr);
             try self.allocation_keys.append(self.allocator, key);
             errdefer _ = self.allocation_keys.pop();
