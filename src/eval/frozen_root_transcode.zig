@@ -72,7 +72,17 @@ pub fn transcodeFailure(allocator: Allocator, source_program: *const Program.Res
 
 const Destination = frozen_graph.Destination;
 const Job = struct { source_plan: Program.ConstPlanId, source_layout: layout.Idx, plan: Program.ConstPlanId, layout_idx: layout.Idx, source: Destination, dest: Destination, source_storage: Program.CaptureSlotStorage, storage: Program.CaptureSlotStorage };
-const AllocationKey = struct { source: Destination, plan: ?Program.ConstPlanId, layout_idx: layout.Idx, count: usize, kind: enum { value, list, string, erased } };
+const AllocationKey = struct {
+    source: Destination,
+    plan: ?Program.ConstPlanId,
+    layout_idx: layout.Idx,
+    count: usize,
+    kind: enum { value, list, string, erased },
+
+    pub fn isErased(key: AllocationKey) bool {
+        return key.kind == .erased;
+    }
+};
 const TagPlanPair = struct { source: Program.ConstPlanId, target: Program.ConstPlanId };
 
 /// Join the producer plans' emitted labels in one temporary identity domain.

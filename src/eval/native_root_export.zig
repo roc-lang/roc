@@ -92,8 +92,7 @@ pub fn freezeRootIntoSlot(
             .address = @intFromPtr(value.ptr),
             .plan = root.plan,
             .layout_idx = payload_layout,
-            .count = 1,
-            .kind = .value,
+            .extent = .of(.value, 1),
         }, builder.graph.size(payload_layout), builder.graph.alignment(payload_layout), program.layouts.layoutContainsRefcounted(program.layouts.getLayout(payload_layout)), null);
         try builder.graph.relocate(.{ .symbol = root_symbol }, result.dest);
         if (result.fresh) try builder.enqueue(root.plan, payload_layout, value, result.dest, .value);
@@ -380,8 +379,7 @@ const StoredShapeWriter = struct {
             .address = @intFromPtr(value.ptr),
             .plan = job.stored.plan,
             .layout_idx = stored_child,
-            .count = 1,
-            .kind = .value,
+            .extent = .of(.value, 1),
         }, self.graph.size(stored_child), self.graph.alignment(stored_child), layouts.layoutContainsRefcounted(layouts.getLayout(stored_child)), null);
         try self.graph.relocate(job.dest, result.dest);
         if (result.fresh) try self.push(source, .{ .plan = job.stored.plan, .ret_layout = stored_child }, value, result.dest);
@@ -401,8 +399,7 @@ const StoredShapeWriter = struct {
             .address = address,
             .plan = stored_plan,
             .layout_idx = stored_child,
-            .count = 1,
-            .kind = .value,
+            .extent = .of(.value, 1),
         }, self.graph.size(stored_child), self.graph.alignment(stored_child), layouts.layoutContainsRefcounted(layouts.getLayout(stored_child)), null);
         try self.graph.relocate(job.dest, result.dest);
         if (result.fresh) try self.push(
@@ -435,8 +432,7 @@ const StoredShapeWriter = struct {
             .address = @intFromPtr(ptr),
             .plan = stored_element,
             .layout_idx = stored_item,
-            .count = list_value.len(),
-            .kind = .list,
+            .extent = .of(.list, list_value.len()),
         }, stored_size * list_value.len(), self.graph.alignment(stored_item), layouts.layoutContainsRefcounted(layouts.getLayout(stored_item)), list_value.len());
         try self.graph.relocate(job.dest, result.dest);
         if (!result.fresh) return;
@@ -527,15 +523,34 @@ const AllocationKey = struct {
     address: usize,
     plan: Program.ConstPlanId,
     layout_idx: layout.Idx,
-    count: usize,
-    kind: enum { value, list, string, erased },
+    extent: Extent,
+
+    pub const Kind = enum(u2) { value, list, string, erased };
+
+    /// What kind of allocation the key names, and how many items it holds,
+    /// in one word.
+    pub const Extent = packed struct(u64) {
+        kind: Kind,
+        count: u62,
+
+        /// An allocation of `count` items, each at least one byte of the
+        /// evaluation's memory (a list of zero-sized items has no
+        /// allocation), so the count is far below 2^62.
+        pub fn of(kind: Kind, count: usize) Extent {
+            return .{ .kind = kind, .count = @intCast(count) };
+        }
+    };
+
+    pub fn isErased(key: AllocationKey) bool {
+        return key.extent.kind == .erased;
+    }
 
     /// A mix of the key's words: an address alone nearly always tells
     /// allocations apart, so the mix need not be a cryptographic one.
     pub fn hash(key: AllocationKey) u64 {
         var mixed: u64 = @as(u64, key.address) *% 0x9E3779B97F4A7C15;
         mixed ^= ((@as(u64, @backingInt(key.plan)) << 32) | @backingInt(key.layout_idx)) *% 0xC2B2AE3D27D4EB4F;
-        mixed ^= (@as(u64, key.count) << 2 | @intFromEnum(key.kind)) *% 0x165667B19E3779F9;
+        mixed ^= @as(u64, @bitCast(key.extent)) *% 0x165667B19E3779F9;
         mixed ^= mixed >> 32;
         mixed *%= 0xD6E8FEB86659FD93;
         return mixed ^ (mixed >> 29);
@@ -591,8 +606,7 @@ fn BuilderOf(comptime GraphT: type) type {
                 .address = address,
                 .plan = child_plan,
                 .layout_idx = child_layout,
-                .count = 1,
-                .kind = .value,
+                .extent = .of(.value, 1),
             }, self.graph.size(child_layout), self.graph.alignment(child_layout), self.graph.program.layouts.layoutContainsRefcounted(self.graph.program.layouts.getLayout(child_layout)), null);
             try self.graph.relocate(job.dest, result.dest);
             if (result.fresh) try self.enqueue(child_plan, child_layout, child_value, result.dest, .value);
@@ -711,8 +725,7 @@ fn BuilderOf(comptime GraphT: type) type {
                 .address = @intFromPtr(slice.ptr),
                 .plan = job.plan,
                 .layout_idx = job.layout_idx,
-                .count = slice.len,
-                .kind = .string,
+                .extent = .of(.string, slice.len),
             }, slice.len, 1, false, null);
             if (result.fresh) @memcpy(self.graph.bytes(result.dest, slice.len), slice);
             if (@hasDecl(GraphT, "is_image")) try self.graph.copyFile(@intFromPtr(slice.ptr), result.dest, slice.len);
@@ -741,8 +754,7 @@ fn BuilderOf(comptime GraphT: type) type {
                 .address = @intFromPtr(ptr),
                 .plan = element,
                 .layout_idx = element_layout,
-                .count = list_value.len(),
-                .kind = .list,
+                .extent = .of(.list, list_value.len()),
             }, element_size * list_value.len(), self.graph.alignment(element_layout), self.graph.program.layouts.layoutContainsRefcounted(self.graph.program.layouts.getLayout(element_layout)), list_value.len());
             try self.graph.relocate(job.dest, result.dest);
             if (!result.fresh) return;
@@ -817,8 +829,7 @@ fn BuilderOf(comptime GraphT: type) type {
                     .address = address,
                     .plan = job.plan,
                     .layout_idx = job.layout_idx,
-                    .count = 1,
-                    .kind = .erased,
+                    .extent = .of(.erased, 1),
                 }, allocation_size, builtins.erased_callable.payload_alignment, builtins.erased_callable.allocation_has_refcounted_children, null);
                 try self.graph.relocate(job.dest, result.dest);
                 if (!result.fresh) return;

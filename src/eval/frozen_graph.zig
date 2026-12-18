@@ -39,7 +39,8 @@ pub const Node = struct {
 
 /// A graph for the root of `slot` in `program`. `AllocationKey` identifies a
 /// source allocation together with the typed view it is frozen at, so a
-/// shared or recursive allocation is written once.
+/// shared or recursive allocation is written once; it declares `isErased`,
+/// whether the allocation is an erased callable's.
 ///
 /// Every data allocation the root reaches lies in one block node behind its
 /// static header, so the graph has a node count independent of how many
@@ -161,7 +162,7 @@ pub fn Graph(comptime AllocationKey: type) type {
             const payload_offset = std.mem.alignForward(usize, header_size, alignment_);
             const allocation_size = std.math.add(usize, payload_offset, byte_count) catch return error.OutOfMemory;
             const allocation_alignment: u32 = @intCast(@max(alignment_, self.word()));
-            const start: Destination = if (key.kind == .erased)
+            const start: Destination = if (key.isErased())
                 .{ .symbol = try self.addChildNode(allocation_size, allocation_alignment) }
             else
                 try self.extendBlock(allocation_size, allocation_alignment);
@@ -443,15 +444,7 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
             self.allocations = .empty;
             self.allocation_keys.deinit(self.allocator);
             self.allocation_keys = .empty;
-            // Sort the pointer words, each with its target.
-            const pairs = try self.allocator.alloc(u64, self.pointers.items.len);
-            defer self.allocator.free(pairs);
-            for (pairs, self.pointers.items, self.pointer_targets.items) |*pair, at, target| pair.* = (@as(u64, at) << 32) | @backingInt(target);
-            std.mem.sortUnstable(u64, pairs, {}, std.sort.asc(u64));
-            for (pairs, self.pointers.items, self.pointer_targets.items) |pair, *at, *target| {
-                at.* = @intCast(pair >> 32);
-                target.* = @fromBackingInt(@as(u32, @truncate(pair)));
-            }
+            try self.sortPointers();
             try self.mergeEqualAllocations();
             std.mem.sortUnstable(SourceDigest.Range, self.files.items, {}, fileLessThan);
             var unique: usize = 0;
@@ -465,6 +458,18 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
             }
             self.files.shrinkRetainingCapacity(unique);
             return .{ .bytes = self.block.items, .pointers = self.pointers.items, .alignment = self.alignment_, .files = self.files.items };
+        }
+
+        /// Sort the pointer words, each with its target.
+        fn sortPointers(self: *Self) Allocator.Error!void {
+            const pairs = try self.allocator.alloc(u64, self.pointers.items.len);
+            defer self.allocator.free(pairs);
+            for (pairs, self.pointers.items, self.pointer_targets.items) |*pair, at, target| pair.* = (@as(u64, at) << 32) | @backingInt(target);
+            std.mem.sortUnstable(u64, pairs, {}, std.sort.asc(u64));
+            for (pairs, self.pointers.items, self.pointer_targets.items) |pair, *at, *target| {
+                at.* = @intCast(pair >> 32);
+                target.* = @fromBackingInt(@as(u32, @truncate(pair)));
+            }
         }
 
         /// Make allocations of equal content one, and put them in one order:
@@ -500,6 +505,7 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
             @memset(class, unassigned);
             var class_first: std.ArrayList(u32) = .empty;
             defer class_first.deinit(gpa);
+            try class_first.ensureTotalCapacityPrecise(gpa, segments.len);
             // The first segment of each class, keyed by its content
             // (`SegmentContent`), which is read in place.
             var classes: std.HashMapUnmanaged(u32, void, SegmentContent, std.hash_map.default_max_load_percentage) = .empty;
@@ -533,7 +539,7 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
                         class_first.items[class[index]] = @min(class_first.items[class[index]], index);
                     } else {
                         class[index] = @intCast(class_first.items.len);
-                        try class_first.append(gpa, index);
+                        class_first.appendAssumeCapacity(index);
                     }
                 }
             }
@@ -546,14 +552,15 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
             // order for one value, whichever order its producer visited it in.
             var order: std.ArrayList(u32) = .empty;
             defer order.deinit(gpa);
+            try order.ensureTotalCapacityPrecise(gpa, segments.len);
             const placed = try gpa.alloc(bool, segments.len);
             defer gpa.free(placed);
             @memset(placed, false);
-            try self.appendReached(self.pointer_targets.items[0..holders[0]], class, class_first.items, placed, &order);
+            appendReached(self.pointer_targets.items[0..holders[0]], class, class_first.items, placed, &order);
             var next: usize = 0;
             while (next < order.items.len) : (next += 1) {
                 const index = order.items[next];
-                try self.appendReached(self.pointer_targets.items[holders[index]..holders[index + 1]], class, class_first.items, placed, &order);
+                appendReached(self.pointer_targets.items[holders[index]..holders[index + 1]], class, class_first.items, placed, &order);
             }
             var in_place = order.items.len == segments.len;
             for (order.items, 0..) |index, position| {
@@ -563,15 +570,19 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
 
             // Lay the kept allocations out again, after the root, in that
             // order; a merged one moves to its kept equal.
-            const new_start = try gpa.alloc(usize, segments.len);
+            const new_start = try gpa.alloc(u32, segments.len);
             defer gpa.free(new_start);
+            // The kept allocations, each aligned as it was, fit in the
+            // block's own length but for the padding a new neighbour needs.
             var block: std.ArrayList(u8) = .empty;
             errdefer block.deinit(gpa);
+            try block.ensureTotalCapacityPrecise(gpa, self.block.items.len);
             try block.appendSlice(gpa, self.block.items[0..segments[0].start]);
             for (order.items) |index| {
                 const segment = segments[index];
-                new_start[index] = std.mem.alignForward(usize, block.items.len, segment.alignment);
-                try block.appendNTimes(gpa, 0, new_start[index] - block.items.len);
+                const start = std.mem.alignForward(usize, block.items.len, segment.alignment);
+                new_start[index] = @intCast(start);
+                try block.appendNTimes(gpa, 0, start - block.items.len);
                 try block.appendSlice(gpa, self.block.items[segment.start..segment.end]);
             }
             for (kept, 0..) |keep, index| {
@@ -610,14 +621,14 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
 
         /// Append to `order` the kept allocation of each allocation of
         /// `targets`, the targets of a run of pointer words, that `placed`
-        /// does not hold yet.
-        fn appendReached(self: *const Self, targets: []const SymbolId, class: []const u32, class_first: []const u32, placed: []bool, order: *std.ArrayList(u32)) Allocator.Error!void {
+        /// does not hold yet. `order` has room for every allocation.
+        fn appendReached(targets: []const SymbolId, class: []const u32, class_first: []const u32, placed: []bool, order: *std.ArrayList(u32)) void {
             for (targets) |target| {
                 if (target == root_symbol) continue;
                 const kept = class_first[class[@backingInt(target)]];
                 if (placed[kept]) continue;
                 placed[kept] = true;
-                try order.append(self.allocator, kept);
+                order.appendAssumeCapacity(kept);
             }
         }
 
@@ -699,7 +710,7 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
 
         /// Where `offset` is once the kept segments are laid out again at
         /// `new_start`, a merged segment's being its kept equal's.
-        fn movedOffset(self: *const Self, offset: usize, new_start: []const usize) usize {
+        fn movedOffset(self: *const Self, offset: usize, new_start: []const u32) usize {
             const index = self.segmentOf(offset) orelse return offset;
             return new_start[index] + (offset - self.segments.items[index].start);
         }
