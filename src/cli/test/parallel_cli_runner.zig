@@ -12936,7 +12936,7 @@ fn customBoxyTestsReusePrimedBuiltins(
         if (runRocAndCheck(io, allocator, &isolated, timer, timeout_ms, .{
             .args = &.{ "test", "--opt=dev", "--specialize=no", "--jobs=1" },
             .roc_file = fixture,
-            .contains = &.{.{ .stream = .stdout, .text = "tests passed" }},
+            .contains = &.{.{ .stream = .stdout, .text = " passed in " }},
         })) |failure| return failure;
     }
     return null;
