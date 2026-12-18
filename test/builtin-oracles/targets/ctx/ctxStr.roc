@@ -159,16 +159,29 @@ run! = |input, extra| {
 	plan = Ctx.tail(input.fixed, input.steps, extra)
 	snapshot = model(input.pieces)
 	subject = build(shape, input.pieces)
-	alias = if (shape == Shared) subject else ""
-	base = Star.live_alloc_count!()
-	env = { knob: input.knob, base }
-	delivered = Star.measure!(
-		"context",
-		|| Ctx.route!(input.fixed, plan, subject, env, |text, e, st| final!(op, text, e, st)),
-	)
-	after = Star.live_alloc_count!()
+	{ delivered, after, base, alias_changed } = if shape == Shared {
+		alias = subject
+		start = Star.live_alloc_count!()
+		env = { knob: input.knob, base: start }
+		d = Star.measure!(
+			"context",
+			|| Ctx.route!(input.fixed, plan, subject, env, |text, e, st| final!(op, text, e, st)),
+		)
+		end = Star.live_alloc_count!()
+		changed = Verdict.alias_check(alias.to_utf8(), snapshot) != Correct
+		{ delivered: d, after: end, base: start, alias_changed: changed }
+	} else {
+		start = Star.live_alloc_count!()
+		env = { knob: input.knob, base: start }
+		d = Star.measure!(
+			"context",
+			|| Ctx.route!(input.fixed, plan, subject, env, |text, e, st| final!(op, text, e, st)),
+		)
+		end = Star.live_alloc_count!()
+		{ delivered: d, after: end, base: start, alias_changed: False }
+	}
 	out = delivered.value
-	if shape == Shared and Verdict.alias_check(alias.to_utf8(), snapshot) != Correct {
+	if alias_changed {
 		return ChangedAlias
 	}
 	limit = {

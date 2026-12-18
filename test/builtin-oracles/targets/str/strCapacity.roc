@@ -181,10 +181,18 @@ test! = |input| {
 			Fresh(c) => expect_with_capacity(c)
 		}
 		before = $value
-		keep = if (alias) before else ""
-		kept_bytes = if (alias) model.bytes else []
-		{ value: after, stats } = run_step!(before, step)
-		diagnosis = diagnose(expected, StrKit.bytes_of(after), stats, kept_bytes, StrKit.bytes_of(keep))
+		{ value: after, stats, diagnosis, corrupt_undetected } = if alias {
+			keep = before
+			kept_bytes = model.bytes
+			step_out = run_step!(before, step)
+			diag = diagnose(expected, StrKit.bytes_of(step_out.value), step_out.stats, kept_bytes, StrKit.bytes_of(keep))
+			corrupt = model.heap and diagnose(expected, StrKit.bytes_of(step_out.value), step_out.stats, kept_bytes, expected.next.bytes.append('!')) != CorruptHolder
+			{ value: step_out.value, stats: step_out.stats, diagnosis: diag, corrupt_undetected: corrupt }
+		} else {
+			step_out = run_step!(before, step)
+			diag = diagnose(expected, StrKit.bytes_of(step_out.value), step_out.stats, [], [])
+			{ value: step_out.value, stats: step_out.stats, diagnosis: diag, corrupt_undetected: False }
+		}
 		if diagnosis != Correct {
 			crash "step ${$index.to_str()} ${Str.inspect(step)} (alias ${Str.inspect(alias)}) on ${Str.inspect(model)}: ${Str.inspect(diagnosis)}, got ${Str.inspect(StrKit.bytes_of(after))}, stats ${Str.inspect(stats)}"
 		}
@@ -218,7 +226,7 @@ test! = |input| {
 		}
 		if alias {
 			Star.mark!("alias step")
-			if model.heap and diagnose(expected, StrKit.bytes_of(after), stats, kept_bytes, expected.next.bytes.append('!')) != CorruptHolder {
+			if corrupt_undetected {
 				crash "a write through the alias went undetected"
 			}
 			if model.heap and model.bytes.len() > 0 {
