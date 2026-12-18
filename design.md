@@ -31022,7 +31022,11 @@ refcounted field is observed on no path while the container is still
 observed, by another field, a whole use, or a scalar read under the spare mask
 bit. A container receives its value at its definition, or, with no defining
 statement of its own, where its procedure's body begins (an owned parameter)
-or where each of its joins' bodies begins (a join parameter); a point sits
+or where each of its joins' bodies begins (a join parameter; a procedure
+parameter that is also a join parameter, such as a pass-through parameter of a
+self-tail loop, receives its value through the join's parameters on every
+arrival including the entering jump, so its body begins where each of its
+joins' bodies begins rather than at procedure entry); a point sits
 right after that definition or at that beginning, right after a straight-line
 statement that observes the dying field, or where a successor of a control
 split that observes it begins. A point after which nothing observes the

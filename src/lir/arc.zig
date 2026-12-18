@@ -23537,3 +23537,26 @@ test "RC field death: a loop exiting through a join, reading the list only on it
     _ = try f.addProc(&.{}, start, .i64);
     try f.run();
 }
+
+test "TCE loop over own record param, pass-through only" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const tl = try twoListsAndNumberLayout(&f); // {list_i64, list_i64, i64}
+    const p = try f.local(tl);
+    const t = try f.local(.i64);
+    const x = try f.local(f.list_i64);
+    const loop_id = f.freshJoinPointId();
+    const ret = try f.ret(t);
+    const use_x = try f.expectStmt(x, ret);
+    const exit_arm = try f.assignRefField(x, p, 0, use_x);
+    const j1 = try f.store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
+    const j2 = try f.store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
+    const inner = try f.switchStmt(t, j1, j2, null);
+    const dispatch = try f.switchStmt(t, exit_arm, inner, null);
+    const body = try f.assignRefField(t, p, 2, dispatch);
+    const enter = try f.store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
+    const loop = try f.store.addCFStmt(.{ .join = .{ .id = loop_id, .params = try f.span(&.{p}), .body = body, .remainder = enter } }, .test_fixture);
+    const proc = try f.addProc(&.{p}, loop, .i64);
+    f.store.getProcSpecPtr(proc).stable_signature = true; // owned param, as under --opt=dev
+    try f.run();
+}

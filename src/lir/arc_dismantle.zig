@@ -1570,14 +1570,47 @@ fn fieldObservedAfter(
     return false;
 }
 
+/// Join bodies indexed by join-parameter local for one procedure, built once
+/// alongside `proc_joins` so `collectFieldDeaths` looks up a join parameter's
+/// bodies in O(joins for local) without scanning the procedure's statements.
+const JoinParamBodies = struct {
+    const Node = struct {
+        body: LIR.CFStmtId,
+        next: OptionalU32,
+    };
+
+    heads: std.AutoHashMapUnmanaged(LIR.LocalId, u32) = .empty,
+    nodes: std.ArrayList(Node) = .empty,
+
+    fn deinit(self: *JoinParamBodies, gpa: Allocator) void {
+        self.heads.deinit(gpa);
+        self.nodes.deinit(gpa);
+    }
+
+    fn record(self: *JoinParamBodies, gpa: Allocator, param: LIR.LocalId, body: LIR.CFStmtId) Error!void {
+        const slot = try self.heads.getOrPut(gpa, param);
+        if (slot.found_existing and self.nodes.items[slot.value_ptr.*].body == body) return;
+        const node_index: u32 = @intCast(self.nodes.items.len);
+        const prev: OptionalU32 = if (slot.found_existing) .some(slot.value_ptr.*) else .none;
+        try self.nodes.append(gpa, .{ .body = body, .next = prev });
+        slot.value_ptr.* = node_index;
+    }
+
+    fn firstNode(self: *const JoinParamBodies, param: LIR.LocalId) OptionalU32 {
+        return if (self.heads.get(param)) |head| .some(head) else .none;
+    }
+};
+
 /// Index one procedure's structural CFG. Jump targets use procedure-local
 /// identities, so a field-use walk must never resolve them through another
 /// procedure's join declaration. `stmts` is every statement reachable from the
 /// procedure's body.
 fn collectProcJoinBodies(
+    gpa: Allocator,
     store: *const LirStore,
     stmts: []const LIR.CFStmtId,
     joins: *collections.DenseMap(u32, LIR.CFStmtId),
+    param_bodies: ?*JoinParamBodies,
 ) Error!void {
     for (stmts) |stmt_id| {
         const stmt = store.getCFStmtImmediate(stmt_id);
@@ -1587,6 +1620,12 @@ fn collectProcJoinBodies(
             if (entry.value_ptr.* != stmt.join.body) dismantleInvariant("procedure contains two bodies for one join identity");
         } else {
             entry.value_ptr.* = stmt.join.body;
+        }
+        if (param_bodies) |map| {
+            const params = store.getLocalSpan(stmt.join.params);
+            for (0..GuardedList.borrowLen(params)) |position| {
+                try map.record(gpa, GuardedList.at(params, position), stmt.join.body);
+            }
         }
     }
 }
@@ -1626,9 +1665,9 @@ test "future field uses resolve joins in their procedure" {
     var proc_stmts = std.ArrayList(LIR.CFStmtId).empty;
     defer proc_stmts.deinit(gpa);
     try arc_solve.collectProcStatements(gpa, &store, loop_proc, &proc_stmts);
-    try collectProcJoinBodies(&store, proc_stmts.items, &loop_joins);
+    try collectProcJoinBodies(gpa, &store, proc_stmts.items, &loop_joins, null);
     try arc_solve.collectProcStatements(gpa, &store, other_proc, &proc_stmts);
-    try collectProcJoinBodies(&store, proc_stmts.items, &other_joins);
+    try collectProcJoinBodies(gpa, &store, proc_stmts.items, &other_joins, null);
     try std.testing.expectEqual(read, loop_joins.get(0).?);
     try std.testing.expectEqual(exit, other_joins.get(0).?);
 
@@ -1892,8 +1931,8 @@ fn isControlSplit(store: *const LirStore, stmt: LIR.CFStmtId) bool {
 /// split that observes one of them begins. A container with no defining
 /// statement of its own receives its value where a body begins: an owned
 /// parameter at its procedure's body (`param_body`), a join parameter at the
-/// body of each join among its procedure's statements (`join_param_stmts`)
-/// that lists it among its parameters. Its fields nothing
+/// body of each join in `join_param_bodies` that lists it among its
+/// parameters. Its fields nothing
 /// observes from there on die there. A point after which nothing observes
 /// the container at all is its ordinary death and needs no site.
 fn collectFieldDeaths(
@@ -1905,7 +1944,7 @@ fn collectFieldDeaths(
     reads: *const collections.DenseMap(LIR.CFStmtId, ReadKind),
     definition: ?LIR.CFStmtId,
     param_body: ?LIR.CFStmtId,
-    join_param_stmts: []const LIR.CFStmtId,
+    join_param_bodies: ?*const JoinParamBodies,
     rc_mask: u64,
     sites: *std.ArrayList(FieldDeathSite),
 ) Error!void {
@@ -1942,14 +1981,12 @@ fn collectFieldDeaths(
             break;
         }
     }
-    for (join_param_stmts) |stmt_id| {
-        const stmt = store.getCFStmtImmediate(stmt_id);
-        if (stmt.* != .join) continue;
-        const params = store.getLocalSpan(stmt.join.params);
-        for (0..GuardedList.borrowLen(params)) |position| {
-            if (GuardedList.at(params, position) != local) continue;
-            try appendBodyFieldDeath(gpa, future_fields, stmt.join.body, rc_mask, sites);
-            break;
+    if (join_param_bodies) |map| {
+        var next_node = map.firstNode(local);
+        while (next_node.get()) |node_index| {
+            const node = map.nodes.items[node_index];
+            try appendBodyFieldDeath(gpa, future_fields, node.body, rc_mask, sites);
+            next_node = node.next;
         }
     }
 }
@@ -4042,6 +4079,12 @@ pub fn compute(
         gpa.free(proc_joins);
     }
     for (proc_joins) |*joins| joins.* = .init(gpa);
+    const proc_join_param_bodies = try gpa.alloc(JoinParamBodies, store.procSpecCount());
+    defer {
+        for (proc_join_param_bodies) |*map| map.deinit(gpa);
+        gpa.free(proc_join_param_bodies);
+    }
+    @memset(proc_join_param_bodies, .{});
     const joins_ready = try gpa.alloc(bool, store.procSpecCount());
     defer gpa.free(joins_ready);
     @memset(joins_ready, false);
@@ -4615,7 +4658,7 @@ pub fn compute(
                 if (shared_stmts.isSet(first_read)) continue;
                 if (!joins_ready[owner]) {
                     joins_ready[owner] = true;
-                    try collectProcJoinBodies(store, solution.procStatements(@fromBackingInt(@intCast(owner))), &proc_joins[owner]);
+                    try collectProcJoinBodies(gpa, store, solution.procStatements(@fromBackingInt(@intCast(owner))), &proc_joins[owner], &proc_join_param_bodies[owner]);
                     const proc_body = store.getProcSpecImmediate(@fromBackingInt(@intCast(owner))).body.get().?;
                     proc_graphs[owner] = try future_fields.buildProcGraph(gpa, store, &.{proc_body}, &proc_joins[owner]);
                 }
@@ -4936,11 +4979,15 @@ pub fn compute(
                         if (wants_deaths) {
                             // A parameter receives its value where its
                             // body begins, a join parameter where its joins'
-                            // bodies begin.
-                            const is_join_param = candidate.join_starts.items.len != 0;
+                            // bodies begin. A self-tail loop parameter that
+                            // is also a procedure parameter receives its value
+                            // through the join's parameters on every arrival,
+                            // including the entering jump, so its body begins
+                            // at its joins' bodies as well.
+                            const is_join_param = solution.isJoinParam(local);
                             const param_body: ?LIR.CFStmtId = if (!is_join_param and candidate.def_count == 0) spine_start else null;
-                            const join_param_stmts: []const LIR.CFStmtId = if (is_join_param) solution.procStatements(@fromBackingInt(@intCast(owner))) else &.{};
-                            try collectFieldDeaths(gpa, store, &future_fields, proc_graphs[owner], local, &read_kinds, redefinition, param_body, join_param_stmts, rc_mask, &death_sites);
+                            const join_param_bodies: ?*const JoinParamBodies = if (is_join_param) &proc_join_param_bodies[owner] else null;
+                            try collectFieldDeaths(gpa, store, &future_fields, proc_graphs[owner], local, &read_kinds, redefinition, param_body, join_param_bodies, rc_mask, &death_sites);
                         }
                         if (candidate_mask == 0 and whole_move_mask == 0) break :solve 0;
                         body_states.clearRetainingCapacity();
@@ -4949,6 +4996,13 @@ pub fn compute(
                         for (candidate.join_starts.items, 0..) |start, index| {
                             if (index == 0) continue;
                             try flow_frames.append(gpa, .{ .cursor = start, .state = .{ .may = 0, .must = 0 } });
+                        }
+                        if (candidate.join_starts.items.len != 0 and is_param[@backingInt(local)]) {
+                            if (param_bodies.get(local)) |entry_body| {
+                                if (entry_body.get()) |start| {
+                                    try flow_frames.append(gpa, .{ .cursor = start, .state = .{ .may = 0, .must = 0 } });
+                                }
+                            }
                         }
                         var steps: usize = 0;
                         // Each statement is re-walked at most once per lattice step of its
