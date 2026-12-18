@@ -1298,7 +1298,7 @@ Builtin :: [].{
 					match state {
 						Input(raw) => {
 							empty = Json.consume_empty_json_object(raw)?
-							Ok(JsonState.Input(Str.trim_start(empty.after)))
+							Ok(JsonState.Input(json_trim_start(empty.after)))
 						}
 					}
 				} else if count == 1 {
@@ -2341,8 +2341,8 @@ Builtin :: [].{
 			take_header_value : Str -> Try({ value : Str, after : Str }, [BadHeader])
 			take_header_value = |raw|
 				match Str.split_first(raw, "\r\n") {
-					Ok({ before, after }) => Ok({ value: Str.trim(before), after })
-					Err(NotFound) => Ok({ value: Str.trim(raw), after: "" })
+					Ok({ before, after }) => Ok({ value: http_header_trim_ows(before), after })
+					Err(NotFound) => Ok({ value: http_header_trim_ows(raw), after: "" })
 				}
 
 			underscores_to_dashes : Str -> Str
@@ -6589,10 +6589,12 @@ Builtin :: [].{
 			})
 		}
 
-		## Returns the number of entries the dictionary can hold before growing.
+		## Returns the number of entries the dictionary can hold before growing:
+		## inserting new keys until it holds this many reallocates neither its
+		## entries nor its hash table.
 		capacity : Dict(_k, _v) -> U64
 		capacity = |dict| match dict {
-			HashMap(data) => data.max_entries_before_grow
+			HashMap(data) => dict_data_capacity(data)
 		}
 
 		## Ensure this dictionary has room for at least this many additional entries.
@@ -6624,16 +6626,33 @@ Builtin :: [].{
 			}
 		}
 
-		## Remove every entry while preserving the current capacity.
+		## Removes every entry.
+		##
+		## A unique dictionary (nothing else refers to its storage) is cleared in
+		## place and keeps its allocations, so its capacity is unchanged and
+		## refilling it does not allocate. A dictionary built at compile time
+		## clears to a new empty dictionary with that dictionary's capacity.
+		##
+		## A dictionary that shares its entries with another reference clears to
+		## an empty dictionary with a capacity of 0 without allocating. The other
+		## reference's entries are left alone.
 		clear : Dict(k, v) -> Dict(k, v)
 		clear = |dict| match dict {
 			HashMap(data) => {
-				HashMap({
-					entries: List.take_first(data.entries, 0),
-					buckets: List.map(data.buckets, |_| dict_empty_bucket),
-					max_entries_before_grow: data.max_entries_before_grow,
-					shifts: data.shifts,
-				})
+				entries = List.clear(data.entries)
+				if List.capacity(entries) == 0 {
+					# The entries were shared (or held no room), so the cleared
+					# dictionary has no room either: drop the bucket table
+					# rather than copy it.
+					HashMap({ entries, buckets: [], max_entries_before_grow: 0, shifts: dict_shifts_for_current_seed(dict_initial_shifts) })
+				} else {
+					HashMap({
+						entries,
+						buckets: List.map(data.buckets, |_| dict_empty_bucket),
+						max_entries_before_grow: data.max_entries_before_grow,
+						shifts: data.shifts,
+					})
+				}
 			}
 		}
 
@@ -7379,7 +7398,9 @@ Builtin :: [].{
 		with_capacity : U64 -> Set(_item)
 		with_capacity = |requested| Set.(Dict.with_capacity(requested))
 
-		## Returns the number of values the set can hold before growing its hash table.
+		## Returns the number of values the set can hold before growing: inserting
+		## new values until it holds this many reallocates neither its storage nor
+		## its hash table.
 		capacity : Set(_item) -> U64
 		capacity = |Set.(dict)| Dict.capacity(dict)
 
@@ -7393,7 +7414,16 @@ Builtin :: [].{
 			where [item.to_hash : item, Hasher -> Hasher]
 		release_excess_capacity = |Set.(dict)| Set.(Dict.release_excess_capacity(dict))
 
-		## Removes every value while preserving the current capacity.
+		## Removes every value.
+		##
+		## A unique set (nothing else refers to its storage) is cleared in place
+		## and keeps its allocations, so its capacity is unchanged and refilling
+		## it does not allocate. A set built at compile time clears to a new empty
+		## set with that set's capacity.
+		##
+		## A set that shares its values with another reference clears to an empty
+		## set with a capacity of 0 without allocating. The other reference's
+		## values are left alone.
 		clear : Set(item) -> Set(item)
 		clear = |Set.(dict)| Set.(Dict.clear(dict))
 
@@ -14288,11 +14318,8 @@ Builtin :: [].{
 					if start > end {
 						Ok(0)
 					} else {
-						match I64.minus_try(end, start) {
-							Ok(diff) => match I64.plus_try(diff, 1) {
-								Ok(d1) => Ok(I64.to_u64_wrap(d1))
-								Err(Overflow) => Err(Unknown)
-							}
+						match start.abs_diff(end).plus_try(1) {
+							Ok(len) => Ok(len)
 							Err(Overflow) => Err(Unknown)
 						}
 					},
@@ -14331,10 +14358,7 @@ Builtin :: [].{
 					if start >= end {
 						Ok(0)
 					} else {
-						match I64.minus_try(end, start) {
-							Ok(diff) => Ok(I64.to_u64_wrap(diff))
-							Err(Overflow) => Err(Unknown)
-						}
+						Ok(start.abs_diff(end))
 					},
 					|current|
 						if current < end {
@@ -16194,15 +16218,12 @@ Builtin :: [].{
 					if start > end {
 						Ok(0)
 					} else {
-						match I128.minus_try(end, start) {
-							Ok(diff) => match I128.to_u64_try(diff) {
-								Ok(diff_u64) => match U64.plus_try(diff_u64, 1) {
-									Ok(len) => Ok(len)
-									Err(Overflow) => Err(Unknown)
-								}
-								Err(OutOfRange) => Err(Unknown)
+						match start.abs_diff(end).to_u64_try() {
+							Ok(diff) => match diff.plus_try(1) {
+								Ok(len) => Ok(len)
+								Err(Overflow) => Err(Unknown)
 							}
-							Err(Overflow) => Err(Unknown)
+							Err(OutOfRange) => Err(Unknown)
 						}
 					},
 					||
@@ -16240,12 +16261,9 @@ Builtin :: [].{
 					if start >= end {
 						Ok(0)
 					} else {
-						match I128.minus_try(end, start) {
-							Ok(diff) => match I128.to_u64_try(diff) {
-								Ok(len) => Ok(len)
-								Err(OutOfRange) => Err(Unknown)
-							}
-							Err(Overflow) => Err(Unknown)
+						match start.abs_diff(end).to_u64_try() {
+							Ok(len) => Ok(len)
+							Err(OutOfRange) => Err(Unknown)
 						}
 					},
 					|current|
@@ -16813,7 +16831,8 @@ Builtin :: [].{
 				}
 			}
 
-			## Negate a [Dec].
+			## Negate a [Dec]. Crashes on [Dec.lowest], since its positive magnitude
+			## does not fit in a [Dec].
 			## ```roc
 			## expect Dec.negate(3.5) == -3.5
 			##
@@ -16850,8 +16869,13 @@ Builtin :: [].{
 				}
 			}
 
+			# A Dec range has exactly the members of the I128 range of its attos,
+			# so its length is counted there: the distance between the bounds always
+			# fits in a U128 even when `upper - lower` overflows a Dec, and
+			# dividing whole attos never truncates a fraction away.
 			range_len_if_known : Dec, Dec, Dec, [Exclusive, Inclusive] -> Try(U64, [Unknown])
-			range_len_if_known = range_len_dec
+			range_len_if_known = |lower, upper, step, upper_bound|
+				I128.range_len_if_known(Dec.to_attos(lower), Dec.to_attos(upper), Dec.to_attos(step), upper_bound)
 
 			range_iter : Dec, Dec, Dec, [Exclusive, Inclusive], [To, From], Try(U64, [Unknown]) -> Iter(Dec)
 			range_iter = range_iter_standard
@@ -17041,14 +17065,36 @@ Builtin :: [].{
 			## ```
 			div_trunc_by : Dec, Dec -> Dec
 
-			## Divide the first [Dec] by the second, rounding the result toward negative infinity.
+			## Divide the first [Dec] by the second, rounding the exact quotient toward
+			## negative infinity to a whole number. Crashes if the second [Dec] is zero
+			## or the result does not fit in a [Dec].
 			## ```roc
 			## expect Dec.div_floor_by(7.5, 2.0) == 3.0
 			##
 			## expect Dec.div_floor_by(-7.5, 2.0) == -4.0
 			## ```
 			div_floor_by : Dec, Dec -> Dec
-			div_floor_by = |a, b| dec_floor_to_whole(Dec.div_by(a, b))
+			div_floor_by = |a, b| {
+				a_attos = Dec.to_attos(a)
+				b_attos = Dec.to_attos(b)
+				if b_attos == 0 {
+					crash "Decimal division by 0!"
+				}
+				# Both operands share the 10^18 scale, so a / b is exactly
+				# a_attos / b_attos, and the floor of that integer ratio is the
+				# answer. Flooring `Dec.div_by(a, b)` would instead floor a quotient
+				# already truncated toward zero to 18 places, which loses a
+				# negative fraction lying beyond the 18th place.
+				if a_attos == I128.lowest and b_attos == -1 {
+					crash "Decimal division overflow!"
+				}
+				match dec_attos_multiple_try(I128.div_floor_by(a_attos, b_attos), dec_attos_per_whole) {
+					Ok(floored) => floored
+					Err(Overflow) => {
+						crash "Decimal division overflow!"
+					}
+				}
+			}
 
 			## Return the remainder of dividing the first [Dec] by the second.
 			## The sign of the result matches the sign of the dividend.
@@ -20388,10 +20434,10 @@ Builtin :: [].{
 			## 8-tap-filter workhorse of convolution and color conversion
 			## kernels.
 			##
-			## Lowers to `pmaddubsw` on x86-64 (whose saturation semantics
-			## this operation pins), and to widening-multiply + saturating
-			## pairwise-add sequences on AArch64 NEON and wasm (no single
-			## instruction there).
+			## Lowers to `pmaddubsw` on x86-64 with SSSE3 (whose saturation
+			## semantics this operation pins). Elsewhere it multiplies the
+			## bytes widened to 16 bits (every product fits) and adds each
+			## even product to the odd one after it with a saturating add.
 			dot_pairs_saturated : U8x16, I8x16 -> I16x8
 
 			## Sums of absolute differences: result lane 0 of the [U64x2] is
@@ -24408,6 +24454,13 @@ dict_next_bucket_index = |bucket_index, bucket_count|
 		bucket_index + 1
 	}
 
+# The entry list and the bucket table are sized separately: the table rounds
+# up to a power of two, so its growth threshold can exceed the room in the
+# entry list, and an entry list can outgrow the threshold through appends.
+# The dictionary holds new entries without growing only while both have room.
+dict_data_capacity : Dict.DictData(k, v) -> U64
+dict_data_capacity = |data| List.capacity(data.entries).min(data.max_entries_before_grow)
+
 dict_ensure_capacity : Dict.DictData(k, v), U64 -> Dict.DictData(k, v)
 	where [k.to_hash : k, Hasher -> Hasher]
 dict_ensure_capacity = |data, desired| {
@@ -25355,31 +25408,49 @@ dec_round_to_multiple_try = |self, step_attos, ties| {
 	dec_attos_multiple_try(quotient, step_attos)
 }
 
-dec_floor_to_whole : Dec -> Dec
-dec_floor_to_whole = |self| {
-	truncated = Dec.div_trunc_by(self, 1.0)
-	if self < truncated {
-		truncated - 1.0
-	} else {
-		truncated
-	}
-}
-
+# Round to the nearest whole number, halfway values away from zero. The
+# distance between a float and its floor or ceiling is exact (it holds only the
+# value's fractional bits), so comparing it with one half decides the rounding
+# exactly; adding one half first would round the sum itself, turning
+# 0.49999997 into 1 and an odd integer above 2^23 into the next even one. The
+# step to the next whole number is only taken when a fraction exists, where it
+# is exact too. NaN and infinities stay NaN or infinite.
 f32_round_to_whole : F32 -> F32
 f32_round_to_whole = |self| {
 	if self >= 0 {
-		f32_floor_unsafe(self + 0.5)
+		floored = f32_floor_unsafe(self)
+		if self - floored >= 0.5 {
+			floored + 1.0
+		} else {
+			floored
+		}
 	} else {
-		f32_ceiling_unsafe(self - 0.5)
+		ceiled = f32_ceiling_unsafe(self)
+		if ceiled - self >= 0.5 {
+			ceiled - 1.0
+		} else {
+			ceiled
+		}
 	}
 }
 
+# The F64 counterpart of `f32_round_to_whole`.
 f64_round_to_whole : F64 -> F64
 f64_round_to_whole = |self| {
 	if self >= 0 {
-		f64_floor_unsafe(self + 0.5)
+		floored = f64_floor_unsafe(self)
+		if self - floored >= 0.5 {
+			floored + 1.0
+		} else {
+			floored
+		}
 	} else {
-		f64_ceiling_unsafe(self - 0.5)
+		ceiled = f64_ceiling_unsafe(self)
+		if ceiled - self >= 0.5 {
+			ceiled - 1.0
+		} else {
+			ceiled
+		}
 	}
 }
 
@@ -27772,34 +27843,6 @@ range_len_u128 = |distance, step, upper_bound|
 		}
 	}
 
-range_len_dec : Dec, Dec, Dec, [Exclusive, Inclusive] -> Try(U64, [Unknown])
-range_len_dec = |lower, upper, step, upper_bound| {
-	has_members = step > 0 and match upper_bound {
-		Exclusive => lower < upper
-		Inclusive => lower <= upper
-	}
-	if !has_members {
-		Ok(0)
-	} else {
-		match upper.minus_try(lower) {
-			Err(Overflow) => Err(Unknown)
-			Ok(distance) => {
-				count_try = match upper_bound {
-					Exclusive => (distance / step).ceiling_to_u64_try()
-					Inclusive => match (distance / step).floor_to_u64_try() {
-						Err(OutOfRange) => Err(OutOfRange)
-						Ok(base) => base.plus_try(1)
-					}
-				}
-				match count_try {
-					Ok(len) => Ok(len)
-					Err(_) => Err(Unknown)
-				}
-			}
-		}
-	}
-}
-
 # Return `value mod step` normalized into `[0, step)`. The explicit checked
 # arithmetic is shared by signed integers and Dec; unsigned remainders simply
 # take the nonnegative branch.
@@ -28293,6 +28336,50 @@ json_trim_start = |s| {
 	} else {
 		# the dropped prefix is ASCII whitespace, so the cut is a UTF-8 boundary
 		str_drop_first_bytes_unsafe(s, $index)
+	}
+}
+
+## Optional whitespace around HTTP header values per RFC 9110 (`OWS`):
+## space and horizontal tab only.
+http_header_is_ows : U8 -> Bool
+http_header_is_ows = |byte|
+	match byte {
+		' ' | '\t' => True
+		_ => False
+	}
+
+## Drop the optional whitespace around a header value (RFC 9110 `OWS`: spaces
+## and horizontal tabs) as a zero-copy slice. Unlike Str.trim, every other byte,
+## including other Unicode whitespace such as a form feed or a no-break space,
+## is part of the value.
+http_header_trim_ows : Str -> Str
+http_header_trim_ows = |s| {
+	len = Str.count_utf8_bytes(s)
+	var $start = 0
+	while $start < len {
+		if http_header_is_ows(str_get_utf8_byte_unsafe(s, $start)) {
+			$start = $start + 1
+		} else {
+			break
+		}
+	}
+
+	var $end = len
+	while $end > $start {
+		if http_header_is_ows(str_get_utf8_byte_unsafe(s, $end - 1)) {
+			$end = $end - 1
+		} else {
+			break
+		}
+	}
+
+	if $start == 0 and $end == len {
+		s
+	} else if $start == $end {
+		""
+	} else {
+		# both cuts are next to ASCII whitespace, so they are UTF-8 boundaries
+		str_substring_unsafe(s, $start, $end - $start)
 	}
 }
 

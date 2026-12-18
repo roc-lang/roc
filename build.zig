@@ -1108,8 +1108,7 @@ fn createAndRunBuiltinCompiler(
             .optimize = .debug,
             // ctx.CoreCtx reads env vars via std.c.getenv; Zig 0.16 requires
             // link_libc=true on any compile unit that references std.c.*.
-            // (add_tracy below also sets this when tracy is enabled, but tracy is
-            // always disabled for the build-time builtin compiler.)
+            // (add_tracy below also sets this when tracy is enabled.)
             .link_libc = true,
         }),
     });
@@ -1451,6 +1450,50 @@ fn muslStaticPieStartup(b: *std.Build, target: ResolvedTarget) std.Build.LazyPat
     return obj.getEmittedBin();
 }
 
+/// LLVM's libunwind as a static library, built from the sources the pinned
+/// Zig toolchain ships, one per target. The fx test platform links it on
+/// musl targets for a DWARF unwinder that, like the ones real hosts link,
+/// finds the executable's call frame information through `PT_GNU_EH_FRAME`
+/// and accepts the call frame information of code loaded at run time.
+fn llvmLibunwind(b: *std.Build, target: ResolvedTarget) std.Build.LazyPath {
+    const S = struct {
+        var built: std.StringHashMapUnmanaged(std.Build.LazyPath) = .empty;
+    };
+    const key = target.result.zigTriple(b.allocator) catch @panic("OOM");
+    if (S.built.get(key)) |path| return path;
+    const lib = b.addLibrary(.{
+        .name = b.fmt("unwind_{s}", .{@tagName(target.result.cpu.arch)}),
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = .ReleaseSmall,
+            .pic = true,
+            .link_libc = true,
+            .stack_protector = false,
+        }),
+    });
+    lib.root_module.addIncludePath(std.Build.LazyPath.zig_lib.path(b, "libunwind/include"));
+    const common = [_][]const u8{ "-D_LIBUNWIND_IS_NATIVE_ONLY", "-D_LIBUNWIND_HIDE_SYMBOLS", "-funwind-tables", "-fno-exceptions", "-Wno-bitwise-conditional-parentheses" };
+    lib.root_module.addCSourceFiles(.{
+        .root = std.Build.LazyPath.zig_lib.path(b, "libunwind/src"),
+        .files = &.{ "UnwindLevel1.c", "UnwindLevel1-gcc-ext.c" },
+        .flags = &(common ++ [_][]const u8{"-std=c99"}),
+    });
+    lib.root_module.addCSourceFiles(.{
+        .root = std.Build.LazyPath.zig_lib.path(b, "libunwind/src"),
+        .files = &.{"libunwind.cpp"},
+        .flags = &(common ++ [_][]const u8{ "-std=c++17", "-fno-rtti", "-nostdinc++" }),
+    });
+    lib.root_module.addCSourceFiles(.{
+        .root = std.Build.LazyPath.zig_lib.path(b, "libunwind/src"),
+        .files = &.{ "UnwindRegistersSave.S", "UnwindRegistersRestore.S" },
+        .flags = &common,
+    });
+    const path = FixArchivePaddingStep.create(b, lib.getEmittedBin());
+    S.built.put(b.allocator, key, path) catch @panic("OOM");
+    return path;
+}
+
 /// The `crt0.o` an OpenBSD default-platform executable starts from: `_start`,
 /// which hands the process to libc's `_csu_finish` and then `main`, and the
 /// `.note.openbsd.ident` the kernel requires. Built from the OpenBSD sources
@@ -1577,6 +1620,13 @@ fn buildAndCopyTestPlatformHostLib(
         test_fixtures.copy(copy_step, startup, b.pathJoin(&.{ "test", platform_dir, "platform/targets", target_name, "rcrt1.o" }));
         if (baseline_target_name) |name| {
             test_fixtures.copy(copy_step, startup, b.pathJoin(&.{ "test", platform_dir, "platform/targets", name, "rcrt1.o" }));
+        }
+        if (std.mem.eql(u8, platform_dir, "fx")) {
+            const unwinder = llvmLibunwind(b, target);
+            test_fixtures.copy(copy_step, unwinder, b.pathJoin(&.{ "test", platform_dir, "platform/targets", target_name, "libunwind.a" }));
+            if (baseline_target_name) |name| {
+                test_fixtures.copy(copy_step, unwinder, b.pathJoin(&.{ "test", platform_dir, "platform/targets", name, "libunwind.a" }));
+            }
         }
     }
     if (baseline_archive_path) |path| {
@@ -5489,6 +5539,11 @@ pub fn build(b: *std.Build) void {
                     muslStaticPieStartup(b, fx_host_target),
                     b.pathJoin(&.{ "test/fx/platform/targets", target_dir, "rcrt1.o" }),
                 );
+                test_fixtures.copy(
+                    copy_test_fx_host,
+                    llvmLibunwind(b, fx_host_target),
+                    b.pathJoin(&.{ "test/fx/platform/targets", target_dir, "libunwind.a" }),
+                );
             }
         }
 
@@ -5763,6 +5818,26 @@ pub fn build(b: *std.Build) void {
     // target's repro executable (see test/fuzzing/README.md). A target without a
     // corpus directory fails this step, not configuration.
     const run_test_fuzz_corpus_step = b.step("run-test-fuzz-corpus", "Replay the checked-in fuzz corpus through every fuzz target's repro executable");
+    const build_repro_step = b.step("build-repro", "Build every fuzz target's repro executable");
+
+    // The typed fuzz generators look up Builtin.roc's associated functions at
+    // comptime. Builtin.roc is scanned natively here, once, because Zig's
+    // comptime evaluator takes minutes to scan its megabyte of source, and
+    // would do so again in every fuzz target that compiles the generators.
+    const builtin_surface_gen_exe = b.addExecutable(.{
+        .name = "builtin_surface_gen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/fuzzing/builtin_surface_gen.zig"),
+            .target = hostToolTarget(b, .debug),
+            .optimize = .debug,
+        }),
+    });
+    configureBackend(builtin_surface_gen_exe, b.graph.host);
+    const builtin_surface_gen = b.addRunArtifact(builtin_surface_gen_exe);
+    builtin_surface_gen.addFileArg(b.path(builtin_roc_path));
+    const builtin_surface_table_module = b.createModule(.{
+        .root_source_file = builtin_surface_gen.addOutputFileArg("builtin_surface_table.zig"),
+    });
     for (names) |name| {
         const repro_exe = add_fuzz_target(
             b,
@@ -5778,6 +5853,8 @@ pub fn build(b: *std.Build) void {
             compiled_builtins_module,
             write_compiled_builtins,
             flag_enable_tracy,
+            builtin_surface_table_module,
+            build_repro_step,
             name,
         );
         if (!no_bin) {
@@ -5951,6 +6028,8 @@ fn add_fuzz_target(
     compiled_builtins_module: *std.Build.Module,
     write_compiled_builtins: *Step.WriteFile,
     tracy: ?[]const u8,
+    builtin_surface_table_module: *std.Build.Module,
+    build_all_repro_step: *Step,
     name: []const u8,
 ) *Step.Compile {
     // Two lanes per target. The main lane (`fuzz-<name>`, `repro-<name>`)
@@ -5971,9 +6050,9 @@ fn add_fuzz_target(
         .{ .suffix = "-debug", .fuzz_optimize = .debug, .repro_optimize = .debug, .default_build = false },
     };
     // The main lane's repro executable replays the checked-in corpus.
-    const main_repro = addFuzzLane(b, fuzz, build_afl, use_system_afl, vendored_afl, no_bin, run_args, target, roc_modules, compiled_builtins_module, write_compiled_builtins, tracy, name, lanes[0]);
+    const main_repro = addFuzzLane(b, fuzz, build_afl, use_system_afl, vendored_afl, no_bin, run_args, target, roc_modules, compiled_builtins_module, write_compiled_builtins, tracy, builtin_surface_table_module, build_all_repro_step, name, lanes[0]);
     for (lanes[1..]) |lane| {
-        _ = addFuzzLane(b, fuzz, build_afl, use_system_afl, vendored_afl, no_bin, run_args, target, roc_modules, compiled_builtins_module, write_compiled_builtins, tracy, name, lane);
+        _ = addFuzzLane(b, fuzz, build_afl, use_system_afl, vendored_afl, no_bin, run_args, target, roc_modules, compiled_builtins_module, write_compiled_builtins, tracy, builtin_surface_table_module, build_all_repro_step, name, lane);
     }
     return main_repro;
 }
@@ -5988,9 +6067,9 @@ const FuzzLane = struct {
     fuzz_optimize: OptimizeMode,
     /// The optimize mode of the repro executable's own command line driver.
     repro_optimize: OptimizeMode,
-    /// Whether `zig build` installs this lane's repro executable and
-    /// `zig build -Dfuzz` its AFL++ executable. Otherwise only the lane's own
-    /// `build-*` and `run-*` steps build them.
+    /// Whether `zig build` and `zig build build-repro` install this lane's
+    /// repro executable and `zig build -Dfuzz` its AFL++ executable. Otherwise
+    /// only the lane's own `build-*` and `run-*` steps build them.
     default_build: bool,
 };
 
@@ -6007,6 +6086,8 @@ fn addFuzzLane(
     compiled_builtins_module: *std.Build.Module,
     write_compiled_builtins: *Step.WriteFile,
     tracy: ?[]const u8,
+    builtin_surface_table_module: *std.Build.Module,
+    build_all_repro_step: *Step,
     name: []const u8,
     lane: FuzzLane,
 ) *Step.Compile {
@@ -6037,6 +6118,7 @@ fn addFuzzLane(
     fuzz_obj.root_module.addImport("compiled_builtins", compiled_builtins_module);
     fuzz_obj.root_module.addImport("lowering_policy", createLoweringPolicyModule(b, roc_modules));
     fuzz_obj.root_module.addImport("cli_install", createInstallModule(b, roc_modules));
+    fuzz_obj.root_module.addImport("builtin_surface_table", builtin_surface_table_module);
     fuzz_obj.step.dependOn(&write_compiled_builtins.step);
     add_tracy(b, roc_modules.build_options, fuzz_obj, target, false, tracy);
 
@@ -6059,6 +6141,7 @@ fn addFuzzLane(
 
     if (lane.default_build) {
         _ = install_and_run(b, no_bin, repro_exe, null, build_repro_step, run_repro_step, run_args);
+        build_all_repro_step.dependOn(build_repro_step);
     } else {
         // Only this lane's own steps build it, so a plain `zig build` (and a
         // `-Dno-bin` check, which would type-check the same sources again)
@@ -6253,6 +6336,33 @@ fn linkAflFuzzExe(
 const program_object_strip = true;
 const program_object_omit_frame_pointer: ?bool = null;
 
+/// Every native object Roc links into programs carries asynchronous unwind
+/// tables, so unwinders, debuggers and profilers walk through its frames at
+/// any instruction: Zig's default leaves them out on some targets, such as
+/// Linux without libc. WebAssembly has no unwind tables.
+fn programObjectUnwindTables(target: ResolvedTarget) ?std.builtin.UnwindTables {
+    return if (target.result.cpu.arch.isWasm()) null else .async;
+}
+
+/// Choose the backend of a native object Roc links into programs: LLVM,
+/// whatever the compiler's own build mode. Zig's self-hosted backends leave
+/// out a stripped object's unwind tables, and a program object is both
+/// stripped and required to carry them (`programObjectUnwindTables`).
+/// A test executable that links the machine-code shim links it as a host's
+/// link does, with LLD: the shim imports its process's unwinder weakly
+/// (`FrameRegistration`), and LLD resolves a weak import nothing defines to
+/// null, where Zig's self-hosted ELF linker rejects it.
+fn linkShimLikeHost(step: *Step.Compile, target: ResolvedTarget) void {
+    if (target.result.ofmt != .elf) return;
+    step.use_llvm = true;
+    step.use_lld = true;
+}
+
+fn configureProgramObject(step: *Step.Compile, target: ResolvedTarget) void {
+    configureBackend(step, target);
+    if (!target.result.cpu.arch.isWasm()) step.use_llvm = true;
+}
+
 /// The builtins object the evaluator merges into the wasm modules it compiles
 /// for `target`, as a module exposing its bytes.
 fn addEvalWasmRuntimeModules(
@@ -6321,11 +6431,12 @@ fn addMachineCodeShimLib(
             .optimize = optimize,
             .strip = program_object_strip,
             .omit_frame_pointer = program_object_omit_frame_pointer,
+            .unwind_tables = programObjectUnwindTables(target),
             .pic = true,
         }),
         .linkage = .static,
     });
-    configureBackend(machine_code_shim_lib, target);
+    configureProgramObject(machine_code_shim_lib, target);
     if (target.result.os.tag == .linux and target.result.cpu.arch.isArm()) {
         // RocOps crash aborts in platform hosts; no foreign exceptions cross
         // this boundary. Stack tracing is disabled by shim_io as well. Do not
@@ -6424,6 +6535,7 @@ fn addMachineCodeShimLinkCheck(
         }),
     });
     configureBackend(consumer, target);
+    linkShimLikeHost(consumer, target);
     consumer.root_module.addImport("builtins", roc_modules.builtins);
     consumer.root_module.addOptions("boundary_test_options", options);
     consumer.root_module.addObject(host);
@@ -6586,6 +6698,7 @@ fn addBuiltinsObject(
             .optimize = optimize,
             .strip = program_object_strip,
             .omit_frame_pointer = program_object_omit_frame_pointer,
+            .unwind_tables = programObjectUnwindTables(target),
             // Linked into programs, which define no stack probe for a Debug
             // build's large frames to call.
             .stack_check = false,
@@ -6598,7 +6711,7 @@ fn addBuiltinsObject(
     // the builtins it reaches.
     obj.link_function_sections = true;
     obj.link_data_sections = true;
-    configureBackend(obj, target);
+    configureProgramObject(obj, target);
     return obj;
 }
 
@@ -6640,6 +6753,7 @@ fn addBoxyRuntimeObject(
             .optimize = .ReleaseFast,
             .strip = program_object_strip,
             .omit_frame_pointer = program_object_omit_frame_pointer,
+            .unwind_tables = programObjectUnwindTables(target),
             .pic = !wasm_stack_checks,
         }),
     });
@@ -6654,7 +6768,7 @@ fn addBoxyRuntimeObject(
     // the runtime it reaches.
     obj.link_function_sections = true;
     obj.link_data_sections = true;
-    configureBackend(obj, target);
+    configureProgramObject(obj, target);
     return obj;
 }
 
@@ -6774,11 +6888,12 @@ fn addMainExe(
             .optimize = optimize,
             .strip = program_object_strip,
             .omit_frame_pointer = program_object_omit_frame_pointer,
+            .unwind_tables = programObjectUnwindTables(target),
             .pic = true, // Enable Position Independent Code for PIE compatibility
         }),
         .linkage = .static,
     });
-    configureBackend(interpreter_shim_lib, target);
+    configureProgramObject(interpreter_shim_lib, target);
     // Keep compiler-only modules out of this runtime archive. In particular,
     // bundle links libc through zstd even when its source is never imported.
     interpreter_shim_lib.root_module.addImport("base", roc_modules.base);
@@ -6863,6 +6978,7 @@ fn addMainExe(
             .filters = test_filters,
         });
         configureBackend(machine_code_shim_test, target);
+        linkShimLikeHost(machine_code_shim_test, target);
         roc_modules.addAll(machine_code_shim_test);
         machine_code_shim_test.root_module.addImport("vendor_parse_float", roc_modules.vendor_parse_float);
         machine_code_shim_test.root_module.addImport("vendor_ryu", roc_modules.vendor_ryu);
@@ -6901,6 +7017,7 @@ fn addMainExe(
                 }),
             });
             configureBackend(boundary_link_test, target);
+            linkShimLikeHost(boundary_link_test, target);
             boundary_link_test.root_module.addImport("builtins", roc_modules.builtins);
             boundary_link_test.root_module.addOptions("boundary_test_options", options);
             boundary_link_test.root_module.addObject(machine_code_shim_test_host);

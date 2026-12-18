@@ -1205,6 +1205,37 @@ const cases = [_]Case{
         ,
     },
     .{
+        // Arguments that ask for no change are not a third path: each of
+        // these still claims `result_unique`, so on a shared input it has to
+        // return a copy rather than the input itself.
+        .name = "copy-on-write ops given no-op arguments, shared inputs",
+        .source =
+        \\{
+        \\    shared = List.concat(
+        \\        ["a list element long enough to allocate", "another list element long enough"],
+        \\        ["a third list element long enough to allocate"],
+        \\    )
+        \\    holder = [shared, shared]
+        \\    swapped = List.swap(shared, 1, 1).ok_or([])
+        \\    copied = shared.copy_range_within(1, 1, 1).ok_or([])
+        \\    dropped = shared.drop_swap(2)
+        \\    source = List.concat(["a source element long enough to allocate"], ["another source element"])
+        \\    appended = shared.append_sublist(source, { start: 0, len: 0 })
+        \\    shared_bytes : List(U8)
+        \\    shared_bytes = List.concat([1, 2], [3])
+        \\    byte_holder = [shared_bytes, shared_bytes]
+        \\    no_bytes = 0xFF.U64.append_le_bytes_to(shared_bytes, 0).ok_or([])
+        \\    List.len(swapped)
+        \\        + List.len(copied)
+        \\        + List.len(dropped)
+        \\        + List.len(appended)
+        \\        + List.len(no_bytes)
+        \\        + List.len(holder)
+        \\        + List.len(byte_holder)
+        \\}
+        ,
+    },
+    .{
         // A self-append inside a promoted loop is rewritten by
         // `lir/loop_append_promote.zig` into a slack-guarded diamond whose hot
         // side is `list_append_range_within_unsafe`; an element overwrite on
