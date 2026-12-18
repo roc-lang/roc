@@ -3461,6 +3461,7 @@ fn isParenthesizedLiteral(self: *Parser, expr: AST.Expr.Idx) bool {
         .tag,
         .tuple,
         .tuple_access,
+        .incomplete_access,
         .typed_frac,
         .typed_int,
         .typed_multiline_string,
@@ -4396,7 +4397,20 @@ fn runExprStatementKernel(
                 expr_finish_state = .{ .start = expr_finish_state.start, .min_bp = expr_finish_state.min_bp, .expr = expr_idx };
                 continue :expr_kernel .suffix;
             } else if (tok_int < @backingInt(Token.Tag.OpArrow)) {
-                if (tok == .Dot or tok == .DotStar) {
+                if (tok == .Dot) {
+                    // The access names nothing yet. Its receiver is a
+                    // complete expression, so the node keeps it.
+                    open_syntax.notePipeNonMethodPostfix();
+                    const dot = self.pos;
+                    self.advance();
+                    try self.pushDiagnostic(.expr_dot_suffix_not_allowed, .{ .start = dot, .end = self.pos });
+                    expr_finish_state.expr = try self.store.addExpr(.{ .incomplete_access = .{
+                        .expr = expr_finish_state.expr,
+                        .region = .{ .start = expr_finish_state.start, .end = self.pos },
+                    } });
+                    continue :expr_kernel .suffix;
+                }
+                if (tok == .DotStar) {
                     const expr = try self.pushMalformed(AST.Expr.Idx, .expr_dot_suffix_not_allowed, self.pos);
                     expr_finish_state = .{ .start = expr_finish_state.start, .min_bp = expr_finish_state.min_bp, .expr = expr };
                     continue :expr_kernel .suffix;

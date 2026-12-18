@@ -348,7 +348,7 @@ With multiple lines
 							(e-runtime-error (tag "erroneous_value_expr")))))
 				(field (name "e")
 					(e-call (constraint-fn-var 318)
-						(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "20193") (target-def "20193"))
+						(e-lookup-associated-resolved (source "Bool.not") (builtin))
 						(e-runtime-error (tag "erroneous_value_expr")))))))
 	(d-let
 		(p-assign (ident "x"))

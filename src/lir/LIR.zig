@@ -1309,7 +1309,8 @@ pub const LowLevelExtra = struct {
     /// width. Resolved at codegen for the target being built—a `false`
     /// width forces the op to a constant `0` (reuse statically impossible),
     /// so the in-place branch is never taken there. Target-independent
-    /// because both widths are stored; ignored by every other op.
+    /// because both widths are stored; ignored by every other op, and by
+    /// the `dyn_elem_desc` form, which compares descriptors where it runs.
     interchangeable: layout.WidthValues(bool) = layout.WidthValues(bool).both(true, true),
     /// Committed output element layout for `list_map_can_reuse`. Consumers
     /// with different storage representations use this explicit fact rather
@@ -1320,7 +1321,8 @@ pub const LowLevelExtra = struct {
     /// supplies the element width, alignment, and reference counting the
     /// monomorphic form reads from a static element layout. List arguments
     /// and results of such an operation may be dynamic locals (addresses of
-    /// the list values).
+    /// the list values). `list_map_can_reuse` takes the output list's element
+    /// descriptor as well, between the list and its own element descriptor.
     dyn_elem_desc: bool = false,
     /// Exact in-range byte alignment count proved by range analysis.
     /// Only `simd_concat_shift_bytes` uses this; null retains the dynamic
