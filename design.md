@@ -30177,8 +30177,8 @@ place on the restoring arms. The must-owned set has one bit per ownership
 place, so only one position can restore into a place: when several positions
 name the same representation-transparent ownership place (the same local
 twice, or a local together with a same-value alias), only the first can
-restore, and the rest release. A releasing receipt leaves the caller's own unit
-where it is: the callee receives a retained unit, and each restoring arm
+restore, and the rest release. A releasing receipt hands the callee the argument's own unit when the
+argument dies at the call and a retained unit otherwise, and each restoring arm
 releases the unit the callee hands back at its first statement. A position whose
 operand carries a container's taken field unit also releases, since no receipt
 refills that field. A releasing receipt costs exactly what the unconditional

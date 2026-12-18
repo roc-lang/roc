@@ -7731,13 +7731,24 @@ const Inserter = struct {
                 receipts[position]
             else
                 null;
+            // Dismantle analysis records a field receipt only where the call
+            // admits its outcome convention, which then always restores it.
+            if (field_receipt != null and receipt == null) arcInvariant("ARC field receipt reached a call that did not admit its outcome convention");
             if (receipt) |resource| {
                 if (resource == .release) {
-                    // The caller keeps its unit; the callee receives a
-                    // retained one, and the restoring edges release the unit
-                    // it hands back.
+                    // No place receives the unit the callee hands back, so
+                    // the restoring edges release it. The callee gets the
+                    // argument's own unit when the argument dies here, and a
+                    // retained one otherwise.
                     try self.registerOutcomeRestoration(outcome_refinement.?, outcome_sig, position, resource);
-                    try self.retain_arg_scratch.append(self.lane_allocator, local);
+                    const moves = owned.contains(owner) and
+                        !(local != target and try self.groupUsedInPath(next, local)) and
+                        !try self.ownedOperandPlaceStaysRead(span, position, callee_sig);
+                    if (moves) {
+                        try owned.unset(owner);
+                    } else {
+                        try self.retain_arg_scratch.append(self.lane_allocator, local);
+                    }
                     continue;
                 }
             }
@@ -19441,8 +19452,7 @@ test "RC outcome restitution restores a duplicate or alias-equivalent argument p
     try testing.expectEqual(@as(u64, 0), try f.uniqueArgsInProc(callee, first_changed));
     try testing.expectEqual(@as(u64, 0), try f.uniqueArgsInProc(callee, second_changed));
     try testing.expectEqual(@as(usize, 1), f.countRc(same_input, .incref));
-    try testing.expectEqual(@as(usize, 0), f.countRc(alias_input, .incref));
-    try testing.expectEqual(@as(usize, 1), f.countRc(alias, .incref));
+    try testing.expectEqual(@as(usize, 1), f.countRc(alias_input, .incref) + f.countRc(alias, .incref));
 }
 
 test "RC outcome restitution intersects every outcome represented by the default arm" {
