@@ -38,6 +38,20 @@ Inner :: {}.{
 		|x| |y| x + y + offset
 	}
 
+	# A lambda written in `boxed`'s body, held in a record field.
+	boxed : { f : U64 -> U64, label : Str }
+	boxed = {
+		k = base + 2
+		{ f: |x| x + k, label: "boxed" }
+	}
+
+	# A lambda written in `tagged`'s body, held in a tag's payload.
+	tagged : [Apply(U64 -> U64), Skip]
+	tagged = {
+		k = base + 3
+		Apply(|x| x * k)
+	}
+
 	# This module's own code restores `scaled` and returns it.
 	get_scaled : {} -> (U64 -> U64)
 	get_scaled = |_| scaled

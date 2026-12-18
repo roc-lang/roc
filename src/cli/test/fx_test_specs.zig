@@ -421,8 +421,8 @@ pub const io_spec_tests = [_]TestSpec{
     },
     .{
         .roc_file = "test/fx/reexported_closure_constant/app.roc",
-        .io_spec = "1>spec: 3 40 5|1>scaled: 24|1>via_function: 24|1>add_one: 12|1>adder: 13|1>chained spec: 10 110 12|1>chained scaled: 40",
-        .description = "Regression test: constants re-exporting another module's constants whose stored function values hold lambdas written in those constants' bodies, read by compile-time evaluation through the defining module's object",
+        .io_spec = "1>spec: 3 40 5|1>scaled: 24|1>via_function: 24|1>add_one: 12|1>adder: 13|1>chained spec: 10 110 12|1>chained scaled: 40|1>boxed: boxed 12|1>boxed_f: 13|1>tagged: 30|1>applied: 34|1>app scaled: 40|1>app boxed: boxed 14|1>app tagged: 50|1>app applied: 36",
+        .description = "Regression test: constants re-exporting another module's constants whose stored function values hold lambdas written in those constants' bodies (bare, in a record field, in a tag payload, or a callable-binding method reached through a where-clause dictionary), read by compile-time evaluation through the defining module's object, in a module and in the app",
     },
     .{
         .roc_file = "test/fx/issue_10038_top_level_dict.roc",
