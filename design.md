@@ -7705,8 +7705,9 @@ is read, and is named by its root (the module's link name and the root's
 position), the stored value's digest and its type, so every unit restoring
 one instance defines one procedure, which a link keeps once. Two roots that
 store equal values at one type are still two procedures: a failed root's
-restore reports that root as the failure's producer. No unit emits the wrapper of a stored instance, and
-a unit reading an instance another module holds embeds the value, so a
+restore reports that root as the failure's producer. No unit emits the
+wrapper of a stored instance, and a unit reading an instance another module
+holds embeds the value, so a
 module's importer-facing digest covers the stored value of each of its
 unsealed instance roots (`boxy_interface.Digests.hashStoredValues`): a
 program deriving an instance from its types reads whichever module's root
@@ -21318,8 +21319,8 @@ or map, a crash dictionary, a literal thunk, a codec piece, or a root
 restore (`Program.generatedWorkerIdentity`), a digest of its role, its types
 by content, the workers it calls by identity, for a conversion or codec
 piece its module by link name, and for a root restore its root and stored
-value. Two units lowering the same such worker
-therefore define one procedure, and composition keeps its first definition:
+value. Two units lowering the same such worker therefore define one
+procedure, and composition keeps its first definition:
 an edge to a procedure lands on the definition composition keeps, so an
 identity must name one function, which a digest of the worker's content
 does. The procedures that serve only their own lowering (roots, static-data
