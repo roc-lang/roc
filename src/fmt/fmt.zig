@@ -5358,8 +5358,11 @@ const Formatter = struct {
                     if (fmt.postfixBoundaryBreaks(access.elem_token, false)) return true;
                     break :blk access.expr;
                 },
-                .ident,
-                .tag,
+                // `pushQualified` breaks before each segment that a comment
+                // precedes, and a pipe target's head only accepts adjacent
+                // segments.
+                .ident => |ident| return fmt.qualifiedNameBreaks(ident.qualifiers, ident.token),
+                .tag => |tag| return fmt.qualifiedNameBreaks(tag.qualifiers, tag.token),
                 .nominal_apply,
                 .int,
                 .frac,
@@ -5396,6 +5399,17 @@ const Formatter = struct {
                 => return false,
             };
         }
+    }
+
+    /// Whether `pushQualified` prints a line break between the segments of
+    /// the qualified name `qualifiers` then `token`.
+    fn qualifiedNameBreaks(fmt: *Formatter, qualifiers: Token.Span, token: Token.Idx) bool {
+        const qualifier_tokens = fmt.ast.store.tokenSlice(qualifiers);
+        if (qualifier_tokens.len == 0) return false;
+        for (qualifier_tokens[1..]) |qualifier| {
+            if (fmt.hasCommentBefore(qualifier)) return true;
+        }
+        return fmt.hasCommentBefore(token);
     }
 
     /// Whether a postfix receiver inside a pipe target is printed in
@@ -7352,6 +7366,22 @@ test "issue 13774: pipe target qualified name with a comment between segments fo
         "x = v |> (T\n# c\n.A())\n",
         "x = v |> (T.A # c\n.B())\n",
         "x = v |> (T # c\n.a)\n",
+    };
+    for (inputs) |input| {
+        const result = try moduleFmtsStablePreservingAst(std.testing.allocator, input, false);
+        std.testing.allocator.free(result);
+    }
+}
+
+test "pipe target grouping around a comment-split qualified name keeps its postfix chain" {
+    // A comment between the segments of a grouped qualified name keeps the
+    // grouping when the name is the head of a longer pipe target, too.
+    const inputs = [_][]const u8{
+        "x = v |> (T # c\n.a)(y)\n",
+        "x = v |> (T # c\n.A).f()\n",
+        "x = v |> (T # c\n.a).f\n",
+        "x = v |> (T # c\n.A)(y)?\n",
+        "x = v |> (T.U # c\n.A)\n",
     };
     for (inputs) |input| {
         const result = try moduleFmtsStablePreservingAst(std.testing.allocator, input, false);
