@@ -5,7 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const compile = @import("compile");
 const reporting = @import("reporting");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const CoreCtx = @import("ctx").CoreCtx;
 const Allocator = std.mem.Allocator;
 const base = @import("base");
@@ -852,7 +852,7 @@ pub const SyntaxChecker = struct {
             .boxy,
         );
         errdefer env.deinit();
-        env.compiler_version = build_options.compiler_compatibility_id;
+        env.compiler_version = compiler_identity.compiler_compatibility_id;
         env.source_pin_version = @import("compiler_version").compiler_version;
         env.setFinalizeExecutableArtifacts(false);
 

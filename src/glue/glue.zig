@@ -25,7 +25,7 @@
 const std = @import("std");
 const collections = @import("collections");
 const builtin = @import("builtin");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const Allocator = std.mem.Allocator;
 const base = @import("base");
 const parse = @import("parse");
@@ -1168,8 +1168,8 @@ fn hashTarget() [32]u8 {
 
 fn hashCompiler() [32]u8 {
     var hasher = std.crypto.hash.Blake3.init(.{});
-    hashTaggedBytes(&hasher, "compiler-version", build_options.compiler_compatibility_id);
-    hashTaggedBytes(&hasher, "compiler-artifact-hash", &build_options.compiler_artifact_hash);
+    hashTaggedBytes(&hasher, "compiler-version", compiler_identity.compiler_compatibility_id);
+    hashTaggedBytes(&hasher, "compiler-artifact-hash", &compiler_identity.compiler_artifact_hash);
     var digest: [32]u8 = undefined;
     hasher.final(&digest);
     return digest;

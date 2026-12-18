@@ -50,13 +50,52 @@ pub fn main(init: std.process.Init) !void {
     var out: std.Io.Writer.Allocating = .init(init.gpa);
     defer out.deinit();
     try out.writer.writeAll("//! Generated compiler compatibility identity.\n\n");
-    try out.writer.writeAll("pub const compiler_compatibility_hash: [32]u8 = .{");
+    try out.writer.writeAll(
+        \\// Checked artifacts are target independent and are baked by a Debug host
+        \\// tool for consumers built in other modes. Their compiler input is the
+        \\// common source/dependency/semantic-options identity.
+        \\pub const compiler_artifact_hash: [32]u8 = .{
+    );
     for (digest, 0..) |byte, index| {
         try out.writer.print("{s}0x{x:0>2}", .{ if (index == 0) " " else ", ", byte });
     }
     try out.writer.writeAll(" };\n");
     const hex = std.fmt.bytesToHex(digest, .lower);
-    try out.writer.print("pub const compiler_compatibility_id = \"{s}\";\n", .{hex});
+    try out.writer.print("pub const compiler_artifact_id = \"{s}\";\n\n", .{hex});
+    try out.writer.writeAll(
+        \\// One source/dependency identity is shared, but each executable's actual
+        \\// compile mode and target participate independently. Release artifacts
+        \\// remain correctly identified when the surrounding graph uses Debug.
+        \\pub const compiler_compatibility_hash: [32]u8 = identity: {
+        \\    @setEvalBranchQuota(1000000);
+        \\    const actual = @import("builtin");
+        \\    const std = @import("std");
+        \\    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        \\    hasher.update("roc-compiler-artifact-compatibility-v2");
+        \\    hasher.update(&compiler_artifact_hash);
+        \\    hasher.update(std.fmt.comptimePrint(";mode={s};target={s}-{s}-{s};cpu={s};backend={s};", .{
+        \\        @tagName(actual.mode), @tagName(actual.cpu.arch), @tagName(actual.os.tag),
+        \\        @tagName(actual.abi), actual.cpu.model.name, @tagName(actual.zig_backend),
+        \\    }));
+        \\    hasher.update(std.fmt.comptimePrint(";os-range={s};object-format={s};", .{
+        \\        compilerOsRangeEncoding(actual.os.versionRange()), @tagName(actual.object_format),
+        \\    }));
+        \\    for (0..std.Target.Cpu.Feature.Set.needed_bit_count) |index| {
+        \\        hasher.update(&.{@intFromBool(actual.cpu.features.isEnabled(@intCast(index)))});
+        \\    }
+        \\    var digest: [32]u8 = undefined;
+        \\    hasher.final(&digest);
+        \\    break :identity digest;
+        \\};
+        \\// Debug formatting limits nested display depth, which would omit Linux
+        \\// kernel bounds. JSON preserves every field and frames optional strings,
+        \\// tags and unknown Windows version integers without native byte order.
+        \\pub fn compilerOsRangeEncoding(comptime range: @import("std").Target.Os.TaggedVersionRange) []const u8 {
+        \\    return comptime @import("std").fmt.comptimePrint("{f}", .{@import("std").json.fmt(range, .{})});
+        \\}
+        \\pub const compiler_compatibility_id: []const u8 = &@import("std").fmt.bytesToHex(compiler_compatibility_hash, .lower);
+        \\
+    );
     try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = output orelse return error.MissingOutput, .data = out.written() });
 }
 

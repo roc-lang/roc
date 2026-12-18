@@ -13,6 +13,30 @@ zig build roc
 ./zig-out/bin/roc version
 ```
 
+For fast local compiler edit/rebuild/test loops, build a host-only compiler instead:
+```
+zig build roc-debug
+./zig-out/bin/roc version
+```
+
+`zig build roc-debug` embeds only the host OS and architecture target objects
+(including the baseline `v1` twins and host libc variants) and skips all
+cross-compilation targets (`wasm32`, other operating systems, other
+architectures). Host programs behave identically under `--opt=interpreter`,
+`--opt=dev`, and `--opt=speed`; requesting a non-host target reports an explicit
+error telling you to use `zig build roc`.
+
+To run existing test or check steps against the host-only compiler and host-only
+test platforms without building cross-targets, pass `-Dhost-only`:
+```
+zig build run-test-cli -Dhost-only -- --suite echo --filter "hello"
+zig build minici -- --minici-fast
+```
+`--minici-fast` skips `build-ci` and `-Dembed-builtin-unit=true`, passes
+`-Dhost-only=true`, and skips cross-target, wasm, ReleaseSafe, and heavy
+full-CI jobs. Reserve full `zig build roc` and `zig build minici` for
+cross-compilation work and final pre-PR verification.
+
 ## Using Nix
 
 If you're familiar with nix and like using it, you can build the compiler like this:
@@ -101,15 +125,13 @@ python3 ci/test_build_cache.py /path/to/zig
 python3 ci/test_compiler_artifact_identity.py /path/to/zig
 ```
 
-The last check builds the Debug builtin compiler in a private source snapshot.
+The third check builds the Debug builtin compiler in a private source snapshot.
 It compares three independently executed bakes, verifies reuse after version,
-documentation and dedicated test changes, and verifies invalidation after a
-production edit while reusing the Zig library and dependency copies and digests.
-A controlled dependency header edit rebuilds only its input stage and invalidates
-the compiler and bakes; restoration reuses the original results. The check also
-changes the surrounding build mode and target, including a native ABI, while
-preserving the Debug host bake graph. Pass `--work-dir /new/path` to preserve its
-graph logs and artifact identities for review.
+documentation, dedicated test, unrelated CLI, and dependency header changes,
+and verifies invalidation after a builtin-compiler edit while restoring reuses
+the original results. The check also changes the surrounding build mode and
+target, including a native ABI, while preserving the Debug host bake graph. Pass
+`--work-dir /new/path` to preserve its graph logs and results for review.
 
 The artifact identity check imports the actual generated compiler options into
 small objects. It verifies mode, target, CPU features and complete OS version

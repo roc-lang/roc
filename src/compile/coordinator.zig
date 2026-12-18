@@ -46,6 +46,7 @@ const lir = @import("lir");
 const base = @import("base");
 const collections = @import("collections");
 const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 
 const CIR = can.CIR;
 
@@ -2522,7 +2523,7 @@ pub const Coordinator = struct {
     /// different compiler versions (or different consumer wrappers) stay
     /// segregated. Embedders should pass a stable string that changes
     /// whenever their consumer's compile semantics could change, e.g.
-    /// `"my-embedder@1.2.3+roc@" ++ build_options.compiler_compatibility_id`.
+    /// `"my-embedder@1.2.3+roc@" ++ compiler_identity.compiler_compatibility_id`.
     /// Mismatching across runs causes cache misses, not corruption.
     /// Set `source_pin_version` before starting the coordinator when the
     /// embedding compiler reports a human release/nightly version for header
@@ -8640,7 +8641,7 @@ fn compileAppWithCheckedModuleCache(
         1,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         &cache_manager,
         roc_ctx,
         .lss,
@@ -8781,7 +8782,7 @@ fn compileAppFactsWithWorkers(
         workers,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         if (cache_dir == null) null else &cache_manager,
         roc_ctx,
         .lss,
@@ -9017,7 +9018,7 @@ fn compileAppRootIdentityExpecting(
         1,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         &cache_manager,
         roc_ctx,
         .lss,
@@ -9333,7 +9334,7 @@ test "prepared checked imports finalize after frontend and release abandoned dia
             1,
             roc_target.RocTarget.detectNative(),
             builtin_modules,
-            build_options.compiler_compatibility_id,
+            compiler_identity.compiler_compatibility_id,
             null,
             CoreCtx.os(allocator, allocator, std.testing.io),
             .lss,
@@ -9615,7 +9616,7 @@ fn compileForReuseWithStrategy(allocator: Allocator, cache_dir: []const u8, app_
         1,
         roc_target.RocTarget.detectNative(),
         try sharedBuiltinModules(),
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         &cache_manager,
         roc_ctx,
         strategy,
@@ -9755,7 +9756,7 @@ fn stagedEntryRuntimeLines(
         1,
         roc_target.RocTarget.detectNative(),
         try sharedBuiltinModules(),
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         &cache_manager,
         roc_ctx,
         strategy,
@@ -10120,7 +10121,7 @@ test "app artifact records platform requirement solutions from checking" {
         1,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         roc_ctx,
         .lss,
@@ -10211,7 +10212,7 @@ fn checkNominalIdentityFixture(
         1,
         roc_target.RocTarget.detectNative(),
         try sharedBuiltinModules(),
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         roc_ctx,
         .lss,
@@ -10354,7 +10355,7 @@ test "erroneous function requirement publishes an explicit checked-error outcome
         1,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         roc_ctx,
         .lss,
@@ -10431,7 +10432,7 @@ test "platform requirement relation specializes identity reached through app ali
         1,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         roc_ctx,
         .lss,
@@ -10490,7 +10491,7 @@ test "diagnostic-only mode publishes the platform root during checking" {
         1,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         roc_ctx,
         .lss,
@@ -10555,7 +10556,7 @@ test "deferred platform publication retains compile-time diagnostics" {
         1,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         roc_ctx,
         .lss,
@@ -10813,7 +10814,7 @@ test "hosted distinctness: identical hosted declarations bound to different plat
         1,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         &cache_manager,
         roc_ctx,
         .lss,
@@ -12227,7 +12228,7 @@ fn expectModulesQualifiedByOwningPackage(
         1,
         roc_target.RocTarget.detectNative(),
         try sharedBuiltinModules(),
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         &cache_manager,
         roc_ctx,
         .lss,
@@ -13342,7 +13343,7 @@ fn observeImportPhases(
         1,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null, // cache_manager
         roc_ctx,
         .lss,
@@ -13858,7 +13859,7 @@ test "shared CTFE and runtime requests specialize once per evaluation across wor
                 jobs,
                 roc_target.RocTarget.detectNative(),
                 builtin_modules,
-                build_options.compiler_compatibility_id,
+                compiler_identity.compiler_compatibility_id,
                 null,
                 CoreCtx.os(allocator, allocator, std.testing.io),
                 .lss,
@@ -14007,7 +14008,7 @@ test "successful compile-time dbg replays from warm checked cache without evalua
         ctx.vtable.writeStderr = Capture.write;
         var cache_manager = CacheManager.init(allocator, .{ .enabled = true, .cache_dir = cache_dir }, ctx);
         defer cache_manager.deinit();
-        var coord = try Coordinator.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), builtin_modules, build_options.compiler_compatibility_id, &cache_manager, ctx, .lss);
+        var coord = try Coordinator.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), builtin_modules, compiler_identity.compiler_compatibility_id, &cache_manager, ctx, .lss);
         defer coord.deinit();
         coord.enable_hosted_transform = true;
         var arena_impl = base.SingleThreadArena.init(allocator);
@@ -14102,7 +14103,7 @@ test "app discovery rejects a repeated package shorthand before registering pack
     defer gpa.free(app_path);
     var cache_manager = CacheManager.init(gpa, .{ .enabled = false }, ctx);
     defer cache_manager.deinit();
-    var coord = try Coordinator.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), builtin_modules, build_options.compiler_compatibility_id, &cache_manager, ctx, .lss);
+    var coord = try Coordinator.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), builtin_modules, compiler_identity.compiler_compatibility_id, &cache_manager, ctx, .lss);
     defer coord.deinit();
     var arena = base.SingleThreadArena.init(gpa);
     defer arena.deinit();
@@ -14131,7 +14132,7 @@ test "app discovery retains tokenizer rejection reports before platform resoluti
         defer gpa.free(app_path);
         var cache_manager = CacheManager.init(gpa, .{ .enabled = false }, ctx);
         defer cache_manager.deinit();
-        var coord = try Coordinator.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), builtin_modules, build_options.compiler_compatibility_id, &cache_manager, ctx, .lss);
+        var coord = try Coordinator.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), builtin_modules, compiler_identity.compiler_compatibility_id, &cache_manager, ctx, .lss);
         defer coord.deinit();
         var arena = base.SingleThreadArena.init(gpa);
         defer arena.deinit();
@@ -14216,7 +14217,7 @@ test "application builds keep test bodies in discovery rather than runtime deman
     });
     const app_path = try tmp.dir.realPathFileAlloc(std.testing.io, "build_discovery/app/main.roc", allocator);
     defer allocator.free(app_path);
-    var coord = try Coordinator.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), build_options.compiler_compatibility_id, null, CoreCtx.os(allocator, allocator, std.testing.io), .lss);
+    var coord = try Coordinator.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), compiler_identity.compiler_compatibility_id, null, CoreCtx.os(allocator, allocator, std.testing.io), .lss);
     defer coord.deinit();
     coord.enable_hosted_transform = true;
     var arena = base.SingleThreadArena.init(allocator);
@@ -14281,7 +14282,7 @@ test "test discovery after edits never hides invalid literals or observations" {
             context.vtable.writeStderr = StderrCapture.write;
             var manager = CacheManager.init(gpa, .{ .enabled = true, .cache_dir = directory }, context);
             defer manager.deinit();
-            var coord = try Coordinator.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), build_options.compiler_compatibility_id, &manager, context, .lss);
+            var coord = try Coordinator.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), compiler_identity.compiler_compatibility_id, &manager, context, .lss);
             defer coord.deinit();
             coord.enable_hosted_transform = true;
             var arena = base.SingleThreadArena.init(gpa);
@@ -14356,7 +14357,7 @@ test "initializer evaluation after edits preserves errors observations and test 
             context.vtable.writeStderr = StderrCapture.write;
             var manager = CacheManager.init(gpa, .{ .enabled = true, .cache_dir = directory }, context);
             defer manager.deinit();
-            var coord = try Coordinator.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), build_options.compiler_compatibility_id, &manager, context, .lss);
+            var coord = try Coordinator.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), compiler_identity.compiler_compatibility_id, &manager, context, .lss);
             defer coord.deinit();
             coord.enable_hosted_transform = true;
             var arena = base.SingleThreadArena.init(gpa);
@@ -14525,7 +14526,7 @@ test "Boxy checked constants share across checkouts and survive unrelated applic
             const core = CoreCtx.os(allocator, allocator, std.testing.io);
             var manager = CacheManager.init(allocator, .{ .enabled = true, .cache_dir = directory }, core);
             defer manager.deinit();
-            var coord = try Coordinator.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), build_options.compiler_compatibility_id, &manager, core, .boxy);
+            var coord = try Coordinator.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), compiler_identity.compiler_compatibility_id, &manager, core, .boxy);
             defer coord.deinit();
             coord.enable_hosted_transform = true;
             var arena = base.SingleThreadArena.init(allocator);
@@ -14657,7 +14658,7 @@ fn runCheckOnly(
     const core = CoreCtx.os(allocator, allocator, std.testing.io);
     var manager = CacheManager.init(allocator, .{ .enabled = true, .cache_dir = cache }, core);
     defer manager.deinit();
-    var coord = try Coordinator.init(allocator, mode, max_threads, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), build_options.compiler_compatibility_id, &manager, core, .boxy);
+    var coord = try Coordinator.init(allocator, mode, max_threads, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), compiler_identity.compiler_compatibility_id, &manager, core, .boxy);
     defer coord.deinit();
     coord.enable_hosted_transform = true;
     coord.evaluate_during_checking = during_checking;
@@ -14890,7 +14891,7 @@ fn runEditLoop(allocator: Allocator, path: []const u8, cache: []const u8) CheckO
     const core = CoreCtx.os(allocator, allocator, std.testing.io);
     var manager = CacheManager.init(allocator, .{ .enabled = true, .cache_dir = cache }, core);
     defer manager.deinit();
-    var coord = try Coordinator.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), build_options.compiler_compatibility_id, &manager, core, .boxy);
+    var coord = try Coordinator.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), compiler_identity.compiler_compatibility_id, &manager, core, .boxy);
     defer coord.deinit();
     coord.enable_hosted_transform = true;
     coord.boxy_object_lowering = .{
@@ -15097,7 +15098,7 @@ test "Boxy no-object notifications settle both sides of a pending diamond" {
     var manager = CacheManager.init(gpa, .{ .enabled = true, .cache_dir = cache }, core);
     defer manager.deinit();
     const target = roc_target.RocTarget.detectNative();
-    var coord = try Coordinator.init(gpa, .single_threaded, 1, target, try sharedBuiltinModules(), build_options.compiler_compatibility_id, &manager, core, .boxy);
+    var coord = try Coordinator.init(gpa, .single_threaded, 1, target, try sharedBuiltinModules(), compiler_identity.compiler_compatibility_id, &manager, core, .boxy);
     defer coord.deinit();
     coord.enable_hosted_transform = true;
     const pkg = try coord.ensurePackage("pf", std.fs.path.dirname(root).?);

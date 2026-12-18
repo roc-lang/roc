@@ -370,6 +370,9 @@ const llvm_embedded = if (llvm_available) @import("llvm_embedded") else struct {
     pub const utf8_aarch64_neon_bc: []const u8 = "";
     pub const utf8_dfa32_bc: []const u8 = "";
     pub const utf8_wasm_simd128_bc: []const u8 = "";
+};
+
+const llvm_private_runtimes = if (llvm_available) @import("llvm_private_runtimes") else struct {
     pub const PrivateRuntime = struct { target: target.RocTarget, bitcode: []const u8 };
     pub const private_runtimes = [_]PrivateRuntime{};
 };
@@ -539,10 +542,10 @@ pub fn writeStaticArchive(
 
 /// The embedded private runtime bitcode `runtime_target` names.
 fn privateRuntimeBitcode(runtime_target: target.RocTarget) []const u8 {
-    for (llvm_embedded.private_runtimes) |runtime| {
+    for (llvm_private_runtimes.private_runtimes) |runtime| {
         if (runtime.target == runtime_target) return runtime.bitcode;
     }
-    unreachable; // build.zig embeds a runtime for every target llvmPrivateRuntimeTarget names
+    unreachable; // build.zig embeds a runtime for every target available in this build that llvmPrivateRuntimeTarget names
 }
 
 fn isPrivateRuntimeRoutine(name: []const u8) bool {

@@ -10,7 +10,7 @@
 //! never of how the compiler itself was built (design.md "Output
 //! Determinism"), so the tool builds the entry any build of the same sources
 //! would. The table records the tool's source identity
-//! (`build_options.compiler_artifact_hash`), which `find` asserts is the
+//! (`compiler_identity.compiler_artifact_hash`), which `find` asserts is the
 //! running compiler's. A cache key does fold in the running compiler's build,
 //! so the table records each entry's key input
 //! (`boxy_object_cache.KeyInput`), which `find` keys under the running
@@ -20,7 +20,7 @@
 //!
 //!     magic "RBXE", format version (u32),
 //!     compiler source identity ([32]u8,
-//!     `build_options.compiler_artifact_hash` of the executable that built
+//!     `compiler_identity.compiler_artifact_hash` of the executable that built
 //!     the entries),
 //!     module count (u32), then for each module whose digests the table
 //!     holds: its checked artifact key, its link name, its interface digest
@@ -36,7 +36,7 @@
 //!     at an `image_alignment` offset of the table.
 
 const std = @import("std");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const object_cache = @import("boxy_object_cache.zig");
 
 const Allocator = std.mem.Allocator;
@@ -110,7 +110,7 @@ pub const Units = struct {
         std.debug.assert(reader.word32() == format_version);
         // The build makes the table from the sources this compiler was
         // built from.
-        std.debug.assert(std.mem.eql(u8, reader.take(32), &build_options.compiler_artifact_hash));
+        std.debug.assert(std.mem.eql(u8, reader.take(32), &compiler_identity.compiler_artifact_hash));
         return reader;
     }
 };
@@ -235,7 +235,7 @@ test "an embedded entry is found by its key under this compiler, and placed as a
     const first_entry = "first entry bytes";
     const second_entry = "second";
     const module: Module = .{ .artifact = @splat(1), .link_name = @splat(2), .digests = .{ .interface = @splat(3), .object_input = @splat(4) } };
-    const encoded = try encode(gpa, build_options.compiler_artifact_hash, &.{module}, &.{
+    const encoded = try encode(gpa, compiler_identity.compiler_artifact_hash, &.{module}, &.{
         .{ .input = input, .entry = first_entry },
         .{ .input = other, .entry = second_entry },
         .{ .input = input, .pieces = true, .entry = "pieces entry" },
