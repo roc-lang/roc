@@ -844,7 +844,7 @@ is_named_color = |str| {
 			(e-block
 				(s-let
 					(p-assign (ident "rounded"))
-					(e-dispatch-call (method "div_by") (constraint-fn-var 643)
+					(e-dispatch-call (method "div_by") (constraint-fn-var 824)
 						(receiver
 							(e-runtime-error (tag "erroneous_value_expr")
 								(e-lookup-local
@@ -877,7 +877,7 @@ is_named_color = |str| {
 			(e-block
 				(s-let
 					(p-assign (ident "bytes"))
-					(e-dispatch-call (method "to_utf8") (constraint-fn-var 651)
+					(e-dispatch-call (method "to_utf8") (constraint-fn-var 832)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "str"))))
@@ -893,13 +893,13 @@ is_named_color = |str| {
 									(e-if
 										(if-branches
 											(if-branch
-												(e-dispatch-call (method "is_gte") (constraint-fn-var 656)
+												(e-dispatch-call (method "is_gte") (constraint-fn-var 837)
 													(receiver
 														(e-lookup-local
 															(p-assign (ident "b"))))
 													(args
 														(e-num (value "48"))))
-												(e-dispatch-call (method "is_lte") (constraint-fn-var 657)
+												(e-dispatch-call (method "is_lte") (constraint-fn-var 838)
 													(receiver
 														(e-lookup-local
 															(p-assign (ident "b"))))
@@ -919,13 +919,13 @@ is_named_color = |str| {
 											(e-if
 												(if-branches
 													(if-branch
-														(e-dispatch-call (method "is_gte") (constraint-fn-var 666)
+														(e-dispatch-call (method "is_gte") (constraint-fn-var 847)
 															(receiver
 																(e-lookup-local
 																	(p-assign (ident "b"))))
 															(args
 																(e-num (value "97"))))
-														(e-dispatch-call (method "is_lte") (constraint-fn-var 668)
+														(e-dispatch-call (method "is_lte") (constraint-fn-var 849)
 															(receiver
 																(e-lookup-local
 																	(p-assign (ident "b"))))
@@ -942,13 +942,13 @@ is_named_color = |str| {
 										(e-if
 											(if-branches
 												(if-branch
-													(e-dispatch-call (method "is_gte") (constraint-fn-var 677)
+													(e-dispatch-call (method "is_gte") (constraint-fn-var 858)
 														(receiver
 															(e-lookup-local
 																(p-assign (ident "b"))))
 														(args
 															(e-num (value "65"))))
-													(e-dispatch-call (method "is_lte") (constraint-fn-var 678)
+													(e-dispatch-call (method "is_lte") (constraint-fn-var 859)
 														(receiver
 															(e-lookup-local
 																(p-assign (ident "b"))))
@@ -1055,7 +1055,7 @@ is_named_color = |str| {
 																		(p-assign (ident "#interp_0"))
 																		(e-lookup-local
 																			(p-assign (ident "str"))))
-																	(e-interpolation (constraint-fn-var 750) (dispatcher-var 174)
+																	(e-interpolation (constraint-fn-var 931) (dispatcher-var 174)
 																		(first
 																			(e-literal (string "Expected Hex to be in the range 0-9, a-f, A-F, got ")))
 																		(parts
@@ -1076,7 +1076,7 @@ is_named_color = |str| {
 															(p-assign (ident "#interp_1"))
 															(e-lookup-local
 																(p-assign (ident "str"))))
-														(e-interpolation (constraint-fn-var 778) (dispatcher-var 190)
+														(e-interpolation (constraint-fn-var 959) (dispatcher-var 190)
 															(first
 																(e-literal (string "Expected Hex must start with # and be 7 characters long, got ")))
 															(parts
@@ -1177,7 +1177,7 @@ is_named_color = |str| {
 											(p-assign (ident "#interp_9"))
 											(e-lookup-local
 												(p-assign (ident "str"))))
-										(e-interpolation (constraint-fn-var 864) (dispatcher-var 354)
+										(e-interpolation (constraint-fn-var 1045) (dispatcher-var 535)
 											(first
 												(e-literal (string "Unknown color ")))
 											(parts
@@ -1200,7 +1200,7 @@ is_named_color = |str| {
 			(e-block
 				(s-let
 					(p-assign (ident "colors"))
-					(e-call (constraint-fn-var 891)
+					(e-call (constraint-fn-var 1072)
 						(e-lookup-external
 							(builtin))
 						(e-list
@@ -1211,7 +1211,7 @@ is_named_color = |str| {
 									(e-literal (string "AntiqueWhite")))
 								(e-string
 									(e-literal (string "Aqua")))))))
-				(e-dispatch-call (method "contains") (constraint-fn-var 892)
+				(e-dispatch-call (method "contains") (constraint-fn-var 1073)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "colors"))))
@@ -1235,50 +1235,258 @@ is_named_color = |str| {
 			(ty-tag-name (name "Hex")
 				(ty-lookup (name "Str") (builtin)))))
 	(s-expect
-		(e-method-eq (negated "false")
-			(lhs
-				(e-runtime-error (tag "erroneous_value_expr")
-					(e-call (constraint-fn-var 917)
-						(e-lookup-local
-							(p-assign (ident "rgb")))
-						(e-num (value "124"))
-						(e-num (value "56"))
-						(e-num (value "245")))))
-			(rhs
-				(e-string
-					(e-literal (string "rgb(124, 56, 245)"))))))
-	(s-expect
-		(e-method-eq (negated "false")
-			(lhs
-				(e-runtime-error (tag "erroneous_value_expr")
-					(e-call (constraint-fn-var 924)
-						(e-lookup-local
-							(p-assign (ident "rgba")))
-						(e-num (value "124"))
-						(e-num (value "56"))
-						(e-num (value "245"))
-						(e-num (value "255")))))
-			(rhs
-				(e-string
-					(e-literal (string "rgba(124, 56, 245, 1.0)"))))))
-	(s-expect
-		(e-method-eq (negated "false")
-			(lhs
-				(e-dispatch-call (method "map_ok") (constraint-fn-var 934)
-					(receiver
-						(e-call (constraint-fn-var 933)
+		(e-block
+			(s-var
+				(p-var-assign (ident "#expect_slot_0"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(s-var
+				(p-var-assign (ident "#expect_slot_1"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(s-var
+				(p-var-assign (ident "#expect_slot_2"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(e-if
+				(if-branches
+					(if-branch
+						(e-block
+							(s-let
+								(p-assign (ident "#expect_value_2"))
+								(e-method-eq (negated "false")
+									(lhs
+										(e-runtime-error (tag "erroneous_value_expr")))
+									(rhs
+										(e-string
+											(e-literal (string "rgb(124, 56, 245)"))))))
+							(s-reassign
+								(p-var-assign (ident "#expect_slot_2"))
+								(e-nominal-external
+									(builtin)
+									(e-tag (name "Ok")
+										(args
+											(e-lookup-local
+												(p-assign (ident "#expect_value_2")))))))
 							(e-lookup-local
-								(p-assign (ident "hex")))
-							(e-string
-								(e-literal (string "#ff00ff")))))
-					(args
-						(e-lookup-local
-							(p-assign (ident "to_str"))))))
-			(rhs
-				(e-tag (name "Ok")
-					(args
-						(e-string
-							(e-literal (string "#ff00ff")))))))))
+								(p-assign (ident "#expect_value_2"))))
+						(e-nominal-external
+							(builtin)
+							(e-tag (name "True")))))
+				(if-else
+					(e-expect-err (snippet "expect rgb(124, 56, 245).to_str() == "rgb(124, 56, 245)"")
+						(e-list
+							(elems
+								(e-call (constraint-fn-var 1131)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
+									(e-lookup-local
+										(p-var-assign (ident "#expect_slot_0"))))
+								(e-call (constraint-fn-var 1134)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
+									(e-lookup-local
+										(p-var-assign (ident "#expect_slot_1"))))
+								(e-call (constraint-fn-var 1138)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
+									(e-lookup-local
+										(p-var-assign (ident "#expect_slot_2")))))))))))
+	(s-expect
+		(e-block
+			(s-var
+				(p-var-assign (ident "#expect_slot_3"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(s-var
+				(p-var-assign (ident "#expect_slot_4"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(s-var
+				(p-var-assign (ident "#expect_slot_5"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(e-if
+				(if-branches
+					(if-branch
+						(e-block
+							(s-let
+								(p-assign (ident "#expect_value_2"))
+								(e-method-eq (negated "false")
+									(lhs
+										(e-runtime-error (tag "erroneous_value_expr")))
+									(rhs
+										(e-string
+											(e-literal (string "rgba(124, 56, 245, 1.0)"))))))
+							(s-reassign
+								(p-var-assign (ident "#expect_slot_5"))
+								(e-nominal-external
+									(builtin)
+									(e-tag (name "Ok")
+										(args
+											(e-lookup-local
+												(p-assign (ident "#expect_value_2")))))))
+							(e-lookup-local
+								(p-assign (ident "#expect_value_2"))))
+						(e-nominal-external
+							(builtin)
+							(e-tag (name "True")))))
+				(if-else
+					(e-expect-err (snippet "expect rgba(124, 56, 245, 255).to_str() == "rgba(124, 56, 245, 1.0)"")
+						(e-list
+							(elems
+								(e-call (constraint-fn-var 1171)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
+									(e-lookup-local
+										(p-var-assign (ident "#expect_slot_3"))))
+								(e-call (constraint-fn-var 1174)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
+									(e-lookup-local
+										(p-var-assign (ident "#expect_slot_4"))))
+								(e-call (constraint-fn-var 1178)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
+									(e-lookup-local
+										(p-var-assign (ident "#expect_slot_5")))))))))))
+	(s-expect
+		(e-block
+			(s-var
+				(p-var-assign (ident "#expect_slot_6"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(s-var
+				(p-var-assign (ident "#expect_slot_7"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(s-var
+				(p-var-assign (ident "#expect_slot_8"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(s-var
+				(p-var-assign (ident "#expect_slot_9"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(e-if
+				(if-branches
+					(if-branch
+						(e-block
+							(s-let
+								(p-assign (ident "#expect_value_3"))
+								(e-method-eq (negated "false")
+									(lhs
+										(e-block
+											(s-let
+												(p-assign (ident "#expect_value_2"))
+												(e-dispatch-call (method "map_ok") (constraint-fn-var 1196)
+													(receiver
+														(e-block
+															(s-let
+																(p-assign (ident "#expect_value_0"))
+																(e-call (constraint-fn-var 1191)
+																	(e-lookup-local
+																		(p-assign (ident "hex")))
+																	(e-string
+																		(e-literal (string "#ff00ff")))))
+															(s-reassign
+																(p-var-assign (ident "#expect_slot_6"))
+																(e-nominal-external
+																	(builtin)
+																	(e-tag (name "Ok")
+																		(args
+																			(e-lookup-local
+																				(p-assign (ident "#expect_value_0")))))))
+															(e-lookup-local
+																(p-assign (ident "#expect_value_0")))))
+													(args
+														(e-block
+															(s-let
+																(p-assign (ident "#expect_value_1"))
+																(e-lookup-local
+																	(p-assign (ident "to_str"))))
+															(s-reassign
+																(p-var-assign (ident "#expect_slot_7"))
+																(e-nominal-external
+																	(builtin)
+																	(e-tag (name "Ok")
+																		(args
+																			(e-lookup-local
+																				(p-assign (ident "#expect_value_1")))))))
+															(e-lookup-local
+																(p-assign (ident "#expect_value_1")))))))
+											(s-reassign
+												(p-var-assign (ident "#expect_slot_8"))
+												(e-nominal-external
+													(builtin)
+													(e-tag (name "Ok")
+														(args
+															(e-lookup-local
+																(p-assign (ident "#expect_value_2")))))))
+											(e-lookup-local
+												(p-assign (ident "#expect_value_2")))))
+									(rhs
+										(e-tag (name "Ok")
+											(args
+												(e-string
+													(e-literal (string "#ff00ff"))))))))
+							(s-reassign
+								(p-var-assign (ident "#expect_slot_9"))
+								(e-nominal-external
+									(builtin)
+									(e-tag (name "Ok")
+										(args
+											(e-lookup-local
+												(p-assign (ident "#expect_value_3")))))))
+							(e-lookup-local
+								(p-assign (ident "#expect_value_3"))))
+						(e-nominal-external
+							(builtin)
+							(e-tag (name "True")))))
+				(if-else
+					(e-expect-err (snippet "expect hex("#ff00ff").map_ok(to_str) == Ok("#ff00ff")")
+						(e-list
+							(elems
+								(e-call (constraint-fn-var 1249)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
+									(e-lookup-local
+										(p-var-assign (ident "#expect_slot_6"))))
+								(e-call (constraint-fn-var 1252)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
+									(e-lookup-local
+										(p-var-assign (ident "#expect_slot_7"))))
+								(e-call (constraint-fn-var 1255)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
+									(e-lookup-local
+										(p-var-assign (ident "#expect_slot_8"))))
+								(e-call (constraint-fn-var 1259)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
+									(e-lookup-local
+										(p-var-assign (ident "#expect_slot_9"))))))))))))
 ~~~
 # TYPES
 ~~~clojure

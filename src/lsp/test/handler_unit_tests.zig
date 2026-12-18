@@ -204,6 +204,36 @@ test "formatting handler formats simple expression with test syntax driver" {
     }
 }
 
+test "formatting handler ends its edit at the last line's UTF-16 length" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file_uri = try tempFileUri(allocator, &tmp, "format_utf16.roc");
+    defer allocator.free(file_uri);
+
+    const format_body = try std.fmt.allocPrint(allocator,
+        \\{{"jsonrpc":"2.0","id":2,"method":"textDocument/formatting","params":{{"textDocument":{{"uri":"{s}"}},"options":{{"tabSize":4,"insertSpaces":true}}}}}}
+    , .{file_uri});
+    defer allocator.free(format_body);
+    // The last line, `y="é"`, has no line break after it. It is six bytes but
+    // five UTF-16 code units, and LSP columns count UTF-16 code units.
+    const input = try requestInput(allocator, file_uri, "x=1\\r\\ny=\\\"\u{e9}\\\"", format_body);
+    defer allocator.free(input);
+
+    var writer_buffer: [16384]u8 = undefined;
+    const run = try runUnitServer(allocator, input, &writer_buffer);
+    defer freeRun(allocator, run);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, try responseWithId(allocator, run.responses, 2), .{});
+    defer parsed.deinit();
+    const result = parsed.value.object.get("result") orelse return error.MissingResult;
+    try std.testing.expect(result == .array);
+    try std.testing.expectEqual(@as(usize, 1), result.array.items.len);
+    const end = result.array.items[0].object.get("range").?.object.get("end").?.object;
+    try std.testing.expectEqual(@as(i64, 1), end.get("line").?.integer);
+    try std.testing.expectEqual(@as(i64, 5), end.get("character").?.integer);
+}
+
 test "document symbol handler returns empty with test syntax driver" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

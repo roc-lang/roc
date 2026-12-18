@@ -20,6 +20,7 @@ pub const Exhaustiveness = struct {
     region: base.Region,
     type_display: serde.Span,
     missing_patterns: serde.Span,
+    unlisted_missing: problem.UnlistedMissingPatterns,
     empirical: bool,
     reported: bool,
 };
@@ -43,12 +44,12 @@ pub const Templates = struct {
         }
         for (result.exhaustiveness.items(), store.pending_static_exhaustiveness.items) |*out, input| {
             std.debug.assert(input.problem == .non_exhaustive_match or input.problem == .non_exhaustive_destructure);
-            const fields: struct { type_display: problem.ExtraStringIdx, missing: problem.MissingPatternsRange, empirical: bool } = if (input.problem == .non_exhaustive_match) blk: {
+            const fields: struct { type_display: problem.ExtraStringIdx, missing: problem.MissingPatternsRange, unlisted: problem.UnlistedMissingPatterns, empirical: bool } = if (input.problem == .non_exhaustive_match) blk: {
                 const value = input.problem.non_exhaustive_match;
-                break :blk .{ .type_display = value.condition_type, .missing = value.missing_patterns, .empirical = value.empirical };
+                break :blk .{ .type_display = value.condition_type, .missing = value.missing_patterns, .unlisted = value.unlisted_missing, .empirical = value.empirical };
             } else blk: {
                 const value = input.problem.non_exhaustive_destructure;
-                break :blk .{ .type_display = value.value_type, .missing = value.missing_patterns, .empirical = value.empirical };
+                break :blk .{ .type_display = value.value_type, .missing = value.missing_patterns, .unlisted = value.unlisted_missing, .empirical = value.empirical };
             };
             out.* = .{
                 .kind = input.kind,
@@ -58,6 +59,7 @@ pub const Templates = struct {
                 .region = input.region,
                 .type_display = .{ .start = @intCast(fields.type_display.start), .len = @intCast(fields.type_display.count) },
                 .missing_patterns = .{ .start = @intCast(fields.missing.start), .len = @intCast(fields.missing.count) },
+                .unlisted_missing = fields.unlisted,
                 .empirical = fields.empirical,
                 .reported = input.reported,
             };
@@ -107,12 +109,14 @@ pub const Templates = struct {
                         .match_expr = expr,
                         .condition_type = .{ .start = input.type_display.start, .count = input.type_display.len },
                         .missing_patterns = .{ .start = input.missing_patterns.start, .count = input.missing_patterns.len },
+                        .unlisted_missing = input.unlisted_missing,
                         .empirical = input.empirical,
                     } },
                     .destructure_pattern => |pattern| .{ .non_exhaustive_destructure = .{
                         .pattern = pattern,
                         .value_type = .{ .start = input.type_display.start, .count = input.type_display.len },
                         .missing_patterns = .{ .start = input.missing_patterns.start, .count = input.missing_patterns.len },
+                        .unlisted_missing = input.unlisted_missing,
                         .empirical = input.empirical,
                     } },
                 },
@@ -152,6 +156,7 @@ test "evaluation diagnostics retain exact checked text across serialization" {
             .match_expr = @fromBackingInt(@intCast(3)),
             .condition_type = type_text,
             .missing_patterns = .{ .start = 0, .count = 1 },
+            .unlisted_missing = .{ .counted = 3 },
         } });
         source.pending_static_exhaustiveness.items[0].site = @fromBackingInt(@intCast(2));
         break :blk try Templates.fromStore(allocator, &source);
@@ -183,4 +188,5 @@ test "evaluation diagnostics retain exact checked text across serialization" {
     try std.testing.expect(diagnostic.empirical);
     try std.testing.expectEqualStrings("[Left(Str), Right(U64)]", evaluation.getExtraString(diagnostic.condition_type));
     try std.testing.expectEqualStrings("Right(_)", evaluation.getExtraString(evaluation.getMissingPatterns(diagnostic.missing_patterns)[0]));
+    try std.testing.expectEqual(problem.UnlistedMissingPatterns{ .counted = 3 }, diagnostic.unlisted_missing);
 }
