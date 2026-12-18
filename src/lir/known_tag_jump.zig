@@ -919,7 +919,7 @@ fn addFlagLoop(
             // `($done, Bool.False)` and the body reads field 0, which is
             // `$done` on the default arm's path. The pass reads no layouts, so
             // the tuple's local takes any.
-            const alias = try local(&store, .bool);
+            const alias = try local(store, .bool);
             const read = try store.addCFStmt(.{ .assign_ref = .{
                 .target = exit_value,
                 .op = if (exit_reads == .branch_alias_done) .local(alias) else .field(alias, 0),
@@ -933,7 +933,7 @@ fn addFlagLoop(
                 } }, .test_fixture)
             else struct_first: {
                 // `Bool.False` as a tuple field.
-                const false_first = try local(&store, .bool);
+                const false_first = try local(store, .bool);
                 const build = try store.addCFStmt(.{ .assign_struct = .{
                     .target = alias,
                     .fields = try store.addLocalSpan(&.{ false_first, done }),
@@ -953,7 +953,7 @@ fn addFlagLoop(
                 } }, .test_fixture)
             else struct_default: {
                 // `Bool.False` as a tuple field.
-                const false_default = try local(&store, .bool);
+                const false_default = try local(store, .bool);
                 const build = try store.addCFStmt(.{ .assign_struct = .{
                     .target = alias,
                     .fields = try store.addLocalSpan(&.{ done, false_default }),
