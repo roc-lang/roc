@@ -1,0 +1,84 @@
+# Running Log of Compiler Issues Found by Builtin Oracles
+
+> **Temporary.** Track every compiler/runtime bug uncovered by the builtin oracles here as each fix lands. When all tasks in `TODO.md` are complete, turn every unfiled entry below into a clean GitHub issue on `roc-lang/roc`—explicitly stating the discovery source (the builtin correctness oracle suite / PR #13883 and exact oracle target), root cause, minimal regression test, and proposed fix / commit SHAs, following the human-writing style guide at https://gist.github.com/lukewilliamboswell/d233264c1285f907d3442e5a923a9888—then delete this file before merging PR #13883.
+
+## Entry Format (add on every compiler-fix integration)
+
+```markdown
+### <Task ID>: <Short title>
+- **Status:** Integrated on `builtin-oracles` / Needs GH issue | Filed: `#NNNN` | Upstreamed: PR `#NNNN`
+- **Discovery source:** Builtin correctness oracle suite (PR #13883), target(s): `<target names>` (or `<how discovered>`)
+- **Root cause:** <stage, invariant/bug, why it happened>
+- **Regression test(s):** `<commit SHA>` (`<file path & test name>`, verified fails pre-fix, passes post-fix)
+- **Fix commit(s):** `<commit SHA(s)>` (`<brief summary + design.md updates>`)
+- **Notes / Decisions:** <any contract or design notes>
+```
+
+---
+
+## Already Upstreamed (no new GH issue needed)
+
+### T-maptry: One call lending and handing over the same value
+- **Status:** Upstreamed in `roc-lang/roc` PR #13914 (`a7c7058a0f`, fixes #13447); oracle trace-rule cap fixed in `b5b8154da4`.
+- **Discovery source:** Builtin correctness oracle suite (PR #13883), `listHoTry` (`map_try!`)
+- **Root cause:** `callArgOwnership` moved a value's only owned unit into an owned call parameter even when another position of the same call lent the same ownership place as borrowed.
+
+---
+
+## Integrated on `builtin-oracles` (Ready for GH Issue Filing)
+
+### T-capture-entry: ARC unread parameter field deaths and TCE pass-through loop double-free
+- **Status:** Integrated on `builtin-oracles` (needs GH issue)
+- **Discovery source:** Builtin correctness oracle suite (PR #13883), `listMutBuild` + integrated ARC field-death coverage
+- **Root cause:**
+  1. Unread fields of owned parameter containers were held until the record's last read instead of released where their bodies begin (`0a3e3c703a`), and field-death / whole-move residuals lacked a committed-container assertion (`591ebcf6b4`).
+  2. For a self-tail-recursive loop (`trmc.zig` `installJoin`) passing a procedure's own owned record parameter straight through as a join param, `arc_dismantle.zig` checked `candidate.join_starts.items.len != 0` (false for bare entering jumps) instead of `solution.isJoinParam(local)`, releasing the unread field at the proc entry AND dismantling it a second time on exit (`90c5c1fadd`).
+- **Regression test(s):** `0e7322b130` (field-death points on loops/joins/shared tails/views/moves), `90c5c1fadd` (TCE pass-through record parameter LIR unit test + `--opt=dev` echo test)
+- **Fix commit(s):** `591ebcf6b4`, `0a3e3c703a`, `0e7322b130`, `90c5c1fadd`
+
+### T-segv: Boxy lambda-scope template records missing for unlowered lambda owners
+- **Status:** Integrated on `builtin-oracles` (needs GH issue)
+- **Discovery source:** Builtin correctness oracle suite (PR #13883), `intRange` (`--opt=dev` / `--opt=interpreter`) and `reexported_closure_constant` (`roc check` segfault)
+- **Root cause:** A unit that never lowered a lambda owner (such as a re-exported constant's entry wrapper) emitted no export record for its template worker, causing `roc check` to segfault and `--opt=dev`/`--opt=interpreter` to hit `"a link's encoding names a template worker its module's object exports no record of"`.
+- **Regression test(s):** `418189a883`, `878f5c6e01`, `59d9c50911` (`test/fx/reexported_closure_constant` + compile-module scope-template unit tests)
+- **Fix commit(s):** `418189a883` (procedure-less `boxy_scope_templates` export records, cache format 30→31), `878f5c6e01` (`min_export_record_size = 102`), `3a5ebac1b0` (shared `ExportInterfaces.putUnit`), `8a8b2507ac` (source scope-template records from `StoredFn` encoder), `59d9c50911`
+
+### T-errstop (part 1): Boxy codec family phantom `_shape` argument included in variables
+- **Status:** Integrated on `builtin-oracles` (needs GH issue)
+- **Discovery source:** Builtin correctness oracle suite (PR #13883), codec family / `Encoding.FieldName.FieldNames`
+- **Root cause:** Generated codec family variable collection and Boxy type conversion visited the phantom `_shape` type parameter of `Encoding.FieldName.FieldNames` and `Encoding.FieldName`, even though Boxy drops `_shape`.
+- **Regression test(s):** Included in `77d127dedc`, `abf6f9c56b`
+- **Fix commit(s):** `77d127dedc`, `abf6f9c56b` (shared `boxy.types.nominalHoldsArguments` across type conversion and codec envs + `design.md`)
+
+### T-errstop (part 2): Erroneous anonymous-recursion cycles reached lowering and crashed or hung
+- **Status:** Integrated on `builtin-oracles` (needs GH issue)
+- **Discovery source:** Builtin correctness oracle suite (PR #13883), `roc test` / `roc run` / `roc build` past anonymous-recursion type errors
+- **Root cause:** Settled infinite-type checking marked a cycle variable `.err` without retiring expressions reaching it when no binding root's type reached the cycle (e.g. `List.map([Nil], |x| if x == Cons(x) 1 else 0)`), so Boxy/Monotype lowered erroneous checked types and crashed/hung. A linear reverse-edge reachability pass (`RejectedCycleReach`) tracking `own_reaching` separately from call/dispatch reaching retires only expressions that truly evaluate the cycle without poisoning sound bindings or untaken branches/lambdas.
+- **Regression test(s):** `12480f40fe` (`test/cli/AnonymousRecursionCallBoundByName.roc`, `...CallNeverRun.roc`, `...InMatchScrutinee.roc`, `test/echo/anonymous_recursion_call_bound_by_name.roc` + `parallel_cli_runner.zig` entries)
+- **Fix commit(s):** `d8fc8447fb`, `ea3fe5ecad`, `12480f40fe`
+
+### T-unique: `List.keep_if` double-free over unique seamless slice & `owned_query_gate` soundness
+- **Status:** Integrated on `builtin-oracles` (reviewed, needs GH issue)
+- **Discovery source:** Builtin correctness oracle suite (PR #13883), `listMut*` / unique seamless slice under `--opt=speed`
+- **Root cause:** ARC check-free `list_owned_unique` proofs (and loop versioning carried flags) cover unique seamless slices and unallocated lists, whereas `list_set_len_unsafe` assumes ownership of the whole allocation. `List.keep_if`'s in-place arm cut a unique seamless slice of heap strings with `list_set_len_unsafe`, freeing rejected/moved strings twice.
+- **Regression test(s):** `d178147ab6` (`test/echo/keep_if_over_unique_seamless_slice.roc` + ARC/loop promotion unit tests), `2244e6fe1c` (pointer/list move gate unit tests), `8689076275` (SCC gate tests), `4cc565c6b7` (`src/lir/arc.zig`, `src/lir/loop_append_promote.zig`, `src/eval/test/lir_inline_test.zig`), `12fd9983b8` (`test/echo/unique_seamless_slice_in_place_ops.roc`, `src/eval/test/eval_regression_repros.zig`)
+- **Fix commit(s):** `d178147ab6` (`LowLevel.listOwnershipAssumption()` + `src/lir/owned_query_gate.zig` + slice-safe `List.keep_if`), `2244e6fe1c` (complete may-hold relation for pointer/list moves), `8689076275` (call-graph SCC summary & once-per-proc `ProcGate`), `59d228ccfa` (docs), `4cc565c6b7` (`Uniqueness.checkCondition` view-chain seeding + `owned_query_gate` invariant hardening + `loop_append_promote` `proc_gate` invalidation), `3018f2f204` (interpreter check-free `list_owned_unique` parity), `12fd9983b8` (`allocation_test_lower_options` + seamless-slice tests)
+
+### Smaller `builtin-oracles` compiler/doc commits to verify against `origin/main` before filing
+- `0530adfaa4`: Exempt only maybe-initialized join parameters from read-based release
+- `585c1e3fea`: Treat checked float arithmetic as a compiler invariant in every backend
+- `f4989b42d4`: State exactly what a loop promotion owned flag of one guarantees
+- `428f3c7847`, `9021a2814c`, `0627d3838c`: Builtin doc clarifications (`_try` truncation, `List.clear`, signed `mod_by`)
+
+---
+
+## Pending Tasks (append entry here as each Wave 1–2 fix lands)
+
+- [ ] **T-polyconst**: Closed codec types (`FieldNames`, `FieldName`, `ParseTagUnionSpec`) runtime representation
+- [ ] **T-dispatch**: Lambda parameter pinning body-required `where` contract
+- [ ] **T-simdstore**: ARC certifier `LocalSummary` missing `variant_discriminants` at join bodies
+- [ ] **T-delayed**: `lambda_solve`: delayed image expanded after generalized group finished
+- [ ] **T-rowjoin**: `solved_lir_lower`: row join value and destination representation mismatch
+- [ ] **T-intrange-boxy**: `.boxy` `Iter` steps allocating per item (`U8.to` / `Iter.next` reuse)
+- [ ] **T-codec (Task 1)**: Monotype codec contracts addressed by checked cursor instead of sealed type
+- [ ] **T-codec (Task 2 / Bug D)**: Generic `Dict(k, Str)` parsing under `--specialize=no` (`.structural` vs `.constraint` evidence)
