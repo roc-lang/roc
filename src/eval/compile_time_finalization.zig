@@ -5278,7 +5278,7 @@ fn evalInterpreterProgramRoots(
                 };
                 defer interpreter.dropValue(eval_result.value, root.ret_layout);
                 const stored = try storeRootValue(&writer, root, compile_time_root, eval_result.value);
-                if (options.publish_shared_slots) try program.publishRoot(lowered, root.owner, .{ .checked = root_id }, root.shape(), eval_result.value);
+                if (options.publish_shared_slots) try program.publishRoot(lowered, root.owner, .{ .checked = root_id }, root.shape(), eval_result.value, storedAtRootLayout(module, root, &lowered.lir_result, stored));
                 succeeded = true;
                 break :blk stored;
             }
@@ -5289,7 +5289,7 @@ fn evalInterpreterProgramRoots(
                 .value => |value| {
                     defer interpreter.dropValue(value.value, root.ret_layout);
                     const stored = try storeRootValue(&writer, root, compile_time_root, value.value);
-                    if (options.publish_shared_slots) try program.publishRoot(lowered, root.owner, .{ .checked = root_id }, root.shape(), value.value);
+                    if (options.publish_shared_slots) try program.publishRoot(lowered, root.owner, .{ .checked = root_id }, root.shape(), value.value, storedAtRootLayout(module, root, &lowered.lir_result, stored));
                     succeeded = true;
                     break :blk stored;
                 },
@@ -5743,7 +5743,7 @@ fn evalInterpreterLiteralRoot(
             };
         };
         defer interpreter.dropValue(result.value, plan.ret_layout);
-        if (options.publish_shared_slots) try program.publishRoot(lowered, plan.site.owner, producer, plan.shape(), result.value);
+        if (options.publish_shared_slots) try program.publishRoot(lowered, plan.site.owner, producer, plan.shape(), result.value, null);
         break :evaluated null;
     };
     // A failure that read a member of its group not yet evaluated
@@ -5813,7 +5813,7 @@ fn evalDevLiteralRoot(
         .crashed => {},
     };
     const failed = failure orelse {
-        if (options.publish_shared_slots) try native.publishRoot(lowered, plan.site.owner, producer, plan.shape(), .{ .ptr = ret_buf.ptr });
+        if (options.publish_shared_slots) try native.publishRoot(lowered, plan.site.owner, producer, plan.shape(), .{ .ptr = ret_buf.ptr }, null);
         if (options.publish_shared_slots) try native.publishFailure(lowered, plan.site.owner, producer, null);
         return true;
     };
@@ -6380,8 +6380,8 @@ const InterpreterProgram = struct {
         self.interpreter.setStaticData(slots.addresses);
     }
 
-    fn publishRoot(self: *InterpreterProgram, lowered: *lir.CheckedPipeline.LoweredProgram, module: lir.LIR.LoweringModuleId, producer: lir.LIR.ComptimeProducer, shape: LirProgram.RootShape, value: @import("value.zig").Value) FinalizeError!void {
-        try self.slotEnvironment().publishRoot(lowered, module, producer, shape, value, .{ .context = self, .resolve = resolveCallable }, .{ .resolve = resolveFunction });
+    fn publishRoot(self: *InterpreterProgram, lowered: *lir.CheckedPipeline.LoweredProgram, module: lir.LIR.LoweringModuleId, producer: lir.LIR.ComptimeProducer, shape: LirProgram.RootShape, value: @import("value.zig").Value, stored: ?check.ConstStore.ConstImageView) FinalizeError!void {
+        try self.slotEnvironment().publishRoot(lowered, module, producer, shape, value, stored, .{ .context = self, .resolve = resolveCallable }, .{ .resolve = resolveFunction });
         try self.slotEnvironment().publishFailure(lowered, module, producer, null, .{ .resolve = resolveFunction });
         self.refreshCallableMetadata();
     }
@@ -6626,6 +6626,9 @@ const StaticSlotEnvironment = struct {
         producer: lir.LIR.ComptimeProducer,
         plan: LirProgram.RootShape,
         value: @import("value.zig").Value,
+        /// The image the value was stored as, when it is at the root's
+        /// layout (`storedAtRootLayout`).
+        stored: ?check.ConstStore.ConstImageView,
         callables: NativeRootExport.CallableResolver,
         functions: backend.StaticDataImageFunctionResolver,
     ) FinalizeError!void {
@@ -6641,15 +6644,24 @@ const StaticSlotEnvironment = struct {
             // pointer slot, while the root's own procedure returns the union
             // unboxed. Both describe the same value, and the freezer emits the
             // payload as its own node with a relocation into the slot.
+            //
+            // A value stored as an image at the root's layout is the image's
+            // block, which a slot of that layout reads as it is.
             const destination_layout = entry.layout_idx;
             const exports = if (root.role.value.plan == plan.plan)
-                try NativeRootExport.freezeRootIntoSlot(self.allocator, &lowered.lir_result, slot, plan, value, callables, destination_layout)
+                if (stored != null and destination_layout == plan.ret_layout)
+                    try NativeRootExport.slotFromImage(self.allocator, &lowered.lir_result, slot, destination_layout, stored.?)
+                else
+                    try NativeRootExport.freezeRootIntoSlot(self.allocator, &lowered.lir_result, slot, plan, value, callables, destination_layout)
             else converted: {
                 // This slot's checked use requires a different representation.
                 // Convert the completed data by its explicit pair of plans;
                 // no Roc instructions rerun its construction at the read.
                 if (entry.representation_of == null) finalizationInvariant("a root's alternate representation has no canonical source");
-                const source = try NativeRootExport.freezeRootIntoSlot(self.allocator, &lowered.lir_result, slot, plan, value, callables, plan.ret_layout);
+                const source = if (stored) |image|
+                    try NativeRootExport.slotFromImage(self.allocator, &lowered.lir_result, slot, plan.ret_layout, image)
+                else
+                    try NativeRootExport.freezeRootIntoSlot(self.allocator, &lowered.lir_result, slot, plan, value, callables, plan.ret_layout);
                 defer static_data_exports.deinitStaticData(self.allocator, source);
                 var source_entry = entry;
                 source_entry.layout_idx = plan.ret_layout;
@@ -7099,8 +7111,8 @@ const DevProgram = struct {
         return base_address + (self.codegen.compiledProcSymbol(proc) orelse return null).code_start;
     }
 
-    fn publishRoot(self: *DevProgram, lowered: *lir.CheckedPipeline.LoweredProgram, module: lir.LIR.LoweringModuleId, producer: lir.LIR.ComptimeProducer, shape: LirProgram.RootShape, value: @import("value.zig").Value) FinalizeError!void {
-        try self.slots.publishRoot(lowered, module, producer, shape, value, .{ .context = self, .resolve = resolveCallable }, .{ .context = self, .resolve = resolveFrozenFunction });
+    fn publishRoot(self: *DevProgram, lowered: *lir.CheckedPipeline.LoweredProgram, module: lir.LIR.LoweringModuleId, producer: lir.LIR.ComptimeProducer, shape: LirProgram.RootShape, value: @import("value.zig").Value, stored: ?check.ConstStore.ConstImageView) FinalizeError!void {
+        try self.slots.publishRoot(lowered, module, producer, shape, value, stored, .{ .context = self, .resolve = resolveCallable }, .{ .context = self, .resolve = resolveFrozenFunction });
     }
     fn publishFailure(self: *DevProgram, lowered: *const lir.CheckedPipeline.LoweredProgram, module: lir.LIR.LoweringModuleId, producer: lir.LIR.ComptimeProducer, failure: ?SlotFailure) FinalizeError!void {
         try self.slots.publishFailure(lowered, module, producer, failure, .{ .context = self, .resolve = resolveFrozenFunction });
@@ -7454,7 +7466,7 @@ fn evalDevProgramRoots(
         // A function value has no slot form: a reader of this root runs
         // again once its value is stored (`ModuleEvaluation.startFunctions`).
         const publishes = options.publish_shared_slots and (failure_message != null or (try writer.planFunctionStrategy(job.root.plan)) != .boxy);
-        if (publishes and failure_message == null) try native.publishRoot(lowered, job.root.owner, .{ .checked = job.root_id }, job.root.shape(), .{ .ptr = job.ret_buf.ptr });
+        if (publishes and failure_message == null) try native.publishRoot(lowered, job.root.owner, .{ .checked = job.root_id }, job.root.shape(), .{ .ptr = job.ret_buf.ptr }, storedAtRootLayout(module, job.root, &lowered.lir_result, payload));
         if (options.publish_shared_slots and failure_message != null) {
             const failed_at = native.failedAt(job.host.failure);
             try native.slots.publishFailureOrigin(job.root.owner, .{ .checked = job.root_id }, .{ .loc = failed_at.loc, .region = failed_at.region }, &lowered.lir_result);
@@ -8450,6 +8462,25 @@ fn storeRootValue(
     return writer.storeRoot(root, value);
 }
 
+/// The image `payload` stores root `root`'s value as, when the image is the
+/// value at the root's layout in `program`: a value that is data alone, stored
+/// at the shape it was evaluated at (`ConstRootPlan.stored`), by an
+/// evaluation at the 64-bit width images are written at.
+fn storedAtRootLayout(
+    module: *const checked.CheckedModuleArtifact,
+    root: LirProgram.ConstRootPlan,
+    program: *const LirProgram.Result,
+    payload: checked.CompileTimeRootPayload,
+) ?check.ConstStore.ConstImageView {
+    if (root.stored != null or program.layouts.targetUsize() != .u64) return null;
+    const node = switch (payload) {
+        .const_node => |node| node,
+        else => return null,
+    };
+    const image = module.const_store.imageOf(node) orelse return null;
+    return module.const_store.image(image);
+}
+
 /// Record a root's final payload and stored type and mark it done.
 fn completeRoot(
     module: *checked.CheckedModuleArtifact,
@@ -9194,7 +9225,7 @@ fn testInterpreterSlot(failure_message: ?[]const u8) (FinalizeError || Interpret
         try owner.publishRoot(&lowered, module_id, .{ .checked = root_id }, .{
             .ret_layout = .str,
             .plan = value_plan,
-        }, value.value);
+        }, value.value, null);
         owner.interpreter.dropValue(value.value, .str);
         const dependent = try owner.interpreter.eval(.{ .proc_id = consumer_proc, .ret_layout = .str });
         defer owner.interpreter.dropValue(dependent.value, .str);

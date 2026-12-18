@@ -16,6 +16,8 @@ const Value = @import("value.zig").Value;
 const frozen_graph = @import("frozen_graph.zig");
 const Allocator = std.mem.Allocator;
 const Program = lir.Program;
+const ConstImageView = @import("check").ConstStore.ConstImageView;
+const image_word_size = @import("check").ConstStore.image_word_size;
 const Error = Allocator.Error || error{RuntimeError};
 const word_size = @sizeOf(usize);
 
@@ -102,6 +104,70 @@ pub fn freezeRootIntoSlot(
         try builder.visit(job);
     }
     return try builder.graph.finish();
+}
+
+/// The exports of `slot`, of layout `slot_layout`, holding the root value
+/// stored as `image`, the image of the value at that layout: the root's
+/// bytes, whose pointer words are relocated into one node holding the
+/// image's block, each of whose pointer words is relocated to the node
+/// itself, as a read of a stored image is (design.md "Stored Images").
+/// The first export is the requested slot. Release the result with
+/// static_data.deinitStaticData.
+pub fn slotFromImage(
+    allocator: Allocator,
+    program: *const Program.Result,
+    slot: lir.LIR.StaticDataId,
+    slot_layout: layout.Idx,
+    image: ConstImageView,
+) Allocator.Error![]static_data.StaticDataExport {
+    if (program.layouts.targetUsize().size() != image_word_size) invariant("a slot read an image at a width other than the image's");
+    if (program.layouts.layoutSize(program.layouts.getLayout(slot_layout)) != image.root_size) invariant("a slot's layout differs in size from its image's root");
+    const root_pointers = std.sort.lowerBound(u32, image.pointers, image.root_size, orderOffset);
+    const exports = try allocator.alloc(static_data.StaticDataExport, 2);
+    errdefer allocator.free(exports);
+    const root_name = try Program.staticDataSymbolName(allocator, slot);
+    errdefer allocator.free(root_name);
+    const block_name = try Program.staticDataNodeSymbolName(allocator, @backingInt(slot), 1);
+    errdefer allocator.free(block_name);
+    const root_bytes = try allocator.dupe(u8, image.rootBytes());
+    errdefer allocator.free(root_bytes);
+    const block_bytes = try allocator.dupe(u8, image.bytes);
+    errdefer allocator.free(block_bytes);
+    const root_relocations = try allocator.alloc(static_data.StaticDataRelocation, root_pointers);
+    errdefer allocator.free(root_relocations);
+    const block_relocations = try allocator.alloc(static_data.StaticDataRelocation, image.pointers.len - root_pointers);
+    errdefer allocator.free(block_relocations);
+    const block_symbol: static_data.StaticDataSymbolId = @fromBackingInt(1);
+    for (image.pointers[0..root_pointers], root_relocations) |offset, *relocation| {
+        relocation.* = .{ .offset = offset, .target_symbol_name = block_name, .target = .{ .data_symbol = block_symbol }, .addend = @intCast(std.mem.readInt(u64, root_bytes[offset..][0..8], .little)) };
+        std.mem.writeInt(u64, root_bytes[offset..][0..8], 0, .little);
+    }
+    for (image.pointers[root_pointers..], block_relocations) |offset, *relocation| {
+        relocation.* = .{ .offset = offset, .target_symbol_name = block_name, .target = .{ .data_symbol = block_symbol }, .addend = @intCast(std.mem.readInt(u64, block_bytes[offset..][0..8], .little)) };
+        std.mem.writeInt(u64, block_bytes[offset..][0..8], 0, .little);
+    }
+    exports[0] = .{
+        .symbol_name = root_name,
+        .value_id = slot,
+        .bytes = root_bytes,
+        .alignment = @intCast(program.layouts.getLayout(slot_layout).alignment(program.layouts.targetUsize()).toByteUnits()),
+        .is_global = false,
+        .is_exported = false,
+        .relocations = root_relocations,
+    };
+    exports[1] = .{
+        .symbol_name = block_name,
+        .bytes = block_bytes,
+        .alignment = @max(image.alignment, image_word_size),
+        .is_global = false,
+        .is_exported = false,
+        .relocations = block_relocations,
+    };
+    return exports;
+}
+
+fn orderOffset(context: u32, item: u32) std.math.Order {
+    return std.math.order(context, item);
 }
 
 /// A frozen root as one block (`frozen_graph.ImageGraph`), the stored image
@@ -848,7 +914,9 @@ test "native root export owns list strings and preserves shared typed pointers" 
     const exports = try freezeRoot(allocator, &program, slot, testRoot(list_plan, list_layout), .{ .ptr = @ptrCast(&list_value) }, .{});
     defer static_data.deinitStaticData(allocator, exports);
     @memset(backing, 'x');
-    try std.testing.expectEqual(@as(usize, 3), exports.len);
+    // The root, and one block holding the list's items and the string's
+    // bytes.
+    try std.testing.expectEqual(@as(usize, 2), exports.len);
     try std.testing.expectEqual(slot, exports[0].value_id.?);
     try std.testing.expectEqual(@as(usize, 1), exports[0].relocations.len);
     const elements_relocation = exports[0].relocations[0];

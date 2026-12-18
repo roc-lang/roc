@@ -40,6 +40,13 @@ pub const Node = struct {
 /// A graph for the root of `slot` in `program`. `AllocationKey` identifies a
 /// source allocation together with the typed view it is frozen at, so a
 /// shared or recursive allocation is written once.
+///
+/// Every data allocation the root reaches lies in one block node behind its
+/// static header, so the graph has a node count independent of how many
+/// allocations the value holds, as a stored image does (design.md "Stored
+/// Images"). An erased callable's allocation is a node of its own: an
+/// in-process consumer reserves inline context after each callable node
+/// (`StaticDataImage.Options.callable_extra_bytes`).
 pub fn Graph(comptime AllocationKey: type) type {
     return struct {
         const Self = @This();
@@ -53,6 +60,11 @@ pub fn Graph(comptime AllocationKey: type) type {
         slot: lir.LIR.StaticDataId,
         nodes: std.ArrayList(Node) = .empty,
         allocations: std.AutoHashMapUnmanaged(AllocationKey, Destination) = .empty,
+        /// The node holding every data allocation, once one is reserved;
+        /// its bytes are `block` until `finish`.
+        block_symbol: ?SymbolId = null,
+        /// The bytes of the block node, owned by `output`.
+        block: std.ArrayList(u8) = .empty,
         finished: bool = false,
 
         /// Free the node names and bytes `finish` did not hand out.
@@ -62,6 +74,7 @@ pub fn Graph(comptime AllocationKey: type) type {
                 self.output.free(built.name);
                 self.output.free(built.bytes);
             }
+            self.block.deinit(self.output);
         }
 
         /// The target pointer width in bytes.
@@ -108,9 +121,11 @@ pub fn Graph(comptime AllocationKey: type) type {
             return &self.nodes.items[@backingInt(dest.symbol)];
         }
 
-        /// The `count` bytes at `dest`.
+        /// The `count` bytes at `dest`, valid until the next allocation is
+        /// reserved.
         pub fn bytes(self: *Self, dest: Destination, count: usize) []u8 {
-            return self.node(dest).bytes[dest.offset..][0..count];
+            const node_bytes = if (self.block_symbol != null and dest.symbol == self.block_symbol.?) self.block.items else self.node(dest).bytes;
+            return node_bytes[dest.offset..][0..count];
         }
 
         /// Write one target-width little-endian word at `dest`. A value the
@@ -139,21 +154,52 @@ pub fn Graph(comptime AllocationKey: type) type {
         /// The payload position of the allocation `key` names, reserving a
         /// fresh node behind its header the first time it is seen.
         pub fn reserveAllocation(self: *Self, key: AllocationKey, byte_count: usize, alignment_: u32, contains_refcounted: bool, element_count: ?usize) Allocator.Error!struct { dest: Destination, fresh: bool } {
-            if (self.allocations.get(key)) |existing| return .{ .dest = existing, .fresh = false };
+            const entry = try self.allocations.getOrPut(self.allocator, key);
+            if (entry.found_existing) return .{ .dest = entry.value_ptr.*, .fresh = false };
+            errdefer _ = self.allocations.remove(key);
             const header_size: usize = (if (contains_refcounted) @as(usize, 2) else 1) * self.word();
             const payload_offset = std.mem.alignForward(usize, header_size, alignment_);
-            const symbol = try self.addChildNode(std.math.add(usize, payload_offset, byte_count) catch return error.OutOfMemory, @intCast(@max(alignment_, self.word())));
-            const dest = Destination{ .symbol = symbol, .offset = payload_offset };
+            const allocation_size = std.math.add(usize, payload_offset, byte_count) catch return error.OutOfMemory;
+            const allocation_alignment: u32 = @intCast(@max(alignment_, self.word()));
+            const start: Destination = if (key.kind == .erased)
+                .{ .symbol = try self.addChildNode(allocation_size, allocation_alignment) }
+            else
+                try self.extendBlock(allocation_size, allocation_alignment);
+            const dest = start.offsetBy(payload_offset);
             // A zero RC header is the runtime's immutable/static allocation marker.
-            if (contains_refcounted) try self.writeWord(.{ .symbol = symbol, .offset = payload_offset - 2 * self.word() }, element_count orelse 0);
-            try self.allocations.put(self.allocator, key, dest);
+            if (contains_refcounted) try self.writeWord(.{ .symbol = dest.symbol, .offset = dest.offset - 2 * self.word() }, element_count orelse 0);
+            entry.value_ptr.* = dest;
             return .{ .dest = dest, .fresh = true };
+        }
+
+        /// Reserve `byte_count` zeroed bytes at `alignment_` at the end of
+        /// the block node, adding the node on first use.
+        fn extendBlock(self: *Self, byte_count: usize, alignment_: u32) Allocator.Error!Destination {
+            const symbol = self.block_symbol orelse symbol: {
+                const symbol = try self.addChildNode(0, alignment_);
+                self.block_symbol = symbol;
+                break :symbol symbol;
+            };
+            const block_node = self.node(.{ .symbol = symbol });
+            block_node.alignment = @max(block_node.alignment, alignment_);
+            const start = std.mem.alignForward(usize, self.block.items.len, alignment_);
+            const end = std.math.add(usize, start, byte_count) catch return error.OutOfMemory;
+            // A node the target's address space cannot hold cannot exist there.
+            if (self.word() == 4 and std.math.cast(u32, end) == null) return error.OutOfMemory;
+            try self.block.appendNTimes(self.output, 0, end - self.block.items.len);
+            return .{ .symbol = symbol, .offset = start };
         }
 
         /// Hand the graph to exports owned by `output`: each export takes
         /// its node's name and bytes. The first export is the requested slot.
         pub fn finish(self: *Self) Allocator.Error![]static_data.StaticDataExport {
             const allocator = self.output;
+            if (self.block_symbol) |symbol| {
+                const block_node = self.node(.{ .symbol = symbol });
+                allocator.free(block_node.bytes);
+                block_node.bytes = &.{};
+                block_node.bytes = try self.block.toOwnedSlice(allocator);
+            }
             const exports = try allocator.alloc(static_data.StaticDataExport, self.nodes.items.len);
             var done: usize = 0;
             errdefer {
@@ -212,16 +258,21 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
         /// parts of its plans that name code.
         pub const is_image = true;
 
-        /// The symbol every destination of an image names: an image is one
-        /// block, which its destinations address by offset alone, so no
-        /// reader of a destination reads it.
-        const image_block: SymbolId = undefined;
+        /// The symbol of the root's destinations. An image is one block,
+        /// which its destinations address by offset; each other destination
+        /// names the allocation it lies in as its symbol, its index in
+        /// `segments`, so a pointer word's target names its allocation.
+        const root_symbol: SymbolId = @fromBackingInt(std.math.maxInt(u32));
 
         /// Scratch for the allocation table and the result.
         allocator: Allocator,
         program: *const Program.Result,
         block: std.ArrayList(u8) = .empty,
         pointers: std.ArrayList(u32) = .empty,
+        /// The symbol of the target of each of `pointers`: the index of the
+        /// allocation whose payload the word points at, or the root's. Empty
+        /// once `finish` lays the allocations out again.
+        pointer_targets: std.ArrayList(SymbolId) = .empty,
         allocations: std.AutoHashMapUnmanaged(AllocationKey, Destination) = .empty,
         alignment_: u32 = 1,
         /// The allocations after the root, in block order.
@@ -239,6 +290,7 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
         pub fn deinit(self: *Self) void {
             self.block.deinit(self.allocator);
             self.pointers.deinit(self.allocator);
+            self.pointer_targets.deinit(self.allocator);
             self.allocations.deinit(self.allocator);
             self.segments.deinit(self.allocator);
             self.files.deinit(self.allocator);
@@ -278,7 +330,7 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
         pub fn root(self: *Self, byte_count: usize, alignment_: u32) Allocator.Error!Destination {
             if (self.block.items.len != 0) invariant("an image's root was reserved twice");
             _ = try self.extend(byte_count, alignment_);
-            return .{ .symbol = image_block };
+            return .{ .symbol = root_symbol };
         }
 
         pub fn bytes(self: *Self, dest: Destination, count: usize) []u8 {
@@ -292,21 +344,26 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
         /// Make the word at `dest` point at `target`: it holds the block
         /// offset of `target`, and the pointer list names it.
         pub fn relocate(self: *Self, dest: Destination, target: Destination) Allocator.Error!void {
+            if (target.symbol != root_symbol and self.segments.items[@backingInt(target.symbol)].payload != target.offset) invariant("an image pointer did not point at its allocation's payload");
             try self.writeWord(dest, target.offset);
             try self.pointers.append(self.allocator, @intCast(dest.offset));
+            try self.pointer_targets.append(self.allocator, target.symbol);
         }
 
         pub fn reserveAllocation(self: *Self, key: AllocationKey, byte_count: usize, alignment_: u32, contains_refcounted: bool, element_count: ?usize) Allocator.Error!struct { dest: Destination, fresh: bool } {
-            if (self.allocations.get(key)) |existing| return .{ .dest = existing, .fresh = false };
+            const entry = try self.allocations.getOrPut(self.allocator, key);
+            if (entry.found_existing) return .{ .dest = entry.value_ptr.*, .fresh = false };
+            errdefer _ = self.allocations.remove(key);
             const header_size: usize = (if (contains_refcounted) @as(usize, 2) else 1) * self.word();
             const payload_offset = std.mem.alignForward(usize, header_size, alignment_);
             const start = try self.extend(std.math.add(usize, payload_offset, byte_count) catch return error.OutOfMemory, @intCast(@max(alignment_, self.word())));
-            const dest = Destination{ .symbol = image_block, .offset = start + payload_offset };
+            const symbol: SymbolId = @fromBackingInt(std.math.cast(u32, self.segments.items.len) orelse return error.OutOfMemory);
+            const dest = Destination{ .symbol = symbol, .offset = start + payload_offset };
             // A zero RC header is the runtime's immutable/static allocation
             // marker; `extend` zeroed it.
-            if (contains_refcounted) try self.writeWord(.{ .symbol = image_block, .offset = dest.offset - 2 * self.word() }, element_count orelse 0);
-            try self.allocations.put(self.allocator, key, dest);
+            if (contains_refcounted) try self.writeWord(.{ .symbol = symbol, .offset = dest.offset - 2 * self.word() }, element_count orelse 0);
             try self.segments.append(self.allocator, .{ .start = start, .end = start + payload_offset + byte_count, .alignment = @intCast(@max(alignment_, self.word())), .payload = dest.offset });
+            entry.value_ptr.* = dest;
             return .{ .dest = dest, .fresh = true };
         }
 
@@ -329,7 +386,15 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
         }
 
         pub fn finish(self: *Self) Allocator.Error!Result {
-            std.mem.sortUnstable(u32, self.pointers.items, {}, std.sort.asc(u32));
+            // Sort the pointer words, each with its target.
+            const pairs = try self.allocator.alloc(u64, self.pointers.items.len);
+            defer self.allocator.free(pairs);
+            for (pairs, self.pointers.items, self.pointer_targets.items) |*pair, at, target| pair.* = (@as(u64, at) << 32) | @backingInt(target);
+            std.mem.sortUnstable(u64, pairs, {}, std.sort.asc(u64));
+            for (pairs, self.pointers.items, self.pointer_targets.items) |pair, *at, *target| {
+                at.* = @intCast(pair >> 32);
+                target.* = @fromBackingInt(@as(u32, @truncate(pair)));
+            }
             try self.mergeEqualAllocations();
             std.mem.sortUnstable(SourceDigest.Range, self.files.items, {}, fileLessThan);
             var unique: usize = 0;
@@ -358,9 +423,17 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
             const segments = self.segments.items;
             if (segments.len < 2) return;
             const gpa = self.allocator;
-            var by_payload: std.AutoHashMapUnmanaged(usize, u32) = .empty;
-            defer by_payload.deinit(gpa);
-            for (segments, 0..) |segment, index| try by_payload.put(gpa, segment.payload, @intCast(index));
+
+            // Each holder's run of the sorted pointer words: the root's is
+            // `[0, holders[0])`, and segment `i`'s `[holders[i], holders[i + 1])`.
+            const holders = try gpa.alloc(u32, segments.len + 1);
+            defer gpa.free(holders);
+            var next_pointer: usize = 0;
+            for (segments, 0..) |segment, index| {
+                while (next_pointer < self.pointers.items.len and self.pointers.items[next_pointer] < segment.start) next_pointer += 1;
+                holders[index] = @intCast(next_pointer);
+            }
+            holders[segments.len] = @intCast(self.pointers.items.len);
 
             // Each segment's class of equal content, its children's first:
             // a value's allocations reach one another acyclically.
@@ -370,12 +443,12 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
             @memset(class, unassigned);
             var class_first: std.ArrayList(u32) = .empty;
             defer class_first.deinit(gpa);
-            var keys: std.StringHashMapUnmanaged(u32) = .empty;
-            defer {
-                var it = keys.keyIterator();
-                while (it.next()) |key| gpa.free(key.*);
-                keys.deinit(gpa);
-            }
+            // The first segment of each class, keyed by its content
+            // (`SegmentContent`), which is read in place.
+            var classes: std.HashMapUnmanaged(u32, void, SegmentContent, std.hash_map.default_max_load_percentage) = .empty;
+            defer classes.deinit(gpa);
+            const content: SegmentContent = .{ .graph = self, .holders = holders, .class = class };
+            try classes.ensureTotalCapacityContext(gpa, @intCast(segments.len), content);
             var stack: std.ArrayList(u32) = .empty;
             defer stack.deinit(gpa);
             for (0..segments.len) |first| {
@@ -387,36 +460,22 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
                         _ = stack.pop();
                         continue;
                     }
-                    const segment = segments[index];
-                    const pointers = self.pointersIn(segment.start, segment.end);
                     var waiting = false;
-                    for (pointers) |at| if (by_payload.get(self.pointerTarget(at))) |child| if (class[child] == unassigned) {
+                    for (self.pointer_targets.items[holders[index]..holders[index + 1]]) |target| {
+                        if (target == root_symbol) continue;
+                        const child = @backingInt(target);
+                        if (class[child] != unassigned) continue;
                         try stack.append(gpa, child);
                         waiting = true;
-                    };
+                    }
                     if (waiting) continue;
                     _ = stack.pop();
-                    // The bytes, each pointer word naming its target's class
-                    // (or, for a target in the root, its offset), behind the
-                    // payload's place and the alignment.
-                    const content = self.block.items[segment.start..segment.end];
-                    const key = try gpa.alloc(u8, 16 + content.len);
-                    std.mem.writeInt(u64, key[0..8], segment.payload - segment.start, .little);
-                    std.mem.writeInt(u64, key[8..16], segment.alignment, .little);
-                    @memcpy(key[16..], content);
-                    for (pointers) |at| {
-                        const target = self.pointerTarget(at);
-                        const named: u64 = if (by_payload.get(target)) |child| (@as(u64, 1) << 63) | class[child] else target;
-                        std.mem.writeInt(u64, key[16 + at - segment.start ..][0..8], named, .little);
-                    }
-                    const entry = try keys.getOrPut(gpa, key);
+                    const entry = classes.getOrPutAssumeCapacityContext(index, content);
                     if (entry.found_existing) {
-                        gpa.free(key);
-                        class[index] = entry.value_ptr.*;
+                        class[index] = class[entry.key_ptr.*];
                         class_first.items[class[index]] = @min(class_first.items[class[index]], index);
                     } else {
-                        entry.value_ptr.* = @intCast(class_first.items.len);
-                        class[index] = entry.value_ptr.*;
+                        class[index] = @intCast(class_first.items.len);
                         try class_first.append(gpa, index);
                     }
                 }
@@ -433,11 +492,11 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
             const placed = try gpa.alloc(bool, segments.len);
             defer gpa.free(placed);
             @memset(placed, false);
-            try self.appendReached(self.pointersIn(0, segments[0].start), &by_payload, class, class_first.items, placed, &order);
+            try self.appendReached(self.pointer_targets.items[0..holders[0]], class, class_first.items, placed, &order);
             var next: usize = 0;
             while (next < order.items.len) : (next += 1) {
-                const segment = segments[order.items[next]];
-                try self.appendReached(self.pointersIn(segment.start, segment.end), &by_payload, class, class_first.items, placed, &order);
+                const index = order.items[next];
+                try self.appendReached(self.pointer_targets.items[holders[index]..holders[index + 1]], class, class_first.items, placed, &order);
             }
             var in_place = order.items.len == segments.len;
             for (order.items, 0..) |index, position| {
@@ -461,61 +520,112 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
             for (kept, 0..) |keep, index| {
                 if (!keep) new_start[index] = new_start[class_first.items[class[index]]];
             }
+            // The pointer words of the root and then of each placed
+            // allocation, in the new block order, so ascending. A target in
+            // the root stays where it is, and a target allocation's payload
+            // moves with it (a zero-byte allocation's payload is its end,
+            // which no range lookup by start attributes to it).
             var pointers: std.ArrayList(u32) = .empty;
             errdefer pointers.deinit(gpa);
-            for (self.pointers.items) |at| {
-                const holder = self.segmentOf(at);
-                if (holder) |index| if (!kept[index] or !placed[index]) continue;
-                const moved_at = self.movedOffset(at, new_start);
-                const target = self.pointerTarget(at);
-                // Resolve allocation payload targets through `by_payload` rather
-                // than `segmentOf`: a zero-byte allocation has `payload == end`,
-                // which equals the next segment's `start`, so a range lookup by
-                // `start` would attribute it to the following segment and drop
-                // its RC header offset.
-                const moved_target = if (by_payload.get(target)) |index|
-                    new_start[index] + (segments[index].payload - segments[index].start)
-                else
-                    self.movedOffset(target, new_start);
-                std.mem.writeInt(u64, block.items[moved_at..][0..8], moved_target, .little);
-                try pointers.append(gpa, @intCast(moved_at));
+            try pointers.ensureTotalCapacity(gpa, self.pointers.items.len);
+            for (0..order.items.len + 1) |position| {
+                const holder: ?u32 = if (position == 0) null else order.items[position - 1];
+                const run_start = if (holder) |index| holders[index] else 0;
+                const run_end = if (holder) |index| holders[index + 1] else holders[0];
+                for (self.pointers.items[run_start..run_end], self.pointer_targets.items[run_start..run_end]) |at, target| {
+                    const moved_at = if (holder) |index| new_start[index] + (at - segments[index].start) else at;
+                    const moved_target = if (target == root_symbol)
+                        self.pointerTarget(at)
+                    else
+                        new_start[@backingInt(target)] + (segments[@backingInt(target)].payload - segments[@backingInt(target)].start);
+                    std.mem.writeInt(u64, block.items[moved_at..][0..8], moved_target, .little);
+                    pointers.appendAssumeCapacity(@intCast(moved_at));
+                }
             }
-            std.mem.sortUnstable(u32, pointers.items, {}, std.sort.asc(u32));
             for (self.files.items) |*file| file.offset = @intCast(self.movedOffset(file.offset, new_start));
             self.block.deinit(gpa);
             self.block = block;
             self.pointers.deinit(gpa);
             self.pointers = pointers;
+            // The targets name the allocations as they were laid out before.
+            self.pointer_targets.clearRetainingCapacity();
         }
 
-        /// Append to `order` the kept allocation of each allocation the
-        /// pointer words `pointers` point at that `placed` does not hold yet.
-        fn appendReached(self: *const Self, pointers: []const u32, by_payload: *const std.AutoHashMapUnmanaged(usize, u32), class: []const u32, class_first: []const u32, placed: []bool, order: *std.ArrayList(u32)) Allocator.Error!void {
-            for (pointers) |at| {
-                const target = by_payload.get(self.pointerTarget(at)) orelse continue;
-                const kept = class_first[class[target]];
+        /// Append to `order` the kept allocation of each allocation of
+        /// `targets`, the targets of a run of pointer words, that `placed`
+        /// does not hold yet.
+        fn appendReached(self: *const Self, targets: []const SymbolId, class: []const u32, class_first: []const u32, placed: []bool, order: *std.ArrayList(u32)) Allocator.Error!void {
+            for (targets) |target| {
+                if (target == root_symbol) continue;
+                const kept = class_first[class[@backingInt(target)]];
                 if (placed[kept]) continue;
                 placed[kept] = true;
                 try order.append(self.allocator, kept);
             }
         }
 
-        /// The sorted pointer words in `[start, end)`.
-        fn pointersIn(self: *const Self, start: usize, end: usize) []const u32 {
-            const all = self.pointers.items;
-            const first = std.sort.lowerBound(u32, all, @as(u32, @intCast(start)), orderU32);
-            const last = std.sort.lowerBound(u32, all, @as(u32, @intCast(end)), orderU32);
-            return all[first..last];
-        }
-
-        fn orderU32(context: u32, item: u32) std.math.Order {
-            return std.math.order(context, item);
-        }
-
         /// The block offset the pointer word at `at` holds.
         fn pointerTarget(self: *const Self, at: u32) usize {
             return @intCast(std.mem.readInt(u64, self.block.items[at..][0..8], .little));
         }
+
+        /// The content of a segment, read in place, by which equal
+        /// allocations are one: the payload's place behind the header, the
+        /// alignment, and the bytes, with each pointer word naming the class
+        /// of the allocation it points at (or, for a target in the root, its
+        /// offset). Only segments whose children have classes are hashed.
+        const SegmentContent = struct {
+            graph: *const Self,
+            /// Each holder's run of pointer words (`mergeEqualAllocations`).
+            holders: []const u32,
+            class: []const u32,
+
+            /// What pointer word `pointer` names.
+            fn named(self: SegmentContent, pointer: usize) u64 {
+                const target = self.graph.pointer_targets.items[pointer];
+                if (target == root_symbol) return self.graph.pointerTarget(self.graph.pointers.items[pointer]);
+                return (@as(u64, 1) << 63) | self.class[@backingInt(target)];
+            }
+
+            pub fn hash(self: SegmentContent, index: u32) u64 {
+                const segment = self.graph.segments.items[index];
+                const block_bytes = self.graph.block.items;
+                var hasher = std.hash.Wyhash.init(0);
+                std.hash.autoHash(&hasher, segment.payload - segment.start);
+                std.hash.autoHash(&hasher, segment.alignment);
+                std.hash.autoHash(&hasher, segment.end - segment.start);
+                var from = segment.start;
+                for (self.holders[index]..self.holders[index + 1]) |pointer| {
+                    const at = self.graph.pointers.items[pointer];
+                    hasher.update(block_bytes[from..at]);
+                    std.hash.autoHash(&hasher, at - segment.start);
+                    std.hash.autoHash(&hasher, self.named(pointer));
+                    from = at + 8;
+                }
+                hasher.update(block_bytes[from..segment.end]);
+                return hasher.final();
+            }
+
+            pub fn eql(self: SegmentContent, a_index: u32, b_index: u32) bool {
+                const a = self.graph.segments.items[a_index];
+                const b = self.graph.segments.items[b_index];
+                if (a.payload - a.start != b.payload - b.start or a.alignment != b.alignment or a.end - a.start != b.end - b.start) return false;
+                const a_first = self.holders[a_index];
+                const b_first = self.holders[b_index];
+                const count = self.holders[a_index + 1] - a_first;
+                if (count != self.holders[b_index + 1] - b_first) return false;
+                const block_bytes = self.graph.block.items;
+                var from: usize = 0;
+                for (0..count) |pointer| {
+                    const to = self.graph.pointers.items[a_first + pointer] - a.start;
+                    if (to != self.graph.pointers.items[b_first + pointer] - b.start) return false;
+                    if (!std.mem.eql(u8, block_bytes[a.start + from .. a.start + to], block_bytes[b.start + from .. b.start + to])) return false;
+                    if (self.named(a_first + pointer) != self.named(b_first + pointer)) return false;
+                    from = to + 8;
+                }
+                return std.mem.eql(u8, block_bytes[a.start + from .. a.end], block_bytes[b.start + from .. b.end]);
+            }
+        };
 
         /// The segment holding offset `offset`, or null in the root.
         fn segmentOf(self: *const Self, offset: usize) ?usize {
