@@ -15728,13 +15728,22 @@ the code holding the cycle is retired as well
 (`retireCodeReachingRejectedCycles`). No binding's type reaches the cycle,
 so that code is one region of a single expression: every expression whose
 own type, or whose call or dispatch type, reaches the rejected variable is
-an erroneous value; an expression whose types do not but that reads such a
-child (a call its callee and arguments, a `match` its scrutinee and branch
-patterns, a `for` its pattern) is retired; either kind evaluates its
-operands before the first erroneous one (Erroneous Call Operand
-Retirement); and a statement over such a child (an expression statement, a
-`dbg`) is rejected. A name whose use was instantiated at the cycle reads
-nothing, so it is no evaluated operand: in `pick(dbg 41, f(0, Z), dbg 42)`,
+an erroneous value; an expression whose types do not but that reads a
+child whose own type does (a `match` its scrutinee and branch patterns, a
+`for` its pattern) is retired; either kind evaluates its operands before the
+first erroneous one, a `match` its scrutinee (Erroneous Call Operand
+Retirement); and a statement over a child whose own type reaches it (an
+expression statement, a `dbg`, a binding) is rejected, and its binders are
+erroneous. A child that reaches the rejected variable only through its call
+or dispatch type has a sound type of its own and crashes only where it runs,
+so the code around it is not retired: an `if` branch never taken, a lambda
+never called, or a `match` branch never selected that holds such a call
+does not crash, and `s = List.map([Nil], |x| if x == Cons(x) 1 else 0)` binds
+`s : List(U64)` by evaluating the call, which crashes there. Which types
+reach the rejected variables is decided once for the module, by walking back
+from them over the reversed type edges every node's types reach. A name
+whose use was instantiated at the cycle reads nothing, so it is no evaluated
+operand: in `pick(dbg 41, f(0, Z), dbg 42)`,
 where the use of an anonymously recursive `f` copies its cycle, `pick` and
 the call are erroneous, the call evaluates `dbg 41` and then `f(0, Z)`,
 which crashes, and `dbg 42` never runs. In

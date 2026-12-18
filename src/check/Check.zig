@@ -11085,50 +11085,58 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
 ///
 /// - Every expression whose own type, or whose call or dispatch type, reaches
 ///   a rejected variable is an erroneous value.
-/// - Every expression whose types reach none but that reads a child that does
-///   (a call reads its callee's and arguments' types, a `match` its
-///   scrutinee's and branch patterns') is retired.
+/// - Every expression whose types reach none but that reads a child whose own
+///   type does (a `match` reads its scrutinee's and branch patterns' types)
+///   is retired. A child whose only reaching type is its call or dispatch
+///   type is an erroneous value whose own type is sound, and it crashes only
+///   where it runs, so the code around it (an `if` branch never taken, a
+///   lambda never called) is not retired.
 /// - Either kind evaluates its operands before the first erroneous one, then
 ///   crashes (Erroneous Call Operand Retirement).
-/// - Every statement over such a child (an expression statement, a `dbg`, a
-///   loop whose pattern binds such a type) is rejected.
+/// - Every statement over a child whose own type reaches one (an expression
+///   statement, a `dbg`, a loop whose pattern binds such a type) is rejected,
+///   and its binders are erroneous.
 fn retireCodeReachingRejectedCycles(self: *Self, rejected: []const Var) Allocator.Error!void {
-    var targets = collections.DenseMap(Var, void).init(self.gpa);
-    defer targets.deinit();
-    for (rejected) |var_| try targets.put(self.types.resolveVar(var_).var_, {});
-
     const node_count: usize = @intCast(self.cir.store.nodes.len());
+    const tags = self.cir.store.nodes.field(.tag);
+    var reach = RejectedCycleReach.init(self);
+    defer reach.deinit();
+    {
+        self.closed_walk_seen.beginTraversal();
+        defer self.closed_walk_seen.endTraversal();
+        for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
+            _ = try self.visitRejectedCycleNodeRoots(tag, node_slot, &reach);
+        }
+    }
+    try reach.markReaching(rejected);
+    reach.mode = .query;
+
+    // `reaching`: a node whose own type or call or dispatch type reaches a
+    // rejected variable. `own_reaching`: one whose own type does.
     var reaching = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, node_count);
     defer reaching.deinit(self.gpa);
-    var roots: RejectedCycleRootReach = .{ .checker = self, .targets = &targets };
-    const tags = self.cir.store.nodes.field(.tag);
+    var own_reaching = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, node_count);
+    defer own_reaching.deinit(self.gpa);
     for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
-        const raw_node_idx: u32 = @intCast(node_slot);
-        roots.reached = false;
-        if (isExprNodeTag(tag)) {
-            const expr_idx: CIR.Expr.Idx = @fromBackingInt(raw_node_idx);
-            try roots.visit(ModuleEnv.varFrom(expr_idx));
-            if (tag == .expr_call or tag == .expr_field_access) {
-                try output_type_roots.forEachCallTypeRoot(self.cir, expr_idx, &roots);
-            } else if (isStaticDispatchExprTag(tag)) {
-                try output_type_roots.forEachStaticDispatchTypeRoot(self.cir, expr_idx, &roots);
-            }
-        } else if (isPatternNodeTag(tag)) {
-            try roots.visit(@fromBackingInt(raw_node_idx));
-        }
-        if (roots.reached) reaching.set(node_slot);
+        reach.reached = false;
+        if (try self.visitRejectedCycleNodeRoots(tag, node_slot, &reach)) own_reaching.set(node_slot);
+        if (reach.reached) reaching.set(node_slot);
     }
 
     var consumers: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
     defer consumers.deinit(self.gpa);
     var statements: std.ArrayListUnmanaged(CIR.Statement.Idx) = .empty;
     defer statements.deinit(self.gpa);
-    var children: RejectedCycleChildReach = .{ .reaching = &reaching };
+    var children: RejectedCycleChildReach = .{ .reaching = &own_reaching };
     for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
         if (!isExprNodeTag(tag) or reaching.isSet(node_slot)) continue;
         const expr_idx: CIR.Expr.Idx = @fromBackingInt(@as(u32, @intCast(node_slot)));
         if (self.cir.store.exprAs(expr_idx, .e_block)) |block| {
             for (self.cir.store.sliceStatements(block.stmts)) |statement| {
+                // Diagrammed `expect` capture slots are retired as `{}` by
+                // `retireErroneousExpectCaptures` once their solved types reach
+                // `.err`, so earlier operands in the `expect` still evaluate.
+                if (self.cir.expectSlotDeclUnit(statement) != null) continue;
                 children.found = false;
                 try self.visitStatementChildren(statement, &children);
                 if (children.found) try statements.append(self.gpa, statement);
@@ -11148,6 +11156,10 @@ fn retireCodeReachingRejectedCycles(self: *Self, rejected: []const Var) Allocato
         if (!isExprNodeTag(tag) or !reaching.isSet(node_slot)) continue;
         const expr_idx: CIR.Expr.Idx = @fromBackingInt(@as(u32, @intCast(node_slot)));
         self.call_operand_type_error_exprs.items[nodeSlot(expr_idx)] = true;
+        // Diagrammed `expect` value-capture blocks stand for their captured
+        // expression and are retired by `retireErroneousExpectCaptures` with
+        // that expression as their evaluated operand.
+        if (self.cir.blockIsExpectValueCapture(expr_idx)) continue;
         if (self.cir.store.exprKind(expr_idx) == .e_runtime_error or self.erroneous_value_exprs.contains(expr_idx)) continue;
         try self.markErroneousValueExpr(expr_idx);
         try retired.append(self.gpa, expr_idx);
@@ -11166,6 +11178,15 @@ fn retireCodeReachingRejectedCycles(self: *Self, rejected: []const Var) Allocato
             .none;
         const recorded = try self.erroneous_statements.getOrPut(self.gpa, statement);
         if (!recorded.found_existing) recorded.value_ptr.* = value;
+        // A rejected statement binds nothing, so the erroneous-use sweep
+        // retires every use of its binders.
+        const view = self.cir.store.statementView(statement);
+        switch (self.cir.store.statementKind(statement)) {
+            .s_decl => try self.poisonPatternBindings(view.s_decl.get(.pattern)),
+            .s_var => try self.poisonPatternBindings(view.s_var.get(.pattern_idx)),
+            .s_for => try self.poisonPatternBindings(view.s_for.get(.patt)),
+            else => {},
+        }
     }
 }
 
@@ -11244,20 +11265,150 @@ fn statementValueExpr(self: *const Self, statement: CIR.Statement.Idx) ?CIR.Expr
     };
 }
 
-/// Whether any type root a node publishes reaches one of `targets`
-/// (`retireCodeReachingRejectedCycles`).
-const RejectedCycleRootReach = struct {
-    checker: *Self,
-    targets: *const collections.DenseMap(Var, void),
-    reached: bool = false,
+/// Visit every type root a node publishes, for
+/// `retireCodeReachingRejectedCycles`: an expression's or pattern's own type,
+/// then a call's or static dispatch's type roots. Returns whether `reach` had
+/// reached a rejected variable once the node's own type was visited.
+fn visitRejectedCycleNodeRoots(self: *Self, tag: CIR.Node.Tag, node_slot: usize, reach: *RejectedCycleReach) Allocator.Error!bool {
+    const raw_node_idx: u32 = @intCast(node_slot);
+    if (isExprNodeTag(tag)) {
+        const expr_idx: CIR.Expr.Idx = @fromBackingInt(raw_node_idx);
+        try reach.visit(ModuleEnv.varFrom(expr_idx));
+        const own = reach.reached;
+        if (tag == .expr_call or tag == .expr_field_access) {
+            try output_type_roots.forEachCallTypeRoot(self.cir, expr_idx, reach);
+        } else if (isStaticDispatchExprTag(tag)) {
+            try output_type_roots.forEachStaticDispatchTypeRoot(self.cir, expr_idx, reach);
+        }
+        return own;
+    }
+    if (isPatternNodeTag(tag)) {
+        try reach.visit(@fromBackingInt(raw_node_idx));
+        return reach.reached;
+    }
+    return false;
+}
 
-    pub fn visit(self: *RejectedCycleRootReach, var_: Var) Allocator.Error!void {
-        if (self.reached) return;
-        self.reached = try self.checker.varReachesAnyOf(var_, self.targets);
+/// Which type variables reach a rejected cycle's variable
+/// (`retireCodeReachingRejectedCycles`), decided for every node's type roots
+/// in time linear in the type graph they reach. In `.collect` mode each
+/// visited root's graph is walked once, inside one traversal of
+/// `closed_walk_seen`, over the edges `varContainsError` follows, recording
+/// each edge reversed. `markReaching` then walks back from the rejected
+/// variables over the reversed edges, so every variable and edge is visited
+/// once whatever cycles the graph still holds. In `.query` mode a visited
+/// root sets `reached` when it reaches a rejected variable.
+const RejectedCycleReach = struct {
+    checker: *Self,
+    mode: enum { collect, query } = .collect,
+    reached: bool = false,
+    /// Each variable's latest reversed edge, an index into `edges`.
+    last_edge: collections.DenseMap(Var, u32),
+    /// The reversed edges: a variable's next edge is `next`, until `no_edge`.
+    edges: std.ArrayListUnmanaged(struct { parent: Var, next: u32 }) = .empty,
+    /// The resolved variables that reach a rejected variable.
+    reaches: collections.DenseMap(Var, void),
+
+    const no_edge = std.math.maxInt(u32);
+
+    fn init(checker: *Self) RejectedCycleReach {
+        return .{
+            .checker = checker,
+            .last_edge = collections.DenseMap(Var, u32).init(checker.gpa),
+            .reaches = collections.DenseMap(Var, void).init(checker.gpa),
+        };
     }
 
-    pub fn visitRequired(self: *RejectedCycleRootReach, maybe_var: ?Var, comptime _: []const u8) Allocator.Error!void {
+    fn deinit(self: *RejectedCycleReach) void {
+        self.last_edge.deinit();
+        self.edges.deinit(self.checker.gpa);
+        self.reaches.deinit();
+    }
+
+    pub fn visit(self: *RejectedCycleReach, var_: Var) Allocator.Error!void {
+        switch (self.mode) {
+            .collect => try self.collect(var_),
+            .query => if (!self.reached) {
+                self.reached = self.reaches.contains(self.checker.types.resolveVar(var_).var_);
+            },
+        }
+    }
+
+    pub fn visitRequired(self: *RejectedCycleReach, maybe_var: ?Var, comptime _: []const u8) Allocator.Error!void {
         if (maybe_var) |var_| try self.visit(var_);
+    }
+
+    fn collect(self: *RejectedCycleReach, root_var: Var) Allocator.Error!void {
+        const checker = self.checker;
+        const types = checker.types;
+        const stack = &checker.type_visit_stack;
+        const stack_base = stack.items.len;
+        defer stack.items.len = stack_base;
+        try stack.append(checker.gpa, types.resolveVar(root_var).var_);
+
+        while (stack.items.len > stack_base) {
+            const parent = stack.pop().?;
+            if (try visitOnce(&checker.closed_walk_seen, parent)) continue;
+            switch (types.resolveVar(parent).desc.content) {
+                .err, .flex, .rigid, .field_presence => {},
+                .alias => |alias| {
+                    try self.child(parent, types.getAliasBackingVar(alias));
+                    for (types.sliceAliasArgs(alias)) |arg| try self.child(parent, arg);
+                },
+                .structure => |flat_type| switch (flat_type) {
+                    .tuple => |tuple| for (types.sliceVars(tuple.elems)) |elem| try self.child(parent, elem),
+                    .nominal_type => |nominal| for (types.sliceNominalArgs(nominal)) |arg| try self.child(parent, arg),
+                    .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                        for (types.sliceVars(func.args)) |arg| try self.child(parent, arg);
+                        try self.child(parent, func.ret);
+                    },
+                    .record => |record| {
+                        const fields = types.getRecordFieldsSlice(record.fields);
+                        for (fields.items(.presence)) |presence| {
+                            try self.child(parent, presence.typeVar());
+                            if (presence.presenceVar()) |presence_var| try self.child(parent, presence_var);
+                        }
+                        try self.child(parent, record.ext);
+                    },
+                    .tag_union => |tag_union| {
+                        const tags = types.getTagsSlice(tag_union.tags);
+                        for (tags.items(.args)) |tag_args| {
+                            for (types.sliceVars(tag_args)) |arg| try self.child(parent, arg);
+                        }
+                        try self.child(parent, tag_union.ext);
+                    },
+                    .empty_record, .empty_tag_union => {},
+                },
+            }
+        }
+    }
+
+    /// Record the edge from `parent` to `child_var`, reversed, and walk it.
+    fn child(self: *RejectedCycleReach, parent: Var, child_var: Var) Allocator.Error!void {
+        const resolved = self.checker.types.resolveVar(child_var).var_;
+        const index: u32 = @intCast(self.edges.items.len);
+        try self.edges.ensureUnusedCapacity(self.checker.gpa, 1);
+        const last = try self.last_edge.getOrPut(resolved);
+        self.edges.appendAssumeCapacity(.{ .parent = parent, .next = if (last.found_existing) last.value_ptr.* else no_edge });
+        last.value_ptr.* = index;
+        try self.checker.type_visit_stack.append(self.checker.gpa, resolved);
+    }
+
+    /// Mark every collected variable that reaches one of `rejected`.
+    fn markReaching(self: *RejectedCycleReach, rejected: []const Var) Allocator.Error!void {
+        const checker = self.checker;
+        const stack = &checker.type_visit_stack;
+        const stack_base = stack.items.len;
+        defer stack.items.len = stack_base;
+        for (rejected) |var_| try stack.append(checker.gpa, checker.types.resolveVar(var_).var_);
+        while (stack.items.len > stack_base) {
+            const var_ = stack.pop().?;
+            if ((try self.reaches.getOrPut(var_)).found_existing) continue;
+            var edge = self.last_edge.get(var_) orelse continue;
+            while (edge != no_edge) : (edge = self.edges.items[edge].next) {
+                try stack.append(checker.gpa, self.edges.items[edge].parent);
+            }
+        }
     }
 };
 
@@ -40148,7 +40299,7 @@ fn noteUnusableJoin(self: *Self, expr: CIR.Expr.Idx) Allocator.Error!void {
 
 /// Append an expression's operands to `pool` in the order evaluation runs
 /// them. Only expressions that evaluate all of their operands before using
-/// any of them have operands here.
+/// any of them have operands here; a `match`'s one operand is its scrutinee.
 fn appendEvaluationOperands(self: *Self, expr_idx: CIR.Expr.Idx, pool: *std.ArrayListUnmanaged(CIR.Expr.Idx)) Allocator.Error!void {
     const store = &self.cir.store;
     switch (store.exprKind(expr_idx)) {
@@ -40210,6 +40361,8 @@ fn appendEvaluationOperands(self: *Self, expr_idx: CIR.Expr.Idx, pool: *std.Arra
         .e_tuple_access => try pool.append(self.gpa, store.exprView(expr_idx).e_tuple_access.get(.tuple)),
         .e_for => try pool.append(self.gpa, store.exprView(expr_idx).e_for.get(.expr)),
         .e_dbg => try pool.append(self.gpa, store.exprView(expr_idx).e_dbg.get(.expr)),
+        // A match evaluates its scrutinee before it selects a branch.
+        .e_match => try pool.append(self.gpa, store.exprView(expr_idx).e_match.decode().cond),
         .e_num,
         .e_frac_f32,
         .e_frac_f64,
@@ -40229,7 +40382,6 @@ fn appendEvaluationOperands(self: *Self, expr_idx: CIR.Expr.Idx, pool: *std.Arra
         .e_lookup_associated_resolved,
         .e_lookup_required,
         .e_empty_list,
-        .e_match,
         .e_if,
         .e_empty_record,
         .e_block,
@@ -69461,55 +69613,6 @@ fn varReachesError(self: *Self, root_var: Var) std.mem.Allocator.Error!bool {
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
     return self.varContainsError(root_var, &self.closed_walk_seen);
-}
-
-/// Whether `root_var` reaches one of `targets` (resolved variables), in a
-/// closed walk of its own over the edges `varContainsError` follows.
-fn varReachesAnyOf(self: *Self, root_var: Var, targets: *const collections.DenseMap(Var, void)) std.mem.Allocator.Error!bool {
-    self.closed_walk_seen.beginTraversal();
-    defer self.closed_walk_seen.endTraversal();
-    const stack = &self.type_visit_stack;
-    const stack_base = stack.items.len;
-    defer stack.items.len = stack_base;
-    try stack.append(self.gpa, root_var);
-
-    while (stack.items.len > stack_base) {
-        const resolved = self.types.resolveVar(stack.pop().?);
-        if (try visitOnce(&self.closed_walk_seen, resolved.var_)) continue;
-        if (targets.contains(resolved.var_)) return true;
-        switch (resolved.desc.content) {
-            .err, .flex, .rigid, .field_presence => {},
-            .alias => |alias| {
-                try stack.append(self.gpa, self.types.getAliasBackingVar(alias));
-                try stack.appendSlice(self.gpa, self.types.sliceAliasArgs(alias));
-            },
-            .structure => |flat_type| switch (flat_type) {
-                .tuple => |tuple| try stack.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
-                .nominal_type => |nominal| try stack.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
-                .fn_pure, .fn_effectful, .fn_unbound => |func| {
-                    try stack.appendSlice(self.gpa, self.types.sliceVars(func.args));
-                    try stack.append(self.gpa, func.ret);
-                },
-                .record => |record| {
-                    const fields = self.types.getRecordFieldsSlice(record.fields);
-                    for (fields.items(.presence)) |presence| {
-                        try stack.append(self.gpa, presence.typeVar());
-                        if (presence.presenceVar()) |presence_var| try stack.append(self.gpa, presence_var);
-                    }
-                    try stack.append(self.gpa, record.ext);
-                },
-                .tag_union => |tag_union| {
-                    const tags = self.types.getTagsSlice(tag_union.tags);
-                    for (tags.items(.args)) |tag_args| {
-                        try stack.appendSlice(self.gpa, self.types.sliceVars(tag_args));
-                    }
-                    try stack.append(self.gpa, tag_union.ext);
-                },
-                .empty_record, .empty_tag_union => {},
-            },
-        }
-    }
-    return false;
 }
 
 fn varContainsError(self: *Self, root_var: Var, visited: anytype) std.mem.Allocator.Error!bool {
