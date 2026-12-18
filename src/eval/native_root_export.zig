@@ -534,7 +534,10 @@ fn BuilderOf(comptime GraphT: type) type {
         callables: CallableResolver,
         jobs: std.ArrayList(Job) = .empty,
 
+        /// Visit a value once the values enqueued before it are visited. A
+        /// scalar reserves nothing, so it is copied at once.
         fn enqueue(self: *Self, plan: Program.ConstPlanId, idx: layout.Idx, source: Value, dest: Destination, storage: Program.CaptureSlotStorage) Allocator.Error!void {
+            if (storage == .value and self.isScalarPlan(plan)) return self.scalars(idx, source, dest, 1);
             try self.jobs.append(self.graph.allocator, .{ .plan = plan, .layout_idx = idx, .source = source, .dest = dest, .storage = storage });
         }
 
