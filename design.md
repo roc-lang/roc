@@ -15729,7 +15729,12 @@ type reaches one of them is retired (`Check.retireNodesReachingRejectedTypes`):
 an expression becomes a runtime error that evaluates its operands up to the
 first erroneous one, a binding or loop whose pattern reaches the error binds
 nothing, and a `match` with such a branch pattern is retired, since its
-scrutinee reaches the error too. A top-level definition named by one
+scrutinee reaches the error too. Two nodes are left to other rules. A
+call's callee reaches the error only through the call's arguments or result,
+which are retired themselves, so the callee stays and the call evaluates it and
+every argument before the one that crashes. A diagrammed `expect`'s capture
+blocks and capture slots are retired by the expect-capture rule, which keeps
+everything the expect evaluates before the crash. A top-level definition named by one
 identifier is itself a binding root, so its type reaches the error only when
 it was rejected above or when its right-hand side is retired here. Only a
 module with an infinite type pays for this: it inverts the type store's

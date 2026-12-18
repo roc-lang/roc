@@ -11578,11 +11578,18 @@ fn retireNodesReachingRejectedTypes(self: *Self, rejected: []const Var) std.mem.
     var retired: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
     defer retired.deinit(self.gpa);
     const tags = self.cir.store.nodes.field(.tag);
+    // A diagrammed `expect`'s capture blocks and capture slots are retired by
+    // their own rule (`retireErroneousExpectCaptures`), which keeps everything
+    // the expect evaluates before the crash.
+    var expect_captures = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, tags.len);
+    defer expect_captures.deinit(self.gpa);
+    for (self.expect_value_captures.items) |capture| expect_captures.set(nodeSlot(capture.block));
+    for (self.expect_slot_decls.items) |slot| expect_captures.set(nodeSlot(slot.initialized.?.statement));
     for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
         if (isExprNodeTag(tag)) {
             const expr_idx: CIR.Expr.Idx = @fromBackingInt(@intCast(node_slot));
             const kind = self.cir.store.exprKind(expr_idx);
-            if (kind == .e_runtime_error) continue;
+            if (kind == .e_runtime_error or expect_captures.isSet(node_slot)) continue;
             const owns_rejected_pattern = switch (kind) {
                 .e_match => blk: {
                     const match = self.cir.store.exprView(expr_idx).e_match.decode();
@@ -11601,6 +11608,7 @@ fn retireNodesReachingRejectedTypes(self: *Self, rejected: []const Var) std.mem.
                 try retired.append(self.gpa, expr_idx);
             }
         } else if (isStatementNodeTag(tag)) {
+            if (expect_captures.isSet(node_slot)) continue;
             const stmt_idx: CIR.Statement.Idx = @fromBackingInt(@intCast(node_slot));
             const pattern, const value = switch (self.cir.store.statementKind(stmt_idx)) {
                 .s_decl => blk: {
@@ -11632,6 +11640,20 @@ fn retireNodesReachingRejectedTypes(self: *Self, rejected: []const Var) std.mem.
             if (Reach.of(self, &reaches, def.pattern)) try self.rejectPatternFailureOwner(@fromBackingInt(@intCast(node_slot)));
         }
     }
+    // A callee's type reaches the error only through its call's arguments or
+    // result, each of which is retired itself, so the callee stays: the call
+    // evaluates it and every argument before the one that crashes.
+    var retired_slots = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, tags.len);
+    defer retired_slots.deinit(self.gpa);
+    for (retired.items) |expr_idx| retired_slots.set(nodeSlot(expr_idx));
+    for (tags[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
+        if (!isExprNodeTag(tag)) continue;
+        const call = self.cir.store.exprAs(@fromBackingInt(@intCast(node_slot)), .e_call) orelse continue;
+        retired_slots.unset(nodeSlot(call.func));
+    }
+    retired.clearRetainingCapacity();
+    var retired_iter = retired_slots.iterator(.{});
+    while (retired_iter.next()) |node_slot| try retired.append(self.gpa, @fromBackingInt(@intCast(node_slot)));
     // Every retired expression is an erroneous operand before any of them
     // records the operands it still evaluates.
     for (retired.items) |expr_idx| {
