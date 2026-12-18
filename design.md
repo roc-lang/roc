@@ -1838,6 +1838,14 @@ checker recovery. The recovery rules:
   `main = || overflows(3, 2)`, where `overflows` calls a method on its first
   argument that `Dec` lacks, the call's callee and the literal become the
   runtime error and `main` remains a function that lowers.
+- A literal expression whose conversion checking seals as rejected when it
+  finalizes literal resolutions (`finalizeLiteralDispatchResolutions`)
+  becomes a runtime error there, as a rejected literal pattern retires its
+  owner. Error recovery can leave such a literal's type pinned to a type with
+  no conversion (`v1 = ""` read as a number by a failing interpolation), and
+  no later stage may lower its text or digits at that type, so a checked body
+  holds no rejected literal and a reader of a string literal's plan asserts
+  so.
 - A relation that read a name bound from a value rejected later reports
   nothing, decided once at the settled state
   (`Check.withdrawProblemsOfVoidRelations`). The relations that read such a
@@ -18606,6 +18614,16 @@ Other solved-graph mutations:
   mechanism: diagnostic recovery after an already-reported error. It reads the
   same explicit `CIR.Annotation.erroneous` record, so no error-free program's
   typechecking or checked-module output changes.
+- `finalizeLiteralDispatchResolutions`'s rejected literals (pattern owners
+  through `rejectPatternFailureOwner`, expressions through
+  `markErroneousValueExpr`, then `poisonErroneousValueExprs` retiring their
+  plans)—mechanism: diagnostic recovery after an already-reported error
+  (Every Rejection Is Explicit Recovery, above). A plan seals as rejected only
+  when its dispatch was rejected, its expression is already erroneous, its
+  target holds an error, or the module has reported a problem, so an
+  error-free program seals no rejected literal and its typechecking and
+  checked-module output are unchanged. A rejected literal expression is
+  replaced by a runtime error and no solved type is written for it.
 - `rejectRequirementsOfUnappliedCallees` (`markStaticDispatchFnRejected`)—
   mechanism: diagnostic recovery after an already-reported error (Every
   Rejection Is Explicit Recovery, above). It applies only to an ambiguity
@@ -20625,8 +20643,13 @@ before field-take analysis; copying bytes does not retain contents. ARC moves
 or retains each field and releases untouched fields using the existing product
 rules. No operation frees the caller's frame or the driver's argument packet.
 A hidden table is read using its prefix descriptor before the complete block's
-descriptor and product fields are established. Runtime-sized interior views
-continue to borrow and must still be packed independently for deferred calls.
+descriptor and product fields are established. With no explicit arguments the
+prefix descriptor is the complete block's descriptor and is defined before that
+read, which can be the block's last use and be followed at once by its release.
+With explicit arguments, each is read out of the block after the complete
+descriptor is defined, so the release follows that definition. Runtime-sized
+interior views continue to borrow and must still be packed independently for
+deferred calls.
 
 #### Frame Callables
 

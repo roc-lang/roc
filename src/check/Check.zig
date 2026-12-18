@@ -62465,10 +62465,12 @@ fn finalizeLiteralDispatchResolutions(self: *Self) Allocator.Error!void {
     const plans = self.cir.store.literalDispatchPlans();
     if (plans.len == 0) return;
 
-    // Allocate only for rejected patterns. Finish sealing before retiring any
+    // Allocate only for rejected literals. Finish sealing before retiring any
     // subtree: retirement swap-removes records from the dense plan array.
     var failed_pattern_owners: std.ArrayListUnmanaged(CIR.Node.Idx) = .empty;
     defer failed_pattern_owners.deinit(self.gpa);
+    var failed_exprs: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+    defer failed_exprs.deinit(self.gpa);
 
     var visited = collections.DenseMap(Var, void).init(self.gpa);
     defer visited.deinit();
@@ -62590,8 +62592,16 @@ fn finalizeLiteralDispatchResolutions(self: *Self) Allocator.Error!void {
         if (resolution == .checked_error) {
             if (plan.patternFailureOwner(&self.cir.store)) |owner| {
                 try failed_pattern_owners.append(self.gpa, @fromBackingInt(@intCast(owner)));
+            } else if (isExprNodeTag(self.cir.store.nodes.get(@fromBackingInt(@intCast(plan.node_idx))).tag)) {
+                try failed_exprs.append(self.gpa, @fromBackingInt(@intCast(plan.node_idx)));
             }
         }
+    }
+    // A rejected literal expression is erroneous like the source of any
+    // other rejected dispatch: it becomes a runtime error, so no checked body
+    // holds a literal whose value its type cannot have.
+    for (failed_exprs.items) |expr_idx| {
+        if (!self.erroneous_value_exprs.contains(expr_idx)) try self.markErroneousValueExpr(expr_idx);
     }
     // Equivalent literals may have one owner. Sort only the failure worklist
     // so a large rejected destructure is not invalidated once per literal.
@@ -62606,7 +62616,7 @@ fn finalizeLiteralDispatchResolutions(self: *Self) Allocator.Error!void {
         previous_owner = owner;
         try self.rejectPatternFailureOwner(owner);
     }
-    if (failed_pattern_owners.items.len != 0) {
+    if (failed_pattern_owners.items.len != 0 or failed_exprs.items.len != 0) {
         try self.poisonErroneousValueExprs();
         try self.pruneSelectedHoistedRootsAfterSolving();
         try self.poisonErroneousValueUses();

@@ -3037,30 +3037,30 @@ pub const Builder = struct {
         }
     }
 
-    /// Read a dynamic capture record at `capture_ptr`: its descriptor word,
-    /// the descriptor and dictionary words (which the captured values'
-    /// descriptors compose from), then views of the captured values. Returns
-    /// the capture values in the closed record's order: values, descriptors,
-    /// dictionaries.
-    /// The argument record of a generalized local procedure: its own
-    /// scope's descriptors and dictionaries, which vary per call, then its
-    /// explicit arguments. The leading words are read through a descriptor
-    /// of just those words; the whole record's descriptor composes from them.
     /// The argument record of a procedure whose calls pass its type table
     /// (`Program.perCall`): the table, which this reads first, then the
     /// explicit arguments.
     pub fn ownScopeArgs(self: *Builder, worker: lower.Worker) Allocator.Error!LocalId {
-        // The record is read through its own descriptor, which the table
-        // determines; the table is read through the descriptor of just the
-        // leading word first.
-        const desc_hole = try self.closedLocal(.opaque_ptr);
-        const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = desc_hole, .storage = .param } });
+        // The table is read through the descriptor of just the leading word.
+        // With no explicit arguments that is the whole record's descriptor,
+        // defined before the record is addressed. Otherwise the record's
+        // descriptor composes from the table, so it is defined right after
+        // the table is read, in the entry chain. Every use of the record that
+        // reads that descriptor still comes later: the body reads each
+        // explicit argument out of the record (`argsRecordField`), so the
+        // record's release follows those reads.
         const prefix_desc = try self.argsDesc(1, &.{});
+        const desc = if (worker.params.len == 0) prefix_desc else try self.closedLocal(.opaque_ptr);
+        const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = desc, .storage = .param } });
         const table = try self.closedLocal(.opaque_ptr);
         try self.emitEntry(.{ .dyn = .{ .target = table, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = record, .desc = prefix_desc, .field_index = .{ .immediate = 0 } } }), .next = undefined } });
         try self.beginTable(table);
-        const full_desc = try self.argsDesc(1, try self.descWords(worker.params));
-        try self.emitEntry(.{ .assign_ref = .{ .target = desc_hole, .op = LIR.RefOp.local(full_desc), .next = undefined } });
+        if (worker.params.len != 0) {
+            const full_desc = try self.argsDesc(1, try self.descWords(worker.params));
+            try self.emitEntry(.{ .assign_ref = .{ .target = desc, .op = LIR.RefOp.local(full_desc), .next = undefined } });
+        }
+        // Computed before taking the record's pointer: materializing field
+        // descriptors adds locals, which can move the local store.
         const product = try self.productShapeFields(1, worker.params, &.{}, &.{});
         self.store.getLocalPtr(record).product = product;
         return record;
@@ -4711,10 +4711,9 @@ pub const Builder = struct {
         if (conversion_root) |root| return try self.restoreConversionRoot(root, at, .numeral, plan);
         if (plan) |plan_id| return try self.lowerPlannedLiteral(at.node(), .numeral, plan_id, try self.literalType(at));
         const ty = try self.literalType(at);
-        // A numeral at a non-builtin type with no conversion plan is one
-        // whose conversion checking rejected and reported: the checked
-        // module records no plan for it, and reaching it is a checked error.
-        if (self.program.store.get(ty) != .primitive) return try self.rejectedLiteralValue(ty);
+        // Checking retires every numeral whose conversion it rejected, so a
+        // numeral with no conversion plan is at a builtin number type.
+        if (self.program.store.get(ty) != .primitive) invariant("a numeral with no conversion plan is not at a builtin type");
         try self.pushValue(try self.builtinNumeral(literal, ty));
     }
 
@@ -4729,7 +4728,9 @@ pub const Builder = struct {
             .primitive => |primitive| primitive == .str,
             .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => false,
         };
-        if (!is_str) return try self.rejectedLiteralValue(ty);
+        // Checking retires every quote whose conversion it rejected, so a
+        // quote with no conversion plan is at `Str`.
+        if (!is_str) invariant("a quote with no conversion plan is not at Str");
         try self.pushValue(try self.textLiteral(literal));
     }
 
@@ -4748,14 +4749,6 @@ pub const Builder = struct {
         defer bytes.deinit(self.allocator);
         try self.bodies().appendText(self.allocator, text, &bytes);
         return try self.strLiteral(bytes.items);
-    }
-
-    /// A literal whose conversion checking rejected: the crash a
-    /// specialized program reaches there.
-    fn rejectedLiteralValue(self: *Builder, ty: TypeId) Allocator.Error!void {
-        const literal = try self.store.insertString("runtime error");
-        try self.emitTerminal(.{ .crash = .{ .msg = .{ .literal = literal }, .checked_error = true } });
-        try self.pushValue(try self.localOf(ty, .frame));
     }
 
     /// A literal whose conversion plan has no stored root value: converted
