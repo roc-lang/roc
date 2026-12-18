@@ -11458,10 +11458,7 @@ const Builder = struct {
         const body_draft = &shard.body_draft;
         const spec = &body_draft.sealed_template_specs.items[spec_index];
         if (spec.state != .deferred or spec.requires_local or spec.local_context_dependent or spec.codec_contract != null) return null;
-        const evidence = if (@TypeOf(spec.evidence) == ?[]const SpecEvidence)
-            spec.evidence orelse return null
-        else
-            spec.evidence;
+        const evidence = spec.evidence orelse return null;
         for (evidence) |entry| if (!specEvidenceSelfContained(entry)) return null;
         const view = self.moduleForDigest(names.procTemplateModuleDigest(spec.template_ref));
         const template = view.templates.get(spec.template_ref.template);
