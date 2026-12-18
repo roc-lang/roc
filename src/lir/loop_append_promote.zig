@@ -116,14 +116,16 @@
 //! difference cannot matter, because the flag is read only where the window
 //! is all that is needed: by the unchecked store of a set
 //! (`list_set_in_place_unsafe`, whose ownership assumption is `window`), and
-//! by a query that `owned_query_gate.zig` admits. That check follows every
-//! local that may hold the queried value through the whole procedure
-//! (aliases, join parameters, operation results, containers) and refuses
-//! the query when any of them is the list an operation assuming a whole
-//! allocation works on (`LowLevel.listOwnershipAssumption`). A refused query
-//! is not a site and is never answered from the flag; the runtime check
-//! decides it. ARC applies the same check before it answers a query on a
-//! list proven unique.
+//! by a query that `owned_query_gate.zig` admits. That check computes a
+//! per-procedure union-find gate (`ProcGate`) together with a bottom-up
+//! call-graph SCC parameter summary (`CalleeSummary`) over direct
+//! `assign_call` edges, following every local that may hold the queried
+//! value (aliases, join parameters, operation results, pointer stores/loads,
+//! dynamic value ops, containers, and callee parameters) and refusing the
+//! query when any of them reaches an operation assuming a whole allocation
+//! (`LowLevel.listOwnershipAssumption`). A refused query is not a site and
+//! is never answered from the flag; the runtime check decides it. ARC
+//! applies the same gate before it stamps a query check-free.
 
 const std = @import("std");
 const builtins = @import("builtins");
@@ -149,9 +151,11 @@ pub const ResourceError = Allocator.Error;
 pub fn run(store: *LirStore, layouts: *const layout_mod.Store) ResourceError!void {
     var analysis = body_clone.AnalysisScratch.init(store.allocator);
     defer analysis.deinit();
+    var callee_summary = try owned_query_gate.CalleeSummary.init(store, store.allocator);
+    defer callee_summary.deinit(store.allocator);
     var pass = Pass.init(store.allocator);
     defer pass.deinit();
-    pass.attach(store, layouts, &analysis);
+    pass.attach(store, layouts, &analysis, &callee_summary);
     const proc_count = store.procSpecCount();
     var proc_index: usize = 0;
     while (proc_index < proc_count) : (proc_index += 1) {
@@ -168,9 +172,11 @@ pub fn runProc(store: *LirStore, layouts: *const layout_mod.Store, proc_id: LIR.
 
 /// Rewrite with independent pooled counts for the procedure and its loop body.
 pub fn runProcWithScratch(store: *LirStore, layouts: *const layout_mod.Store, proc_id: LIR.LirProcSpecId, scratch_allocator: Allocator, analysis: *body_clone.AnalysisScratch) ResourceError!void {
+    var callee_summary = try owned_query_gate.CalleeSummary.init(store, scratch_allocator);
+    defer callee_summary.deinit(scratch_allocator);
     var lane = LaneScratch.init(scratch_allocator);
     defer lane.deinit();
-    try runProcInLane(store, layouts, proc_id, &lane, analysis);
+    try runProcInLane(store, layouts, proc_id, &lane, analysis, &callee_summary);
 }
 
 /// Promotion storage one executor lane retains across procedures; only
@@ -188,9 +194,16 @@ pub const LaneScratch = struct {
 };
 
 /// `runProcWithScratch` with lane-retained promotion storage.
-pub fn runProcInLane(store: *LirStore, layouts: *const layout_mod.Store, proc_id: LIR.LirProcSpecId, lane: *LaneScratch, analysis: *body_clone.AnalysisScratch) ResourceError!void {
+pub fn runProcInLane(
+    store: *LirStore,
+    layouts: *const layout_mod.Store,
+    proc_id: LIR.LirProcSpecId,
+    lane: *LaneScratch,
+    analysis: *body_clone.AnalysisScratch,
+    callee_summary: ?*const owned_query_gate.CalleeSummary,
+) ResourceError!void {
     const pass = &lane.pass;
-    pass.attach(store, layouts, analysis);
+    pass.attach(store, layouts, analysis, callee_summary);
     defer pass.release();
     try pass.transformProc(proc_id);
 }
@@ -485,6 +498,8 @@ const Pass = struct {
     scan_active_bodies: collections.DenseMap(LIR.JoinPointId, ?usize),
 
     analysis: *body_clone.AnalysisScratch,
+    callee_summary: ?*const owned_query_gate.CalleeSummary = null,
+    proc_gate: ?owned_query_gate.ProcGate = null,
 
     const BodyScope = struct { id: LIR.JoinPointId, stack_depth: usize };
 
@@ -533,10 +548,11 @@ const Pass = struct {
         };
     }
 
-    fn attach(self: *Pass, store: *LirStore, layouts: *const layout_mod.Store, analysis: *body_clone.AnalysisScratch) void {
+    fn attach(self: *Pass, store: *LirStore, layouts: *const layout_mod.Store, analysis: *body_clone.AnalysisScratch, callee_summary: ?*const owned_query_gate.CalleeSummary) void {
         self.store = store;
         self.layouts = layouts;
         self.analysis = analysis;
+        self.callee_summary = callee_summary;
         self.classifier.store = store;
     }
 
@@ -554,6 +570,7 @@ const Pass = struct {
         self.store = undefined;
         self.layouts = undefined;
         self.analysis = undefined;
+        self.callee_summary = null;
         self.classifier.store = undefined;
     }
 
@@ -588,6 +605,10 @@ const Pass = struct {
 
     fn resetProcState(self: *Pass) void {
         const allocator = self.allocator;
+        if (self.proc_gate) |*gate| {
+            gate.deinit(allocator);
+            self.proc_gate = null;
+        }
         var defs = self.owned_defs.valueIterator();
         while (defs.next()) |list| list.deinit(allocator);
         self.owned_defs.clearRetainingCapacity();
@@ -1208,8 +1229,14 @@ const Pass = struct {
             }
         }
         dropUnmodeledTransfers(scan);
-        for (scan.queries.items) |*query| {
-            query.needs_only_window = try owned_query_gate.answerNeedsOnlyWindow(self.store, body, query.source, allocator);
+        if (scan.queries.items.len > 0) {
+            if (self.proc_gate == null) {
+                self.proc_gate = try owned_query_gate.ProcGate.init(allocator, allocator, self.store, body, self.callee_summary);
+            }
+            const gate = &self.proc_gate.?;
+            for (scan.queries.items) |*query| {
+                query.needs_only_window = gate.needsOnlyWindow(query.source);
+            }
         }
     }
 
@@ -4094,7 +4121,7 @@ fn expectLoopScan(f: *PromoteTest, body: CFStmtId, statements: usize, jumps: usi
     defer analysis.deinit();
     var pass = Pass.init(testing.allocator);
     defer pass.deinit();
-    pass.attach(&f.store, &f.layouts, &analysis);
+    pass.attach(&f.store, &f.layouts, &analysis, null);
     var scan = Pass.Scan{
         .total_uses = collections.DenseMap(LocalId, u32).init(testing.allocator),
         .tracked_uses = collections.DenseMap(LocalId, u32).init(testing.allocator),
@@ -4514,7 +4541,7 @@ fn testMetadataTransfer(f: *PromoteTest, proc: LIR.LirProcSpecId, site_entry: CF
     defer analysis.deinit();
     var pass = Pass.init(allocator);
     defer pass.deinit();
-    pass.attach(&f.store, &f.layouts, &analysis);
+    pass.attach(&f.store, &f.layouts, &analysis, null);
     var scan = Pass.Scan{
         .total_uses = collections.DenseMap(LocalId, u32).init(allocator),
         .tracked_uses = collections.DenseMap(LocalId, u32).init(allocator),
@@ -6623,6 +6650,102 @@ test "promote leaves an ownership query alone when the answer could reach a leng
     const writes = try countLowLevel(store, built.loop, .list_map_write_unsafe);
     try testing.expect(writes >= 1);
     try testing.expectEqual(writes, try countDispatchedQueries(store, built.loop));
+}
+
+test "promote leaves an ownership query alone when a callee runs list_set_len_unsafe on the list" {
+    var f = try PromoteTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+
+    const c_param = try store.addLocal(.{ .layout_idx = f.list });
+    const c_len = try store.addLocal(.{ .layout_idx = .u64 });
+    const c_cut = try store.addLocal(.{ .layout_idx = f.list });
+    const c_ret = try store.addCFStmt(.{ .ret = .{ .value = c_cut } }, .test_fixture);
+    const c_set_len = try store.addLowLevelStmt(c_cut, .list_set_len_unsafe, &.{ c_param, c_len }, c_ret, .test_fixture);
+    const c_lit = try store.addCFStmt(.{ .assign_literal = .{
+        .target = c_len,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = c_set_len,
+    } }, .test_fixture);
+    const callee = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(70),
+        .args = try store.addLocalSpan(&.{c_param}),
+        .body = .some(c_lit),
+        .ret_layout = f.list,
+    }, .none);
+
+    const out = try store.addLocal(.{ .layout_idx = f.list });
+    const init_list = try store.addLocal(.{ .layout_idx = f.list });
+    const p = try store.addLocal(.{ .layout_idx = f.list });
+    const q = try store.addLocal(.{ .layout_idx = .u8 });
+    const idx = try store.addLocal(.{ .layout_idx = .u64 });
+    const item = try store.addLocal(.{ .layout_idx = .u8 });
+    const w = try store.addLocal(.{ .layout_idx = f.list });
+    const s = try store.addLocal(.{ .layout_idx = f.list });
+    const m = try store.addLocal(.{ .layout_idx = f.list });
+    const loop_id = f.freshJoinPointId();
+    const merge_id = f.freshJoinPointId();
+
+    const back_jump = try store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
+    const back_set = try store.addCFStmt(.{ .set_local = .{ .target = out, .value = m, .mode = .initialize_join_param, .next = back_jump } }, .test_fixture);
+    const in_place_jump = try store.addCFStmt(.{ .jump = .{ .target = merge_id } }, .test_fixture);
+    const in_place_set = try store.addCFStmt(.{ .set_local = .{ .target = m, .value = w, .mode = .initialize_join_param, .next = in_place_jump } }, .test_fixture);
+    const write = try store.addLowLevelStmt(w, .list_map_write_unsafe, &.{ p, idx, item }, in_place_set, .test_fixture);
+    const move_out = try store.addLowLevelStmt(item, .list_move_out_unsafe, &.{ p, idx }, write, .test_fixture);
+    const set_jump = try store.addCFStmt(.{ .jump = .{ .target = merge_id } }, .test_fixture);
+    const set_merge = try store.addCFStmt(.{ .set_local = .{ .target = m, .value = s, .mode = .initialize_join_param, .next = set_jump } }, .test_fixture);
+    const set_site = try addSetSite(&f, s, p, set_merge);
+    const dispatch = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = q,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = move_out }}),
+        .default_branch = set_site,
+        .continuation = null,
+    } }, .test_fixture);
+    const query = try store.addLowLevelStmt(q, .list_owned_unique, &.{p}, dispatch, .test_fixture);
+    const prepare = try store.addLowLevelStmt(p, .list_map_prepare_reuse, &.{out}, query, .test_fixture);
+    const idx_lit = try store.addCFStmt(.{ .assign_literal = .{
+        .target = idx,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = prepare,
+    } }, .test_fixture);
+    const merge = try store.addCFStmt(.{ .join = .{
+        .id = merge_id,
+        .params = try store.addLocalSpan(&.{m}),
+        .body = back_set,
+        .remainder = idx_lit,
+    } }, .test_fixture);
+
+    // Remainder cuts `init_list` via `callee` before entering the loop, so
+    // `init_list` -> `out` -> `p` reaches `whole_allocation` across the call.
+    const cut_res = try store.addLocal(.{ .layout_idx = f.list });
+    const entry_jump = try store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
+    const entry_set = try store.addCFStmt(.{ .set_local = .{ .target = out, .value = cut_res, .mode = .initialize_join_param, .next = entry_jump } }, .test_fixture);
+    const entry_call = try store.addCFStmt(.{ .assign_call = .{
+        .target = cut_res,
+        .proc = callee,
+        .args = try store.addLocalSpan(&.{init_list}),
+        .next = entry_set,
+    } }, .test_fixture);
+    const loop = try store.addCFStmt(.{ .join = .{
+        .id = loop_id,
+        .params = try store.addLocalSpan(&.{out}),
+        .body = merge,
+        .remainder = entry_call,
+    } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(71),
+        .args = try store.addLocalSpan(&.{init_list}),
+        .body = .some(loop),
+        .ret_layout = f.list,
+    }, .none);
+
+    try run(store, &f.layouts);
+
+    const writes = try countLowLevel(store, loop, .list_map_write_unsafe);
+    try testing.expect(writes >= 1);
+    try testing.expectEqual(writes, try countDispatchedQueries(store, loop));
 }
 
 /// The `list_owned_unique` statements under `root` whose next statement

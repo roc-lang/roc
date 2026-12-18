@@ -220,6 +220,7 @@ const SourceLiveness = struct {
     /// unconditional source read. Its rows share the ordinary graph's topology.
     restitution_graph: ?Inserter.ReadBeforeRebindGraph = null,
     stmt_node_indices: collections.DenseMap(LIR.CFStmtId, u32),
+    has_owned_unique_query: bool = false,
     frozen: bool = false,
 
     fn init(allocator: Allocator, scratch_allocator: Allocator) SourceLiveness {
@@ -617,6 +618,13 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
     step_started = timingLap(timing, step_started, .refcounted_locals);
     defer store.allocator.free(local_contains_refcounted);
     inserter.local_contains_refcounted = local_contains_refcounted;
+
+    var callee_summary: ?owned_query_gate.CalleeSummary = if (options.prove_uniqueness)
+        try owned_query_gate.CalleeSummary.init(store, store.allocator)
+    else
+        null;
+    defer if (callee_summary) |*summary| summary.deinit(store.allocator);
+    inserter.callee_summary = if (callee_summary) |*summary| summary else null;
 
     const uniqueness_options: arc_solve.UniquenessOptions = .{
         .prove = options.prove_uniqueness,
@@ -1408,6 +1416,9 @@ const SourceCache = struct {
         /// The procedure's complete projection reads whose target every
         /// emission binds owned, decided against the frozen liveness.
         projection_decisions: []const CompleteProjectionDecision,
+        /// Per-procedure ownership-query gate, computed once against the
+        /// source body when the procedure queries `list_owned_unique`.
+        owned_query_gate: owned_query_gate.ProcGate = .empty,
     };
 
     fn deinit(self: *SourceCache) void {
@@ -1450,6 +1461,7 @@ const SourceCache = struct {
         const arena = prepared.arena.allocator();
         prepared.local_index = collections.DenseMap(LIR.LocalId, u32).init(arena);
         prepared.projection_decisions = &.{};
+        prepared.owned_query_gate = .empty;
         prepared.domain = try ProcArcDomain.init(arena, self.template.store, self.template.solution, self.template.local_contains_refcounted, &prepared.local_index, self.frame);
         prepared.domain.installResidualDomains(self.template.solution, self.template.dismantles);
         prepared.liveness = SourceLiveness.init(arena, env.scratch);
@@ -1464,6 +1476,9 @@ const SourceCache = struct {
         try preparer.prepareSourceLiveness();
         prepared.liveness.freeze();
         prepared.projection_decisions = try preparer.decideCompleteProjections(arena, env.scratch);
+        if (preparer.callee_summary != null and prepared.liveness.has_owned_unique_query) {
+            prepared.owned_query_gate = try owned_query_gate.ProcGate.init(arena, env.scratch, self.template.store, body, preparer.callee_summary);
+        }
     }
 };
 
@@ -1845,6 +1860,7 @@ const EmissionOwner = struct {
         const source = self.source.data();
         inserter.source_liveness = &source.liveness;
         inserter.source_projections = source.projection_decisions;
+        inserter.owned_query_gate = &source.owned_query_gate;
         inserter.emission_allocator = self.arena.?.allocator();
         self.domain = source.domain;
         self.domain.resource_full_masks = try inserter.emission_allocator.dupe(u64, source.domain.resource_full_masks);
@@ -2647,6 +2663,8 @@ const Inserter = struct {
     current_sig: arc_sig.RcSig = arc_sig.RcSig.all_owned,
     /// Source-owned cache; frozen preparation permits read-only worker reuse.
     source_liveness: *SourceLiveness = undefined,
+    callee_summary: ?*const owned_query_gate.CalleeSummary = null,
+    owned_query_gate: *const owned_query_gate.ProcGate = &owned_query_gate.ProcGate.empty,
     current_source_proc: LIR.LirProcSpecId = undefined,
     // Set to the proc being rewritten before any diagnostic or helper reads it.
     current_proc: LIR.LirProcSpecId = undefined,
@@ -3806,7 +3824,7 @@ const Inserter = struct {
                     // seamless slice and a list with no allocation too, where
                     // the check itself answers zero.
                     if (selected_op == .list_owned_unique and transfer.unique_args != 0 and
-                        !try owned_query_gate.answerNeedsOnlyWindow(self.store, self.current_proc_body, GuardedList.at(self.store.getLocalSpan(assign.args), 0), self.lane_allocator))
+                        !self.owned_query_gate.needsOnlyWindow(GuardedList.at(self.store.getLocalSpan(assign.args), 0)))
                     {
                         step.unique_args = 0;
                     }
@@ -8127,6 +8145,7 @@ const Inserter = struct {
                     if (assign.reuse.get()) |reuse| try self.noteLivenessUseLocal(reads, reuse);
                 },
                 .assign_low_level => |assign| {
+                    if (assign.op == .list_owned_unique) self.source_liveness.has_owned_unique_query = true;
                     const args = self.store.getLocalSpan(assign.args);
                     const representation_args = assign.op.representationArgs();
                     for (0..GuardedList.borrowLen(args)) |index| {
@@ -16655,6 +16674,78 @@ test "uniqueness: the owned flag keeps its check when the list reaches a length 
 
     try f.run();
     try testing.expectEqual(@as(u64, 0), f.uniqueArgsFor(flag));
+}
+
+test "uniqueness: the owned flag keeps its check when a callee runs list_set_len_unsafe on the list" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const c_param = try f.local(f.list_i64);
+    const c_len = try f.local(.u64);
+    const c_cut = try f.local(f.list_i64);
+    const c_ret = try f.ret(c_cut);
+    const c_set_len = try f.store.addLowLevelStmt(c_cut, .list_set_len_unsafe, &.{ c_param, c_len }, c_ret, .test_fixture);
+    const c_len_lit = try f.store.addCFStmt(.{ .assign_literal = .{
+        .target = c_len,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = c_set_len,
+    } }, .test_fixture);
+    const callee = try f.addProc(&.{c_param}, c_len_lit, f.list_i64);
+
+    const list = try f.local(f.list_i64);
+    const flag = try f.local(.u64);
+    const res = try f.local(f.list_i64);
+    const result = try f.local(.i64);
+    const ret = try f.ret(result);
+    const result_assign = try f.assignI64(result, 1, ret);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = res,
+        .proc = callee,
+        .args = try f.span(&.{list}),
+        .next = result_assign,
+    } }, .test_fixture);
+    const measure = try f.store.addLowLevelStmt(flag, .list_owned_unique, &.{list}, call, .test_fixture);
+    const body = try f.assignList(list, &.{}, measure);
+    _ = try f.addProc(&.{}, body, .i64);
+
+    try f.run();
+    try testing.expectEqual(@as(u64, 0), f.uniqueArgsFor(flag));
+}
+
+test "uniqueness: the owned flag stays check-free when a callee only uses window ops" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const c_param = try f.local(f.list_i64);
+    const c_idx = try f.local(.u64);
+    const c_item = try f.local(.i64);
+    const c_out = try f.local(f.list_i64);
+    const c_ret = try f.ret(c_out);
+    const c_write = try f.store.addLowLevelStmt(c_out, .list_map_write_unsafe, &.{ c_param, c_idx, c_item }, c_ret, .test_fixture);
+    const c_move = try f.store.addLowLevelStmt(c_item, .list_move_out_unsafe, &.{ c_param, c_idx }, c_write, .test_fixture);
+    const c_idx_lit = try f.store.addCFStmt(.{ .assign_literal = .{
+        .target = c_idx,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = c_move,
+    } }, .test_fixture);
+    const callee = try f.addProc(&.{c_param}, c_idx_lit, f.list_i64);
+
+    const list = try f.local(f.list_i64);
+    const flag = try f.local(.u64);
+    const res = try f.local(f.list_i64);
+    const result = try f.local(.i64);
+    const ret = try f.ret(result);
+    const result_assign = try f.assignI64(result, 1, ret);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = res,
+        .proc = callee,
+        .args = try f.span(&.{list}),
+        .next = result_assign,
+    } }, .test_fixture);
+    const measure = try f.store.addLowLevelStmt(flag, .list_owned_unique, &.{list}, call, .test_fixture);
+    const body = try f.assignList(list, &.{}, measure);
+    _ = try f.addProc(&.{}, body, .i64);
+
+    try f.run();
+    try testing.expectEqual(@as(u64, 1), f.uniqueArgsFor(flag));
 }
 
 test "uniqueness: the owned flag read through a borrowed alias of a fresh list is check-free" {

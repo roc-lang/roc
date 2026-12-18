@@ -31722,8 +31722,8 @@ lets the loop's copy version fall away. The proof covers a unique seamless
 slice and a list with no allocation, where the check itself answers zero, so
 emission stamps the query only when `owned_query_gate.zig` admits it: no
 local that may hold the queried list in the procedure is the list an
-operation assuming a whole allocation works on (see "In-Place List
-Transforms").
+operation assuming a whole allocation works on (`owned_query_gate.zig`,
+see "In-Place List Transforms").
 
 Several definitions do not by themselves lose a value's origin. An alias
 target whose every definition aliases one source keeps that source's origin,
@@ -32006,19 +32006,25 @@ slice (`list_set_len_unsafe`). An answer about ownership says nothing about
 spare room or item layouts, and the checks that do are never answered from a
 proof, so only the last can depend on the answer. A proven answer of one may
 stand in for the runtime check only where no code it selects assumes a whole
-allocation. `owned_query_gate.zig` decides that
-from explicit data: it collects every local in the procedure that may hold
-the queried list (through references, join-parameter writes, containers,
-call results, and operation results whose effect row consumes, retains,
-borrows, or shares the list, each followed both ways, since a reference
-leaves its source live) and refuses the query when any of them is the list
-a whole-allocation operation works on. The search ignores control flow, so a value that merges with the copying arm's value at a join is
-still followed. A refused query is not a promotion site and keeps its
-runtime check; ARC applies the same check before stamping the query
-check-free. A call ends the search: the callee receives the list, not the
-answer, and a proof answers a query in the callee only through the same
-check there. The owned flag has one other reader, the unchecked store of an
-item overwrite, `list_set_in_place_unsafe`, whose assumption is the window.
+allocation. `owned_query_gate.zig` decides that from explicit data: it builds a
+per-procedure union-find gate (`ProcGate`) over locals that may hold the
+queried list (through references, join-parameter writes, pointer
+stores/loads, containers, call results, dynamic value operands without
+metadata descriptors, and operation results whose `resultMayHoldArgMask`
+or effect row holds an operand, each followed both ways) together with a
+bottom-up Tarjan SCC call-graph summary (`CalleeSummary`) over direct
+`assign_call` edges recording which callee parameters may reach a
+`whole_allocation` operation, and refuses the query when any local in its
+class reaches a `whole_allocation` operation either locally or through a
+direct call. The search ignores control flow, so a value that merges with
+the copying arm's value at a join is still followed. A refused query is not
+a promotion site and keeps its runtime check; ARC applies the same gate
+before stamping the query check-free. Erased calls (`assign_call_erased`,
+`DynOp.call_erased`) link their arguments and closure to their target inside
+the caller; an erased closure cannot run `list_set_len_unsafe` on an
+unguarded argument without its own runtime check. The owned flag has one
+other reader, the unchecked store of an item overwrite,
+`list_set_in_place_unsafe`, whose assumption is the window.
 The pass recognizes these LIR operations wherever they occur; it never
 identifies a builtin by name.
 
