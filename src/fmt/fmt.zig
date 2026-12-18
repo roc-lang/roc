@@ -365,7 +365,7 @@ pub fn formatStdin(gpa: std.mem.Allocator, options: Options, io: std.Io, stdin: 
     const migrates_record_assignments = migrations.record_assignments;
 
     var stdout_buffer: [4096]u8 = undefined;
-    var stdout_writer = stdout.writer(io, &stdout_buffer);
+    var stdout_writer = stdout.writerStreaming(io, &stdout_buffer);
     try formatAstWithOptions(parse_ast.*, &stdout_writer.interface, options);
     if (migrates_record_assignments) {
         try stderr.writeAll("Corrected record field separators `=` to `:` from stdin.\n");
@@ -4301,7 +4301,10 @@ const Formatter = struct {
         };
 
         try fmt.pushTokenText(h.name);
-        if (h.args.span.len > 0) {
+        // An empty argument list formats away (`Foo() : {}` becomes
+        // `Foo : {}`) unless a comment sits in it, which keeps the parentheses
+        // so the comment has a place to stay.
+        if (h.args.span.len > 0 or fmt.regionHasInteriorComment(h.region)) {
             try fmt.commentBoundary(h.name + 1, false);
             return collectionFrame(h.region, fmt.ast.store.getCollectionLayout(header), .round, .{ .type_anno = fmt.ast.store.typeAnnoSlice(h.args) });
         }
@@ -6546,6 +6549,28 @@ test "operator chains keep each link at the chain's indentation" {
     }
 }
 
+test "issue 13791: comment inside an empty type header argument list is preserved" {
+    // Repro for https://github.com/roc-lang/roc/issues/13791
+    // Formatting must keep the `# c` comment; it must not be dropped along with the empty `()`.
+    const result = try moduleFmtsStable(std.testing.allocator, "Foo(# c\n) : {}", false);
+    defer std.testing.allocator.free(result);
+    try std.testing.expect(std.mem.indexOf(u8, result, "# c") != null);
+}
+
+test "an empty type header argument list keeps its parentheses only around a comment" {
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "Foo() : {}", .expected = "Foo : {}\n" },
+        .{ .input = "Foo(# c\n) : {}", .expected = "Foo( # c\n) : {}\n" },
+        .{ .input = "Foo(\n\t# c\n) := [A]", .expected = "Foo(\n\t# c\n) := [A]\n" },
+        .{ .input = "Foo # c\n() : {}", .expected = "Foo # c\n(\n) : {}\n" },
+    };
+    for (cases) |case| {
+        const result = try moduleFmtsStable(std.testing.allocator, case.input, false);
+        defer std.testing.allocator.free(result);
+        try std.testing.expectEqualStrings(case.expected, result);
+    }
+}
+
 test "issue 11773: comments preserved around a method list" {
     // Repro for https://github.com/roc-lang/roc/issues/11773
     const cases = [_]struct { input: []const u8, expected: []const u8 }{
@@ -6612,6 +6637,33 @@ test "issue 10191: leading newline before function parameter formatting is stabl
     // Repro for https://github.com/roc-lang/roc/issues/10191
     const result = try moduleFmtsStable(std.testing.allocator, "\nm : (S) -> r\n", false);
     defer std.testing.allocator.free(result);
+}
+
+test "formatting stdin writes at stdout's current position" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const input = try tmp.dir.createFile(io, "input.roc", .{});
+    try input.writeStreamingAll(io, "Foo() : {}\n");
+    input.close(io);
+
+    var stderr = std.Io.Writer.Allocating.init(gpa);
+    defer stderr.deinit();
+
+    // A shell group such as `{ echo header; roc fmt --stdin; } > out` hands
+    // the formatter a stdout file whose position is past earlier output.
+    const stdin = try tmp.dir.openFile(io, "input.roc", .{});
+    defer stdin.close(io);
+    const stdout = try tmp.dir.createFile(io, "stdout", .{});
+    defer stdout.close(io);
+    try stdout.writeStreamingAll(io, "header\n");
+    try formatStdin(gpa, .{}, io, stdin, stdout, &stderr.writer);
+    try stdout.writeStreamingAll(io, "after\n");
+    const output = try tmp.dir.readFileAlloc(io, "stdout", gpa, .limited(1024));
+    defer gpa.free(output);
+    try std.testing.expectEqualStrings("header\nFoo : {}\nafter\n", output);
 }
 
 test "issue 12749: multiline strings preserve trailing whitespace" {
