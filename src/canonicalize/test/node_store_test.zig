@@ -1064,6 +1064,14 @@ test "NodeStore round trip - Diagnostics" {
     try diagnostics.append(gpa, CIR.Diagnostic{
         .unused_variable = .{
             .ident = rand_ident_idx(),
+            .binder = .variable,
+            .region = rand_region(),
+        },
+    });
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .unused_variable = .{
+            .ident = rand_ident_idx(),
+            .binder = .shorthand_record_field,
             .region = rand_region(),
         },
     });

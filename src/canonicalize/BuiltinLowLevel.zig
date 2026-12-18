@@ -45,8 +45,9 @@ pub const IntrinsicId = enum(u8) {
     };
 
     /// Arity for intrinsics whose implementation is emitted at each checked
-    /// call site. Null identifies wrappers lowered through another explicit
-    /// checked protocol.
+    /// call site, and as the body of the wrapper procedure a use of the
+    /// intrinsic as a function value specializes. Null identifies wrappers
+    /// lowered through another explicit checked protocol.
     pub fn callsiteArity(self: IntrinsicId) ?u8 {
         return switch (self) {
             .str_inspect, .structural_eq => null,

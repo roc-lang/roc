@@ -120,6 +120,7 @@ const echo_platform = @import("echo_platform");
 const lsp = @import("lsp");
 const ansi_term = @import("ansi_term.zig");
 const progress = @import("progress.zig");
+const docs_server = @import("docs_server.zig");
 const watch_mod = if (builtin.target.cpu.arch == .wasm32) struct {
     pub const WatchEvent = struct { path: []const u8 };
     pub const WatchCallbackWithContext = *const fn (context: ?*anyopaque, event: WatchEvent) void;
@@ -164,6 +165,7 @@ const install_store = @import("install.zig");
 const host_symbols = @import("host_symbols.zig");
 const link_artifacts = @import("link_artifacts.zig");
 const test_outcome_file = @import("test_outcome_file.zig");
+const expect_diagram = @import("expect_diagram.zig");
 const roc_target = @import("target.zig");
 const target_selection = @import("target_selection.zig");
 pub const targets_validator = @import("targets_validator.zig");
@@ -185,6 +187,7 @@ comptime {
         std.testing.refAllDecls(@import("loc.zig"));
         std.testing.refAllDecls(default_app);
         std.testing.refAllDecls(progress);
+        std.testing.refAllDecls(docs_server);
         std.testing.refAllDecls(targets_validator);
         std.testing.refAllDecls(target_selection);
         std.testing.refAllDecls(platform_validation);
@@ -192,12 +195,14 @@ comptime {
         std.testing.refAllDecls(cli_problem);
         std.testing.refAllDecls(link_artifacts);
         std.testing.refAllDecls(test_outcome_file);
+        std.testing.refAllDecls(expect_diagram);
         std.testing.refAllDecls(@import("builder.zig"));
         std.testing.refAllDecls(@import("host_symbols.zig"));
         std.testing.refAllDecls(host_prelink);
         std.testing.refAllDecls(@import("elf_pie_test.zig"));
         std.testing.refAllDecls(macho_host_prelink);
         std.testing.refAllDecls(macho_patch_link);
+        std.testing.refAllDecls(@import("macho/UnwindInfo.zig"));
         std.testing.refAllDecls(coff_host_prelink);
         std.testing.refAllDecls(coff_import_library);
         std.testing.refAllDecls(coff_patch_link);
@@ -394,6 +399,7 @@ const CliMainError =
     RocTestError ||
     WatchCommandError ||
     std.Thread.SpawnError ||
+    docs_server.ServeError ||
     std.process.SpawnError ||
     std.process.Child.WaitError ||
     std.process.RunError ||
@@ -12364,6 +12370,30 @@ const FastDevLink = struct {
         return out;
     }
 
+    /// Link the platform's host into a record whose unwind room is of
+    /// `unwind_class`, reporting a failure. The caller owns the record.
+    fn prelinkHost(
+        self: *FastDevLink,
+        ctx: *CliCtx,
+        reporter: *progress.Reporter,
+        scratch_dir: []const u8,
+        provides: []const host_prelink.Provide,
+        unwind_class: macho_host_prelink.UnwindClass,
+        target_name: []const u8,
+    ) CliMainError![]align(16) u8 {
+        return fast_dev_link.prelink(ctx, &self.spec, self.job.key, self.job.manager, scratch_dir, provides, unwind_class) catch |err| {
+            reporter.fail();
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols => |link_err| failLink(ctx, link_err, target_name),
+                error.UnexpectedHostLayout, error.HostTooLarge, error.ReadFailed => |host_err| failed: {
+                    std.log.err("Preparing the platform's host for a dev build failed: {s}", .{@errorName(host_err)});
+                    break :failed failLink(ctx, error.LinkFailed, target_name);
+                },
+            };
+        };
+    }
+
     fn deinit(self: *FastDevLink, gpa: Allocator) void {
         self.job.deinit();
         if (!self.published) self.output.discard();
@@ -12403,13 +12433,51 @@ const FastDevLink = struct {
 
         // A Mach-O or COFF host's key covers the provides' kinds and layout
         // sizes, which the images tell; its lookup waits for them.
+        // A Mach-O host's key also covers the class of its unwind room,
+        // which holds the host's unwind tables and the program's. The class
+        // starts as the smallest that holds the program's; a host whose own
+        // tables leave too little of that names the class that holds both.
+        var pool_source = try BuildPoolSource.init(ctx.gpa, build_env);
+        defer pool_source.deinit();
         var provides: []const host_prelink.Provide = &.{};
+        var unwind_need: u64 = 0;
+        var unwind_class: macho_host_prelink.UnwindClass = 0;
+        // A Mach-O link reaches the program before the host is known, as
+        // what it keeps sizes the host's unwind room.
+        var macho_program: macho_patch_link.Program = undefined;
+        if (self.spec.format == .macho) try macho_program.init(ctx.gpa, .{
+            .support = .{ .view = support_view },
+            .units = units,
+            .root = library.images.len,
+            .provides = self.spec.provides,
+            .host_required = self.spec.host_required,
+            .pool = pool_source.source(),
+        });
+        defer if (self.spec.format == .macho) macho_program.deinit(ctx.gpa);
+        if (self.spec.format == .macho) {
+            unwind_need = macho_program.unwind_need;
+            unwind_class = macho_host_prelink.unwindClass(unwind_need) orelse {
+                reporter.fail();
+                return ctx.fail(.{ .dev_program_too_large = .{ .target = target_name } });
+            };
+        }
         if (self.spec.format == .macho or self.spec.format == .coff or self.spec.shared or self.spec.pie) {
             provides = try self.provideLayouts(ctx, support_view, units);
-            if (self.job.outcome == .hashed) self.job.lookupWithLayouts(provides);
+            if (self.job.outcome == .hashed) {
+                self.job.lookupWithLayouts(provides, unwind_class, unwind_need);
+                while (self.job.outcome == .outgrown) {
+                    // Each class holds more than the last, which held less
+                    // than the host's tables and the program's.
+                    unwind_class = macho_host_prelink.unwindClass(unwind_need + self.job.outcome.outgrown) orelse {
+                        reporter.fail();
+                        return ctx.fail(.{ .dev_program_too_large = .{ .target = target_name } });
+                    };
+                    self.job.lookupWithLayouts(provides, unwind_class, unwind_need);
+                }
+            }
         }
         const record_bytes: []align(16) const u8 = switch (self.job.outcome) {
-            .pending, .hashed => unreachable, // waiting joined the job, which always records an outcome, and a lookup by layouts followed
+            .pending, .hashed, .outgrown => unreachable, // waiting joined the job, which always records an outcome, and the lookups by layouts went on until a host that holds the program's tables or none
             .unreadable_input => |path| {
                 reporter.fail();
                 std.log.err("Reading the platform link input {s} failed", .{path});
@@ -12425,18 +12493,26 @@ const FastDevLink = struct {
             .hit => |hit| hit.mapping,
             .miss => miss: {
                 const started = std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
-                const record = fast_dev_link.prelink(ctx, &self.spec, self.job.key, self.job.manager, scratch_dir, provides) catch |err| {
-                    reporter.fail();
-                    return switch (err) {
-                        error.OutOfMemory => error.OutOfMemory,
-                        error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols => |link_err| failLink(ctx, link_err, target_name),
-                        error.UnexpectedHostLayout, error.HostTooLarge, error.ReadFailed => |host_err| failed: {
-                            std.log.err("Preparing the platform's host for a dev build failed: {s}", .{@errorName(host_err)});
-                            break :failed failLink(ctx, error.LinkFailed, target_name);
-                        },
-                    };
-                };
+                var record = try self.prelinkHost(ctx, reporter, scratch_dir, provides, unwind_class, target_name);
                 owned_record = record;
+                if (self.spec.format == .macho) {
+                    const view = macho_host_prelink.View.init(record) catch base.invariant("roc build invariant violated: a host record this build made does not read", .{});
+                    if (view.unwindCapacity() < unwind_need) {
+                        // The host's own unwind tables leave its room too
+                        // little for the program's; the class that holds
+                        // both does, as every link of the host makes the
+                        // same tables.
+                        unwind_class = macho_host_prelink.unwindClass(unwind_need + view.hostUnwindNeed()) orelse {
+                            reporter.fail();
+                            return ctx.fail(.{ .dev_program_too_large = .{ .target = target_name } });
+                        };
+                        self.job.key = self.job.keyFor(provides, unwind_class);
+                        owned_record = null;
+                        ctx.gpa.free(record);
+                        record = try self.prelinkHost(ctx, reporter, scratch_dir, provides, unwind_class, target_name);
+                        owned_record = record;
+                    }
+                }
                 const host_start: []const u8 = switch (self.spec.format) {
                     .elf => (host_prelink.View.init(record) catch base.invariant("roc build invariant violated: a host record this build made does not read", .{})).host(),
                     .macho => (macho_host_prelink.View.init(record) catch base.invariant("roc build invariant violated: a host record this build made does not read", .{})).segments(),
@@ -12454,8 +12530,6 @@ const FastDevLink = struct {
             },
         };
 
-        var pool_source = try BuildPoolSource.init(ctx.gpa, build_env);
-        defer pool_source.deinit();
         var timing: patch_link.Timing = .{};
         var outcome: patch_link.Outcome = .{};
         const linked: patch_link.LinkError!void = switch (self.spec.format) {
@@ -12469,11 +12543,7 @@ const FastDevLink = struct {
             }, &self.output, build_env.postCheckExecutor(), &timing, &outcome),
             .macho => macho_patch_link.link(ctx.gpa, ctx.arena, ctx.io.std_io, .{
                 .host = macho_host_prelink.View.init(record_bytes) catch unreachable, // the job or the prelink admitted the record
-                .support = .{ .view = support_view },
-                .units = units,
-                .root = library.images.len,
-                .host_required = self.spec.host_required,
-                .pool = pool_source.source(),
+                .program = &macho_program,
             }, &self.output, build_env.postCheckExecutor(), &timing, &outcome),
             .coff => coff_patch_link.link(ctx.gpa, ctx.arena, ctx.io.std_io, .{
                 .host = coff_host_prelink.View.init(record_bytes) catch unreachable, // the job or the prelink admitted the record
@@ -13260,6 +13330,11 @@ const CliTestResultItem = struct {
     transcript: []const CliTestTranscriptEvent = &.{},
     failure_detail: ?[]const u8,
     failure_detail_visibility: CliTestFailureDetailVisibility = .always,
+    /// The diagram of a failed top-level expect's intermediate values, drawn
+    /// in place of its source excerpt and `failure_detail`. Built from the
+    /// current checked module and the execution's `failure_detail`, so a
+    /// reused outcome has it too.
+    diagram: ?expect_diagram.Diagram = null,
 };
 
 const CliModuleTestResult = struct {
@@ -13500,6 +13575,7 @@ const CliTestPlan = struct {
 fn deinitCliTestResultItemPayload(allocator: Allocator, result: CliTestResultItem) void {
     deinitCliTestTranscriptEvents(allocator, result.transcript);
     if (result.failure_detail) |message| allocator.free(message);
+    if (result.diagram) |diagram| diagram.deinit(allocator);
 }
 
 fn deinitCliTestResultItemPayloads(allocator: Allocator, results: []const CliTestResultItem) void {
@@ -13851,10 +13927,16 @@ fn appendReusedCliTestOutcome(
         .message => |message| try ctx.gpa.dupe(u8, message),
     };
     errdefer if (failure_detail) |message| ctx.gpa.free(message);
+    const result_region = if (outcome.region) |region| base.Region.from_raw_offsets(region.start, region.end) else testRootRegion(env, root.source);
+    const diagram = if (outcome.detail == .message and !outcome.passed)
+        try expectFailureDiagram(ctx.gpa, env, root, result_region, failure_detail.?)
+    else
+        null;
     own.appendAssumeCapacity(.{
         .result = if (outcome.passed) .passed else .failed,
         .order = root.order,
-        .region = if (outcome.region) |region| base.Region.from_raw_offsets(region.start, region.end) else testRootRegion(env, root.source),
+        .region = result_region,
+        .diagram = diagram,
         .detail_origin = switch (outcome.detail) {
             .none => .none,
             .source => .source,
@@ -14233,6 +14315,21 @@ fn buildExpectFailureDetail(
     return .{
         .message = try message.toOwnedSlice(allocator),
         .visibility = .always,
+    };
+}
+
+/// The diagram of a top-level expect that failed at `failure_region` with
+/// `message`, when the failure is a diagrammed one (`expect_diagram.plan`).
+fn expectFailureDiagram(
+    allocator: Allocator,
+    env: *const ModuleEnv,
+    root: check.CheckedArtifact.RootRequest,
+    failure_region: base.Region,
+    message: []const u8,
+) Allocator.Error!?expect_diagram.Diagram {
+    return switch (root.source) {
+        .statement => |statement| try expect_diagram.plan(allocator, env, statement, failure_region, message),
+        .def, .expr, .required_binding, .hoisted, .literal, .literal_argument => null,
     };
 }
 
@@ -14669,10 +14766,12 @@ fn copyCliTestResultItem(
     else
         null;
     errdefer if (failure_detail) |message| allocator.free(message);
+    const diagram = if (result.diagram) |diagram| try diagram.clone(allocator) else null;
 
     var copied = result;
     copied.transcript = transcript;
     copied.failure_detail = failure_detail;
+    copied.diagram = diagram;
     return copied;
 }
 
@@ -14868,10 +14967,22 @@ fn runInterpreterTestRoots(
                         break :blk message;
                     },
                 };
+                const diagram = switch (err) {
+                    error.ExpectErr => try expectFailureDiagram(ctx.gpa, run.env, run.root, failure_region, message),
+                    error.Crash,
+                    error.DivisionByZero,
+                    error.InvalidHostedFunctionSignature,
+                    error.OutOfMemory,
+                    error.RuntimeError,
+                    error.UnsupportedHostedFunction,
+                    => null,
+                };
+                errdefer if (diagram) |owned| owned.deinit(ctx.gpa);
                 try results.append(ctx.gpa, .{
                     .result = .failed,
                     .order = run.root.order,
                     .region = failure_region,
+                    .diagram = diagram,
                     .detail_origin = if (failure_detail == null) .none else .execution,
                     .reusable = switch (err) {
                         error.OutOfMemory => false,
@@ -15121,10 +15232,12 @@ fn cliTestResultItemFromEval(
             // whose Err failed the expect.
             const message = try ctx.gpa.dupe(u8, failure.message);
             errdefer ctx.gpa.free(message);
+            const failure_region = base.Region.from_raw_offsets(failure.region_start, failure.region_end);
             return .{
                 .result = .failed,
                 .order = run.root.order,
-                .region = base.Region.from_raw_offsets(failure.region_start, failure.region_end),
+                .region = failure_region,
+                .diagram = try expectFailureDiagram(ctx.gpa, run.env, run.root, failure_region, message),
                 .detail_origin = .execution,
                 .transcript = transcript,
                 .failure_detail = message,
@@ -18761,7 +18874,7 @@ fn renderCliTestResultEntry(
             try stdout_body.print("{s}PASS{s}: {f}:{}\n", .{ green, reset, base.bidi.Display{ .bytes = display_path }, region_info.start_line_idx + 1 });
         },
         .failed => {
-            const region_info = source_env.calcRegionInfo(entry.result.region);
+            const region_info = source_env.calcRegionInfo(if (entry.result.diagram) |diagram| diagram.statement else entry.result.region);
             try printTestProblem(
                 allocator,
                 stderr_body,
@@ -18774,6 +18887,7 @@ fn renderCliTestResultEntry(
                 entry.result.failure_detail_visibility,
                 verbose,
                 report_config,
+                entry.result.diagram,
             );
         },
         .compiler_error => {
@@ -18793,6 +18907,7 @@ fn renderCliTestResultEntry(
                 entry.result.failure_detail_visibility,
                 verbose,
                 report_config,
+                null,
             );
         },
     }
@@ -18882,6 +18997,7 @@ fn printTestProblem(
     failure_detail_visibility: CliTestFailureDetailVisibility,
     verbose: bool,
     report_config: reporting.ReportingConfig,
+    diagram: ?expect_diagram.Diagram,
 ) ReportRenderError!void {
     const src = env.getSourceAll();
 
@@ -18914,15 +19030,28 @@ fn printTestProblem(
     var report = try reporting.Report.init(allocator, label, headline, severity, .build);
     defer report.deinit();
 
-    try report.addSourceContext(region_info, path, src, env.getLineStartsAll());
+    if (diagram) |known| {
+        // The diagram shows the expect's source itself, so the report's
+        // location is all the excerpt would add.
+        try report.setFilePosition(path, .{ .line = region_info.start_line_idx + 1, .column = region_info.start_col_idx + 1 });
+        try report.document.startAnnotation(.code_block);
+        try expect_diagram.render(allocator, &report.document, src, known, report_config.getMaxLineWidth());
+        try report.document.endAnnotation();
+        if (known.detail) |detail| {
+            try report.document.addLineBreak();
+            try report.addErrorMessage(detail);
+        }
+    } else {
+        try report.addSourceContext(region_info, path, src, env.getLineStartsAll());
 
-    const should_print_detail = switch (failure_detail_visibility) {
-        .always => true,
-        .verbose_only => verbose,
-    };
-    if (should_print_detail) {
-        if (failure_detail) |msg| {
-            if (severity.isError()) try report.addErrorMessage(msg) else try report.addWarningMessage(msg);
+        const should_print_detail = switch (failure_detail_visibility) {
+            .always => true,
+            .verbose_only => verbose,
+        };
+        if (should_print_detail) {
+            if (failure_detail) |msg| {
+                if (severity.isError()) try report.addErrorMessage(msg) else try report.addWarningMessage(msg);
+            }
         }
     }
 
@@ -21853,155 +21982,42 @@ fn printVerboseStats(writer: anytype, result: *const CheckResult) void {
     }
 }
 
-/// Start an HTTP server to serve the generated documentation.
-///
-/// Single-threaded blocking accept loop on 127.0.0.1:8080. GET-only.
-/// Files are streamed up to a 10 MB cap; anything larger returns 500.
-fn serveDocumentation(ctx: *CliCtx, docs_dir: []const u8) CliMainError!void {
-    const stdout = ctx.io.stdout();
-    const io = ctx.io.std_io;
-
-    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 8080);
-    var server = try address.listen(io, .{ .reuse_address = true });
-    defer server.deinit(io);
-
-    stdout.print("Visit http://localhost:8080 to view the docs at ./{s}/\n", .{docs_dir}) catch {};
-    stdout.print("Press Ctrl+C to stop the server\n", .{}) catch {};
-    ctx.io.flush();
-
-    while (true) {
-        const stream = server.accept(io) catch |err| {
-            ctx.io.stderr().print("Error accepting connection: {}\n", .{err}) catch {};
-            ctx.io.flush();
-            continue;
-        };
-        handleConnection(ctx, stream, docs_dir) catch |err| {
-            ctx.io.stderr().print("Error handling connection: {}\n", .{err}) catch {};
-            ctx.io.flush();
-        };
-    }
-}
-
-/// Handle a single HTTP connection. Closes the stream before returning.
-fn handleConnection(ctx: *CliCtx, stream: std.Io.net.Stream, docs_dir: []const u8) CliMainError!void {
-    const io = ctx.io.std_io;
-    defer stream.close(io);
-
-    var read_buffer: [4096]u8 = undefined;
-    var conn_reader = stream.reader(io, &read_buffer);
-
-    // Read whatever the client has sent so far (we only care about the
-    // request line; the body of a GET is empty).
-    var request_buf: [4096]u8 = undefined;
-    var slices = [_][]u8{request_buf[0..]};
-    const bytes_read = std.Io.Reader.readVec(&conn_reader.interface, &slices) catch |err| switch (err) {
-        error.EndOfStream => 0,
-        error.ReadFailed => return conn_reader.err orelse error.Unexpected,
-    };
-    if (bytes_read == 0) return;
-
-    const request = request_buf[0..bytes_read];
-
-    // Parse the request line: "METHOD PATH HTTP/x.y\r\n..."
-    var lines = std.mem.splitSequence(u8, request, "\r\n");
-    const request_line = lines.next() orelse return;
-
-    var parts = std.mem.splitSequence(u8, request_line, " ");
-    const method = parts.next() orelse return;
-    const path = parts.next() orelse return;
-
-    if (!std.mem.eql(u8, method, "GET")) {
-        try sendResponse(io, stream, "405 Method Not Allowed", "text/plain", "Method Not Allowed");
-        return;
-    }
-
-    // Resolve the URL path to a filesystem path under docs_dir.
-    const file_path = try resolveFilePath(ctx.gpa, docs_dir, path);
-    defer ctx.gpa.free(file_path);
-
-    // Read the file (10 MB cap per response).
-    const file_content = std.Io.Dir.cwd().readFileAlloc(io, file_path, ctx.gpa, .limited(10 * 1024 * 1024)) catch |err| {
-        switch (base.read_file_failure.kind(err)) {
-            .file_not_found => try sendResponse(io, stream, "404 Not Found", "text/plain", "File Not Found"),
-            .out_of_memory, .other => try sendResponse(io, stream, "500 Internal Server Error", "text/plain", "Internal Server Error"),
+/// Writes `text` with each control character (which could otherwise move the
+/// cursor or restyle the terminal) written as a `\xNN` escape, and each
+/// bidirectional control (which could reorder the text around it) spelled out.
+fn writeWithControlsEscaped(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const byte = text[i];
+        if (byte < 0x20 or byte == 0x7f) {
+            try w.writeAll(text[start..i]);
+            try w.print("\\x{x:0>2}", .{byte});
+            i += 1;
+            start = i;
+        } else if (base.bidi.at(text[i..])) |control| {
+            try w.writeAll(text[start..i]);
+            try w.writeAll(control.visible);
+            i += control.utf8.len;
+            start = i;
+        } else {
+            i += 1;
         }
-        return;
-    };
-    defer ctx.gpa.free(file_content);
-
-    const content_type = getContentType(file_path);
-    try sendResponse(io, stream, "200 OK", content_type, file_content);
+    }
+    try w.writeAll(text[start..]);
 }
 
-/// Resolve the URL path against `docs_dir`, expanding directory paths to
-/// their `index.html`. Caller owns the returned slice.
-fn resolveFilePath(gpa: Allocator, docs_dir: []const u8, url_path: []const u8) Allocator.Error![]const u8 {
-    const clean_path = if (url_path.len > 0 and url_path[0] == '/')
-        url_path[1..]
-    else
-        url_path;
-
-    // Empty or trailing-slash paths serve the directory's index.html.
-    if (clean_path.len == 0 or clean_path[clean_path.len - 1] == '/') {
-        return try std.fmt.allocPrint(gpa, "{s}/{s}index.html", .{ docs_dir, clean_path });
-    }
-
-    // If the last path component has an extension, serve it directly;
-    // otherwise treat the path as a directory and serve its index.html.
-    const last_slash = std.mem.findScalarLast(u8, clean_path, '/') orelse 0;
-    const last_component = clean_path[last_slash..];
-    const has_extension = std.mem.findScalar(u8, last_component, '.') != null;
-
-    if (has_extension) {
-        return try std.fmt.allocPrint(gpa, "{s}/{s}", .{ docs_dir, clean_path });
-    } else {
-        return try std.fmt.allocPrint(gpa, "{s}/{s}/index.html", .{ docs_dir, clean_path });
-    }
+test "writeWithControlsEscaped makes terminal and bidirectional controls visible" {
+    var aw = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer aw.deinit();
+    try writeWithControlsEscaped(&aw.writer, "java\x1b[31mscript:\u{202e}x\x7f");
+    try std.testing.expectEqualStrings("java\\x1b[31mscript:<U+202E RLO>x\\x7f", aw.written());
 }
 
-/// Map a file extension to its HTTP Content-Type.
-fn getContentType(file_path: []const u8) []const u8 {
-    if (std.mem.endsWith(u8, file_path, ".html")) {
-        return "text/html; charset=utf-8";
-    } else if (std.mem.endsWith(u8, file_path, ".css")) {
-        return "text/css";
-    } else if (std.mem.endsWith(u8, file_path, ".js")) {
-        return "application/javascript";
-    } else if (std.mem.endsWith(u8, file_path, ".json")) {
-        return "application/json";
-    } else if (std.mem.endsWith(u8, file_path, ".png")) {
-        return "image/png";
-    } else if (std.mem.endsWith(u8, file_path, ".jpg") or std.mem.endsWith(u8, file_path, ".jpeg")) {
-        return "image/jpeg";
-    } else if (std.mem.endsWith(u8, file_path, ".svg")) {
-        return "image/svg+xml";
-    } else {
-        return "text/plain";
-    }
-}
-
-/// Send a full HTTP/1.1 response (headers + body) over a stream.
-fn sendResponse(
-    io: std.Io,
-    stream: std.Io.net.Stream,
-    status: []const u8,
-    content_type: []const u8,
-    body: []const u8,
-) (Allocator.Error || error{WriteFailed})!void {
-    var write_buffer: [4096]u8 = undefined;
-    var stream_writer = stream.writer(io, &write_buffer);
-    const w = &stream_writer.interface;
-
-    try w.print(
-        "HTTP/1.1 {s}\r\n" ++
-            "Content-Type: {s}\r\n" ++
-            "Content-Length: {d}\r\n" ++
-            "Connection: close\r\n" ++
-            "\r\n",
-        .{ status, content_type, body.len },
-    );
-    try w.writeAll(body);
-    try w.flush();
+/// Serves the generated documentation over HTTP until the process is stopped.
+fn serveDocumentation(ctx: *CliCtx, docs_dir: []const u8, port: u16) CliMainError!void {
+    var errors: docs_server.ErrorLog = .{ .writer = ctx.io.stderr() };
+    try docs_server.serve(ctx.gpa, ctx.io.std_io, docs_dir, port, ctx.io.stdout(), &errors);
 }
 
 fn rocBump(ctx: *CliCtx, args_in: cli_args.BumpArgs) CliMainError!void {
@@ -22786,7 +22802,7 @@ fn rocDocs(ctx: *CliCtx, args_in: cli_args.DocsArgs) CliMainError!void {
         try configureDocsSearch(ctx, args_in);
         ctx.io.stdout().print("\nGenerated docs for the builtins\n", .{}) catch {};
         if (args_in.serve) {
-            try serveDocumentation(ctx, args_in.output);
+            try serveDocumentation(ctx, args_in.output, args_in.port);
         }
         return;
     }
@@ -22871,7 +22887,7 @@ fn rocDocs(ctx: *CliCtx, args_in: cli_args.DocsArgs) CliMainError!void {
 
     // Start HTTP server if --serve flag is enabled
     if (args.serve) {
-        try serveDocumentation(ctx, args.output);
+        try serveDocumentation(ctx, args.output, args.port);
     }
 }
 
@@ -23097,9 +23113,32 @@ fn writeDocsSite(
         }
         broken_links.deinit(ctx.gpa);
     }
-    render_html.renderPackageDocs(ctx.gpa, ctx.io.std_io, &package_docs, base_output_dir, &broken_links, if (langref) |*lr| lr else null) catch |err| {
+    var disallowed_links: std.ArrayListUnmanaged(render_html.DisallowedLink) = .empty;
+    defer {
+        for (disallowed_links.items) |link| ctx.gpa.free(link.url);
+        disallowed_links.deinit(ctx.gpa);
+    }
+    render_html.renderPackageDocs(ctx.gpa, ctx.io.std_io, &package_docs, base_output_dir, &broken_links, &disallowed_links, if (langref) |*lr| lr else null) catch |err| {
         return err;
     };
+
+    if (disallowed_links.items.len > 0) {
+        const stderr = ctx.io.stderr();
+        const report_config = ctx.reportConfig(.stderr);
+        try stderr.print("Warning: {d} doc link(s) were rendered as plain text, because their URL scheme is not http, https, or mailto:\n", .{disallowed_links.items.len});
+        for (disallowed_links.items) |link| {
+            const path = if (link.source_path.len > 0) link.source_path else link.source_module;
+            const display_path = try reporting.displayPath(ctx.gpa, path, report_config.source_path_base);
+            defer ctx.gpa.free(display_path);
+            if (link.source_line > 0) {
+                try stderr.print("  {s}:{d}: ", .{ display_path, link.source_line });
+            } else {
+                try stderr.print("  {s}: ", .{display_path});
+            }
+            try writeWithControlsEscaped(stderr, link.url);
+            try stderr.writeAll("\n");
+        }
+    }
 
     if (broken_links.items.len > 0) {
         // Report while the link data is alive, through the writer the CLI
