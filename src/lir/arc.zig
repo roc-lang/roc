@@ -16593,6 +16593,70 @@ test "uniqueness: the owned flag of a fresh list keeps its check when an alias o
     try testing.expectEqual(@as(u64, 0), f.uniqueArgsFor(flag));
 }
 
+test "uniqueness: the owned flag keeps its check when the list reaches a length cut via ptr_store and ptr_load" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const ptr = try f.layouts.insertPtr(f.list_i64);
+    const list = try f.local(f.list_i64);
+    const flag = try f.local(.u64);
+    const p = try f.local(ptr);
+    const done = try f.local(.zst);
+    const x = try f.local(f.list_i64);
+    const len = try f.local(.u64);
+    const cut = try f.local(f.list_i64);
+    const result = try f.local(.i64);
+
+    const ret = try f.ret(result);
+    const result_assign = try f.assignI64(result, 1, ret);
+    const cut_assign = try f.store.addLowLevelStmt(cut, .list_set_len_unsafe, &.{ x, len }, result_assign, .test_fixture);
+    const len_assign = try f.store.addCFStmt(.{ .assign_literal = .{
+        .target = len,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = cut_assign,
+    } }, .test_fixture);
+    const load = try f.store.addLowLevelStmt(x, .ptr_load, &.{p}, len_assign, .test_fixture);
+    const write = try f.store.addLowLevelStmt(done, .ptr_store, &.{ p, list }, load, .test_fixture);
+    const alloca = try f.store.addLowLevelStmt(p, .ptr_alloca, &.{}, write, .test_fixture);
+    const measure = try f.store.addLowLevelStmt(flag, .list_owned_unique, &.{list}, alloca, .test_fixture);
+    const body = try f.assignList(list, &.{}, measure);
+    _ = try f.addProc(&.{}, body, .i64);
+
+    try f.run();
+    try testing.expectEqual(@as(u64, 0), f.uniqueArgsFor(flag));
+}
+
+test "uniqueness: the owned flag keeps its check when the list reaches a length cut via list_map_write_unsafe and list_move_out_unsafe" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const list_of_lists = try f.layouts.insertList(f.list_i64);
+    const list = try f.local(f.list_i64);
+    const flag = try f.local(.u64);
+    const outer0 = try f.local(list_of_lists);
+    const outer1 = try f.local(list_of_lists);
+    const idx = try f.local(.u64);
+    const m = try f.local(f.list_i64);
+    const cut = try f.local(f.list_i64);
+    const result = try f.local(.i64);
+
+    const ret = try f.ret(result);
+    const result_assign = try f.assignI64(result, 1, ret);
+    const cut_assign = try f.store.addLowLevelStmt(cut, .list_set_len_unsafe, &.{ m, idx }, result_assign, .test_fixture);
+    const move_out = try f.store.addLowLevelStmt(m, .list_move_out_unsafe, &.{ outer1, idx }, cut_assign, .test_fixture);
+    const write = try f.store.addLowLevelStmt(outer1, .list_map_write_unsafe, &.{ outer0, idx, list }, move_out, .test_fixture);
+    const idx_assign = try f.store.addCFStmt(.{ .assign_literal = .{
+        .target = idx,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = write,
+    } }, .test_fixture);
+    const outer_assign = try f.assignList(outer0, &.{}, idx_assign);
+    const measure = try f.store.addLowLevelStmt(flag, .list_owned_unique, &.{list}, outer_assign, .test_fixture);
+    const body = try f.assignList(list, &.{}, measure);
+    _ = try f.addProc(&.{}, body, .i64);
+
+    try f.run();
+    try testing.expectEqual(@as(u64, 0), f.uniqueArgsFor(flag));
+}
+
 test "uniqueness: the owned flag read through a borrowed alias of a fresh list is check-free" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();

@@ -113,6 +113,61 @@ const BodyFlows = struct {
         }
     }
 
+    fn noteDyn(self: *BodyFlows, store: *const LirStore, dyn_stmt: anytype) Allocator.Error!void {
+        const target = dyn_stmt.target orelse return;
+        switch (store.stmtRow(dyn_stmt.data)) {
+            .frame_alloc,
+            .table_entry,
+            .tag_discriminant,
+            .slot_alloc,
+            .eq,
+            .hash,
+            .inspect,
+            => {},
+            .copy => |op| try self.add(op.src, target),
+            .field_addr => |op| try self.add(op.base, target),
+            .list_item_addr => |op| try self.add(op.list, target),
+            .box_payload_addr => |op| try self.add(op.box, target),
+            .tag_payload_addr => |op| try self.add(op.base, target),
+            .record => |op| {
+                const fields = store.getLocalSpan(op.fields);
+                for (0..GuardedList.borrowLen(fields)) |i| try self.add(GuardedList.at(fields, i), target);
+            },
+            .record_update => |op| {
+                try self.add(op.base, target);
+                const values = store.getLocalSpan(op.values);
+                for (0..GuardedList.borrowLen(values)) |i| try self.add(GuardedList.at(values, i), target);
+            },
+            .tag => |op| {
+                const payloads = store.getLocalSpan(op.payloads);
+                for (0..GuardedList.borrowLen(payloads)) |i| try self.add(GuardedList.at(payloads, i), target);
+            },
+            .list => |op| {
+                const elems = store.getLocalSpan(op.elems);
+                for (0..GuardedList.borrowLen(elems)) |i| try self.add(GuardedList.at(elems, i), target);
+            },
+            .box => |op| try self.add(op.payload, target),
+            .slot_store => |op| {
+                try self.add(op.slot, target);
+                try self.add(op.value, target);
+            },
+            .call_erased => |op| {
+                try self.add(op.closure, target);
+                if (op.args) |args| try self.add(args, target);
+                if (op.reuse_source.get()) |reuse| try self.add(reuse, target);
+            },
+            .closure => |op| {
+                try self.add(op.capture, target);
+                if (op.reuse) |reuse| try self.add(reuse, target);
+            },
+            .view => |op| {
+                try self.add(op.address, target);
+                if (op.owner) |owner| try self.add(owner, target);
+            },
+            .adapt => |op| try self.add(op.src, target),
+        }
+    }
+
     fn noteStmt(self: *BodyFlows, store: *const LirStore, stmt: LIR.CFStmt) Allocator.Error!void {
         switch (stmt) {
             .assign_ref => |assign| switch (assign.op.kind) {
@@ -131,16 +186,30 @@ const BodyFlows = struct {
                 };
                 const effect = store.stmtRow(assign.rc_effect);
                 const all_args: u64 = std.math.maxInt(u64);
-                const held: u64 = if (effect.retain_result)
+                const effect_held: u64 = if (effect.retain_result and effect.result_borrows_args == 0)
                     all_args
                 else
                     effect.consume_args | effect.result_aliases_consumed_args | effect.result_shares_args |
                         effect.result_borrows_args | effect.retain_args;
+                const held = assign.op.resultMayHoldArgMask() | effect_held;
                 for (0..@min(arg_count, 64)) |i| {
                     if ((held & (@as(u64, 1) << @intCast(i))) == 0) continue;
                     try self.add(GuardedList.at(args, i), assign.target);
                 }
+                if (effect.args_stored_into != 0) {
+                    const stored_raw = effect.consume_args | effect.retain_args;
+                    const stored = if (stored_raw != 0) stored_raw else ~effect.args_stored_into;
+                    for (0..@min(arg_count, 64)) |dst| {
+                        if ((effect.args_stored_into & (@as(u64, 1) << @intCast(dst))) == 0) continue;
+                        const dst_local = GuardedList.at(args, dst);
+                        for (0..@min(arg_count, 64)) |src| {
+                            if ((stored & (@as(u64, 1) << @intCast(src))) == 0) continue;
+                            try self.add(GuardedList.at(args, src), dst_local);
+                        }
+                    }
+                }
             },
+            .dyn => |dyn_stmt| try self.noteDyn(store, dyn_stmt),
             // A callee may return what it was given, and a container or a
             // write holds what it was built from.
             .assign_call,
@@ -149,7 +218,6 @@ const BodyFlows = struct {
             .assign_list,
             .assign_struct,
             .assign_tag,
-            .dyn,
             .store_struct,
             .store_tag,
             .set_local,
@@ -227,4 +295,47 @@ pub fn answerNeedsOnlyWindow(store: *const LirStore, body: CFStmtId, list: Local
 
 fn flowSourceOrder(source: LocalId, flow: Flow) std.math.Order {
     return std.math.order(@backingInt(source), @backingInt(flow.source));
+}
+
+test "gate refuses list stored via ptr_store and loaded via ptr_load before list_set_len_unsafe" {
+    const testing = std.testing;
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+
+    const list = try store.addLocal(.{ .layout_idx = .u64 });
+    const p = try store.addLocal(.{ .layout_idx = .u64 });
+    const done = try store.addLocal(.{ .layout_idx = .zst });
+    const x = try store.addLocal(.{ .layout_idx = .u64 });
+    const len = try store.addLocal(.{ .layout_idx = .u64 });
+    const cut = try store.addLocal(.{ .layout_idx = .u64 });
+
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = cut } }, .test_fixture);
+    const set_len = try store.addLowLevelStmt(cut, .list_set_len_unsafe, &.{ x, len }, ret, .test_fixture);
+    const load = try store.addLowLevelStmt(x, .ptr_load, &.{p}, set_len, .test_fixture);
+    const write = try store.addLowLevelStmt(done, .ptr_store, &.{ p, list }, load, .test_fixture);
+    const alloca = try store.addLowLevelStmt(p, .ptr_alloca, &.{}, write, .test_fixture);
+    const body = try store.addCFStmt(.{ .assign_list = .{ .target = list, .elems = LIR.LocalSpan.empty(), .next = alloca } }, .test_fixture);
+
+    try testing.expect(!try answerNeedsOnlyWindow(&store, body, list, testing.allocator));
+}
+
+test "gate refuses list moved into outer list via list_map_write_unsafe and extracted via list_move_out_unsafe" {
+    const testing = std.testing;
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+
+    const list = try store.addLocal(.{ .layout_idx = .u64 });
+    const outer0 = try store.addLocal(.{ .layout_idx = .u64 });
+    const outer1 = try store.addLocal(.{ .layout_idx = .u64 });
+    const idx = try store.addLocal(.{ .layout_idx = .u64 });
+    const m = try store.addLocal(.{ .layout_idx = .u64 });
+    const cut = try store.addLocal(.{ .layout_idx = .u64 });
+
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = cut } }, .test_fixture);
+    const set_len = try store.addLowLevelStmt(cut, .list_set_len_unsafe, &.{ m, idx }, ret, .test_fixture);
+    const move_out = try store.addLowLevelStmt(m, .list_move_out_unsafe, &.{ outer1, idx }, set_len, .test_fixture);
+    const write = try store.addLowLevelStmt(outer1, .list_map_write_unsafe, &.{ outer0, idx, list }, move_out, .test_fixture);
+    const body = try store.addCFStmt(.{ .assign_list = .{ .target = list, .elems = LIR.LocalSpan.empty(), .next = write } }, .test_fixture);
+
+    try testing.expect(!try answerNeedsOnlyWindow(&store, body, list, testing.allocator));
 }
