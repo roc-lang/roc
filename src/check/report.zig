@@ -2187,7 +2187,7 @@ pub const ReportBuilder = struct {
 
         var var_hint: [9]Doc = undefined;
         var var_hints: [1][]const Doc = undefined;
-        const hints: []const []const Doc = if (self.sharedVarCallee(ctx.call_expr)) |var_ident| blk: {
+        const hints: []const []const Doc = if (self.sharedVarCallee(ctx.callee_var)) |var_ident| blk: {
             var_hint = varNotGeneralizedHint(var_ident);
             var_hints[0] = &var_hint;
             break :blk &var_hints;
@@ -2237,15 +2237,13 @@ pub const ReportBuilder = struct {
         }
     }
 
-    /// The mutable variable `call` calls, when the program reads it more than
-    /// once: its uses share its one type, so another use may be what gave
-    /// this call's parameter the type it has.
-    fn sharedVarCallee(self: *Self, call: CIR.Expr.Idx) ?Ident.Idx {
-        std.debug.print("DBG13728 call kind={s}\n", .{@tagName(self.can_ir.store.exprKind(call))});
-        const var_call = var_uses.calleeVar(&self.can_ir.store, call) orelse return null;
-        std.debug.print("DBG13728 several={}\n", .{var_uses.hasSeveralReads(&self.can_ir.store, var_call.binder)});
-        if (!var_uses.hasSeveralReads(&self.can_ir.store, var_call.binder)) return null;
-        return var_call.ident;
+    /// The name of the mutable variable a call's callee reads, when the
+    /// program reads it more than once: its uses share its one type, so
+    /// another use may be what gave this call's parameter the type it has.
+    fn sharedVarCallee(self: *Self, callee_var: ?CIR.Pattern.Idx) ?Ident.Idx {
+        const binder = callee_var orelse return null;
+        if (!var_uses.hasSeveralReads(&self.can_ir.store, binder)) return null;
+        return self.can_ir.store.patternView(binder).var_assign.get(.ident);
     }
 
     /// Why every use of the mutable variable `ident` shares one type.

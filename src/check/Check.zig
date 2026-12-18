@@ -37627,6 +37627,8 @@ const CallCheck = struct {
     derived: DerivedMethodCallee = undefined,
     func_var: Var = undefined,
     func_name: ?Ident.Idx = null,
+    /// The mutable variable the callee reads, when it reads one.
+    callee_var: ?CIR.Pattern.Idx = null,
     shape_func: types_mod.Func = undefined,
     shape_result: unifier.Result = undefined,
     arg_index: u32 = 0,
@@ -37645,6 +37647,7 @@ fn callArgContext(
     return .{ .fn_call_arg = .{
         .fn_name = state.func_name,
         .call_expr = call_expr,
+        .callee_var = state.callee_var,
         .arg_index = arg_index,
         .num_args = @intCast(call_arg_expr_idxs.len),
         .arg_region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(call_arg_expr_idxs[arg_index])),
@@ -37726,6 +37729,10 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
             state.func_var = func_var;
             const func_name: ?Ident.Idx = self.getExprPatternIdent(call.func);
             state.func_name = func_name;
+            state.callee_var = if (self.localLookupPattern(call.func)) |pattern|
+                (if (self.cir.store.patternKind(pattern) == .var_assign) pattern else null)
+            else
+                null;
 
             // Determine whether a concrete callee already fixes arity, solely
             // to select the arity diagnostic for the call-shape relation

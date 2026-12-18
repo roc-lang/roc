@@ -162,6 +162,10 @@ pub const Context = union(enum) {
         fn_name: ?Ident.Idx,
         /// The whole call expr
         call_expr: CIR.Expr.Idx,
+        /// The mutable variable the callee reads, when it reads one. Recorded
+        /// while checking, because a call whose argument fails is replaced
+        /// by a runtime error before the report is built.
+        callee_var: ?CIR.Pattern.Idx = null,
         /// 0-based index of the argument
         arg_index: u32,
         /// Total number of arguments
