@@ -323,6 +323,9 @@ const ProcArcDomain = struct {
                 const resource_frame_index = requiredFrameIndex(global_local_index, resource_local);
                 resource_frames.set(resource_frame_index);
             }
+            for (solution.extraAnchorsOf(local)) |anchor| {
+                resource_frames.set(requiredFrameIndex(global_local_index, anchor));
+            }
         }
 
         var resource_count: usize = 0;
@@ -344,6 +347,11 @@ const ProcArcDomain = struct {
         for (frame_locals) |local| {
             const leader_frame_index = requiredFrameIndex(global_local_index, solution.leaderOf(local));
             group_member_counts[leader_frame_index] += 1;
+            // A borrow with several anchors reads each anchor's group, so
+            // every one of them leads a group of its own.
+            for (solution.extraAnchorsOf(local)) |anchor| {
+                group_member_counts[requiredFrameIndex(global_local_index, anchor)] += 1;
+            }
         }
 
         var group_count: usize = 0;
@@ -2392,7 +2400,14 @@ const ArcPlanStep = struct {
     preserve_consumed_args: u64 = 0,
     transfer_mask: u64 = 0,
     transfer_positions: PlanSpan = .{},
-    transfer_single: bool = false,
+    operand_units: packed struct {
+        /// The step's single refcounted operand moves its unit into the
+        /// target instead of being retained for it.
+        transfer_single: bool = false,
+        /// The aggregate is a borrow of its single refcounted operand: no
+        /// operand unit moves into it and none is retained for it.
+        borrow_operands: bool = false,
+    } = .{},
     /// An erased call moves its closure's unit into the callee.
     transfer_closure: bool = false,
     reuse_unique: bool = false,
@@ -2431,7 +2446,7 @@ const ArcPlanStep = struct {
         self.preserve_consumed_args = 0;
         self.transfer_mask = 0;
         self.transfer_positions.len = 0;
-        self.transfer_single = false;
+        self.operand_units = .{};
         self.transfer_closure = false;
         self.reuse_unique = false;
         self.low_level_flags = .{};
@@ -3212,7 +3227,7 @@ const Inserter = struct {
                 const assign = self.store.stmtRow(assign_stmt.data);
                 break :blk_assign blk: {
                     if (assign.capture.get()) |capture| {
-                        if (!step.transfer_single) next = try self.retainLocalIfRc(capture, .{ .stmt = at, .reason = .stored_payload }, next);
+                        if (!step.operand_units.transfer_single) next = try self.retainLocalIfRc(capture, .{ .stmt = at, .reason = .stored_payload }, next);
                     }
                     break :blk try self.store.addCFStmt(.{ .assign_packed_erased_fn = .{
                         .target = assign_stmt.target,
@@ -3286,18 +3301,46 @@ const Inserter = struct {
                 next = try self.retainSpanExceptPositions(assign.elems, step.transfer_positions.of(u32, &self.arc_plans.positions), .{ .stmt = at, .reason = .stored_in_aggregate }, next);
                 break :blk try self.addWithNext(stmt, next, origin);
             },
-            inline .assign_struct, .store_struct => |assign| blk: {
+            .assign_struct => |assign| blk: {
+                if (step.operand_units.borrow_operands) {
+                    var borrowed = assign;
+                    borrowed.borrowed = true;
+                    borrowed.next = next;
+                    break :blk try self.store.addCFStmt(.{ .assign_struct = borrowed }, origin);
+                }
                 next = try self.retainSpanExceptPositions(assign.fields, step.transfer_positions.of(u32, &self.arc_plans.positions), .{ .stmt = at, .reason = .stored_in_aggregate }, next);
                 break :blk try self.addWithNext(stmt, next, origin);
             },
-            inline .assign_tag, .store_tag => |assign| blk: {
+            .store_struct => |assign| blk: {
+                next = try self.retainSpanExceptPositions(assign.fields, step.transfer_positions.of(u32, &self.arc_plans.positions), .{ .stmt = at, .reason = .stored_in_aggregate }, next);
+                break :blk try self.addWithNext(stmt, next, origin);
+            },
+            .assign_tag => |assign| blk: {
+                if (step.operand_units.borrow_operands) {
+                    var borrowed = assign;
+                    borrowed.borrowed = true;
+                    borrowed.next = next;
+                    break :blk try self.store.addCFStmt(.{ .assign_tag = borrowed }, origin);
+                }
                 if (assign.payload) |payload| {
-                    if (!step.transfer_single) next = try self.retainLocalIfRc(payload, .{ .stmt = at, .reason = .stored_payload }, next);
+                    if (!step.operand_units.transfer_single) next = try self.retainLocalIfRc(payload, .{ .stmt = at, .reason = .stored_payload }, next);
+                }
+                break :blk try self.addWithNext(stmt, next, origin);
+            },
+            .store_tag => |assign| blk: {
+                if (assign.payload) |payload| {
+                    if (!step.operand_units.transfer_single) next = try self.retainLocalIfRc(payload, .{ .stmt = at, .reason = .stored_payload }, next);
                 }
                 break :blk try self.addWithNext(stmt, next, origin);
             },
             .set_local => |assign| blk: {
                 if (assign.target != assign.value and step.retain_set_target) next = try self.retainLocalIfRc(assign.target, .{ .stmt = at, .reason = .alias_bind }, next);
+                if (assign.mode == .initialize_join_param and assign.target != assign.value and self.isBindingBorrowed(assign.target)) {
+                    var borrowed = assign;
+                    borrowed.borrowed = true;
+                    borrowed.next = next;
+                    break :blk try self.store.addCFStmt(.{ .set_local = borrowed }, origin);
+                }
                 break :blk try self.addWithNext(stmt, next, origin);
             },
             .dyn => |dyn_stmt| blk: {
@@ -3524,22 +3567,25 @@ const Inserter = struct {
                 .assign_ref => |assign| {
                     const step = try self.nextArcPlanStep(segment.plan_index, segment.cursor);
                     const any_views = self.dismantles.views.count() != 0;
+                    // A representation alias carries its source's bytes, so
+                    // an alias of it records the shell of that source.
+                    const shell_source = if (assign.op.kind == .local) self.solution.representationSourceOf(assign.op.source) else assign.op.source;
                     if (any_views and assign.op.kind == .field and self.viewForEmission(assign.target) != null and self.isBindingBorrowed(assign.target)) {
                         // A view copies its container's representation,
                         // including slots already given away on this path.
                         step.residual_shell_absent_mask = try self.viewShellAbsentMask(&segment.owned, assign.target);
                         step.residual_shell_view = .some(assign.target);
-                    } else if (any_views and assign.op.kind == .local and self.viewForEmission(assign.op.source) != null and self.isBindingBorrowed(assign.op.source) and
-                        self.store.getLocal(assign.op.source).layout_idx == self.store.getLocal(assign.target).layout_idx)
+                    } else if (any_views and assign.op.kind == .local and self.viewForEmission(shell_source) != null and self.isBindingBorrowed(shell_source) and
+                        self.store.getLocal(shell_source).layout_idx == self.store.getLocal(assign.target).layout_idx)
                     {
-                        step.residual_shell_absent_mask = try self.viewShellAbsentMask(&segment.owned, assign.op.source);
-                        step.residual_shell_view = .some(assign.op.source);
+                        step.residual_shell_absent_mask = try self.viewShellAbsentMask(&segment.owned, shell_source);
+                        step.residual_shell_view = .some(shell_source);
                     } else if (assign.op.kind == .local and
-                        self.store.getLocal(assign.op.source).layout_idx == self.store.getLocal(assign.target).layout_idx and
-                        self.layouts.getLayout(self.store.getLocal(assign.op.source).layout_idx).tag == .struct_ and
-                        self.localContainsRefcounted(assign.op.source))
+                        self.store.getLocal(shell_source).layout_idx == self.store.getLocal(assign.target).layout_idx and
+                        self.layouts.getLayout(self.store.getLocal(shell_source).layout_idx).tag == .struct_ and
+                        self.localContainsRefcounted(shell_source))
                     {
-                        const source_unit = self.unitOf(assign.op.source);
+                        const source_unit = self.unitOf(shell_source);
                         if (self.dismantleFor(source_unit)) |container| {
                             if (segment.owned.contains(source_unit)) {
                                 step.residual_shell_absent_mask = container.full_mask & ~segment.owned.residualMask(source_unit);
@@ -3555,12 +3601,12 @@ const Inserter = struct {
                             // a representation-only struct even when no
                             // partial-field container domain was needed.
                             step.residual_shell_all_rc_fields_absent = true;
-                        } else if (self.isBindingBorrowed(assign.op.source)) {
+                        } else if (self.isBindingBorrowed(shell_source)) {
                             // A borrowed struct lives only as long as the
                             // ownership place it borrows from. Once that
                             // place's unit has left the path state, the
                             // borrow keeps only its inline representation.
-                            const place_unit = self.unitOf(self.ownershipPlaceLeader(assign.op.source));
+                            const place_unit = self.unitOf(self.ownershipPlaceLeader(shell_source));
                             if (!segment.owned.contains(place_unit) and !self.isBindingBorrowed(place_unit)) {
                                 step.residual_shell_all_rc_fields_absent = true;
                             }
@@ -3635,7 +3681,7 @@ const Inserter = struct {
                     self.death_scratch.clearRetainingCapacity();
                     if (moved_residual) |release| try self.death_scratch.append(self.lane_allocator, release);
                     try self.postStmtDeaths(&segment.owned, &singles, null, assign.next, self.death_scratch);
-                    try self.copyDeathScratchToStep(step);
+                    try self.copyDeathScratchToStep(step, &segment.owned);
                 },
                 .dyn => |dyn_stmt| try self.planDynStmt(segment, dyn_stmt),
                 .init_uninitialized => |uninit| {
@@ -3678,7 +3724,7 @@ const Inserter = struct {
                     } else {
                         try self.noteCallResultDeathIfUnused(&segment.owned, assign.target, transfer.args.demanded.ret_mode, assign.next, self.death_scratch);
                         try self.postStmtDeaths(&segment.owned, &.{}, assign.args, assign.next, self.death_scratch);
-                        try self.copyDeathScratchToStep(step);
+                        try self.copyDeathScratchToStep(step, &segment.owned);
                     }
                 },
                 .assign_call_erased => |assign_stmt| {
@@ -3705,7 +3751,7 @@ const Inserter = struct {
                         try self.noteCallResultDeathIfUnused(&segment.owned, assign_stmt.target, .owned, assign_stmt.next, self.death_scratch);
                         const singles = [_]LIR.LocalId{ assign.closure, owner };
                         try self.postStmtDeaths(&segment.owned, &singles, assign.args, assign_stmt.next, self.death_scratch);
-                        try self.copyDeathScratchToStep(step);
+                        try self.copyDeathScratchToStep(step, &segment.owned);
                     }
                 },
                 .assign_packed_erased_fn => |assign_stmt| {
@@ -3713,7 +3759,7 @@ const Inserter = struct {
                     const step = try self.nextArcPlanStep(segment.plan_index, segment.cursor);
                     const transfer = try self.transferForPackedErased(&segment.owned, assign_stmt);
                     step.pre_release = if (transfer.release_old_target) self.releaseDecision(assign_stmt.target) else null;
-                    step.transfer_single = transfer.transfer_single;
+                    step.operand_units.transfer_single = transfer.transfer_single;
                     step.reuse_unique = transfer.reuse_unique;
                     if (transfer.preserve_reuse) try self.appendStepRetain(step, .{ .local = assign.reuse.get().?, .reason = .reuse_source_preserved });
                     const singles = [_]LIR.LocalId{ assign.capture.get() orelse assign_stmt.target, assign.reuse.get() orelse assign_stmt.target, assign_stmt.target };
@@ -3771,32 +3817,48 @@ const Inserter = struct {
                 .assign_struct => |assign| {
                     const step = try self.nextArcPlanStep(segment.plan_index, segment.cursor);
                     self.transfer_position_scratch.clearRetainingCapacity();
-                    const transfer = try self.transferForAggregate(&segment.owned, assign.fields, assign.target, assign.next, self.transfer_position_scratch);
-                    step.pre_release = if (transfer.release_old_target) self.releaseDecision(assign.target) else null;
-                    try step.transfer_positions.append(u32, self.solve_allocator, &self.arc_plans.positions, self.transfer_position_scratch.items);
                     const singles = [_]LIR.LocalId{assign.target};
-                    self.death_scratch.clearRetainingCapacity();
-                    // A container stored whole while it is read again
-                    // afterwards is retained after the store; the fields
-                    // nothing reads afterwards are then released from it, so
-                    // the aggregate holds their only unit.
-                    const fields = self.store.getLocalSpan(assign.fields);
-                    for (0..GuardedList.borrowLen(fields)) |position| {
-                        const position8 = std.math.cast(u8, position) orelse break;
-                        if (std.mem.findScalar(u32, self.transfer_position_scratch.items, position8) != null) continue;
-                        const local = GuardedList.at(fields, position);
-                        if (try self.wholeMoveResidual(&segment.owned, segment.cursor, position, assign.fields, local)) |release| {
-                            try self.death_scratch.append(self.lane_allocator, release);
+                    if (self.aggregateBorrowsOperand(assign.target, self.store.getLocalSpan(assign.fields))) {
+                        // A borrowed aggregate holds no unit: its single
+                        // refcounted operand keeps its own.
+                        step.operand_units.borrow_operands = true;
+                        step.pre_release = if (try self.takeRebindTarget(&segment.owned, assign.target)) self.releaseDecision(assign.target) else null;
+                        try self.finishArcPlanStepDeaths(step, &segment.owned, &singles, assign.fields, assign.next);
+                    } else {
+                        const transfer = try self.transferForAggregate(&segment.owned, assign.fields, assign.target, assign.next, self.transfer_position_scratch);
+                        step.pre_release = if (transfer.release_old_target) self.releaseDecision(assign.target) else null;
+                        try step.transfer_positions.append(u32, self.solve_allocator, &self.arc_plans.positions, self.transfer_position_scratch.items);
+                        self.death_scratch.clearRetainingCapacity();
+                        // A container stored whole while it is read again
+                        // afterwards is retained after the store; the fields
+                        // nothing reads afterwards are then released from it,
+                        // so the aggregate holds their only unit.
+                        const fields = self.store.getLocalSpan(assign.fields);
+                        for (0..GuardedList.borrowLen(fields)) |position| {
+                            const position8 = std.math.cast(u8, position) orelse break;
+                            if (std.mem.findScalar(u32, self.transfer_position_scratch.items, position8) != null) continue;
+                            const local = GuardedList.at(fields, position);
+                            if (try self.wholeMoveResidual(&segment.owned, segment.cursor, position, assign.fields, local)) |release| {
+                                try self.death_scratch.append(self.lane_allocator, release);
+                            }
                         }
+                        try self.postStmtDeaths(&segment.owned, &singles, assign.fields, assign.next, self.death_scratch);
+                        try self.copyDeathScratchToStep(step, &segment.owned);
                     }
-                    try self.postStmtDeaths(&segment.owned, &singles, assign.fields, assign.next, self.death_scratch);
-                    try self.copyDeathScratchToStep(step);
                 },
                 .assign_tag => |assign| {
                     const step = try self.nextArcPlanStep(segment.plan_index, segment.cursor);
-                    const transfer = try self.transferForSingle(&segment.owned, assign.payload, assign.target, assign.next);
-                    step.pre_release = if (transfer.release_old_target) self.releaseDecision(assign.target) else null;
-                    step.transfer_single = transfer.transfer_single;
+                    const payload_operand = [_]LIR.LocalId{assign.payload orelse assign.target};
+                    if (assign.payload != null and self.aggregateBorrowsOperand(assign.target, payload_operand[0..])) {
+                        // A borrowed tag holds no unit: its payload keeps its
+                        // own.
+                        step.operand_units.borrow_operands = true;
+                        step.pre_release = if (try self.takeRebindTarget(&segment.owned, assign.target)) self.releaseDecision(assign.target) else null;
+                    } else {
+                        const transfer = try self.transferForSingle(&segment.owned, assign.payload, assign.target, assign.next);
+                        step.pre_release = if (transfer.release_old_target) self.releaseDecision(assign.target) else null;
+                        step.operand_units.transfer_single = transfer.transfer_single;
+                    }
                     const singles = [_]LIR.LocalId{ assign.payload orelse assign.target, assign.target };
                     try self.finishArcPlanStepDeaths(step, &segment.owned, &singles, null, assign.next);
                 },
@@ -3810,7 +3872,7 @@ const Inserter = struct {
                 .store_tag => |assign| {
                     const step = try self.nextArcPlanStep(segment.plan_index, segment.cursor);
                     if (assign.payload) |payload| {
-                        step.transfer_single = try self.singleTransfer(payload, assign.next, assign.dest, &segment.owned);
+                        step.operand_units.transfer_single = try self.singleTransfer(payload, assign.next, assign.dest, &segment.owned);
                     }
                     const singles = [_]LIR.LocalId{assign.payload orelse assign.dest};
                     try self.finishArcPlanStepDeaths(step, &segment.owned, &singles, null, assign.next);
@@ -4099,8 +4161,39 @@ const Inserter = struct {
         try step.pre_retain.append(PreRetain, self.solve_allocator, &self.arc_plans.retains, &.{retain});
     }
 
-    fn copyDeathScratchToStep(self: *Inserter, step: *ArcPlanStep) ResourceError!void {
+    /// Ends the step's planning with the units that die right after it: the
+    /// collected whole-unit deaths, then the fields that nothing observes
+    /// past it of containers that are still read afterwards.
+    fn copyDeathScratchToStep(self: *Inserter, step: *ArcPlanStep, owned: *OwnedSet) ResourceError!void {
+        try self.appendFieldDeaths(owned, self.dismantles.fieldDeathsAfter(step.stmt), self.death_scratch, self.lane_allocator);
         try step.post_release.append(ReleaseDecision, self.solve_allocator, &self.arc_plans.releases, self.death_scratch.items);
+    }
+
+    /// Releases the fields that dismantle analysis found observed on no path
+    /// past this point, of each container this path still holds, and removes
+    /// them from the container's residual mask. The container stays present
+    /// for its later reads of other fields or of its scalar bytes. These are
+    /// the RC statements the container's death would have emitted for those
+    /// fields, placed at the earliest point the fields' lifetimes permit
+    /// (design.md "RC Planning and Materialization").
+    fn appendFieldDeaths(
+        self: *Inserter,
+        owned: *OwnedSet,
+        deaths: []const arc_dismantle.Take,
+        releases: *std.ArrayList(ReleaseDecision),
+        allocator: Allocator,
+    ) ResourceError!void {
+        for (deaths) |death| {
+            const root = self.unitOf(death.root);
+            if (!owned.contains(root)) continue;
+            // Dismantle analysis commits every death entry's root as an
+            // ordinary container in the same step that records the entry.
+            if (self.dismantleFor(root) == null) arcInvariant("ARC field death had no committed container");
+            const mask = owned.residualMask(root) & death.field_mask;
+            if (mask == 0) continue;
+            try owned.takeResidualField(root, mask);
+            try releases.append(allocator, .{ .residual = .{ .value = root, .field_mask = mask, .extent = .fields } });
+        }
     }
 
     fn finishArcPlanStepDeaths(
@@ -4113,7 +4206,7 @@ const Inserter = struct {
     ) ResourceError!void {
         self.death_scratch.clearRetainingCapacity();
         try self.postStmtDeaths(owned, singles, span, next, self.death_scratch);
-        try self.copyDeathScratchToStep(step);
+        try self.copyDeathScratchToStep(step, owned);
     }
 
     fn setPlanTerminalState(self: *Inserter, plan_index: u32, owned: *const OwnedSet) ResourceError!void {
@@ -4731,6 +4824,9 @@ const Inserter = struct {
             try plan.entry_releases.append(self.solve_allocator, self.releaseDecisionFrom(bit, segment.owned.entryAt(bit)));
             try segment.owned.putEntry(bit, .{});
         }
+        // A container this successor still reads may hold fields it never
+        // observes: they die here too.
+        try self.appendFieldDeaths(&segment.owned, self.dismantles.fieldDeathsAtEntry(segment.cursor), &plan.entry_releases, self.solve_allocator);
     }
 
     fn scheduleSolveJoinProcess(self: *Inserter, tasks: *std.ArrayList(SolveTask), summary: *JoinSummary) ResourceError!void {
@@ -5255,6 +5351,19 @@ const Inserter = struct {
         return self.ownership.isBorrowed(local);
     }
 
+    /// True when a borrowed `assign_struct` or `assign_tag` target borrows
+    /// its single refcounted operand. A borrowed aggregate with no
+    /// refcounted operand is immortal and holds no operand to borrow.
+    fn aggregateBorrowsOperand(self: *const Inserter, target: LIR.LocalId, operands: anytype) bool {
+        if (!self.isBindingBorrowed(target)) return false;
+        var counted: usize = 0;
+        for (0..GuardedList.borrowLen(operands)) |index| {
+            if (self.localContainsRefcounted(GuardedList.at(operands, index))) counted += 1;
+        }
+        if (counted > 1) arcInvariant("ARC borrowed aggregate has more than one refcounted operand");
+        return counted == 1;
+    }
+
     // Ownership-transfer keying layer
     //
     // Every ownership-transfer decision in this pass routes through this
@@ -5664,12 +5773,12 @@ const Inserter = struct {
         next: LIR.CFStmtId,
     ) ResourceError!AliasBindTransfer {
         if (target == value) return .{ .retain_target = false, .release_old_target = false };
-        // A join parameter holding a demand hole carries no unit
-        // (`arc_solve.joinParamCarriesUnit`), so rebinding it transfers none.
-        if (self.layouts.layoutHoldsHole(self.store.getLocal(target).layout_idx)) {
-            std.debug.assert(self.isBindingBorrowed(target));
-            return .{ .retain_target = false, .release_old_target = false };
-        }
+        // A borrowed join parameter carries no unit, so rebinding it
+        // transfers none: one holding a demand hole
+        // (`arc_solve.joinParamCarriesUnit`), or one the solve borrowed from
+        // the anchors of every value written into it.
+        if (self.isBindingBorrowed(target)) return .{ .retain_target = false, .release_old_target = false };
+        std.debug.assert(!self.layouts.layoutHoldsHole(self.store.getLocal(target).layout_idx));
         const move_value = try self.canMoveAliasBindValue(owned, value, target, next);
         const release_old_target = try self.takeRebindTarget(owned, target);
         if (move_value) _ = try self.takeUnit(owned, value);
@@ -5786,7 +5895,7 @@ const Inserter = struct {
             preserve_reuse = try self.groupUsedInPath(assign.next, reuse);
             reuse_unique = !preserve_reuse and self.ownsUnit(owned, reuse) and self.isLocalUniqueHere(reuse);
             if (data.capture.get()) |capture| {
-                if (self.solution.leaderOf(capture) == self.solution.leaderOf(reuse)) reuse_unique = false;
+                if (self.solution.anchorsIntersect(capture, reuse)) reuse_unique = false;
             }
             if (!preserve_reuse) _ = try self.takeUnit(owned, reuse);
         }
@@ -5864,7 +5973,7 @@ const Inserter = struct {
                     if (op.closure.reuse) |reuse| {
                         if (reuse == target) arcInvariant("ARC closure repack cannot reuse its result binding");
                         step.reuse_unique = !(try self.groupUsedInPath(next, reuse)) and self.ownsUnit(owned, reuse) and self.isLocalUniqueHere(reuse) and
-                            self.solution.leaderOf(op.closure.capture) != self.solution.leaderOf(reuse);
+                            !self.solution.anchorsIntersect(op.closure.capture, reuse);
                     }
                 }
                 self.transfer_position_scratch.clearRetainingCapacity();
@@ -5879,7 +5988,7 @@ const Inserter = struct {
                 if (call.args) |args| if (self.localContainsRefcounted(args)) {
                     if (args == target or args == call.closure) arcInvariant("ARC dyn erased call named its argument record as its callable or result");
                     const owner = self.unitOf(args);
-                    const shares_closure = self.solution.leaderOf(args) == self.solution.leaderOf(call.closure);
+                    const shares_closure = self.solution.anchorsIntersect(args, call.closure);
                     const can_transfer = owned.contains(owner) and !shares_closure and !(try self.groupUsedInPath(next, args));
                     if (can_transfer) {
                         try owned.unset(owner);
@@ -5912,14 +6021,14 @@ const Inserter = struct {
                 }
                 try self.noteCallResultDeathIfUnused(owned, target, .owned, next, self.death_scratch);
                 try self.postStmtDeaths(owned, operands, null, next, self.death_scratch);
-                try self.copyDeathScratchToStep(step);
+                try self.copyDeathScratchToStep(step, owned);
                 return;
             },
         }
         self.death_scratch.clearRetainingCapacity();
         try self.postStmtDeaths(owned, operands, null, next, self.death_scratch);
         try self.postStmtDeaths(owned, &.{target}, null, next, self.death_scratch);
-        try self.copyDeathScratchToStep(step);
+        try self.copyDeathScratchToStep(step, owned);
     }
 
     const LowLevelTransfer = struct {
@@ -6176,6 +6285,19 @@ const Inserter = struct {
         return !(try self.groupUsedInPathExcept(next, value, target));
     }
 
+    /// A maybe-initialized join parameter's lifetime is not read-based: its
+    /// producer makes the overwrite of the cell the end of the previous
+    /// payload, and the join keep places it conditionally on every arrival
+    /// (design.md "RC Planning and Materialization"). Every other owned unit,
+    /// ordinary join parameters included, dies right after the last read of
+    /// its liveness group, exactly like any binding: a join that merges the
+    /// arms of a conditional hands its body a fresh unit, and holding that
+    /// unit to the next split or exit would keep it live across everything
+    /// the body does afterwards.
+    fn lifetimeEndsAtProducerOverwrite(self: *const Inserter, local: LIR.LocalId) bool {
+        return self.solution.isJoinParam(local) and self.solution.maybeUninitializedCondition(local) != null;
+    }
+
     fn noteDeathIfUnused(
         self: *Inserter,
         owned: *OwnedSet,
@@ -6183,17 +6305,30 @@ const Inserter = struct {
         next: LIR.CFStmtId,
         collected: ?*std.ArrayList(ReleaseDecision),
     ) ResourceError!void {
-        // A borrowed operand's lifetime event belongs to its owning leader:
-        // the leader dies when no group member has a later use.
-        const owner = self.solution.leaderOf(local);
+        // A borrowed operand's lifetime event belongs to its anchors: each
+        // dies when no member of its group has a later use.
+        try self.noteAnchorDeathIfUnused(owned, local, self.solution.leaderOf(local), next, collected);
+        // Only a borrowed binding has anchors beyond its leader.
+        if (!self.solution.isBorrowed(local)) return;
+        for (self.solution.extraAnchorsOf(local)) |anchor| {
+            try self.noteAnchorDeathIfUnused(owned, local, anchor, next, collected);
+        }
+    }
+
+    /// Releases `owner`, an anchor of `local`, when it is still owned and
+    /// no member of its group has a later use.
+    inline fn noteAnchorDeathIfUnused(
+        self: *Inserter,
+        owned: *OwnedSet,
+        local: LIR.LocalId,
+        owner: LIR.LocalId,
+        next: LIR.CFStmtId,
+        collected: ?*std.ArrayList(ReleaseDecision),
+    ) ResourceError!void {
         const bit = owned.domain.resourceBitOf(owner) orelse return;
         const entry = owned.entryAt(bit);
         if (!entry.present) return;
-        // Join parameters carry their unit into the join body, whose release
-        // statements are not visible to use scans.
-        if (self.solution.isJoinParam(owner) or self.solution.isJoinParam(local)) {
-            return;
-        }
+        if (self.lifetimeEndsAtProducerOverwrite(owner) or self.lifetimeEndsAtProducerOverwrite(local)) return;
         const used = try self.groupUsedInPath(next, owner);
         if (used) {
             return;
@@ -6229,7 +6364,7 @@ const Inserter = struct {
         const bit = owned.domain.resourceBitOf(local) orelse return;
         const entry = owned.entryAt(bit);
         if (!entry.present) return;
-        if (self.solution.isJoinParam(local)) return;
+        if (self.lifetimeEndsAtProducerOverwrite(local)) return;
         if (try self.valueUsedInPath(next, local)) return;
         if (collected) |list| {
             try list.append(self.lane_allocator, self.releaseDecisionFrom(bit, entry));
@@ -6435,8 +6570,52 @@ const Inserter = struct {
                 first.* = .some(@intCast(i));
             }
         }
+        // A borrow with several anchors shares a unit with every operand
+        // whose place is one of its extra anchors' (design.md "Borrows
+        // Beyond One Lender").
+        for (0..span.len) |i| {
+            for (self.solution.extraAnchorsOf(GuardedList.at(locals, i))) |anchor| {
+                const place = self.ownershipPlaceLeader(anchor);
+                const first_position = self.operand_first[self.domain().frameIndexOf(place)].get() orelse continue;
+                // A place no operand names holds a stale entry.
+                if (first_position >= span.len) continue;
+                if (self.ownershipPlaceLeader(GuardedList.at(locals, first_position)) != place) continue;
+                if (first_position == i) continue;
+                shared[first_position] = true;
+                shared[i] = true;
+            }
+        }
         entry.value_ptr.* = shared;
         return shared[position];
+    }
+
+    /// True when an owned call argument's place is still read by the call
+    /// after the callee takes this argument's unit, so the caller's unit
+    /// cannot move into it: a borrowed parameter of the same call lends from
+    /// the same place, or the argument is a complete projection whose place
+    /// another operand also names. A borrowed parameter sharing the place
+    /// stays borrowed for the whole call, so moving the only unit would let
+    /// the callee free or mutate in place what that parameter reads.
+    fn ownedOperandPlaceStaysRead(
+        self: *Inserter,
+        span: LIR.LocalSpan,
+        position: usize,
+        callee_sig: arc_sig.RcSig,
+    ) ResourceError!bool {
+        const locals = self.store.getLocalSpan(span);
+        const local = GuardedList.at(locals, position);
+        if (self.ownership.isProjection(local)) return try self.groupSharesOtherOperand(span, position);
+        const place = self.ownershipPlaceLeader(local);
+        // Borrowed positions are always tracked, so only their bits are walked.
+        var borrowed = callee_sig.borrowed_params & ~(arc_sig.paramBit(position) orelse 0);
+        while (borrowed != 0) : (borrowed &= borrowed - 1) {
+            const other: usize = @ctz(borrowed);
+            if (other >= GuardedList.borrowLen(locals)) break;
+            const borrower = GuardedList.at(locals, other);
+            if (!self.localContainsRefcounted(borrower)) continue;
+            if (self.ownershipPlaceLeader(borrower) == place) return true;
+        }
+        return false;
     }
 
     fn procParamCanUseUniqueSeed(
@@ -7369,11 +7548,9 @@ const Inserter = struct {
                 next,
                 outcome_sig,
             );
-            const projected_alias_conflict = self.ownership.isProjection(local) and
-                try self.groupSharesOtherOperand(span, position);
             const can_transfer = owned.contains(owner) and
                 (!used_after_call or restitution != null) and
-                !projected_alias_conflict;
+                !try self.ownedOperandPlaceStaysRead(span, position, callee_sig);
             if (used_after_call and restitution != null) outcome_required = true;
             if (restitution == null or !can_transfer) outcome_admissible = false;
         }
@@ -7393,6 +7570,9 @@ const Inserter = struct {
                         const bit = arc_sig.paramBit(position).?;
                         demanded.borrowed_params &= ~bit;
                         if (callee_sig.ret_mode == .borrowed and (callee_sig.ret_lenders & bit) != 0) {
+                            if (self.solution.isJoinParam(target) and self.solution.isBorrowed(target)) {
+                                arcInvariant("ARC took a field into a call whose borrowed return writes a borrowed join parameter");
+                            }
                             demanded.ret_mode = .owned;
                             demanded.ret_lenders = 0;
                         }
@@ -7422,6 +7602,11 @@ const Inserter = struct {
                 // and born-unique specialization remains opt-in, and only
                 // within the callee's emission unit.
                 if (!(self.options.specialize and same_unit) and !enables_field_take and !requires_tail_transfer) continue;
+                // A borrowed join parameter written by this call holds no
+                // unit on any path into its join, so the call keeps a
+                // return that borrows this position borrowed.
+                if (callee_sig.ret_mode == .borrowed and (callee_sig.ret_lenders & bit) != 0 and
+                    self.solution.isJoinParam(target) and self.isBindingBorrowed(target)) continue;
                 const owner = self.unitOf(local);
                 const used_after_call = local != target and (if (enables_field_take)
                     try self.ownershipPlaceUsedInPath(next, owner)
@@ -7499,9 +7684,9 @@ const Inserter = struct {
                 )
             else
                 null;
-            const projected_alias_conflict = self.ownership.isProjection(local) and
-                try self.groupSharesOtherOperand(span, position);
-            const can_transfer = owned.contains(owner) and (!used_after_call or restitution != null) and !projected_alias_conflict;
+            const can_transfer = owned.contains(owner) and
+                (!used_after_call or restitution != null) and
+                !try self.ownedOperandPlaceStaysRead(span, position, callee_sig);
             if (restitution) |claim| try self.setOutcomeRestoration(claim, can_transfer);
 
             if (can_transfer) {
@@ -7734,6 +7919,15 @@ const Inserter = struct {
         if (self.rawLivenessBitOf(local)) |bit| try reads.set(self.source_liveness.allocator, bit);
         if (self.groupBitOf(local)) |bit| try reads.set(self.source_liveness.allocator, bit);
         if (self.valueUseBitOf(local)) |bit| try reads.set(self.source_liveness.allocator, bit);
+        // A use of a borrow with several anchors is a read of each extra
+        // anchor's value and of its group (design.md "Borrows Beyond One
+        // Lender"), so a query of the anchor that excludes another member
+        // still sees it.
+        for (self.solution.extraAnchorsOf(local)) |anchor| {
+            const bit = self.domain().groupBitOf(anchor) orelse arcInvariant("ARC extra anchor leads no liveness group");
+            try reads.set(self.source_liveness.allocator, bit);
+            if (self.rawLivenessBitOf(anchor)) |raw| try reads.set(self.source_liveness.allocator, raw);
+        }
     }
 
     fn noteLivenessUseSpan(self: *const Inserter, reads: *Row, span: LIR.LocalSpan) ResourceError!void {
@@ -7894,7 +8088,7 @@ const Inserter = struct {
             const reads = &graph.nodes.items[node_index].reads;
             switch (current) {
                 .assign_ref => |assign| {
-                    if (!self.solution.isRepresentationAlias(assign.target)) {
+                    if (!self.solution.isRepresentationAlias(assign.target) and !arc_solve.readsOnlyInlineRepresentation(self.store, self.layouts, assign.op, assign.target)) {
                         try self.noteLivenessUseRefOp(reads, assign.op);
                     }
                 },
@@ -8047,7 +8241,11 @@ const Inserter = struct {
         def_starts[0] = 0;
         for (graph.nodes.items, 0..) |node, index| {
             if (node.def) |local| {
-                for ([_]?usize{ self.rawLivenessBitOf(local), self.groupBitOf(local), self.valueUseBitOf(local) }) |defined| {
+                // A write into a borrowed join parameter rebinds only the
+                // parameter: its anchors stay held on every path into the
+                // join body, which reads them through it.
+                const rebinds_group = !(self.solution.isJoinParam(local) and self.solution.isBorrowed(local));
+                for ([_]?usize{ self.rawLivenessBitOf(local), if (rebinds_group) self.groupBitOf(local) else null, self.valueUseBitOf(local) }) |defined| {
                     if (defined) |bit| try defs.append(allocator, @intCast(bit));
                 }
             }
@@ -8266,7 +8464,10 @@ const Inserter = struct {
         const root = self.unitOf(plan.root);
         if (root != self.unitOf(local)) return null;
         if (!owned.contains(root)) return null;
-        const container = self.dismantleFor(root) orelse return null;
+        // Dismantle analysis commits a whole-move site's root as a container
+        // in the same step that records the site, and an owned-only
+        // container is in the owned set only in emissions that own it.
+        const container = self.dismantleFor(root) orelse arcInvariant("ARC whole-move residual had no committed container");
         // Another position lending the same value reads the callee's unit
         // of these fields, which the callee may release first.
         if (span) |operands| {
@@ -9008,6 +9209,173 @@ test "RC cross-unit field-take convention owns conditional partial consumers" {
     }
 }
 
+test "RC join param passed to a cross-unit field-take convention owns the unit it hands over" {
+    const Boundary = enum { private, program_worker, exported };
+    for (std.enums.values(Boundary)) |boundary| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const pair_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = f.list_i64 },
+            .{ .index = 1, .layout = f.list_i64 },
+        });
+        // worker(pair, condition): switch condition { changed = mutate(pair.0); ret changed } default { ret [] }
+        const pair = try f.local(pair_layout);
+        const condition = try f.local(.i64);
+        const field = try f.local(f.list_i64);
+        const changed = try f.local(f.list_i64);
+        const empty = try f.local(f.list_i64);
+        const consuming = try f.assignRefField(field, pair, 0, try f.assignLowLevel(
+            changed,
+            &.{field},
+            LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+            try f.ret(changed),
+        ));
+        const untouched = try f.assignList(empty, &.{}, try f.ret(empty));
+        const worker = try f.addProc(&.{ pair, condition }, try f.switchStmt(condition, consuming, untouched, null), f.list_i64);
+        f.store.getProcSpecPtr(worker).exported = boundary == .exported;
+        f.store.getProcSpecPtr(worker).module_worker = boundary != .private;
+
+        // item = 7; left = { [item], [item] }; right = { [item], [item] }
+        // join j(chosen) { flag = 1; result = worker(chosen, flag); ret result }
+        // remainder: switch cond { chosen = left; jump j } default { chosen = right; jump j }
+        const item = try f.local(.i64);
+        const left_items = try f.local(f.list_i64);
+        const left_depths = try f.local(f.list_i64);
+        const left = try f.local(pair_layout);
+        const right_items = try f.local(f.list_i64);
+        const right_depths = try f.local(f.list_i64);
+        const right = try f.local(pair_layout);
+        const cond = try f.local(.i64);
+        const chosen = try f.local(pair_layout);
+        const flag = try f.local(.i64);
+        const result = try f.local(f.list_i64);
+        const join_id = f.freshJoinPointId();
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .proc = worker,
+            .target = result,
+            .args = try f.span(&.{ chosen, flag }),
+            .next = try f.ret(result),
+        } }, .test_fixture);
+        const body = try f.assignI64(flag, 1, call);
+        const jump_left = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const init_left = try f.setLocal(chosen, left, .initialize_join_param, jump_left);
+        const jump_right = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const init_right = try f.setLocal(chosen, right, .initialize_join_param, jump_right);
+        const branch = try f.switchStmt(cond, init_left, init_right, null);
+        const remainder = try f.assignI64(cond, 1, branch);
+        const join = try f.store.addCFStmt(.{ .join = .{
+            .id = join_id,
+            .params = try f.span(&.{chosen}),
+            .body = body,
+            .remainder = remainder,
+        } }, .test_fixture);
+        const make_right = try f.assignStruct(right, &.{ right_items, right_depths }, join);
+        const make_right_depths = try f.assignList(right_depths, &.{item}, make_right);
+        const make_right_items = try f.assignList(right_items, &.{item}, make_right_depths);
+        const make_left = try f.assignStruct(left, &.{ left_items, left_depths }, make_right_items);
+        const make_left_depths = try f.assignList(left_depths, &.{item}, make_left);
+        const make_left_items = try f.assignList(left_items, &.{item}, make_left_depths);
+        const start = try f.assignI64(item, 7, make_left_items);
+        _ = try f.addProc(&.{}, start, f.list_i64);
+        _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+
+        // A worker another module may call commits its field-taking position
+        // owned after borrow inference. The joined pair then owns the unit of
+        // whichever pair the path chose and hands it over, rather than
+        // borrowing it and retaining it at the call.
+        const borrowed: u64 = @intFromBool(boundary == .private);
+        try testing.expectEqual(borrowed, f.store.getProcSpecImmediate(worker).rc_borrowed_params);
+        try testing.expectEqual(@as(usize, 0), f.countRc(chosen, .incref) + f.countRc(left, .incref) + f.countRc(right, .incref));
+    }
+}
+
+test "RC wrapper returned to a caller that consumes it owns its operand's unit" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const wrapped_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = .i64 },
+    });
+    // wrap(items): count = 0; wrapped = { items, count }; ret wrapped
+    const items = try f.local(f.list_i64);
+    const count = try f.local(.i64);
+    const wrapped = try f.local(wrapped_layout);
+    const wrap = try f.addProc(&.{items}, try f.assignI64(count, 0, try f.assignStruct(wrapped, &.{ items, count }, try f.ret(wrapped))), wrapped_layout);
+
+    // item = 7; fresh = [item]; result = wrap(fresh); ret result
+    const item = try f.local(.i64);
+    const fresh = try f.local(f.list_i64);
+    const result = try f.local(wrapped_layout);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .proc = wrap,
+        .target = result,
+        .args = try f.span(&.{fresh}),
+        .next = try f.ret(result),
+    } }, .test_fixture);
+    _ = try f.addProc(&.{}, try f.assignI64(item, 7, try f.assignList(fresh, &.{item}, call)), wrapped_layout);
+    _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+
+    // The caller returns the wrapper, so a borrowed return would make it
+    // retain the result and release its fresh list. The wrapper owns the
+    // list's unit instead, and the caller moves the list into the call.
+    const emitted = f.store.getProcSpecImmediate(wrap);
+    try testing.expectEqual(@as(u64, 0), emitted.rc_borrowed_params);
+    try testing.expect(!emitted.rc_ret_borrowed);
+    try testing.expectEqual(@as(usize, 0), f.countRc(result, .incref) + f.countRc(fresh, .incref) + f.countRc(fresh, .decref));
+}
+
+test "RC wrapper passed to a field-taking position owns its operand's unit" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const wrapped_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = .i64 },
+    });
+    // take(wrapped): field = wrapped.0; changed = mutate(field); ret changed
+    const taken = try f.local(wrapped_layout);
+    const field = try f.local(f.list_i64);
+    const changed = try f.local(f.list_i64);
+    const take = try f.addProc(&.{taken}, try f.assignRefField(field, taken, 0, try f.assignLowLevel(
+        changed,
+        &.{field},
+        LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+        try f.ret(changed),
+    )), f.list_i64);
+
+    // wrap_and_take(items): count = 0; wrapped = { items, count }; result = take(wrapped); ret result
+    const items = try f.local(f.list_i64);
+    const count = try f.local(.i64);
+    const wrapped = try f.local(wrapped_layout);
+    const result = try f.local(f.list_i64);
+    const take_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .proc = take,
+        .target = result,
+        .args = try f.span(&.{wrapped}),
+        .next = try f.ret(result),
+    } }, .test_fixture);
+    const wrap_and_take = try f.addProc(&.{items}, try f.assignI64(count, 0, try f.assignStruct(wrapped, &.{ items, count }, take_call)), f.list_i64);
+
+    // item = 7; fresh = [item]; out = wrap_and_take(fresh); ret out
+    const item = try f.local(.i64);
+    const fresh = try f.local(f.list_i64);
+    const out = try f.local(f.list_i64);
+    const outer_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .proc = wrap_and_take,
+        .target = out,
+        .args = try f.span(&.{fresh}),
+        .next = try f.ret(out),
+    } }, .test_fixture);
+    _ = try f.addProc(&.{}, try f.assignI64(item, 7, try f.assignList(fresh, &.{item}, outer_call)), f.list_i64);
+    _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+
+    // `take` retains the field it consumes, so the call selects its owned
+    // variant, which takes the field instead. The wrapper therefore owns the
+    // list's unit and hands it over, and `wrap_and_take` owns its parameter
+    // rather than retaining the borrowed wrapper at the call.
+    try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(wrap_and_take).rc_borrowed_params);
+    try testing.expectEqual(@as(usize, 0), f.countRc(wrapped, .incref) + f.countRc(items, .incref) + f.countRc(fresh, .incref));
+}
+
 test "RC exported field-take convention preserves a borrowed result lender" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
@@ -9456,7 +9824,20 @@ const ArcTest = struct {
         } }, .test_fixture);
     }
 
-    fn assignStr(self: *ArcTest, target: LIR.LocalId, text: []const u8, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+    /// Binds `target` to a fresh heap string the proc owns.
+    fn assignFreshStr(self: *ArcTest, target: LIR.LocalId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+        return try self.store.addCFStmt(.{ .assign_low_level = .{
+            .target = target,
+            .op = .str_with_capacity,
+            .rc_effect = try self.store.addRcEffect(LIR.LowLevel.RcEffect.allocates()),
+            .args = LIR.LocalSpan.empty(),
+            .next = next,
+        } }, .test_fixture);
+    }
+
+    /// Binds `target` to a string literal, an immortal value that lives in
+    /// the program image.
+    fn assignLiteralStr(self: *ArcTest, target: LIR.LocalId, text: []const u8, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
         return try self.store.addCFStmt(.{ .assign_literal = .{
             .target = target,
             .value = .{ .str_literal = try self.store.insertStringView(text, 0, @intCast(text.len)) },
@@ -9705,10 +10086,9 @@ const ArcTest = struct {
             const stmt = self.store.getCFStmtImmediate(cursor);
             switch (stmt.*) {
                 .assign_call => |call| return call,
-                inline .assign_ref, .assign_literal, .init_uninitialized, .incref, .decref, .decref_if_initialized, .free => |s| cursor = s.next,
+                inline .assign_ref, .assign_literal, .assign_low_level, .init_uninitialized, .incref, .decref, .decref_if_initialized, .free => |s| cursor = s.next,
                 .assign_call_erased,
                 .assign_packed_erased_fn,
-                .assign_low_level,
                 .assign_list,
                 .dyn,
                 .assign_struct,
@@ -10598,7 +10978,7 @@ fn setupUnusedBinding(layout_idx: layout_mod.Idx) Allocator.Error!struct { fixtu
     const result = try f.local(.i64);
     const ret = try f.ret(result);
     const body = if (layout_idx == .str)
-        try f.assignStr(value, "tmp", ret)
+        try f.assignFreshStr(value, ret)
     else
         try f.assignList(value, &.{}, ret);
     const proc = try f.addProc(&.{}, body, .i64);
@@ -10628,7 +11008,7 @@ fn setupSwitchUse(use_branch: bool, use_default: bool, use_twice_in_branch: bool
         default_tail;
     const switch_stmt = try f.switchStmt(cond, branch_body, default_body, continuation_ret);
     const cond_assign = try f.assignI64(cond, 1, switch_stmt);
-    const body = try f.assignStr(value, "branch", cond_assign);
+    const body = try f.assignFreshStr(value, cond_assign);
     _ = try f.addProc(&.{}, body, if (use_after) .str else .i64);
     try f.run();
     return .{ .fixture = f, .value = value, .branch_local = branch_local, .default_local = default_local };
@@ -10659,7 +11039,7 @@ test "ARC proc domain excludes scalar and other-proc locals" {
     const other_proc_resource = try f.local(.str);
 
     const resource_ret = try f.ret(resource);
-    const resource_body = try f.assignStr(resource, "resource", resource_ret);
+    const resource_body = try f.assignFreshStr(resource, resource_ret);
     const resource_proc = try f.store.addProcSpec(.{
         .name = f.store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(7),
@@ -10669,7 +11049,7 @@ test "ARC proc domain excludes scalar and other-proc locals" {
         .ret_layout = .str,
     }, .none);
     const other_ret = try f.ret(other_proc_resource);
-    const other_body = try f.assignStr(other_proc_resource, "other", other_ret);
+    const other_body = try f.assignFreshStr(other_proc_resource, other_ret);
     const other_proc = try f.store.addProcSpec(.{
         .name = f.store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(8),
@@ -10732,7 +11112,7 @@ test "ARC proc domain filters module-wide borrow groups to its frame" {
     const local_ret = try f.ret(leader);
     const use_alias = try f.expectStmt(local_alias, local_ret);
     const alias_bind = try f.assignRefLocal(local_alias, leader, use_alias);
-    const local_body = try f.assignStr(leader, "local", alias_bind);
+    const local_body = try f.assignFreshStr(leader, alias_bind);
     const local_proc = try f.store.addProcSpec(.{
         .name = f.store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(9),
@@ -10744,7 +11124,7 @@ test "ARC proc domain filters module-wide borrow groups to its frame" {
 
     const external_member = try f.local(.str);
     const external_ret = try f.ret(external_member);
-    const external_body = try f.assignStr(external_member, "external", external_ret);
+    const external_body = try f.assignFreshStr(external_member, external_ret);
     _ = try f.store.addProcSpec(.{
         .name = f.store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(10),
@@ -10945,7 +11325,7 @@ test "ARC grouped raw liveness agrees with exhaustive resource queries" {
         index -= 1;
         const use = try f.expectStmt(locals[index], body);
         body = if (index < 3)
-            try f.assignStr(locals[index], "root", use)
+            try f.assignFreshStr(locals[index], use)
         else
             try f.assignRefLocal(locals[index], locals[index % 3], use);
     }
@@ -11036,7 +11416,7 @@ test "RC: string binding used twice gets incref" {
     const pair = try f.local(f.pair_str);
     const ret = try f.ret(pair);
     const struct_stmt = try f.assignStruct(pair, &.{ value, value }, ret);
-    const body = try f.assignStr(value, "shared", struct_stmt);
+    const body = try f.assignFreshStr(value, struct_stmt);
     _ = try f.addProc(&.{}, body, f.pair_str);
     try f.run();
     // One struct slot moves the binding's unit; the second pays the only
@@ -11070,7 +11450,7 @@ test "RC borrowed string expression releases original temporary binding" {
     const alias = try f.local(.str);
     const ret = try f.ret(original);
     const alias_stmt = try f.assignRefLocal(alias, original, ret);
-    const body = try f.assignStr(original, "borrow-name-kept-for-audit", alias_stmt);
+    const body = try f.assignFreshStr(original, alias_stmt);
     _ = try f.addProc(&.{}, body, .str);
     try f.run();
     // The alias borrows the original and the original moves out on return.
@@ -11103,8 +11483,8 @@ test "RC if result matched later tail-cleans matched binding" {
     const branch_set = try f.setLocal(result, branch_value, .replace_existing, ret);
     const default_set = try f.setLocal(result, default_value, .replace_existing, ret);
     const switch_stmt = try f.switchStmt(cond, branch_set, default_set, ret);
-    const default_assign = try f.assignStr(default_value, "default", switch_stmt);
-    const branch_assign = try f.assignStr(branch_value, "branch", default_assign);
+    const default_assign = try f.assignFreshStr(default_value, switch_stmt);
+    const branch_assign = try f.assignFreshStr(branch_value, default_assign);
     const body = try f.assignI64(cond, 1, branch_assign);
     _ = try f.addProc(&.{}, body, .str);
     try f.run();
@@ -11122,7 +11502,7 @@ test "RC identity call result matched later tail-cleans matched binding" {
     const result = try f.local(.str);
     const ret = try f.ret(result);
     const call = try f.assignCall(result, &.{input}, ret);
-    const body = try f.assignStr(input, "identity", call);
+    const body = try f.assignFreshStr(input, call);
     _ = try f.addProc(&.{}, body, .str);
     try f.run();
     // The input moves into the call and the result moves out on return.
@@ -11138,7 +11518,7 @@ test "RC repeated identity call tail-cleans the unused second result" {
     const ret = try f.ret(first);
     const second_call = try f.assignCall(second, &.{first}, ret);
     const first_call = try f.assignCall(first, &.{input}, second_call);
-    const body = try f.assignStr(input, "identity", first_call);
+    const body = try f.assignFreshStr(input, first_call);
     _ = try f.addProc(&.{}, body, .str);
     try f.run();
     try f.expectRc(second, 0, 1, 0);
@@ -11194,7 +11574,7 @@ test "RC shared neutral proc body is rewritten separately for each proc" {
     defer f.deinit();
     const value = try f.local(.str);
     const ret = try f.ret(value);
-    const shared_body = try f.assignStr(value, "shared-proc-body", ret);
+    const shared_body = try f.assignFreshStr(value, ret);
     const first = try f.addProc(&.{}, shared_body, .str);
     const second = try f.addProc(&.{}, shared_body, .str);
 
@@ -11217,7 +11597,7 @@ test "RC shared neutral join body keeps compact indices per proc" {
     const ret = try f.ret(state);
     const jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
     const initialize = try f.setLocal(state, value, .initialize_join_param, jump);
-    const remainder = try f.assignStr(value, "shared-join", initialize);
+    const remainder = try f.assignFreshStr(value, initialize);
     const shared_body = try f.store.addCFStmt(.{ .join = .{
         .id = join_id,
         .params = try f.span(&.{state}),
@@ -11246,7 +11626,7 @@ test "RC shared neutral branch tail is rewritten separately for each branch" {
     const shared_tail = try f.assignRefLocal(result, value, ret);
     const switch_stmt = try f.switchStmt(cond, shared_tail, shared_tail, null);
     const cond_assign = try f.assignI64(cond, 1, switch_stmt);
-    const body = try f.assignStr(value, "shared-branch-tail", cond_assign);
+    const body = try f.assignFreshStr(value, cond_assign);
     _ = try f.addProc(&.{}, body, .str);
 
     try f.run();
@@ -11263,7 +11643,7 @@ test "RC proc_call caller: consumed refcounted arg is not tail-decref'd by calle
     const result = try f.local(.i64);
     const ret = try f.ret(result);
     const call = try f.assignCall(result, &.{arg}, ret);
-    const body = try f.assignStr(arg, "consume", call);
+    const body = try f.assignFreshStr(arg, call);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
     try f.expectRc(arg, 0, 0, 0);
@@ -11289,7 +11669,7 @@ test "RC hosted call transfers unused refcounted arg to host" {
     const result = try f.local(.i64);
     const ret = try f.ret(result);
     const call = try f.assignHostedCall(result, &.{arg}, ret);
-    const body = try f.assignStr(arg, "transferred to host", call);
+    const body = try f.assignFreshStr(arg, call);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
     try f.expectRc(arg, 0, 0, 0);
@@ -11309,7 +11689,7 @@ test "RC match guard: symbol used only in guard gets proper RC ops" {
     const result = try f.local(.i64);
     const ret = try f.ret(result);
     const guard_use = try f.expectStmt(guard, ret);
-    const body = try f.assignStr(guard, "guard", guard_use);
+    const body = try f.assignFreshStr(guard, guard_use);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
     try f.expectRc(guard, 0, 1, 0);
@@ -11323,7 +11703,7 @@ test "RC match guard+body: symbol used in both guard and body gets proper RC ops
     const ret = try f.ret(value);
     const call = try f.assignCall(result, &.{value}, ret);
     const guard_use = try f.expectStmt(value, call);
-    const body = try f.assignStr(value, "guard-body", guard_use);
+    const body = try f.assignFreshStr(value, guard_use);
     _ = try f.addProc(&.{}, body, .str);
     try f.run();
     // Retained once for the call while still live, then moved on return.
@@ -11346,7 +11726,7 @@ test "RC if_then_else: then-only value is decref'd inside the else branch" {
     const else_set = try f.setLocal(result, else_result, .replace_existing, ret);
     const else_body = try f.assignI64(else_result, 0, else_set);
     const if_stmt = try f.switchStmt(cond, then_body, else_body, ret);
-    const body = try f.assignStr(value, "then-only", if_stmt);
+    const body = try f.assignFreshStr(value, if_stmt);
     _ = try f.addProc(&.{cond}, body, .i64);
     try f.run();
 
@@ -11378,7 +11758,7 @@ test "RC if_then_else: then-only value is released where the else branch begins"
     const else_set = try f.setLocal(result, else_result, .replace_existing, ret);
     const else_body = try f.assignCall(else_result, &.{}, else_set);
     const if_stmt = try f.switchStmt(cond, then_body, else_body, ret);
-    const body = try f.assignStr(value, "then-only", if_stmt);
+    const body = try f.assignFreshStr(value, if_stmt);
     _ = try f.addProc(&.{cond}, body, .i64);
     try f.run();
 
@@ -11425,7 +11805,7 @@ test "RC nested match: symbol used in inner and outer match branches" {
     const outer_switch = try f.switchStmt(cond_outer, inner_switch, outer_default, ret);
     const inner_cond_assign = try f.assignI64(cond_inner, 1, outer_switch);
     const outer_cond_assign = try f.assignI64(cond_outer, 1, inner_cond_assign);
-    const body = try f.assignStr(value, "nested", outer_cond_assign);
+    const body = try f.assignFreshStr(value, outer_cond_assign);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
     try f.expectRc(value, 0, 0, 0);
@@ -11500,7 +11880,7 @@ test "RC tag-pattern match tail-cleans outer scrutinee binding with refcounted p
     const result = try f.local(.i64);
     const ret = try f.ret(result);
     const tag_assign = try f.assignTag(tag_value, 1, payload, ret);
-    const body = try f.assignStr(payload, "payload", tag_assign);
+    const body = try f.assignFreshStr(payload, tag_assign);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
     try f.expectRc(tag_value, 0, 1, 0);
@@ -11525,7 +11905,7 @@ test "RC discriminant_switch: complete payload moves scrutinee unit on payload p
     const switch_stmt = try f.switchStmt(disc, branch_body, default_body, ret);
     const disc_read = try f.assignDiscriminant(disc, tag_value, switch_stmt);
     const tag_assign = try f.assignTag(tag_value, 1, payload, disc_read);
-    const body = try f.assignStr(payload, "payload", tag_assign);
+    const body = try f.assignFreshStr(payload, tag_assign);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
 
@@ -11548,8 +11928,8 @@ test "RC discriminant_switch: body-bound symbols don't get per-branch RC ops" {
     const default_value = try f.local(.str);
     const result = try f.local(.i64);
     const ret = try f.ret(result);
-    const branch_body = try f.assignStr(branch_value, "branch-local", ret);
-    const default_body = try f.assignStr(default_value, "default-local", ret);
+    const branch_body = try f.assignFreshStr(branch_value, ret);
+    const default_body = try f.assignFreshStr(default_value, ret);
     const switch_stmt = try f.switchStmt(cond, branch_body, default_body, null);
     const body = try f.assignI64(cond, 1, switch_stmt);
     _ = try f.addProc(&.{}, body, .i64);
@@ -11567,7 +11947,7 @@ test "RC tag_payload_access: complete payload moves parent unit into return" {
     const ret = try f.ret(extracted);
     const extract = try f.assignTagPayload(extracted, tag_value, ret);
     const tag_assign = try f.assignTag(tag_value, 1, payload, extract);
-    const body = try f.assignStr(payload, "extract", tag_assign);
+    const body = try f.assignFreshStr(payload, tag_assign);
     _ = try f.addProc(&.{}, body, .str);
     try f.run();
     try f.expectRc(tag_value, 0, 0, 0);
@@ -11595,7 +11975,7 @@ test "RC complete payload transfer with retained aliases" {
     const store = try f.assignList(stored, &.{owned_alias}, extract_first);
     const own = try f.assignRefLocal(owned_alias, root, store);
     const tag = try f.assignTag(root, 1, payload, own);
-    const body = try f.assignStr(payload, "extract", tag);
+    const body = try f.assignFreshStr(payload, tag);
     _ = try f.addProc(&.{}, body, f.pair_str);
     try f.run();
 }
@@ -11615,7 +11995,7 @@ test "RC tag_payload_access: complete payload retains when parent remains live" 
     const consume_payload = try f.assignCall(call_result, &.{extracted}, use_parent);
     const extract = try f.assignTagPayload(extracted, tag_value, consume_payload);
     const tag_assign = try f.assignTag(tag_value, 1, payload, extract);
-    const body = try f.assignStr(payload, "still-live", tag_assign);
+    const body = try f.assignFreshStr(payload, tag_assign);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
 
@@ -11664,7 +12044,7 @@ test "RC complete take keeps the root live for a later RC read through a borrowe
     } }, .test_fixture);
     const make_tag = try f.assignTag(tag_value, 1, record, project);
     const make_record = try f.assignStruct(record, &.{payload}, make_tag);
-    const body = try f.assignStr(payload, "guid", make_record);
+    const body = try f.assignFreshStr(payload, make_record);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
 
@@ -11739,8 +12119,8 @@ test "RC partial field take keeps a retain when a borrowed read of that field ou
     const read_taken = try f.assignRefField(taken, pair, 0, consume_taken);
     const read_borrowed = try f.assignRefField(borrowed, pair, 0, read_taken);
     const make_pair = try f.assignStruct(pair, &.{ left, right }, read_borrowed);
-    const make_right = try f.assignStr(right, "right", make_pair);
-    const body = try f.assignStr(left, "left", make_right);
+    const make_right = try f.assignFreshStr(right, make_pair);
+    const body = try f.assignFreshStr(left, make_right);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
     try testing.expect(f.countRc(taken, .incref) >= 1);
@@ -11769,7 +12149,7 @@ test "RC complete payload moves while parent representation has a later scalar f
     const read_tag = try f.assignRefField(tag_field, record, 0, extract);
     const make_record = try f.assignStruct(record, &.{ tag_value, scalar_seed }, read_tag);
     const make_tag = try f.assignTag(tag_value, 1, payload, make_record);
-    const make_payload = try f.assignStr(payload, "payload", make_tag);
+    const make_payload = try f.assignFreshStr(payload, make_tag);
     const body = try f.assignI64(scalar_seed, 7, make_payload);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
@@ -11779,6 +12159,90 @@ test "RC complete payload moves while parent representation has a later scalar f
     // manufacturing another unit, while the certifier keeps the shell read
     // distinct from any later RC-bearing use.
     try testing.expectEqual(@as(usize, 0), f.countRc(extracted, .incref));
+}
+
+test "RC scalar field read of a borrowed struct view does not keep its consumed container alive" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const inner_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = .str },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const record_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = .str },
+        .{ .index = 1, .layout = inner_layout },
+    });
+    const items = try f.local(.str);
+    const label = try f.local(.str);
+    const flag = try f.local(.i64);
+    const inner = try f.local(inner_layout);
+    const record = try f.local(record_layout);
+    const view = try f.local(inner_layout);
+    const call_result = try f.local(.i64);
+    const scalar = try f.local(.i64);
+
+    const ret = try f.ret(scalar);
+    const read_scalar = try f.assignRefField(scalar, view, 1, ret);
+    const consume_record = try f.assignCall(call_result, &.{record}, read_scalar);
+    const read_view = try f.assignRefField(view, record, 1, consume_record);
+    const make_record = try f.assignStruct(record, &.{ items, inner }, read_view);
+    const make_inner = try f.assignStruct(inner, &.{ label, flag }, make_record);
+    const make_flag = try f.assignI64(flag, 1, make_inner);
+    const make_label = try f.assignLiteralStr(label, "label", make_flag);
+    const body = try f.assignLiteralStr(items, "items", make_label);
+    _ = try f.addProc(&.{}, body, .i64);
+    try f.run();
+
+    // The scalar read after the call copies bytes of the view's inline
+    // representation only, so the record moves into the call with no retain.
+    try testing.expectEqual(@as(usize, 0), f.countRc(record, .incref));
+    try testing.expectEqual(@as(usize, 0), f.countRc(record, .decref));
+}
+
+test "RC struct aliases of a released payload field record an empty shell" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const inner_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = .str },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const payload_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = inner_layout },
+        .{ .index = 1, .layout = .str },
+    });
+    const tag_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        payload_layout,
+    });
+    const tag = try f.local(tag_layout);
+    const view = try f.local(payload_layout);
+    const inner_view = try f.local(inner_layout);
+    const name_view = try f.local(.str);
+    const first_alias = try f.local(inner_layout);
+    const second_alias = try f.local(inner_layout);
+    const scalar = try f.local(.i64);
+    const sunk = try f.local(.i64);
+    const result = try f.local(.i64);
+
+    const ret = try f.ret(result);
+    const consume_name = try f.assignCall(result, &.{ name_view, scalar }, ret);
+    const read_scalar = try f.assignRefField(scalar, second_alias, 1, consume_name);
+    const bind_second = try f.assignRefLocal(second_alias, first_alias, read_scalar);
+    const bind_first = try f.assignRefLocal(first_alias, inner_view, bind_second);
+    const consume_tag = try f.assignCall(sunk, &.{tag}, bind_first);
+    const read_name = try f.assignRefField(name_view, view, 1, consume_tag);
+    const read_inner = try f.assignRefField(inner_view, view, 0, read_name);
+    const project = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = view,
+        .op = .tagPayloadStruct(tag, 1, 1),
+        .next = read_inner,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{tag}, project, .i64);
+    try f.run();
+
+    // The aliases, bound after the union moved into the call, hold only the
+    // field's inline representation, so the union moves with no retain.
+    try testing.expectEqual(@as(usize, 0), f.countRc(tag, .incref));
 }
 
 test "RC owned complete payload takes only the enclosing record slot" {
@@ -11812,7 +12276,7 @@ test "RC owned complete payload takes only the enclosing record slot" {
         const read_tag = try f.assignRefField(field, record, 0, bind);
         const build = try f.assignStruct(record, &.{ tag, sibling }, read_tag);
         const make_tag = try f.assignTag(tag, 1, text, build);
-        const body = try f.assignStr(text, "payload", try f.assignStr(sibling, "sibling", make_tag));
+        const body = try f.assignFreshStr(text, try f.assignFreshStr(sibling, make_tag));
         _ = try f.addProc(&.{}, body, .str);
         try f.run();
         try testing.expectEqual(@as(usize, @intFromBool(reads_old_tag)), f.countRc(extracted, .incref));
@@ -11842,7 +12306,7 @@ test "RC residual shell metadata uses semantic field indices" {
     const consume_payload = try f.assignCall(call_result, &.{taken}, alias_shell);
     const take_payload = try f.assignRefField(taken, record, 2, consume_payload);
     const make_record = try f.assignStruct(record, &.{ first_scalar, second_scalar, payload }, take_payload);
-    const make_payload = try f.assignStr(payload, "payload", make_record);
+    const make_payload = try f.assignFreshStr(payload, make_record);
     const make_second_scalar = try f.assignI64(second_scalar, 2, make_payload);
     const body = try f.assignI64(first_scalar, 1, make_second_scalar);
     _ = try f.addProc(&.{}, body, .i64);
@@ -11911,9 +12375,9 @@ test "RC field takes reach a record nested in a dying record through repeated vi
     const read_first_view = try f.assignRefField(first_view, outer, 0, read_b);
     const make_outer = try f.assignStruct(outer, &.{ inner, c }, read_first_view);
     const make_inner = try f.assignStruct(inner, &.{ a, b }, make_outer);
-    const make_c = try f.assignStr(c, "c", make_inner);
-    const make_b = try f.assignStr(b, "b", make_c);
-    const body = try f.assignStr(a, "a", make_b);
+    const make_c = try f.assignFreshStr(c, make_inner);
+    const make_b = try f.assignFreshStr(b, make_c);
+    const body = try f.assignFreshStr(a, make_b);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
 
@@ -11951,9 +12415,9 @@ test "RC residual release reads a partly taken nested record as a view" {
     const read_view = try f.assignRefField(view, outer, 0, read_b);
     const make_outer = try f.assignStruct(outer, &.{ inner, c }, read_view);
     const make_inner = try f.assignStruct(inner, &.{ a, b }, make_outer);
-    const make_c = try f.assignStr(c, "c", make_inner);
-    const make_b = try f.assignStr(b, "b", make_c);
-    const body = try f.assignStr(a, "a", make_b);
+    const make_c = try f.assignFreshStr(c, make_inner);
+    const make_b = try f.assignFreshStr(b, make_c);
+    const body = try f.assignFreshStr(a, make_b);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
 
@@ -12005,9 +12469,9 @@ test "RC nested field take keeps a retain when a later view reads the taken fiel
     const read_first_view = try f.assignRefField(first_view, outer, 0, read_b);
     const make_outer = try f.assignStruct(outer, &.{ inner, c }, read_first_view);
     const make_inner = try f.assignStruct(inner, &.{ a, b }, make_outer);
-    const make_c = try f.assignStr(c, "c", make_inner);
-    const make_b = try f.assignStr(b, "b", make_c);
-    const body = try f.assignStr(a, "a", make_b);
+    const make_c = try f.assignFreshStr(c, make_inner);
+    const make_b = try f.assignFreshStr(b, make_c);
+    const body = try f.assignFreshStr(a, make_b);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
 
@@ -12043,9 +12507,9 @@ test "RC tag union view read after its slot was taken names that slot absent" {
     const consume_tag = try f.assignCall(tag_result, &.{taken_tag}, read_view);
     const read_tag = try f.assignRefField(taken_tag, record, 0, consume_tag);
     const make_record = try f.assignStruct(record, &.{ tag, c }, read_tag);
-    const make_c = try f.assignStr(c, "c", make_record);
+    const make_c = try f.assignFreshStr(c, make_record);
     const make_tag = try f.assignTag(tag, 1, payload, make_c);
-    const body = try f.assignStr(payload, "payload", make_tag);
+    const body = try f.assignFreshStr(payload, make_tag);
     _ = try f.addProc(&.{}, body, .u32);
     try f.run();
 
@@ -12220,7 +12684,7 @@ test "RC early_return emits correct number of decrefs for multi-use symbol" {
     const result = try f.local(.i64);
     const early = try f.ret(value);
     const use_twice = try f.assignCall(result, &.{ value, value }, early);
-    const body = try f.assignStr(value, "early", use_twice);
+    const body = try f.assignFreshStr(value, use_twice);
     _ = try f.addProc(&.{}, body, .str);
     try f.run();
     // Two retains for the doubly-consuming call, then moved on return.
@@ -12240,10 +12704,10 @@ test "RC early_return inside branch retains for branch uses and leaves cleanup t
     const early_ret = try f.ret(value);
     const branch_body = try f.assignCall(branch_result, &.{ value, value }, early_ret);
     const cont_ret = try f.ret(other);
-    const continuation = try f.assignStr(other, "other", cont_ret);
+    const continuation = try f.assignFreshStr(other, cont_ret);
     const switch_stmt = try f.switchStmt(cond, branch_body, continuation, continuation);
     const cond_assign = try f.assignI64(cond, 1, switch_stmt);
-    const body = try f.assignStr(value, "early", cond_assign);
+    const body = try f.assignFreshStr(value, cond_assign);
     _ = try f.addProc(&.{}, body, .str);
     try f.run();
 
@@ -12269,7 +12733,7 @@ test "RC early_return nested in call arguments gets cleanup decrefs" {
     const result = try f.local(f.box_str);
     const crash = try f.crash("nested early return");
     const use_once = try f.assignLowLevel(result, &.{value}, LIR.LowLevel.RcEffect.allocatesRetainingArgs(1), crash);
-    const body = try f.assignStr(value, "nested", use_once);
+    const body = try f.assignFreshStr(value, use_once);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
     // The value's unit moves into the box at its final use; the box is
@@ -12302,6 +12766,349 @@ test "RC join param move excludes old source from loop body ownership" {
     try f.run();
     try f.expectRc(source, 0, 0, 0);
     try f.expectRc(state, 0, 1, 0);
+}
+
+test "RC string literal that is only read needs no reference counting" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const text = try f.local(.str);
+    const length = try f.local(.i64);
+
+    const ret = try f.ret(length);
+    const read = try f.assignLowLevel(length, &.{text}, .{}, ret);
+    const start = try f.assignLiteralStr(text, "static", read);
+
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+    // A literal lives in the image for the whole program, so a value that is
+    // only read never needs releasing.
+    try f.expectRc(text, 0, 0, 0);
+    try testing.expectEqual(@as(usize, 0), f.countAllRc());
+}
+
+test "RC string literal consumed twice is still retained for the second consumer" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const text = try f.local(.str);
+    const first = try f.local(.i64);
+    const second = try f.local(.i64);
+
+    const ret = try f.ret(second);
+    const consume_second = try f.assignCall(second, &.{text}, ret);
+    const consume_first = try f.assignCall(first, &.{text}, consume_second);
+    const start = try f.assignLiteralStr(text, "static", consume_first);
+
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+    // Consumers take an owned unit whatever the value's origin, so the first
+    // consumer still receives a retained copy.
+    try f.expectRc(text, 1, 0, 0);
+}
+
+test "RC tag holding one counted value borrows it instead of taking a unit" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const text = try f.local(.str);
+    const tagged = try f.local(f.tag_str);
+    const tag_read = try f.local(.i64);
+    const result = try f.local(.i64);
+
+    const ret = try f.ret(result);
+    const consume = try f.assignCall(result, &.{text}, ret);
+    const read = try f.assignLowLevel(tag_read, &.{tagged}, .{}, consume);
+    const wrap = try f.assignTag(tagged, 1, text, read);
+    const start = try f.assignCall(text, &.{}, wrap);
+
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+    // The tag is only read, so it borrows the string: the string's one unit
+    // goes to the consuming call and the tag is never retained or released.
+    try f.expectRc(text, 0, 0, 0);
+    try f.expectRc(tagged, 0, 0, 0);
+    try testing.expectEqual(@as(usize, 0), f.countAllRc());
+}
+
+test "RC tag holding one counted value that is consumed takes its own unit" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const text = try f.local(.str);
+    const tagged = try f.local(f.tag_str);
+    const first = try f.local(.i64);
+    const result = try f.local(.i64);
+
+    const ret = try f.ret(result);
+    const consume_text = try f.assignCall(result, &.{text}, ret);
+    const consume_tag = try f.assignCall(first, &.{tagged}, consume_text);
+    const wrap = try f.assignTag(tagged, 1, text, consume_tag);
+    const start = try f.assignCall(text, &.{}, wrap);
+
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+    // A consumed tag must own its payload, so the string is retained once
+    // for the tag and once for itself.
+    try f.expectRc(text, 1, 0, 0);
+    try f.expectRc(tagged, 0, 0, 0);
+}
+
+test "RC join param defined from a literal or a parameter borrows from the parameter" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const text = try f.local(.str);
+    const cond = try f.local(.i64);
+    const literal = try f.local(.str);
+    const chosen = try f.local(.str);
+    const length = try f.local(.i64);
+    const result = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    // join j(chosen) { length = read(chosen); result = consume(text); ret result }
+    // remainder: switch cond { chosen = text; jump j } default { literal = "x"; chosen = literal; jump j }
+    const ret = try f.ret(result);
+    const consume = try f.assignCall(result, &.{text}, ret);
+    const body = try f.assignLowLevel(length, &.{chosen}, .{}, consume);
+    const jump_text = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_text = try f.setLocal(chosen, text, .initialize_join_param, jump_text);
+    const jump_literal = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_literal = try f.setLocal(chosen, literal, .initialize_join_param, jump_literal);
+    const assign_literal = try f.assignLiteralStr(literal, "x", init_literal);
+    const branch = try f.switchStmt(cond, init_text, assign_literal, null);
+    const remainder = try f.assignI64(cond, 1, branch);
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{chosen}),
+        .body = body,
+        .remainder = remainder,
+    } }, .test_fixture);
+
+    _ = try f.addProc(&.{text}, join, .i64);
+    try f.run();
+    // The joined string borrows from `text` on one path and from a static
+    // literal on the other, so neither path retains anything and `text`
+    // reaches its consumer with its own unit.
+    try f.expectRc(chosen, 0, 0, 0);
+    try f.expectRc(text, 0, 0, 0);
+    try f.expectRc(literal, 0, 0, 0);
+    try testing.expectEqual(@as(usize, 0), f.countAllRc());
+}
+
+test "RC join param merging two owned strings keeps both alive until its last read" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const left = try f.local(.str);
+    const right = try f.local(.str);
+    const cond = try f.local(.i64);
+    const chosen = try f.local(.str);
+    const length = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    // left = make(); right = make()
+    // join j(chosen) { length = read(chosen); ret length }
+    // remainder: switch cond { chosen = left; jump j } default { chosen = right; jump j }
+    const ret = try f.ret(length);
+    const body = try f.assignLowLevel(length, &.{chosen}, .{}, ret);
+    const jump_left = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_left = try f.setLocal(chosen, left, .initialize_join_param, jump_left);
+    const jump_right = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_right = try f.setLocal(chosen, right, .initialize_join_param, jump_right);
+    const branch = try f.switchStmt(cond, init_left, init_right, null);
+    const remainder = try f.assignI64(cond, 1, branch);
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{chosen}),
+        .body = body,
+        .remainder = remainder,
+    } }, .test_fixture);
+    const make_right = try f.assignFreshStr(right, join);
+    const start = try f.assignFreshStr(left, make_right);
+
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+    // The joined string borrows from whichever string the path chose, so
+    // both strings stay alive through the join and are released only after
+    // the read in its body.
+    try f.expectRc(chosen, 0, 0, 0);
+    const read = f.store.getCFStmt(f.joinBody(join_id));
+    if (read != .assign_low_level) return error.TestUnexpectedResult;
+    var released_left = false;
+    var released_right = false;
+    var cursor = read.assign_low_level.next;
+    while (true) {
+        const stmt = f.store.getCFStmt(cursor);
+        if (stmt != .decref) break;
+        const rc = stmt.decref;
+        if (rc.value == left) released_left = true;
+        if (rc.value == right) released_right = true;
+        cursor = rc.next;
+    }
+    try testing.expect(released_left and released_right);
+}
+
+test "RC join param merging two owned strings keeps an anchor consumed before its last read" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const left = try f.local(.str);
+    const right = try f.local(.str);
+    const cond = try f.local(.i64);
+    const chosen = try f.local(.str);
+    const alias = try f.local(.str);
+    const consumed = try f.local(.i64);
+    const length = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    // left = make(); right = make()
+    // join j(chosen) { alias = right; consumed = consume(alias); length = read(chosen); ret length }
+    // remainder: switch cond { chosen = left; jump j } default { chosen = right; jump j }
+    const ret = try f.ret(length);
+    const read = try f.assignLowLevel(length, &.{chosen}, .{}, ret);
+    const consume = try f.assignLowLevel(consumed, &.{alias}, LIR.LowLevel.RcEffect.consumesArgsRetainingArgs(1, 0), read);
+    const body = try f.assignRefLocal(alias, right, consume);
+    const jump_left = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_left = try f.setLocal(chosen, left, .initialize_join_param, jump_left);
+    const jump_right = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_right = try f.setLocal(chosen, right, .initialize_join_param, jump_right);
+    const branch = try f.switchStmt(cond, init_left, init_right, null);
+    const remainder = try f.assignI64(cond, 1, branch);
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{chosen}),
+        .body = body,
+        .remainder = remainder,
+    } }, .test_fixture);
+    const make_right = try f.assignFreshStr(right, join);
+    const start = try f.assignFreshStr(left, make_right);
+
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+    // The joined string may borrow `right`, which the body reads after
+    // consuming it, so the consumer gets a retained unit of its own.
+    try f.expectRc(chosen, 0, 0, 0);
+    try testing.expectEqual(@as(usize, 1), f.countRc(right, .incref) + f.countRc(alias, .incref));
+}
+
+test "RC loop join param bound from a parameter and consumed in its body leaves the parameter borrowed" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const text = try f.local(.str);
+    const chosen = try f.local(.str);
+    const consumed = try f.local(.i64);
+    const cond = try f.local(.i64);
+    const next = try f.local(.str);
+    const join_id = f.freshJoinPointId();
+
+    // proc(text):
+    //   join j(chosen) {
+    //     consumed = consume(chosen)
+    //     switch cond { next = make(); chosen = next; jump j } default { ret consumed }
+    //   }
+    //   remainder: chosen = ref text; jump j
+    const ret = try f.ret(consumed);
+    const jump_back = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_next = try f.setLocal(chosen, next, .initialize_join_param, jump_back);
+    const make_next = try f.assignFreshStr(next, init_next);
+    const branch = try f.switchStmt(cond, make_next, ret, null);
+    const set_cond = try f.assignI64(cond, 1, branch);
+    const body = try f.assignLowLevel(consumed, &.{chosen}, LIR.LowLevel.RcEffect.consumesArgsRetainingArgs(1, 0), set_cond);
+    const jump_in = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const remainder = try f.assignRefLocal(chosen, text, jump_in);
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{chosen}),
+        .body = body,
+        .remainder = remainder,
+    } }, .test_fixture);
+
+    const proc = try f.addProc(&.{text}, join, .i64);
+    try f.run();
+    // The loop owns what it carries. Its parameter is bound directly from
+    // the procedure's parameter, which it retains rather than making every
+    // caller hand over its unit.
+    try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(proc).rc_borrowed_params);
+    try testing.expectEqual(@as(usize, 1), f.countRc(text, .incref) + f.countRc(chosen, .incref));
+}
+
+test "RC join param borrowing a field of an owned struct leaves the struct whole" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const text = try f.local(.str);
+    const first = try f.local(.str);
+    const second = try f.local(.str);
+    const pair = try f.local(f.pair_str);
+    const cond = try f.local(.i64);
+    const field = try f.local(.str);
+    const chosen = try f.local(.str);
+    const length = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    // first = make(); second = make(); pair = { first, second }
+    // join j(chosen) { length = read(chosen); ret length }
+    // remainder: switch cond { field = pair.1; chosen = field; jump j } default { chosen = text; jump j }
+    const ret = try f.ret(length);
+    const body = try f.assignLowLevel(length, &.{chosen}, .{}, ret);
+    const jump_field = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_field = try f.setLocal(chosen, field, .initialize_join_param, jump_field);
+    const read_field = try f.assignRefField(field, pair, 1, init_field);
+    const jump_text = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_text = try f.setLocal(chosen, text, .initialize_join_param, jump_text);
+    const branch = try f.switchStmt(cond, read_field, init_text, null);
+    const remainder = try f.assignI64(cond, 1, branch);
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{chosen}),
+        .body = body,
+        .remainder = remainder,
+    } }, .test_fixture);
+    const make_pair = try f.assignStruct(pair, &.{ first, second }, join);
+    const make_second = try f.assignFreshStr(second, make_pair);
+    const start = try f.assignFreshStr(first, make_second);
+
+    _ = try f.addProc(&.{text}, start, .i64);
+    try f.run();
+    // The joined string borrows the pair's field on one path and the
+    // parameter on the other. Writing the field into the join takes nothing
+    // from the pair, which stays whole and is released once after the read.
+    try f.expectRc(chosen, 0, 0, 0);
+    try f.expectRc(field, 0, 0, 0);
+    try f.expectRc(pair, 0, 1, 0);
+}
+
+test "RC join param whose source is bound inside its own join stays owned" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const initial = try f.local(.str);
+    const state = try f.local(.str);
+    const length = try f.local(.i64);
+    const next_state = try f.local(.str);
+    const result = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    // join j(state) {
+    //     length = read(state)
+    //     next_state = make()
+    //     switch length { state = next_state; jump j } default { result = consume(next_state); ret result }
+    // }
+    // remainder: initial = make(); state = initial; jump j
+    const ret = try f.ret(result);
+    const finish = try f.assignCall(result, &.{next_state}, ret);
+    const back_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const rebind = try f.setLocal(state, next_state, .initialize_join_param, back_jump);
+    const branch = try f.switchStmt(length, rebind, finish, null);
+    const make_next = try f.assignCall(next_state, &.{}, branch);
+    const body = try f.assignLowLevel(length, &.{state}, .{}, make_next);
+    const entry_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_state = try f.setLocal(state, initial, .initialize_join_param, entry_jump);
+    const remainder = try f.assignCall(initial, &.{}, init_state);
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{state}),
+        .body = body,
+        .remainder = remainder,
+    } }, .test_fixture);
+
+    _ = try f.addProc(&.{}, join, .i64);
+    try f.run();
+    // A borrow from `next_state` could not outlive the iteration that binds
+    // it, so the loop state owns its value and releases it after each read.
+    try testing.expect(f.countRc(state, .decref) >= 1);
 }
 
 /// Asserts `start` is the call that writes `param`, followed immediately by
@@ -12345,6 +13152,50 @@ test "RC join param the body never reads is released at the jump, not at the bod
     const joined = f.store.getCFStmt(f.procBody());
     if (joined != .join) return error.TestUnexpectedResult;
     try expectReleasedRightAfterCall(&f, joined.join.remainder, param);
+}
+
+test "RC join param is released right after the body's last read, not at the body's exit" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const param = try f.local(.str);
+    const length = try f.local(.u64);
+    const result = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    // join j(param) { length = str_count_utf8_bytes(param); result = hosted(); ret result }
+    // remainder: param = call(); jump j
+    // Every arrival hands the param a fresh unit, so the body owns it, and
+    // its precise lifetime ends at the borrowed byte count. The release
+    // belongs right there, before the hosted call, exactly as it would for
+    // an ordinary binding; a join that merges the arms of an inlined
+    // conditional must not hold the value until the next split or exit.
+    const ret = try f.ret(result);
+    const hosted = try f.assignHostedCall(result, &.{}, ret);
+    const read = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = length,
+        .op = .str_count_utf8_bytes,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_count_utf8_bytes.rcEffect()),
+        .args = try f.span(&.{param}),
+        .next = hosted,
+    } }, .test_fixture);
+    const jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const remainder = try f.assignCall(param, &.{}, jump);
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{param}),
+        .body = read,
+        .remainder = remainder,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{}, join, .i64);
+    try f.run();
+
+    try f.expectRc(param, 0, 1, 0);
+    const body = f.store.getCFStmt(f.joinBody(join_id));
+    if (body != .assign_low_level) return error.TestUnexpectedResult;
+    const release = f.store.getCFStmt(body.assign_low_level.next);
+    if (release != .decref) return error.TestUnexpectedResult;
+    try testing.expectEqual(param, release.decref.value);
+    if (f.store.getCFStmt(release.decref.next) != .assign_call) return error.TestUnexpectedResult;
 }
 
 test "RC loop join param the body never reads is released at every arrival" {
@@ -12645,7 +13496,7 @@ test "RC join body keeps local born in remainder" {
 
     const ret = try f.ret(carried);
     const jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
-    const remainder = try f.assignStr(carried, "carried", jump);
+    const remainder = try f.assignFreshStr(carried, jump);
     const join = try f.store.addCFStmt(.{ .join = .{
         .id = join_id,
         .params = LIR.LocalSpan.empty(),
@@ -12674,7 +13525,7 @@ test "RC join body keeps remainder local through nested join jump" {
         .body = outer_jump,
         .remainder = inner_jump,
     } }, .test_fixture);
-    const outer_remainder = try f.assignStr(carried, "nested-carried", inner_join);
+    const outer_remainder = try f.assignFreshStr(carried, inner_join);
     const outer_join = try f.store.addCFStmt(.{ .join = .{
         .id = outer_join_id,
         .params = LIR.LocalSpan.empty(),
@@ -12710,7 +13561,7 @@ test "RC unreachable join body does not cache nested join ownership" {
         .body = nested_join,
         .remainder = nested_join,
     } }, .test_fixture);
-    const body = try f.assignStr(carried, "cached-carried", dead_join);
+    const body = try f.assignFreshStr(carried, dead_join);
 
     _ = try f.addProc(&.{}, body, .str);
     try f.run();
@@ -12728,7 +13579,7 @@ test "RC join body keep excludes units not owned at every jump" {
     const join_id = f.freshJoinPointId();
 
     const ret = try f.ret(out);
-    const body = try f.assignStr(out, "done", ret);
+    const body = try f.assignFreshStr(out, ret);
     const consuming_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
     const consuming_branch = try f.assignCall(sink, &.{list}, consuming_jump);
     const direct_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
@@ -12740,7 +13591,7 @@ test "RC join body keep excludes units not owned at every jump" {
         .remainder = switch_stmt,
     } }, .test_fixture);
     const assign_list = try f.assignList(list, &.{elem}, join);
-    const assign_elem = try f.assignStr(elem, "x", assign_list);
+    const assign_elem = try f.assignFreshStr(elem, assign_list);
     const start = try f.assignI64(cond, 1, assign_elem);
 
     _ = try f.addProc(&.{}, start, .str);
@@ -12764,7 +13615,7 @@ test "RC nested join body keep intersects divergent jumps across frames" {
     const inner_id = f.freshJoinPointId();
 
     const ret = try f.ret(out);
-    const outer_body = try f.assignStr(out, "done", ret);
+    const outer_body = try f.assignFreshStr(out, ret);
     const outer_jump = try f.store.addCFStmt(.{ .jump = .{ .target = outer_id } }, .test_fixture);
     const consuming_jump = try f.store.addCFStmt(.{ .jump = .{ .target = inner_id } }, .test_fixture);
     const consuming_branch = try f.assignCall(sink, &.{list}, consuming_jump);
@@ -12783,7 +13634,7 @@ test "RC nested join body keep intersects divergent jumps across frames" {
         .remainder = inner_join,
     } }, .test_fixture);
     const assign_list = try f.assignList(list, &.{elem}, outer_join);
-    const assign_elem = try f.assignStr(elem, "x", assign_list);
+    const assign_elem = try f.assignFreshStr(elem, assign_list);
     const start = try f.assignI64(cond, 1, assign_elem);
 
     _ = try f.addProc(&.{}, start, .str);
@@ -12816,8 +13667,8 @@ test "RC borrow group member used in a join body keeps the lender across the jum
     } }, .test_fixture);
     const elem_read = try f.assignRefField(elem, pair, 0, join);
     const assign_pair = try f.assignStruct(pair, &.{ first, second }, elem_read);
-    const assign_second = try f.assignStr(second, "b", assign_pair);
-    const start = try f.assignStr(first, "a", assign_second);
+    const assign_second = try f.assignFreshStr(second, assign_pair);
+    const start = try f.assignFreshStr(first, assign_second);
 
     _ = try f.addProc(&.{}, start, .i64);
     try f.run();
@@ -12845,7 +13696,7 @@ test "RC switch continuation merge releases branch-divergent owner at the bounda
     const default_branch = try f.assignI64(filler, 7, ret);
     const switch_stmt = try f.switchStmt(cond, branch, default_branch, ret);
     const assign_out = try f.assignI64(out, 3, switch_stmt);
-    const assign_diverged = try f.assignStr(diverged, "diverge", assign_out);
+    const assign_diverged = try f.assignFreshStr(diverged, assign_out);
     const start = try f.assignI64(cond, 1, assign_diverged);
 
     _ = try f.addProc(&.{}, start, .i64);
@@ -12923,8 +13774,8 @@ test "RC divergent field takes normalize exact residual places on each switch ed
     const choose = try f.switchStmt(cond, first_branch, second_branch, ret);
     const assign_result = try f.assignI64(result, 7, choose);
     const assign_pair = try f.assignStruct(pair, &.{ first, second }, assign_result);
-    const assign_second = try f.assignStr(second, "second", assign_pair);
-    const assign_first = try f.assignStr(first, "first", assign_second);
+    const assign_second = try f.assignFreshStr(second, assign_pair);
+    const assign_first = try f.assignFreshStr(first, assign_second);
     const body = try f.assignI64(cond, 1, assign_first);
 
     _ = try f.addProc(&.{}, body, .i64);
@@ -13101,9 +13952,9 @@ test "RC tag union dismantles through its payload view when the payload dies fie
     const disc_read = try f.assignDiscriminant(disc, tag_value, switch_stmt);
     const tag_assign = try f.assignTag(tag_value, 1, pair, disc_read);
     const assign_pair = try f.assignStruct(pair, &.{ first, second }, tag_assign);
-    const assign_second = try f.assignStr(second, "second", assign_pair);
+    const assign_second = try f.assignFreshStr(second, assign_pair);
     const assign_result = try f.assignI64(result, 7, assign_second);
-    const body = try f.assignStr(first, "first", assign_result);
+    const body = try f.assignFreshStr(first, assign_result);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
 
@@ -13160,9 +14011,9 @@ fn checkUnionWholeUse(whole_after_takes: bool) (Allocator.Error || error{TestExp
     const disc_read = try f.assignDiscriminant(disc, tag_value, switch_stmt);
     const tag_assign = try f.assignTag(tag_value, 1, pair, disc_read);
     const assign_pair = try f.assignStruct(pair, &.{ first, second }, tag_assign);
-    const assign_second = try f.assignStr(second, "second", assign_pair);
+    const assign_second = try f.assignFreshStr(second, assign_pair);
     const assign_result = try f.assignI64(result, 7, assign_second);
-    const body = try f.assignStr(first, "first", assign_result);
+    const body = try f.assignFreshStr(first, assign_result);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
 
@@ -13263,9 +14114,9 @@ test "RC tag union dismantles through its payload view when one field remains fo
     const disc_read = try f.assignDiscriminant(disc, tag_value, switch_stmt);
     const tag_assign = try f.assignTag(tag_value, 1, pair, disc_read);
     const assign_pair = try f.assignStruct(pair, &.{ first, second }, tag_assign);
-    const assign_second = try f.assignStr(second, "second", assign_pair);
+    const assign_second = try f.assignFreshStr(second, assign_pair);
     const assign_result = try f.assignI64(result, 7, assign_second);
-    const body = try f.assignStr(first, "first", assign_result);
+    const body = try f.assignFreshStr(first, assign_result);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
 
@@ -13275,6 +14126,99 @@ test "RC tag union dismantles through its payload view when one field remains fo
     try testing.expectEqual(@as(usize, 0), f.countRc(tag_value, .incref));
     try testing.expectEqual(@as(usize, 2), f.countRc(tag_value, .decref));
     try testing.expectEqual(@as(usize, 3), f.countAllRc());
+}
+
+test "RC owned tag union parameter dismantles through its payload view" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const dict_data = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = f.list_i64 },
+        .{ .index = 2, .layout = .u64 },
+        .{ .index = 3, .layout = .u8 },
+    });
+    const single_tag = try f.layouts.putTagUnion(&[_]layout_mod.Idx{dict_data});
+
+    // Callee like List.clear with stable_signature = true (all owned).
+    const clear_param = try f.local(f.list_i64);
+    const clear_proc = try f.addProc(&.{clear_param}, try f.ret(clear_param), f.list_i64);
+    f.store.getProcSpecPtr(clear_proc).stable_signature = true;
+
+    const param = try f.local(single_tag);
+    const param_alias = try f.local(single_tag);
+    const view = try f.local(dict_data);
+    const view_alias_1 = try f.local(dict_data);
+    const view_alias_2 = try f.local(dict_data);
+    const view_alias_buckets = try f.local(dict_data);
+    const view_alias_3 = try f.local(dict_data);
+    const view_alias_4 = try f.local(dict_data);
+    const entries_read = try f.local(f.list_i64);
+    const cleared_entries = try f.local(f.list_i64);
+    const buckets_read = try f.local(f.list_i64);
+    const mapped_buckets = try f.local(f.list_i64);
+    const max_entries = try f.local(.u64);
+    const shifts = try f.local(.u8);
+    const out_struct = try f.local(dict_data);
+    const out_tag = try f.local(single_tag);
+    const cond = try f.local(.i64);
+
+    const ret = try f.ret(out_tag);
+    const mk_tag_default = try f.assignTag(out_tag, 0, out_struct, ret);
+    const mk_struct_default = try f.assignStruct(out_struct, &.{ mapped_buckets, cleared_entries, max_entries, shifts }, mk_tag_default);
+    const read_shifts = try f.assignRefField(shifts, view_alias_4, 3, mk_struct_default);
+    const alias_4 = try f.assignRefLocal(view_alias_4, view_alias_1, read_shifts);
+    const read_max = try f.assignRefField(max_entries, view_alias_3, 2, alias_4);
+    const alias_3 = try f.assignRefLocal(view_alias_3, view_alias_1, read_max);
+    const map_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = mapped_buckets,
+        .proc = clear_proc,
+        .args = try f.span(&.{buckets_read}),
+        .next = alias_3,
+    } }, .test_fixture);
+    const read_buckets = try f.assignRefField(buckets_read, view_alias_buckets, 0, map_call);
+    const alias_buckets = try f.assignRefLocal(view_alias_buckets, view_alias_1, read_buckets);
+
+    const empty_buckets = try f.local(f.list_i64);
+    const zero_u64 = try f.local(.u64);
+    const init_u8 = try f.local(.u8);
+    const empty_struct = try f.local(dict_data);
+    const mk_tag_empty = try f.assignTag(out_tag, 0, empty_struct, ret);
+    const mk_struct_empty = try f.assignStruct(empty_struct, &.{ empty_buckets, cleared_entries, zero_u64, init_u8 }, mk_tag_empty);
+    const lit_u8 = try f.assignI64(init_u8, 61, mk_struct_empty);
+    const lit_u64 = try f.assignI64(zero_u64, 0, lit_u8);
+    const lit_list = try f.store.addCFStmt(.{ .assign_list = .{
+        .target = empty_buckets,
+        .elems = .empty(),
+        .next = lit_u64,
+    } }, .test_fixture);
+
+    const switch_stmt = try f.switchStmt(cond, lit_list, alias_buckets, null);
+    const clear_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = cleared_entries,
+        .proc = clear_proc,
+        .args = try f.span(&.{entries_read}),
+        .next = switch_stmt,
+    } }, .test_fixture);
+    const read_entries = try f.assignRefField(entries_read, view_alias_2, 1, clear_call);
+    const alias_2 = try f.assignRefLocal(view_alias_2, view_alias_1, read_entries);
+    const alias_1 = try f.assignRefLocal(view_alias_1, view, alias_2);
+    const view_read = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = view,
+        .op = .tagPayloadStruct(param_alias, 0, 0),
+        .next = alias_1,
+    } }, .test_fixture);
+    const body = try f.assignRefLocal(param_alias, param, view_read);
+    const proc = try f.addProc(&.{ param, cond }, body, single_tag);
+    f.store.getProcSpecPtr(proc).stable_signature = true;
+    const rc = try arc_solve.computeLocalContainsRefcounted(testing.allocator, &f.store, &f.layouts);
+    defer testing.allocator.free(rc);
+    var sol = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, rc, &.{}, false);
+    defer sol.deinit();
+    try testing.expect(sol.availableOutcomeSpanOf(proc).isEmpty());
+    _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+
+    try f.expectRc(entries_read, 0, 0, 0);
+    try f.expectRc(buckets_read, 0, 0, 0);
 }
 
 fn chainedJoinSolveWork(join_count: usize) Allocator.Error!u64 {
@@ -13293,7 +14237,7 @@ fn chainedJoinSolveWork(join_count: usize) Allocator.Error!u64 {
             .remainder = jump,
         } }, .test_fixture);
     }
-    const start = try f.assignStr(carried, "chained", current);
+    const start = try f.assignFreshStr(carried, current);
 
     _ = try f.addProc(&.{}, start, .str);
     // The delta over the process-global counter is meaningful because the
@@ -13338,9 +14282,9 @@ fn strConcatChainGroupLivenessWork(chain_len: usize) Allocator.Error!u64 {
             .args = try f.span(&.{ source, literals[index] }),
             .next = current,
         } }, .test_fixture);
-        current = try f.assignStr(literals[index], "x", current);
+        current = try f.assignFreshStr(literals[index], current);
     }
-    const body = try f.assignStr(seed, "seed", current);
+    const body = try f.assignFreshStr(seed, current);
     _ = try f.addProc(&.{}, body, .str);
     const before = group_liveness_member_visits.read();
     try f.run();
@@ -13380,9 +14324,9 @@ fn chainedJoinKeepSetLivenessWork(step_count: usize) Allocator.Error!u64 {
             .body = current,
             .remainder = jump,
         } }, .test_fixture);
-        current = try f.assignStr(literal, "x", current);
+        current = try f.assignFreshStr(literal, current);
     }
-    const body = try f.assignStr(carried, "seed", current);
+    const body = try f.assignFreshStr(carried, current);
     _ = try f.addProc(&.{}, body, .str);
     const before = keep_set_liveness_visits.read();
     try f.run();
@@ -13543,13 +14487,14 @@ test "RC persistent-set work grows linearly with loop nesting depth" {
     // Liveness rows and keep-sets each hold every enclosing loop's list.
     // Keep-set construction, the liveness certificate, and every other
     // structural set operation must touch only where related sets differ.
-    // Each level holds two lists, so both depths give domains wider than the
+    // Each level's loop parameter borrows the list made for it, so each
+    // level holds one owned list. Both depths give domains wider than the
     // inline forms, which use the persistent trees whose work this measures.
-    const small = try loopNestStructuralWork(128);
-    const large = try loopNestStructuralWork(256);
+    const small = try loopNestStructuralWork(256);
+    const large = try loopNestStructuralWork(512);
     if (large > small * 3) {
         std.debug.print(
-            "loop-nest structural set work grew nonlinearly: {d} at depth 128, {d} at depth 256\n",
+            "loop-nest structural set work grew nonlinearly: {d} at depth 256, {d} at depth 512\n",
             .{ small, large },
         );
     }
@@ -13563,10 +14508,11 @@ test "RC loop nest releases each level's list exactly once on its exit" {
     var lists: [4]LIR.LocalId = undefined;
     try buildLoopNest(&f, &lists);
     try f.run();
-    // Every inner loop continues an enclosing loop that still reads its
-    // list, so each list stays owned through the whole nest and is
-    // released only where its own loop exits.
-    for (lists) |list| try f.expectRc(list, 0, 1, 0);
+    // Each loop parameter borrows the list made for its loop, which no back
+    // edge rebinds. Every inner loop continues an enclosing loop that still
+    // reads its list, so each made list stays alive through the whole nest
+    // and is released only where its own loop exits.
+    for (lists) |list| try f.expectRc(list, 0, 0, 0);
     try testing.expectEqual(lists.len, f.countAllRc());
 }
 
@@ -13654,8 +14600,8 @@ test "RC join loop retains an aggregate param projection across the back edge" {
     const init_pair = try f.setLocal(pair, source, .initialize_join_param, init_flag);
     const assign_flag = try f.assignI64(first_flag, 1, init_pair);
     const assign_pair = try f.assignStruct(source, &.{ first, second }, assign_flag);
-    const assign_second = try f.assignStr(second, "second", assign_pair);
-    const remainder = try f.assignStr(first, "first", assign_second);
+    const assign_second = try f.assignFreshStr(second, assign_pair);
+    const remainder = try f.assignFreshStr(first, assign_second);
 
     const join = try f.store.addCFStmt(.{ .join = .{
         .id = join_id,
@@ -13713,7 +14659,7 @@ test "RC maybe-initialized join payload releases conditionally on loop exit" {
     const body = try f.assignI64(result, 1, ret);
 
     const present_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
-    const present_payload = try f.assignStr(payload, "present", present_jump);
+    const present_payload = try f.assignFreshStr(payload, present_jump);
     const present_cond = try f.assignI64(present, 1, present_payload);
 
     const absent_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
@@ -13752,7 +14698,7 @@ test "RC retained conditional environment releases once in shared join body" {
     const body = try f.assignI64(result, 1, ret);
 
     const present_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
-    const present_payload = try f.assignStr(payload, "present", present_jump);
+    const present_payload = try f.assignFreshStr(payload, present_jump);
     const present_cond = try f.assignI64(present, 1, present_payload);
 
     const absent_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
@@ -13791,7 +14737,7 @@ test "RC maybe-initialized join payload overwrite tests old presence before sett
     const body_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
     const set_present = try f.setLocal(present, next_present, .initialize_join_param, body_jump);
     const set_payload = try f.setLocal(payload, next_payload, .initialize_join_param, set_present);
-    const assign_payload = try f.assignStr(next_payload, "next", set_payload);
+    const assign_payload = try f.assignFreshStr(next_payload, set_payload);
     const body = try f.assignI64(next_present, 1, assign_payload);
 
     const initial_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
@@ -15906,16 +16852,39 @@ test "RC borrow: read-only payload read emits no RC statements for the borrow" {
     const use_field = try f.expectStmt(field, result_assign);
     const field_read = try f.assignRefField(field, pair, 0, use_field);
     const pair_assign = try f.assignStruct(pair, &.{ a, b }, field_read);
-    const assign_b = try f.assignStr(b, "b", pair_assign);
-    const body = try f.assignStr(a, "a", assign_b);
+    const assign_b = try f.assignFreshStr(b, pair_assign);
+    const body = try f.assignFreshStr(a, assign_b);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
-    // The field borrow needs no RC statements; the pair is released after
-    // the borrow's last use; a and b move into the pair.
+    // The field borrow needs no RC statements; a and b move into the pair.
+    // Nothing ever reads the pair's second string, so it is released right
+    // after the pair is built, and the first one right after the borrow's
+    // last use.
     try f.expectRc(field, 0, 0, 0);
-    try f.expectRc(pair, 0, 1, 0);
+    try f.expectRc(pair, 0, 0, 0);
     try f.expectRc(a, 0, 0, 0);
     try f.expectRc(b, 0, 0, 0);
+    try testing.expectEqual(@as(usize, 2), f.countAllRc());
+    var cursor = f.procBody();
+    var releases_before_use: usize = 0;
+    var releases_after_use: usize = 0;
+    var used = false;
+    while (true) {
+        const stmt = f.store.getCFStmt(cursor);
+        if (stmt == .decref) {
+            if (used) releases_after_use += 1 else releases_before_use += 1;
+            cursor = stmt.decref.next;
+        } else if (stmt == .expect) {
+            used = true;
+            cursor = stmt.expect.next;
+        } else if (stmt == .ret) {
+            break;
+        } else {
+            cursor = body_clone.linearNextOrNull(stmt) orelse return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), releases_before_use);
+    try testing.expectEqual(@as(usize, 1), releases_after_use);
 }
 
 test "RC borrow: payload read consumed by a call stays owned" {
@@ -15930,8 +16899,8 @@ test "RC borrow: payload read consumed by a call stays owned" {
     const call = try f.assignCall(call_result, &.{field}, ret);
     const field_read = try f.assignRefField(field, pair, 0, call);
     const pair_assign = try f.assignStruct(pair, &.{ a, b }, field_read);
-    const assign_b = try f.assignStr(b, "b", pair_assign);
-    const body = try f.assignStr(a, "a", assign_b);
+    const assign_b = try f.assignFreshStr(b, pair_assign);
+    const body = try f.assignFreshStr(a, assign_b);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
     // The consumed read is a field take of the dying pair: it moves the
@@ -15950,7 +16919,7 @@ test "RC borrow: alias of an owned local emits no RC statements" {
     const ret = try f.ret(original);
     const use_alias = try f.expectStmt(alias, ret);
     const alias_stmt = try f.assignRefLocal(alias, original, use_alias);
-    const body = try f.assignStr(original, "shared", alias_stmt);
+    const body = try f.assignFreshStr(original, alias_stmt);
     _ = try f.addProc(&.{}, body, .str);
     try f.run();
     try f.expectRc(alias, 0, 0, 0);
@@ -15963,7 +16932,7 @@ test "RC move on return leaves no RC statements" {
     defer f.deinit();
     const value = try f.local(.str);
     const ret = try f.ret(value);
-    const body = try f.assignStr(value, "moved", ret);
+    const body = try f.assignFreshStr(value, ret);
     _ = try f.addProc(&.{}, body, .str);
     try f.run();
     try testing.expectEqual(@as(usize, 0), f.countAllRc());
@@ -15977,8 +16946,8 @@ test "RC move into aggregate at final use" {
     const pair = try f.local(f.pair_str);
     const ret = try f.ret(pair);
     const pair_assign = try f.assignStruct(pair, &.{ a, b }, ret);
-    const assign_b = try f.assignStr(b, "b", pair_assign);
-    const body = try f.assignStr(a, "a", assign_b);
+    const assign_b = try f.assignFreshStr(b, pair_assign);
+    const body = try f.assignFreshStr(a, assign_b);
     _ = try f.addProc(&.{}, body, f.pair_str);
     try f.run();
     // Both operands move into the pair; the pair moves out on return.
@@ -16023,7 +16992,7 @@ test "RC early drop places the release right after the last use" {
     const ret = try f.ret(result);
     const late_call = try f.assignCall(result, &.{}, ret);
     const use_value = try f.expectStmt(value, late_call);
-    const body = try f.assignStr(value, "early", use_value);
+    const body = try f.assignFreshStr(value, use_value);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
     try f.expectRc(value, 0, 1, 0);
@@ -16046,8 +17015,8 @@ test "RC borrow keeps the lender alive past a consuming use of the lender" {
     const consuming_call = try f.assignCall(call_result, &.{pair}, use_field);
     const field_read = try f.assignRefField(field, pair, 0, consuming_call);
     const pair_assign = try f.assignStruct(pair, &.{ a, b }, field_read);
-    const assign_b = try f.assignStr(b, "b", pair_assign);
-    const body = try f.assignStr(a, "a", assign_b);
+    const assign_b = try f.assignFreshStr(b, pair_assign);
+    const body = try f.assignFreshStr(a, assign_b);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
     // The pair is consumed by the call while its borrow is still live, so the
@@ -16074,8 +17043,8 @@ test "RC borrow: reassigned lender forces the read to stay owned" {
     const pair_rebind = try f.assignStruct(pair, &.{ a, b }, use_field);
     const field_read = try f.assignRefField(field, pair, 0, pair_rebind);
     const pair_assign = try f.assignStruct(pair, &.{ a, b }, field_read);
-    const incref_b2 = try f.assignStr(b, "b", pair_assign);
-    const body = try f.assignStr(a, "a", incref_b2);
+    const incref_b2 = try f.assignFreshStr(b, pair_assign);
+    const body = try f.assignFreshStr(a, incref_b2);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
     // The lender is bound twice, so the read cannot borrow.
@@ -16326,7 +17295,7 @@ test "RC Box.unbox normalizes consuming ownership to explicit RC statements" {
         .args = try f.span(&.{source}),
         .next = unbox,
     } }, .test_fixture);
-    const body = try f.assignStr(source, "owned", make_box);
+    const body = try f.assignFreshStr(source, make_box);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
 
@@ -16432,7 +17401,7 @@ test "RC a consuming operand borrowed onward from a field read observes the fiel
         .next = caller_ret,
     } }, .test_fixture);
     const make_record = try f.assignStruct(record, &.{ boxed, other }, outer_call);
-    const assign_other = try f.assignStr(other, "other", make_record);
+    const assign_other = try f.assignFreshStr(other, make_record);
     const make_box = try f.store.addCFStmt(.{ .assign_low_level = .{
         .target = boxed,
         .op = .box_box,
@@ -16712,7 +17681,7 @@ test "RC borrow: string match view capture used read-only does not retain source
     const use_capture = try f.expectStmt(capture, result_assign);
     const miss = try f.crash("miss");
     const str_match = try f.strMatchTailCapture(source, capture, "pre", use_capture, miss);
-    const body = try f.assignStr(source, "prefix", str_match);
+    const body = try f.assignFreshStr(source, str_match);
     _ = try f.addProc(&.{}, body, .i64);
 
     try f.run();
@@ -16731,7 +17700,7 @@ test "RC borrow: string match view capture consumed by call takes the source's u
     const call = try f.assignCall(result, &.{capture}, ret);
     const miss = try f.crash("miss");
     const str_match = try f.strMatchTailCapture(source, capture, "pre", call, miss);
-    const body = try f.assignStr(source, "prefix", str_match);
+    const body = try f.assignFreshStr(source, str_match);
     _ = try f.addProc(&.{}, body, .i64);
 
     try f.run();
@@ -16741,8 +17710,8 @@ test "RC borrow: string match view capture consumed by call takes the source's u
     // the capture carries the source's unit into the call. Only the miss
     // branch releases the source.
     const entry = f.store.getCFStmt(f.procBody());
-    if (entry != .assign_literal) return error.TestUnexpectedResult;
-    const str_match_stmt = f.store.getCFStmt(entry.assign_literal.next).str_match;
+    if (entry != .assign_low_level) return error.TestUnexpectedResult;
+    const str_match_stmt = f.store.getCFStmt(entry.assign_low_level.next).str_match;
     try testing.expect(f.store.getCFStmt(str_match_stmt.on_match) == .assign_call);
     const miss_entry = f.store.getCFStmt(str_match_stmt.on_miss);
     if (miss_entry != .decref) return error.TestUnexpectedResult;
@@ -16758,7 +17727,7 @@ test "RC borrow: string match view capture returned retains the view" {
     const match_ret = try f.ret(capture);
     const miss_ret = try f.ret(source);
     const str_match = try f.strMatchTailCapture(source, capture, "pre", match_ret, miss_ret);
-    const body = try f.assignStr(source, "prefix", str_match);
+    const body = try f.assignFreshStr(source, str_match);
     _ = try f.addProc(&.{}, body, .str);
 
     try f.run();
@@ -16820,7 +17789,7 @@ test "RC outcome restitution preserves List Str on failure and seeds the success
     } }, .test_fixture);
     const choose = try f.assignI64(caller_choose, 1, call);
     const make_input = try f.assignList(input, &.{item}, choose);
-    const caller_body = try f.assignStr(item, "nested", make_input);
+    const caller_body = try f.assignFreshStr(item, make_input);
     const caller = try f.addProc(&.{}, caller_body, .i64);
 
     const base_proc_count = f.store.procSpecCount();
@@ -16840,12 +17809,11 @@ test "RC outcome restitution preserves List Str on failure and seeds the success
             break;
         }
         cursor = switch (stmt) {
-            inline .assign_ref, .assign_literal, .assign_list, .assign_struct, .assign_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .dyn, .free => |linear| linear.next,
+            inline .assign_ref, .assign_literal, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .dyn, .free => |linear| linear.next,
             .init_uninitialized,
             .assign_call,
             .assign_call_erased,
             .assign_packed_erased_fn,
-            .assign_low_level,
             .store_struct,
             .store_tag,
             .expect_err,
@@ -17053,7 +18021,7 @@ test "RC published outcome variant: a failure join reached after a retained subl
     const failure_remainder = try f.assignI64(one, 1, read_has_first);
     const failure_jump = try f.store.addCFStmt(.{ .jump = .{ .target = success_join } }, .test_fixture);
     const err_tag = try f.assignTag(result, 0, message, failure_jump);
-    const failure_body = try f.assignStr(message, "failed", err_tag);
+    const failure_body = try f.assignFreshStr(message, err_tag);
     const failure = try f.store.addCFStmt(.{ .join = .{
         .id = failure_join,
         .params = try f.span(&.{}),
@@ -17234,7 +18202,7 @@ fn checkRestitutionReplaysOnlyAtRefiningSwitch(handback: u32) (Allocator.Error |
     } }, .test_fixture);
     const choose_value = try f.assignI64(caller_choose, 1, call);
     const make_input = try f.assignList(input, &.{item}, choose_value);
-    const caller_body = try f.assignStr(item, "kept", make_input);
+    const caller_body = try f.assignFreshStr(item, make_input);
     _ = try f.addProc(&.{}, caller_body, .i64);
 
     // Insertion certifies every procedure it rewrites.
@@ -17317,7 +18285,7 @@ test "RC outcome restitution moves an argument alias's source unit through a mat
         const choose = try f.assignI64(caller_choose, 1, call);
         const alias_input = try f.assignRefLocal(argument, input, choose);
         const make_input = try f.assignList(input, &.{item}, alias_input);
-        const caller_body = try f.assignStr(item, "nested", make_input);
+        const caller_body = try f.assignFreshStr(item, make_input);
         _ = try f.addProc(&.{}, caller_body, .i64);
 
         const base_proc_count = f.store.procSpecCount();
@@ -18067,6 +19035,118 @@ fn addOutcomeMutationCallee(
     return .{ .proc = try f.addProc(&.{ param, choose }, body, outcome_layout), .changed = changed };
 }
 
+/// The outcome rows `arc_solve` gives `proc`, with every local whose layout
+/// holds refcounted data marked refcounted.
+fn solvedOutcomeRows(f: *ArcTest, proc: LIR.LirProcSpecId, rows: *std.ArrayList(arc_sig.Outcome)) (Allocator.Error || arc_solve.SolveError)!void {
+    const rc = try testing.allocator.alloc(bool, f.store.localCount());
+    defer testing.allocator.free(rc);
+    for (rc, 0..) |*is_rc, local_index| {
+        const local = f.store.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(local_index)))));
+        is_rc.* = f.layouts.layoutContainsRefcounted(f.layouts.getLayout(local.layout_idx));
+    }
+    var solution = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, rc, &.{}, true);
+    defer solution.deinit();
+    const span = solution.availableOutcomeSpanOf(proc);
+    try rows.appendSlice(testing.allocator, solution.outcomes[span.start..][0..span.len]);
+}
+
+/// One arm moves the entry list itself into tag 2, so the list is an owned
+/// parameter. Of the others, `success` returns the list in tag 1 through an
+/// alias of it, and the failure path returns tag 0, defining the same alias
+/// again first when `failure_redefines_alias` is set.
+fn aliasTransferOutcomeRows(failure_redefines_alias: bool, rows: *std.ArrayList(arc_sig.Outcome)) (Allocator.Error || arc_solve.SolveError)!void {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const outcome_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        f.list_i64,
+        f.list_i64,
+    });
+    const param = try f.local(f.list_i64);
+    const choose = try f.local(.i64);
+    const choose_alias = try f.local(.i64);
+    const alias = try f.local(f.list_i64);
+    const result = try f.local(outcome_layout);
+
+    const moves_param = try f.assignTag(result, 2, param, try f.ret(result));
+    const success_tag = try f.assignTag(result, 1, alias, try f.ret(result));
+    const success = try f.assignRefLocal(alias, param, success_tag);
+    const failure_tag = try f.assignTag(result, 0, null, try f.ret(result));
+    const failure = if (failure_redefines_alias) try f.assignRefLocal(alias, param, failure_tag) else failure_tag;
+    const through_alias = try f.switchStmt(choose_alias, success, failure, null);
+    const body = try f.switchStmt(choose, moves_param, through_alias, null);
+    const proc = try f.addProc(&.{ param, choose, choose_alias }, body, outcome_layout);
+    try solvedOutcomeRows(&f, proc, rows);
+}
+
+test "ARC outcome capability spends a parameter moved through an alias with one definition" {
+    var rows = std.ArrayList(arc_sig.Outcome).empty;
+    defer rows.deinit(testing.allocator);
+    try aliasTransferOutcomeRows(false, &rows);
+    try testing.expectEqualSlices(arc_sig.Outcome, &.{
+        .{ .discriminant = 0, .restituted_params = 1 },
+        .{ .discriminant = 1, .restituted_params = 0 },
+        .{ .discriminant = 2, .restituted_params = 0 },
+    }, rows.items);
+}
+
+test "ARC outcome capability rejects a parameter moved through an alias defined more than once" {
+    var rows = std.ArrayList(arc_sig.Outcome).empty;
+    defer rows.deinit(testing.allocator);
+    try aliasTransferOutcomeRows(true, &rows);
+    try testing.expectEqual(@as(usize, 0), rows.items.len);
+}
+
+/// One arm moves the entry string itself into tag 1, so the string is an
+/// owned parameter. The other matches a string pattern over it: the match
+/// edge either moves its capture view into tag 2 or only reads it and
+/// returns tag 0, and the miss edge returns tag 0.
+fn captureTransferOutcomeRows(match_moves_capture: bool, rows: *std.ArrayList(arc_sig.Outcome)) (Allocator.Error || arc_solve.SolveError)!void {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const outcome_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        .str,
+        .str,
+    });
+    const param = try f.local(.str);
+    const choose = try f.local(.i64);
+    const capture = try f.local(.str);
+    const result = try f.local(outcome_layout);
+
+    const moves_param = try f.assignTag(result, 1, param, try f.ret(result));
+    const on_match = if (match_moves_capture)
+        try f.assignTag(result, 2, capture, try f.ret(result))
+    else
+        try f.expectStmt(capture, try f.assignTag(result, 0, null, try f.ret(result)));
+    const miss = try f.assignTag(result, 0, null, try f.ret(result));
+    const matches = try f.strMatchTailCapture(param, capture, "pre", on_match, miss);
+    const body = try f.switchStmt(choose, moves_param, matches, null);
+    const proc = try f.addProc(&.{ param, choose }, body, outcome_layout);
+    try solvedOutcomeRows(&f, proc, rows);
+}
+
+test "ARC outcome capability spends a parameter whose string-pattern capture moves into the result" {
+    var rows = std.ArrayList(arc_sig.Outcome).empty;
+    defer rows.deinit(testing.allocator);
+    try captureTransferOutcomeRows(true, &rows);
+    try testing.expectEqualSlices(arc_sig.Outcome, &.{
+        .{ .discriminant = 0, .restituted_params = 1 },
+        .{ .discriminant = 1, .restituted_params = 0 },
+        .{ .discriminant = 2, .restituted_params = 0 },
+    }, rows.items);
+}
+
+test "ARC outcome capability restitutes a parameter whose string-pattern capture is only read" {
+    var rows = std.ArrayList(arc_sig.Outcome).empty;
+    defer rows.deinit(testing.allocator);
+    try captureTransferOutcomeRows(false, &rows);
+    try testing.expectEqualSlices(arc_sig.Outcome, &.{
+        .{ .discriminant = 0, .restituted_params = 1 },
+        .{ .discriminant = 1, .restituted_params = 0 },
+    }, rows.items);
+}
+
 test "RC outcome restitution refuses transfer when success still uses the old input" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
@@ -18542,7 +19622,7 @@ test "RC specialization: borrowed final argument does not clone for release-only
         .args = try f.span(&.{value}),
         .next = ret,
     } }, .test_fixture);
-    const body = try f.assignStr(value, "arg", call);
+    const body = try f.assignFreshStr(value, call);
     _ = try f.addProc(&.{}, body, .i64);
 
     const base_proc_count = f.store.procSpecCount();
@@ -19086,6 +20166,137 @@ test "RC a record moved into a call keeps the field read afterwards shared with 
     try testing.expectEqual(@as(u32, 1), try takenFieldReleasedBeforeCall(&f, f.procBody()));
 }
 
+/// The position, on the straight line from `start`, of the first `decref`
+/// and of the read `target = ref.field source[index]`, for tests of where a
+/// container's field is released relative to a later read of the container.
+fn releaseAndReadOrder(f: *const ArcTest, start: LIR.CFStmtId, source: LIR.LocalId, index: u32) error{TestUnexpectedResult}!struct { release: usize, read: usize } {
+    var cursor = start;
+    var release: ?usize = null;
+    var read: ?usize = null;
+    var position: usize = 0;
+    while (position <= f.store.cfStmtCount()) : (position += 1) {
+        const stmt = f.store.getCFStmt(cursor);
+        if (stmt == .decref) {
+            if (release == null) release = position;
+            cursor = stmt.decref.next;
+        } else if (stmt == .assign_ref) {
+            const assign = stmt.assign_ref;
+            if (read == null and assign.op.kind == .field and assign.op.source == source and assign.op.index == index) read = position;
+            cursor = assign.next;
+        } else if (stmt == .ret) {
+            break;
+        } else {
+            cursor = body_clone.linearNextOrNull(stmt) orelse return error.TestUnexpectedResult;
+        }
+    }
+    return .{ .release = release orelse return error.TestUnexpectedResult, .read = read orelse return error.TestUnexpectedResult };
+}
+
+test "RC a record's list is released after its last read, before a later read of the record's number" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // `{ list, tag } = make()`, `list` read through a borrow, and `tag` read
+    // only afterwards. The number needs only the record's inline bytes, so
+    // the list, which nothing reads again, is released right after its last
+    // read rather than when the record is read for the last time.
+    const record_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const list = try f.local(f.list_i64);
+    const tag = try f.local(.i64);
+    const record = try f.local(record_layout);
+    const read_list = try f.local(f.list_i64);
+    const read_tag = try f.local(.i64);
+
+    const ret = try f.ret(read_tag);
+    const tag_read = try f.assignRefField(read_tag, record, 1, ret);
+    const use_list = try f.expectStmt(read_list, tag_read);
+    const list_read = try f.assignRefField(read_list, record, 0, use_list);
+    const build = try f.assignStruct(record, &.{ list, tag }, list_read);
+    const tag_assign = try f.assignI64(tag, 7, build);
+    const body = try f.assignList(list, &.{}, tag_assign);
+    _ = try f.addProc(&.{}, body, .i64);
+    try f.run();
+
+    try f.expectRc(read_list, 0, 0, 0);
+    try testing.expectEqual(@as(usize, 1), f.countAllRc());
+    const order = try releaseAndReadOrder(&f, f.procBody(), record, 1);
+    try testing.expect(order.release < order.read);
+}
+
+test "RC a record's first list is released after its last read, before its second list is read" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // `{ input, keep } = make()`, `input` read through a borrow, then `keep`.
+    // Nothing reads `input` after its read, so the pair releases it there and
+    // keeps only `keep` until that read.
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const pair = try f.local(f.pair_list);
+    const input = try f.local(f.list_i64);
+    const keep = try f.local(f.list_i64);
+    const result = try f.local(.i64);
+
+    const ret = try f.ret(result);
+    const result_assign = try f.assignI64(result, 1, ret);
+    const use_keep = try f.expectStmt(keep, result_assign);
+    const keep_read = try f.assignRefField(keep, pair, 1, use_keep);
+    const use_input = try f.expectStmt(input, keep_read);
+    const input_read = try f.assignRefField(input, pair, 0, use_input);
+    const pair_assign = try f.assignStruct(pair, &.{ a, b }, input_read);
+    const b_assign = try f.assignList(b, &.{}, pair_assign);
+    const body = try f.assignList(a, &.{}, b_assign);
+    _ = try f.addProc(&.{}, body, .i64);
+    try f.run();
+
+    try f.expectRc(input, 0, 0, 0);
+    try f.expectRc(keep, 0, 0, 0);
+    try testing.expectEqual(@as(usize, 2), f.countAllRc());
+    const order = try releaseAndReadOrder(&f, f.procBody(), pair, 1);
+    try testing.expect(order.release < order.read);
+}
+
+test "RC a branch that reads only a record's number releases the record's list where it begins" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // One arm reads the record's list and its number, the other only its
+    // number. The list is dead where the second arm begins, so it is
+    // released there rather than after that arm's read of the number.
+    const record_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const list = try f.local(f.list_i64);
+    const tag = try f.local(.i64);
+    const record = try f.local(record_layout);
+    const flag = try f.local(.i64);
+    const read_list = try f.local(f.list_i64);
+    const read_tag = try f.local(.i64);
+    const other_tag = try f.local(.i64);
+
+    const used_ret = try f.ret(read_tag);
+    const used_tag = try f.assignRefField(read_tag, record, 1, used_ret);
+    const use_list = try f.expectStmt(read_list, used_tag);
+    const used_arm = try f.assignRefField(read_list, record, 0, use_list);
+    const other_ret = try f.ret(other_tag);
+    const other_arm = try f.assignRefField(other_tag, record, 1, other_ret);
+    const split = try f.switchStmt(flag, used_arm, other_arm, null);
+    const flag_assign = try f.assignI64(flag, 1, split);
+    const build = try f.assignStruct(record, &.{ list, tag }, flag_assign);
+    const tag_assign = try f.assignI64(tag, 7, build);
+    const body = try f.assignList(list, &.{}, tag_assign);
+    _ = try f.addProc(&.{}, body, .i64);
+    try f.run();
+
+    const default_entry = f.walkToSwitch(f.procBody()).default_branch;
+    const order = try releaseAndReadOrder(&f, default_entry, record, 1);
+    try testing.expect(order.release < order.read);
+}
+
 test "RC a record moved into a call on one branch gives up its unread field on every edge into the join" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
@@ -19471,7 +20682,7 @@ test "RC repeated union projections keep their field across a result join" {
     const jump = try f.store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture);
     const borrowed_param = try f.local(record_layout);
     const borrowed_result = try f.local(.str);
-    const lend = try f.addProc(&.{borrowed_param}, try f.assignStr(borrowed_result, "label", try f.ret(borrowed_result)), .str);
+    const lend = try f.addProc(&.{borrowed_param}, try f.assignFreshStr(borrowed_result, try f.ret(borrowed_result)), .str);
     const call = struct {
         fn to(fix: *ArcTest, target: LIR.LocalId, proc: LIR.LirProcSpecId, args: []const LIR.LocalId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
             return fix.store.addCFStmt(.{ .assign_call = .{ .target = target, .proc = proc, .args = try fix.span(args), .next = next } }, .test_fixture);
@@ -19492,7 +20703,7 @@ test "RC repeated union projections keep their field across a result join" {
     // Fixed: lend the record, then hand it to the summary.
     const consume_first = try f.assignRefLocal(first_moved, first_pair, try call(&f, first_result, summarize, &.{ first_moved, label }, jump));
     const read_first = try project(&f, first_pair, before_alias, try f.assignRefLocal(first_lent, first_pair, try call(&f, label, lend, &.{first_lent}, consume_first)));
-    const other_first = try f.assignTagPayload(first_other, before_alias, try f.assignStr(first_result, "varies", jump));
+    const other_first = try f.assignTagPayload(first_other, before_alias, try f.assignFreshStr(first_result, jump));
     // Fixed again after the join: lend the record and take one of its fields.
     const consume_second = try project(&f, second_pair, after_alias, try f.assignRefLocal(second_lent, second_pair, try call(&f, second_label, lend, &.{second_lent}, try f.assignRefField(field, second_pair, 1, try f.assignCall(second_result, &.{ field, second_label }, try f.ret(second_result))))));
     const other_second = try f.assignTagPayload(second_other, after_alias, try f.ret(first_result));
@@ -19990,7 +21201,7 @@ test "RC specialization: caller body survives variant proc append" {
         .next = done_assign,
     } }, .test_fixture);
     const flag_assign = try f.assignI64(flag, 0, call);
-    const caller_body = try f.assignStr(source, "arg", flag_assign);
+    const caller_body = try f.assignFreshStr(source, flag_assign);
     const caller = try f.addProc(&.{}, caller_body, .i64);
 
     const base_proc_count = f.store.procSpecCount();
@@ -20011,13 +21222,12 @@ test "RC specialization: caller body survives variant proc append" {
                 }
                 cursor = assign.next;
             },
-            inline .assign_ref, .assign_literal, .assign_list, .assign_struct, .assign_tag, .set_local, .debug, .expect, .incref, .decref, .free, .dyn => |stmt| {
+            inline .assign_ref, .assign_literal, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .set_local, .debug, .expect, .incref, .decref, .free, .dyn => |stmt| {
                 cursor = stmt.next;
             },
             .init_uninitialized,
             .assign_call_erased,
             .assign_packed_erased_fn,
-            .assign_low_level,
             .store_struct,
             .store_tag,
             .expect_err,
@@ -20077,7 +21287,7 @@ test "RC specialization: a variant's frame excludes the source's base dismantle 
         .args = try f.span(&.{value}),
         .next = done_assign,
     } }, .test_fixture);
-    const caller_body = try f.assignStr(value, "arg", call);
+    const caller_body = try f.assignFreshStr(value, call);
     _ = try f.addProc(&.{}, caller_body, .i64);
 
     const base_proc_count = f.store.procSpecCount();
@@ -20131,7 +21341,7 @@ test "RC without specialization: owned final argument drops after the call" {
         .args = try f.span(&.{value}),
         .next = ret,
     } }, .test_fixture);
-    const body = try f.assignStr(value, "arg", call);
+    const body = try f.assignFreshStr(value, call);
     _ = try f.addProc(&.{}, body, .i64);
 
     const base_proc_count = f.store.procSpecCount();
@@ -20166,14 +21376,14 @@ test "RC specialization: identical demand vectors share one variant" {
         .args = try f.span(&.{value_b}),
         .next = done_assign,
     } }, .test_fixture);
-    const assign_b = try f.assignStr(value_b, "b", call_b);
+    const assign_b = try f.assignFreshStr(value_b, call_b);
     const call_a = try f.store.addCFStmt(.{ .assign_call = .{
         .target = result_a,
         .proc = callee,
         .args = try f.span(&.{value_a}),
         .next = assign_b,
     } }, .test_fixture);
-    const body = try f.assignStr(value_a, "a", call_a);
+    const body = try f.assignFreshStr(value_a, call_a);
     _ = try f.addProc(&.{}, body, .i64);
 
     const base_proc_count = f.store.procSpecCount();
@@ -20210,7 +21420,7 @@ test "RC specialization: a variant carries its source's procedure shapes" {
         .args = try f.span(&.{value}),
         .next = done_assign,
     } }, .test_fixture);
-    const body = try f.assignStr(value, "arg", call);
+    const body = try f.assignFreshStr(value, call);
     _ = try f.addProc(&.{}, body, .i64);
 
     const base_proc_count = f.store.procSpecCount();
@@ -20275,7 +21485,7 @@ test "RC interprocedural: borrowed return borrows the argument in the caller" {
         .args = try f.span(&.{value}),
         .next = use_alias,
     } }, .test_fixture);
-    const body = try f.assignStr(value, "borrowed-through", call);
+    const body = try f.assignFreshStr(value, call);
     _ = try f.addProc(&.{}, body, .i64);
 
     try f.run();
@@ -20331,7 +21541,7 @@ test "RC interprocedural: tail self-call keeps a read-only parameter borrowed" {
         .next = use_after_call,
     } }, .test_fixture);
     const start_assign = try f.assignI64(start, 3, caller_call);
-    const caller_body = try f.assignStr(value, "outside-the-scc", start_assign);
+    const caller_body = try f.assignFreshStr(value, start_assign);
     _ = try f.addProc(&.{}, caller_body, .i64);
 
     try f.run();
@@ -20383,7 +21593,7 @@ test "RC interprocedural: tail self-call transfers an SCC-local argument" {
         .args = try f.span(&.{local_lender}),
         .next = tail_call,
     } }, .test_fixture);
-    const make_local_lender = try f.assignStr(local_lender, "inside-the-scc", borrow_local);
+    const make_local_lender = try f.assignFreshStr(local_lender, borrow_local);
     const recursive_body = try f.assignI64(next_counter, 0, make_local_lender);
     f.store.setProcSpecBody(recurse, try f.switchStmt(counter, base_body, recursive_body, null));
 
@@ -20399,7 +21609,7 @@ test "RC interprocedural: tail self-call transfers an SCC-local argument" {
         .next = use_after_call,
     } }, .test_fixture);
     const start_assign = try f.assignI64(start, 1, caller_call);
-    const caller_body = try f.assignStr(value, "outside-the-scc", start_assign);
+    const caller_body = try f.assignFreshStr(value, start_assign);
     _ = try f.addProc(&.{}, caller_body, .i64);
 
     const base_proc_count = f.store.procSpecCount();
@@ -20485,7 +21695,7 @@ test "RC interprocedural: mutual tail calls preserve an SCC-entry borrow" {
         .next = use_after,
     } }, .test_fixture);
     const start_assign = try f.assignI64(start, 2, call);
-    const caller_body = try f.assignStr(value, "outside-the-mutual-scc", start_assign);
+    const caller_body = try f.assignFreshStr(value, start_assign);
     _ = try f.addProc(&.{}, caller_body, .i64);
 
     const base_proc_count = f.store.procSpecCount();
@@ -20529,7 +21739,7 @@ test "RC interprocedural: tail call matches the caller return ownership" {
     } }, .test_fixture);
     const caller_recursive = try f.assignI64(caller_next, 0, caller_tail_call);
     const owned_base_ret = try f.ret(owned_base);
-    const caller_base = try f.assignStr(owned_base, "owned-base", owned_base_ret);
+    const caller_base = try f.assignFreshStr(owned_base, owned_base_ret);
     f.store.setProcSpecBody(caller, try f.switchStmt(caller_counter, caller_base, caller_recursive, null));
 
     // This non-tail edge closes the call-graph SCC, then the proc returns its
@@ -20622,11 +21832,11 @@ test "RC borrow survives the lender moving into an aggregate" {
     const use_alias = try f.expectStmt(alias, result_assign);
     const consume_pair = try f.assignCall(call_result, &.{pair}, use_alias);
     const pair_assign = try f.assignStruct(pair, &.{ payload, other }, consume_pair);
-    const other_assign = try f.assignStr(other, "y", pair_assign);
+    const other_assign = try f.assignFreshStr(other, pair_assign);
     const alias_assign = try f.assignRefLocal(alias, payload, other_assign);
     const payload_read = try f.assignTagPayload(payload, tagged, alias_assign);
     const tag_assign = try f.assignTag(tagged, 1, inner, payload_read);
-    const body = try f.assignStr(inner, "x", tag_assign);
+    const body = try f.assignFreshStr(inner, tag_assign);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
     // The payload's retain at the read or store must keep the alias's chain
@@ -20659,7 +21869,7 @@ test "RC recursive tail carrier stops at an owned alias" {
     const consume_stored = try f.assignCall(ignored, &.{stored}, borrow);
     const store = try f.assignStruct(stored, &.{ owned_alias, owned_alias }, consume_stored);
     const own = try f.assignRefLocal(owned_alias, original, store);
-    f.store.setProcSpecBody(proc, try f.assignStr(original, "still live", own));
+    f.store.setProcSpecBody(proc, try f.assignFreshStr(original, own));
     const rc = [_]bool{ true, true, true, true, true, true, false };
     var solution = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, &rc, &.{}, true);
     defer solution.deinit();
@@ -20855,7 +22065,7 @@ test "RC borrowed alias transfers its nearest owned carrier" {
     const borrow = try f.assignRefLocal(borrowed_alias, owned_alias, call);
     const store = try f.assignStruct(stored, &.{ owned_alias, owned_alias }, borrow);
     const own = try f.assignRefLocal(owned_alias, original, store);
-    const body = try f.assignStr(original, "still live", own);
+    const body = try f.assignFreshStr(original, own);
     _ = try f.addProc(&.{}, body, .str);
     const rc = [_]bool{ true, true, true, true, true, true, false };
     var solution = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, &rc, &.{}, true);
@@ -20877,7 +22087,7 @@ test "RC alias chain into a consuming call moves the unit through" {
     const call = try f.assignCall(result, &.{alias_b}, ret);
     const alias_b_assign = try f.assignRefLocal(alias_b, alias_a, call);
     const alias_a_assign = try f.assignRefLocal(alias_a, value, alias_b_assign);
-    const body = try f.assignStr(value, "through", alias_a_assign);
+    const body = try f.assignFreshStr(value, alias_a_assign);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
     // The demand on the consumed alias propagates to the chain's owner, so
@@ -20895,7 +22105,7 @@ test "RC alias exclusion maps high local ids through dense liveness bits" {
     const ret = try f.ret(result);
     const call = try f.assignCall(result, &.{alias}, ret);
     const alias_assign = try f.assignRefLocal(alias, value, call);
-    const body = try f.assignStr(value, "dense", alias_assign);
+    const body = try f.assignFreshStr(value, alias_assign);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
     try testing.expectEqual(@as(usize, 0), f.countAllRc());
@@ -20910,7 +22120,7 @@ test "RC alias into aggregate moves the leader unit" {
     const ret = try f.ret(pair);
     const pair_assign = try f.assignStruct(pair, &.{alias}, ret);
     const alias_assign = try f.assignRefLocal(alias, value, pair_assign);
-    const body = try f.assignStr(value, "through", alias_assign);
+    const body = try f.assignFreshStr(value, alias_assign);
     _ = try f.addProc(&.{}, body, f.pair_str);
     try f.run();
     try testing.expectEqual(@as(usize, 0), f.countAllRc());
@@ -20925,7 +22135,7 @@ test "RC alias into set_local moves the leader unit" {
     const ret = try f.ret(result);
     const set_result = try f.setLocal(result, alias, .replace_existing, ret);
     const alias_assign = try f.assignRefLocal(alias, value, set_result);
-    const body = try f.assignStr(value, "through-set-local", alias_assign);
+    const body = try f.assignFreshStr(value, alias_assign);
     _ = try f.addProc(&.{}, body, .str);
     try f.run();
     try testing.expectEqual(@as(usize, 0), f.countAllRc());
@@ -20947,7 +22157,7 @@ test "RC alias passed as a dying call argument moves the leader unit" {
     const ret = try f.ret(result);
     const call = try f.assignCall(result, &.{alias}, ret);
     const alias_assign = try f.assignRefLocal(alias, value, call);
-    const body = try f.assignStr(value, "through-call-arg", alias_assign);
+    const body = try f.assignFreshStr(value, alias_assign);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
     try testing.expectEqual(@as(usize, 0), f.countAllRc());
@@ -20971,7 +22181,7 @@ test "RC alias of a parameter consumed in the body solves the parameter owned" {
         .next = wrapper_ret,
     } }, .test_fixture);
     const alias_assign = try f.assignRefLocal(alias, param, append);
-    const elem_assign = try f.assignStr(elem, "x", alias_assign);
+    const elem_assign = try f.assignFreshStr(elem, alias_assign);
     const wrapper = try f.addProc(&.{param}, elem_assign, f.list_str);
 
     // Caller passes a dying list.
@@ -21336,17 +22546,26 @@ test "ARC erased argument products take fields and preserve prefix and scalar re
 
 test "only a consumer that counts string literals as image data drops their releases" {
     const immortal_locals = @import("immortal_locals.zig");
-    var setup = try setupUnusedBinding(.str);
-    defer setup.fixture.deinit();
-    const f = &setup.fixture;
-    try testing.expectEqual(@as(usize, 1), f.countRc(setup.value, .decref));
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const text = try f.local(.str);
+    const first = try f.local(.i64);
+    const second = try f.local(.i64);
+    const ret = try f.ret(second);
+    const consume_second = try f.assignCall(second, &.{text}, ret);
+    const consume_first = try f.assignCall(first, &.{text}, consume_second);
+    const start = try f.assignLiteralStr(text, "static", consume_first);
+    const proc = try f.addProc(&.{}, start, .i64);
+    try f.run();
+    // Each consumer takes an owned unit, so ARC retains the literal once.
+    try testing.expectEqual(@as(usize, 1), f.countRc(text, .incref));
 
     try testing.expectEqual(@as(usize, 0), try immortal_locals.elide(testing.allocator, &f.store, .static_data));
-    try testing.expectEqual(@as(usize, 1), f.countRc(setup.value, .decref));
+    try testing.expectEqual(@as(usize, 1), f.countRc(text, .incref));
 
     try testing.expectEqual(@as(usize, 1), try immortal_locals.elide(testing.allocator, &f.store, .static_data_and_strings));
     // The dropped statement stays in the store, unlinked from the body.
-    var walk = try body_clone.ReachableStmts.initWithAllocator(&f.store, f.store.getProcSpec(setup.proc).body.get().?, testing.allocator);
+    var walk = try body_clone.ReachableStmts.initWithAllocator(&f.store, f.store.getProcSpec(proc).body.get().?, testing.allocator);
     defer walk.deinit();
     while (try walk.next()) |stmt_id| switch (f.store.getCFStmt(stmt_id)) {
         .incref, .decref, .decref_if_initialized, .free => return error.TestUnexpectedResult,
@@ -21807,4 +23026,429 @@ test "ARC inline ownership sets answer every operation as tree sets do" {
             try testing.expectEqual(expected[2], actual[2]);
         }
     }
+}
+
+// Field-death points: shapes whose loops, joins, shared tails, views, tag
+// payloads, whole moves and takes meet a field released before its
+// container's last read. The debug certifier that `insert` runs checks every
+// path's balance.
+
+fn listAndNumberLayout(f: *ArcTest) Allocator.Error!layout_mod.Idx {
+    return try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = .i64 },
+    });
+}
+
+fn twoListsAndNumberLayout(f: *ArcTest) Allocator.Error!layout_mod.Idx {
+    return try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = f.list_i64 },
+        .{ .index = 2, .layout = .i64 },
+    });
+}
+
+test "RC field death: a loop over a record defined before it, whose exit branch reads the list" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const rl = try listAndNumberLayout(&f);
+    const list = try f.local(f.list_i64);
+    const tag = try f.local(.i64);
+    const rec = try f.local(rl);
+    const i = try f.local(.i64);
+    const next_i = try f.local(.i64);
+    const t = try f.local(.i64);
+    const x = try f.local(f.list_i64);
+    const t2 = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    // rec = {list, tag}; join L(i) { t = rec.1; switch i { 1 => x = rec.0; expect x; t2 = rec.1; ret t2; _ => next_i = 0; i := next_i; jump L } }
+    const ret = try f.ret(t2);
+    const read_t2 = try f.assignRefField(t2, rec, 1, ret);
+    const use_x = try f.expectStmt(x, read_t2);
+    const exit_arm = try f.assignRefField(x, rec, 0, use_x);
+    const back = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const rebind = try f.setLocal(i, next_i, .initialize_join_param, back);
+    const loop_arm = try f.assignI64(next_i, 0, rebind);
+    const dispatch = try f.switchStmt(i, exit_arm, loop_arm, null);
+    const body = try f.assignRefField(t, rec, 1, dispatch);
+    const init_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_i = try f.setLocal(i, next_i, .initialize_join_param, init_jump);
+    const i2_init = try f.assignI64(next_i, 1, init_i);
+    const join = try f.store.addCFStmt(.{ .join = .{ .id = join_id, .params = try f.span(&.{i}), .body = body, .remainder = i2_init } }, .test_fixture);
+    const build = try f.assignStruct(rec, &.{ list, tag }, join);
+    const tag_assign = try f.assignI64(tag, 7, build);
+    const start = try f.assignList(list, &.{}, tag_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: a list read before a loop that reads only the record's number" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const rl = try listAndNumberLayout(&f);
+    const list = try f.local(f.list_i64);
+    const tag = try f.local(.i64);
+    const rec = try f.local(rl);
+    const i = try f.local(.i64);
+    const next_i = try f.local(.i64);
+    const t = try f.local(.i64);
+    const x = try f.local(f.list_i64);
+    const join_id = f.freshJoinPointId();
+
+    const ret = try f.ret(t);
+    const back = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const rebind = try f.setLocal(i, next_i, .initialize_join_param, back);
+    const loop_arm = try f.assignI64(next_i, 0, rebind);
+    const dispatch = try f.switchStmt(i, ret, loop_arm, null);
+    const body = try f.assignRefField(t, rec, 1, dispatch);
+    const init_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_i = try f.setLocal(i, next_i, .initialize_join_param, init_jump);
+    const i2_init = try f.assignI64(next_i, 1, init_i);
+    const use_x = try f.expectStmt(x, i2_init);
+    const read_x = try f.assignRefField(x, rec, 0, use_x);
+    const join = try f.store.addCFStmt(.{ .join = .{ .id = join_id, .params = try f.span(&.{i}), .body = body, .remainder = read_x } }, .test_fixture);
+    const build = try f.assignStruct(rec, &.{ list, tag }, join);
+    const tag_assign = try f.assignI64(tag, 7, build);
+    const start = try f.assignList(list, &.{}, tag_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: a record rebuilt each loop iteration whose list dies mid-iteration" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const rl = try listAndNumberLayout(&f);
+    const list = try f.local(f.list_i64);
+    const tag = try f.local(.i64);
+    const rec = try f.local(rl);
+    const i = try f.local(.i64);
+    const next_i = try f.local(.i64);
+    const t = try f.local(.i64);
+    const x = try f.local(f.list_i64);
+    const join_id = f.freshJoinPointId();
+
+    // join L(i) { list = []; tag = 7; rec = {list, tag}; x = rec.0; expect x; t = rec.1; switch t { 1 => ret t; _ => i := next_i; jump L } }
+    const ret = try f.ret(t);
+    const back = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const rebind = try f.setLocal(i, next_i, .initialize_join_param, back);
+    const loop_arm = try f.assignI64(next_i, 0, rebind);
+    const dispatch = try f.switchStmt(t, ret, loop_arm, null);
+    const read_t = try f.assignRefField(t, rec, 1, dispatch);
+    const use_x = try f.expectStmt(x, read_t);
+    const read_x = try f.assignRefField(x, rec, 0, use_x);
+    const build = try f.assignStruct(rec, &.{ list, tag }, read_x);
+    const tag_assign = try f.assignI64(tag, 7, build);
+    const body = try f.assignList(list, &.{}, tag_assign);
+    const init_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_i = try f.setLocal(i, next_i, .initialize_join_param, init_jump);
+    const i2_init = try f.assignI64(next_i, 1, init_i);
+    const join = try f.store.addCFStmt(.{ .join = .{ .id = join_id, .params = try f.span(&.{i}), .body = body, .remainder = i2_init } }, .test_fixture);
+    _ = try f.addProc(&.{}, join, .i64);
+    try f.run();
+}
+
+test "RC field death: a join-parameter record rebound on the loop back edge" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const rl = try listAndNumberLayout(&f);
+    const list = try f.local(f.list_i64);
+    const tag = try f.local(.i64);
+    const rec0 = try f.local(rl);
+    const state = try f.local(rl);
+    const x = try f.local(f.list_i64);
+    const t = try f.local(.i64);
+    const l2 = try f.local(f.list_i64);
+    const rec2 = try f.local(rl);
+    const join_id = f.freshJoinPointId();
+
+    // join L(state) { x = state.0; expect x; t = state.1; switch t { 1 => ret t; _ => l2 = []; rec2 = {l2, t}; state := rec2; jump L } }
+    const ret = try f.ret(t);
+    const back = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const rebind = try f.setLocal(state, rec2, .initialize_join_param, back);
+    const build2 = try f.assignStruct(rec2, &.{ l2, t }, rebind);
+    const loop_arm = try f.assignList(l2, &.{}, build2);
+    const dispatch = try f.switchStmt(t, ret, loop_arm, null);
+    const read_t = try f.assignRefField(t, state, 1, dispatch);
+    const use_x = try f.expectStmt(x, read_t);
+    const body = try f.assignRefField(x, state, 0, use_x);
+    const init_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_state = try f.setLocal(state, rec0, .initialize_join_param, init_jump);
+    const join = try f.store.addCFStmt(.{ .join = .{ .id = join_id, .params = try f.span(&.{state}), .body = body, .remainder = init_state } }, .test_fixture);
+    const build = try f.assignStruct(rec0, &.{ list, tag }, join);
+    const tag_assign = try f.assignI64(tag, 7, build);
+    const start = try f.assignList(list, &.{}, tag_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: a switch with a continuation whose arms each read a different list" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const tl = try twoListsAndNumberLayout(&f);
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const n = try f.local(.i64);
+    const rec = try f.local(tl);
+    const c = try f.local(.i64);
+    const xa = try f.local(f.list_i64);
+    const xb = try f.local(f.list_i64);
+    const t = try f.local(.i64);
+
+    const ret = try f.ret(t);
+    const cont = try f.assignRefField(t, rec, 2, ret);
+    const use_a = try f.expectStmt(xa, cont);
+    const arm1 = try f.assignRefField(xa, rec, 0, use_a);
+    const use_b = try f.expectStmt(xb, cont);
+    const arm2 = try f.assignRefField(xb, rec, 1, use_b);
+    const dispatch = try f.switchStmt(c, arm1, arm2, cont);
+    const c_assign = try f.assignI64(c, 1, dispatch);
+    const build = try f.assignStruct(rec, &.{ a, b, n }, c_assign);
+    const n_assign = try f.assignI64(n, 7, build);
+    const b_assign = try f.assignList(b, &.{}, n_assign);
+    const start = try f.assignList(a, &.{}, b_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: a shared tail that is one arm's start and the other arm's suffix" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const tl = try twoListsAndNumberLayout(&f);
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const n = try f.local(.i64);
+    const rec = try f.local(tl);
+    const c = try f.local(.i64);
+    const xa = try f.local(f.list_i64);
+    const xb = try f.local(f.list_i64);
+    const t = try f.local(.i64);
+
+    const ret = try f.ret(t);
+    const read_t = try f.assignRefField(t, rec, 2, ret);
+    const use_a = try f.expectStmt(xa, read_t);
+    const tail = try f.assignRefField(xa, rec, 0, use_a);
+    const use_b = try f.expectStmt(xb, tail);
+    const arm1 = try f.assignRefField(xb, rec, 1, use_b);
+    const dispatch = try f.switchStmt(c, arm1, tail, null);
+    const c_assign = try f.assignI64(c, 1, dispatch);
+    const build = try f.assignStruct(rec, &.{ a, b, n }, c_assign);
+    const n_assign = try f.assignI64(n, 7, build);
+    const b_assign = try f.assignList(b, &.{}, n_assign);
+    const start = try f.assignList(a, &.{}, b_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: a borrowed view of a nested record read after its dead slot is released" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const outer = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.pair_list },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const inner = try f.local(f.pair_list);
+    const n = try f.local(.i64);
+    const rec = try f.local(outer);
+    const v = try f.local(f.pair_list);
+    const y = try f.local(f.list_i64);
+    const t = try f.local(.i64);
+
+    const ret = try f.ret(t);
+    const read_t = try f.assignRefField(t, rec, 1, ret);
+    const use_y = try f.expectStmt(y, read_t);
+    const read_y = try f.assignRefField(y, v, 1, use_y);
+    const read_v = try f.assignRefField(v, rec, 0, read_y);
+    const build = try f.assignStruct(rec, &.{ inner, n }, read_v);
+    const n_assign = try f.assignI64(n, 7, build);
+    const build_inner = try f.assignStruct(inner, &.{ a, b }, n_assign);
+    const b_assign = try f.assignList(b, &.{}, build_inner);
+    const start = try f.assignList(a, &.{}, b_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: a tag union field read for its discriminant and its payload on one arm" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const outer = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.tag_str },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const s = try f.local(.str);
+    const tg = try f.local(f.tag_str);
+    const n = try f.local(.i64);
+    const rec = try f.local(outer);
+    const u = try f.local(f.tag_str);
+    const d = try f.local(.u32);
+    const p = try f.local(.str);
+    const t = try f.local(.i64);
+    const t2 = try f.local(.i64);
+
+    const ret = try f.ret(t);
+    const read_t = try f.assignRefField(t, rec, 1, ret);
+    const use_p = try f.expectStmt(p, read_t);
+    const arm1 = try f.assignTagPayload(p, u, use_p);
+    const ret2 = try f.ret(t2);
+    const arm2 = try f.assignRefField(t2, rec, 1, ret2);
+    const dispatch = try f.switchStmt(d, arm1, arm2, null);
+    const read_d = try f.assignDiscriminant(d, u, dispatch);
+    const read_u = try f.assignRefField(u, rec, 0, read_d);
+    const build = try f.assignStruct(rec, &.{ tg, n }, read_u);
+    const n_assign = try f.assignI64(n, 7, build);
+    const make_tag = try f.assignTag(tg, 1, s, n_assign);
+    const start = try f.assignFreshStr(s, make_tag);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: a tag union field read only for its discriminant" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const outer = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.tag_str },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const s = try f.local(.str);
+    const tg = try f.local(f.tag_str);
+    const n = try f.local(.i64);
+    const rec = try f.local(outer);
+    const u = try f.local(f.tag_str);
+    const d = try f.local(.u32);
+    const t = try f.local(.i64);
+
+    const ret = try f.ret(t);
+    const read_t = try f.assignRefField(t, rec, 1, ret);
+    const use_d = try f.expectStmt(d, read_t);
+    const read_d = try f.assignDiscriminant(d, u, use_d);
+    const read_u = try f.assignRefField(u, rec, 0, read_d);
+    const build = try f.assignStruct(rec, &.{ tg, n }, read_u);
+    const n_assign = try f.assignI64(n, 7, build);
+    const make_tag = try f.assignTag(tg, 1, s, n_assign);
+    const start = try f.assignFreshStr(s, make_tag);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: a record moved whole on one arm and read for its number on the other" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const rl = try listAndNumberLayout(&f);
+    const list = try f.local(f.list_i64);
+    const tag = try f.local(.i64);
+    const rec = try f.local(rl);
+    const c = try f.local(.i64);
+    const moved = try f.local(.i64);
+    const t = try f.local(.i64);
+    const t2 = try f.local(.i64);
+    const x = try f.local(f.list_i64);
+
+    const ret1 = try f.ret(moved);
+    const arm1 = try f.assignCall(moved, &.{rec}, ret1);
+    const ret2 = try f.ret(t2);
+    const read_t2 = try f.assignRefField(t2, rec, 1, ret2);
+    const use_x = try f.expectStmt(x, read_t2);
+    const arm2 = try f.assignRefField(x, rec, 0, use_x);
+    const dispatch = try f.switchStmt(c, arm1, arm2, null);
+    const read_t = try f.assignRefField(t, rec, 1, dispatch);
+    const c_assign = try f.assignI64(c, 1, read_t);
+    const build = try f.assignStruct(rec, &.{ list, tag }, c_assign);
+    const tag_assign = try f.assignI64(tag, 7, build);
+    const start = try f.assignList(list, &.{}, tag_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: one field taken by a call and another released after its last read" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const tl = try twoListsAndNumberLayout(&f);
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const n = try f.local(.i64);
+    const rec = try f.local(tl);
+    const xa = try f.local(f.list_i64);
+    const ra = try f.local(.i64);
+    const yb = try f.local(f.list_i64);
+    const t = try f.local(.i64);
+
+    const ret = try f.ret(t);
+    const read_t = try f.assignRefField(t, rec, 2, ret);
+    const use_yb = try f.expectStmt(yb, read_t);
+    const read_yb = try f.assignRefField(yb, rec, 1, use_yb);
+    const consume = try f.assignCall(ra, &.{xa}, read_yb);
+    const read_xa = try f.assignRefField(xa, rec, 0, consume);
+    const build = try f.assignStruct(rec, &.{ a, b, n }, read_xa);
+    const n_assign = try f.assignI64(n, 7, build);
+    const b_assign = try f.assignList(b, &.{}, n_assign);
+    const start = try f.assignList(a, &.{}, b_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: an if whose one arm reads the list joining a body that reads the number" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const rl = try listAndNumberLayout(&f);
+    const list = try f.local(f.list_i64);
+    const tag = try f.local(.i64);
+    const rec = try f.local(rl);
+    const c = try f.local(.i64);
+    const x = try f.local(f.list_i64);
+    const t = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    const ret = try f.ret(t);
+    const jbody = try f.assignRefField(t, rec, 1, ret);
+    const j1 = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const use_x = try f.expectStmt(x, j1);
+    const arm1 = try f.assignRefField(x, rec, 0, use_x);
+    const j2 = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const dispatch = try f.switchStmt(c, arm1, j2, null);
+    const join = try f.store.addCFStmt(.{ .join = .{ .id = join_id, .params = try f.span(&.{}), .body = jbody, .remainder = dispatch } }, .test_fixture);
+    const c_assign = try f.assignI64(c, 1, join);
+    const build = try f.assignStruct(rec, &.{ list, tag }, c_assign);
+    const tag_assign = try f.assignI64(tag, 7, build);
+    const start = try f.assignList(list, &.{}, tag_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: a loop exiting through a join, reading the list only on its continue path" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const rl = try listAndNumberLayout(&f);
+    const list = try f.local(f.list_i64);
+    const tag = try f.local(.i64);
+    const rec = try f.local(rl);
+    const i = try f.local(.i64);
+    const next_i = try f.local(.i64);
+    const x = try f.local(f.list_i64);
+    const t = try f.local(.i64);
+    const exit_id = f.freshJoinPointId();
+    const loop_id = f.freshJoinPointId();
+
+    // join Exit() { t = rec.1; ret t } in
+    //   join L(i) { switch i { 1 => x = rec.0; expect x; i := next_i; jump L; _ => jump Exit } } in ...
+    const ret = try f.ret(t);
+    const exit_body = try f.assignRefField(t, rec, 1, ret);
+    const to_exit = try f.store.addCFStmt(.{ .jump = .{ .target = exit_id } }, .test_fixture);
+    const back = try f.store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
+    const rebind = try f.setLocal(i, next_i, .initialize_join_param, back);
+    const i2_zero = try f.assignI64(next_i, 0, rebind);
+    const use_x = try f.expectStmt(x, i2_zero);
+    const arm1 = try f.assignRefField(x, rec, 0, use_x);
+    const dispatch = try f.switchStmt(i, arm1, to_exit, null);
+    const init_jump = try f.store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
+    const init_i = try f.setLocal(i, next_i, .initialize_join_param, init_jump);
+    const i2_init = try f.assignI64(next_i, 1, init_i);
+    const loop = try f.store.addCFStmt(.{ .join = .{ .id = loop_id, .params = try f.span(&.{i}), .body = dispatch, .remainder = i2_init } }, .test_fixture);
+    const exit_join = try f.store.addCFStmt(.{ .join = .{ .id = exit_id, .params = try f.span(&.{}), .body = exit_body, .remainder = loop } }, .test_fixture);
+    const build = try f.assignStruct(rec, &.{ list, tag }, exit_join);
+    const tag_assign = try f.assignI64(tag, 7, build);
+    const start = try f.assignList(list, &.{}, tag_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
 }
