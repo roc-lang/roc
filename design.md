@@ -19526,10 +19526,13 @@ So a variable of the derivation's constructor type that seals to its row
 default (`variableSealsToRowDefault`) is no variable of the family
 (`contractEnv`), and takes no hidden descriptor. Neither is a variable that
 occurs in the constructor type only as the phantom `_shape` argument of
-`Encoding.FieldName.FieldNames` or `Encoding.FieldName`: their
+`Encoding.FieldName.FieldNames` or `Encoding.FieldName`: their Boxy
 representation is the field-handle list and the field handle whatever
-`_shape` is, so the family's converted types never hold the variable and no
-use's callable type relates it. A format that stores
+`_shape` is (`boxy.types.nominalHoldsArguments`, which type conversion
+reads too), so the family's converted types never hold the variable and no
+use's callable type relates it. (Monotype generates a field-names value's
+representation from the field set `_shape` names, so there it matters.) A
+format that stores
 `FieldNames.shortest_name` (`Format.Default(FieldNames.shortest_name)`) and
 never ties it to the field names its methods receive leaves that function's
 `_shape` undetermined in the constructor type. A family's helpers then have
