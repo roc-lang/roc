@@ -12,8 +12,9 @@ import Wide
 ## never allocates or changes the list. `U64.append_le_bytes_to(value,
 ## bytes, count)` appends the `count` low bytes of `value`, least
 ## significant first, and fails when `count > 8`. It writes in place into a
-## unique list with room, copies a shared list or slice at most once, and
-## never changes an alias.
+## unique list with room (and returns a unique list untouched on `count == 0`),
+## copies a shared list or slice at most once (including on `count == 0`, so
+## its `result_unique` guarantee holds), and never changes an alias.
 ##
 ## `index_mode` 0 puts the window at the end of the list, `delta - 2`
 ## bytes away; 1 picks `index_raw % (len + 10)`; 2 is `U64.highest -
@@ -135,8 +136,16 @@ filled = |bytes, capacity| {
 
 append_budget : U8, U64, U8 -> Probe.Budget
 append_budget = |shape, len, count|
-	if count > 8 or count == 0 {
+	if count > 8 {
 		Probe.none
+	} else if count == 0 {
+		if shape == 3 or shape == 4 {
+			# `listAppendLeBytes` makes shared inputs and slices unique even
+			# when `count == 0` (`RocList.makeUniqueFor`).
+			{ calls: 1, bytes: len + 64, live: 1 }
+		} else {
+			Probe.none
+		}
 	} else if shape == 1 or shape == 2 {
 		Probe.none
 	} else {
@@ -235,6 +244,9 @@ test! = |input| {
 	match want {
 		Ok(bytes) => {
 			Star.mark!(if (input.shape == 1 or input.shape == 2) "append in place" else "append copy")
+			if input.count == 0 and (input.shape == 3 or input.shape == 4) and len > 0 {
+				Star.mark!("append nothing shared")
+			}
 			if input.count == 8 {
 				Star.mark!("append eight")
 				kill_list!("mutant:eight rejected", want, appended.value, Err(OutOfBounds))
@@ -301,6 +313,7 @@ property = Fuzz.target_with!({
 		"append in place",
 		"append copy",
 		"append shared",
+		"append nothing shared",
 		"append slice",
 		"append eight",
 		"append count too large",
