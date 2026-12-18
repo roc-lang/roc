@@ -32412,6 +32412,45 @@ aggregate the target is itself a part of) is live on entry to any of those
 definitions. A box target's bytes live in a fresh heap cell, so its operands
 are never parts.
 
+A whole-value write `set T := L` (a join parameter's initialization, such as
+the next value of a loop parameter) is coalesced the same way: `L` is carried
+in the storage of `T`'s owner, so every definition of `L` writes the owner's
+bytes and the write copies nothing. The plan admits a carried value when both
+sides have the same static, nonempty layout, are immutable memory locals
+outside deferred captures, and the value is a slot of its own that is not a
+procedure parameter, and when the two storage groups never need different
+bytes at once: no reader of the owner's bytes (the owner, a view of it, or a
+part or value already carried into it) is live on entry to a statement that
+writes the value's group, and no reader of the value's group is live on entry
+to a statement that writes the owner's, nor on entry to the procedure when
+the owner is a parameter the prologue writes. A whole copy between the two
+groups that reads and writes the same bytes once they share storage
+interferes with nothing, which is how the write itself, and a value that
+copies the owner's current bytes (a loop parameter passed along unchanged
+through an alias), become no-ops.
+
+An operand of a returned construction that the result storage holds (see
+below), whose storage owner still has a slot of its own after parts and
+carried values are placed, such as a loop parameter the loop's exit returns
+as `Ok(phase)` directly or through an alias, moves into the caller's result
+storage with the owner's whole storage group, placed so the operand's bytes
+land at its offset in the construction; neither building the result nor
+returning it copies the operand. Unlike a part, the owner may have many
+definitions and live across the whole procedure, so it is checked against the
+result storage as one region that every result local shares: the owner must
+be an immutable memory local outside deferred captures that fits inside the
+construction at that position, no reader of its group may be live on entry to
+a statement that writes overlapping result bytes (another result local's
+definition or one of its parts', a `ret` of a local the result storage does
+not hold, or a frame-replacing call), the construction itself excepted
+because it leaves its operands in place (not another definition of the same
+result local), and no reader of overlapping result
+bytes may be live on entry to a statement that writes the owner's group, nor,
+when the owner is a procedure parameter the prologue unpacks into the result
+storage, on entry to the procedure. Locals that share the result storage are
+bound before the prologue unpacks arguments, so such a parameter is unpacked
+straight into it.
+
 An ordinary indirect fast-call parameter with no body writes can use the
 caller's storage directly. Tail-group parameters keep their snapshots because
 frame-replacing calls overwrite shared argument storage. This changes neither
@@ -32420,14 +32459,15 @@ and dynamic descriptor adaptations are not inline-storage views.
 
 A procedure whose fast function returns its result through the leading result
 pointer defines a returned local directly in that storage when the local has
-the result's layout, has one definition, is no part or view of another local,
-and its definition is followed only by reference counting statements and the
-`ret` of it. That is the structural tail form a call returning its result has
-(see "Tail Return Continuations"), and the form a construction of the result
-has, so the callee writes the caller's result, the construction builds it in
-place together with its parts, and the `ret` copies nothing. The result
-pointer names caller storage no argument names, and such a local is live only
-from its definition to its return, so no other write of the storage, a
+the result's layout, is no part or view of another local, and each of its
+definitions (one per branch of an `if` or `match` whose result the procedure
+returns) is followed only by reference counting statements and the `ret` of
+it. That is the structural tail form a call returning its result has (see
+"Tail Return Continuations"), and the form a construction of the result has,
+so the callee writes the caller's result, the construction builds it in place
+together with its parts, and the `ret` copies nothing. The result pointer
+names caller storage no argument names, and such a local is live only from
+each definition to its return, so no other write of the storage, a
 frame-replacing call's or another returned local's, happens while it is
 live.
 
