@@ -20,6 +20,11 @@
 //! declared around its switch, which encloses an edge inside that switch);
 //! and nothing the exit executes may observe a local whose value the rewrite
 //! would change. Any other shape is left unchanged.
+//!
+//! A tag can also reach its switch without any edge, built in straight-line
+//! code. Once threading has nothing left to rewrite, its final analysis
+//! folds every switch on the discriminant of a tag bound exactly once into
+//! the arm that discriminant selects.
 
 const std = @import("std");
 const core = @import("lir_core");
@@ -68,13 +73,55 @@ const Exit = union(enum) {
     arm: struct { switch_stmt: CFStmtId, arm: CFStmtId },
 };
 
-/// Rewrite every eligible edge of one procedure. Layouts are not consulted:
+/// Rewrite every eligible edge of one procedure, then fold every switch on
+/// the discriminant of a tag bound exactly once. Layouts are not consulted:
 /// only statement structure and explicit tag discriminants decide, where a
 /// literal with the `bool` layout is a payload-free tag whose discriminant is
 /// its value.
 pub fn runProc(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Allocator, joins: *body_clone.JoinParamIndex) ResourceError!void {
     var stats: WorkStats = .{};
     try runProcWithStats(store, proc, allocator, joins, &stats);
+}
+
+/// What a local bound exactly once is bound to, as far as folding a switch
+/// on it needs.
+const KnownDef = union(enum) {
+    /// A tag, or a `bool` literal, with this discriminant.
+    tag: u32,
+    /// `ref.local` of this local.
+    alias: LocalId,
+    /// `ref.discriminant` of this local.
+    discriminant_of: LocalId,
+};
+
+/// The discriminant a switch on `cond` reads, when `cond` is bound once to
+/// a known tag's discriminant (or is such a tag itself, as a `bool` is),
+/// through locals each bound once.
+fn knownDiscriminant(known: *const collections.DenseMap(LocalId, KnownDef), defs: *const body_clone.ReadCounts, cond: LocalId) ?u32 {
+    var local = cond;
+    var read_discriminant = false;
+    while (true) {
+        if (defs.get(local) != 1) return null;
+        switch (known.get(local) orelse return null) {
+            .tag => |discriminant| return discriminant,
+            .alias => |source| local = source,
+            .discriminant_of => |source| {
+                // A discriminant is a number, never a tag to read again.
+                if (read_discriminant) return null;
+                read_discriminant = true;
+                local = source;
+            },
+        }
+    }
+}
+
+fn selectedArmOf(store: *const LirStore, switch_stmt: @FieldType(LIR.CFStmt, "switch_stmt"), discriminant: u32) CFStmtId {
+    const branches = store.getCFSwitchBranches(switch_stmt.branches);
+    for (0..branches.len) |index| {
+        const branch = GuardedList.at(branches, index);
+        if (branch.value == discriminant) return branch.body;
+    }
+    return switch_stmt.default_branch;
 }
 
 /// Deterministic work counts for scaling tests.
@@ -113,7 +160,9 @@ fn runProcWithStats(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Alloca
             try analysis.apply(candidate, joins);
             rewrote = true;
         }
-        if (!rewrote) return;
+        // A round that rewrote nothing leaves its analysis exact for the
+        // body as it stands, so folding reads it instead of walking again.
+        if (!rewrote) return analysis.foldKnownSwitches(stats);
     }
 }
 
@@ -137,6 +186,13 @@ const Analysis = struct {
     /// Every jump to a join with parameters, in walk order: the edges a
     /// round tries to thread.
     jumps: std.ArrayList(CFStmtId),
+    /// How many statements define each local.
+    defs: body_clone.ReadCounts,
+    /// The tag, alias, or discriminant read each local is defined by, for
+    /// the locals defined by one; meaningful where `defs` counts one.
+    known: collections.DenseMap(LocalId, KnownDef),
+    /// Every switch statement, in walk order.
+    switches: std.ArrayList(CFStmtId),
 
     /// Analyze the procedure in one walk.
     fn init(store: *LirStore, body: CFStmtId, allocator: Allocator, stats: *WorkStats) ResourceError!Analysis {
@@ -152,8 +208,11 @@ const Analysis = struct {
             .tag_defs = collections.DenseMap(LocalId, u32).init(allocator),
             .reads = .{ .counts = collections.DenseMap(LocalId, u32).init(allocator) },
             .jumps = .empty,
+            .defs = .{ .counts = collections.DenseMap(LocalId, u32).init(allocator) },
+            .known = collections.DenseMap(LocalId, KnownDef).init(allocator),
+            .switches = .empty,
         };
-        var defs: body_clone.ReadCounts = .{ .counts = collections.DenseMap(LocalId, u32).init(allocator) };
+        const defs = &self.defs;
         // Payload-free tags, kept once the walk has counted every
         // definition of their targets.
         var tags = std.ArrayList(struct { target: LocalId, discriminant: u32 }).empty;
@@ -163,7 +222,8 @@ const Analysis = struct {
             stats.statement_visits += 1;
             const stmt = store.getCFStmtImmediate(stmt_id);
             try body_clone.addStmtReads(store, &self.reads, stmt.*);
-            try body_clone.addStmtDefs(store, &defs, stmt.*);
+            try body_clone.addStmtDefs(store, defs, stmt.*);
+            try self.noteKnownDef(stmt_id, stmt.*);
             if (stmt.* == .join) {
                 try self.joins.put(stmt.join.id, stmt_id);
             } else if (stmt.* == .jump) {
@@ -198,6 +258,78 @@ const Analysis = struct {
             if (defs.get(tag.target) == 1) try self.tag_defs.put(tag.target, tag.discriminant);
         }
         return self;
+    }
+
+    /// Record what folding a switch needs to know about one statement.
+    fn noteKnownDef(self: *Analysis, stmt_id: CFStmtId, stmt: LIR.CFStmt) ResourceError!void {
+        switch (stmt) {
+            .assign_tag => |tag| try self.known.put(tag.target, .{ .tag = tag.discriminant }),
+            .assign_literal => |literal| if (boolLiteralDiscriminant(self.store, literal.value)) |discriminant| {
+                try self.known.put(literal.target, .{ .tag = discriminant });
+            },
+            .assign_ref => |assign| if (self.store.stmtRowOrDefault(assign.extra).take_kind == .none) switch (assign.op.kind) {
+                .local => try self.known.put(assign.target, .{ .alias = assign.op.source }),
+                .discriminant => try self.known.put(assign.target, .{ .discriminant_of = assign.op.source }),
+                .field, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => {},
+            },
+            .switch_stmt => try self.switches.append(self.allocator, stmt_id),
+            .init_uninitialized,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_low_level,
+            .assign_list,
+            .assign_struct,
+            .store_struct,
+            .store_tag,
+            .set_local,
+            .dyn,
+            .debug,
+            .expect,
+            .expect_err,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .join,
+            .jump,
+            .ret,
+            .crash,
+            => {},
+        }
+    }
+
+    /// Replace every switch on the discriminant of a tag bound exactly once
+    /// with the arm that discriminant selects. `x = Ok(list.append(item))`
+    /// followed by a match on `x` builds the tag in straight-line code, so no
+    /// edge carries it into a join for tag-case fusion or edge threading to
+    /// redirect, yet the switch outcome is explicit in the LIR: a local bound
+    /// once holds its one definition's value wherever it is read. Without
+    /// this, another arm still reads what it keeps (`Err(_) => list`), so
+    /// that value is live across the producer, ARC retains it across the
+    /// call that consumes it, and a list that grows in a loop is copied on
+    /// every iteration.
+    ///
+    /// The rewrite is exact: the switch becomes its selected arm and the
+    /// other arms become unreachable. A selected arm that another statement
+    /// also reaches is taken only when it is a bare jump, so no join
+    /// declaration becomes reachable twice. Folding creates no tag, so the
+    /// analysis it reads stays exact for every switch it folds.
+    fn foldKnownSwitches(self: *Analysis, stats: *WorkStats) ResourceError!void {
+        for (self.switches.items) |switch_id| {
+            stats.statement_visits += 1;
+            const switch_stmt = self.store.getCFStmtImmediate(switch_id).switch_stmt;
+            const discriminant = knownDiscriminant(&self.known, &self.defs, switch_stmt.cond) orelse continue;
+            const arm = selectedArmOf(self.store, switch_stmt, discriminant);
+            const arm_stmt = self.store.getCFStmt(arm);
+            if (arm_stmt != .jump and self.single_pred.get(arm) != switch_id) continue;
+            try self.store.replaceCFStmt(switch_id, arm_stmt, self.store.stmtOrigin(arm));
+        }
     }
 
     /// The edge ending at `jump_id`, when threading it is exact.
@@ -378,12 +510,7 @@ const Analysis = struct {
     }
 
     fn selectedArm(self: *const Analysis, switch_stmt: @FieldType(LIR.CFStmt, "switch_stmt"), discriminant: u32) CFStmtId {
-        const branches = self.store.getCFSwitchBranches(switch_stmt.branches);
-        for (0..branches.len) |index| {
-            const branch = GuardedList.at(branches, index);
-            if (branch.value == discriminant) return branch.body;
-        }
-        return switch_stmt.default_branch;
+        return selectedArmOf(self.store, switch_stmt, discriminant);
     }
 
     /// Whether `stmt` is reachable from the procedure body without entering
@@ -1077,6 +1204,72 @@ test "known tag jump keeps an inline exit arm in place when the exit reads the f
     const edge = fixture.doneEdge();
     try testing.expectEqual(fixture.merge, edge.target);
     try testing.expect(edge.writes_params);
+}
+
+/// `t = Tag; a = t; match a { Tag => r0, _ => r1 }` as a switch on `a`'s
+/// discriminant, with `t` bound a second time to the other tag first when
+/// `bound_twice` is set.
+const KnownSwitch = struct {
+    store: LirStore,
+    proc: LIR.LirProcSpecId,
+    switch_stmt: CFStmtId,
+    selected_value: LocalId,
+
+    fn init(bound_twice: bool) Allocator.Error!KnownSwitch {
+        var store = LirStore.init(testing.allocator);
+        errdefer store.deinit();
+        const tag = try store.addLocal(.{ .layout_idx = .bool });
+        const alias = try store.addLocal(.{ .layout_idx = .bool });
+        const discriminant = try store.addLocal(.{ .layout_idx = .u32 });
+        const selected_value = try store.addLocal(.{ .layout_idx = .u64 });
+        const other_value = try store.addLocal(.{ .layout_idx = .u64 });
+        const switch_stmt = try store.addCFStmt(.{ .switch_stmt = .{
+            .cond = discriminant,
+            .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = try store.addCFStmt(.{ .ret = .{ .value = selected_value } }, .test_fixture) }}),
+            .default_branch = try store.addCFStmt(.{ .ret = .{ .value = other_value } }, .test_fixture),
+        } }, .test_fixture);
+        var entry = try store.addCFStmt(.{ .assign_ref = .{ .target = discriminant, .op = .discriminant(alias), .next = switch_stmt } }, .test_fixture);
+        entry = try store.addCFStmt(.{ .assign_ref = .{ .target = alias, .op = .local(tag), .next = entry } }, .test_fixture);
+        entry = try store.addCFStmt(.{ .assign_tag = .{ .target = tag, .variant_index = 0, .discriminant = 0, .payload = null, .next = entry } }, .test_fixture);
+        if (bound_twice) {
+            entry = try store.addCFStmt(.{ .assign_tag = .{ .target = tag, .variant_index = 1, .discriminant = 1, .payload = null, .next = entry } }, .test_fixture);
+        }
+        const proc = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(0),
+            .args = .empty(),
+            .body = .some(entry),
+            .ret_layout = .u64,
+        }, .none);
+        return .{ .store = store, .proc = proc, .switch_stmt = switch_stmt, .selected_value = selected_value };
+    }
+
+    fn deinit(self: *KnownSwitch) void {
+        self.store.deinit();
+    }
+
+    fn run(self: *KnownSwitch) ResourceError!void {
+        var joins = body_clone.JoinParamIndex.init(testing.allocator);
+        defer joins.deinit();
+        joins.next_join_point = body_clone.firstFreshJoinPoint(&self.store);
+        try runProc(&self.store, self.proc, testing.allocator, &joins);
+    }
+};
+
+test "known switch folding replaces a switch on a tag bound once with the arm it selects" {
+    var fixture = try KnownSwitch.init(false);
+    defer fixture.deinit();
+    try fixture.run();
+    const folded = fixture.store.getCFStmt(fixture.switch_stmt);
+    try testing.expect(folded == .ret);
+    try testing.expectEqual(fixture.selected_value, folded.ret.value);
+}
+
+test "known switch folding keeps a switch on a tag bound more than once" {
+    var fixture = try KnownSwitch.init(true);
+    defer fixture.deinit();
+    try fixture.run();
+    try testing.expect(fixture.store.getCFStmt(fixture.switch_stmt) == .switch_stmt);
 }
 
 /// Bytes live at once through this allocator, at most.
