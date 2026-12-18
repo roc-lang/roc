@@ -58,18 +58,21 @@ EndOfFile,
 		(s-decl
 			(p-ident (raw "x"))
 			(e-apply
-				(e-malformed (reason "expr_dot_suffix_not_allowed"))))))
+				(e-incomplete-access
+					(e-int (raw "0")))))))
 ~~~
 # FORMATTED
 ~~~roc
-x = ()
+NO CHANGE
 ~~~
 # CANONICALIZE
 ~~~clojure
 (can-ir
 	(d-let
 		(p-assign (ident "x"))
-		(e-runtime-error (tag "erroneous_value_expr"))))
+		(e-runtime-error (tag "erroneous_value_expr")
+			(e-runtime-error (tag "expr_syntax_error")
+				(e-num (value "0"))))))
 ~~~
 # TYPES
 ~~~clojure

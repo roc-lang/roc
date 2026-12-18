@@ -630,7 +630,7 @@ const Lifter = struct {
             .ret = def.ret,
             .shapes = shapes,
         });
-        self.output.setFnIdentity(fn_id, .{ .source = source, .root_identity = def.root_identity });
+        self.output.setFnIdentity(fn_id, .{ .source = source, .root_identity = def.root_identity, .decl_loc = def.decl_loc });
         try self.initialized_fns.put(fn_id, {});
     }
 
@@ -649,7 +649,7 @@ const Lifter = struct {
             .ret = def.ret,
             .shapes = shapes,
         });
-        self.output.setFnIdentity(fn_id, .{ .source = source });
+        self.output.setFnIdentity(fn_id, .{ .source = source, .decl_loc = def.decl_loc });
         try self.initialized_fns.put(fn_id, {});
     }
 
@@ -674,6 +674,8 @@ const Lifter = struct {
         fn_id: Ast.FnId,
         ty: @import("../monotype/type.zig").TypeId,
         lambda: Mono.LambdaExpr,
+        /// The lambda expression's location, where its function is defined.
+        decl_loc: base.SourceLoc,
         outer_shapes: Ast.Program.FnShapesScope,
         /// Owned: the lambda's solved capture slots.
         captures: []const Ast.TypedLocal,
@@ -1099,6 +1101,7 @@ const Lifter = struct {
             .fn_id = fn_id,
             .ty = ty,
             .lambda = lambda,
+            .decl_loc = self.output.exprLoc(expr_id),
             .outer_shapes = self.output.beginFnShapes(fn_id),
             .captures = owned_captures,
         };
@@ -1119,7 +1122,7 @@ const Lifter = struct {
             .ret = functionRet(&self.output.types, finish.ty),
             .shapes = shapes,
         });
-        self.output.setFnIdentity(fn_id, .{ .source = source });
+        self.output.setFnIdentity(fn_id, .{ .source = source, .decl_loc = finish.decl_loc });
         try self.initialized_fns.put(fn_id, {});
     }
 
