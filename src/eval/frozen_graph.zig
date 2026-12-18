@@ -273,7 +273,10 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
         /// allocation whose payload the word points at, or the root's. Empty
         /// once `finish` lays the allocations out again.
         pointer_targets: std.ArrayList(SymbolId) = .empty,
-        allocations: std.AutoHashMapUnmanaged(AllocationKey, Destination) = .empty,
+        /// The allocation each key names, by its index in `segments`.
+        allocations: std.HashMapUnmanaged(u32, void, AllocationIndex, std.hash_map.default_max_load_percentage) = .empty,
+        /// The key of each allocation, in block order.
+        allocation_keys: std.ArrayList(AllocationKey) = .empty,
         alignment_: u32 = 1,
         /// The allocations after the root, in block order.
         segments: std.ArrayList(Segment) = .empty,
@@ -284,14 +287,47 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
 
         /// An allocation of the block, from the first byte of its header at
         /// `start`, at `alignment`; `payload` is its first payload byte, what
-        /// a pointer word holds.
-        const Segment = struct { start: usize, end: usize, alignment: u32, payload: usize };
+        /// a pointer word holds. Block offsets are 32-bit (`extend`).
+        const Segment = struct { start: u32, end: u32, alignment: u32, payload: u32 };
+
+        /// Hashes an allocation of the table by its key.
+        const AllocationIndex = struct {
+            keys: []const AllocationKey,
+
+            pub fn hash(self: AllocationIndex, index: u32) u64 {
+                return keyHash(self.keys[index]);
+            }
+
+            pub fn eql(_: AllocationIndex, a: u32, b: u32) bool {
+                return a == b;
+            }
+        };
+
+        /// Finds an allocation of the table by its key.
+        const KeyLookup = struct {
+            keys: []const AllocationKey,
+
+            pub fn hash(_: KeyLookup, key: AllocationKey) u64 {
+                return keyHash(key);
+            }
+
+            pub fn eql(self: KeyLookup, key: AllocationKey, index: u32) bool {
+                return std.meta.eql(key, self.keys[index]);
+            }
+        };
+
+        fn keyHash(key: AllocationKey) u64 {
+            var hasher = std.hash.Wyhash.init(0);
+            std.hash.autoHash(&hasher, key);
+            return hasher.final();
+        }
 
         pub fn deinit(self: *Self) void {
             self.block.deinit(self.allocator);
             self.pointers.deinit(self.allocator);
             self.pointer_targets.deinit(self.allocator);
             self.allocations.deinit(self.allocator);
+            self.allocation_keys.deinit(self.allocator);
             self.segments.deinit(self.allocator);
             self.files.deinit(self.allocator);
         }
@@ -351,19 +387,29 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
         }
 
         pub fn reserveAllocation(self: *Self, key: AllocationKey, byte_count: usize, alignment_: u32, contains_refcounted: bool, element_count: ?usize) Allocator.Error!struct { dest: Destination, fresh: bool } {
-            const entry = try self.allocations.getOrPut(self.allocator, key);
-            if (entry.found_existing) return .{ .dest = entry.value_ptr.*, .fresh = false };
-            errdefer _ = self.allocations.remove(key);
+            const entry = try self.allocations.getOrPutContextAdapted(self.allocator, key, KeyLookup{ .keys = self.allocation_keys.items }, AllocationIndex{ .keys = self.allocation_keys.items });
+            if (entry.found_existing) {
+                const index = entry.key_ptr.*;
+                return .{ .dest = .{ .symbol = @fromBackingInt(index), .offset = self.segments.items[index].payload }, .fresh = false };
+            }
+            const index = std.math.cast(u32, self.segments.items.len) orelse {
+                self.allocations.removeByPtr(entry.key_ptr);
+                return error.OutOfMemory;
+            };
+            entry.key_ptr.* = index;
+            errdefer self.allocations.removeByPtr(entry.key_ptr);
+            try self.allocation_keys.append(self.allocator, key);
+            errdefer _ = self.allocation_keys.pop();
             const header_size: usize = (if (contains_refcounted) @as(usize, 2) else 1) * self.word();
             const payload_offset = std.mem.alignForward(usize, header_size, alignment_);
             const start = try self.extend(std.math.add(usize, payload_offset, byte_count) catch return error.OutOfMemory, @intCast(@max(alignment_, self.word())));
-            const symbol: SymbolId = @fromBackingInt(std.math.cast(u32, self.segments.items.len) orelse return error.OutOfMemory);
+            const symbol: SymbolId = @fromBackingInt(index);
             const dest = Destination{ .symbol = symbol, .offset = start + payload_offset };
             // A zero RC header is the runtime's immutable/static allocation
             // marker; `extend` zeroed it.
             if (contains_refcounted) try self.writeWord(.{ .symbol = symbol, .offset = dest.offset - 2 * self.word() }, element_count orelse 0);
-            try self.segments.append(self.allocator, .{ .start = start, .end = start + payload_offset + byte_count, .alignment = @intCast(@max(alignment_, self.word())), .payload = dest.offset });
-            entry.value_ptr.* = dest;
+            // `extend` keeps every block offset 32-bit.
+            try self.segments.append(self.allocator, .{ .start = @intCast(start), .end = @intCast(start + payload_offset + byte_count), .alignment = @intCast(@max(alignment_, self.word())), .payload = @intCast(dest.offset) });
             return .{ .dest = dest, .fresh = true };
         }
 
@@ -386,6 +432,11 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
         }
 
         pub fn finish(self: *Self) Allocator.Error!Result {
+            // Every allocation is reserved.
+            self.allocations.deinit(self.allocator);
+            self.allocations = .empty;
+            self.allocation_keys.deinit(self.allocator);
+            self.allocation_keys = .empty;
             // Sort the pointer words, each with its target.
             const pairs = try self.allocator.alloc(u64, self.pointers.items.len);
             defer self.allocator.free(pairs);

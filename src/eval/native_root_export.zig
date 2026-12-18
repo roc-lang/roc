@@ -98,11 +98,7 @@ pub fn freezeRootIntoSlot(
         try builder.graph.relocate(.{ .symbol = root_symbol }, result.dest);
         if (result.fresh) try builder.enqueue(root.plan, payload_layout, value, result.dest, .value);
     }
-    var next: usize = 0;
-    while (next < builder.jobs.items.len) : (next += 1) {
-        const job = builder.jobs.items[next];
-        try builder.visit(job);
-    }
+    try builder.drain();
     return try builder.graph.finish();
 }
 
@@ -191,8 +187,7 @@ pub fn imageRoot(
     defer builder.jobs.deinit(builder.graph.allocator);
     const dest = try builder.graph.root(builder.graph.size(root.ret_layout), builder.graph.alignment(root.ret_layout));
     try builder.enqueue(root.plan, root.ret_layout, value, dest, .value);
-    var next: usize = 0;
-    while (next < builder.jobs.items.len) : (next += 1) try builder.visit(builder.jobs.items[next]);
+    try builder.drain();
     return try builder.graph.finish();
 }
 
@@ -204,8 +199,7 @@ pub fn imagePart(graph: *ImageGraph, plan: Program.ConstPlanId, layout_idx: layo
     defer graph.* = builder.graph;
     defer builder.jobs.deinit(builder.graph.allocator);
     try builder.enqueue(plan, layout_idx, value, dest, .value);
-    var next: usize = 0;
-    while (next < builder.jobs.items.len) : (next += 1) try builder.visit(builder.jobs.items[next]);
+    try builder.drain();
 }
 
 /// The image of `value`, evaluated at shape `source`, written at shape
@@ -510,12 +504,15 @@ const ImageBuilder = BuilderOf(ImageGraph);
 
 const Destination = frozen_graph.Destination;
 
+/// `count` adjacent values of one plan and layout, such as a list's items,
+/// at `source` and `dest`.
 const Job = struct {
     plan: Program.ConstPlanId,
     layout_idx: layout.Idx,
     source: Value,
     dest: Destination,
     storage: Program.CaptureSlotStorage,
+    count: usize = 1,
 };
 
 /// A typed view is explicit in the producer's plan. Reserving its destination
@@ -539,6 +536,31 @@ fn BuilderOf(comptime GraphT: type) type {
 
         fn enqueue(self: *Self, plan: Program.ConstPlanId, idx: layout.Idx, source: Value, dest: Destination, storage: Program.CaptureSlotStorage) Allocator.Error!void {
             try self.jobs.append(self.graph.allocator, .{ .plan = plan, .layout_idx = idx, .source = source, .dest = dest, .storage = storage });
+        }
+
+        /// Visit every job, each one's values in order, in the order the
+        /// jobs were enqueued.
+        fn drain(self: *Self) Error!void {
+            var next: usize = 0;
+            while (next < self.jobs.items.len) : (next += 1) {
+                const job = self.jobs.items[next];
+                if (job.count == 1) {
+                    try self.visit(job);
+                    continue;
+                }
+                // An item's size where it was evaluated and where it is
+                // written: they differ for an image written from a 32-bit
+                // evaluation.
+                const source_size = self.graph.program.layouts.layoutSize(self.graph.program.layouts.getLayout(job.layout_idx));
+                const dest_size = self.graph.size(job.layout_idx);
+                for (0..job.count) |index| {
+                    var item = job;
+                    item.count = 1;
+                    item.source = job.source.offset(index * source_size);
+                    item.dest = job.dest.offsetBy(index * dest_size);
+                    try self.visit(item);
+                }
+            }
         }
 
         fn boxed(self: *Self, job: Job, child_plan: Program.ConstPlanId, child_layout: layout.Idx) Allocator.Error!void {
@@ -694,9 +716,6 @@ fn BuilderOf(comptime GraphT: type) type {
             if (physical.tag == .list_of_zst or capacity == 0) return;
             const ptr = list_value.bytes orelse invariant("a native list with capacity had a null pointer");
             const element_layout = physical.getIdx();
-            // An item's size where it was evaluated and where it is written:
-            // they differ for an image written from a 32-bit evaluation.
-            const source_size = self.graph.program.layouts.layoutSize(self.graph.program.layouts.getLayout(element_layout));
             const element_size = self.graph.size(element_layout);
             const result = try self.graph.reserveAllocation(.{
                 .address = @intFromPtr(ptr),
@@ -711,9 +730,7 @@ fn BuilderOf(comptime GraphT: type) type {
             // A list of scalars holds no pointer and nothing to visit: its items
             // are one run of bytes.
             if (self.isScalarPlan(element)) return self.scalars(element_layout, .{ .ptr = ptr }, result.dest, list_value.len());
-            for (0..list_value.len()) |index| {
-                try self.enqueue(element, element_layout, .{ .ptr = ptr + index * source_size }, result.dest.offsetBy(index * element_size), .value);
-            }
+            try self.jobs.append(self.graph.allocator, .{ .plan = element, .layout_idx = element_layout, .source = .{ .ptr = ptr }, .dest = result.dest, .storage = .value, .count = list_value.len() });
         }
 
         fn children(self: *Self, plans: []const Program.ConstPlanId, idx: layout.Idx, source: Value, dest: Destination, tag_payload: bool) Allocator.Error!void {
