@@ -387,6 +387,23 @@ pub const Solution = struct {
         return index < self.representation_alias.capacity() and self.representation_alias.isSet(index);
     }
 
+    /// The binding whose representation `local` copies: `local` itself when
+    /// it is no representation alias, otherwise the first local down its
+    /// chain of representation aliases that is not one. A representation
+    /// alias holds the same bytes, including the same residual shell.
+    pub fn representationSourceOf(self: *const Solution, local: LIR.LocalId) LIR.LocalId {
+        var cursor = local;
+        var steps: usize = 0;
+        while (self.isRepresentationAlias(cursor)) {
+            const source = self.alias_source[@backingInt(cursor)].get() orelse
+                solveInvariant("ARC representation alias has no alias source");
+            cursor = @fromBackingInt(@intCast(source));
+            steps += 1;
+            if (steps > self.alias_source.len) solveInvariant("ARC alias-source chain contained a cycle");
+        }
+        return cursor;
+    }
+
     /// True when RC statements touching this local's value must use atomic
     /// count updates: the value may hold an allocation a host thread can
     /// also touch.
@@ -814,6 +831,19 @@ pub fn computeLocalContainsRefcounted(
     }
 
     return contains;
+}
+
+/// A field read that yields no refcounted data, out of a concrete struct,
+/// copies bytes of the struct's inline representation only. Like a
+/// representation-only low-level operand, it needs neither the struct's
+/// units nor those of the place the struct borrows from. The certifier
+/// admits the same reads (`isInlineProductRepresentation`). A dynamic
+/// product's field reads stay ordinary reads: releasing the product reads
+/// its descriptor local, so its release may not move above that binding.
+pub fn readsOnlyInlineRepresentation(store: *const LirStore, layouts: *const layout_mod.Store, op: LIR.RefOp, target: LIR.LocalId) bool {
+    if (op.kind != .field) return false;
+    if (layouts.layoutContainsRefcounted(layouts.getLayout(store.getLocal(target).layout_idx))) return false;
+    return layouts.getLayout(store.getLocal(op.source).layout_idx).tag == .struct_;
 }
 
 /// Whether each local can lead to a counted allocation: it holds one, or it is
@@ -1996,7 +2026,10 @@ fn computeOutcomeRestitution(
         }
         if (solution.isPinnedProc(proc_id) and !solution.stability_pinned.isSet(proc_index)) continue;
         const body = proc.arcBody() orelse continue;
-        if (layouts.getLayout(proc.ret_layout).tag != .tag_union and proc.dyn_result == .none) continue;
+        if (proc.dyn_result == .none) {
+            const ret_layout = layouts.getLayout(proc.ret_layout);
+            if (ret_layout.tag != .tag_union or layouts.getTagUnionInfo(ret_layout).variants.len < 2) continue;
+        }
 
         const proc_stmts = statements_by_proc.of(proc_index);
         var returned_local: ?LIR.LocalId = null;
@@ -2451,8 +2484,11 @@ fn appendPublishedOutcomes(
 
 /// Allocation demand over the already-lifted occurrence inventory. Each local
 /// enters the worklist once, and pure alias edges are followed once. Only
-/// independently copied list descriptors qualify; projections still require
-/// their container at the read, and call/join boundaries keep their contracts.
+/// independently copied list descriptors and struct representations qualify:
+/// a struct alias read only for fields holding no refcounted data
+/// (`readsOnlyInlineRepresentation`) records no allocation demand. Other
+/// projections still require their container at the read, and call/join
+/// boundaries keep their contracts.
 fn solveRepresentationAliases(solver: *const Solver, layouts: *const layout_mod.Store) SolveError!std.bit_set.DynamicBitSetUnmanaged {
     const allocator = solver.allocator;
     const domain = solver.domain;
@@ -2470,6 +2506,10 @@ fn solveRepresentationAliases(solver: *const Solver, layouts: *const layout_mod.
         const source_layout = layouts.getLayout(solver.store.getLocal(@fromBackingInt(@intCast(domain.localAt(source)))).layout_idx);
         if ((target_layout.tag == .list or target_layout.tag == .list_of_zst) and
             (source_layout.tag == .list or source_layout.tag == .list_of_zst)) aliases.set(target);
+        // A struct alias whose every use reads only fields holding no
+        // refcounted data copies the struct's inline bytes and needs none of
+        // its units.
+        if (target_layout.tag == .struct_ and source_layout.tag == .struct_) aliases.set(target);
     }
     const Seed = struct {
         fn add(s: *const Solver, bits: *std.bit_set.DynamicBitSetUnmanaged, queue: *std.ArrayList(u32), local: LIR.LocalId) SolveError!void {
@@ -3320,13 +3360,12 @@ fn isDynamicView(solver: *const Solver, index: u32) bool {
 }
 
 /// A join parameter carries exactly one ownership unit into the join body at
-/// every jump and holds it live across the whole body (released on exit paths,
-/// transferred on back edges), so it anchors borrows just like an owned local
-/// bound once: a borrow anchored on it is live for the whole body. Emission
-/// keeps a join parameter's unit alive through the body already (its releases
-/// belong to the join traversal, not to per-use death scans), so anchoring a
-/// borrow here emits no retain/release pair. A maybe-uninitialized join
-/// parameter may hold no unit on some entry, so it cannot anchor a borrow.
+/// every jump, so it anchors borrows just like an owned local bound once.
+/// A borrow anchored on it joins the parameter's liveness group: every read of
+/// the borrow keeps the parameter's group live, so emission releases the
+/// parameter only after the last read of the parameter or of any borrow it
+/// anchors, and anchoring emits no retain/release pair. A maybe-uninitialized
+/// join parameter may hold no unit on some entry, so it cannot anchor a borrow.
 fn leaderIsInitializedJoinParam(solver: *const Solver, index: u32) bool {
     return solver.join_param.isSet(index) and !solver.maybe_uninitialized_join_param.isSet(index);
 }
@@ -4506,7 +4545,9 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
                 },
                 inline .field, .tag_payload, .tag_payload_struct => {
                     try liftVisibilityLink(solver, assign.target, assign.op.source);
-                    try solver.unique_facts.append(allocator, .{ .read = assign.op.source });
+                    if (!readsOnlyInlineRepresentation(store, solver.layouts, assign.op, assign.target)) {
+                        try solver.unique_facts.append(allocator, .{ .read = assign.op.source });
+                    }
                 },
                 .discriminant => {
                     try solver.unique_facts.append(allocator, .{ .read = assign.op.source });
