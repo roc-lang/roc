@@ -12474,8 +12474,10 @@ literal edges beside it from fusing. Whether a constant is built in place or
 read from static data is a representation choice compile-time evaluation
 makes (a hoisted `Err(Full)` whose type is closed is read from static data;
 "Value-Form Expressions Stay In Their Bodies"), and it must not decide
-whether a loop copies a list. The union join stays, still matching, for the
-constant edges, and every literal edge is redirected around it. So in
+whether a loop copies a list. A constant edge reads the constant into the
+join's parameter, or into a local it then moves into the parameter, as a
+read of a top-level constant does. The union join stays, still matching, for
+the constant edges, and every literal edge is redirected around it. So in
 `appended = if full Err(Full) else Ok($list.append(x))` followed by
 `match appended { Ok(grown) => grown, Err(Full) => $list }`, the `Ok` edge
 reaches its arm directly and `$list` is dead across the append on that path.
@@ -12607,8 +12609,8 @@ Known-switch folding finishes the phase, after threading, for a tag that
 reaches its match without any edge: `x = Ok(list.append(item))` followed by
 `x ?? list` builds the tag in straight-line code and switches on it. A switch
 whose condition is the discriminant of a tag bound exactly once, read
-through pure local aliases each bound exactly once, becomes the arm that discriminant selects, and the other arms become
-unreachable. A local bound once holds its one definition's value wherever it
+through pure local aliases each bound exactly once, becomes the arm that
+discriminant selects, and the other arms become unreachable. A local bound once holds its one definition's value wherever it
 is read, so the rewrite is exact. Otherwise the arm that keeps the old list
 reads it, the list is live across the append, and a loop copies it every
 iteration. A selected arm that other statements also reach is taken only when
