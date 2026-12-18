@@ -11,10 +11,6 @@ const roc_target = @import("roc_target");
 const compile_build = @import("../compile_build.zig");
 const CacheManager = @import("../cache_manager.zig").CacheManager;
 
-const TestError = std.mem.Allocator.Error || compile_build.InitError || compile_build.BuildRootError ||
-    std.Io.Dir.WriteFileError || std.Io.Dir.RealPathFileAllocError || std.Io.Dir.CreateDirPathError ||
-    error{ TestExpectedEqual, TestUnexpectedResult };
-
 test "issue 14014: equal instances of a polymorphic constant restored in one cached compile-time program" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
