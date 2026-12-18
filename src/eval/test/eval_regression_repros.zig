@@ -2400,4 +2400,152 @@ const regression_cases = [_]TestCase{
         ,
         .expected = .{ .problem_and_crash = {} },
     },
+    .{
+        // List.keep_if over a unique seamless slice proves list_owned_unique
+        // check-free and takes the in-place drop_last arm with 0 copy allocs.
+        .name = "List.keep_if over a unique seamless slice allocates nothing past the input list and strings",
+        .source =
+        \\{
+        \\    var $strs = List.with_capacity(6)
+        \\    for i in (0.U64).until(6) {
+        \\        word = if i % 2 == 0 "drop" else "keep"
+        \\        $strs = $strs.append("${word} heap string ${i.to_str()} padded out to stay on the heap")
+        \\    }
+        \\    swapped = $strs.drop_first(1).swap(0, 0) ?? []
+        \\    kept = swapped.keep_if(|s| s.starts_with("keep"))
+        \\    kept.len().to_str()
+        \\}
+        ,
+        .expected = .{ .allocations_at_most = .{ .output = "3", .max_allocations = 7, .optimized = true } },
+    },
+    .{
+        // Zero-sized items (List({})) through the proven arm of keep_if,
+        // keep_if_try, sort_with, and update allocate nothing.
+        .name = "zero-sized items through the proven arm of keep_if, keep_if_try, sort_with, and update allocate nothing",
+        .source =
+        \\{
+        \\    s1 = List.repeat({}, 5).drop_first(1).swap(0, 0) ?? []
+        \\    k1 = s1.keep_if(|_| True)
+        \\    s2 = [ {}, {}, {}, {} ]
+        \\    k2 = s2.keep_if(|_| False)
+        \\    s3 = List.repeat({}, 5).drop_first(1).swap(0, 0) ?? []
+        \\    k3 = s3.keep_if_try(|_| Ok(True)) ?? []
+        \\    s4 = List.repeat({}, 5).drop_first(1).swap(0, 0) ?? []
+        \\    k4 = s4.sort_with(|_, _| Same)
+        \\    s5 = List.repeat({}, 5).drop_first(1).swap(0, 0) ?? []
+        \\    k5 = s5.update(1, |x| x) ?? []
+        \\    (k1.len() + k2.len() + k3.len() + k4.len() + k5.len()).to_str()
+        \\}
+        ,
+        .expected = .{ .allocations_at_most = .{ .output = "16", .max_allocations = 0, .optimized = true } },
+    },
+    .{
+        .name = "List.keep_if_try Ok over a unique seamless slice compacts in place without copying",
+        .source =
+        \\{
+        \\    var $strs = List.with_capacity(6)
+        \\    for i in (0.U64).until(6) {
+        \\        word = if i % 2 == 0 "drop" else "keep"
+        \\        $strs = $strs.append("${word} heap string ${i.to_str()} padded out to stay on the heap")
+        \\    }
+        \\    swapped = $strs.drop_first(1).swap(0, 0) ?? []
+        \\    kept = swapped.keep_if_try(|s| Ok(s.starts_with("keep"))) ?? []
+        \\    kept.len().to_str()
+        \\}
+        ,
+        .expected = .{ .allocations_at_most = .{ .output = "3", .max_allocations = 7, .optimized = true } },
+    },
+    .{
+        .name = "List.keep_if_try mid-way Err over a unique seamless slice keeps backup intact",
+        .source =
+        \\{
+        \\    var $strs = List.with_capacity(6)
+        \\    for i in (0.U64).until(6) {
+        \\        tag = if i == 4 "stop" else if i % 2 == 0 "drop" else "keep"
+        \\        $strs = $strs.append("${tag} heap string ${i.to_str()} padded out to stay on the heap")
+        \\    }
+        \\    backup = List.concat($strs, [])
+        \\    swapped = $strs.drop_first(1).swap(0, 0) ?? []
+        \\    res = swapped.keep_if_try(|s| if s.starts_with("stop") Err("halted") else Ok(s.starts_with("keep")))
+        \\    (res, backup.len())
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(Err(\"halted\"), 6)" },
+    },
+    .{
+        .name = "List.sort_with (< 32 items) over a unique seamless slice sorts in place without copying",
+        .source =
+        \\{
+        \\    var $items = List.with_capacity(6)
+        \\    for i in (0.U64).until(6) {
+        \\        key = 5 - i
+        \\        $items = $items.append({ key, text: "sort item ${key.to_str()} padded out to stay on the heap" })
+        \\    }
+        \\    swapped = $items.drop_first(1).swap(0, 0) ?? []
+        \\    sorted = swapped.sort_with(|a, b| a.key.order_relative_to(b.key))
+        \\    match sorted.first() {
+        \\        Ok(item) => item.text
+        \\        Err(_) => "empty"
+        \\    }
+        \\}
+        ,
+        .expected = .{ .allocations_at_most = .{ .output = "sort item 0 padded out to stay on the heap", .max_allocations = 7, .optimized = true } },
+    },
+    .{
+        .name = "List.sort_with (>= 32 items and wide items) over unique seamless slices keep backup intact",
+        .source =
+        \\{
+        \\    var $medium = List.with_capacity(36)
+        \\    for i in (0.U64).until(36) {
+        \\        key = (35 - i) + 10
+        \\        $medium = $medium.append({ key, text: "med ${key.to_str()} padded out to stay on the heap" })
+        \\    }
+        \\    backup_m = List.concat($medium, [])
+        \\    sorted_m = ($medium.drop_first(1).swap(0, 0) ?? []).sort_with(|a, b| a.key.order_relative_to(b.key))
+        \\    var $wide = List.with_capacity(6)
+        \\    for i in (0.U64).until(6) {
+        \\        key = 5 - i
+        \\        $wide = $wide.append({
+        \\            key,
+        \\            k: "wide ${key.to_str()} padded out to stay on the heap",
+        \\            a: "extra field a ${i.to_str()} padded out to stay on the heap",
+        \\            b: "extra field b ${i.to_str()} padded out to stay on the heap",
+        \\            c: "extra field c ${i.to_str()} padded out to stay on the heap",
+        \\            d: "extra field d ${i.to_str()} padded out to stay on the heap",
+        \\        })
+        \\    }
+        \\    backup_w = List.concat($wide, [])
+        \\    sorted_w = ($wide.drop_first(1).swap(0, 0) ?? []).sort_with(|x, y| x.key.order_relative_to(y.key))
+        \\    first_m = match sorted_m.first() {
+        \\        Ok(item) => item.text
+        \\        Err(_) => ""
+        \\    }
+        \\    first_w = match sorted_w.first() {
+        \\        Ok(item) => item.k
+        \\        Err(_) => ""
+        \\    }
+        \\    (first_m, backup_m.len(), first_w, backup_w.len())
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(\"med 10 padded out to stay on the heap\", 36, \"wide 0 padded out to stay on the heap\", 6)" },
+    },
+    .{
+        .name = "List.update over a unique seamless slice updates in place without copying",
+        .source =
+        \\{
+        \\    var $lists = List.with_capacity(4)
+        \\    for i in (0.U64).until(4) {
+        \\        var $inner = List.with_capacity(8)
+        \\        $inner = $inner.append(i)
+        \\        $lists = $lists.append($inner)
+        \\    }
+        \\    swapped = $lists.drop_first(1).swap(0, 0) ?? []
+        \\    updated = swapped.update(1, |inner| inner.append(99)) ?? []
+        \\    (updated.get(1) ?? []).len().to_str()
+        \\}
+        ,
+        // 1 outer list + 4 inner lists = 5 allocations; update mutates both
+        // the unique seamless slice and the inner list in place.
+        .expected = .{ .allocations_at_most = .{ .output = "2", .max_allocations = 5, .optimized = true } },
+    },
 };

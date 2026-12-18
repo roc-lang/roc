@@ -830,6 +830,8 @@ pub const allocation_test_lower_options: LowerToLirOptions = .{
     .inline_mode = .wrappers,
     .tag_reachability = true,
     .prove_ranges = true,
+    .specialize_arc_modes = true,
+    .prove_uniqueness = true,
 };
 
 /// Parse, canonicalize, type-check, and lower to native and wasm LIR. The
@@ -1627,6 +1629,8 @@ pub const LowerToLirOptions = struct {
     inline_mode: lir.CheckedPipeline.InlineMode = .none,
     tag_reachability: bool = false,
     prove_ranges: bool = false,
+    specialize_arc_modes: bool = false,
+    prove_uniqueness: bool = false,
     /// Match optimized builds so every backend exercises the in-place
     /// List.map and List.update paths; the copy paths are still covered by
     /// shared-list, slice, and layout-mismatch cases.
@@ -1670,6 +1674,8 @@ fn lowerToLirTarget(target_usize: base.target.TargetUsize, options: LowerToLirOp
         .inline_expects = options.inline_expects,
         .tag_reachability = options.tag_reachability,
         .prove_ranges = options.prove_ranges,
+        .specialize_arc_modes = options.specialize_arc_modes,
+        .prove_uniqueness = options.prove_uniqueness,
     };
 }
 

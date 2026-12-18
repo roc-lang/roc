@@ -1494,11 +1494,25 @@ const keep_if_over_unique_seamless_slice_stdout =
     "[\"drop heap string 0 padded out to stay on the heap\", \"keep heap string 1 padded out to stay on the heap\", \"drop heap string 2 padded out to stay on the heap\", \"keep heap string 3 padded out to stay on the heap\", \"drop heap string 4 padded out to stay on the heap\", \"keep heap string 5 padded out to stay on the heap\", \"drop heap string 6 padded out to stay on the heap\"]\n" ++
     "56\n";
 
+const unique_seamless_slice_in_place_ops_stdout =
+    "zst 6 0 6 6 6\n" ++
+    "ok 3 drop try-ok string 0 padded out to stay on the heap | keep try-ok string 3 padded out to stay on the heap\n" ++
+    "err halted stop try-err string 4 padded out to stay on the heap | keep try-err string 3 padded out to stay on the heap\n" ++
+    "small small 0 padded out to stay on the heap | small 6 padded out to stay on the heap\n" ++
+    "med 39 med 10 padded out to stay on the heap | med 49 padded out to stay on the heap\n" ++
+    "large 139 large 100 padded out to stay on the heap | large 239 padded out to stay on the heap\n" ++
+    "wide wide 0 padded out to stay on the heap | wide 6 padded out to stay on the heap\n" ++
+    "upd upd string 2 padded out to stay on the heap [edited] | upd string 2 padded out to stay on the heap 200\n";
+
 const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "List.keep_if over a seamless slice proven unique releases each item once (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/keep_if_over_unique_seamless_slice.roc", .stdout_exact = keep_if_over_unique_seamless_slice_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "List.keep_if over a seamless slice proven unique releases each item once (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/keep_if_over_unique_seamless_slice.roc", .stdout_exact = keep_if_over_unique_seamless_slice_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "List.keep_if over a seamless slice proven unique releases each item once (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/keep_if_over_unique_seamless_slice.roc", .stdout_exact = keep_if_over_unique_seamless_slice_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "List.keep_if over a seamless slice proven unique releases each item once (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/keep_if_over_unique_seamless_slice.roc", .stdout_exact = keep_if_over_unique_seamless_slice_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "zero-sized items, keep_if_try, sort_with, and update over unique seamless slices (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/unique_seamless_slice_in_place_ops.roc", .stdout_exact = unique_seamless_slice_in_place_ops_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "zero-sized items, keep_if_try, sort_with, and update over unique seamless slices (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/unique_seamless_slice_in_place_ops.roc", .stdout_exact = unique_seamless_slice_in_place_ops_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "zero-sized items, keep_if_try, sort_with, and update over unique seamless slices (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/unique_seamless_slice_in_place_ops.roc", .stdout_exact = unique_seamless_slice_in_place_ops_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "zero-sized items, keep_if_try, sort_with, and update over unique seamless slices (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/unique_seamless_slice_in_place_ops.roc", .stdout_exact = unique_seamless_slice_in_place_ops_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "Str.from_utf8 reports the first ill-formed sequence at every position (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/utf8_errors_at_every_position.roc", .stdout_exact = "ok 18702\n" } } },
     .{ .id = 0, .suite = .echo, .name = "Str.from_utf8 reports the first ill-formed sequence at every position (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/utf8_errors_at_every_position.roc", .stdout_exact = "ok 18702\n" } } },
     .{ .id = 0, .suite = .echo, .name = "Str.from_utf8 reports the first ill-formed sequence at every position (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/utf8_errors_at_every_position.roc", .stdout_exact = "ok 18702\n" } } },
