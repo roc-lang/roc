@@ -20,8 +20,16 @@ parse_user("{\"name\": \"Sam\", \"age\": 30}") # Ok({ name: "Sam", age: 30 })
 
 parse_user("{\"name\": \"Sam\"}") # Err(InvalidJson("Missing field: age"))
 
-parse_user("{\"name\": 5}") # Err(InvalidJson("Invalid JSON"))
+parse_user("{\"name\": 5}") # Err(InvalidJson("Expected a string, but found a number"))
+
+parse_user("{\"name\": \"Sam\",") # Err(InvalidJson("Invalid JSON"))
 ```
+
+When the input is valid JSON but doesn't fit the type, the message says what the type expected and what the
+input had in its place. A number the type can't hold names the type and the number, as in
+`"Expected a U8, but found the number 300"`, and a tuple read from an array of the wrong length gives
+both lengths, as in `"Expected a list of 2 items, but found a list of 3 items"`. Malformed JSON gets a
+syntax error instead, such as `"Invalid JSON"` or `"unterminated string"`.
 
 The parser is determined entirely by the type. Here, since `parse_user` returns a record with a `name : Str` field
 and an `age : U64` field, `Json.parse` expects a JSON object with a string field named `"name"` and a numeric field
@@ -65,6 +73,55 @@ parse_user("{\"name\": \"Sam\"}") # Ok({ name: "Sam", nickname: <missing>, email
 
 Fields which are neither optional, defaulted, nor a `Try` of `[Missing]` are required.
 If they're absent, JSON returns `InvalidJson` with a message naming the missing field.
+
+### Null
+
+JSON has a `null` value, and it's a different thing from leaving a field out. `{"email": null}` says
+there's an `email` field whose value is `null`, whereas `{}` doesn't mention `email` at all. A `Try` whose
+error is `[Null]` accepts `null`, and parses it as `Err(Null)`:
+
+```roc
+parse_user : Str -> Try({ email : Try(Str, [Null]) }, [InvalidJson(Str)])
+parse_user = |json| Json.parse(json)
+
+parse_user("{\"email\": \"sam@example.com\"}") # Ok({ email: Ok("sam@example.com") })
+parse_user("{\"email\": null}") # Ok({ email: Err(Null) })
+parse_user("{}") # Err(InvalidJson("Missing field: email"))
+```
+
+This works anywhere a value can appear, not just in record fields. For example, a `List(Try(I64, [Null]))`
+parses `[1, null, 3]` as `[Ok(1), Err(Null), Ok(3)]`.
+
+By design, `[Missing]` and `[Null]` are never treated as the same thing. A `Try(Str, [Null])` field
+doesn't accept being left out, as the last example shows, and a `Try(Str, [Missing])` field doesn't
+accept `null`:
+
+```roc
+parse_user : Str -> Try({ nickname : Try(Str, [Missing]) }, [InvalidJson(Str)])
+parse_user = |json| Json.parse(json)
+
+parse_user("{}") # Ok({ nickname: Err(Missing) })
+parse_user("{\"nickname\": null}") # Err(InvalidJson("Expected a string, but found null"))
+```
+
+Optional and defaulted fields don't accept `null` either. For them too, `null` is a value, and leaving
+the field out is what makes it absent.
+
+Keeping the two apart means encoding gives back what parsing read: `Json.to_str` writes `Err(Null)` as
+`null` and leaves out a field holding `Err(Missing)`. If `null` parsed as `Err(Missing)`, encoding that
+value would silently drop the field. That matters to programs where "set to `null`" and "not mentioned"
+mean different things, such as a request that updates only the fields it mentions.
+
+When a field might be either absent or `null`, nest one `Try` inside the other:
+
+```roc
+parse_item : Str -> Try({ count : Try(Try(I64, [Null]), [Missing]) }, [InvalidJson(Str)])
+parse_item = |json| Json.parse(json)
+
+parse_item("{}") # Ok({ count: Err(Missing) })
+parse_item("{\"count\": null}") # Ok({ count: Ok(Err(Null)) })
+parse_item("{\"count\": 3}") # Ok({ count: Ok(Ok(3)) })
+```
 
 ### Nominal Types
 

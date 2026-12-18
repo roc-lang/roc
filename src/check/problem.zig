@@ -19,6 +19,7 @@ pub const Store = store.Store;
 // Re-export all problem data types
 pub const ExtraStringIdx = types.ExtraStringIdx;
 pub const MissingPatternsRange = types.MissingPatternsRange;
+pub const UnlistedMissingPatterns = types.UnlistedMissingPatterns;
 pub const RelationOwner = types.RelationOwner;
 
 // Type mismatch types
@@ -28,6 +29,8 @@ pub const TypePair = types.TypePair;
 pub const InterpolationTie = types.InterpolationTie;
 pub const MethodConflict = types.MethodConflict;
 pub const StrConversion = types.StrConversion;
+pub const StrMethod = types.StrMethod;
+pub const PendingStrMethods = types.PendingStrMethods;
 pub const IncompatiblePlatformRequirement = types.IncompatiblePlatformRequirement;
 pub const CrossModuleImport = types.CrossModuleImport;
 

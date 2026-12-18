@@ -590,7 +590,11 @@ pub const ProductShape = struct {
 
 /// What a `dynamic` local's value is (design.md "Dynamic Values In LIR"):
 /// bytes described by the runtime descriptor in `desc`, a local defined
-/// before the dynamic local's storage is allocated or addressed.
+/// before the dynamic local's storage is allocated and before any statement
+/// reads the local through it, `incref` and `decref` included. A `param`
+/// local may be addressed earlier through an explicit descriptor operand: a
+/// per-call argument record reads its type table, which its descriptor
+/// composes from, that way.
 pub const DynLocal = struct {
     desc: LocalId,
     storage: DynStorage,
@@ -1136,10 +1140,9 @@ pub const PendingDrive = enum(u8) {
 /// frame-replacing calls. It names the group only; it is not a procedure id.
 pub const TailGroupId = enum(u32) { _ };
 
-/// Producer-proven sites and their reserved loop identity, consumed before ARC.
+/// Producer-proven self-tail sites, consumed by TRMC before ARC.
 pub const TailCalls = struct {
     head: CFStmtId,
-    loop: JoinPointId,
     /// The statement the loop begins at, when it is not the body's first:
     /// the statements before it run once per call.
     entry: collections.OptionalId(CFStmtId) = .none,
@@ -1310,7 +1313,8 @@ pub const LowLevelExtra = struct {
     /// width. Resolved at codegen for the target being built—a `false`
     /// width forces the op to a constant `0` (reuse statically impossible),
     /// so the in-place branch is never taken there. Target-independent
-    /// because both widths are stored; ignored by every other op.
+    /// because both widths are stored; ignored by every other op, and by
+    /// the `dyn_elem_desc` form, which compares descriptors where it runs.
     interchangeable: layout.WidthValues(bool) = layout.WidthValues(bool).both(true, true),
     /// Committed output element layout for `list_map_can_reuse`. Consumers
     /// with different storage representations use this explicit fact rather
@@ -1321,7 +1325,8 @@ pub const LowLevelExtra = struct {
     /// supplies the element width, alignment, and reference counting the
     /// monomorphic form reads from a static element layout. List arguments
     /// and results of such an operation may be dynamic locals (addresses of
-    /// the list values).
+    /// the list values). `list_map_can_reuse` takes the output list's element
+    /// descriptor as well, between the list and its own element descriptor.
     dyn_elem_desc: bool = false,
     /// Exact in-range byte alignment count proved by range analysis.
     /// Only `simd_concat_shift_bytes` uses this; null retains the dynamic
@@ -1740,6 +1745,10 @@ pub const CFStmt = union(enum) {
         /// One per field in checked field order; none when the target's
         /// layout is zero-sized, which stores no field.
         fields: LocalSpan,
+        /// Set by ARC when the aggregate is a borrow of its single
+        /// refcounted operand: it holds no unit, and the operand keeps its
+        /// own.
+        borrowed: bool = false,
         next: CFStmtId,
     },
     assign_tag: struct {
@@ -1747,6 +1756,9 @@ pub const CFStmt = union(enum) {
         variant_index: u32,
         discriminant: u32,
         payload: ?LocalId,
+        /// Set by ARC when the tag is a borrow of its refcounted payload: it
+        /// holds no unit, and the payload keeps its own.
+        borrowed: bool = false,
         next: CFStmtId,
     },
     store_struct: struct {
@@ -1767,6 +1779,10 @@ pub const CFStmt = union(enum) {
         target: LocalId,
         value: LocalId,
         mode: SetLocalWriteMode,
+        /// Set by ARC on an `initialize_join_param` write into a borrowed
+        /// join parameter: the parameter borrows the value and the write
+        /// transfers no unit.
+        borrowed: bool = false,
         next: CFStmtId,
     },
     debug: struct {
