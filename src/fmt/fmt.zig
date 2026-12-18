@@ -7341,6 +7341,24 @@ test "issue 11160: pipe method receivers preserve expression grouping" {
     }
 }
 
+test "issue 13774: pipe target qualified name with a comment between segments formats stably" {
+    // https://github.com/roc-lang/roc/issues/13774
+    // Inside parentheses a qualified name may have a comment between its
+    // segments. As a pipe target, the formatted output must still reparse to
+    // the same tree and be stable: the qualifier must stay part of the target
+    // name, not become a parse error or an access on the whole pipe.
+    const inputs = [_][]const u8{
+        "x = v |> (T\n# c\n.A)\n",
+        "x = v |> (T\n# c\n.A())\n",
+        "x = v |> (T.A # c\n.B())\n",
+        "x = v |> (T # c\n.a)\n",
+    };
+    for (inputs) |input| {
+        const result = try moduleFmtsStablePreservingAst(std.testing.allocator, input, false);
+        std.testing.allocator.free(result);
+    }
+}
+
 test "issue 11208: named underscore pipe target keeps its grouping parens" {
     // https://github.com/roc-lang/roc/issues/11208
     // A named underscore is not a valid bare pipe target, so the parens around
