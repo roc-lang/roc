@@ -1627,9 +1627,13 @@ pub const LowLevel = enum(u16) {
         /// Every operation whose first argument is not a list is here too.
         none,
         /// The list is the only reference to the items in its window. The
-        /// operation moves or writes items at indices below the length and
-        /// touches nothing else, so a unique seamless slice and a list with
-        /// no allocation satisfy it.
+        /// operation moves or overwrites individual slots at caller-valid
+        /// indices without reading or changing the list's length, capacity,
+        /// or slice tag (and without retyping slots), so a unique seamless
+        /// slice and a list with no allocation satisfy it. A caller that
+        /// created spare capacity itself (such as `sort_direct`'s scratch
+        /// list `swap = List.with_capacity(len)`) may also address slots in
+        /// that spare capacity while its length stays zero.
         window,
         /// The list alone owns an allocation that is not a seamless slice and
         /// has room past its length. Only a measurement of that room

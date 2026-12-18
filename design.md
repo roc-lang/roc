@@ -31996,9 +31996,13 @@ The query asks more than the flag states: it answers zero for a unique
 seamless slice and for a list with no allocation, where the copy answers
 one. Every operation names what it assumes about the ownership of the list
 it works on (`LowLevel.listOwnershipAssumption`, a switch over every
-operation): nothing beyond its own checks; the window (the list is the only
-reference to the items below its length, which a unique seamless slice and a
-list with no allocation satisfy); spare capacity, which only a measurement of
+operation): nothing beyond its own checks; the window (the operation touches
+only addressed slots without reading or changing the list's length, capacity,
+or slice tag, and the list is the only reference to the items below its
+length, which a unique seamless slice and a list with no allocation satisfy;
+a caller that allocated spare capacity itself, such as `sort`'s scratch list
+`swap`, may also address slots in that spare capacity); spare capacity, which
+only a measurement of
 it establishes; an allocation whose slots can take another item type
 (`list_map_cast_unsafe`, `list_map_extract_unsafe`), which only
 `list_map_can_reuse` establishes; or a whole allocation that is not a seamless
@@ -32229,11 +32233,13 @@ The sort consumes its list. It transfers the list's ownership unit with
 `list_map_prepare_reuse` and asks `list_owned_unique` whether the buffer is
 uniquely owned and not a slice; a shared or sliced list is copied once, and
 from then on the sort rearranges a unique buffer in place. A proven answer
-also takes a unique seamless slice in place, which is correct because the
-sort only moves items between slots below the length. Lists shorter than
+also takes a unique seamless slice in place, which is correct because `items`
+only moves items between slots below its length, without changing its length,
+capacity, or slice tag. Lists shorter than
 32 items are insertion sorted with no scratch at all. Longer lists allocate one
-scratch list with capacity for every item, which stays at length zero for the
-whole sort, so releasing it never releases an item. Items wider than 96 bytes
+scratch list (`swap`) with capacity for every item, which stays at length zero
+for the whole sort and is written in its spare capacity, so releasing it never
+releases an item. Items wider than 96 bytes
 are sorted through a list of their indices and permuted once at the end; the
 `match` on `list_item_size_at_most` that picks this path is a layout-resolved
 match, so only the chosen path's functions are demanded for each item type.

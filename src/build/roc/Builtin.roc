@@ -28632,14 +28632,18 @@ list_map_extract_unsafe : List(output), U64, List(input) -> input
 list_map_write_unsafe : List(output), U64, output -> List(output)
 
 # Implemented by the compiler: the same move as list_map_extract_unsafe
-# for a list whose item type does not change. Moves the item at the index out
-# of a uniquely owned list's buffer, doing no refcount work; the slot keeps
-# stale bytes until list_move_in_unsafe refills it. No bounds checks.
+# for a list whose item type does not change. Moves the item at a caller-valid
+# index (below the length, or within spare capacity the caller allocated such
+# as `sort`'s scratch list `swap`) out of a uniquely owned list's buffer,
+# touching only that slot and doing no refcount work; the slot keeps stale
+# bytes until list_move_in_unsafe refills it. No bounds checks.
 list_move_out_unsafe : List(item), U64 -> item
 
 # Implemented by the compiler: the same operation as list_map_write_unsafe
-# for a list whose item type does not change. Stores an owned item into the
-# slot at the index, doing no refcount work. No bounds checks.
+# for a list whose item type does not change. Stores an owned item into a
+# caller-valid slot (below the length, or within spare capacity the caller
+# allocated such as `sort`'s scratch list `swap`), touching only that slot and
+# doing no refcount work. No bounds checks.
 list_move_in_unsafe : List(item), U64, item -> List(item)
 
 # Implemented by the compiler. Sets a uniquely owned, non-slice list's length to
