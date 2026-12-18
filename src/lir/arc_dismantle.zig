@@ -1579,16 +1579,23 @@ const JoinParamBodies = struct {
         next: OptionalU32,
     };
 
-    heads: std.AutoHashMapUnmanaged(LIR.LocalId, u32) = .empty,
+    heads: collections.DenseMap(LIR.LocalId, u32),
     nodes: std.ArrayList(Node) = .empty,
 
+    fn init(gpa: Allocator) JoinParamBodies {
+        return .{
+            .heads = .init(gpa),
+            .nodes = .empty,
+        };
+    }
+
     fn deinit(self: *JoinParamBodies, gpa: Allocator) void {
-        self.heads.deinit(gpa);
+        self.heads.deinit();
         self.nodes.deinit(gpa);
     }
 
     fn record(self: *JoinParamBodies, gpa: Allocator, param: LIR.LocalId, body: LIR.CFStmtId) Error!void {
-        const slot = try self.heads.getOrPut(gpa, param);
+        const slot = try self.heads.getOrPut(param);
         if (slot.found_existing and self.nodes.items[slot.value_ptr.*].body == body) return;
         const node_index: u32 = @intCast(self.nodes.items.len);
         const prev: OptionalU32 = if (slot.found_existing) .some(slot.value_ptr.*) else .none;
@@ -4084,7 +4091,7 @@ pub fn compute(
         for (proc_join_param_bodies) |*map| map.deinit(gpa);
         gpa.free(proc_join_param_bodies);
     }
-    @memset(proc_join_param_bodies, .{});
+    for (proc_join_param_bodies) |*map| map.* = .init(gpa);
     const joins_ready = try gpa.alloc(bool, store.procSpecCount());
     defer gpa.free(joins_ready);
     @memset(joins_ready, false);

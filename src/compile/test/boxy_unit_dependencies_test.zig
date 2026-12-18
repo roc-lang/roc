@@ -234,7 +234,7 @@ test "a unit's object records the entry wrapper owning a lambda written in a sto
         1,
         roc_target.RocTarget.detectNative(),
         &builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compatibilityId(),
         null,
         CoreCtx.os(allocator, allocator, io),
         .boxy,
