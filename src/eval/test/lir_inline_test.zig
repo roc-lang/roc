@@ -15445,7 +15445,15 @@ test "sealed result rows: an annotated result row is a static worker and widenin
         try std.testing.expect(conversions.len >= 2);
         for (conversions) |proc| {
             const spec = result.store.getProcSpec(proc);
-            try std.testing.expectEqual(@as(usize, 1), result.store.getLocalSpan(spec.args).len);
+            // The converted value is the only parameter a conversion worker
+            // has, and a worker whose body never reads that value loses it to
+            // unread-parameter pruning (design.md "Unread Procedure-Parameter
+            // Pruning"). No worker takes a type table.
+            const args = result.store.getLocalSpan(spec.args);
+            try std.testing.expect(args.len <= 1);
+            for (0..args.len) |i| {
+                try std.testing.expect(result.store.getLocal(GuardedList.at(args, i)).layout_idx != LayoutIdx.opaque_ptr);
+            }
             try std.testing.expectEqual(LIR.EmissionUnit.module(0), spec.emission_unit);
         }
     }
