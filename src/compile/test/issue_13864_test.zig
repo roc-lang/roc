@@ -4,11 +4,10 @@
 //!
 //! The controlled executor below holds `slow`'s body unfinished for as long as
 //! any other task can run. `body1` is dispatched after `slow`, finishes, and
-//! requests `body2`, which depends on nothing `slow` does. Expected: `body2`
-//! (and every other job that does not wait on `slow`) is submitted while
-//! `slow` is still held. Observed: discovery waits for `body1`'s in-order
-//! acceptance, which waits for `slow`, so those jobs are submitted only after
-//! the executor is forced to release `slow` with nothing else to run.
+//! requests `body2`, which depends on nothing `slow` does. `body2` (and every
+//! other job that does not wait on `slow`) must be submitted while `slow` is
+//! still held, rather than only once the executor has nothing else to run and
+//! must release `slow` so `body1` can be accepted in order.
 const std = @import("std");
 const lir = @import("lir");
 const harness = @import("lower_to_lir_harness.zig");
