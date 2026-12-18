@@ -5,7 +5,6 @@
 
 const std = @import("std");
 const base = @import("base");
-const collections = @import("collections");
 const check = @import("check");
 const lir = @import("lir");
 const backend = @import("backend");
@@ -392,57 +391,46 @@ fn recordInterfaces(interfaces: *ExportInterfaces, entry: object_cache.Entry) Al
 
 /// The export records of `lowered`'s exported procedures, and of the
 /// templates it names without emitting their workers
-/// (`LirProgram.BoxyScopeTemplate`), recorded in `interfaces`. The caller
-/// owns the result.
+/// (`LirProgram.BoxyScopeTemplate`), recorded in `interfaces`
+/// (`ExportInterfaces.putUnit`). The caller owns the result.
 pub fn exportRecords(gpa: Allocator, lowered: *const lir.CheckedPipeline.LoweredProgram, interfaces: *ExportInterfaces) Allocator.Error![]object_cache.ExportRecord {
-    const procs = &lowered.lir_result.store;
-    const proc_count = lowered.lir_result.exported_procs.items.len;
-    const scopes = lowered.lir_result.boxy_scope_templates.items;
+    const result = &lowered.lir_result;
+    try interfaces.putUnit(result);
+    const proc_count = result.exported_procs.items.len;
+    const scopes = result.boxy_scope_templates.items;
     const records = try gpa.alloc(object_cache.ExportRecord, proc_count + scopes.len);
     errdefer gpa.free(records);
-    for (scopes, records[proc_count..]) |scope, *record| {
-        const template: collections.OptionalU32 = .some(scope.template);
-        try interfaces.put(scope.identity, .{ .template = template, .procedure = false });
-        record.* = .{
-            .identity = scope.identity.bytes,
-            .rc_borrowed_params = 0,
-            .rc_ret_lenders = 0,
-            .rc_read_only_params = 0,
-            .rc_ret_unique_fields = 0,
-            .rc_ret_borrowed = false,
-            .rc_ret_unique = false,
-            .may_leave_pending = false,
-            .tail_carry = false,
-            .rc_ret_conditions = &.{},
-            .template = template,
-            .procedure = false,
-        };
+    for (result.exported_procs.items, records[0..proc_count]) |proc, *record| {
+        record.* = exportRecord(interfaces, result.store.getProcSpecImmediate(proc).identity);
     }
-    for (lowered.lir_result.exported_procs.items, records[0..proc_count]) |proc, *record| {
-        const identity = procs.getProcSpecImmediate(proc).identity;
-        const boxy_export = lowered.lir_result.boxy_exports.get(identity) orelse
-            base.invariant("an exported procedure has no export record of its unit", .{});
-        const interface = try interfaces.putProc(procs, proc, lowered.lir_result.boxy_table_needs.get(identity) orelse &.{}, boxy_export);
-        record.* = .{
-            .identity = procs.getProcSpecImmediate(proc).identity.bytes,
-            .rc_borrowed_params = interface.rc_borrowed_params,
-            .rc_ret_lenders = interface.rc_ret_lenders,
-            .rc_read_only_params = interface.rc_read_only_params,
-            .rc_ret_unique_fields = interface.rc_ret_unique_fields,
-            .rc_ret_borrowed = interface.rc_ret_borrowed,
-            .rc_ret_unique = interface.rc_ret_unique,
-            .may_leave_pending = interface.may_leave_pending,
-            .tail_carry = interface.tail_carry,
-            .rc_ret_conditions = interface.rc_ret_conditions,
-            .rc_outcomes = interface.rc_outcomes,
-            .nonescaping_fn_params = interface.nonescaping_fn_params,
-            .capture_reuse_fn_params = interface.capture_reuse_fn_params,
-            .table_needs = interface.table_needs,
-            .template = interface.template,
-            .visible = interface.visible,
-        };
-    }
+    for (scopes, records[proc_count..]) |scope, *record| record.* = exportRecord(interfaces, scope.identity);
     return records;
+}
+
+/// The export record of the interface `interfaces` holds for `identity`,
+/// whose arena owns its slices.
+fn exportRecord(interfaces: *ExportInterfaces, identity: lir.LIR.ProcIdentity) object_cache.ExportRecord {
+    const interface = interfaces.get(identity) orelse
+        base.invariant("a unit's export record has no interface recorded for it", .{});
+    return .{
+        .identity = identity.bytes,
+        .rc_borrowed_params = interface.rc_borrowed_params,
+        .rc_ret_lenders = interface.rc_ret_lenders,
+        .rc_read_only_params = interface.rc_read_only_params,
+        .rc_ret_unique_fields = interface.rc_ret_unique_fields,
+        .rc_ret_borrowed = interface.rc_ret_borrowed,
+        .rc_ret_unique = interface.rc_ret_unique,
+        .may_leave_pending = interface.may_leave_pending,
+        .tail_carry = interface.tail_carry,
+        .rc_ret_conditions = interface.rc_ret_conditions,
+        .rc_outcomes = interface.rc_outcomes,
+        .nonescaping_fn_params = interface.nonescaping_fn_params,
+        .capture_reuse_fn_params = interface.capture_reuse_fn_params,
+        .table_needs = interface.table_needs,
+        .template = interface.template,
+        .visible = interface.visible,
+        .procedure = interface.procedure,
+    };
 }
 
 /// File `entry` in the per-module Boxy object cache under `key`.

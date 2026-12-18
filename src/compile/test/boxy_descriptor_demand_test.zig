@@ -275,10 +275,7 @@ test "a module unit fills an imported generic worker's tables with its own descr
         defer producer.lir_result.deinit();
         defer producer.runtime_schemas.deinit();
         defer static_data_exports.deinitStaticData(allocator, producer.static_data);
-        for (producer.lir_result.exported_procs.items) |proc| {
-            const identity = producer.lir_result.store.getProcSpec(proc).identity;
-            _ = try interfaces.putProc(&producer.lir_result.store, proc, producer.lir_result.boxy_table_needs.get(identity) orelse &.{}, producer.lir_result.boxy_exports.get(identity).?);
-        }
+        try interfaces.putUnit(&producer.lir_result);
     }
 
     // A consumer's `Token` descriptor holds its `to_inspect` override only

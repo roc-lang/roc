@@ -313,6 +313,22 @@ pub const ExportInterfaces = struct {
         return interface;
     }
 
+    /// Record the interface of every record a module unit's lowering `result`
+    /// gives its object: each exported procedure's (`putProc`), with its
+    /// needs list and export record, and each template the unit names
+    /// without emitting its worker (`LirProgram.BoxyScopeTemplate`).
+    pub fn putUnit(self: *ExportInterfaces, result: *const LirProgram.Result) Allocator.Error!void {
+        for (result.exported_procs.items) |proc| {
+            const identity = result.store.getProcSpec(proc).identity;
+            const boxy_export = result.boxy_exports.get(identity) orelse
+                invariant("an exported procedure has no export record of its unit");
+            _ = try self.putProc(&result.store, proc, result.boxy_table_needs.get(identity) orelse &.{}, boxy_export);
+        }
+        for (result.boxy_scope_templates.items) |scope| {
+            try self.put(scope.identity, .{ .template = .some(scope.template), .procedure = false });
+        }
+    }
+
     pub fn get(self: *ExportInterfaces, identity: LIR.ProcIdentity) ?ExportInterface {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
