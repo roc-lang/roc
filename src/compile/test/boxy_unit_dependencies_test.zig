@@ -7,7 +7,7 @@
 //! not emit (`LirProgram.BoxyScopeTemplate`).
 const std = @import("std");
 const base = @import("base");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const check = @import("check");
 const eval = @import("eval");
 const lir = @import("lir");
@@ -112,7 +112,7 @@ test "an app's unit depends on the unit of a platform requirement type's module 
         1,
         roc_target.RocTarget.detectNative(),
         &builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         CoreCtx.os(allocator, allocator, io),
         .boxy,
