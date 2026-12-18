@@ -9,6 +9,12 @@
 const std = @import("std");
 const abi = @import("abi");
 
+/// A helper traps when `roc_crashed` returns. On targets where that trap is an
+/// illegal instruction, Zig's crash handler would catch it and print a stack
+/// trace of absolute paths, which the CLI runner rejects in any output. Without
+/// the handler the trap just ends the process.
+pub const std_options: std.Options = .{ .enable_segfault_handler = false };
+
 const max_size: usize = std.math.maxInt(isize);
 
 /// `RocList(T)` keeps an element count and a refcount before its elements.
