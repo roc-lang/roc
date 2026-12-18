@@ -16748,6 +16748,40 @@ test "uniqueness: the owned flag stays check-free when a callee only uses window
     try testing.expectEqual(@as(u64, 1), f.uniqueArgsFor(flag));
 }
 
+test "uniqueness: the owned flag of a fresh list stays check-free when an alias only moves or slices its window" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const list = try f.local(f.list_i64);
+    const flag = try f.local(.u64);
+    const view = try f.local(f.list_i64);
+    const idx = try f.local(.u64);
+    const moved = try f.local(.i64);
+    const written = try f.local(f.list_i64);
+    const cut = try f.local(f.list_i64);
+    const result = try f.local(.i64);
+
+    // Mirrors List.keep_if's in-place arm: list_move_out_unsafe +
+    // list_map_write_unsafe + list_sublist assume at most `window`, so the
+    // proven flag stays check-free (`unique_args == 1`).
+    const ret = try f.ret(result);
+    const result_assign = try f.assignI64(result, 1, ret);
+    const cut_assign = try f.store.addLowLevelStmt(cut, .list_sublist, &.{ written, idx, idx }, result_assign, .test_fixture);
+    const write_assign = try f.store.addLowLevelStmt(written, .list_map_write_unsafe, &.{ view, idx, moved }, cut_assign, .test_fixture);
+    const move_assign = try f.store.addLowLevelStmt(moved, .list_move_out_unsafe, &.{ view, idx }, write_assign, .test_fixture);
+    const idx_assign = try f.store.addCFStmt(.{ .assign_literal = .{
+        .target = idx,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = move_assign,
+    } }, .test_fixture);
+    const view_assign = try f.assignRefLocal(view, list, idx_assign);
+    const measure = try f.store.addLowLevelStmt(flag, .list_owned_unique, &.{list}, view_assign, .test_fixture);
+    const body = try f.assignList(list, &.{}, measure);
+    _ = try f.addProc(&.{}, body, .i64);
+
+    try f.run();
+    try testing.expectEqual(@as(u64, 1), f.uniqueArgsFor(flag));
+}
+
 test "uniqueness: the owned flag read through a borrowed alias of a fresh list is check-free" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();

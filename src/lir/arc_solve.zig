@@ -5535,6 +5535,21 @@ pub const Uniqueness = struct {
         self.consumed.deinit(allocator);
     }
 
+    /// Resolves the condition mask under which a runtime uniqueness check
+    /// reading `start` is born unique and undestroyed, following `read_source`
+    /// through any read-only view chain (matching `Solution.isUniqueThroughViewsUnder`).
+    fn checkCondition(self: *const Uniqueness, start: u32) ?arc_sig.ParamMask {
+        var cursor = start;
+        var steps: usize = 0;
+        while (true) {
+            if (self.destroyed.isSet(cursor)) return null;
+            if (self.born_unique.isSet(cursor)) return self.conds[cursor];
+            cursor = self.read_source[cursor].get() orelse return null;
+            steps += 1;
+            if (steps > self.read_source.len) solveInvariant("ARC uniqueness read-source chain contained a cycle");
+        }
+    }
+
     /// A copy owning no storage of this verdict.
     fn clone(self: *const Uniqueness, allocator: Allocator) Allocator.Error!Uniqueness {
         return .{
@@ -6832,8 +6847,7 @@ const UniquenessComponentTask = struct {
                 for (0..@min(GuardedList.borrowLen(args), 64)) |position| {
                     if ((effect.may_runtime_uniqueness_check_args & (@as(u64, 1) << @as(u6, @intCast(position)))) == 0) continue;
                     const dense = self.domain.indexOf(GuardedList.at(args, position)) orelse continue;
-                    if (!uniqueness.born_unique.isSet(dense) or uniqueness.destroyed.isSet(dense)) continue;
-                    seeds |= uniqueness.conds[dense];
+                    seeds |= uniqueness.checkCondition(dense) orelse continue;
                 }
             } else if (node.* == .assign_call) {
                 // A value carried from a parameter into a callee position the
@@ -7282,8 +7296,7 @@ fn settleUniquenessOracle(
                         if ((check_mask & (@as(u64, 1) << @as(u6, @intCast(position)))) == 0) continue;
                         const raw = @backingInt(GuardedList.at(args, position));
                         if (raw >= rc_local.len or !rc_local[raw]) continue;
-                        if (!uniqueness.born_unique.isSet(raw) or uniqueness.destroyed.isSet(raw)) continue;
-                        seed_scratch[proc_index] |= uniqueness.conds[raw];
+                        seed_scratch[proc_index] |= uniqueness.checkCondition(raw) orelse continue;
                     }
                 } else if (node.* == .assign_call) {
                     const assign = node.assign_call;

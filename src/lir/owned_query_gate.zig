@@ -16,7 +16,7 @@
 //! equivalence relation over locals that may hold the same value or share an
 //! allocation, and rejects the proven answer when the queried list's class
 //! reaches an operation with a `whole_allocation` ownership assumption
-//! (`LowLevel.listOwnershipAssumption`) — either directly in the procedure,
+//! (`LowLevel.listOwnershipAssumption`)—either directly in the procedure,
 //! or through a direct `assign_call` into a callee parameter summarized by
 //! `CalleeSummary`.
 //!
@@ -57,6 +57,7 @@
 //! runtime check then decides, which is always correct.
 
 const std = @import("std");
+const invariant = @import("base").invariant;
 const collections = @import("collections");
 const core = @import("lir_core");
 const body_clone = @import("body_clone.zig");
@@ -125,10 +126,14 @@ pub const CalleeSummary = struct {
 
     pub fn paramReachesWholeAlloc(self: *const CalleeSummary, proc_id: LirProcSpecId, param_idx: usize) bool {
         const idx = @backingInt(proc_id);
-        if (idx + 1 >= self.param_offsets.len) return false;
+        if (idx + 1 >= self.param_offsets.len) {
+            invariant("owned_query_gate callee proc {d} out of bounds for CalleeSummary (len {d})", .{ idx, self.param_offsets.len });
+        }
         const start = self.param_offsets[idx];
         const end = self.param_offsets[idx + 1];
-        if (param_idx >= end - start) return false;
+        if (param_idx >= end - start) {
+            invariant("owned_query_gate call arg {d} exceeds callee proc {d} param count {d}", .{ param_idx, idx, end - start });
+        }
         return self.param_reaches_whole.isSet(start + param_idx);
     }
 
@@ -226,9 +231,10 @@ pub const CalleeSummary = struct {
                     switch (stmt) {
                         .assign_call => |assign| {
                             const callee = @backingInt(assign.proc);
-                            if (callee < self.order.len) {
-                                try self.calls.append(self.scratch, callee);
+                            if (callee >= self.order.len) {
+                                invariant("owned_query_gate assign_call targets proc {d} outside LirStore (count {d})", .{ callee, self.order.len });
                             }
+                            try self.calls.append(self.scratch, callee);
                         },
                         .assign_low_level => |assign| {
                             const arg_count = GuardedList.borrowLen(self.store.getLocalSpan(assign.args));

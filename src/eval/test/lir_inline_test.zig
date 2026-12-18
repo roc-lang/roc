@@ -17948,3 +17948,46 @@ test "LLVM unwind tables cover every generated function without changing its ins
         try std.testing.expectEqualSlices(u8, without_tables.code, with_tables.code);
     }
 }
+
+test "List.keep_if over a unique seamless slice keeps its list_owned_unique query check-free" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\main : U64 -> List(Str)
+        \\main = |n| {
+        \\    var $strs = List.with_capacity(n + 4)
+        \\    for i in (0.U64).until(n + 4) {
+        \\        word = if i % 2 == 0 "drop" else "keep"
+        \\        $strs = $strs.append("${word} heap string ${i.to_str()} padded out to stay on the heap")
+        \\    }
+        \\    swapped = $strs.drop_first(1).swap(0, 0) ?? []
+        \\    swapped.keep_if(|s| s.starts_with("keep"))
+        \\}
+    ;
+
+    var lowered = try lowerModuleWithOptions(allocator, source, .wrappers, .{
+        .tag_reachability = true,
+        .prove_ranges = true,
+    });
+    defer lowered.deinit(allocator);
+
+    const store = &lowered.lowered.lir_result.store;
+    var checked: usize = 0;
+    var check_free: usize = 0;
+    for (0..store.procSpecCount()) |index| {
+        const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+        const body = store.getProcSpecImmediate(proc_id).body.get() orelse continue;
+        var stmts = try lir.BodyClone.ReachableStmts.init(store, body);
+        defer stmts.deinit();
+        while (try stmts.next()) |stmt_id| {
+            const stmt = store.getCFStmtImmediate(stmt_id);
+            if (stmt.* != .assign_low_level or stmt.assign_low_level.op != .list_owned_unique) continue;
+            if (store.stmtRowOrDefault(stmt.assign_low_level.extra).unique_args == 0) {
+                checked += 1;
+            } else {
+                check_free += 1;
+            }
+        }
+    }
+    try std.testing.expect(check_free >= 1);
+    try std.testing.expectEqual(@as(usize, 0), checked);
+}

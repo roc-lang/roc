@@ -1473,6 +1473,10 @@ const Pass = struct {
                     if (attempted.contains(param)) continue;
                     try attempted.put(param, {});
                     if (try self.promoteParam(scan, edge_index, proc_args, proc_id, &metadata_classified, info.stmt, param, &max_join_id, new_locals)) {
+                        if (self.proc_gate) |*gate| {
+                            gate.deinit(allocator);
+                            self.proc_gate = null;
+                        }
                         promoting = true;
                         break :outer;
                     }
@@ -6488,10 +6492,12 @@ const UpdateSite = struct {
     head: CFStmtId,
     query: CFStmtId,
 
+    const CutKind = enum { none, set_len, sublist };
+
     /// `escape` stores the prepared list in a struct before the query.
-    /// `cut` cuts the in-place arm's result with `list_set_len_unsafe`
-    /// before it merges.
-    fn build(f: *PromoteTest, list: LocalId, merged: LocalId, merge: LIR.JoinPointId, escape: bool, cut: bool) Allocator.Error!UpdateSite {
+    /// `cut` cuts the in-place arm's result with `list_set_len_unsafe` or
+    /// `list_sublist` before it merges.
+    fn build(f: *PromoteTest, list: LocalId, merged: LocalId, merge: LIR.JoinPointId, escape: bool, cut: CutKind) Allocator.Error!UpdateSite {
         const store = &f.store;
         const p = try store.addLocal(.{ .layout_idx = f.list });
         const v = try store.addLocal(.{ .layout_idx = f.list });
@@ -6502,12 +6508,13 @@ const UpdateSite = struct {
         const s = try store.addLocal(.{ .layout_idx = f.list });
 
         const write_jump = try store.addCFStmt(.{ .jump = .{ .target = merge } }, .test_fixture);
-        const in_place_result = if (cut) try store.addLocal(.{ .layout_idx = f.list }) else w;
+        const in_place_result = if (cut != .none) try store.addLocal(.{ .layout_idx = f.list }) else w;
         const write_merge = try store.addCFStmt(.{ .set_local = .{ .target = merged, .value = in_place_result, .mode = .initialize_join_param, .next = write_jump } }, .test_fixture);
-        const after_write = if (cut)
-            try store.addLowLevelStmt(in_place_result, .list_set_len_unsafe, &.{ w, index }, write_merge, .test_fixture)
-        else
-            write_merge;
+        const after_write = switch (cut) {
+            .none => write_merge,
+            .set_len => try store.addLowLevelStmt(in_place_result, .list_set_len_unsafe, &.{ w, index }, write_merge, .test_fixture),
+            .sublist => try store.addLowLevelStmt(in_place_result, .list_sublist, &.{ w, index, index }, write_merge, .test_fixture),
+        };
         const write = try store.addLowLevelStmt(w, .list_map_write_unsafe, &.{ p, index, item }, after_write, .test_fixture);
         const move_out = try store.addLowLevelStmt(item, .list_move_out_unsafe, &.{ p, index }, write, .test_fixture);
 
@@ -6552,7 +6559,7 @@ const UpdateLoop = struct {
     body: CFStmtId,
     site: UpdateSite,
 
-    fn build(f: *PromoteTest, escape: bool, cut: bool) Allocator.Error!UpdateLoop {
+    fn build(f: *PromoteTest, escape: bool, cut: UpdateSite.CutKind) Allocator.Error!UpdateLoop {
         const store = &f.store;
         const out = try store.addLocal(.{ .layout_idx = f.list });
         const init_list = try store.addLocal(.{ .layout_idx = f.list });
@@ -6595,7 +6602,7 @@ test "promote answers an ownership query on a carried list in the unique-only co
     var f = try PromoteTest.init(testing.allocator);
     defer f.deinit();
     const store = &f.store;
-    const built = try UpdateLoop.build(&f, false, false);
+    const built = try UpdateLoop.build(&f, false, .none);
 
     try run(store, &f.layouts);
 
@@ -6643,7 +6650,7 @@ test "promote leaves an ownership query alone when the answer could reach a leng
     // seamless slice does not support. A flag of one holds for a unique
     // seamless slice, so it must not stand in for the query anywhere: every
     // version of the body that holds the in-place arm still asks first.
-    const built = try UpdateLoop.build(&f, false, true);
+    const built = try UpdateLoop.build(&f, false, .set_len);
 
     try run(store, &f.layouts);
 
@@ -6748,6 +6755,26 @@ test "promote leaves an ownership query alone when a callee runs list_set_len_un
     try testing.expectEqual(writes, try countDispatchedQueries(store, loop));
 }
 
+test "promote answers an ownership query when the in-place arm cuts with list_sublist" {
+    var f = try PromoteTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+
+    // Like List.keep_if: the in-place arm uses .window moves and slices its
+    // tail with `list_sublist`, which assumes only `.none`. The query in the
+    // unique-only copy is answered by the carried flag.
+    const built = try UpdateLoop.build(&f, false, .sublist);
+
+    try run(store, &f.layouts);
+
+    const head = store.getCFStmtImmediate(built.loop).join;
+    const dispatch = store.getCFStmtImmediate(head.body).switch_stmt;
+    const copy = store.getCFStmtImmediate(GuardedList.at(store.getCFSwitchBranches(dispatch.branches), 0).body).join;
+    try testing.expectEqual(@as(u32, 0), try countDispatchedQueries(store, copy.body));
+    try testing.expectEqual(@as(u32, 1), try countLowLevel(store, copy.body, .list_map_write_unsafe));
+    try testing.expectEqual(@as(u32, 1), try countLowLevel(store, copy.body, .list_sublist));
+}
+
 /// The `list_owned_unique` statements under `root` whose next statement
 /// switches on their answer: the queries an update asks, as opposed to the
 /// flag measurements promotion adds.
@@ -6772,7 +6799,7 @@ test "promote ends the chain at a transfer whose result escapes" {
     // The prepared list is also stored in a struct before the query, so the
     // struct may hold it when the query runs. The transfer is then an
     // unmodeled use of the loop's list and nothing past it is promoted.
-    const built = try UpdateLoop.build(&f, true, false);
+    const built = try UpdateLoop.build(&f, true, .none);
 
     try run(store, &f.layouts);
 
@@ -6811,7 +6838,7 @@ test "promote keeps an ownership query on a list measured inside the copy" {
 
     const back_jump = try store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
     const back_set = try store.addCFStmt(.{ .set_local = .{ .target = out, .value = m, .mode = .initialize_join_param, .next = back_jump } }, .test_fixture);
-    const site = try UpdateSite.build(&f, n, m, merge_id, false, false);
+    const site = try UpdateSite.build(&f, n, m, merge_id, false, .none);
     const merge = try store.addCFStmt(.{ .join = .{
         .id = merge_id,
         .params = try store.addLocalSpan(&.{m}),
@@ -6892,7 +6919,7 @@ test "promote merges metadata into a join parameter that one edge assigns direct
 
     const back_jump = try store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
     const back_set = try store.addCFStmt(.{ .set_local = .{ .target = out, .value = m, .mode = .initialize_join_param, .next = back_jump } }, .test_fixture);
-    const site = try UpdateSite.build(&f, a, m, merge_id, false, false);
+    const site = try UpdateSite.build(&f, a, m, merge_id, false, .none);
     const alias_a = try store.addCFStmt(.{ .assign_ref = .{ .target = a, .op = .local(out), .next = site.head } }, .test_fixture);
     const skip_jump = try store.addCFStmt(.{ .jump = .{ .target = merge_id } }, .test_fixture);
     const skip = try store.addCFStmt(.{ .assign_ref = .{ .target = m, .op = .local(out), .next = skip_jump } }, .test_fixture);
