@@ -5620,9 +5620,13 @@ pub const Interpreter = struct {
                 break :blk val;
             },
             .list_owned_unique => blk: {
-                const rl = self.listValue(list_elems, args[0]);
                 const val = try self.alloc(ll.ret_layout);
-                val.write(u64, builtins.list.listOwnedUnique(rl, &self.roc_ops));
+                if ((ll.unique_args & 1) != 0) {
+                    val.write(u64, 1);
+                } else {
+                    const rl = self.listValue(list_elems, args[0]);
+                    val.write(u64, builtins.list.listOwnedUnique(rl, &self.roc_ops));
+                }
                 break :blk val;
             },
             .list_get_unsafe => blk: {
