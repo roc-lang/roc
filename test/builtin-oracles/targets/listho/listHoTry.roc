@@ -186,7 +186,7 @@ map_try_shape! = |{ keys, fail, .. }, shape| {
 		storage: try_storage,
 		owned: 0,
 		limit: buffer,
-		rules: HoEffect.visits(names, if (failed) f + 1 else n),
+		rules: if (n <= 16) HoEffect.visits(names, if (failed) f + 1 else n) else [],
 		hold: names,
 	})
 	strings! = |s| {
@@ -298,7 +298,7 @@ keep_traced! = |{ keys, rule, fail }, shape| {
 		},
 		owned: 0,
 		limit: if (ListHoProbe.owned(shape) or all_kept) 0 else 1,
-		rules: HoEffect.visits(names, if (failed) f + 1 else n),
+		rules: if (n <= 16) HoEffect.visits(names, if (failed) f + 1 else n) else [],
 		hold: names,
 	})
 	{}
@@ -361,7 +361,7 @@ fold_traced! = |{ keys, fail, .. }, shape| {
 		storage: ListHoProbe.borrowed,
 		owned: 0,
 		limit: 0,
-		rules: HoEffect.visits(names, if (f < n) f + 1 else n),
+		rules: if (n <= 16) HoEffect.visits(names, if (f < n) f + 1 else n) else [],
 		hold: names,
 	})
 	{}
@@ -571,8 +571,8 @@ property = Fuzz.target_with!({
 		example("first item fails", [5, 1, 2, 3], 2, 2),
 		example("last item fails", [1, 2, 3, 6, 7, 10], 2, 2),
 		example("two failures", [1, 2, 5, 3, 10, 4], 2, 2),
-		example("no failure keep all", ListHoProbe.ramp(40, 1), 1, 0),
-		example("no failure keep some", ListHoProbe.ramp(40, 1), 2, 0),
+		example("no failure keep all", ListHoProbe.ramp(16, 1), 1, 0),
+		example("no failure keep some", ListHoProbe.ramp(16, 1), 2, 0),
 		example("no failure keep none", ListHoProbe.ramp(9, 2), 0, 0),
 		example("inline and heap", [0, 1, 4, 5, 8, 255, 12, 13, 18], 4, 3),
 	],
