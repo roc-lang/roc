@@ -961,11 +961,17 @@ const Discovery = struct {
                     }
                 } else consistent_payloads = false;
             }
-            if (builds.items.len == 0 or builds.items.len != jump_count) {
+            if (builds.items.len == 0) {
                 builds.deinit(allocator);
                 union_locals.deinit(allocator);
                 continue;
             }
+            // A jump into the union join that no literal constructor's edge
+            // ends in carries a union this procedure does not build at that
+            // point, such as a constant read from static data or a call's
+            // result. Its value reaches the join as lowered, so the join stays
+            // for it and the fusion of the literal edges is partial.
+            const opaque_edge = builds.items.len != jump_count;
             // A producer edge's statements may also be reached from elsewhere:
             // lowering shares a jump between a constructor's continuation and the
             // body of a join it declared for the same result. Redirecting the
@@ -1001,7 +1007,7 @@ const Discovery = struct {
                 union_locals.deinit(allocator);
                 continue;
             };
-            const complete = known_edges_cover and !shared_edge;
+            const complete = known_edges_cover and !shared_edge and !opaque_edge;
             const shared_wrappers = wrappers.items.len != 0 and
                 try hasExternalWrapperEntry(store, try self.graph.get(), join_stmt, join.body, wrappers.items, stats, allocator);
             keep_wrappers = true;
