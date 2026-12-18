@@ -20,7 +20,7 @@ permissions: {}
 jobs:
   # Nightly-only Linux checks. Everything that PR CI already runs (the
   # `zig build minici` phases, the static-checks job, and the checks promoted
-  # to PRs: `-Dno-bin -Dfuzz -Dtracy`, linking the cheap fuzz executables,
+  # to PRs: the `-Dno-bin -Dtracy` check, linking the cheap fuzz executables,
   # run-test-repl-wasm, run-test-echo-wasm)
   # is deliberately NOT repeated here; this job keeps only work PR CI does not
   # do.
@@ -61,11 +61,10 @@ jobs:
       - name: Replay the fuzz corpus
         run: zig build run-test-fuzz-corpus
 
-  # Links every fuzz executable as roc-compiler-fuzz's scheduled job builds
-  # them (ReleaseSafe, system AFL++, the gnu target). PR CI links only the
-  # cheap targets (ci_manager.yml `fuzz-link-check`); the rest each compile
-  # the whole compiler, so they are linked here, one target per build to bound
-  # peak memory. Nothing waits on this job.
+  # Links every fuzz executable with system AFL++ and the GNU target.
+  # PR CI links only the cheap targets (ci_manager.yml `fuzz-link-check`).
+  # The other targets compile the whole compiler, so link them one at a time
+  # here to bound peak memory. Nothing waits on this job.
   fuzz-link:
     runs-on: ubuntu-24.04
     timeout-minutes: 120

@@ -155,6 +155,11 @@ pub const RocOps = extern struct {
     /// stop execution of the Roc program and not return to it, exactly as `roc_crashed` does
     /// (a platform host aborts; the compiler-internal hosts longjmp out). A host whose
     /// allocator cannot fail in the first place needs no check at all.
+    ///
+    /// `length` comes from the Roc program and can be any value up to `maxInt(usize)`. A host
+    /// that allocates extra bytes of its own (a header recording the size, say) must treat a
+    /// total that overflows `usize` as an allocation it cannot satisfy, rather than letting it
+    /// wrap to a small block that Roc would then write past the end of.
     roc_alloc: *const fn (*RocOps, usize, usize) callconv(.c) *anyopaque,
     /// Free the allocation at `ptr` that had alignment `alignment`. Similar to `_aligned_free`.
     /// (The length is not provided, because seamless slices make it unknown at runtime.)
@@ -162,6 +167,7 @@ pub const RocOps = extern struct {
     /// Reallocate `ptr` to `new_length` bytes aligned to `alignment`, returning the new
     /// allocation. Similar to `_aligned_realloc`, except that it never returns null: a host
     /// that cannot satisfy the reallocation must not return to Roc, as for `roc_alloc`.
+    /// `new_length` can be any value up to `maxInt(usize)`, as `length` can for `roc_alloc`.
     roc_realloc: *const fn (*RocOps, *anyopaque, usize, usize) callconv(.c) *anyopaque,
     /// Called when the Roc program runs `dbg`, with the UTF-8 message bytes and length.
     /// The bytes are non-null but not guaranteed to be null-terminated.

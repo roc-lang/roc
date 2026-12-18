@@ -221,6 +221,11 @@ pub fn roc_builtins_crypto_blake3_hasher_finish(out: *RocList, state_bytes: ?[*]
     out.* = crypto.blake3HasherFinish(state_bytes, state_len, roc_ops);
 }
 
+/// C ABI wrapper for constant-time equality of two 32-byte digests.
+pub fn roc_builtins_crypto_digest_is_eq(left_bytes: ?[*]const u8, left_len: usize, _: usize, right_bytes: ?[*]const u8, right_len: usize, _: usize) callconv(.c) bool {
+    return crypto.digestIsEq(left_bytes, left_len, right_bytes, right_len);
+}
+
 // Import builtin functions we wrap (using actual function names from str.zig and list.zig)
 const strToUtf8C = str.strToUtf8C;
 const strConcatC = str.strConcatC;
@@ -1083,9 +1088,12 @@ test "roc_builtins_list_replace InPlace mutates the unique allocation without a 
 /// Ops claimed in place on a value another reference still holds. The claim
 /// is a compiler bug, and debug builds catch it as a builtin invariant.
 const SharedClaimedInPlace = struct {
+    // One child process runs one probe and traps, so static storage holds the
+    // test environment without heap allocation or panic-on-OOM.
+    var env: utils.TestEnv = undefined;
+
     fn enter() *RocOps {
-        const env = std.heap.page_allocator.create(utils.TestEnv) catch @panic("out of memory");
-        env.* = utils.TestEnv.init(std.heap.page_allocator);
+        env = utils.TestEnv.init(std.heap.page_allocator);
         const roc_ops = env.getOps();
         // The trap is the expected outcome, so the child reports nothing.
         roc_ops.roc_crashed = &trapSilently;

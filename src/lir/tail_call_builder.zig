@@ -17,7 +17,6 @@ joins: collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId),
 calls: std.ArrayList(LIR.CFStmtId) = .empty,
 proofs: collections.DenseMap(LIR.CFStmtId, Proof),
 path: std.ArrayList(LIR.CFStmtId) = .empty,
-next_join: u32 = 0,
 published: bool = false,
 /// How a proven call to the procedure itself is published: as a self-tail
 /// site that TCE turns into a loop jump, or, like a tail call to any other
@@ -49,7 +48,7 @@ loop_entry: ?LIR.CFStmtId = null,
 /// Start recording one exact procedure identity.
 pub fn init(allocator: std.mem.Allocator, proc: LIR.LirProcSpecId) Self {
     var self = initScratch(allocator);
-    self.reset(proc, 0);
+    self.reset(proc);
     return self;
 }
 
@@ -72,17 +71,12 @@ pub fn deinit(self: *Self) void {
 }
 
 /// Reuse the same worker-local buffers for the next procedure.
-/// `first_join` is the first join id the producer mints for the procedure,
-/// so the loop join id a self-tail loop takes is past every join the
-/// producer declares in it and is numbered from the same base as they are,
-/// whether or not the procedure declares any.
-pub fn reset(self: *Self, proc: LIR.LirProcSpecId, first_join: u32) void {
+pub fn reset(self: *Self, proc: LIR.LirProcSpecId) void {
     self.proc = proc;
     self.joins.clearRetainingCapacity();
     self.calls.clearRetainingCapacity();
     self.proofs.clearRetainingCapacity();
     self.path.clearRetainingCapacity();
-    self.next_join = first_join;
     self.published = false;
     self.self_calls = .loop;
     self.loop_params = &.{};
@@ -94,10 +88,7 @@ pub fn reset(self: *Self, proc: LIR.LirProcSpecId, first_join: u32) void {
 pub fn record(self: *Self, id: LIR.CFStmtId, stmt: LIR.CFStmt) std.mem.Allocator.Error!void {
     std.debug.assert(!self.published);
     switch (stmt) {
-        .join => |join| {
-            try self.joins.put(join.id, join.body);
-            self.next_join = @max(self.next_join, @backingInt(join.id) + 1);
-        },
+        .join => |join| try self.joins.put(join.id, join.body),
         .assign_call, .assign_call_erased => try self.calls.append(self.allocator, id),
         .init_uninitialized,
         .assign_ref,
@@ -169,7 +160,7 @@ pub fn finish(self: *Self, store: anytype) std.mem.Allocator.Error!?LIR.TailCall
         }
     }
     self.published = true;
-    return if (head) |first| .{ .head = first, .loop = @fromBackingInt(self.next_join), .entry = .of(self.loop_entry) } else null;
+    return if (head) |first| .{ .head = first, .entry = .of(self.loop_entry) } else null;
 }
 
 /// Whether a call to the procedure itself passes its instance parameters

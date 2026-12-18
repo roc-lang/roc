@@ -2397,8 +2397,8 @@ test "Dec sin, cos and tan reduce large angles exactly" {
     defer test_env.deinit();
 
     // References from a 200-digit decimal evaluation, rounded to the nearest
-    // atto. Reducing by the 18-place Dec.tau put sin(10^6) off by 1.4e-13 and
-    // sin(10^20) off in its first digit.
+    // atto. The large inputs need the exact reduction: modulo the 18-place
+    // Dec.tau, sin(10^6) is off by 1.4e-13 and sin(10^20) in its first digit.
     const Case = struct { input: i128, sin: i128, cos: i128, tan: i128 };
     const cases = [_]Case{
         .{ .input = 1000000000000000000, .sin = 841470984807896507, .cos = 540302305868139717, .tan = 1557407724654902231 },

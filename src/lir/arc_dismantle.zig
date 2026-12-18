@@ -868,6 +868,17 @@ const Analysis = struct {
         self.disqualify(local);
     }
 
+    /// A local whose value nothing may dismantle, though no statement uses
+    /// it whole: the container it stands for, or its view, keeps every slot.
+    fn keepWhole(self: *Analysis, local: LIR.LocalId) Error!void {
+        try self.touchUnion(local);
+        if (self.isView(local)) {
+            self.viewCandidateOf(local).disqualified = true;
+            return;
+        }
+        self.disqualify(local);
+    }
+
     /// The container a view local stands for once its view holds its slots.
     fn viewCandidateOf(self: *Analysis, local: LIR.LocalId) *Candidate {
         return self.view_candidates.getPtr(self.view_head.get(@backingInt(local))) orelse
@@ -1826,9 +1837,6 @@ const ReadKind = struct {
     union_whole_use: bool = false,
 };
 
-/// A statement that gives a receiver one unit of every field of the
-/// container being solved: an owned direct-call position, or an owned
-/// same-value binding (at position zero).
 /// A point past which some of a container's refcounted fields are observed
 /// on no path while the container is still read afterwards.
 const FieldDeathSite = struct {
@@ -1842,7 +1850,34 @@ const FieldDeathSite = struct {
 fn isControlSplit(store: *const LirStore, stmt: LIR.CFStmtId) bool {
     return switch (store.getCFStmtImmediate(stmt).*) {
         .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set => true,
-        else => false,
+        .init_uninitialized,
+        .assign_ref,
+        .assign_literal,
+        .assign_call,
+        .assign_call_erased,
+        .assign_packed_erased_fn,
+        .assign_low_level,
+        .assign_list,
+        .assign_struct,
+        .assign_tag,
+        .store_struct,
+        .store_tag,
+        .set_local,
+        .debug,
+        .expect,
+        .expect_err,
+        .dyn,
+        .runtime_error,
+        .comptime_exhaustiveness_failed,
+        .incref,
+        .decref,
+        .decref_if_initialized,
+        .free,
+        .join,
+        .jump,
+        .ret,
+        .crash,
+        => false,
     };
 }
 
@@ -1933,6 +1968,9 @@ fn appendBodyFieldDeath(
     if (later != 0 and dead != 0) try sites.append(gpa, .{ .point = .{ .stmt = body, .edge = .entry }, .mask = dead });
 }
 
+/// A statement that gives a receiver one unit of every field of the
+/// container being solved: an owned direct-call position, or an owned
+/// same-value binding (at position zero).
 const WholeMoveSite = struct {
     stmt: LIR.CFStmtId,
     /// The statement after it.
@@ -2927,10 +2965,15 @@ fn operandSiteUse(
                 const bit = arc_sig.paramBit(position).?;
                 // A borrowed position takes a field only through the
                 // callee's owned variant, which only a call within the
-                // callee's emission unit may demand.
+                // callee's emission unit may demand. A call writing a
+                // borrowed join parameter through a return that borrows this
+                // position keeps the position borrowed: the parameter holds
+                // no unit on any path into its join.
+                const keeps_borrowed_return = sig.ret_mode == .borrowed and (sig.ret_lenders & bit) != 0 and
+                    solution.isJoinParam(stmt.target) and solution.isBorrowed(stmt.target);
                 const consumes = switch (sig.paramMode(position)) {
                     .owned => true,
-                    .borrowed => !solution.isPinnedProc(stmt.proc) and arc_solve.sharesEmissionUnit(store, owner, stmt.proc) and (param_benefits[@backingInt(stmt.proc)] & bit) != 0,
+                    .borrowed => !keeps_borrowed_return and !solution.isPinnedProc(stmt.proc) and arc_solve.sharesEmissionUnit(store, owner, stmt.proc) and (param_benefits[@backingInt(stmt.proc)] & bit) != 0,
                 };
                 if (!consumes) return null;
                 found = .{ .operand = arg, .position = @intCast(position), .next = stmt.next };
@@ -3951,6 +3994,14 @@ pub fn compute(
         }
     }
 
+    // A borrowed join parameter or several-lender call result anchors on
+    // the solved lenders it reads through; a take from any of them would
+    // move a unit the merged borrow still reads. They stay whole.
+    var merge_lenders = solution.merge_lender.iterator(.{});
+    while (merge_lenders.next()) |local_index| {
+        try analysis.keepWhole(@fromBackingInt(@intCast(local_index)));
+    }
+
     analysis.mentions = try analysis.mention_builder.buildReversed(gpa);
     analysis.mention_builder.deinit(gpa);
 
@@ -4459,7 +4510,8 @@ pub fn compute(
 
                 // A payload view dismantles its tag union: the view holds no unit of
                 // its own, but an ownership-complete view of a root that dies whole,
-                // is defined once, and is otherwise only aliased or discriminated
+                // is bound once (a parameter never redefined in the body, or a local
+                // defined once), and is otherwise only aliased or discriminated
                 // spends the root's unit through its fields.
                 const union_root: ?*UnionRoot = if (entry.view) null else if (analysis.view_root.items[@backingInt(local)].get()) |view_root| blk: {
                     const root_entry = analysis.union_roots.getPtr(view_root) orelse continue :candidates;
@@ -4471,7 +4523,11 @@ pub fn compute(
                         root_entry.def_count = 1;
                         root_entry.def_stmt = analysis.view_candidates.getPtr(view_root).?.def_stmt;
                     }
-                    if (root_entry.disqualified or root_entry.def_count != 1 or root_entry.view != OptionalU32.some(@backingInt(local))) continue :candidates;
+                    const single_binding = if (analysis.is_param[view_root])
+                        root_entry.def_count == 0
+                    else
+                        root_entry.def_count == 1;
+                    if (root_entry.disqualified or !single_binding or root_entry.view != OptionalU32.some(@backingInt(local))) continue :candidates;
                     break :blk root_entry;
                 } else null;
 
@@ -4843,8 +4899,10 @@ pub fn compute(
                         var poison: u64 = 0;
                         // A borrowed payload view supplies no unit of its own. Only producing
                         // its union root again restores fresh fields across a loop back edge;
-                        // recreating the view still observes the same stored units.
-                        const fresh_def = if (union_root) |root| root.def_stmt.get().? else candidate.def_stmt.get();
+                        // recreating the view still observes the same stored units. An owned
+                        // parameter has no defining statement in the body, so no loop back
+                        // edge can restore its fields.
+                        const fresh_def = if (union_root) |root| root.def_stmt.get() else candidate.def_stmt.get();
                         const redefinition: ?LIR.CFStmtId = if (candidate.join_starts.items.len == 0) fresh_def else null;
                         try future_fields.compute(gpa, store, solution, local, proc_graphs[owner], &read_kinds, field_restitutions.items, redefinition);
                         for (candidate.reads.items) |read| {

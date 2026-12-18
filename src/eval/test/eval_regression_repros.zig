@@ -32,7 +32,7 @@ fn underEachStrategy(comptime case: TestCase) [2]TestCase {
 // A call-site intrinsic used as a function value is specialized through its
 // wrapper procedure, whose body is the one a checked call generates in place.
 // `.map(Encoding.FieldName.name)` in a custom format's `parse_record_field`
-// once specialized that wrapper with no body.
+// is such a use.
 const field_name_used_as_function_value: TestCase = .{
     .name = "Encoding.FieldName.name passed as a function value in a custom record format",
     .source_kind = .module,
