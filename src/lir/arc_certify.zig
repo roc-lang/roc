@@ -7130,20 +7130,21 @@ const Certifier = struct {
         operands: anytype,
         borrowed: bool,
     ) CertifyError!void {
-        var lenders_buffer: [64]ValueId = undefined;
+        // Only a borrowed aggregate binds its lender, and it has exactly one,
+        // so the first refcounted operand is the only one kept.
+        var first_lender: ValueId = no_value;
         var lender_count: usize = 0;
         for (0..GuardedList.borrowLen(operands)) |index| {
             const operand = GuardedList.at(operands, index);
             const value = try self.requireLive(state, operand);
             if (!self.isRc(operand)) continue;
-            if (lender_count == lenders_buffer.len) return self.fail("aggregate had more refcounted operands than the certifier tracks", .{});
-            lenders_buffer[lender_count] = value;
+            if (lender_count == 0) first_lender = value;
             lender_count += 1;
         }
         if (borrowed) {
             if (lender_count != 1) return self.fail("borrowed aggregate {d} had {d} refcounted operands", .{ @backingInt(target), lender_count });
             if (!self.isRc(target)) return self.fail("borrowed aggregate {d} is not refcounted", .{@backingInt(target)});
-            _ = try self.bindFresh(state, target, 0, lenders_buffer[0..1]);
+            _ = try self.bindFresh(state, target, 0, &.{first_lender});
             return;
         }
         if (lender_count == 0) {
