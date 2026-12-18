@@ -4319,15 +4319,7 @@ pub const Builder = struct {
             .stored => |stored| return try self.pushStoredRestore(.{ .module = self.module }, stored, try self.exprType(expr_id), if (self.view.view.hoisted_constants.lookupByExpr(expr_id)) |hoisted| hoisted.root else null),
             .pending => |root| return try self.pendingValueRead(self.module, root, try self.exprType(expr_id)),
         };
-        if (try self.inlineLiteralRead(expr_id)) |slot| {
-            // A read the value's destination receives is read into that
-            // destination, as a construction is built in it: a jump to a
-            // value join then carries the read on its edge, where tag-case
-            // fusion sees the constant (design.md "SpecConstr And Loop
-            // Scalarization").
-            if (self.value_destinations.get(expr_id)) |into| return try self.pushValue(try self.staticReadInto(slot, into));
-            return try self.pushValue(try self.staticRead(slot));
-        }
+        if (try self.inlineLiteralRead(expr_id)) |slot| return try self.pushValue(try self.staticRead(slot));
         if (try self.lowerDivergentOperands(expr_id, expr)) return;
         const raw = @backingInt(expr_id);
         switch (expr.data) {
@@ -7698,16 +7690,6 @@ pub const Builder = struct {
     }
 
     /// A read of immutable target data. No runtime constructor exists.
-    /// `staticRead` into `into`, a local other values also reach, such as a
-    /// value join's parameter, which is therefore no constant of its own.
-    fn staticReadInto(self: *Builder, slot: LIR.StaticDataId, into: LocalId) Allocator.Error!LocalId {
-        if (std.debug.runtime_safety and self.store.getLocal(into).layout_idx != self.program.result.static_data_values.items[@backingInt(slot)].layout_idx) {
-            invariant("a static read's destination has another layout");
-        }
-        try self.emitLinear(.{ .assign_literal = .{ .target = into, .value = .{ .static_data = .{ .id = slot } }, .next = undefined } });
-        return into;
-    }
-
     pub fn staticRead(self: *Builder, slot: LIR.StaticDataId) Allocator.Error!LocalId {
         const local = try self.closedLocal(self.program.result.static_data_values.items[@backingInt(slot)].layout_idx);
         try self.emitLinear(.{ .assign_literal = .{ .target = local, .value = .{ .static_data = .{ .id = slot } }, .next = undefined } });

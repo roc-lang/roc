@@ -947,10 +947,7 @@ const Discovery = struct {
                 for (successors.items) |next| try predecessors.put(next, (predecessors.get(next) orelse 0) + 1);
                 const stmt = store.getCFStmtImmediate(stmt_id);
                 if (stmt.* == .jump and stmt.jump.target == join.id) jump_count += 1;
-                if (stmt.* == .assign_literal and stmt.assign_literal.target == param and
-                    stmt.assign_literal.value == .static_data and
-                    producerEdgeJump(store, stmt.assign_literal.next, param, null, join.id) != null)
-                {
+                if (constantEdge(store, stmt.*, param, join.id)) {
                     constant_edges += 1;
                     continue;
                 }
@@ -1163,6 +1160,21 @@ fn cloneSharedConsumer(
 /// between the two, and such releases never touch the union or its payload,
 /// so the edge is still an exact producer of one variant. Anything else on
 /// the edge makes it opaque.
+/// Whether `stmt` starts an edge that carries a constant read from static
+/// data into `param` and jumps to `join_id`: the read writes `param`
+/// itself, or a local the edge then moves into `param`, as a read of a
+/// stored constant does.
+fn constantEdge(store: *const LirStore, stmt: LIR.CFStmt, param: LIR.LocalId, join_id: LIR.JoinPointId) bool {
+    if (stmt != .assign_literal or stmt.assign_literal.value != .static_data) return false;
+    const read = stmt.assign_literal;
+    if (read.target == param) return producerEdgeJump(store, read.next, param, null, join_id) != null;
+    const move = store.getCFStmtImmediate(read.next).*;
+    if (move != .set_local) return false;
+    const set = move.set_local;
+    if (set.target != param or set.value != read.target or set.mode != .initialize_join_param) return false;
+    return producerEdgeJump(store, set.next, param, read.target, join_id) != null;
+}
+
 fn producerEdgeJump(
     store: *const LirStore,
     start: LIR.CFStmtId,
@@ -3422,11 +3434,19 @@ test "tag case fusion work per fusion does not grow with the procedure" {
 }
 
 /// What fusion leaves of a join that one literal edge and one opaque edge
-/// enter: the opaque edge passes a union it reads from static data when
-/// `constant`, and one the procedure receives otherwise.
+/// enter, passing the union `opaque_edge` names.
+const OpaqueEdge = enum {
+    /// Read from static data into the join's parameter.
+    constant,
+    /// Read from static data into a local the edge moves into the parameter.
+    moved_constant,
+    /// Received by the procedure.
+    computed,
+};
+
 const OpaqueEdgeShape = struct { union_joins: u32, tag_builds: u32, jumps_to_union_join: u32 };
 
-fn fuseBesideOpaqueEdge(constant: bool) Allocator.Error!OpaqueEdgeShape {
+fn fuseBesideOpaqueEdge(opaque_edge: OpaqueEdge) Allocator.Error!OpaqueEdgeShape {
     const testing = std.testing;
     var store = LirStore.init(testing.allocator);
     defer store.deinit();
@@ -3438,6 +3458,7 @@ fn fuseBesideOpaqueEdge(constant: bool) Allocator.Error!OpaqueEdgeShape {
     const disc = try store.addLocal(.{ .layout_idx = .u16 });
     const selector = try store.addLocal(.{ .layout_idx = .bool });
     const received = try store.addLocal(.{ .layout_idx = tag_layout });
+    const staged = try store.addLocal(.{ .layout_idx = tag_layout });
     const zero = try store.addLocal(.{ .layout_idx = .u64 });
     const one = try store.addLocal(.{ .layout_idx = .u64 });
     const join_id: LIR.JoinPointId = @fromBackingInt(@intCast(body_clone.firstFreshJoinPoint(&store)));
@@ -3474,20 +3495,31 @@ fn fuseBesideOpaqueEdge(constant: bool) Allocator.Error!OpaqueEdgeShape {
         .next = jump_zero,
     } }, .test_fixture);
     const jump_opaque = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
-    const pass_received = if (constant)
-        try store.addCFStmt(.{ .assign_literal = .{
+    // Fusion reads only that an edge reads static data, never which datum,
+    // and nothing here evaluates the read.
+    const datum: LIR.StaticDataLiteral = .{ .id = undefined };
+    const pass_received = switch (opaque_edge) {
+        .constant => try store.addCFStmt(.{ .assign_literal = .{
             .target = param,
-            // Fusion reads only that the edge reads static data, never which
-            // datum, and nothing here evaluates the read.
-            .value = .{ .static_data = .{ .id = undefined } },
+            .value = .{ .static_data = datum },
             .next = jump_opaque,
-        } }, .test_fixture)
-    else
-        try store.addCFStmt(.{ .assign_ref = .{
+        } }, .test_fixture),
+        .moved_constant => try store.addCFStmt(.{ .assign_literal = .{
+            .target = staged,
+            .value = .{ .static_data = datum },
+            .next = try store.addCFStmt(.{ .set_local = .{
+                .target = param,
+                .value = staged,
+                .mode = .initialize_join_param,
+                .next = jump_opaque,
+            } }, .test_fixture),
+        } }, .test_fixture),
+        .computed => try store.addCFStmt(.{ .assign_ref = .{
             .target = param,
             .op = .local(received),
             .next = jump_opaque,
-        } }, .test_fixture);
+        } }, .test_fixture),
+    };
     const choose = try store.addCFStmt(.{ .switch_stmt = .{
         .cond = selector,
         .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = build_zero }}),
@@ -3504,7 +3536,7 @@ fn fuseBesideOpaqueEdge(constant: bool) Allocator.Error!OpaqueEdgeShape {
         .identity = LIR.ProcIdentity.forTest(1),
         .args = try store.addLocalSpan(&.{ selector, received }),
         .body = .some(body),
-        .frame_locals = try store.addLocalSpan(&.{ param, disc, selector, received, zero, one }),
+        .frame_locals = try store.addLocalSpan(&.{ param, disc, selector, received, staged, zero, one }),
         .ret_layout = .u64,
     }, .none);
 
@@ -3527,13 +3559,17 @@ test "tag case fusion redirects a literal edge around a join that a constant edg
     // union that edge passes, and the literal edge bypasses it.
     try std.testing.expectEqual(
         OpaqueEdgeShape{ .union_joins = 1, .tag_builds = 0, .jumps_to_union_join = 1 },
-        try fuseBesideOpaqueEdge(true),
+        try fuseBesideOpaqueEdge(.constant),
+    );
+    try std.testing.expectEqual(
+        OpaqueEdgeShape{ .union_joins = 1, .tag_builds = 0, .jumps_to_union_join = 1 },
+        try fuseBesideOpaqueEdge(.moved_constant),
     );
 }
 
 test "tag case fusion keeps a join that an edge carrying a computed union enters" {
     try std.testing.expectEqual(
         OpaqueEdgeShape{ .union_joins = 1, .tag_builds = 1, .jumps_to_union_join = 2 },
-        try fuseBesideOpaqueEdge(false),
+        try fuseBesideOpaqueEdge(.computed),
     );
 }
