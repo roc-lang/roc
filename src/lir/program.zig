@@ -492,11 +492,12 @@ pub const BoxyExport = struct {
 
 /// A template of a `.boxy` unit's modules that a link's encoding of one of
 /// the unit's workers names by its worker's identity but whose worker the
-/// unit does not emit: the entry wrapper of a root whose stored function
+/// unit does not export: the entry wrapper of a root whose stored function
 /// value holds a lambda written in the root's body, which is the lambda's
-/// owner and outermost scope (design.md "Stored Function Values"). The
-/// unit's object records its position, with no calling contract, so a
-/// reader resolves the identity as it resolves an emitted template's.
+/// owner and outermost scope, and which the unit never emits (design.md
+/// "Stored Function Values"). The unit's object records its position, with
+/// no calling contract, so a reader resolves the identity as it resolves an
+/// exported template's.
 pub const BoxyScopeTemplate = struct {
     identity: LIR.ProcIdentity,
     /// The template's position in its module's checked table.

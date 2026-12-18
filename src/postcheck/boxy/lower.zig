@@ -212,6 +212,11 @@ pub const ExportInterface = struct {
     procedure: bool = true,
 };
 
+/// Why a link's encoding names a template (`Program.noteLinkTemplate`):
+/// to find the templates the unit's object records, or in an encoding the
+/// unit publishes for other units to read.
+pub const LinkTemplateUse = enum { collected, published };
+
 /// The export interfaces of every object a unit imports, by worker identity.
 /// Units lowered in parallel read and record interfaces concurrently, so
 /// every access takes the mutex; an interface, once recorded, never changes.
@@ -1650,6 +1655,44 @@ pub const Program = struct {
             .program => null,
             .module => |unit| unit,
         };
+    }
+
+    /// Note that a link's encoding of this unit (`StoredFn.LinkTemplates`)
+    /// writes `identity` for template `template` of module `module_index`,
+    /// which every reader resolves through the records of the objects it
+    /// imports (`StoredFn.Decoder.template`). A template of this unit's
+    /// modules whose worker the unit does not export gets a record that only
+    /// locates it (`LirProgram.BoxyScopeTemplate`), so the records of this
+    /// unit's object are exactly the templates its encodings name. Another
+    /// module's template is located by that module's object, whose own
+    /// encodings recorded it; debug builds assert it did when this unit
+    /// publishes the encoding (`.published`).
+    pub fn noteLinkTemplate(self: *Program, module_index: ModuleIndex, template: checked_names.CheckedProcedureTemplateId, identity: LIR.ProcIdentity, use: LinkTemplateUse) Allocator.Error!void {
+        const unit = self.moduleUnit() orelse invariant("a link's encoding of a template was written outside a module unit");
+        if (!self.ownsModule(module_index)) {
+            if (std.debug.runtime_safety and use == .published) {
+                const interface = unit.imports.get(identity) orelse
+                    invariant("a link's encoding names a template of an imported module whose object records nothing of it");
+                if (interface.template.get() != @backingInt(template)) invariant("a link's encoding names a template of an imported module whose record locates another template");
+            }
+            return;
+        }
+        if (self.result.boxy_exports.get(identity)) |record| {
+            if (std.debug.runtime_safety and record.template.get() != @backingInt(template)) invariant("a link's encoding names a template by the identity of an exported worker of another template");
+            return;
+        }
+        const scopes = &self.result.boxy_scope_templates;
+        const ByIdentity = struct {
+            fn order(target: LIR.ProcIdentity, scope: LirProgram.BoxyScopeTemplate) std.math.Order {
+                return std.mem.order(u8, &target.bytes, &scope.identity.bytes);
+            }
+        };
+        const at = std.sort.lowerBound(LirProgram.BoxyScopeTemplate, scopes.items, identity, ByIdentity.order);
+        if (at < scopes.items.len and std.mem.eql(u8, &scopes.items[at].identity.bytes, &identity.bytes)) {
+            if (std.debug.runtime_safety and scopes.items[at].template != @backingInt(template)) invariant("two templates of a unit share one worker identity");
+            return;
+        }
+        try scopes.insert(self.result.store.allocator, at, .{ .identity = identity, .template = @backingInt(template) });
     }
 
     /// Give the proc of imported worker `id` the ownership signature its
@@ -4624,9 +4667,9 @@ pub const Program = struct {
             if (original == id) continue;
             const variant_needs = self.worker(id).needs orelse continue;
             const original_needs = self.worker(original).needs orelse invariant("a lowered reuse variant's original has no needs");
-            const variant_bytes = try StoredFn.encodeNeeds(self.allocator, self, variant_needs);
+            const variant_bytes = try StoredFn.encodeNeeds(self.allocator, self, variant_needs, .compared);
             defer self.allocator.free(variant_bytes);
-            const original_bytes = try StoredFn.encodeNeeds(self.allocator, self, original_needs);
+            const original_bytes = try StoredFn.encodeNeeds(self.allocator, self, original_needs, .compared);
             defer self.allocator.free(original_bytes);
             if (!std.mem.eql(u8, variant_bytes, original_bytes)) invariant("a reuse variant's table needs differ from its original's");
         }
@@ -5173,7 +5216,7 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
             // An importer fills the worker's tables from its needs.
             if (worker.needs) |needs| {
                 const result_allocator = program.result.store.allocator;
-                const bytes = try StoredFn.encodeNeeds(result_allocator, program, needs);
+                const bytes = try StoredFn.encodeNeeds(result_allocator, program, needs, .published);
                 errdefer result_allocator.free(bytes);
                 try program.result.boxy_table_needs.put(result_allocator, program.result.store.getProcSpecImmediate(worker.proc).identity, bytes);
             }
@@ -5519,8 +5562,8 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
 }
 
 /// Record the position of every template of this unit's modules that a
-/// link's encoding of one of its workers names but whose worker the unit
-/// does not emit (`LirProgram.BoxyScopeTemplate`).
+/// link's encoding of one of its exported workers names but whose worker the
+/// unit does not export (`LirProgram.BoxyScopeTemplate`).
 ///
 /// A link's encoding (function metadata, a needs list) names a lambda by its
 /// owner's template and its outer workers, and a template by its worker's
@@ -5537,64 +5580,18 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
 /// record carries its template's position and no calling contract, so no
 /// unit calls the wrapper or fills a table through it; like every template
 /// position it is no part of the export digest.
+///
+/// The encoder itself records them (`Program.noteLinkTemplate`), so the
+/// records are the templates encodings write. Every encoding this unit
+/// publishes records what it writes as it writes it, including any written
+/// after this point, and here the unit encodes each worker it exports as a
+/// link's encoding does and discards the bytes: an importer's encoding of
+/// its own worker over one of this unit's (an adapter over its lambda) names
+/// what this unit's encoding of that worker names, and this object's records
+/// are final before any importer lowers. An importer reaches only exported
+/// workers.
 fn recordScopeTemplates(program: *Program) Allocator.Error!void {
-    const allocator = program.allocator;
-    var scopes: std.AutoArrayHashMapUnmanaged(LIR.ProcIdentity, u32) = .empty;
-    defer scopes.deinit(allocator);
-    const Scopes = struct {
-        program: *Program,
-        scopes: *std.AutoArrayHashMapUnmanaged(LIR.ProcIdentity, u32),
-
-        fn add(self: @This(), module_index: ModuleIndex, template: checked_names.CheckedProcedureTemplateId, binding: TemplateBinding) Allocator.Error!void {
-            // Another module's template is located by its own unit's records.
-            if (!self.program.ownsModule(module_index)) return;
-            const identity = self.program.templateIdentity(module_index, template, binding);
-            if (self.program.result.boxy_exports.contains(identity)) return;
-            try self.scopes.put(self.program.allocator, identity, @backingInt(template));
-        }
-    };
-    const record: Scopes = .{ .program = program, .scopes = &scopes };
-    for (program.workers.items) |worker| {
-        if (worker.imported or !worker.lowered) continue;
-        // The templates a link's encoding of this worker names
-        // (`StoredFn.Encoder.worker`), outward from it up to a worker the
-        // unit lowers, whose own encoding this loop reaches by itself.
-        var key = worker.key;
-        while (true) {
-            const outer = switch (key) {
-                .lambda => |lambda| blk: {
-                    switch ((try program.lambdaSite(lambda.module, lambda.expr)).owner) {
-                        .template => |owner| try record.add(owner.module, owner.template, .generic),
-                        .default => {},
-                    }
-                    break :blk lambda.outer;
-                },
-                .adapter => |adapter| adapter.outer,
-                .method_entry => |target| target,
-                .literal_thunk => |thunk| thunk.target,
-                .template => |template| {
-                    try record.add(template.module, template.template, template.binding);
-                    break;
-                },
-                .default, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .root_slot, .root_restore, .callable_eval_entry => break,
-            };
-            const next = program.worker(outer);
-            if (next.lowered and !next.imported) break;
-            key = next.key;
-        }
-    }
-    const ByIdentity = struct {
-        keys: []const LIR.ProcIdentity,
-        pub fn lessThan(self: @This(), a: usize, b: usize) bool {
-            return std.mem.order(u8, &self.keys[a].bytes, &self.keys[b].bytes) == .lt;
-        }
-    };
-    scopes.sort(ByIdentity{ .keys = scopes.keys() });
-    const result_allocator = program.result.store.allocator;
-    try program.result.boxy_scope_templates.ensureTotalCapacity(result_allocator, scopes.count());
-    for (scopes.keys(), scopes.values()) |identity, template| {
-        program.result.boxy_scope_templates.appendAssumeCapacity(.{ .identity = identity, .template = template });
-    }
+    try StoredFn.recordExportedLinkTemplates(program);
 }
 
 /// Whether checking rejected `template`'s signature: it has no type to lower

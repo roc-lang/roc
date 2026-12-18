@@ -21809,6 +21809,17 @@ is an imported constant holding it does. So the unit's object also records the
 position of each such template under its worker's identity
 (`recordScopeTemplates`, `LirProgram.BoxyScopeTemplate`): a record with no
 calling contract, never visible, which no unit calls or fills a table through.
+The encoder itself records these templates (`Program.noteLinkTemplate`): an
+encoding the unit publishes, a needs list or its function metadata, records
+each template of the unit's modules it names whose worker the unit does not
+export, whenever it is written, and when the unit settles its exports it
+encodes each exported worker as a link's encoding does and keeps only those
+notes, since an importer's encoding of its own worker over one of this unit's
+(an adapter over its lambda) names what this unit's encoding of that worker
+names, and this unit's records are final before any importer lowers. So the
+records are exactly the templates encodings name. A debug compiler asserts
+that every template of another module a published encoding names has a record
+in that module's object.
 
 Function types share one descriptor, so a descriptor cannot be read back into
 a type by its structure. A function value's table names its inputs instead:
