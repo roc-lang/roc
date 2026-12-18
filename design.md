@@ -12603,8 +12603,7 @@ structural predecessors and stops at the exit's declaration.
 Known-switch folding finishes the phase, after threading, for a tag that
 reaches its match without any edge: `x = Ok(list.append(item))` followed by
 `x ?? list` builds the tag in straight-line code and switches on it. A switch
-whose condition is the discriminant of a tag (or a `bool` literal) bound
-exactly once, read through pure local aliases each bound exactly once,
+whose condition is the discriminant of a tag bound exactly once, read through pure local aliases each bound exactly once,
 becomes the arm that discriminant selects, and the other arms become
 unreachable. A local bound once holds its one definition's value wherever it
 is read, so the rewrite is exact. Otherwise the arm that keeps the old list

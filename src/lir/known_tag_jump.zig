@@ -86,7 +86,7 @@ pub fn runProc(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Allocator, 
 /// What a local bound exactly once is bound to, as far as folding a switch
 /// on it needs.
 const KnownDef = union(enum) {
-    /// A tag, or a `bool` literal, with this discriminant.
+    /// A tag with this discriminant.
     tag: u32,
     /// `ref.local` of this local.
     alias: LocalId,
@@ -95,8 +95,8 @@ const KnownDef = union(enum) {
 };
 
 /// The discriminant a switch on `cond` reads, when `cond` is bound once to
-/// a known tag's discriminant (or is such a tag itself, as a `bool` is),
-/// through locals each bound once.
+/// a known tag's discriminant (or is such a tag itself), through locals each
+/// bound once.
 fn knownDiscriminant(known: *const collections.DenseMap(LocalId, KnownDef), defs: *const body_clone.ReadCounts, cond: LocalId) ?u32 {
     var local = cond;
     var read_discriminant = false;
@@ -263,10 +263,10 @@ const Analysis = struct {
     /// Record what folding a switch needs to know about one statement.
     fn noteKnownDef(self: *Analysis, stmt_id: CFStmtId, stmt: LIR.CFStmt) ResourceError!void {
         switch (stmt) {
+            // Only a tag build: the phase admits a procedure without join
+            // parameters by its tag builds, so folding a switch on anything
+            // else could rewrite a procedure the phase never admitted.
             .assign_tag => |tag| try self.known.put(tag.target, .{ .tag = tag.discriminant }),
-            .assign_literal => |literal| if (boolLiteralDiscriminant(self.store, literal.value)) |discriminant| {
-                try self.known.put(literal.target, .{ .tag = discriminant });
-            },
             .assign_ref => |assign| if (self.store.stmtRowOrDefault(assign.extra).take_kind == .none) switch (assign.op.kind) {
                 .local => try self.known.put(assign.target, .{ .alias = assign.op.source }),
                 .discriminant => try self.known.put(assign.target, .{ .discriminant_of = assign.op.source }),
@@ -274,6 +274,7 @@ const Analysis = struct {
             },
             .switch_stmt => try self.switches.append(self.allocator, stmt_id),
             .init_uninitialized,
+            .assign_literal,
             .assign_call,
             .assign_call_erased,
             .assign_packed_erased_fn,
