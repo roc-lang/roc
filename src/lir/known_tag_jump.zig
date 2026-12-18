@@ -322,7 +322,12 @@ const Analysis = struct {
     /// declaration becomes reachable twice. Folding creates no tag, so the
     /// analysis it reads stays exact for every switch it folds.
     fn foldKnownSwitches(self: *Analysis, stats: *WorkStats) ResourceError!void {
-        for (self.switches.items) |switch_id| {
+        // In reverse walk order a switch inside a selected arm folds before
+        // the switch above it copies that arm into its own place.
+        var index = self.switches.items.len;
+        while (index > 0) {
+            index -= 1;
+            const switch_id = self.switches.items[index];
             stats.statement_visits += 1;
             const switch_stmt = self.store.getCFStmtImmediate(switch_id).switch_stmt;
             const discriminant = knownDiscriminant(&self.known, &self.defs, switch_stmt.cond) orelse continue;
