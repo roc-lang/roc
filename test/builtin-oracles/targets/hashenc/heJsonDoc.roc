@@ -24,8 +24,10 @@ import JsonRef
 ##   tab, form feed, U+00A0, U+0085, U+2028), the strict RFC 8259 reference decides: valid
 ##   documents decode to the reference's typed value, malformed text is
 ##   rejected (its message is unspecified), type errors are
-##   `InvalidJson("Invalid JSON")`, and a missing required field is
-##   `InvalidJson("Missing field: <name>")` (the renamed name in CamelCase).
+##   `InvalidJson("Invalid JSON")` or an `"Expected ..."` message from
+##   `Json.wrong_kind` / `wrong_number` / `wrong_item_count`, and a missing
+##   required field is `InvalidJson("Missing field: <name>")` (the renamed
+##   name in CamelCase).
 Input : {
 	strs : List(List(U8)),
 	nums : List(U64),
@@ -244,6 +246,40 @@ Verdict : [Correct, SpuriousRejection, AcceptedInvalid, WrongValue, WrongError]
 missing_message : Str -> Str
 missing_message = |name| "Missing field: ${name}"
 
+expected_kind_prefixes : List(Str)
+expected_kind_prefixes = [
+	"Expected a string, but found ",
+	"Expected a boolean, but found ",
+	"Expected null, but found ",
+	"Expected a list, but found ",
+	"Expected an object, but found ",
+	"Expected a string or an object, but found ",
+	"Expected a number, but found ",
+]
+
+kind_descriptions : List(Str)
+kind_descriptions = ["a string", "a number", "a boolean", "null", "a list", "an object"]
+
+number_type_names : List(Str)
+number_type_names = ["a U8", "an I8", "a U16", "an I16", "a U32", "an I32", "a U64", "an I64", "a U128", "an I128", "a Dec", "an F32", "an F64"]
+
+is_type_error_message : Str -> Bool
+is_type_error_message = |m| {
+	if m == "Invalid JSON" {
+		return True
+	}
+	if expected_kind_prefixes.any(|p| kind_descriptions.any(|d| m == "${p}${d}")) {
+		return True
+	}
+	if number_type_names.any(|t| Str.starts_with(m, "Expected ${t}, but found the number ") and m.count_utf8_bytes() > ("Expected ${t}, but found the number ").count_utf8_bytes()) {
+		return True
+	}
+	if Str.starts_with(m, "Expected a list of ") and (m.contains(" item, but found a list of ") or m.contains(" items, but found a list of ")) and (m.ends_with(" item") or m.ends_with(" items")) {
+		return True
+	}
+	False
+}
+
 judge : JsonDoc.Mode, Expected, Try(Doc, [InvalidJson(Str)]) -> Verdict
 judge = |_, expected, actual| match (expected, actual) {
 	(Syntax, Ok(_)) => AcceptedInvalid
@@ -263,10 +299,10 @@ judge = |_, expected, actual| match (expected, actual) {
 		} else {
 			named_missing = conv.errs.missing.any(|f| m == missing_message(f))
 			if conv.errs.invalid and conv.errs.missing.is_empty() {
-				if (m == "Invalid JSON") Correct else WrongError
+				if (is_type_error_message(m)) Correct else WrongError
 			} else if !conv.errs.invalid {
 				if (named_missing) Correct else WrongError
-			} else if m == "Invalid JSON" or named_missing {
+			} else if is_type_error_message(m) or named_missing {
 				Correct
 			} else {
 				WrongError
@@ -401,6 +437,10 @@ test! = |input| {
 				Star.mark!("mutant:wrong missing field")
 			} else if conv.errs.invalid {
 				Star.mark!("type error")
+				if judge(mode, expected, Err(InvalidJson("Missing field: zz_not_a_field"))) != WrongError {
+					crash "a wrong type-error message went undetected"
+				}
+				Star.mark!("mutant:wrong type error")
 			} else {
 				Star.mark!("valid document")
 				if text_bytes != rendered and input.edit % 8 == 5 and is_json_space(edit_piece_index(input)) {
@@ -565,6 +605,7 @@ property = Fuzz.target_with!({
 	"quadratic control",
 	"mutant:accept invalid syntax",
 	"mutant:wrong missing field",
+	"mutant:wrong type error",
 	"mutant:reject unknown members",
 	"mutant:dropped dict entry",
 	"mutant:dropped control byte",

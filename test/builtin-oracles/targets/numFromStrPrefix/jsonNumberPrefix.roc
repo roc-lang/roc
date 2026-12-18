@@ -57,10 +57,21 @@ judge = |expected, actual| match (expected, actual) {
 check_text! : Str, Str, [UnsignedInt, SignedInt, Number], (Str -> Try(a, [InvalidJson(Str)])), (Str -> Try(a, [BadNumStr])), (a -> Str) => {}
 check_text! = |label, text, family, parse, from_str, render| {
 	{ value: decoded, stats } = Star.measure!("parse scalar", || parse(text))
-	# Prefix parsing returns a scalar and a view of the remaining input.
-	# Neither a successful number nor a rejected literal needs a buffer.
-	if stats.allocs != 0 or stats.requested_bytes != 0 {
-		crash "${label}: JSON number parsing allocated on ${Str.inspect(text)}"
+	# Prefix parsing returns a scalar and a view of the remaining input, so a
+	# successful parse needs no heap buffer. Rejections return either static
+	# `"Invalid JSON"` (0 allocations) or `#13917`'s formatted `"Expected ..."`
+	# diagnostic message on well-formed rejected values (bounded allocations).
+	match decoded {
+		Ok(_) => if stats.allocs != 0 or stats.requested_bytes != 0 {
+			crash "${label}: JSON number parsing allocated on ${Str.inspect(text)}: ${Str.inspect(stats)}"
+		}
+		Err(InvalidJson(msg)) => if Str.starts_with(msg, "Expected ") {
+			if stats.allocs + stats.reallocs > 4 or stats.requested_bytes > 4 * text.count_utf8_bytes() + 256 {
+				crash "${label}: JSON number rejection exceeded error-message budget on ${Str.inspect(text)}: ${Str.inspect(msg)}, ${Str.inspect(stats)}"
+			}
+		} else if stats.allocs != 0 or stats.requested_bytes != 0 {
+			crash "${label}: JSON syntax rejection allocated on ${Str.inspect(text)}: ${Str.inspect(msg)}, ${Str.inspect(stats)}"
+		}
 	}
 	literal = JsonGrammar.core(text.to_utf8())
 	expected = if JsonGrammar.is_json_literal(literal, family) {
