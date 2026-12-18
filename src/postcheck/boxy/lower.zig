@@ -1504,9 +1504,18 @@ pub const Program = struct {
                 hasher.update(&self.modules.linkName(binding.module));
                 hashWord(&hasher, @backingInt(binding.template));
             },
-            // The value it restores, by content: the code restoring one
-            // stored value at one type is the same wherever it is lowered.
-            .root_restore => |value| try self.hashRootValue(&hasher, value.module, value.root),
+            // The root it restores, by its module's link name and its
+            // position there, and the value it stored, by content. Every
+            // unit restoring one root at one type lowers the same code. The
+            // root is part of it: a failed root's restore reports that
+            // root as the failure's producer, and two roots that store
+            // equal values are two workers of one program, which must not
+            // share an identity.
+            .root_restore => |value| {
+                hasher.update(&self.modules.linkName(value.module));
+                hashWord(&hasher, @backingInt(value.root));
+                try self.hashRootValue(&hasher, value.module, value.root);
+            },
             .template, .lambda, .default, .method_entry, .root, .static_data, .inline_literal, .root_slot => unreachable, // rejected above
         }
         try self.hashTypes(&hasher, signature);
@@ -1523,16 +1532,15 @@ pub const Program = struct {
             .fn_value, .pending, .unevaluated, .discarded, .expect, .runtime => invariant("a restored root has no stored Boxy value"),
         };
         const Context = struct {
-            module_key: [32]u8,
             pub fn moduleDigest(_: @This(), digest: anytype) [32]u8 {
                 return digest.bytes;
             }
-            pub fn fnValueDigest(context: @This(), _: check.ConstStore.ConstFnId) [32]u8 {
-                return context.module_key;
+            pub fn fnValueDigest(_: @This(), _: check.ConstStore.ConstFnId) [32]u8 {
+                invariant("a Boxy stored value holds an LSS function value");
             }
         };
         var value_hasher = base.Sha256.init(.{});
-        try view.view.const_store.hashGraph(self.allocator, node, &value_hasher, Context{ .module_key = view.key.bytes });
+        try view.view.const_store.hashGraph(self.allocator, node, &value_hasher, Context{});
         hasher.update(&value_hasher.finalResult());
     }
 

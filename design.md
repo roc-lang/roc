@@ -7701,9 +7701,11 @@ type the body does not know cannot be one table word, so the word is the
 callable, which never recomputes. The callable's code is a generated worker
 of the reading program (`WorkerKey.root_restore`, `Program.rootRestoreWorker`),
 not the root's entry wrapper: it restores the root's stored value where it
-is read, and is named by that value's content (the stored value's digest
-and its type), so every unit restoring one instance defines one procedure,
-which a link keeps once. No unit emits the wrapper of a stored instance, and
+is read, and is named by its root (the module's link name and the root's
+position), the stored value's digest and its type, so every unit restoring
+one instance defines one procedure, which a link keeps once. Two roots that
+store equal values at one type are still two procedures: a failed root's
+restore reports that root as the failure's producer. No unit emits the wrapper of a stored instance, and
 a unit reading an instance another module holds embeds the value, so a
 module's importer-facing digest covers the stored value of each of its
 unsealed instance roots (`boxy_interface.Digests.hashStoredValues`): a
@@ -21312,10 +21314,11 @@ constants in name order, so the order units finish in changes nothing in
 it. A worker a unit exports is named by content identity, and so is every
 worker a unit lowers because something it reaches needs one rather than
 because a module defines it: a conversion, an adapter, a structural method
-or map, a crash dictionary, a literal thunk, or a codec piece
-(`Program.generatedWorkerIdentity`), a digest of its role, its types by
-content, the workers it calls by identity, and, for a conversion or codec
-piece, its module by link name. Two units lowering the same such worker
+or map, a crash dictionary, a literal thunk, a codec piece, or a root
+restore (`Program.generatedWorkerIdentity`), a digest of its role, its types
+by content, the workers it calls by identity, for a conversion or codec
+piece its module by link name, and for a root restore its root and stored
+value. Two units lowering the same such worker
 therefore define one procedure, and composition keeps its first definition:
 an edge to a procedure lands on the definition composition keeps, so an
 identity must name one function, which a digest of the worker's content
