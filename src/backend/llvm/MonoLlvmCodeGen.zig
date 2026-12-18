@@ -664,7 +664,6 @@ pub const MonoLlvmCodeGen = struct {
 
     const JoinInfo = struct {
         block: LlvmBuilder.Function.Block.Index,
-        params: LocalSpan,
         body: CFStmtId,
     };
 
@@ -9062,6 +9061,7 @@ pub const MonoLlvmCodeGen = struct {
     }
 
     fn emitInitializedPayloadSwitch(self: *MonoLlvmCodeGen, sw: anytype, wa: Allocator, work: *std.ArrayList(StmtWork)) Error!void {
+        try self.materializeAllDeferredStrCaptures();
         const builder, const wip = try self.builderAndWip();
         const initialized_block = wip.block(0, "payload_initialized") catch return error.OutOfMemory;
         const uninitialized_block = wip.block(0, "payload_uninitialized") catch return error.OutOfMemory;
@@ -9088,6 +9088,9 @@ pub const MonoLlvmCodeGen = struct {
         helper: lir.LIR.RcHelper,
         atomicity: lir.LIR.RcAtomicity,
     ) Error!void {
+        // A capture is stored before the branch, so that both of its edges
+        // leave the local in the same state.
+        try self.materializeLocalIfDeferred(value);
         const builder, const wip = try self.builderAndWip();
         const release_block = wip.block(0, "payload_cond_decref") catch return error.OutOfMemory;
         const next_block = wip.block(0, "payload_cond_next") catch return error.OutOfMemory;
@@ -9131,8 +9134,6 @@ pub const MonoLlvmCodeGen = struct {
         source: StrMatchSource,
         start_ptr: LlvmBuilder.Value,
         end_ptr: LlvmBuilder.Value,
-        pending_rc_count: u32,
-        pending_rc_atomicity: RcAtomicity,
     };
 
     const DeferredStrCaptureBinding = struct {
@@ -9568,8 +9569,6 @@ pub const MonoLlvmCodeGen = struct {
                             .source = source,
                             .start_ptr = slots.start_ptr,
                             .end_ptr = slots.end_ptr,
-                            .pending_rc_count = 0,
-                            .pending_rc_atomicity = .atomic,
                         },
                     });
                 },
@@ -10118,14 +10117,30 @@ pub const MonoLlvmCodeGen = struct {
         _ = wip.brCond(source.is_small, small_block, heap_block, .then_likely) catch return error.OutOfMemory;
 
         wip.cursor = .{ .block = small_block };
-        try self.zeroBytes(target_ptr, self.rocStrSize());
+        // A small string's bytes are in its local's slot, and the target can
+        // be that slot: a capture handed on as the next value of the string
+        // it was matched from. The captured bytes therefore move to the
+        // front before the rest of the target is written.
         const small_src = try self.offsetPtrValue(source.bytes, start);
-        _ = wip.callMemCpy(
-            target_ptr,
-            LlvmBuilder.Alignment.fromByteUnits(1),
-            small_src,
-            LlvmBuilder.Alignment.fromByteUnits(1),
+        _ = wip.callIntrinsic(
+            .normal,
+            .none,
+            .memmove,
+            &.{ target_ptr.typeOfWip(wip), small_src.typeOfWip(wip), capture_len.typeOfWip(wip) },
+            &.{ target_ptr, small_src, capture_len, LlvmBuilder.Value.false },
+            "",
+        ) catch return error.OutOfMemory;
+        const unused_len = wip.bin(
+            .sub,
+            builder.intValue(self.ptrSizedIntType(), self.rocStrFlagByteOffset()) catch return error.OutOfMemory,
             capture_len,
+            "",
+        ) catch return error.OutOfMemory;
+        _ = wip.callMemSet(
+            try self.offsetPtrValue(target_ptr, capture_len),
+            LlvmBuilder.Alignment.fromByteUnits(1),
+            builder.intValue(.i8, 0) catch return error.OutOfMemory,
+            unused_len,
             .normal,
             false,
         ) catch return error.OutOfMemory;
@@ -10164,6 +10179,10 @@ pub const MonoLlvmCodeGen = struct {
 
     fn materializeLocalIfDeferred(self: *MonoLlvmCodeGen, local: LocalId) Error!void {
         const capture = self.deferredStrCapture(local) orelse return;
+        // A capture kept in the local it was matched from is stored over
+        // bytes the other captures of that match still read, so those are
+        // stored first.
+        if (capture.source_local == local) try self.materializeDeferredStrCapturesWhere(local);
         try self.emitStoreStrMatchCapture(
             self.slot(local).ptr,
             capture.source,
@@ -10171,9 +10190,6 @@ pub const MonoLlvmCodeGen = struct {
             try self.loadUsize(capture.end_ptr),
         );
         self.clearDeferredStrCapture(local);
-        if (capture.pending_rc_count != 0) {
-            try self.emitRcForLocal(.incref, capture.source_local, capture.pending_rc_count, capture.pending_rc_atomicity);
-        }
     }
 
     fn materializeLocalSpanIfDeferred(self: *MonoLlvmCodeGen, locals: anytype) Error!void {
@@ -10206,15 +10222,6 @@ pub const MonoLlvmCodeGen = struct {
         }
     }
 
-    fn materializeDeferredStrCaptureParams(self: *MonoLlvmCodeGen, params: LocalSpan) Error!void {
-        const param_locals = self.store.getLocalSpan(params);
-        for (0..param_locals.len) |i| {
-            const param = GuardedList.at(param_locals, i);
-            try self.materializeLocalIfDeferred(param);
-        }
-        self.clearDeferredStrCaptures();
-    }
-
     fn materializeDeferredCapturesUsingSource(self: *MonoLlvmCodeGen, source: LocalId) Error!void {
         try self.materializeDeferredStrCapturesWhere(source);
     }
@@ -10238,15 +10245,6 @@ pub const MonoLlvmCodeGen = struct {
         return wip.bin(.sub, try self.loadUsize(capture.end_ptr), try self.loadUsize(capture.start_ptr), "") catch return error.OutOfMemory;
     }
 
-    fn noteDeferredStrCaptureIncref(self: *MonoLlvmCodeGen, local: LocalId, count: u32, atomicity: RcAtomicity) Error!void {
-        var capture = self.deferredStrCapture(local) orelse return error.CompilationFailed;
-        if (count == 0) return;
-        if (capture.pending_rc_count != 0 and capture.pending_rc_atomicity != atomicity) return error.CompilationFailed;
-        capture.pending_rc_count = std.math.add(u32, capture.pending_rc_count, count) catch return error.OutOfMemory;
-        capture.pending_rc_atomicity = atomicity;
-        self.deferred_str_captures.putAssumeCapacity(local, capture);
-    }
-
     fn offsetPtrValue(self: *MonoLlvmCodeGen, ptr: LlvmBuilder.Value, offset: LlvmBuilder.Value) Error!LlvmBuilder.Value {
         const wip = self.wip orelse return error.CompilationFailed;
         return wip.gep(.inbounds, .i8, ptr, &.{offset}, "") catch return error.OutOfMemory;
@@ -10257,10 +10255,14 @@ pub const MonoLlvmCodeGen = struct {
     /// the join body.
     fn emitJoin(self: *MonoLlvmCodeGen, join_stmt: anytype, wa: Allocator, work: *std.ArrayList(StmtWork)) Error!void {
         const wip = self.wip orelse return error.CompilationFailed;
+        // The join's body is emitted once for every jump that enters it,
+        // apart from the code that binds captures, so no capture stays
+        // unstored across the join.
+        try self.materializeAllDeferredStrCaptures();
         const key = @backingInt(join_stmt.id);
         const join_block = try self.joinBodyBlock(key, join_stmt.body);
         const after_block = wip.block(0, "join_after") catch return error.OutOfMemory;
-        try self.join_points.put(key, .{ .block = join_block, .params = join_stmt.params, .body = join_stmt.body });
+        try self.join_points.put(key, .{ .block = join_block, .body = join_stmt.body });
 
         try work.append(wa, .{ .join_after_remainder = .{
             .key = key,
@@ -10293,7 +10295,10 @@ pub const MonoLlvmCodeGen = struct {
     fn emitJump(self: *MonoLlvmCodeGen, jump_stmt: anytype) Error!void {
         const wip = self.wip orelse return error.CompilationFailed;
         const info = self.join_points.get(@backingInt(jump_stmt.target)) orelse return error.CompilationFailed;
-        try self.materializeDeferredStrCaptureParams(info.params);
+        // The join's body is emitted once for every jump that enters it,
+        // and reads from their locals the parameters and whatever else was
+        // bound on the way here, so nothing stays unstored across the jump.
+        try self.materializeAllDeferredStrCaptures();
         try self.noteMergeEdge(info.body);
         _ = wip.br(info.block) catch return error.OutOfMemory;
     }
@@ -14038,37 +14043,16 @@ pub const MonoLlvmCodeGen = struct {
         return ptr;
     }
 
-    fn emitRcForLocal(self: *MonoLlvmCodeGen, op: layout.RcOp, local: LocalId, count: u32, atomicity: RcAtomicity) Error!void {
-        const slot_v = self.slot(local);
-        if (slot_v.size == 0) return;
-
-        const layout_val = self.layoutValue(slot_v.layout_idx);
-        if (!self.layouts().layoutContainsRefcounted(layout_val)) return;
-        const helper_key: layout.RcHelperKey = if (layout_val.tag == .closure)
-            .{
-                .op = if (op == .free) .decref else op,
-                .layout_idx = layout_val.getClosure().captures_layout_idx,
-            }
-        else
-            .{ .op = op, .layout_idx = slot_v.layout_idx };
-        try self.emitConcreteRcForLocal(helper_key, local, count, atomicity);
-    }
-
     fn emitConcreteRcForLocal(self: *MonoLlvmCodeGen, helper_key: layout.RcHelperKey, local: LocalId, count: u32, atomicity: RcAtomicity) Error!void {
         const slot_v = self.slot(local);
         if (slot_v.size == 0) return;
 
-        if (self.deferredStrCapture(local) != null) {
-            switch (helper_key.op) {
-                .incref => try self.noteDeferredStrCaptureIncref(local, count, atomicity),
-                .decref,
-                .free,
-                => self.clearDeferredStrCapture(local),
-                .host_drop => llvmInvariantFmt("RC statement used a host-shaped drop adapter", .{}),
-                .decref_queued => llvmInvariantFmt("RC statement used a queued drop helper", .{}),
-            }
-            return;
-        }
+        // A capture not yet stored is a slice of its matched string's
+        // allocation, which the string, other captures and copies of this
+        // one hold too. The statement changes that allocation's count, and
+        // the statements around it rely on the count they left, so the
+        // capture is stored here and the change is made on its stored value.
+        try self.materializeLocalIfDeferred(local);
         // Handing the helper the local's own slot pointer makes that slot's
         // address escape, which forces every dominating store of the value
         // to stay in memory -- for a loop-carried value whose only RC traffic
@@ -16790,8 +16774,6 @@ test "issue 11132: installed and propagated deferred captures are counted and cl
         .source = undefined,
         .start_ptr = undefined,
         .end_ptr = undefined,
-        .pending_rc_count = 0,
-        .pending_rc_atomicity = .atomic,
     };
     try codegen.installDeferredStrCapture(first, capture);
     try std.testing.expectEqual(@as(usize, 1), codegen.deferred_str_captures.count());
@@ -17568,6 +17550,253 @@ test "RC helpers read a scratch copy of an argument of any size, never its local
         defer gpa.free(expected_arg);
         try std.testing.expect(std.mem.find(u8, function[helper_call..][0..call_end], expected_arg) != null);
     }
+}
+
+test "a count change on a string-pattern capture is emitted where its statement stands" {
+    // match source { "ab${rest}" => { incref rest; decref source; rest }, _ => source }
+    // The capture's unit is added before the matched string's is released,
+    // so the release never frees the bytes the capture shows.
+    const gpa = std.testing.allocator;
+    var store = lir.LirStore.init(gpa);
+    defer store.deinit();
+    var layouts = try layout.Store.init(gpa, .u64);
+    defer layouts.deinit();
+    const source = try store.addLocal(.{ .layout_idx = .str });
+    const rest = try store.addLocal(.{ .layout_idx = .str });
+    const ret_rest = try store.addCFStmt(.{ .ret = .{ .value = rest } }, .test_fixture);
+    const release = try store.addCFStmt(.{ .decref = .{
+        .value = source,
+        .rc = try store.addRcHelperRef(.{ .concrete = .{ .op = .decref, .layout_idx = .str } }),
+        .next = ret_rest,
+    } }, .test_fixture);
+    const retain = try store.addCFStmt(.{ .incref = .{
+        .value = rest,
+        .rc = try store.addRcHelperRef(.{ .concrete = .{ .op = .incref, .layout_idx = .str } }),
+        .next = release,
+    } }, .test_fixture);
+    const text = try store.insertString("ab");
+    const steps = try store.addStrMatchSteps(&.{.{
+        .capture = .{ .view = rest },
+        .delimiter = .{ .backing = text, .offset = 0, .len = 0 },
+    }});
+    const arms = try store.addStrMatchArms(&.{.{
+        .prefix = .{ .backing = text, .offset = 0, .len = 2 },
+        .steps = steps,
+        .end = .tail,
+        .on_match = retain,
+    }});
+    const body = try store.addCFStmt(.{ .str_match_set = .{
+        .source = source,
+        .arms = arms,
+        .on_miss = try store.addCFStmt(.{ .ret = .{ .value = source } }, .test_fixture),
+    } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = .fromRaw(1),
+        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&.{source}),
+        .frame_locals = try store.addLocalSpan(&.{rest}),
+        .body = .some(body),
+        .ret_layout = .str,
+    }, .none);
+    var codegen = MonoLlvmCodeGen.init(gpa, &store);
+    defer codegen.deinit();
+    codegen.layout_store = &layouts;
+    var builder = try codegen.createBuilder("capture_rc_order");
+    defer builder.deinit();
+    codegen.builder = &builder;
+    defer codegen.builder = null;
+    try codegen.compileAllProcSpecs(store.getProcSpecs());
+    var ir: std.Io.Writer.Allocating = .init(gpa);
+    defer ir.deinit();
+    try builder.print(&ir.writer);
+    const function = printedFunction(ir.written(), "roc_proc_0.fast") orelse return error.TestUnexpectedResult;
+    const retain_call = std.mem.find(u8, function, "@roc_llvm_rc_incref_") orelse return error.TestUnexpectedResult;
+    const release_call = std.mem.find(u8, function, "@roc_llvm_rc_decref_") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(retain_call < release_call);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "@roc_llvm_rc_incref_"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "@roc_llvm_rc_decref_"));
+}
+
+test "a release of a string-pattern capture not yet stored is emitted" {
+    // match source { "ab${rest}" => { incref rest; decref rest; source }, _ => source }
+    // Each statement changes the count of the allocation the capture
+    // slices, so each is emitted, in order.
+    const gpa = std.testing.allocator;
+    var store = lir.LirStore.init(gpa);
+    defer store.deinit();
+    var layouts = try layout.Store.init(gpa, .u64);
+    defer layouts.deinit();
+    const source = try store.addLocal(.{ .layout_idx = .str });
+    const rest = try store.addLocal(.{ .layout_idx = .str });
+    const release = try store.addCFStmt(.{ .decref = .{
+        .value = rest,
+        .rc = try store.addRcHelperRef(.{ .concrete = .{ .op = .decref, .layout_idx = .str } }),
+        .next = try store.addCFStmt(.{ .ret = .{ .value = source } }, .test_fixture),
+    } }, .test_fixture);
+    const retain = try store.addCFStmt(.{ .incref = .{
+        .value = rest,
+        .rc = try store.addRcHelperRef(.{ .concrete = .{ .op = .incref, .layout_idx = .str } }),
+        .next = release,
+    } }, .test_fixture);
+    const text = try store.insertString("ab");
+    const steps = try store.addStrMatchSteps(&.{.{
+        .capture = .{ .view = rest },
+        .delimiter = .{ .backing = text, .offset = 0, .len = 0 },
+    }});
+    const arms = try store.addStrMatchArms(&.{.{
+        .prefix = .{ .backing = text, .offset = 0, .len = 2 },
+        .steps = steps,
+        .end = .tail,
+        .on_match = retain,
+    }});
+    const body = try store.addCFStmt(.{ .str_match_set = .{
+        .source = source,
+        .arms = arms,
+        .on_miss = try store.addCFStmt(.{ .ret = .{ .value = source } }, .test_fixture),
+    } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = .fromRaw(1),
+        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&.{source}),
+        .frame_locals = try store.addLocalSpan(&.{rest}),
+        .body = .some(body),
+        .ret_layout = .str,
+    }, .none);
+    var codegen = MonoLlvmCodeGen.init(gpa, &store);
+    defer codegen.deinit();
+    codegen.layout_store = &layouts;
+    var builder = try codegen.createBuilder("capture_release");
+    defer builder.deinit();
+    codegen.builder = &builder;
+    defer codegen.builder = null;
+    try codegen.compileAllProcSpecs(store.getProcSpecs());
+    var ir: std.Io.Writer.Allocating = .init(gpa);
+    defer ir.deinit();
+    try builder.print(&ir.writer);
+    const function = printedFunction(ir.written(), "roc_proc_0.fast") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "@roc_llvm_rc_incref_"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "@roc_llvm_rc_decref_"));
+    const retain_call = std.mem.find(u8, function, "@roc_llvm_rc_incref_").?;
+    const release_call = std.mem.find(u8, function, "@roc_llvm_rc_decref_").?;
+    try std.testing.expect(retain_call < release_call);
+}
+
+test "a string-pattern capture read in a join's body is stored before the join" {
+    // match source { "ab${rest}" => { join done() { rest }; jump done }, _ => source }
+    // The body reads the capture from its local, and the jump that enters
+    // it passes no parameter, so the capture is stored where the join
+    // stands.
+    const gpa = std.testing.allocator;
+    var store = lir.LirStore.init(gpa);
+    defer store.deinit();
+    var layouts = try layout.Store.init(gpa, .u64);
+    defer layouts.deinit();
+    const source = try store.addLocal(.{ .layout_idx = .str });
+    const rest = try store.addLocal(.{ .layout_idx = .str });
+    var join_points = ValuePlan.JoinPointIds{};
+    const done = join_points.fresh();
+    const join = try store.addCFStmt(.{ .join = .{
+        .id = done,
+        .params = try store.addLocalSpan(&.{}),
+        .body = try store.addCFStmt(.{ .ret = .{ .value = rest } }, .test_fixture),
+        .remainder = try store.addCFStmt(.{ .jump = .{ .target = done } }, .test_fixture),
+    } }, .test_fixture);
+    const text = try store.insertString("ab");
+    const steps = try store.addStrMatchSteps(&.{.{
+        .capture = .{ .view = rest },
+        .delimiter = .{ .backing = text, .offset = 0, .len = 0 },
+    }});
+    const arms = try store.addStrMatchArms(&.{.{
+        .prefix = .{ .backing = text, .offset = 0, .len = 2 },
+        .steps = steps,
+        .end = .tail,
+        .on_match = join,
+    }});
+    const body = try store.addCFStmt(.{ .str_match_set = .{
+        .source = source,
+        .arms = arms,
+        .on_miss = try store.addCFStmt(.{ .ret = .{ .value = source } }, .test_fixture),
+    } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = .fromRaw(1),
+        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&.{source}),
+        .frame_locals = try store.addLocalSpan(&.{rest}),
+        .body = .some(body),
+        .ret_layout = .str,
+    }, .none);
+    var codegen = MonoLlvmCodeGen.init(gpa, &store);
+    defer codegen.deinit();
+    codegen.layout_store = &layouts;
+    var builder = try codegen.createBuilder("capture_join_body");
+    defer builder.deinit();
+    codegen.builder = &builder;
+    defer codegen.builder = null;
+    try codegen.compileAllProcSpecs(store.getProcSpecs());
+    var ir: std.Io.Writer.Allocating = .init(gpa);
+    defer ir.deinit();
+    try builder.print(&ir.writer);
+    const function = printedFunction(ir.written(), "roc_proc_0.fast") orelse return error.TestUnexpectedResult;
+    // The one capture store of this procedure, made before the block the
+    // jump enters.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "@llvm.memmove."));
+}
+
+test "a small string's capture is stored without first overwriting the bytes it reads" {
+    // match source { "ab${rest}" => rest, _ => source }
+    // A capture's store can target the slot its own bytes are read from, as
+    // when the capture is handed on as the next value of the string it was
+    // matched from. Every store therefore moves the captured bytes before
+    // it clears the unused ones.
+    const gpa = std.testing.allocator;
+    var store = lir.LirStore.init(gpa);
+    defer store.deinit();
+    var layouts = try layout.Store.init(gpa, .u64);
+    defer layouts.deinit();
+    const source = try store.addLocal(.{ .layout_idx = .str });
+    const rest = try store.addLocal(.{ .layout_idx = .str });
+    const text = try store.insertString("ab");
+    const steps = try store.addStrMatchSteps(&.{.{
+        .capture = .{ .view = rest },
+        .delimiter = .{ .backing = text, .offset = 0, .len = 0 },
+    }});
+    const arms = try store.addStrMatchArms(&.{.{
+        .prefix = .{ .backing = text, .offset = 0, .len = 2 },
+        .steps = steps,
+        .end = .tail,
+        .on_match = try store.addCFStmt(.{ .ret = .{ .value = rest } }, .test_fixture),
+    }});
+    const body = try store.addCFStmt(.{ .str_match_set = .{
+        .source = source,
+        .arms = arms,
+        .on_miss = try store.addCFStmt(.{ .ret = .{ .value = source } }, .test_fixture),
+    } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = .fromRaw(1),
+        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&.{source}),
+        .frame_locals = try store.addLocalSpan(&.{rest}),
+        .body = .some(body),
+        .ret_layout = .str,
+    }, .none);
+    var codegen = MonoLlvmCodeGen.init(gpa, &store);
+    defer codegen.deinit();
+    codegen.layout_store = &layouts;
+    var builder = try codegen.createBuilder("capture_small_store");
+    defer builder.deinit();
+    codegen.builder = &builder;
+    defer codegen.builder = null;
+    try codegen.compileAllProcSpecs(store.getProcSpecs());
+    var ir: std.Io.Writer.Allocating = .init(gpa);
+    defer ir.deinit();
+    try builder.print(&ir.writer);
+    const function = printedFunction(ir.written(), "roc_proc_0.fast") orelse return error.TestUnexpectedResult;
+    // The capture's bytes are the only ones this procedure moves or clears.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "@llvm.memmove."));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "@llvm.memset."));
+    const move = std.mem.find(u8, function, "@llvm.memmove.").?;
+    const clear = std.mem.find(u8, function, "@llvm.memset.").?;
+    try std.testing.expect(move < clear);
 }
 
 test "aggregate constructors write each byte of their slot once" {
