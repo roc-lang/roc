@@ -1498,6 +1498,45 @@ const arc_owned_slice_of_live_list_stdout =
     "head [\"heap string number 0 padded out long\", \"heap string number 1 padded out long\"]\n" ++
     "tail [\"heap string number 22 padded out long\", \"heap string number 23 padded out long\"]\n";
 
+/// A copy of a record's field, the bytes of one and a copy of the whole
+/// record, made in the caller or in a function the record was passed to,
+/// each still showing the text it was made from after the field is taken
+/// out through another name for the record and uppercased.
+const arc_copies_of_live_record_fields_stdout =
+    "copy, other match WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[\"word0 lower case, word1 lower case, word2 lower case, \"]\n" ++
+    "bytes, other match WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[119, 111, 114, 100, 48]\n" ++
+    "copy, third match 54 WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[\"word0 lower case, word1 lower case, word2 lower case, \"]\n" ++
+    "record copy WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[{ name: \"word0 lower case, word1 lower case, word2 lower case, \", size: 3 }]\n" ++
+    "callee returns field WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "word0 lower case, word1 lower case, word2 lower case, \n" ++
+    "callee stores field WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "word0 lower case, word1 lower case, word2 lower case, \n" ++
+    "callee passes on WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[\"word0 lower case, word1 lower case, word2 lower case, \"]\n" ++
+    "callee matches WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[\"word0 lower case, word1 lower case, word2 lower case, \"]\n" ++
+    "either per round 2 2\n" ++
+    "Ok(\"word0 lower case, word1 lower case, \")\n" ++
+    "Ok(\"WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \")\n" ++
+    "copy in a branch WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[\"word0 lower case, word1 lower case, word2 lower case, \"]\n" ++
+    "copy per round, same record WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[\"word0 lower case, word1 lower case, word2 lower case, \", \"word0 lower case, word1 lower case, word2 lower case, \", \"word0 lower case, word1 lower case, word2 lower case, \"]\n" ++
+    "record wrapped and still read WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "word0 lower case, word1 lower case, word2 lower case, \n" ++
+    "callee copies in a branch WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[\"word0 lower case, word1 lower case, word2 lower case, \"]\n" ++
+    "callee keeps the record WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[{ name: \"word0 lower case, word1 lower case, word2 lower case, \", size: 3 }]\n" ++
+    "shared text in a union in a union WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[\"word0 lower case, word1 lower case, word2 lower case, \"]\n" ++
+    "copy, then wrapped again WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[\"word0 lower case, word1 lower case, word2 lower case, \"]\n";
+
 /// Parts split from strings, the bytes of one, the rest of one after its
 /// prefix and a pattern's capture, from a string and from a record's field,
 /// each still showing the text it was cut from after the string is
@@ -1617,6 +1656,11 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "parts split from a string keep their text when the string is then changed in place (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/arc_parts_of_live_str.roc", .stdout_exact = arc_parts_of_live_str_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "parts split from a string keep their text when the string is then changed in place (size, --specialize=yes)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size", "--specialize=yes" }, .roc_file = "test/echo/arc_parts_of_live_str.roc", .stdout_exact = arc_parts_of_live_str_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "parts split from a string keep their text when the string is then changed in place (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/arc_parts_of_live_str.roc", .stdout_exact = arc_parts_of_live_str_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a copy of a record field keeps its text when the field is then taken and changed in place (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/arc_copies_of_live_record_fields.roc", .stdout_exact = arc_copies_of_live_record_fields_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a copy of a record field keeps its text when the field is then taken and changed in place (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/arc_copies_of_live_record_fields.roc", .stdout_exact = arc_copies_of_live_record_fields_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a copy of a record field keeps its text when the field is then taken and changed in place (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/arc_copies_of_live_record_fields.roc", .stdout_exact = arc_copies_of_live_record_fields_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a copy of a record field keeps its text when the field is then taken and changed in place (size, --specialize=yes)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size", "--specialize=yes" }, .roc_file = "test/echo/arc_copies_of_live_record_fields.roc", .stdout_exact = arc_copies_of_live_record_fields_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a copy of a record field keeps its text when the field is then taken and changed in place (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/arc_copies_of_live_record_fields.roc", .stdout_exact = arc_copies_of_live_record_fields_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "a table of string literal patterns selects the arm of the matching literal (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/str_literal_match_table.roc", .stdout_exact = "0 1a 1b - 2a 2b - 3a 3b 3c - - 4a 4b - 5a 5b 5c - 6a 6b - 7a 7b 7c - 8a 8b - - 9a 9b 9c - - 10 11 12 13 14 15a 15b - 16a 16b - 17a 17b 17c 17d - - 30a 30b 30c 30d - - - slices agreeA al:to al: - B b bang:beta - G bang:gamma D bang: empty - yes no no no no" } } },
     .{ .id = 0, .suite = .echo, .name = "a table of string literal patterns selects the arm of the matching literal (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/str_literal_match_table.roc", .stdout_exact = "0 1a 1b - 2a 2b - 3a 3b 3c - - 4a 4b - 5a 5b 5c - 6a 6b - 7a 7b 7c - 8a 8b - - 9a 9b 9c - - 10 11 12 13 14 15a 15b - 16a 16b - 17a 17b 17c 17d - - 30a 30b 30c 30d - - - slices agreeA al:to al: - B b bang:beta - G bang:gamma D bang: empty - yes no no no no" } } },
     .{ .id = 0, .suite = .echo, .name = "a table of string literal patterns selects the arm of the matching literal (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/str_literal_match_table.roc", .stdout_exact = "0 1a 1b - 2a 2b - 3a 3b 3c - - 4a 4b - 5a 5b 5c - 6a 6b - 7a 7b 7c - 8a 8b - - 9a 9b 9c - - 10 11 12 13 14 15a 15b - 16a 16b - 17a 17b 17c 17d - - 30a 30b 30c 30d - - - slices agreeA al:to al: - B b bang:beta - G bang:gamma D bang: empty - yes no no no no" } } },

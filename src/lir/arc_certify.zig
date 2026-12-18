@@ -564,6 +564,22 @@ fn certifyUniqueArgs(
         );
         defer uniqueness.deinit(allocator);
 
+        // A parameter the signature says the body only reads lets a caller
+        // keep its argument's uniqueness, and that of every field the
+        // argument stores, across the call. A body that gives the
+        // parameter's allocation, or part of what it stores, another holder
+        // breaks that.
+        for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
+            const bit = arc_sig.paramBit(position) orelse break;
+            if ((sig.read_only_params & bit) == 0) continue;
+            const raw = @backingInt(GuardedList.at(params, position));
+            const dense = (if (raw < local_to_dense.len()) local_to_dense.get(raw) else null) orelse continue;
+            if (!uniqueness.shared_with_result.isSet(@backingInt(dense))) continue;
+            diag.context_proc = proc_id;
+            diag.set("read-only claim on parameter {d} (local {d}) that the body gives another holder", .{ position, raw });
+            return error.Certification;
+        }
+
         for (proc_stmts.items) |current| {
             const stmt = store.getCFStmtImmediate(current);
             if (stmt.* != .assign_low_level) continue;
@@ -7586,6 +7602,16 @@ const CertifyTest = struct {
         return certifyUniqueArgs(self.allocator, &self.store, &self.layouts, rc_local, arc_sig.SigTable.all_owned, &self.diag);
     }
 
+    fn certifyUniqueArgsWith(self: *CertifyTest, sigs: arc_sig.SigTable) CertifyError!void {
+        const rc_local = try self.allocator.alloc(bool, self.store.localCount());
+        defer self.allocator.free(rc_local);
+        for (0..self.store.localCount()) |index| {
+            const lir_local = self.store.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(index)))));
+            rc_local[index] = self.layouts.layoutContainsRefcounted(self.layouts.getLayout(lir_local.layout_idx));
+        }
+        return certifyUniqueArgs(self.allocator, &self.store, &self.layouts, rc_local, sigs, &self.diag);
+    }
+
     fn certifyProcAbiMetadataOnly(self: *CertifyTest) CertifyError!void {
         return certifyProcAbiMetadata(self.allocator, &self.store, &self.layouts, &self.diag);
     }
@@ -8041,6 +8067,197 @@ test "unique-argument certification rejects a claim on a string a retained captu
             try testing.expect(std.mem.find(u8, f.diag.message(), "another result also holds") != null);
         } else {
             try f.certifyUniqueArgsOnly();
+        }
+    }
+}
+
+/// `upper = uppercased(taken)` with its uniqueness check claimed redundant,
+/// then `return upper`.
+fn claimedUppercaseStmt(f: *CertifyTest, upper: LIR.LocalId, taken: LIR.LocalId) Allocator.Error!LIR.CFStmtId {
+    return try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = upper,
+        .op = .str_with_ascii_uppercased,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_with_ascii_uppercased.rcEffect()),
+        .args = try f.store.addLocalSpan(&.{taken}),
+        .extra = try f.store.addOptionalStmtRow(LIR.LowLevelExtra, .{
+            .unique_args = 1,
+        }),
+        .next = try f.ret(upper),
+    } }, .test_fixture);
+}
+
+test "unique-argument certification rejects a claim on a field another view of its record keeps" {
+    // record = { fresh, fresh }; copy = record.0; view = record;
+    // taken = view.0 (take); upper = uppercased(taken) with its check claimed
+    // redundant. A read the body retains is a second holder of the field's
+    // allocation, whichever container the take goes through; a read that
+    // holds no unit is none.
+    for ([_]bool{ false, true }) |retains| {
+        var f = try CertifyTest.init(testing.allocator);
+        defer f.deinit();
+        const first = try f.local(.str);
+        const second = try f.local(.str);
+        const record = try f.local(f.pair_str);
+        const copy = try f.local(.str);
+        const view = try f.local(f.pair_str);
+        const taken = try f.local(.str);
+        const upper = try f.local(.str);
+
+        const take = try takeFieldStmt(&f, taken, view, 0, try claimedUppercaseStmt(&f, upper, taken));
+        const alias = try f.store.addCFStmt(.{ .assign_ref = .{
+            .target = view,
+            .op = .local(record),
+            .next = take,
+        } }, .test_fixture);
+        const read = try fieldReadStmt(&f, copy, record, 0, if (retains) try f.increfStmt(copy, .str, alias) else alias);
+        const make_record = try f.store.addCFStmt(.{ .assign_struct = .{
+            .target = record,
+            .fields = try f.store.addLocalSpan(&.{ first, second }),
+            .next = read,
+        } }, .test_fixture);
+        _ = try f.addProc(&.{}, try f.assignStr(first, try f.assignStr(second, make_record)), .str);
+
+        if (retains) {
+            try testing.expectError(error.Certification, f.certifyUniqueArgsOnly());
+            try testing.expect(std.mem.find(u8, f.diag.message(), "without a unique birth") != null);
+        } else {
+            try f.certifyUniqueArgsOnly();
+        }
+    }
+}
+
+test "unique-argument certification rejects a claim on a field of a payload another unit holds" {
+    // tagged = Tag({ fresh, fresh }); copy = payload of tagged;
+    // view = payload of tagged; taken = view.0 (take);
+    // upper = uppercased(taken) with its check claimed redundant. A retained
+    // view of the payload, and a record retained where the union took it,
+    // each hold a second unit of every field.
+    const Holder = enum { none, view, record };
+    for ([_]Holder{ .none, .view, .record }) |holder| {
+        var f = try CertifyTest.init(testing.allocator);
+        defer f.deinit();
+        const tag_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+            try f.layouts.ensureZstLayout(),
+            f.pair_str,
+        });
+        const first = try f.local(.str);
+        const second = try f.local(.str);
+        const record = try f.local(f.pair_str);
+        const tagged = try f.local(tag_layout);
+        const copy = try f.local(f.pair_str);
+        const view = try f.local(f.pair_str);
+        const taken = try f.local(.str);
+        const upper = try f.local(.str);
+
+        const take = try takeFieldStmt(&f, taken, view, 0, try claimedUppercaseStmt(&f, upper, taken));
+        const project = try tagPayloadStructReadStmt(&f, view, tagged, 1, take);
+        const peek = try tagPayloadStructReadStmt(&f, copy, tagged, 1, if (holder == .view) try f.increfStmt(copy, f.pair_str, project) else project);
+        const make_tag = try f.store.addCFStmt(.{ .assign_tag = .{
+            .target = tagged,
+            .variant_index = 1,
+            .discriminant = 1,
+            .payload = record,
+            .next = if (holder == .record) try f.increfStmt(record, f.pair_str, peek) else peek,
+        } }, .test_fixture);
+        const make_record = try f.store.addCFStmt(.{ .assign_struct = .{
+            .target = record,
+            .fields = try f.store.addLocalSpan(&.{ first, second }),
+            .next = make_tag,
+        } }, .test_fixture);
+        _ = try f.addProc(&.{}, try f.assignStr(first, try f.assignStr(second, make_record)), .str);
+
+        if (holder == .none) {
+            try f.certifyUniqueArgsOnly();
+        } else {
+            try testing.expectError(error.Certification, f.certifyUniqueArgsOnly());
+            try testing.expect(std.mem.find(u8, f.diag.message(), "without a unique birth") != null);
+        }
+    }
+}
+
+test "unique-argument certification rejects a claim on a field of a record a callee took a copy of" {
+    // tagged = Tag({ fresh, fresh }); kept = callee(tagged);
+    // view = payload of tagged; taken = view.0 (take);
+    // upper = uppercased(taken) with its check claimed redundant. A callee
+    // that takes the union while it stays in use holds a retained copy of
+    // every field; a callee that only reads it holds nothing.
+    for ([_]bool{ false, true }) |consumes| {
+        var f = try CertifyTest.init(testing.allocator);
+        defer f.deinit();
+        const tag_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+            try f.layouts.ensureZstLayout(),
+            f.pair_str,
+        });
+        const callee = try f.store.addProcSpec(.{
+            .name = f.store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(2),
+            .args = LIR.LocalSpan.empty(),
+            .body = .none,
+            .ret_layout = .i64,
+        }, .none);
+        const first = try f.local(.str);
+        const second = try f.local(.str);
+        const record = try f.local(f.pair_str);
+        const tagged = try f.local(tag_layout);
+        const kept = try f.local(.i64);
+        const view = try f.local(f.pair_str);
+        const taken = try f.local(.str);
+        const upper = try f.local(.str);
+
+        const take = try takeFieldStmt(&f, taken, view, 0, try claimedUppercaseStmt(&f, upper, taken));
+        const project = try tagPayloadStructReadStmt(&f, view, tagged, 1, take);
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .target = kept,
+            .proc = callee,
+            .args = try f.store.addLocalSpan(&.{tagged}),
+            .next = project,
+        } }, .test_fixture);
+        const make_tag = try f.store.addCFStmt(.{ .assign_tag = .{
+            .target = tagged,
+            .variant_index = 1,
+            .discriminant = 1,
+            .payload = record,
+            .next = if (consumes) try f.increfStmt(tagged, tag_layout, call) else call,
+        } }, .test_fixture);
+        const make_record = try f.store.addCFStmt(.{ .assign_struct = .{
+            .target = record,
+            .fields = try f.store.addLocalSpan(&.{ first, second }),
+            .next = make_tag,
+        } }, .test_fixture);
+        _ = try f.addProc(&.{}, try f.assignStr(first, try f.assignStr(second, make_record)), .str);
+
+        const sigs = [_]arc_sig.RcSig{
+            if (consumes) .all_owned else .{ .borrowed_params = 1, .read_only_params = 1 },
+            .all_owned,
+        };
+        if (consumes) {
+            try testing.expectError(error.Certification, f.certifyUniqueArgsWith(.{ .sigs = &sigs }));
+            try testing.expect(std.mem.find(u8, f.diag.message(), "without a unique birth") != null);
+        } else {
+            try f.certifyUniqueArgsWith(.{ .sigs = &sigs });
+        }
+    }
+}
+
+test "unique-argument certification rejects a read-only claim on a parameter whose field the body keeps" {
+    // pick(record) = { name = record.0; return name }, with `record` claimed
+    // only read. A body that retains the field it read hands the caller a
+    // second holder of part of the record.
+    for ([_]bool{ false, true }) |retains| {
+        var f = try CertifyTest.init(testing.allocator);
+        defer f.deinit();
+        const record = try f.local(f.pair_str);
+        const name = try f.local(.str);
+        const ret = try f.ret(name);
+        const read = try fieldReadStmt(&f, name, record, 0, if (retains) try f.increfStmt(name, .str, ret) else ret);
+        _ = try f.addProc(&.{record}, read, .str);
+
+        const sigs = [_]arc_sig.RcSig{.{ .borrowed_params = 1, .read_only_params = 1 }};
+        if (retains) {
+            try testing.expectError(error.Certification, f.certifyUniqueArgsWith(.{ .sigs = &sigs }));
+            try testing.expect(std.mem.find(u8, f.diag.message(), "read-only claim on parameter 0") != null);
+        } else {
+            try f.certifyUniqueArgsWith(.{ .sigs = &sigs });
         }
     }
 }
