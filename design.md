@@ -28903,18 +28903,18 @@ generates constraints per statement:
   another slice of that place outliving the rest of it, so these demands
   settle to a fixpoint; they never reach a parameter signature, because the
   demand stops at a lender that is already owned.
-  A list element read (`list_get_unsafe`) is a payload read rather than a
-  slice: owning its result retains the element and leaves the list's unit
+  A list item read (`list_get_unsafe`) is a payload read rather than a
+  slice: owning its result retains the item and leaves the list's unit
   where it is. Such a read is demanded when its owned lender is consumed (a
   demanded pure alias of it, a consumed low-level argument, an owned direct
-  call argument, a list element, or an operand of an owned aggregate) at a
-  statement after which the element, or a borrow anchored through it, is
-  still read, and the lender's place is not read after that element read.
+  call argument, a list item, or an operand of an owned aggregate) at a
+  statement after which the item, or a borrow anchored through it, is
+  still read, and the lender's place is not read after that item read.
   Borrowing there would make emission retain the list before the consuming
   statement, so an in-place operation such as `List.drop_last` would see a
-  shared list and copy it; owning the element costs the same one retain and
+  shared list and copy it; owning the item costs the same one retain and
   hands the consumer the list's only unit. A read whose lender is not
-  consumed before the element is read keeps its borrow, which costs nothing.
+  consumed before the item is read keeps its borrow, which costs nothing.
   These demands settle in the same fixpoint as the slice demands.
   Every post-ARC statement therefore contains
   the exact concrete operation and effect the backend executes. The variant
