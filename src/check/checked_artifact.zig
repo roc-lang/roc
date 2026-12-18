@@ -40872,8 +40872,8 @@ test "CheckedModuleArtifact.Serialized: round-trip preserves POD identity and su
     // an empty default container, which still serializes/relocates correctly.
     var const_store_src = ConstStore.init(gpa);
     defer const_store_src.deinit();
-    const c0 = try const_store_src.append(.{ .list = .{ .items = .empty, .capacity = 7 } });
-    const c1 = try const_store_src.append(.{ .list = .{ .items = .empty, .capacity = 3 } });
+    const c0 = try const_store_src.append(.{ .list = .{ .items = &.{}, .capacity = 7 } });
+    const c1 = try const_store_src.append(.{ .list = .{ .items = &.{}, .capacity = 3 } });
 
     var checked_types_src = CheckedTypeStore{};
     defer checked_types_src.deinit(gpa);
@@ -41210,8 +41210,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x59, 0x6D, 0x50, 0xA1, 0x50, 0xFA, 0x19, 0xB0, 0x2B, 0x51, 0xC9, 0x51, 0x4B, 0xCC, 0xA6, 0x13,
-        0x0D, 0x39, 0xE6, 0x7B, 0x52, 0xE4, 0x81, 0xA0, 0x33, 0xA3, 0x26, 0xC9, 0xE0, 0xEB, 0x30, 0x32,
+        0x9C, 0xF3, 0x55, 0xE8, 0x73, 0xA7, 0x78, 0xD7, 0x56, 0x61, 0x9D, 0x02, 0x53, 0x61, 0x78, 0x23,
+        0xDC, 0xAB, 0x27, 0x2F, 0xD2, 0x3A, 0xD9, 0x69, 0x91, 0x3B, 0x5C, 0xDE, 0x66, 0xE9, 0x22, 0x93,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }
