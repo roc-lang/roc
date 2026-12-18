@@ -17741,19 +17741,23 @@ const EvidencePass = struct {
         if (self.module_index.nodeKind(site_key) != .expr) return;
         const source_node = site_key;
 
-        if (self.value_use_by_node.get(source_node)) |record_idx| {
-            // A use of a name a destructuring scheme alias binds
-            // instantiates the name's scheme; the declaration's lookup is
-            // instantiated there through those variables (design.md
-            // "Polymorphic Constants").
-            switch (rec.ref) {
-                .pattern_binder, .local_value => |binding| if (self.module_index.destructuredAliasDecl(binding.binder) != null) {
+        // A use of a name a destructuring scheme alias binds instantiates
+        // the name's scheme; the declaration's lookup is instantiated there
+        // through those variables (design.md "Polymorphic Constants"). A
+        // name whose type has no variable instantiates no scheme, and its
+        // use still instantiates the lookup, with no variable to fix.
+        switch (rec.ref) {
+            .pattern_binder, .local_value => |binding| if (self.module_index.destructuredAliasDecl(binding.binder) != null) {
+                const formals: artifact_serialize.Span = if (self.value_use_by_node.get(source_node)) |record_idx| blk: {
                     const record = self.module.moduleEnvConst().scheme_uses.items()[record_idx];
-                    const formals = try self.appendSiteSubstitution(@fromBackingInt(@intCast(record.scheme_root)), &.{}, &.{});
-                    try self.destructured_uses.append(self.allocator, .{ .key = site_key, .formals_start = formals.start, .formals_len = formals.len });
-                },
-                .local_param, .local_mutable_version, .local_proc, .selected_hoisted_const, .top_level_const, .imported_const, .top_level_proc, .imported_proc, .hosted_proc, .platform_required_declaration, .platform_required_checked_error, .platform_required_const, .platform_required_proc, .promoted_top_level_proc => {},
-            }
+                    break :blk try self.appendSiteSubstitution(@fromBackingInt(@intCast(record.scheme_root)), &.{}, &.{});
+                } else .{};
+                try self.destructured_uses.append(self.allocator, .{ .key = site_key, .formals_start = formals.start, .formals_len = formals.len });
+            },
+            .local_param, .local_mutable_version, .local_proc, .selected_hoisted_const, .top_level_const, .imported_const, .top_level_proc, .imported_proc, .hosted_proc, .platform_required_declaration, .platform_required_checked_error, .platform_required_const, .platform_required_proc, .promoted_top_level_proc => {},
+        }
+
+        if (self.value_use_by_node.get(source_node)) |record_idx| {
             const procedure_value = switch (rec.ref) {
                 .top_level_proc,
                 .imported_proc,
@@ -23483,7 +23487,7 @@ fn publishLiteralArgumentRoots(
             };
             const lookup_ref = self.resolved_value_refs.lookupIdByExpr(lookup) orelse return null;
             const inner = try self.useInstantiation(self.resolved_value_refs.get(lookup_ref)) orelse return null;
-            const actuals = self.plans.siteSubstitution(record.expr) orelse return null;
+            const actuals = self.plans.siteSubstitution(record.expr) orelse &.{};
             if (actuals.len != formals.len) checkedArtifactInvariant("a destructured use's substitution differs from its name's scheme", .{});
             var substitution = CheckedTypeSubstitution.init(self.allocator, formals, actuals);
             defer substitution.deinit();
@@ -31995,6 +31999,19 @@ fn collectPublicApiDependencies(
     }
     for (exported_const_templates.templates.items()) |template| {
         try closure_dependencies.appendClosure(exported_const_templates.rowClosure(template));
+    }
+
+    // An importer lowers this module's generic workers' bodies at its own
+    // types (Boxy fills their type tables from the needs their unit exports),
+    // and those bodies can name a type whose module neither the signatures
+    // nor the values the bodies reference reach: a local annotated with
+    // another module's nominal type, or a binder whose type is fixed by a
+    // call checking rejected. The origin rows name the owner of every module
+    // identity this module's sealed types hold, so every such type's module
+    // is a dependency.
+    for (checked_types.sealed_origins.items()) |origin| {
+        if (origin.has_owner == 0) continue;
+        try appendPublicApiClosureDependencyKey(allocator, artifact_key, builtin_artifact, &keys, origin.owner);
     }
 
     const artifacts = try keys.toOwnedSlice(allocator);
@@ -41174,8 +41191,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x8A, 0x3B, 0xF5, 0x20, 0x8D, 0x74, 0x3D, 0x6C, 0xD3, 0x32, 0xC9, 0x5A, 0x27, 0xC1, 0x31, 0x45,
-        0x88, 0x36, 0x2F, 0xDF, 0x79, 0xC4, 0xCF, 0xD6, 0xEC, 0x04, 0x97, 0x7E, 0xB3, 0x0F, 0x3F, 0x5B,
+        0x9C, 0xF3, 0x55, 0xE8, 0x73, 0xA7, 0x78, 0xD7, 0x56, 0x61, 0x9D, 0x02, 0x53, 0x61, 0x78, 0x23,
+        0xDC, 0xAB, 0x27, 0x2F, 0xD2, 0x3A, 0xD9, 0x69, 0x91, 0x3B, 0x5C, 0xDE, 0x66, 0xE9, 0x22, 0x93,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }
