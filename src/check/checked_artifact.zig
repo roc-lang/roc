@@ -22990,9 +22990,22 @@ fn publishLiteralArgumentRoots(
         const body = root.hoisted_body orelse continue;
         if (body == .valueless_binding) try valueless_bindings.put(allocator, body.valueless_binding, {});
     }
+    // The entry wrappers of valueless bindings' constant roots, in template
+    // order. Such a root is never requested, so its wrapper's body is never
+    // lowered: the right-hand side's one evaluation is its valueless-binding
+    // root, whose wrapper holds the right-hand side's edges at that root's
+    // closed instance. The constant's wrapper quantifies the right-hand
+    // side's variables, so holding the same edges would forward their
+    // literal arguments to a scheme no caller instantiates.
+    var valueless_wrappers = std.ArrayListUnmanaged(u32).empty;
+    defer valueless_wrappers.deinit(allocator);
     for (roots.roots.items()) |root| {
         switch (root.kind) {
-            .constant => if (root.pattern.get()) |pattern| if (valueless_bindings.contains(pattern)) continue,
+            .constant => if (root.pattern.get()) |pattern| if (valueless_bindings.contains(pattern)) {
+                const wrapper = wrappers.lookupByRoot(root.id) orelse checkedArtifactInvariant("a valueless binding's constant root has no entry wrapper", .{});
+                if (wrapper.template.artifact.eql(owner_artifact)) try valueless_wrappers.append(allocator, @backingInt(wrapper.template.template));
+                continue;
+            },
             .callable_binding => if (callableEvalTemplateIsAlias(callable_eval_templates, root.id)) continue,
             // A hoisted constant is a local value binding, which is weak
             // (design.md "Value Bindings Generalize By Expression"): every
@@ -23570,11 +23583,17 @@ fn publishLiteralArgumentRoots(
     // wrapper (the callee's literal requirements are its literal arguments), and it
     // has no generalized-local scope.
     const sealed_template_count = template_iterator_refs.scope_site_spans.len;
+    std.sort.pdq(u32, valueless_wrappers.items, {}, std.sort.asc(u32));
+    var next_valueless: usize = 0;
     for (templates.templates.items(), 0..) |template, template_index| {
         const t: u32 = @intCast(template_index);
         const sealed = template_index < sealed_template_count;
         if (!sealed and template.body != .entry_wrapper) {
             checkedArtifactInvariant("template {d} of {d} ({s}) was published after the dispatch scopes were sealed over {d} templates and is not a literal conversion root's entry wrapper", .{ template_index, templates.templates.items().len, @tagName(template.body), sealed_template_count });
+        }
+        if (next_valueless < valueless_wrappers.items.len and valueless_wrappers.items[next_valueless] == t) {
+            next_valueless += 1;
+            continue;
         }
         const plan_start = template.static_dispatch_plans.start;
         for (plans.template_refs.items()[plan_start..][0..template.static_dispatch_plans.len], 0..) |plan_id, i| {
