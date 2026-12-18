@@ -12469,15 +12469,18 @@ producer, and a list the producer appends to is copied on every loop
 iteration. The
 substituted checked wrappers of `.wrappers` mode produce exactly this shape at
 every call site (a `Try` built on each arm and matched at once by the caller).
-Not every edge into the join needs to be a literal constructor. An edge that
-carries a union the procedure does not build there, such as a constant read
-from static data (a hoisted `Err(Full)`) or a call's result, is opaque: the
-union join stays, still matching, for the opaque edges, and every literal edge
-is redirected around it. So in
+An edge that carries a constant read from static data does not stop the
+literal edges beside it from fusing. Whether a constant is built in place or
+read from static data is a representation choice compile-time evaluation
+makes (a hoisted `Err(Full)` whose type is closed is read from static data;
+"Value-Form Expressions Stay In Their Bodies"), and it must not decide
+whether a loop copies a list. The union join stays, still matching, for the
+constant edges, and every literal edge is redirected around it. So in
 `appended = if full Err(Full) else Ok($list.append(x))` followed by
 `match appended { Ok(grown) => grown, Err(Full) => $list }`, the `Ok` edge
-reaches its arm directly and `$list` is dead across the append on that path,
-whatever form the `Err` edge's constant takes.
+reaches its arm directly and `$list` is dead across the append on that path.
+An edge carrying a union the procedure computes, such as a call's result,
+keeps the join as lowered.
 A producer edge may release
 values it has finished with between building the tag and jumping; those
 releases are carried onto the redirected edge. An arm may release the union
@@ -12603,8 +12606,8 @@ structural predecessors and stops at the exit's declaration.
 Known-switch folding finishes the phase, after threading, for a tag that
 reaches its match without any edge: `x = Ok(list.append(item))` followed by
 `x ?? list` builds the tag in straight-line code and switches on it. A switch
-whose condition is the discriminant of a tag bound exactly once, read through pure local aliases each bound exactly once,
-becomes the arm that discriminant selects, and the other arms become
+whose condition is the discriminant of a tag bound exactly once, read
+through pure local aliases each bound exactly once, becomes the arm that discriminant selects, and the other arms become
 unreachable. A local bound once holds its one definition's value wherever it
 is read, so the rewrite is exact. Otherwise the arm that keeps the old list
 reads it, the list is live across the append, and a loop copies it every
