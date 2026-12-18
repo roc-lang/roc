@@ -114,19 +114,22 @@ Agents and scripts should read `zig-out/minici/report.json` first, then follow
 job fails, rerun the failed command from the report or from MiniCI's terminal
 hint.
 
-For focused local iteration, run an exact leaf step or the fast host-only loop
-(`-Dhost-only` builds only host-target compiler objects and test platforms, and
-skips cross-target CLI cases):
+For focused local iteration, use the fast host-only debug loop as your primary
+workflow (`-Dhost-only` builds only host-target compiler objects, host bitcode,
+and host test platforms, skips cross-target CLI cases, avoids copying the binary
+into `zig-out/bin/roc`, and on Linux glibc links bundled LLVM/LLD once into a
+cached `libroc_llvm_deps.so`):
 
 ```sh
 zig build roc-debug
+zig build roc-debug -Dhost-only -Dincremental --watch   # live ~1 s incremental loop
 zig build run-test-cli -Dhost-only -- --suite echo --filter "case name"
 zig build minici -- --minici-fast
 zig build run-test-zig -- --test-filter "name of test"
 ```
 
-Reserve full `zig build minici` (and `zig build roc`) for cross-target changes
-and final checks before opening a PR.
+Reserve full `zig build minici` (and `zig build roc`) for cross-target/wasm/release
+changes and final verification before opening a PR.
 
 ## Contribution Tips
 

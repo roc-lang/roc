@@ -19,12 +19,21 @@ zig build roc-debug
 ./zig-out/bin/roc version
 ```
 
+For an even faster live edit/rebuild loop, keep Zig's incremental compiler alive under `--watch` (note: `-Dincremental` is only faster with `--watch`; omit it for one-shot builds):
+```
+zig build roc-debug -Dhost-only -Dincremental --watch
+```
+
 `zig build roc-debug` embeds only the host OS and architecture target objects
-(including the baseline `v1` twins and host libc variants) and skips all
-cross-compilation targets (`wasm32`, other operating systems, other
-architectures). Host programs behave identically under `--opt=interpreter`,
-`--opt=dev`, and `--opt=speed`; requesting a non-host target reports an explicit
-error telling you to use `zig build roc`.
+(including the baseline `v1` twins and host libc variants), skips all
+cross-compilation targets (`wasm32`, Binaryen, other operating systems, other
+architectures), symlinks `zig-out/bin/roc` directly to the cached artifact on
+POSIX hosts without byte-copying, and on Linux glibc hosts links bundled
+LLVM/LLD once into a cached `libroc_llvm_deps.so`. Pass `-Dstrip=true` when you
+do not need DWARF line info for a debugger or panic stack traces. Host programs
+behave identically under `--opt=interpreter`, `--opt=dev`, and `--opt=speed`;
+requesting a non-host target reports an explicit error telling you to use
+`zig build roc`.
 
 To run existing test or check steps against the host-only compiler and host-only
 test platforms without building cross-targets, pass `-Dhost-only`:
@@ -35,7 +44,7 @@ zig build minici -- --minici-fast
 `--minici-fast` skips `build-ci` and `-Dembed-builtin-unit=true`, passes
 `-Dhost-only=true`, and skips cross-target, wasm, ReleaseSafe, and heavy
 full-CI jobs. Reserve full `zig build roc` and `zig build minici` for
-cross-compilation work and final pre-PR verification.
+cross-compilation/release work and final pre-PR verification.
 
 ## Using Nix
 

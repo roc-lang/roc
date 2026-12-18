@@ -852,7 +852,7 @@ pub const SyntaxChecker = struct {
             .boxy,
         );
         errdefer env.deinit();
-        env.compiler_version = compiler_identity.compiler_compatibility_id;
+        env.compiler_version = compiler_identity.compatibilityId();
         env.source_pin_version = @import("compiler_version").compiler_version;
         env.setFinalizeExecutableArtifacts(false);
 

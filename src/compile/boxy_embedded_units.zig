@@ -110,7 +110,8 @@ pub const Units = struct {
         std.debug.assert(reader.word32() == format_version);
         // The build makes the table from the sources this compiler was
         // built from.
-        std.debug.assert(std.mem.eql(u8, reader.take(32), &compiler_identity.compiler_artifact_hash));
+        const artifact_hash = compiler_identity.artifactHash();
+        std.debug.assert(std.mem.eql(u8, reader.take(32), &artifact_hash));
         return reader;
     }
 };

@@ -1168,8 +1168,9 @@ fn hashTarget() [32]u8 {
 
 fn hashCompiler() [32]u8 {
     var hasher = std.crypto.hash.Blake3.init(.{});
-    hashTaggedBytes(&hasher, "compiler-version", compiler_identity.compiler_compatibility_id);
-    hashTaggedBytes(&hasher, "compiler-artifact-hash", &compiler_identity.compiler_artifact_hash);
+    const artifact_hash = compiler_identity.artifactHash();
+    hashTaggedBytes(&hasher, "compiler-version", compiler_identity.compatibilityId());
+    hashTaggedBytes(&hasher, "compiler-artifact-hash", &artifact_hash);
     var digest: [32]u8 = undefined;
     hasher.final(&digest);
     return digest;

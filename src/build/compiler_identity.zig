@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const NamedFile = struct { name: []const u8, path: []const u8 };
+const RootExtension = struct { prefix: []const u8, ext: []const u8 };
 
 /// Hash declared source, toolchain, dependency, and semantic option inputs.
 pub fn main(init: std.process.Init) !void {
@@ -21,6 +22,9 @@ pub fn main(init: std.process.Init) !void {
     var output: ?[]const u8 = null;
     var files: std.ArrayList(NamedFile) = .empty;
     var options: std.ArrayList([]const u8) = .empty;
+    var excluded_dirs: std.ArrayList([]const u8) = .empty;
+    var excluded_files: std.ArrayList([]const u8) = .empty;
+    var root_exts: std.ArrayList(RootExtension) = .empty;
     var i: usize = 1;
     while (i < args.len) {
         const flag = args[i];
@@ -37,6 +41,14 @@ pub fn main(init: std.process.Init) !void {
             output = args[i];
         } else if (std.mem.eql(u8, flag, "--option")) {
             try options.append(allocator, args[i]);
+        } else if (std.mem.eql(u8, flag, "--exclude-dir")) {
+            try excluded_dirs.append(allocator, args[i]);
+        } else if (std.mem.eql(u8, flag, "--exclude-file")) {
+            try excluded_files.append(allocator, args[i]);
+        } else if (std.mem.eql(u8, flag, "--root-ext")) {
+            if (i + 1 == args.len) return error.MissingArgument;
+            try root_exts.append(allocator, .{ .prefix = args[i], .ext = args[i + 1] });
+            i += 1;
         } else if (std.mem.eql(u8, flag, "--file")) {
             if (i + 1 == args.len) return error.MissingArgument;
             try files.append(allocator, .{ .name = args[i], .path = args[i + 1] });
@@ -46,7 +58,7 @@ pub fn main(init: std.process.Init) !void {
     }
     var root = try std.Io.Dir.cwd().openDir(init.io, source_root orelse return error.MissingSourceRoot, .{ .iterate = true });
     defer root.close(init.io);
-    const digest = try identity(allocator, init.io, root, zig_exe orelse return error.MissingZigExecutable, files.items, options.items);
+    const digest = try identity(allocator, init.io, root, zig_exe orelse return error.MissingZigExecutable, files.items, options.items, excluded_dirs.items, excluded_files.items, root_exts.items);
     var out: std.Io.Writer.Allocating = .init(init.gpa);
     defer out.deinit();
     try out.writer.writeAll("//! Generated compiler compatibility identity.\n\n");
@@ -95,8 +107,35 @@ pub fn main(init: std.process.Init) !void {
         \\}
         \\pub const compiler_compatibility_id: []const u8 = &@import("std").fmt.bytesToHex(compiler_compatibility_hash, .lower);
         \\
+        \\// Function accessors keep incremental compilation from invalidating
+        \\// callers (such as BuildEnv) when only the identity value changes.
+        \\pub fn artifactHash() [32]u8 {
+        \\    return compiler_artifact_hash;
+        \\}
+        \\pub fn artifactId() []const u8 {
+        \\    return compiler_artifact_id;
+        \\}
+        \\pub fn compatibilityHash() [32]u8 {
+        \\    return compiler_compatibility_hash;
+        \\}
+        \\pub fn compatibilityId() []const u8 {
+        \\    return compiler_compatibility_id;
+        \\}
+        \\
     );
-    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = output orelse return error.MissingOutput, .data = out.written() });
+    const output_path = output orelse return error.MissingOutput;
+    if (std.fs.path.dirname(output_path)) |parent| {
+        if (parent.len > 0) try std.Io.Dir.cwd().createDirPath(init.io, parent);
+    }
+    // Avoid rewriting an identical output file (important when `-Dincremental --watch`
+    // writes to a stable path watched by the compiler).
+    if (std.Io.Dir.cwd().readFileAlloc(init.io, output_path, allocator, .unlimited)) |existing| {
+        if (std.mem.eql(u8, existing, out.written())) return;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = output_path, .data = out.written() });
 }
 
 fn lessString(_: void, left: []const u8, right: []const u8) bool {
@@ -128,7 +167,43 @@ fn fileDigest(allocator: Allocator, io: std.Io, directory: std.Io.Dir, path: []c
     return digest;
 }
 
-fn identity(allocator: Allocator, io: std.Io, root: std.Io.Dir, zig_exe: []const u8, files: []NamedFile, options: [][]const u8) ![32]u8 {
+fn isExcludedPath(
+    name: []const u8,
+    excluded_dirs: []const []const u8,
+    excluded_files: []const []const u8,
+    root_exts: []const RootExtension,
+) bool {
+    for (excluded_files) |file| {
+        if (std.mem.eql(u8, name, file)) return true;
+    }
+    for (excluded_dirs) |dir| {
+        if (std.mem.eql(u8, name, dir)) return true;
+        if (name.len > dir.len and std.mem.startsWith(u8, name, dir) and name[dir.len] == '/') return true;
+    }
+    // If `--root-ext <dir> <ext>` rules exist for this path's top-level dir,
+    // require a matching extension; top-level files (e.g. build.zig) are unaffected.
+    var has_rule_for_prefix = false;
+    const ext = std.fs.path.extension(name);
+    for (root_exts) |rule| {
+        if (name.len > rule.prefix.len and std.mem.startsWith(u8, name, rule.prefix) and name[rule.prefix.len] == '/') {
+            has_rule_for_prefix = true;
+            if (std.mem.eql(u8, ext, rule.ext)) return false;
+        }
+    }
+    return has_rule_for_prefix;
+}
+
+fn identity(
+    allocator: Allocator,
+    io: std.Io,
+    root: std.Io.Dir,
+    zig_exe: []const u8,
+    files: []NamedFile,
+    options: [][]const u8,
+    excluded_dirs: []const []const u8,
+    excluded_files: []const []const u8,
+    root_exts: []const RootExtension,
+) ![32]u8 {
     var hasher = Sha256.init(.{});
     field(&hasher, "roc-compiler-compatibility-v1");
     field(&hasher, @import("builtin").zig_version_string);
@@ -168,6 +243,10 @@ fn identity(allocator: Allocator, io: std.Io, root: std.Io.Dir, zig_exe: []const
     for (paths.items) |path| {
         const name = try allocator.dupe(u8, path);
         std.mem.replaceScalar(u8, name, '\\', '/');
+        if (isExcludedPath(name, excluded_dirs, excluded_files, root_exts)) {
+            allocator.free(name);
+            continue;
+        }
         try sources.append(allocator, .{ .path = path, .name = name });
     }
     std.mem.sort(SourceFile, sources.items, {}, struct {
@@ -205,4 +284,20 @@ test "length-delimited fields distinguish ambiguous input concatenation" {
     field(&right, "a");
     field(&right, "bc");
     try std.testing.expect(!std.mem.eql(u8, &left.finalResult(), &right.finalResult()));
+}
+
+test "isExcludedPath matches exact files, directory prefixes, and root extensions" {
+    const dirs = [_][]const u8{"src/compile/test"};
+    const files = [_][]const u8{"vendor/zig_test_runner.zig"};
+    const exts = [_]RootExtension{
+        .{ .prefix = "src", .ext = ".zig" },
+        .{ .prefix = "vendor", .ext = ".zon" },
+    };
+    try std.testing.expect(isExcludedPath("src/compile/test/foo.zig", &dirs, &files, &exts));
+    try std.testing.expect(isExcludedPath("src/compile/test/sub/bar.zig", &dirs, &files, &exts));
+    try std.testing.expect(!isExcludedPath("src/compile/test_helper.zig", &dirs, &files, &exts));
+    try std.testing.expect(isExcludedPath("src/compile/README.md", &dirs, &files, &exts));
+    try std.testing.expect(!isExcludedPath("build.zig.zon", &dirs, &files, &exts));
+    try std.testing.expect(isExcludedPath("vendor/zig_test_runner.zig", &dirs, &files, &exts));
+    try std.testing.expect(!isExcludedPath("vendor/pkg/build.zig.zon", &dirs, &files, &exts));
 }
