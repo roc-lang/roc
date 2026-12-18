@@ -6554,7 +6554,7 @@ test "issue 13791: comment inside an empty type header argument list is preserve
     // Formatting must keep the `# c` comment; it must not be dropped along with the empty `()`.
     const result = try moduleFmtsStable(std.testing.allocator, "Foo(# c\n) : {}", false);
     defer std.testing.allocator.free(result);
-    try std.testing.expect(std.mem.indexOf(u8, result, "# c") != null);
+    try std.testing.expect(std.mem.find(u8, result, "# c") != null);
 }
 
 test "an empty type header argument list keeps its parentheses only around a comment" {
