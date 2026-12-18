@@ -523,6 +523,17 @@ const AllocationKey = struct {
     layout_idx: layout.Idx,
     count: usize,
     kind: enum { value, list, string, erased },
+
+    /// A mix of the key's words: an address alone nearly always tells
+    /// allocations apart, so the mix need not be a cryptographic one.
+    pub fn hash(key: AllocationKey) u64 {
+        var mixed: u64 = @as(u64, key.address) *% 0x9E3779B97F4A7C15;
+        mixed ^= ((@as(u64, @backingInt(key.plan)) << 32) | @backingInt(key.layout_idx)) *% 0xC2B2AE3D27D4EB4F;
+        mixed ^= (@as(u64, key.count) << 2 | @intFromEnum(key.kind)) *% 0x165667B19E3779F9;
+        mixed ^= mixed >> 32;
+        mixed *%= 0xD6E8FEB86659FD93;
+        return mixed ^ (mixed >> 29);
+    }
 };
 
 /// The root freezer over graph `GraphT`: a `frozen_graph.Graph` of

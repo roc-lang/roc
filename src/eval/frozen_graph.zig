@@ -251,6 +251,9 @@ pub fn Graph(comptime AllocationKey: type) type {
 /// the words that point into the block, each holding the block offset it
 /// points at. It has `Graph`'s interface, with every destination in the one
 /// block, so the root freezer writes either form.
+///
+/// `AllocationKey` declares `hash`, the hash of a key, which the allocation
+/// table reads for every allocation each time it grows.
 pub fn ImageGraph(comptime AllocationKey: type) type {
     return struct {
         const Self = @This();
@@ -317,9 +320,7 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
         };
 
         fn keyHash(key: AllocationKey) u64 {
-            var hasher = std.hash.Wyhash.init(0);
-            std.hash.autoHash(&hasher, key);
-            return hasher.final();
+            return key.hash();
         }
 
         pub fn deinit(self: *Self) void {
@@ -704,9 +705,17 @@ fn invariant(comptime message: []const u8) noreturn {
     compilerInvariant("frozen graph invariant violated: {s}", .{message});
 }
 
+const TestKey = struct {
+    id: u32,
+
+    fn hash(key: TestKey) u64 {
+        return key.id;
+    }
+};
+
 test "ImageGraph.mergeEqualAllocations preserves RC headers for zero-byte allocations" {
     const gpa = std.testing.allocator;
-    var graph = ImageGraph(u32){
+    var graph = ImageGraph(TestKey){
         .allocator = gpa,
         .program = undefined,
     };
@@ -723,11 +732,11 @@ test "ImageGraph.mergeEqualAllocations preserves RC headers for zero-byte alloca
     // seg 1 (8 bytes): start=48, payload=56, end=64 == seg 2 start
     // seg 2 (0 bytes): start=64, payload=72, end=72 == seg 3 start
     // seg 3 (0 bytes): start=72, payload=80, end=80
-    const s0 = try graph.reserveAllocation(0, 0, 8, false, null);
-    const s1 = try graph.reserveAllocation(1, 8, 8, false, null);
+    const s0 = try graph.reserveAllocation(.{ .id = 0 }, 0, 8, false, null);
+    const s1 = try graph.reserveAllocation(.{ .id = 1 }, 8, 8, false, null);
     try graph.writeWord(s1.dest, 0xdeadbeefcafebabe);
-    const s2 = try graph.reserveAllocation(2, 0, 8, false, null);
-    const s3 = try graph.reserveAllocation(3, 0, 8, false, null);
+    const s2 = try graph.reserveAllocation(.{ .id = 2 }, 0, 8, false, null);
+    const s3 = try graph.reserveAllocation(.{ .id = 3 }, 0, 8, false, null);
 
     try graph.relocate(root_dest.offsetBy(0), s0.dest);
     try graph.relocate(root_dest.offsetBy(8), s1.dest);
@@ -758,7 +767,7 @@ test "ImageGraph.mergeEqualAllocations preserves RC headers for zero-byte alloca
 
 test "ImageGraph.mergeEqualAllocations preserves reordered and 16-byte-header zero-byte allocations" {
     const gpa = std.testing.allocator;
-    var graph = ImageGraph(u32){
+    var graph = ImageGraph(TestKey){
         .allocator = gpa,
         .program = undefined,
     };
@@ -769,10 +778,10 @@ test "ImageGraph.mergeEqualAllocations preserves reordered and 16-byte-header ze
     const root_dest = try graph.root(32, 8);
     try graph.writeWord(root_dest.offsetBy(24), 0xfeedface);
 
-    const s0 = try graph.reserveAllocation(0, 0, 16, true, 0);
-    const s1 = try graph.reserveAllocation(1, 8, 8, false, null);
+    const s0 = try graph.reserveAllocation(.{ .id = 0 }, 0, 16, true, 0);
+    const s1 = try graph.reserveAllocation(.{ .id = 1 }, 8, 8, false, null);
     try graph.writeWord(s1.dest, 0x1122334455667788);
-    const s2 = try graph.reserveAllocation(2, 0, 16, true, 0);
+    const s2 = try graph.reserveAllocation(.{ .id = 2 }, 0, 16, true, 0);
 
     try graph.relocate(root_dest.offsetBy(0), s1.dest);
     try graph.relocate(root_dest.offsetBy(8), s0.dest);
