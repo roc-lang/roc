@@ -15240,7 +15240,12 @@ test "provenance: an overflow inside a TCE loop reports the overflowing line" {
 fn dictInsertLoopInterpreterPeakBytes(lowered: *const lir.CheckedPipeline.LoweredProgram, iterations: u64) (TestError || error{MemoryLeak})!usize {
     var runtime_env = eval.RuntimeHostEnv.init(std.testing.allocator);
     defer runtime_env.deinit();
-    var peak_allocator = PeakAllocator{ .child = std.testing.allocator };
+    // The peak counts the bytes the interpreter asks for. Whether a growing
+    // block resizes in place, or is copied while the old one is still held,
+    // depends on the heap state earlier runs left behind, so no block grows
+    // in place.
+    var deterministic = base.DeterministicAllocator.init(std.testing.allocator);
+    var peak_allocator = PeakAllocator{ .child = deterministic.allocator() };
     const allocator = peak_allocator.allocator();
     {
         const result = &lowered.lir_result;
