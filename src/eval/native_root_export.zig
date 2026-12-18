@@ -138,15 +138,9 @@ pub fn slotFromImage(
     errdefer allocator.free(root_relocations);
     const block_relocations = try allocator.alloc(static_data.StaticDataRelocation, image.pointers.len - root_pointers);
     errdefer allocator.free(block_relocations);
-    const block_symbol: static_data.StaticDataSymbolId = @fromBackingInt(1);
-    for (image.pointers[0..root_pointers], root_relocations) |offset, *relocation| {
-        relocation.* = .{ .offset = offset, .target_symbol_name = block_name, .target = .{ .data_symbol = block_symbol }, .addend = @intCast(std.mem.readInt(u64, root_bytes[offset..][0..8], .little)) };
-        std.mem.writeInt(u64, root_bytes[offset..][0..8], 0, .little);
-    }
-    for (image.pointers[root_pointers..], block_relocations) |offset, *relocation| {
-        relocation.* = .{ .offset = offset, .target_symbol_name = block_name, .target = .{ .data_symbol = block_symbol }, .addend = @intCast(std.mem.readInt(u64, block_bytes[offset..][0..8], .little)) };
-        std.mem.writeInt(u64, block_bytes[offset..][0..8], 0, .little);
-    }
+    const names: ImageSymbols = .{ .root = root_name, .block = block_name, .root_size = image.root_size };
+    for (image.pointers[0..root_pointers], root_relocations) |offset, *relocation| relocation.* = names.relocation(root_bytes, offset);
+    for (image.pointers[root_pointers..], block_relocations) |offset, *relocation| relocation.* = names.relocation(block_bytes, offset);
     exports[0] = .{
         .symbol_name = root_name,
         .value_id = slot,
@@ -166,6 +160,30 @@ pub fn slotFromImage(
     };
     return exports;
 }
+
+/// The two exports of a slot read from an image (`slotFromImage`): the
+/// root, export 0, and the whole image's block, export 1.
+const ImageSymbols = struct {
+    root: []const u8,
+    block: []const u8,
+    root_size: usize,
+
+    /// The relocation of the pointer word at `offset` of `bytes`, which
+    /// holds the image offset it points at: into the root's export for a
+    /// target in the root, else into the block's. The word becomes zero,
+    /// its target the relocation's addend.
+    fn relocation(names: ImageSymbols, bytes: []u8, offset: u32) static_data.StaticDataRelocation {
+        const target: usize = @intCast(std.mem.readInt(u64, bytes[offset..][0..8], .little));
+        std.mem.writeInt(u64, bytes[offset..][0..8], 0, .little);
+        const in_root = target < names.root_size;
+        return .{
+            .offset = offset,
+            .target_symbol_name = if (in_root) names.root else names.block,
+            .target = .{ .data_symbol = if (in_root) @fromBackingInt(0) else @fromBackingInt(1) },
+            .addend = @intCast(target),
+        };
+    }
+};
 
 fn orderOffset(context: u32, item: u32) std.math.Order {
     return std.math.order(context, item);
