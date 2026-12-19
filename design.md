@@ -9440,6 +9440,17 @@ Unguarded hoisted roots use the same compile-time constant rules as ordinary
 top-level constants. A failure produced while evaluating one is a checking-time
 failure reported at the hoisted expression's original source region.
 
+A program that still runs after such a failure crashes at the binding's
+declaration, in source order with the procedure's effects, and it crashes there
+whether or not any use of the binder runs. A successful binding root needs no
+declaration in the runtime body, because every use restores its value. A root
+whose stored value is a failure, or whose outcome the program being lowered does
+not have yet, leaves a read of the root in the declaration's place, whose value
+is discarded. That read crashes when the evaluation failed, like any
+compile-time value read, and no pass may drop or move it. The binder's uses
+restore the root in every case, so a closure's captures do not depend on the
+outcome.
+
 Guarded roots are evaluated at compile time exactly like unguarded roots, and a
 successful guarded root is restored like any other. Their failure behavior is
 explicit and different, because a guarded expression runs only when the program
