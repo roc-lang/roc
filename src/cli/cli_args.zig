@@ -3439,14 +3439,15 @@ test "golden help: roc test --help" {
         \\  [ROC_FILE] The .roc file to test [default: main.roc]
         \\
         \\Options:
-        \\      --opt=<opt>                     Execution mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
-        \\      --specialize=<yes|no>           Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
-        \\      --main=<main>                   The .roc file of the main app/package module to resolve dependencies from
-        \\      --verbose                       Enable verbose output showing individual test results
-        \\      --timings                       Show how long each compilation and test phase took
-        \\      --no-cache                      Disable compilation caching, force re-run all tests
-        \\      --watch                         Re-run when source inputs change
-        \\  -j, --jobs=<N>                      Max worker threads for parallel compilation (default: auto-detect CPU count)
+        \\      --opt=<opt>                      Execution mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
+        \\      --specialize=<yes|no>            Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
+        \\      --pure=<only|included|excluded>  Which expects run: both `expect` and `expect!` (included, the default), only `expect` (only), or only `expect!` (excluded)
+        \\      --main=<main>                    The .roc file of the main app/package module to resolve dependencies from
+        \\      --verbose                        Enable verbose output showing individual test results
+        \\      --timings                        Show how long each compilation and test phase took
+        \\      --no-cache                       Disable compilation caching, force re-run all tests
+        \\      --watch                          Re-run when source inputs change
+        \\  -j, --jobs=<N>                       Max worker threads for parallel compilation (default: auto-detect CPU count)
         \\      --replace-dep OLD NEW    Load NEW wherever a dependency declares exactly OLD, for this invocation only.
         \\                               Each is a complete package URL or a path to a root .roc file; repeatable.
         \\                               Run `roc deps` to see the declared sources
@@ -3454,7 +3455,7 @@ test "golden help: roc test --help" {
         \\      --max-transitive-mb=<N>  Combined size limit in MB for each direct dependency's transitive packages
         \\                               (defaults: packages 100, platforms 512; 0 for unlimited)
         \\                               Also caps each platform bundle during extraction
-        \\  -h, --help                          Print help
+        \\  -h, --help                           Print help
         \\
     );
 }
