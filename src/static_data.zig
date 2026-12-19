@@ -652,8 +652,7 @@ const StaticInitializerMachine = struct {
             return root;
         }
         if (value.callable.get()) |procedure| {
-            const allocation = try self.erasedCallableAllocation(value.layout_idx, procedure, 0);
-            const root = try self.pointerValue(value.layout_idx, allocation.id, 0);
+            const root = try self.freezeCallable(procedure, null, .none, value.layout_idx);
             self.static_roots[raw] = root;
             return root;
         }
@@ -1228,33 +1227,31 @@ const StaticInitializerMachine = struct {
                     .list => |elem| elem,
                     .pending, .layout_only, .zst, .scalar, .str, .box, .tuple, .record, .tag_union, .named, .fn_value, .erased_fn, .boxy_fn => staticDataInvariant("stored list had a non-list const plan"),
                 };
-                const value = switch (list.items) {
-                    .empty => try self.storedListValue(request.layout_idx, 0, list.capacity, null),
-                    .nodes => |items| nodes: {
-                        const descriptor = try self.storedListValue(request.layout_idx, items.len, list.capacity, null);
-                        const abi = self.layouts().builtinListAbi(request.layout_idx);
-                        if (items.len == 0 or abi.elem_size == 0) break :nodes descriptor;
-                        const elem_layout = abi.elem_layout_idx orelse staticDataInvariant("non-ZST stored list had no element layout");
-                        const allocation = try self.addAllocation(
-                            elem_layout,
-                            @as(usize, abi.elem_size) * items.len,
-                            abi.elem_alignment,
-                            abi.contains_refcounted,
-                            if (abi.contains_refcounted) items.len else null,
-                        );
-                        try descriptor.relocations.append(a, .{ .offset = 0, .target = .{ .allocation = allocation.id } });
-                        try pending.ensureUnusedCapacity(a, items.len);
-                        var index = items.len;
-                        while (index > 0) {
-                            index -= 1;
-                            pending.appendAssumeCapacity(.{
-                                .dest = allocation.payload,
-                                .offset = @intCast(index * abi.elem_size),
-                                .request = .{ .node = items[index], .plan = elem_plan, .layout_idx = elem_layout },
-                            });
-                        }
-                        break :nodes descriptor;
-                    },
+                const value = value: {
+                    const items = list.items;
+                    const descriptor = try self.storedListValue(request.layout_idx, items.len, list.capacity, null);
+                    const abi = self.layouts().builtinListAbi(request.layout_idx);
+                    if (items.len == 0 or abi.elem_size == 0) break :value descriptor;
+                    const elem_layout = abi.elem_layout_idx orelse staticDataInvariant("non-ZST stored list had no element layout");
+                    const allocation = try self.addAllocation(
+                        elem_layout,
+                        @as(usize, abi.elem_size) * items.len,
+                        abi.elem_alignment,
+                        abi.contains_refcounted,
+                        if (abi.contains_refcounted) items.len else null,
+                    );
+                    try descriptor.relocations.append(a, .{ .offset = 0, .target = .{ .allocation = allocation.id } });
+                    try pending.ensureUnusedCapacity(a, items.len);
+                    var index = items.len;
+                    while (index > 0) {
+                        index -= 1;
+                        pending.appendAssumeCapacity(.{
+                            .dest = allocation.payload,
+                            .offset = @intCast(index * abi.elem_size),
+                            .request = .{ .node = items[index], .plan = elem_plan, .layout_idx = elem_layout },
+                        });
+                    }
+                    break :value descriptor;
                 };
                 try self.copyInto(write.dest, write.offset, try self.rememberStored(key, value), size);
             },
@@ -2334,40 +2331,6 @@ const StaticInitializerMachine = struct {
         if (capture) |value| try self.copyInto(allocation.payload, capture_offset, value, @intCast(capture_size));
         return try self.pointerValue(target_layout, allocation.id, 0);
     }
-
-    /// Where an erased callable's capture bytes start in its payload.
-    fn erasedCaptureOffset(self: *const StaticInitializerMachine) u32 {
-        return builtins.erased_callable.capture_offset + self.lowered.lir_result.erased_capture_prefix;
-    }
-
-    /// The allocation of an erased callable of `procedure` with `capture_size`
-    /// capture bytes: its function pointer written, its `on_drop` and capture
-    /// bytes left zeroed.
-    fn erasedCallableAllocation(
-        self: *StaticInitializerMachine,
-        target_layout: layout.Idx,
-        procedure: lir.LIR.LirProcSpecId,
-        capture_size: usize,
-    ) Allocator.Error!NewAllocation {
-        // The program's erased callables reserve its capture prefix before
-        // their captures, as the code packing one does; the prefix stays
-        // zeroed, since a static value is never dropped and nothing reads it.
-        const prefix: u32 = self.lowered.lir_result.erased_capture_prefix;
-        const allocation = try self.addAllocation(
-            target_layout,
-            builtins.erased_callable.payloadSize(prefix + capture_size),
-            builtins.erased_callable.payload_alignment,
-            builtins.erased_callable.allocation_has_refcounted_children,
-            null,
-        );
-        try allocation.payload.relocations.append(self.allocator(), .{
-            .offset = 0,
-            .target = .{ .procedure = procedure },
-            .kind = .function_pointer,
-            .callable_capture_offset = self.erasedCaptureOffset(),
-        });
-        return allocation;
-    }
 };
 
 /// Selects which closed LIR initializers are frozen into static-data exports.
@@ -3354,5 +3317,50 @@ test "completed value parts encode a field's explicit box in immutable storage" 
         const backing = machine.allocations.items[@backingInt(value.relocations.items[0].target.allocation)].payload;
         try std.testing.expectEqual(@as(u8, 23), backing.bytes[0]);
         try std.testing.expectEqual(@as(usize, width.size()), backing.bytes.len);
+    }
+}
+
+// A capture-free static callable is laid out for the target's word size:
+// its header is four target words, so on a 32-bit target its payload is
+// 16 bytes and its capture offset is 16, not the 64-bit host's 32.
+test "capture-free static callable uses the target word size at both target widths" {
+    const allocator = std.testing.allocator;
+    for ([_]@import("base").target.TargetUsize{ .u32, .u64 }) |width| {
+        var lowered = lir.CheckedPipeline.LoweredProgram{
+            .lir_result = try lir.Program.Result.init(allocator, width),
+            .main_proc = null,
+            .target_usize = width,
+            .runtime_value_schemas = lir.CheckedPipeline.RuntimeValueSchemaStore.init(allocator),
+        };
+        defer lowered.deinit();
+        const program = &lowered.lir_result;
+        const callable_layout = try program.layouts.insertErasedCallable();
+        const local_id = try program.store.addLocal(.{ .layout_idx = .zst });
+        const ret = try program.store.addCFStmt(.{ .ret = .{ .value = local_id } }, .test_fixture);
+        const proc = try program.store.addProcSpec(.{
+            .identity = lir.LIR.ProcIdentity.forTest(0),
+            .name = program.store.freshSyntheticSymbol(),
+            .args = .empty(),
+            .frame_locals = try program.store.addLocalSpan(&.{local_id}),
+            .join_points = .empty(),
+            .body = .some(ret),
+            .ret_layout = .zst,
+            .abi = .roc,
+        }, .none);
+        const callable_id: lir.LIR.StaticDataId = @fromBackingInt(@intCast(program.static_data_values.items.len));
+        try program.static_data_values.append(allocator, .{
+            .initializer = .none,
+            .layout_idx = callable_layout,
+            .callable = .some(proc),
+        });
+        var machine = try StaticInitializerMachine.init(allocator, &lowered, .{}, width);
+        defer machine.deinit();
+        const callable = try machine.evaluateStatic(callable_id);
+        try std.testing.expectEqual(@as(usize, 1), machine.allocations.items.len);
+        const payload = machine.allocations.items[@backingInt(callable.relocations.items[0].target.allocation)].payload;
+        const prefix = program.erased_capture_prefix;
+        try std.testing.expectEqual(proc, payload.relocations.items[0].target.procedure);
+        try std.testing.expectEqual(@as(?u32, builtins.erased_callable.captureOffset(width.size()) + prefix), payload.relocations.items[0].callable_capture_offset);
+        try std.testing.expectEqual(builtins.erased_callable.payloadSizeFor(width.size(), prefix), payload.bytes.len);
     }
 }

@@ -28,6 +28,9 @@
 //! volume as the cache can begin as a clone of it.
 const std = @import("std");
 const host_prelink = @import("../host_prelink.zig");
+const UnwindInfo = @import("UnwindInfo.zig");
+const eh_frame = @import("backend").dev.object.eh_frame;
+const eh_frame_link = @import("../eh_frame_link.zig");
 const Allocator = std.mem.Allocator;
 const macho = std.macho;
 
@@ -46,18 +49,76 @@ pub fn trampolineSize(arm64: bool) u64 {
 pub fn pageSize(arm64: bool) u64 {
     return if (arm64) 0x4000 else 0x1000;
 }
-/// The load commands a patch link adds: the text segment with one section,
-/// the data segment with two, the debug segment with three.
-pub const app_load_commands: u32 = (72 + 80) + (72 + 2 * 80) + (72 + 3 * 80);
+/// The segment commands a patch link adds: the text segment with one
+/// section, the data segment with two, the debug segment with three.
+pub const app_segment_commands: u32 = (72 + 80) + (72 + 2 * 80) + (72 + 3 * 80);
+/// The load commands a patch link adds: the app's segments, and the code
+/// signature's, which the host leaves to the patch link, as only the output
+/// is signed and the link of the host would hash every page for nothing.
+pub const app_load_commands: u32 = app_segment_commands + @sizeOf(macho.linkedit_data_command);
 /// Room reserved in the host's load commands for them.
 pub const headerpad: u32 = 0x1000;
 
 const prov_section = "__roc_prov";
 const tramp_section = "__roc_tramp";
+/// The room in `__TEXT` a patch link writes the executable's unwind tables
+/// into (`PatchLink.zig`).
+pub const unwind_section = "__roc_unwind";
+/// The code section that anchors the host's `__unwind_info` (`linkObject`).
+const unwind_anchor_section = "__roc_unw_anchor";
+const unwind_anchor_size = 4;
+const compact_unwind_entry_size = 32;
+
+/// The unwind room's size is a class: 64 KiB times a power of 4. The room
+/// holds the host's own tables (`hostUnwindNeed`), and what they leave
+/// (`View.unwindCapacity`) holds the program's. A host's key names its
+/// class: the smallest whose room holds the program's tables
+/// (`PatchLink.Program.unwind_need`) beside the host's, so one link of the
+/// host serves every program whose need is within what its tables leave.
+pub const UnwindClass = u4;
+/// The largest class, whose 4 GiB room is as far as a Mach-O section's
+/// 32-bit file offset reaches.
+pub const max_unwind_class: UnwindClass = 8;
+
+/// The size of the room of `class`.
+pub fn unwindClassSize(class: UnwindClass) u64 {
+    std.debug.assert(class <= max_unwind_class);
+    return @as(u64, 64 << 10) << (2 * @as(u6, class));
+}
+
+/// The smallest class whose room holds `need` bytes, or null when none
+/// does.
+pub fn unwindClass(need: u64) ?UnwindClass {
+    var class: UnwindClass = 0;
+    while (unwindClassSize(class) < need) {
+        if (class == max_unwind_class) return null;
+        class += 1;
+    }
+    return class;
+}
+
+/// The room a linked host needs for its own unwind tables, at most, in a
+/// patch link: its `__eh_frame` records, 4-aligned, and its part of the
+/// rebuilt `__unwind_info` (`UnwindInfo.hostSize`), rounded to the room's
+/// 8-byte alignment, which a patch link's leftover room header keeps. It
+/// does not depend on the room's size, which `linkObject` places after the
+/// host's code.
+pub fn hostUnwindNeed(exe: []const u8) FinishError!u64 {
+    var parsed: Executable.Parsed = undefined;
+    const image = parsed.parse(exe) catch return error.UnexpectedHostLayout;
+    const tables = image.unwindTables() orelse return error.UnexpectedHostLayout;
+    const host_unwind = UnwindInfo.parse(exe[tables.unwind_info.offset..][0..@intCast(tables.unwind_info.size)]) catch return error.UnexpectedHostLayout;
+    var records_end: u64 = 0;
+    if (tables.eh_frame) |section| {
+        records_end = eh_frame_link.recordsEnd(exe[section.offset..][0..@intCast(section.size)]) orelse return error.UnexpectedHostLayout;
+    }
+    return std.mem.alignForward(u64, std.mem.alignForward(u64, records_end, 4) + UnwindInfo.hostSize(host_unwind), 8);
+}
 
 /// The generated object of a host link, for arm64 or x86_64. `provides` and
-/// `keep` must be sorted and distinct.
-pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, keep: []const []const u8) Allocator.Error![]u8 {
+/// `keep` must be sorted and distinct. `unwind_reserve` is the size of the
+/// room in `__TEXT` for the unwind tables.
+pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, keep: []const []const u8, unwind_reserve: u64) Allocator.Error![]u8 {
     const trampoline_size = trampolineSize(arm64);
     var procedures: u32 = 0;
     var data_size: u64 = 0;
@@ -68,7 +129,7 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
     const text_prov_size: u64 = procedures * procedure_window;
     const tramp_size: u64 = keep.len * trampoline_size;
     const SectionSpec = struct { segname: []const u8, sectname: []const u8, size: u64, flags: u32, @"align": u32 };
-    var specs: [3]SectionSpec = undefined;
+    var specs: [6]SectionSpec = undefined;
     var section_count: usize = 0;
     // Section ordinals the symbols refer to, 1-based; 0 when absent.
     var text_prov_ordinal: u8 = 0;
@@ -90,6 +151,20 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
         section_count += 1;
         data_prov_ordinal = @intCast(section_count);
     }
+    // The unwind room: zeros, which the host's own unwind tables never
+    // reference.
+    specs[section_count] = .{ .segname = "__TEXT", .sectname = unwind_section, .size = unwind_reserve, .flags = macho.S_ATTR_NO_DEAD_STRIP, .@"align" = 3 };
+    section_count += 1;
+    // A trap with a compact unwind entry that says it has no frame to
+    // unwind: the linker writes `__unwind_info` only for an executable with
+    // such an entry, and a patch link rebuilds the host's table, so the
+    // host has one whatever its own objects carry.
+    specs[section_count] = .{ .segname = "__TEXT", .sectname = unwind_anchor_section, .size = unwind_anchor_size, .flags = code_flags, .@"align" = 2 };
+    section_count += 1;
+    const anchor_ordinal: u8 = @intCast(section_count);
+    specs[section_count] = .{ .segname = "__LD", .sectname = "__compact_unwind", .size = compact_unwind_entry_size, .flags = macho.S_ATTR_DEBUG, .@"align" = 3 };
+    section_count += 1;
+    const compact_unwind_ordinal: u8 = @intCast(section_count);
     const sections = specs[0..section_count];
 
     const header_size: usize = 32;
@@ -100,7 +175,7 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
     const commands_size = segment_size + symtab_size + dysymtab_size + build_version_size;
     const contents_offset = header_size + commands_size;
     // Sections contiguous in one address space, each 16-aligned.
-    var addrs: [3]u64 = undefined;
+    var addrs: [6]u64 = undefined;
     var total: u64 = 0;
     for (sections, 0..) |section, index| {
         total = std.mem.alignForward(u64, total, window_align);
@@ -109,9 +184,12 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
     }
     const contents_size: usize = @intCast(total);
     const reloc_offset = contents_offset + contents_size;
-    const reloc_size = keep.len * 8;
+    // The trampolines' relocations, then the compact unwind entry's.
+    const compact_unwind_reloc_offset = reloc_offset + keep.len * 8;
+    const reloc_size = keep.len * 8 + 8;
     const symtab_offset = std.mem.alignForward(usize, reloc_offset + reloc_size, 8);
-    const symbol_count = provides.len + keep.len;
+    // The anchor's local symbol, the provides, the kept names.
+    const symbol_count = 1 + provides.len + keep.len;
     const strtab_offset = symtab_offset + symbol_count * 16;
 
     var out: std.ArrayList(u8) = .empty;
@@ -145,9 +223,13 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
         std.mem.writeInt(u64, entry[40..48], section.size, .little);
         std.mem.writeInt(u32, entry[48..52], @intCast(contents_offset + addrs[index]), .little);
         std.mem.writeInt(u32, entry[52..56], section.@"align", .little);
-        const is_tramp = index + 1 == tramp_ordinal;
-        std.mem.writeInt(u32, entry[56..60], if (is_tramp) @intCast(reloc_offset) else 0, .little);
-        std.mem.writeInt(u32, entry[60..64], if (is_tramp) @intCast(keep.len) else 0, .little);
+        if (index + 1 == tramp_ordinal) {
+            std.mem.writeInt(u32, entry[56..60], @intCast(reloc_offset), .little);
+            std.mem.writeInt(u32, entry[60..64], @intCast(keep.len), .little);
+        } else if (index + 1 == compact_unwind_ordinal) {
+            std.mem.writeInt(u32, entry[56..60], @intCast(compact_unwind_reloc_offset), .little);
+            std.mem.writeInt(u32, entry[60..64], 1, .little);
+        }
         std.mem.writeInt(u32, entry[64..68], section.flags, .little);
         at += 80;
     }
@@ -161,9 +243,11 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
     at += symtab_size;
     std.mem.writeInt(u32, bytes[at..][0..4], @backingInt(macho.LC.DYSYMTAB), .little);
     std.mem.writeInt(u32, bytes[at + 4 ..][0..4], dysymtab_size, .little);
-    // ilocalsym 0, nlocalsym 0; iextdefsym 0, nextdefsym; iundefsym, nundefsym.
+    // ilocalsym 0, nlocalsym 1; iextdefsym 1, nextdefsym; iundefsym, nundefsym.
+    std.mem.writeInt(u32, bytes[at + 12 ..][0..4], 1, .little);
+    std.mem.writeInt(u32, bytes[at + 16 ..][0..4], 1, .little);
     std.mem.writeInt(u32, bytes[at + 20 ..][0..4], @intCast(provides.len), .little);
-    std.mem.writeInt(u32, bytes[at + 24 ..][0..4], @intCast(provides.len), .little);
+    std.mem.writeInt(u32, bytes[at + 24 ..][0..4], @intCast(1 + provides.len), .little);
     std.mem.writeInt(u32, bytes[at + 28 ..][0..4], @intCast(keep.len), .little);
     at += dysymtab_size;
     std.mem.writeInt(u32, bytes[at..][0..4], @backingInt(macho.LC.BUILD_VERSION), .little);
@@ -199,7 +283,7 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
             }
             const reloc = bytes[reloc_offset + index * 8 ..][0..8];
             std.mem.writeInt(u32, reloc[0..4], @intCast(index * trampoline_size + field_offset), .little);
-            const symbolnum: u32 = @intCast(provides.len + index);
+            const symbolnum: u32 = @intCast(1 + provides.len + index);
             // Pc-relative, 4 bytes, external; `ARM64_RELOC_BRANCH26` and
             // `X86_64_RELOC_BRANCH` share the type number.
             const info: u32 = symbolnum | (1 << 24) | (2 << 25) | (1 << 27) | (@as(u32, reloc_branch) << 28);
@@ -207,15 +291,43 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
         }
     }
 
-    // Symbols: the provides as defined externals, then the kept names as
-    // undefined ones; names with the Mach-O underscore.
+    // The anchor traps, and its compact unwind entry gives its address
+    // through an unsigned 8-byte relocation to its symbol, its length, and
+    // encoding 0.
+    {
+        const start: usize = @intCast(contents_offset + addrs[anchor_ordinal - 1]);
+        if (arm64) {
+            std.mem.writeInt(u32, bytes[start..][0..4], brk_instruction, .little);
+        } else {
+            @memset(bytes[start..][0..unwind_anchor_size], int3_instruction);
+        }
+        const entry: usize = @intCast(contents_offset + addrs[compact_unwind_ordinal - 1]);
+        std.mem.writeInt(u32, bytes[entry + 8 ..][0..4], unwind_anchor_size, .little);
+        const reloc = bytes[compact_unwind_reloc_offset..][0..8];
+        std.mem.writeInt(u32, reloc[0..4], 0, .little);
+        // Symbol 0, not PC-relative, 8 bytes, external; `ARM64_RELOC_UNSIGNED`
+        // and `X86_64_RELOC_UNSIGNED` are type 0.
+        std.mem.writeInt(u32, reloc[4..8], (3 << 25) | (1 << 27), .little);
+    }
+
+    // Symbols: the anchor as a local, the provides as defined externals,
+    // then the kept names as undefined ones; names with the Mach-O
+    // underscore.
     var strtab: std.ArrayList(u8) = .empty;
     defer strtab.deinit(allocator);
     try strtab.appendSlice(allocator, " \x00");
+    {
+        const entry = bytes[symtab_offset..][0..16];
+        std.mem.writeInt(u32, entry[0..4], @intCast(strtab.items.len), .little);
+        try strtab.appendSlice(allocator, "_roc__unwind_anchor\x00");
+        entry[4] = macho.N_SECT;
+        entry[5] = anchor_ordinal;
+        std.mem.writeInt(u64, entry[8..16], addrs[anchor_ordinal - 1], .little);
+    }
     var procedure_index: u64 = 0;
     var data_offset: u64 = 0;
     for (provides, 0..) |provide, index| {
-        const entry = bytes[symtab_offset + index * 16 ..][0..16];
+        const entry = bytes[symtab_offset + (1 + index) * 16 ..][0..16];
         std.mem.writeInt(u32, entry[0..4], @intCast(strtab.items.len), .little);
         try strtab.append(allocator, '_');
         try strtab.appendSlice(allocator, provide.name);
@@ -235,7 +347,7 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const Provide, 
         }
     }
     for (keep, 0..) |name, index| {
-        const entry = bytes[symtab_offset + (provides.len + index) * 16 ..][0..16];
+        const entry = bytes[symtab_offset + (1 + provides.len + index) * 16 ..][0..16];
         std.mem.writeInt(u32, entry[0..4], @intCast(strtab.items.len), .little);
         try strtab.append(allocator, '_');
         try strtab.appendSlice(allocator, name);
@@ -257,7 +369,7 @@ const macho_platform_macos: u32 = 1;
 const macos_11: u32 = 0x000b_0000;
 
 /// The record format; bumped whenever `finish`'s output changes.
-pub const format_version: u32 = 1;
+pub const format_version: u32 = 5;
 const magic = "RHSM".*;
 
 /// One symbol the app region may import, as the host provides it.
@@ -291,7 +403,7 @@ pub const ProvideRecord = extern struct {
 const Trailer = extern struct {
     magic: [4]u8,
     version: u32,
-    /// The host's bytes: the file up to its code signature.
+    /// The host's bytes: the whole file, which carries no code signature.
     host_size: u64,
     /// Where `__LINKEDIT` starts in the host, which is where its mapped
     /// segments end.
@@ -314,6 +426,13 @@ const Trailer = extern struct {
     strings_offset: u64,
     strings_size: u64,
     page_hashes_offset: u64,
+    /// The host's `__eh_frame` records, moved to the unwind room's start.
+    eh_records_offset: u64,
+    eh_records_size: u64,
+    /// The unwind room, and how much of it the host's own tables take
+    /// (`hostUnwindNeed`), which can be more than the room.
+    unwind_room_size: u64,
+    host_unwind_need: u64,
     total_size: u64,
     /// BLAKE3 of the host's bytes: what identifies the host in a link's
     /// build id, whatever compiler or key produced it.
@@ -330,20 +449,20 @@ pub const FinishError = Allocator.Error || error{
 };
 
 /// Make the host executable LLD linked from `linkObject(provides, keep)` and
-/// the platform's inputs into a host record.
-pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, keep: []const []const u8) FinishError![]align(16) u8 {
+/// the platform's inputs into a host record, whose unwind room is the size
+/// of `unwind_class`.
+pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, keep: []const []const u8, unwind_class: UnwindClass) FinishError![]align(16) u8 {
     var parsed: Executable.Parsed = undefined;
     const image = parsed.parse(exe) catch return error.UnexpectedHostLayout;
-    const signature = image.code_signature orelse return error.UnexpectedHostLayout;
+    if (image.code_signature != null) return error.UnexpectedHostLayout;
     if (image.first_content < image.commands_end + app_load_commands) return error.UnexpectedHostLayout;
-    if (@as(u64, signature.dataoff) + signature.datasize != exe.len) return error.UnexpectedHostLayout;
     if (image.chained_fixups or image.dyld_info == null or image.symtab == null or image.dysymtab == null) return error.UnexpectedHostLayout;
-    const host_size: u64 = signature.dataoff;
+    const host_size: u64 = exe.len;
     const page_size = pageSize(image.arm64);
     const trampoline_size = trampolineSize(image.arm64);
     const linkedit = image.segments[image.linkedit];
     if (linkedit.fileoff % page_size != 0 or linkedit.fileoff > host_size) return error.UnexpectedHostLayout;
-    // Every __LINKEDIT piece lies before the signature.
+    // Every __LINKEDIT piece lies within the file.
     if (image.linkeditEnd() > host_size) return error.UnexpectedHostLayout;
     const text = image.segments[image.text];
 
@@ -395,6 +514,22 @@ pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, 
         const section = tramp orelse return error.UnexpectedHostLayout;
         if (section.size != keep.len * trampoline_size) return error.UnexpectedHostLayout;
     }
+    // The unwind tables a patch link rebuilds in the unwind room: the
+    // host's `__eh_frame` records move to the room's start, which they must
+    // reach. Every link of the host moves them to the same place, so the
+    // record holds them moved, and what of the room they and the host's
+    // part of `__unwind_info` leave.
+    const tables = image.unwindTables() orelse return error.UnexpectedHostLayout;
+    if (tables.room.size != unwindClassSize(unwind_class)) return error.UnexpectedHostLayout;
+    const host_unwind_need = try hostUnwindNeed(exe);
+    const moved_records: []u8 = if (tables.eh_frame) |section| moved: {
+        const bytes = exe[section.offset..][0..@intCast(section.size)];
+        const moved = try allocator.dupe(u8, bytes[0 .. eh_frame_link.recordsEnd(bytes) orelse return error.UnexpectedHostLayout]);
+        errdefer allocator.free(moved);
+        eh_frame.relocateSection(moved, section.addr, tables.room.addr) catch return error.UnexpectedHostLayout;
+        break :moved moved;
+    } else &.{};
+    defer allocator.free(moved_records);
 
     // Each kept symbol: the host's definition, or its trampoline when a
     // dylib defines it; one left to dynamic lookup is absent.
@@ -457,6 +592,9 @@ pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, 
     const strings_offset = end;
     end += strings.items.len;
     end = std.mem.alignForward(u64, end, 16);
+    const eh_records_offset = end;
+    end += moved_records.len;
+    end = std.mem.alignForward(u64, end, 16);
     const page_hashes_offset = end;
     end += page_count * 32;
     end = std.mem.alignForward(u64, end, 16);
@@ -471,6 +609,7 @@ pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, 
     @memcpy(out[@intCast(symbols_offset)..][0 .. symbols.items.len * @sizeOf(HostSymbol)], std.mem.sliceAsBytes(symbols.items));
     @memcpy(out[@intCast(provides_offset)..][0 .. provide_records.len * @sizeOf(ProvideRecord)], std.mem.sliceAsBytes(provide_records));
     @memcpy(out[@intCast(strings_offset)..][0..strings.items.len], strings.items);
+    @memcpy(out[@intCast(eh_records_offset)..][0..moved_records.len], moved_records);
     for (0..page_count) |page| {
         @import("base").Sha256.hash(exe[@intCast(page * page_size)..][0..@intCast(page_size)], out[@intCast(page_hashes_offset + page * 32)..][0..32], .{});
     }
@@ -494,6 +633,10 @@ pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, 
         .strings_offset = strings_offset,
         .strings_size = strings.items.len,
         .page_hashes_offset = page_hashes_offset,
+        .eh_records_offset = eh_records_offset,
+        .eh_records_size = moved_records.len,
+        .unwind_room_size = tables.room.size,
+        .host_unwind_need = host_unwind_need,
         .total_size = total,
         .host_digest = host_digest,
     };
@@ -539,15 +682,27 @@ pub const View = struct {
         if (trailer.host_size > trailer_offset or trailer.linkedit_offset > trailer.host_size) return error.InvalidRecord;
         if (trailer.linkedit_offset % page_size != 0 or trailer.page_hash_count != trailer.linkedit_offset / page_size) return error.InvalidRecord;
         if (trailer.symbols_offset % 8 != 0 or trailer.provides_offset % 8 != 0 or trailer.page_hashes_offset % 16 != 0) return error.InvalidRecord;
-        if (trailer.symbols_offset + @as(u64, trailer.symbol_count) * @sizeOf(HostSymbol) > trailer_offset) return error.InvalidRecord;
-        if (trailer.provides_offset + @as(u64, trailer.provide_count) * @sizeOf(ProvideRecord) > trailer_offset) return error.InvalidRecord;
-        if (trailer.strings_offset + trailer.strings_size > trailer_offset or trailer.strings_size == 0) return error.InvalidRecord;
+        if (!fits(trailer_offset, trailer.symbols_offset, @as(u64, trailer.symbol_count) * @sizeOf(HostSymbol))) return error.InvalidRecord;
+        if (!fits(trailer_offset, trailer.provides_offset, @as(u64, trailer.provide_count) * @sizeOf(ProvideRecord))) return error.InvalidRecord;
+        if (!fits(trailer_offset, trailer.strings_offset, trailer.strings_size) or trailer.strings_size == 0) return error.InvalidRecord;
         if (bytes[@intCast(trailer.strings_offset + trailer.strings_size - 1)] != 0) return error.InvalidRecord;
-        if (trailer.page_hashes_offset + @as(u64, trailer.page_hash_count) * 32 > trailer_offset) return error.InvalidRecord;
-        if (trailer.text_offset + trailer.text_size > trailer.linkedit_offset) return error.InvalidRecord;
+        if (!fits(trailer_offset, trailer.page_hashes_offset, @as(u64, trailer.page_hash_count) * 32)) return error.InvalidRecord;
+        if (!fits(trailer.linkedit_offset, trailer.text_offset, trailer.text_size)) return error.InvalidRecord;
+        if (!fits(trailer_offset, trailer.eh_records_offset, trailer.eh_records_size)) return error.InvalidRecord;
+        const view: View = .{ .bytes = bytes, .trailer = trailer };
+        // A patch link reads the host's load commands.
+        var parsed: Executable.Parsed = undefined;
+        _ = parsed.parse(view.host()) catch return error.InvalidRecord;
+        // Every name lies in the string table, which ends with a NUL.
+        for (view.symbols()) |symbol| {
+            if (symbol.name >= trailer.strings_size) return error.InvalidRecord;
+        }
+        for (view.provides()) |provide| {
+            if (provide.name >= trailer.strings_size) return error.InvalidRecord;
+        }
     }
 
-    /// The host executable's bytes up to its code signature.
+    /// The host executable's bytes.
     pub fn host(self: View) []const u8 {
         return self.bytes[0..@intCast(self.trailer.host_size)];
     }
@@ -569,6 +724,20 @@ pub const View = struct {
     /// Whether the host is an arm64 executable rather than an x86_64 one.
     pub fn arm64(self: View) bool {
         return std.mem.readInt(u32, self.bytes[4..8], .little) == macho.CPU_TYPE_ARM64;
+    }
+    /// The host's `__eh_frame` records, moved to the start of its unwind
+    /// room, where every link puts them.
+    pub fn ehRecords(self: View) []const u8 {
+        return self.bytes[@intCast(self.trailer.eh_records_offset)..][0..@intCast(self.trailer.eh_records_size)];
+    }
+    /// How much of the unwind room the host's own tables take.
+    pub fn hostUnwindNeed(self: View) u64 {
+        return self.trailer.host_unwind_need;
+    }
+    /// How much of the unwind room the host's own tables leave for the
+    /// program's (`PatchLink.Program.unwind_need`).
+    pub fn unwindCapacity(self: View) u64 {
+        return self.trailer.unwind_room_size -| self.trailer.host_unwind_need;
     }
     /// The SHA-256 of each page (`pageSize`) of `segments()`.
     pub fn pageHashes(self: View) []const [32]u8 {
@@ -636,6 +805,15 @@ pub const Executable = struct {
         offset: u32,
         /// The index of the section's segment.
         segment: usize,
+        /// The section header's offset in the file.
+        header_offset: u32,
+    };
+    /// The sections that hold an executable's unwind tables, and the room a
+    /// patch link rebuilds them in.
+    pub const UnwindTables = struct {
+        unwind_info: Section,
+        eh_frame: ?Section,
+        room: Section,
     };
     pub const Symtab = struct { command_offset: u32, symoff: u32, nsyms: u32, stroff: u32, strsize: u32 };
     pub const Dysymtab = struct {
@@ -682,7 +860,7 @@ pub const Executable = struct {
             if ((cputype != macho.CPU_TYPE_ARM64 and cputype != macho.CPU_TYPE_X86_64) or (filetype != macho.MH_EXECUTE and filetype != macho.MH_DYLIB)) return error.InvalidExecutable;
             const ncmds = std.mem.readInt(u32, bytes[16..20], .little);
             const sizeofcmds = std.mem.readInt(u32, bytes[20..24], .little);
-            if (32 + @as(u64, sizeofcmds) > bytes.len) return error.InvalidExecutable;
+            if (!fits(bytes.len, 32, sizeofcmds) or sizeofcmds > std.math.maxInt(u32) - 32) return error.InvalidExecutable;
             var exe: Executable = .{
                 .header = .{ .ncmds = ncmds, .sizeofcmds = sizeofcmds, .flags = std.mem.readInt(u32, bytes[24..28], .little) },
                 .arm64 = cputype == macho.CPU_TYPE_ARM64,
@@ -706,14 +884,14 @@ pub const Executable = struct {
             var linkedit: ?usize = null;
             var at: u32 = 32;
             for (0..ncmds) |_| {
-                if (at + 8 > 32 + sizeofcmds) return error.InvalidExecutable;
+                if (!fits(exe.commands_end, at, 8)) return error.InvalidExecutable;
                 const cmd = std.mem.readInt(u32, bytes[at..][0..4], .little);
                 const cmdsize = std.mem.readInt(u32, bytes[at + 4 ..][0..4], .little);
-                if (cmdsize < 8 or at + cmdsize > 32 + sizeofcmds) return error.InvalidExecutable;
+                if (cmdsize < 8 or cmdsize % 8 != 0 or !fits(exe.commands_end, at, cmdsize)) return error.InvalidExecutable;
                 if (cmd == @backingInt(macho.LC.SEGMENT_64)) {
                     if (cmdsize < 72 or segment_count == max_segments) return error.InvalidExecutable;
                     const nsects = std.mem.readInt(u32, bytes[at + 64 ..][0..4], .little);
-                    if (cmdsize < 72 + nsects * 80 or section_count + nsects > max_sections) return error.InvalidExecutable;
+                    if (cmdsize < 72 + @as(u64, nsects) * 80 or nsects > max_sections - section_count) return error.InvalidExecutable;
                     const name = std.mem.sliceTo(bytes[at + 8 ..][0..16], 0);
                     self.segments[segment_count] = .{
                         .name = name,
@@ -737,8 +915,12 @@ pub const Executable = struct {
                             .size = std.mem.readInt(u64, bytes[header + 40 ..][0..8], .little),
                             .offset = std.mem.readInt(u32, bytes[header + 48 ..][0..4], .little),
                             .segment = segment_count,
+                            .header_offset = header,
                         };
-                        if (section.offset != 0 and section.size != 0) exe.first_content = @min(exe.first_content, section.offset);
+                        if (section.offset != 0 and section.size != 0) {
+                            if (!fits(bytes.len, section.offset, section.size)) return error.InvalidExecutable;
+                            exe.first_content = @min(exe.first_content, section.offset);
+                        }
                         self.sections[section_count] = section;
                         section_count += 1;
                     }
@@ -812,12 +994,31 @@ pub const Executable = struct {
             const last = exe.segments[exe.linkedit];
             for (exe.segments, 0..) |segment, index| {
                 if (index == exe.linkedit) continue;
-                if (segment.fileoff + segment.filesize > last.fileoff or segment.vmaddr + segment.vmsize > last.vmaddr) return error.InvalidExecutable;
+                if (!fits(last.fileoff, segment.fileoff, segment.filesize) or !fits(last.vmaddr, segment.vmaddr, segment.vmsize)) return error.InvalidExecutable;
             }
             if (exe.first_content < exe.commands_end) return error.InvalidExecutable;
+            // Every `__LINKEDIT` piece lies in the bytes; the code signature,
+            // which a host record leaves out of them, is never read.
+            if (exe.linkeditEnd() > bytes.len) return error.InvalidExecutable;
             return exe;
         }
     };
+
+    /// The host's `__TEXT,__unwind_info`, its `__TEXT,__eh_frame` when it
+    /// has one, and the unwind room (`unwind_section`), each with its
+    /// contents in the file; null without the table or the room.
+    pub fn unwindTables(self: Executable) ?UnwindTables {
+        var unwind_info: ?Section = null;
+        var eh_frame_section: ?Section = null;
+        var room: ?Section = null;
+        for (self.sections) |section| {
+            if (!std.mem.eql(u8, section.segname, "__TEXT") or section.offset == 0) continue;
+            if (std.mem.eql(u8, section.sectname, "__unwind_info")) unwind_info = section;
+            if (std.mem.eql(u8, section.sectname, "__eh_frame")) eh_frame_section = section;
+            if (std.mem.eql(u8, section.sectname, unwind_section)) room = section;
+        }
+        return .{ .unwind_info = unwind_info orelse return null, .eh_frame = eh_frame_section, .room = room orelse return null };
+    }
 
     /// The end of the last `__LINKEDIT` piece other than the signature.
     pub fn linkeditEnd(self: Executable) u64 {
@@ -840,6 +1041,12 @@ pub const Executable = struct {
     }
 };
 
+/// Whether `size` bytes at `offset` lie within `len` bytes, for any values:
+/// the check cannot overflow.
+fn fits(len: u64, offset: u64, size: u64) bool {
+    return offset <= len and len - offset >= size;
+}
+
 fn findSorted(list: []const []const u8, wanted: []const u8) ?usize {
     var low: usize = 0;
     var high: usize = list.len;
@@ -860,7 +1067,7 @@ test "the host link object defines windows and trampolines" {
     const object = try linkObject(allocator, true, &.{
         .{ .name = "roc_config", .kind = .data, .size = 24 },
         .{ .name = "roc_main_for_host", .kind = .procedure, .size = 0 },
-    }, &.{ "memcpy", "roc_alloc" });
+    }, &.{ "memcpy", "roc_alloc" }, 64);
     defer allocator.free(object);
     // The object is a Mach-O relocatable the image converter reads: the
     // windows are its exports, the trampolines' targets its imports.
@@ -885,7 +1092,7 @@ test "the host link object defines windows and trampolines" {
     // On x86_64 the windows trap with int3, the trampolines jump.
     const x86_object = try linkObject(allocator, false, &.{
         .{ .name = "roc_main_for_host", .kind = .procedure, .size = 0 },
-    }, &.{ "memcpy", "roc_alloc" });
+    }, &.{ "memcpy", "roc_alloc" }, 64);
     defer allocator.free(x86_object);
     const x86_image = try UnitImage.build(allocator, &.{x86_object}, .{ .keep_debug = false, .atoms = .whole });
     defer allocator.free(x86_image);
@@ -898,6 +1105,44 @@ test "the host link object defines windows and trampolines" {
     try std.testing.expectEqual(@backingInt(UnitImage.SiteKind.pc32), alloc_site.kind);
     try std.testing.expectEqual(@as(u32, 25), alloc_site.offset);
     try std.testing.expectEqual(@as(i64, -4), alloc_site.addend);
+}
+
+test "an executable whose load commands or link-edit data overrun it does not parse" {
+    var bytes: [0x1100]u8 align(8) = @splat(0);
+    const Command = struct {
+        fn segment(out: []u8, name: []const u8, vmaddr: u64, fileoff: u64, size: u64) void {
+            std.mem.writeInt(u32, out[0..4], @backingInt(macho.LC.SEGMENT_64), .little);
+            std.mem.writeInt(u32, out[4..8], 72, .little);
+            @memcpy(out[8..][0..name.len], name);
+            std.mem.writeInt(u64, out[24..32], vmaddr, .little);
+            std.mem.writeInt(u64, out[32..40], size, .little);
+            std.mem.writeInt(u64, out[40..48], fileoff, .little);
+            std.mem.writeInt(u64, out[48..56], size, .little);
+        }
+    };
+    std.mem.writeInt(u32, bytes[0..4], macho.MH_MAGIC_64, .little);
+    std.mem.writeInt(u32, bytes[4..8], macho.CPU_TYPE_X86_64, .little);
+    std.mem.writeInt(u32, bytes[12..16], macho.MH_EXECUTE, .little);
+    std.mem.writeInt(u32, bytes[16..20], 3, .little);
+    std.mem.writeInt(u32, bytes[20..24], 72 + 72 + 24, .little);
+    Command.segment(bytes[32..], "__TEXT", 0, 0, 0x1000);
+    Command.segment(bytes[104..], "__LINKEDIT", 0x1000, 0x1000, 0x100);
+    const symtab = bytes[176..][0..24];
+    std.mem.writeInt(u32, symtab[0..4], @backingInt(macho.LC.SYMTAB), .little);
+    std.mem.writeInt(u32, symtab[4..8], 24, .little);
+    std.mem.writeInt(u32, symtab[16..20], 0x1000, .little);
+    std.mem.writeInt(u32, symtab[20..24], 0x100, .little);
+    var parsed: Executable.Parsed = undefined;
+    _ = try parsed.parse(&bytes);
+
+    // Strings past the end of the file.
+    std.mem.writeInt(u32, symtab[20..24], 0x101, .little);
+    try std.testing.expectError(error.InvalidExecutable, parsed.parse(&bytes));
+    std.mem.writeInt(u32, symtab[20..24], 0x100, .little);
+
+    // A command size that wraps the next command's offset around.
+    std.mem.writeInt(u32, bytes[32 + 4 ..][0..4], std.math.maxInt(u32) - 15, .little);
+    try std.testing.expectError(error.InvalidExecutable, parsed.parse(&bytes));
 }
 
 test "Debug builds reject bytes that are not a host record" {

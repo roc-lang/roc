@@ -6,6 +6,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const protocol = @import("../protocol.zig");
 const position_params = @import("position_params.zig");
+const position = @import("../position.zig");
 const fmt = @import("fmt");
 const parse = @import("parse");
 const can = @import("can");
@@ -45,9 +46,9 @@ pub fn handler(comptime ServerType: type) type {
                 return;
             }
 
-            // Count lines in the original document
+            // The edit replaces the whole document, so it ends at the end of
+            // the last line, in the UTF-16 columns LSP counts.
             var line_count: u32 = 0;
-            var last_line_len: u32 = 0;
             var line_start: usize = 0;
             for (text, 0..) |c, i| {
                 if (c == '\n') {
@@ -55,7 +56,8 @@ pub fn handler(comptime ServerType: type) type {
                     line_start = i + 1;
                 }
             }
-            last_line_len = @intCast(text.len - line_start);
+            const last_line = position.trimEol(text[line_start..]);
+            const last_line_len = position.byteOffsetToUtf16Column(last_line, @intCast(last_line.len));
 
             // Return a single edit that replaces the entire document
             const edit = TextEdit{

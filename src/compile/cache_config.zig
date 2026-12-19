@@ -450,7 +450,11 @@ pub const Constants = struct {
     /// sealed store keeps only the descriptors and pool entries its classes
     /// reach.
     /// 213: whole-file literal nodes name their file dependency.
-    pub const CACHE_VERSION = 213;
+    /// 215: an access with nothing after its dot is a runtime error that
+    /// evaluates its receiver.
+    /// 216: each module records the capture slots of its top-level expects'
+    /// final expressions.
+    pub const CACHE_VERSION = 216;
 };
 
 /// Configuration for the Roc cache system.
