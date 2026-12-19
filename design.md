@@ -11613,8 +11613,9 @@ The compiler representation of a generated record parser is a linear typed
 control-flow plan, not a tree that copies a field parser into every event route.
 Monotype commits that plan as one loop plus explicit shared continuations:
 
-- `Field`, `TryField`, and `TryFieldCaseless` dispatch to the same per-field
-  continuation, so each concrete field parser call exists exactly once;
+- `Field`, `TryField`, and `TryFieldCaseless` resolve to a field index that
+  one dispatch continuation sends to the field's type-group continuation, so
+  each value type's parser call exists exactly once;
 - every successfully parsed or skipped entry transfers to one shared
   after-field continuation before re-entering the loop; and
 - fallible operations inside the initialized record loop transfer their error
@@ -11638,7 +11639,7 @@ them after Monotype generation. LIR jumps update only the parameters named by
 the edge.
 For a matched field, payload replacement precedes setting its presence bit, so
 ARC observes the old bit while retiring an overwritten payload. The shared
-entry and error continuations carry an explicit zero-ABI `retained` ownership
+entry, re-entry and error continuations carry an explicit zero-ABI `retained` ownership
 environment. A retained loop payload keeps the initialization condition from
 its producer-authored `uninitialized_payload` loop initializer; direct LIR
 lowering indexes those conditions once by local id and records them on the
@@ -11656,7 +11657,7 @@ map, callback table, boxing, or parser allocation.
 
 Compiler consumers must preserve that bound as well: generated jumps name
 sparse loop updates, loop-parameter lookup is a dense local-id index, and the
-two shared ownership environments are each recorded once. A consumer must not
+shared ownership environments are each recorded once. A consumer must not
 expand either an unchanged loop state or a retained environment at every
 field/error edge. At runtime the plan remains shape-specialized direct code:
 field recognition goes straight to the concrete parser, successful updates

@@ -44977,7 +44977,7 @@ const BodyContext = struct {
         var group_types = std.ArrayList(Type.TypeId).empty;
         defer group_types.deinit(self.allocator);
         {
-            var group_by_type = std.AutoHashMap(Type.TypeId, u32).init(self.allocator);
+            var group_by_type = collections.DenseMap(Type.TypeId, u32).init(self.allocator);
             defer group_by_type.deinit();
             for (record_fields, field_groups) |field, *group| {
                 const entry = try group_by_type.getOrPut(field.ty);
