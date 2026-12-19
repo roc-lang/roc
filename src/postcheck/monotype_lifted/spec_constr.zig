@@ -2566,6 +2566,7 @@ const Pass = struct {
                 }, .{
                     .source = source_identity.source,
                     .root_identity = source_identity.root_identity,
+                    .decl_loc = source_identity.decl_loc,
                     .spec_constr_pattern = try patternDigest(self.program, spec.pattern),
                 });
                 spec.fn_id = fn_id;
@@ -3087,6 +3088,7 @@ const Pass = struct {
         }, .{
             .source = source_identity.source,
             .root_identity = source_identity.root_identity,
+            .decl_loc = source_identity.decl_loc,
             .spec_constr_pattern = prefixDigest(prefix_run),
         });
         try self.copyProcDebugName(source_fn.symbol, symbol);
@@ -3426,6 +3428,7 @@ const Pass = struct {
         }, .{
             .source = source_identity.source,
             .root_identity = source_identity.root_identity,
+            .decl_loc = source_identity.decl_loc,
             .spec_constr_pattern = try patternDigest(self.program, pattern),
         });
         try self.plans[raw].specs.append(self.allocator, .{
@@ -11269,7 +11272,7 @@ const Cloner = struct {
             .captures = task.captures_span,
             .body = .{ .hosted = .empty() },
             .ret = source_fn.ret,
-        }, .{ .source = source_template });
+        }, .{ .source = source_template, .decl_loc = self.pass.program.fnIdentity(source_fn_id).decl_loc });
         try self.pass.callable_workers.put(worker_key, task.worker_fn_id);
         try self.pass.callable_sources.put(task.worker_fn_id, source_fn_id);
         try self.pass.copyProcDebugName(source_fn.symbol, task.symbol);
@@ -14275,7 +14278,7 @@ const Cloner = struct {
         self.current_inline_scope = try self.pass.program.addInlineScope(.{
             .source_symbol = source_fn.symbol,
             .source_loc = switch (self.pass.sourceBody(callee)) {
-                .roc => |body| self.pass.program.exprLoc(body),
+                .roc => self.pass.program.fnIdentity(callee).decl_loc,
                 .hosted => SourceLoc.none,
             },
             .call_site = call_site,
