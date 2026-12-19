@@ -37,7 +37,8 @@
 
 - **Wave 1 (ALL 6 tracks landed):** `T-simdstore`, `T-intrange-boxy`, `T-dispatch`, `T-polyconst`, `T-rowjoin`, `T-delayed`.
 - **Wave 2 (in progress):** `T-codec` Task 1 (design-first) + Task 2 (Bug D).
-- **Wave 3 (final gate—after ALL tasks above are removed):** `listHoTry` mutation sweep → full Debug smoke → file clean upstream GitHub issues from `ORACLES_ISSUES_LOG.md` → delete `TODO.md` & `ORACLES_ISSUES_LOG.md` → final `ReleaseFast` smoke + single full `zig build minici`.
+- **Wave 2B (sweep-discovered fixes & suite upgrades — HOLD Wave 3 until done):** `T-arc-field-take` (`#13722`), `T-http-header-u64`, `T-arc-setbuild-field-death`, `T-arc-setreserve-uniqueness`, `T-suite-upgrades`.
+- **Wave 3 (HELD — only after ALL Wave 2 & 2B tasks above are removed):** `listHoTry` mutation sweep → full Debug smoke → file/update remaining upstream GitHub issues from `ORACLES_ISSUES_LOG.md` → delete `TODO.md` & `ORACLES_ISSUES_LOG.md` → final `ReleaseFast` smoke + single full `zig build minici`.
 
 ---
 
@@ -57,6 +58,39 @@ Reference-only worktree `/home/lbw/Documents/Github/roc-oracles-fix-codec` (`b1c
 - **Task 2 (Bug D, can run in parallel with Task 1):**
   - Under `--specialize=no`, parsing `Dict(k, Str)` generically over `k` panics at `src/boxy_runtime/walk.zig:663` (derived `insert` call's `k.is_eq`/`k.to_hash` arrive as `.structural` evidence instead of `.constraint`; suspect `instantiateGeneratedCodecMethodTarget` in `src/check/Check.zig`). Fix checker evidence recording, add regression test, check whether Bug C (`Tree(k)`, mutual, recursive) is the same defect.
 - Integrate, remove `/home/lbw/Documents/Github/roc-oracles-fix-codec` and temporary worktrees, log SHAs in `ORACLES_ISSUES_LOG.md`, and remove this section.
+
+---
+
+## Wave 2B Tasks (Sweep-Discovered Compiler/Builtin Fixes & Suite Upgrades)
+
+### T-arc-field-take: `post-check arc` panic `ARC field take reached an absent aggregate resource` (upstream `#13722`)
+- Affects `dictInsertAlias`, `dictInsertOverwriteRefcounted`, `dictOps`, `dictRefcountAlias` under plain Debug `--smoke` (`--opt=speed`).
+- Root cause site: `src/lir/arc.zig:3679-3697` calls `takeResidualField` (`src/lir/arc.zig:9049-9055`) when `complete_take_root == null` even if `take_root` is absent from `segment.owned`.
+- Add regression test outside `test/builtin-oracles/` proven to fail pre-fix and pass post-fix, fix cleanly per `design.md`, verify all 4 `dict*` smoke targets + `run-test-zig-module-lir -Dhost-only` + `run-test-eval -Dhost-only` + lints, get independent review, integrate, remove worktree, and update `ORACLES_ISSUES_LOG.md` (linking upstream `#13722`).
+
+### T-http-header-u64: `Encoding.HttpHeaderEncoding.parse_u64` accepts Roc literal syntax (`2_7`, `+1`, `0x...`, `1e2`)
+- Affects `heHttpHeader` (`"COnTENt-LEnGTH:2_7"` -> `WrongError`).
+- Root cause site: `src/build/roc/Builtin.roc:2205-2213` calls unguarded `u64_from_str` instead of validating RFC 9110 `1*DIGIT` (`[0-9]+`) like `Json.is_json_unsigned_int_literal`.
+- Add regression test outside `test/builtin-oracles/` proven to fail pre-fix and pass post-fix, fix cleanly, verify `heHttpHeader` smoke + `run-test-builtin-unit` / `run-test-eval -Dhost-only` + lints, get independent review, integrate, remove worktree, and log in `ORACLES_ISSUES_LOG.md`.
+
+### T-arc-setbuild-field-death: ARC misses field-death release of dead unique `list` after `Set.from_list(list)` while sibling `keeper` stays live
+- Affects `elemsSetBuild` (`Set.from_list from a spare capacity: Leaked`, 5 live vs 4, `deallocs: 0`; distinct from `#14025`).
+- Repro site: `test/builtin-oracles/targets/elems/setBuild.roc:157-177` (fuzz repros saved in `/home/lbw/Documents/Github/roc-oracles-sweep/.zig-cache/fuzz-sweep-reports/run_t8/*/explore/failures/`).
+- Diagnose ARC field-death / `Set.from_list` interaction (`src/lir/arc.zig` / `arc_dismantle.zig`), add minimal regression test outside `test/builtin-oracles/` proven to fail pre-fix and pass post-fix, fix cleanly per `design.md`, verify `elemsSetBuild` smoke + `run-test-zig-module-lir -Dhost-only` + `run-test-eval -Dhost-only` + lints, get independent review, integrate, remove worktree, and log in `ORACLES_ISSUES_LOG.md`.
+
+### T-arc-setreserve-uniqueness: ARC loses uniqueness on `prepared.entries` entering `Set.reserve`, shrinking capacity
+- Affects `setCollisions` (`Set.reserve capacity: TooSmall`; distinct from `#13719`).
+- Repro site: `test/builtin-oracles/set-model/Model.roc:205-217` (`TooSmall` triggers on `!shared and after < before`, meaning `prepared.entries` entered `listReserve` with `rc >= 2` despite no live alias).
+- Diagnose ARC/uniqueness loss on `prepared.entries` entering `Set.reserve`, add minimal regression test outside `test/builtin-oracles/` proven to fail pre-fix and pass post-fix, fix cleanly per `design.md`, verify `setCollisions` smoke + `run-test-zig-module-lir -Dhost-only` + `run-test-eval -Dhost-only` + lints, get independent review, integrate, remove worktree, and log in `ORACLES_ISSUES_LOG.md`.
+
+### T-suite-upgrades: Oracle, benchmark, budget, mutant, and `ci/builtin_oracles.py` harness upgrades
+- Execute the full audit & upgrade plan in `/home/lbw/.gemini/antigravity-cli/brain/c57c99bd-c5f9-47b7-9c61-f9fb0cf871ef/builtin_oracles_audit_and_upgrade_plan.md`:
+  - Priority 1: switch 9 `Bench.workload`s to `Bench.in_place`; fix defective/undersized workloads (`listHoIter`, `setOps`, `setCollisions`, `setInsert`, `strCodec`, `listRange`, `listMutRemove`, `strBytes`, `streamPipeline`, `ctxStr`, `fdDecRange`, 3-point `cases` arrays).
+  - Priority 2: add missing `Bench.*` workloads for 9 variable-size targets (`ctxDict`, `ctxSet`, `ctxListStr`, `ctxRecord`, `fdFloatRange`, `convDigits`, `elemsBox`, `elemsTryCodec`, `elemsTryHash`) + missing worst-case/laziness/crypto/collection workloads (Two-Way `needle.len > 16`, periodic `listHoSplit`, `Iter`/`Stream`/`listHoTry`/`listHoFold` `Constant` short-circuit, multi-chunk `heSha256`/`heBlake3`, bulk ops).
+  - Priority 3: add `dictCollisions` target + Two-Way `needle.len > 16` + Wyhash domain/framing/`0..32` tail sweep + `iterPipeline` laziness/pull-demand checks + `listAliasing`/`listConcat`/`listSort*`/`ListHoProbe` slice-pad/ZST/matrix/crypto/edge upgrades.
+  - Priority 4: fix allocation budgets (`JsonScalar`, `strLiteral`, `listHoCodec`, `PullStream`, `elemsDictHash`, `elemsTryCodec`, `heCodecDispatch`, `heFieldNames`, `heJsonScalars`, `heHttpHeader`, `heJsonDoc`, `iterPipeline`, `dictApi`), wire `dictApi` `.with_goals`, replace tautological `mutant:` checks and fix all 29 fuzz-exposed oracle/budget/mutant bugs (`Verdict`/`Ctx`/`HashProbe`/`convFloatWidth`/`dictApi`/`heHashCompound`/`elemsTryCodec`/`elemsSetCodec`/`listMutRemove`/`listMutPoint`/`listMutWithin`/`fdDecPow`/`heJsonScalars`/`heJsonDoc`/`listMutBuild`/`elemsIterPipeline`/`elemsStreamPipeline`/`convFloatToStr`/`strToF32`/`strToF64`/`fdDecRange`/`intTimes`/`listHoIter`/`listHoJoin`/`listHoKeep`/`listHoTry`).
+  - Priority 5: upgrade `ci/builtin_oracles.py` (`--fuzz`, default `--bench`, `--opt=speed|size|dev`, `--specialize=yes|no`, `validate()` requiring user-defined `Star.measure!`, mode-aware repro commands, `--keep-binaries`, `summary.txt`, optional coverage-file cleanup).
+  - Verify all updated/new targets pass `--smoke`, `--bench`, and `--fuzz` sweeps + `run-check-builtin-format` / formatting / tidy / git lints + independent review.
 
 ---
 

@@ -127,3 +127,7 @@
 - [x] **T-intrange-boxy**: `.boxy` `Iter` steps allocating per item (`U8.to` / `KnownTagJump` threading, `1a6944963f`)
 - [ ] **T-codec (Task 1)**: Monotype codec contracts addressed by checked cursor instead of sealed type
 - [ ] **T-codec (Task 2 / Bug D)**: Generic `Dict(k, Str)` parsing under `--specialize=no` (`.structural` vs `.constraint` evidence)
+- [ ] **T-arc-field-take** (`#13722`): `post-check arc` panic `ARC field take reached an absent aggregate resource` on `dictInsertAlias`, `dictInsertOverwriteRefcounted`, `dictOps`, `dictRefcountAlias`
+- [ ] **T-http-header-u64**: `Encoding.HttpHeaderEncoding.parse_u64` calls unguarded `u64_from_str`, accepting Roc literal syntax (`2_7`) in RFC 9110 headers (`heHttpHeader`)
+- [ ] **T-arc-setbuild-field-death**: ARC misses field-death release of dead unique `list` after `Set.from_list(list)` while sibling `keeper` stays live (`elemsSetBuild`)
+- [ ] **T-arc-setreserve-uniqueness**: ARC loses uniqueness on `prepared.entries` entering `Set.reserve`, shrinking capacity (`setCollisions`)
