@@ -48,16 +48,13 @@ fn expectNoListRetain(store: *const lir.LirStore, layouts: *const layout.Store) 
             const entry = try visited.getOrPut(stmt_id);
             if (entry.found_existing) continue;
             const stmt = store.getCFStmt(stmt_id);
-            switch (stmt) {
-                .assign_call => |call| try procs.append(std.testing.allocator, call.proc),
-                .incref => |retain| {
-                    const tag = layouts.getLayout(store.getLocal(retain.value).layout_idx).tag;
-                    if (tag == .list) list_retain += 1;
-                },
-                .assign_low_level => |low_level| {
-                    if (low_level.op == .list_set) list_set += 1;
-                },
-                else => {},
+            if (stmt == .assign_call) {
+                try procs.append(std.testing.allocator, stmt.assign_call.proc);
+            } else if (stmt == .incref) {
+                const tag = layouts.getLayout(store.getLocal(stmt.incref.value).layout_idx).tag;
+                if (tag == .list) list_retain += 1;
+            } else if (stmt == .assign_low_level) {
+                if (stmt.assign_low_level.op == .list_set) list_set += 1;
             }
             try lir.BodyClone.appendSuccessors(store, &work, stmt_id, std.testing.allocator);
         }
