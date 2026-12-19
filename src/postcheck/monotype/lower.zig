@@ -68707,7 +68707,10 @@ const BodyContext = struct {
             // observable however little else the statement does, and leaves
             // the rest of the block unreachable.
             const statement_diverges = try self.checkedStatementDivergesInLoweredRuntime(statement);
-            if (!statement_diverges and !self.checkedStatementHasRuntimeEffect(statement)) continue;
+            if (!statement_diverges and !self.checkedStatementHasRuntimeEffect(statement)) {
+                if (try self.unresolvedHoistedBindingRead(statement)) |read| try task.lowered.append(self.allocator, read);
+                continue;
+            }
             if (self.blockStatementLocalProcDecl(statement)) |decl| {
                 // Declaring a local procedure runs nothing but the snapshots
                 // of its reassignable captures.
@@ -69422,6 +69425,35 @@ const BodyContext = struct {
     fn hoistedBindingRestored(self: *const BodyContext, pattern: CIR.Pattern.Idx) bool {
         const entry = self.view.hoisted_constants.lookupByPattern(pattern) orelse return false;
         return !self.view.compile_time_roots.root(entry.root).guarded;
+    }
+
+    /// The statement that stands for a declaration whose binder is restored
+    /// from its hoisted root, unless the root's value is already stored: a
+    /// read of the root whose value is discarded. A root whose evaluation
+    /// failed, or whose outcome this program does not have yet, crashes at
+    /// its declaration and not at whichever use of the binder runs first, if
+    /// any does. The binder's uses still restore the root themselves, so a
+    /// closure captures the same values whatever the outcome.
+    fn unresolvedHoistedBindingRead(self: *BodyContext, statement_id: CIR.Statement.Idx) Allocator.Error!?DraftStmtId {
+        const statement = self.view.bodies.statement(statement_id);
+        const decl = switch (statement.data) {
+            .decl => |decl| decl,
+            .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .return_, .import_, .rejected_method_decl, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => return null,
+        };
+        if (!self.hoistedBindingRestored(decl.pattern)) return null;
+        const entry = self.view.hoisted_constants.lookupByPattern(decl.pattern).?;
+        if (self.loweringOwnHoistedConstRoot(entry)) return null;
+        switch (self.view.const_templates.get(entry.const_ref).state) {
+            .stored_const => |stored| switch (self.view.const_store.get(stored.node)) {
+                .crash, .checked_error => {},
+                .image, .pending, .list, .box, .tuple, .record, .tag, .nominal, .fn_value, .boxy_fn => return null,
+            },
+            .eval_template, .reserved, .unimplemented => {},
+        }
+        var saved: ?SavedSourceLocation = try self.enterStatementSourceLocation(statement.source_region);
+        defer self.restoreSourceLocation(&saved);
+        const node = try self.lowerExprTypeNode(ExprSite.read(decl.expr));
+        return try self.addStmt(.{ .expr = try self.restoredHoistedConstAtNode(entry, node) });
     }
 
     fn checkedStatementHasRuntimeEffect(self: *BodyContext, statement_id: CIR.Statement.Idx) bool {
