@@ -14585,8 +14585,8 @@ test "stored codec restore emits the same Monotype shape from Phase B" {
     const stats = try structuralJsonMonotypeStatsForSource(allocator, stored_parser_gate_source);
     try std.testing.expectEqual(@as(usize, 11), stats.functions);
     try std.testing.expectEqual(@as(usize, 13), stats.definitions);
-    try std.testing.expectEqual(@as(usize, 524), stats.expressions);
-    try std.testing.expectEqual(@as(usize, 113), stats.locals);
+    try std.testing.expectEqual(@as(usize, 510), stats.expressions);
+    try std.testing.expectEqual(@as(usize, 126), stats.locals);
     try std.testing.expectEqual(@as(u64, 16), stats.template_misses);
     try std.testing.expectEqual(@as(u64, 0), stats.nested_misses);
 }
@@ -14714,8 +14714,8 @@ test "stored parser restore lowers a shape with an optional field" {
     const stats = try structuralJsonMonotypeStatsForSource(allocator, stored_parser_optional_gate_source);
     try std.testing.expectEqual(@as(usize, 11), stats.functions);
     try std.testing.expectEqual(@as(usize, 13), stats.definitions);
-    try std.testing.expectEqual(@as(usize, 664), stats.expressions);
-    try std.testing.expectEqual(@as(usize, 134), stats.locals);
+    try std.testing.expectEqual(@as(usize, 622), stats.expressions);
+    try std.testing.expectEqual(@as(usize, 149), stats.locals);
     try std.testing.expectEqual(@as(u64, 16), stats.template_misses);
     try std.testing.expectEqual(@as(u64, 0), stats.nested_misses);
 }

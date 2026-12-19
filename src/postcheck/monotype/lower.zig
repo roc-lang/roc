@@ -25573,28 +25573,40 @@ const BodyContext = struct {
         presence_tys: []const Type.TypeId,
         payload_locals: []const DraftLocalId,
         payload_tys: []const Type.TypeId,
-
-        fn fieldCount(self: ParseRecordSlots) usize {
-            return self.payload_locals.len;
-        }
     };
 
     /// Producer-authored control-flow for one derived record parser. All three
     /// format field-event modes route to these same field continuations, so
     /// field parsing and loop-state transition code each exist once.
+    /// Fields of one type share a group continuation, which takes the state
+    /// after the field's key and the field's index: the field parser call and
+    /// its `Try` match exist once per type, and only the slot store is per
+    /// field. `dispatch_join` takes a field index and the state after the
+    /// field's key and is the one place that selects a field continuation
+    /// from a runtime index;
+    /// `reenter_join` takes the cursor, `done` and `remaining` and is the one
+    /// place that re-enters the loop with every payload slot.
     const ParseRecordContinuations = struct {
         error_join: DraftExprId,
         entry_end_join: DraftExprId,
         skip_join: DraftExprId,
-        field_joins: []const DraftExprId,
+        reenter_join: DraftExprId,
+        dispatch_join: DraftExprId,
+        group_joins: []const DraftExprId,
+        field_groups: []const u32,
+
+        fn fieldCount(self: ParseRecordContinuations) usize {
+            return self.field_groups.len;
+        }
     };
 
-    /// Where a record parser's field dispatch sends a field it does not know:
-    /// a jump to `skip_join` with the remaining input in `rest_local`.
-    const ParseRecordUnknownField = struct {
-        skip_join: DraftExprId,
-        rest_local: DraftLocalId,
-        state_ty: Type.TypeId,
+    /// A derived record parser's renamed field names in field order, bound
+    /// once before the loop. `lengths` and `texts` are the names' bytes when
+    /// the parser's plan knows them statically.
+    const ParseRecordNames = struct {
+        locals: []const DraftLocalId,
+        lengths: ?[]const u32,
+        texts: ?[]const []const u8,
     };
 
     /// Loop-carried control locals for a derived record parser. `done` is set
@@ -45813,23 +45825,70 @@ const BodyContext = struct {
         const entry_state_local = try self.addLocal(self.builder.symbols.fresh(), state_ty);
         const skip_join = try self.reserveGeneratedJoinPoint(ret_ty);
         const skip_state_local = try self.addLocal(self.builder.symbols.fresh(), state_ty);
-        const field_joins = try self.allocator.alloc(DraftExprId, record_fields.len);
-        defer self.allocator.free(field_joins);
-        const field_state_locals = try self.allocator.alloc(DraftLocalId, record_fields.len);
-        defer self.allocator.free(field_state_locals);
-        for (field_joins, field_state_locals) |*join, *local| {
-            join.* = try self.reserveGeneratedJoinPoint(ret_ty);
-            local.* = try self.addLocal(self.builder.symbols.fresh(), state_ty);
+        const reenter_join = try self.reserveGeneratedJoinPoint(ret_ty);
+        const reenter_cursor_local = try self.addLocal(self.builder.symbols.fresh(), state_ty);
+        const reenter_done_local = try self.addLocal(self.builder.symbols.fresh(), bool_ty);
+        const reenter_remaining_local = try self.addLocal(self.builder.symbols.fresh(), u64_ty);
+        const dispatch_join = try self.reserveGeneratedJoinPoint(ret_ty);
+        const dispatch_index_local = try self.addLocal(self.builder.symbols.fresh(), u64_ty);
+        const dispatch_state_local = try self.addLocal(self.builder.symbols.fresh(), state_ty);
+        // A missing required field jumps with its renamed name to one
+        // continuation, the parser's only call site of the format's
+        // `missing_field`; a record with no required field has none, and its
+        // format need not provide `missing_field`.
+        const has_required_field = for (record_fields) |field| {
+            const field_cursor = self.stepCursorRecordField(cursor, field.name);
+            if (!try self.parserFieldCanBeMissing(shape_ty, field, field_cursor)) break true;
+        } else false;
+        const missing_join: ?DraftExprId = if (has_required_field) try self.reserveGeneratedJoinPoint(ret_ty) else null;
+        const field_groups = try self.allocator.alloc(u32, record_fields.len);
+        defer self.allocator.free(field_groups);
+        const RecordFieldGroupKey = struct {
+            ty: Type.TypeId,
+            cursor_digest: names.TypeDigest,
+        };
+        var group_count: usize = 0;
+        {
+            var group_by_key: std.AutoHashMapUnmanaged(RecordFieldGroupKey, u32) = .empty;
+            defer group_by_key.deinit(self.allocator);
+            for (record_fields, field_groups) |field, *group| {
+                const field_cursor = self.stepCursorRecordField(cursor, field.name);
+                const cursor_digest = try checkedTypeAliasTransparentDigest(
+                    self.allocator,
+                    field_cursor.view,
+                    field_cursor.checked_ty,
+                );
+                const entry = try group_by_key.getOrPut(self.allocator, .{
+                    .ty = field.ty,
+                    .cursor_digest = cursor_digest,
+                });
+                if (!entry.found_existing) {
+                    entry.value_ptr.* = @intCast(group_count);
+                    group_count += 1;
+                }
+                group.* = entry.value_ptr.*;
+            }
         }
+        const group_joins = try self.allocator.alloc(DraftExprId, group_count);
+        defer self.allocator.free(group_joins);
+        for (group_joins) |*join| join.* = try self.reserveGeneratedJoinPoint(ret_ty);
         const continuations = ParseRecordContinuations{
             .error_join = error_join,
             .entry_end_join = entry_end_join,
             .skip_join = skip_join,
-            .field_joins = field_joins,
+            .reenter_join = reenter_join,
+            .dispatch_join = dispatch_join,
+            .group_joins = group_joins,
+            .field_groups = field_groups,
         };
 
         const fields_expr = try self.lowerFieldNamesValue(fields_ty, fields_backing_ty, field_handle_ty, renamed_field_locals, renamed_field_lengths);
         const fields_local = try self.addLocal(self.builder.symbols.fresh(), fields_ty);
+        const field_names = ParseRecordNames{
+            .locals = renamed_field_locals,
+            .lengths = renamed_field_lengths,
+            .texts = renamed_field_texts,
+        };
         const parser_retained = try self.allocator.alloc(
             BodyTypedLocal,
             1 + renamed_field_locals.len + record_slots.payload_locals.len,
@@ -45865,12 +45924,9 @@ const BodyContext = struct {
         const event_body = try self.lowerParseRecordEvent(
             state_ty,
             ret_ty,
-            record_slots,
             ctl,
             continuations,
-            renamed_field_locals,
-            renamed_field_lengths,
-            renamed_field_texts,
+            field_names,
             event_local,
             event_ty,
         );
@@ -45897,40 +45953,84 @@ const BodyContext = struct {
             cursor,
             state_ty,
             ret_ty,
-            encoding_expr,
             record_slots,
-            renamed_field_locals,
             try self.localExpr(cursor_local, state_ty),
-            error_join,
+            renamed_field_locals,
+            missing_join,
         );
         var loop_body = try self.ifExpr(finish_cond, finish_body, step_body, ret_ty);
 
-        var field_index = record_fields.len;
-        while (field_index > 0) {
-            field_index -= 1;
-            const field_cursor = self.stepCursorRecordField(cursor, record_fields[field_index].name);
-            const field_body = try self.lowerParseMatchedRecordFieldNext(
-                record_fields[field_index],
-                field_cursor,
-                field_index,
+        const dispatch_body = try self.lowerParseRecordIndexDispatch(
+            state_ty,
+            ret_ty,
+            continuations,
+            dispatch_index_local,
+            dispatch_state_local,
+        );
+        try self.completeGeneratedJoinPoint(
+            dispatch_join,
+            &.{
+                .{ .local = dispatch_index_local, .ty = u64_ty },
+                .{ .local = dispatch_state_local, .ty = state_ty },
+            },
+            &.{},
+            dispatch_body,
+            loop_body,
+        );
+        loop_body = dispatch_join;
+
+        if (missing_join) |join| {
+            const missing_name_local = try self.addLocal(self.builder.symbols.fresh(), str_ty);
+            const missing_name = try self.localExpr(missing_name_local, str_ty);
+            const missing_body = try self.jumpToGeneratedJoin(
+                error_join,
+                &.{try self.missingRequiredFieldError(cursor, encoding_expr, missing_name, ret_info.err_ty)},
+                &.{},
+                &.{},
+                ret_ty,
+            );
+            try self.completeGeneratedJoinPoint(
+                join,
+                &.{.{ .local = missing_name_local, .ty = str_ty }},
+                parser_retained,
+                missing_body,
+                loop_body,
+            );
+            loop_body = join;
+        }
+
+        var group_index = group_joins.len;
+        while (group_index > 0) {
+            group_index -= 1;
+            const group_state_local = try self.addLocal(self.builder.symbols.fresh(), state_ty);
+            const group_field_index_local = try self.addLocal(self.builder.symbols.fresh(), u64_ty);
+            const group_body = try self.lowerParseRecordFieldGroup(
+                record_fields,
+                cursor,
+                field_groups,
+                @intCast(group_index),
                 encoding_expr,
                 encoding_ty,
                 state_ty,
                 record_slots,
                 precomputed_plan,
-                field_state_locals[field_index],
+                group_state_local,
+                group_field_index_local,
                 ret_ty,
                 entry_end_join,
                 error_join,
             );
             try self.completeGeneratedJoinPoint(
-                field_joins[field_index],
-                &.{.{ .local = field_state_locals[field_index], .ty = state_ty }},
+                group_joins[group_index],
+                &.{
+                    .{ .local = group_state_local, .ty = state_ty },
+                    .{ .local = group_field_index_local, .ty = u64_ty },
+                },
                 &.{},
-                field_body,
+                group_body,
                 loop_body,
             );
-            loop_body = field_joins[field_index];
+            loop_body = group_joins[group_index];
         }
 
         const skip_body = try self.lowerSkipRecordFieldNext(
@@ -45959,7 +46059,7 @@ const BodyContext = struct {
             state_ty,
             ret_ty,
             entry_state_local,
-            record_slots,
+            reenter_join,
             ctl,
             error_join,
         );
@@ -45971,6 +46071,27 @@ const BodyContext = struct {
             loop_body,
         );
         loop_body = entry_end_join;
+
+        const reenter_body = try self.continueRecordLoop(
+            ret_ty,
+            try self.localExpr(reenter_cursor_local, state_ty),
+            try self.localExpr(reenter_done_local, bool_ty),
+            try self.localExpr(reenter_remaining_local, u64_ty),
+            record_slots,
+            ctl,
+        );
+        try self.completeGeneratedJoinPoint(
+            reenter_join,
+            &.{
+                .{ .local = reenter_cursor_local, .ty = state_ty },
+                .{ .local = reenter_done_local, .ty = bool_ty },
+                .{ .local = reenter_remaining_local, .ty = u64_ty },
+            },
+            parser_retained,
+            reenter_body,
+            loop_body,
+        );
+        loop_body = reenter_join;
 
         const error_local = try self.addLocal(self.builder.symbols.fresh(), ret_info.err_ty);
         const error_body = try self.tryErr(ret_ty, try self.localExpr(error_local, ret_info.err_ty));
@@ -46049,12 +46170,9 @@ const BodyContext = struct {
         self: *BodyContext,
         state_ty: Type.TypeId,
         ret_ty: Type.TypeId,
-        record_slots: ParseRecordSlots,
         ctl: RecordLoopCtl,
         continuations: ParseRecordContinuations,
-        renamed_field_locals: []const DraftLocalId,
-        renamed_field_lengths: ?[]const u32,
-        renamed_field_texts: ?[]const []const u8,
+        field_names: ParseRecordNames,
         event_local: DraftLocalId,
         event_ty: Type.TypeId,
     ) Allocator.Error!DraftExprId {
@@ -46076,7 +46194,7 @@ const BodyContext = struct {
         const continue_body = try self.lowerParseRecordContinueEvent(
             state_ty,
             ret_ty,
-            record_slots,
+            continuations.reenter_join,
             ctl,
             continue_state_local,
         );
@@ -46090,7 +46208,7 @@ const BodyContext = struct {
         const done_body = try self.lowerParseRecordDoneEvent(
             state_ty,
             ret_ty,
-            record_slots,
+            continuations.reenter_join,
             ctl,
             done_state_local,
         );
@@ -46119,9 +46237,7 @@ const BodyContext = struct {
             state_ty,
             ret_ty,
             continuations,
-            renamed_field_locals,
-            renamed_field_lengths,
-            renamed_field_texts,
+            field_names,
             try_field_payload_local,
             try_field_payload_ty,
             .exact,
@@ -46137,9 +46253,7 @@ const BodyContext = struct {
             state_ty,
             ret_ty,
             continuations,
-            renamed_field_locals,
-            renamed_field_lengths,
-            renamed_field_texts,
+            field_names,
             try_field_caseless_payload_local,
             try_field_caseless_payload_ty,
             .caseless,
@@ -46158,127 +46272,237 @@ const BodyContext = struct {
         } } });
     }
 
-    fn lowerParseRecordNamedDispatchBody(
+    /// Named-field dispatch for names known only at runtime: a comparison
+    /// chain finds the key's field index (the field count when no name
+    /// matches) and the shared index dispatch selects the field continuation.
+    fn lowerParseRecordNameLookup(
         self: *BodyContext,
         key_local: DraftLocalId,
         key_ty: Type.TypeId,
-        renamed_field_locals: []const DraftLocalId,
-        renamed_field_lengths: ?[]const u32,
-        renamed_field_texts: ?[]const []const u8,
-        matched_bodies: []const DraftExprId,
-        unknown: ParseRecordUnknownField,
-        mode: RecordFieldMatchMode,
-        ret_ty: Type.TypeId,
-    ) Allocator.Error!DraftExprId {
-        if (renamed_field_locals.len != matched_bodies.len) Common.invariant("record parser dispatch arity did not match renamed fields");
-        if (renamed_field_lengths) |lengths| {
-            if (lengths.len != renamed_field_locals.len) Common.invariant("record parser dispatch length arity did not match renamed fields");
-            return try self.lowerParseRecordLengthBucketedDispatchBody(
-                key_local,
-                key_ty,
-                renamed_field_locals,
-                lengths,
-                renamed_field_texts,
-                matched_bodies,
-                unknown,
-                mode,
-                ret_ty,
-            );
-        }
-        var body = try self.parseRecordUnknownFieldBody(unknown, ret_ty);
-        var index = matched_bodies.len;
-        while (index > 0) {
-            index -= 1;
-            const renamed_field_expr = try self.localExpr(renamed_field_locals[index], key_ty);
-            const cond = try self.recordFieldNameMatch(
-                key_local,
-                key_ty,
-                renamed_field_expr,
-                if (renamed_field_texts) |texts| texts[index] else null,
-                mode,
-            );
-            body = try self.ifExpr(cond, matched_bodies[index], body, ret_ty);
-        }
-        return body;
-    }
-
-    fn lowerParseRecordLengthBucketedDispatchBody(
-        self: *BodyContext,
-        key_local: DraftLocalId,
-        key_ty: Type.TypeId,
-        renamed_field_locals: []const DraftLocalId,
-        renamed_field_lengths: []const u32,
-        renamed_field_texts: ?[]const []const u8,
-        matched_bodies: []const DraftExprId,
-        unknown: ParseRecordUnknownField,
+        rest_local: DraftLocalId,
+        state_ty: Type.TypeId,
+        field_names: ParseRecordNames,
+        continuations: ParseRecordContinuations,
         mode: RecordFieldMatchMode,
         ret_ty: Type.TypeId,
     ) Allocator.Error!DraftExprId {
         const u64_ty = try self.primitiveType(.u64);
+        if (field_names.locals.len != continuations.fieldCount()) Common.invariant("record name lookup arity differed from field count");
+        var lookup = try self.intLiteralExpr(continuations.fieldCount(), u64_ty);
+        var index = field_names.locals.len;
+        while (index > 0) {
+            index -= 1;
+            const cond = try self.recordFieldNameMatch(
+                key_local,
+                key_ty,
+                try self.localExpr(field_names.locals[index], key_ty),
+                null,
+                mode,
+            );
+            lookup = try self.ifExpr(cond, try self.intLiteralExpr(index, u64_ty), lookup, u64_ty);
+        }
+        const found_local = try self.addLocal(self.builder.symbols.fresh(), u64_ty);
+        const dispatch = try self.jumpToGeneratedJoin(
+            continuations.dispatch_join,
+            &.{ try self.localExpr(found_local, u64_ty), try self.localExpr(rest_local, state_ty) },
+            &.{},
+            &.{},
+            ret_ty,
+        );
+        return try self.wrapLet(found_local, u64_ty, lookup, dispatch, ret_ty);
+    }
+
+    /// Named-field dispatch for exact names known statically: one string
+    /// match finds the key's field index (the field count when no name
+    /// matches), so the backend decides every name together, and the shared
+    /// index dispatch selects the field continuation. A name that repeats an
+    /// earlier field's name selects the earlier field, as it would in order.
+    fn lowerParseRecordLiteralNameMatch(
+        self: *BodyContext,
+        key_local: DraftLocalId,
+        key_ty: Type.TypeId,
+        rest_local: DraftLocalId,
+        state_ty: Type.TypeId,
+        texts: []const []const u8,
+        continuations: ParseRecordContinuations,
+        ret_ty: Type.TypeId,
+    ) Allocator.Error!DraftExprId {
+        if (texts.len != continuations.fieldCount()) Common.invariant("record literal name match arity differed from field count");
+        const u64_ty = try self.primitiveType(.u64);
+        var branches = std.ArrayList(DraftBranch).empty;
+        defer branches.deinit(self.allocator);
+        for (texts, 0..) |text, index| {
+            const repeats = for (texts[0..index]) |earlier| {
+                if (std.mem.eql(u8, earlier, text)) break true;
+            } else false;
+            if (repeats) continue;
+            try branches.append(self.allocator, .{
+                .pat = try self.addPat(.{ .ty = key_ty, .data = .{ .str_lit = try self.addStringLiteral(text) } }),
+                .body = try self.intLiteralExpr(index, u64_ty),
+            });
+        }
+        try branches.append(self.allocator, .{
+            .pat = try self.addPat(.{ .ty = key_ty, .data = .wildcard }),
+            .body = try self.intLiteralExpr(continuations.fieldCount(), u64_ty),
+        });
+        const lookup = try self.addExpr(.{ .ty = u64_ty, .data = .{ .match_ = .{
+            .scrutinee = try self.localExpr(key_local, key_ty),
+            .branches = try self.addBranchSpan(branches.items),
+        } } });
+        const found_local = try self.addLocal(self.builder.symbols.fresh(), u64_ty);
+        const dispatch = try self.jumpToGeneratedJoin(
+            continuations.dispatch_join,
+            &.{ try self.localExpr(found_local, u64_ty), try self.localExpr(rest_local, state_ty) },
+            &.{},
+            &.{},
+            ret_ty,
+        );
+        return try self.wrapLet(found_local, u64_ty, lookup, dispatch, ret_ty);
+    }
+
+    /// The body of a derived record parser's index dispatch join: a field
+    /// index selects that field's continuation, and any other index is a
+    /// field the record does not have.
+    fn lowerParseRecordIndexDispatch(
+        self: *BodyContext,
+        state_ty: Type.TypeId,
+        ret_ty: Type.TypeId,
+        continuations: ParseRecordContinuations,
+        index_local: DraftLocalId,
+        state_local: DraftLocalId,
+    ) Allocator.Error!DraftExprId {
+        const u64_ty = try self.primitiveType(.u64);
+        const field_count = continuations.fieldCount();
+        const branches = try self.allocator.alloc(DraftBranch, field_count + 1);
+        defer self.allocator.free(branches);
+        for (0..field_count) |index| {
+            branches[index] = .{
+                .pat = try self.addPat(.{ .ty = u64_ty, .data = .{ .int_lit = unsignedIntLiteral(index) } }),
+                .body = try self.jumpToRecordField(continuations, index, try self.localExpr(state_local, state_ty), ret_ty),
+            };
+        }
+        branches[field_count] = .{
+            .pat = try self.addPat(.{ .ty = u64_ty, .data = .wildcard }),
+            .body = try self.jumpToGeneratedJoin(continuations.skip_join, &.{try self.localExpr(state_local, state_ty)}, &.{}, &.{}, ret_ty),
+        };
+        return try self.addExpr(.{ .ty = ret_ty, .data = .{ .match_ = .{
+            .scrutinee = try self.localExpr(index_local, u64_ty),
+            .branches = try self.addBranchSpan(branches),
+        } } });
+    }
+
+    /// Named-field dispatch for names known statically: the key's length
+    /// selects a group, and each name in it is matched by its bytes.
+    fn lowerParseRecordLengthBucketedDispatchBody(
+        self: *BodyContext,
+        key_local: DraftLocalId,
+        key_ty: Type.TypeId,
+        rest_local: DraftLocalId,
+        state_ty: Type.TypeId,
+        field_names: ParseRecordNames,
+        renamed_field_lengths: []const u32,
+        continuations: ParseRecordContinuations,
+        mode: RecordFieldMatchMode,
+        ret_ty: Type.TypeId,
+    ) Allocator.Error!DraftExprId {
+        if (continuations.fieldCount() != renamed_field_lengths.len) Common.invariant("record named field dispatch renamed length arity differed from field count");
+        const renamed_field_texts = field_names.texts;
+        if (renamed_field_texts) |texts| {
+            if (continuations.fieldCount() != texts.len) Common.invariant("record named field dispatch renamed text arity differed from field count");
+        }
+        const u64_ty = try self.primitiveType(.u64);
         const bool_ty = try self.primitiveType(.bool);
         const key_len_local = try self.addLocal(self.builder.symbols.fresh(), u64_ty);
+        // The chain computes the key's field index, or the field count when no
+        // name matches, and one jump hands it to the shared index dispatch.
+        const unknown_index = continuations.fieldCount();
 
-        var body = try self.parseRecordUnknownFieldBody(unknown, ret_ty);
-        var index = matched_bodies.len;
+        var body = try self.intLiteralExpr(unknown_index, u64_ty);
+        var index = continuations.fieldCount();
         while (index > 0) {
             index -= 1;
             const length = renamed_field_lengths[index];
             if (fieldLengthAlreadyHandled(renamed_field_lengths, index, length)) continue;
-            const static_lane: ?StaticFieldLane = if ((mode == .exact or mode == .caseless) and length <= 24)
+            const static_lane: ?StaticFieldLane = if (mode == .caseless and length <= 24)
                 if (renamed_field_texts) |texts| selectStaticFieldLane(renamed_field_lengths, texts, length) else null
             else
                 null;
 
-            var group_body = try self.parseRecordUnknownFieldBody(unknown, ret_ty);
-            var field_index = matched_bodies.len;
+            var group_body = try self.intLiteralExpr(unknown_index, u64_ty);
+            var field_index = continuations.fieldCount();
             while (field_index > 0) {
                 field_index -= 1;
                 if (renamed_field_lengths[field_index] != length) continue;
 
-                const renamed_field_expr = try self.localExpr(renamed_field_locals[field_index], key_ty);
+                const matched = try self.intLiteralExpr(field_index, u64_ty);
                 if (static_lane) |lane| {
                     const texts = renamed_field_texts orelse Common.invariant("static field lane requested without field text");
                     const field_text = texts[field_index];
-                    const probe = switch (mode) {
-                        .direct => Common.invariant("direct field handles do not use string matching"),
-                        .exact => try self.recordFieldNameStaticSmallWordMatch(false, key_local, key_ty, field_text, lane.offset, lane.active_len),
-                        .caseless => try self.recordFieldNameStaticSmallWordMatch(true, key_local, key_ty, field_text, lane.offset, lane.active_len),
-                    };
+                    const probe = try self.recordFieldNameStaticSmallWordMatch(key_local, key_ty, field_text, lane.offset, lane.active_len);
                     // The cheap probe runs first, and the full comparison only
                     // when the probe matches; either failing falls through to
                     // the rest of the group, which is built once.
                     const cond = if (lane.offset == 0 and lane.active_len == length)
                         probe
                     else blk: {
-                        const full_cond = switch (mode) {
-                            .direct => Common.invariant("direct field handles do not use string matching"),
-                            .exact => try self.recordFieldNameStaticSmallExactMatch(key_local, key_ty, field_text),
-                            .caseless => try self.recordFieldNameStaticSmallCaselessMatch(key_local, key_ty, field_text),
-                        };
+                        const full_cond = try self.recordFieldNameStaticSmallCaselessMatch(key_local, key_ty, field_text);
                         break :blk try self.ifExpr(probe, full_cond, try self.boolLiteral(false, bool_ty), bool_ty);
                     };
-                    group_body = try self.ifExpr(cond, matched_bodies[field_index], group_body, ret_ty);
+                    group_body = try self.ifExpr(cond, matched, group_body, u64_ty);
                 } else {
                     const cond = try self.recordFieldNameMatch(
                         key_local,
                         key_ty,
-                        renamed_field_expr,
+                        try self.localExpr(field_names.locals[field_index], key_ty),
                         if (renamed_field_texts) |texts| texts[field_index] else null,
                         mode,
                     );
-                    group_body = try self.ifExpr(cond, matched_bodies[field_index], group_body, ret_ty);
+                    group_body = try self.ifExpr(cond, matched, group_body, u64_ty);
                 }
             }
 
             const key_len_expr = try self.localExpr(key_len_local, u64_ty);
             const length_expr = try self.intLiteralExpr(length, u64_ty);
             const length_matches = try self.lowLevelExpr(.num_is_eq, &.{ key_len_expr, length_expr }, bool_ty);
-            body = try self.ifExpr(length_matches, group_body, body, ret_ty);
+            body = try self.ifExpr(length_matches, group_body, body, u64_ty);
         }
 
         const key_expr = try self.localExpr(key_local, key_ty);
         const key_len_expr = try self.lowLevelExpr(.str_count_utf8_bytes, &.{key_expr}, u64_ty);
-        return try self.wrapLet(key_len_local, u64_ty, key_len_expr, body, ret_ty);
+        const found_local = try self.addLocal(self.builder.symbols.fresh(), u64_ty);
+        const dispatch = try self.jumpToGeneratedJoin(
+            continuations.dispatch_join,
+            &.{ try self.localExpr(found_local, u64_ty), try self.localExpr(rest_local, state_ty) },
+            &.{},
+            &.{},
+            ret_ty,
+        );
+        return try self.wrapLet(
+            found_local,
+            u64_ty,
+            try self.wrapLet(key_len_local, u64_ty, key_len_expr, body, u64_ty),
+            dispatch,
+            ret_ty,
+        );
+    }
+
+    /// Re-enter a derived record parser's loop through its one re-entry
+    /// join, which carries every payload slot and presence word unchanged.
+    fn reenterRecordLoop(
+        self: *BodyContext,
+        reenter_join: DraftExprId,
+        ret_ty: Type.TypeId,
+        cursor_expr: DraftExprId,
+        done_expr: DraftExprId,
+        remaining_expr: DraftExprId,
+    ) Allocator.Error!DraftExprId {
+        return try self.jumpToGeneratedJoin(
+            reenter_join,
+            &.{ cursor_expr, done_expr, remaining_expr },
+            &.{},
+            &.{},
+            ret_ty,
+        );
     }
 
     fn continueRecordLoop(
@@ -46321,7 +46545,7 @@ const BodyContext = struct {
         state_ty: Type.TypeId,
         ret_ty: Type.TypeId,
         entry_state_local: DraftLocalId,
-        record_slots: ParseRecordSlots,
+        reenter_join: DraftExprId,
         ctl: RecordLoopCtl,
         error_join: DraftExprId,
     ) Allocator.Error!DraftExprId {
@@ -46331,13 +46555,12 @@ const BodyContext = struct {
             try self.localExpr(ctl.remaining_local, ctl.u64_ty),
             try self.intLiteralExpr(1, ctl.u64_ty),
         }, ctl.u64_ty);
-        const counted_body = try self.continueRecordLoop(
+        const counted_body = try self.reenterRecordLoop(
+            reenter_join,
             ret_ty,
             try self.localExpr(entry_state_local, state_ty),
             false_expr,
             remaining_minus_one,
-            record_slots,
-            ctl,
         );
 
         const after_event_ty = try self.parseArrayEventType(state_ty, "Continue", "Done");
@@ -46360,13 +46583,12 @@ const BodyContext = struct {
             .name = continue_tag.name,
             .payloads = try self.addPatSpan(&[_]DraftPatId{continue_state_pat}),
         } } });
-        const continue_body = try self.continueRecordLoop(
+        const continue_body = try self.reenterRecordLoop(
+            reenter_join,
             ret_ty,
             try self.localExpr(continue_state_local, state_ty),
             try self.boolLiteral(false, ctl.bool_ty),
             remaining_expr,
-            record_slots,
-            ctl,
         );
 
         const done_tag = self.monoTagByText(after_event_ty, "Done");
@@ -46376,13 +46598,12 @@ const BodyContext = struct {
             .name = done_tag.name,
             .payloads = try self.addPatSpan(&[_]DraftPatId{done_state_pat}),
         } } });
-        const done_body = try self.continueRecordLoop(
+        const done_body = try self.reenterRecordLoop(
+            reenter_join,
             ret_ty,
             try self.localExpr(done_state_local, state_ty),
             try self.boolLiteral(true, ctl.bool_ty),
             try self.localExpr(ctl.remaining_local, ctl.u64_ty),
-            record_slots,
-            ctl,
         );
 
         const branches = [_]DraftBranch{
@@ -46408,9 +46629,7 @@ const BodyContext = struct {
         state_ty: Type.TypeId,
         ret_ty: Type.TypeId,
         continuations: ParseRecordContinuations,
-        renamed_field_locals: []const DraftLocalId,
-        renamed_field_lengths: ?[]const u32,
-        renamed_field_texts: ?[]const []const u8,
+        field_names: ParseRecordNames,
         payload_local: DraftLocalId,
         payload_ty: Type.TypeId,
         mode: RecordFieldMatchMode,
@@ -46421,18 +46640,40 @@ const BodyContext = struct {
         const rest_expr = try self.recordPayloadFieldAccess(payload_local, payload_ty, "rest");
         const key_local = try self.addLocal(self.builder.symbols.fresh(), str_ty);
         const rest_local = try self.addLocal(self.builder.symbols.fresh(), state_ty);
-        const body = try self.lowerRecordNamedFieldDispatchBody(
-            key_local,
-            str_ty,
-            rest_local,
-            state_ty,
-            ret_ty,
-            continuations,
-            renamed_field_locals,
-            renamed_field_lengths,
-            renamed_field_texts,
-            mode,
-        );
+        const exact_texts: ?[]const []const u8 = if (mode == .exact) field_names.texts else null;
+        const body = if (exact_texts) |texts|
+            try self.lowerParseRecordLiteralNameMatch(
+                key_local,
+                str_ty,
+                rest_local,
+                state_ty,
+                texts,
+                continuations,
+                ret_ty,
+            )
+        else if (field_names.lengths) |lengths|
+            try self.lowerParseRecordLengthBucketedDispatchBody(
+                key_local,
+                str_ty,
+                rest_local,
+                state_ty,
+                field_names,
+                lengths,
+                continuations,
+                mode,
+                ret_ty,
+            )
+        else
+            try self.lowerParseRecordNameLookup(
+                key_local,
+                str_ty,
+                rest_local,
+                state_ty,
+                field_names,
+                continuations,
+                mode,
+                ret_ty,
+            );
         return try self.wrapLet(key_local, str_ty, key_expr, try self.wrapLet(rest_local, state_ty, rest_expr, body, ret_ty), ret_ty);
     }
 
@@ -46443,24 +46684,27 @@ const BodyContext = struct {
         self: *BodyContext,
         state_ty: Type.TypeId,
         ret_ty: Type.TypeId,
-        record_slots: ParseRecordSlots,
+        reenter_join: DraftExprId,
         ctl: RecordLoopCtl,
         continue_state_local: DraftLocalId,
     ) Allocator.Error!DraftExprId {
-        const cursor_expr = try self.localExpr(continue_state_local, state_ty);
-        const false_expr = try self.boolLiteral(false, ctl.bool_ty);
         const remaining_minus_one = try self.lowLevelExpr(.num_int_sub_wrap, &.{
             try self.localExpr(ctl.remaining_local, ctl.u64_ty),
             try self.intLiteralExpr(1, ctl.u64_ty),
         }, ctl.u64_ty);
-        const counted_body = try self.continueRecordLoop(ret_ty, cursor_expr, false_expr, remaining_minus_one, record_slots, ctl);
-        const uncounted_body = try self.continueRecordLoop(
+        const counted_body = try self.reenterRecordLoop(
+            reenter_join,
             ret_ty,
-            cursor_expr,
+            try self.localExpr(continue_state_local, state_ty),
+            try self.boolLiteral(false, ctl.bool_ty),
+            remaining_minus_one,
+        );
+        const uncounted_body = try self.reenterRecordLoop(
+            reenter_join,
+            ret_ty,
+            try self.localExpr(continue_state_local, state_ty),
             try self.boolLiteral(false, ctl.bool_ty),
             try self.localExpr(ctl.remaining_local, ctl.u64_ty),
-            record_slots,
-            ctl,
         );
         return try self.ifExpr(
             try self.localExpr(ctl.counted_local, ctl.bool_ty),
@@ -46474,17 +46718,16 @@ const BodyContext = struct {
         self: *BodyContext,
         state_ty: Type.TypeId,
         ret_ty: Type.TypeId,
-        record_slots: ParseRecordSlots,
+        reenter_join: DraftExprId,
         ctl: RecordLoopCtl,
         done_state_local: DraftLocalId,
     ) Allocator.Error!DraftExprId {
-        return try self.continueRecordLoop(
+        return try self.reenterRecordLoop(
+            reenter_join,
             ret_ty,
             try self.localExpr(done_state_local, state_ty),
             try self.boolLiteral(true, ctl.bool_ty),
             try self.localExpr(ctl.remaining_local, ctl.u64_ty),
-            record_slots,
-            ctl,
         );
     }
 
@@ -46496,31 +46739,21 @@ const BodyContext = struct {
         cursor: CheckedCodecCursor,
         state_ty: Type.TypeId,
         ret_ty: Type.TypeId,
-        encoding_expr: DraftExprId,
         record_slots: ParseRecordSlots,
-        renamed_field_locals: []const DraftLocalId,
         rest_expr: DraftExprId,
-        error_join: DraftExprId,
+        renamed_field_locals: []const DraftLocalId,
+        missing_join: ?DraftExprId,
     ) Allocator.Error!DraftExprId {
-        const ret_info = self.tryInfo(ret_ty);
-        const record_try_ty = try self.tryTypeLike(ret_ty, shape_ty, ret_info.err_ty);
-        const record_expr = try self.finishGeneratedRecordSlots(
+        return try self.finishGeneratedRecordSlots(
             record_slots,
             shape_ty,
             cursor,
-            record_try_ty,
-            encoding_expr,
-            renamed_field_locals,
-            error_join,
-        );
-        const record_local = try self.addLocal(self.builder.symbols.fresh(), shape_ty);
-        const ok_body = try self.parseResultOk(
-            ret_ty,
-            try self.localExpr(record_local, shape_ty),
-            rest_expr,
             state_ty,
+            ret_ty,
+            rest_expr,
+            renamed_field_locals,
+            missing_join,
         );
-        return try self.sequenceTryTo(record_expr, record_try_ty, record_local, ok_body, ret_ty, error_join);
     }
 
     fn lowerParseRecordDirectFieldEvent(
@@ -46556,95 +46789,13 @@ const BodyContext = struct {
         ret_ty: Type.TypeId,
         continuations: ParseRecordContinuations,
     ) Allocator.Error!DraftExprId {
-        if (continuations.field_joins.len == 0) return try self.jumpToGeneratedJoin(
-            continuations.skip_join,
-            &.{try self.localExpr(rest_local, state_ty)},
-            &.{},
-            &.{},
-            ret_ty,
-        );
-
         const u64_ty = try self.primitiveType(.u64);
-        const index_local = try self.addLocal(self.builder.symbols.fresh(), u64_ty);
-        var body = try self.jumpToGeneratedJoin(
-            continuations.field_joins[continuations.field_joins.len - 1],
-            &.{try self.localExpr(rest_local, state_ty)},
-            &.{},
-            &.{},
-            ret_ty,
-        );
-        var index = continuations.field_joins.len - 1;
-        while (index > 0) {
-            index -= 1;
-            const matched = try self.jumpToGeneratedJoin(
-                continuations.field_joins[index],
-                &.{try self.localExpr(rest_local, state_ty)},
-                &.{},
-                &.{},
-                ret_ty,
-            );
-            const index_expr = try self.localExpr(index_local, u64_ty);
-            const literal_expr = try self.intLiteralExpr(@intCast(index), u64_ty);
-            const cond = try self.lowLevelExpr(.num_is_eq, &.{ index_expr, literal_expr }, try self.primitiveType(.bool));
-            body = try self.ifExpr(cond, matched, body, ret_ty);
-        }
-
-        const handle_index = try self.fieldHandleIndexExpr(field_local, field_ty, u64_ty);
-        return try self.wrapLet(index_local, u64_ty, handle_index, body, ret_ty);
-    }
-
-    fn lowerRecordNamedFieldDispatchBody(
-        self: *BodyContext,
-        key_local: DraftLocalId,
-        key_ty: Type.TypeId,
-        rest_local: DraftLocalId,
-        state_ty: Type.TypeId,
-        ret_ty: Type.TypeId,
-        continuations: ParseRecordContinuations,
-        renamed_field_locals: []const DraftLocalId,
-        renamed_field_lengths: ?[]const u32,
-        renamed_field_texts: ?[]const []const u8,
-        mode: RecordFieldMatchMode,
-    ) Allocator.Error!DraftExprId {
-        if (continuations.field_joins.len != renamed_field_locals.len) Common.invariant("record named field dispatch renamed field arity differed from field count");
-        if (renamed_field_lengths) |lengths| {
-            if (continuations.field_joins.len != lengths.len) Common.invariant("record named field dispatch renamed length arity differed from field count");
-        }
-        if (renamed_field_texts) |texts| {
-            if (continuations.field_joins.len != texts.len) Common.invariant("record named field dispatch renamed text arity differed from field count");
-        }
-
-        const matched_bodies = try self.allocator.alloc(DraftExprId, continuations.field_joins.len);
-        defer self.allocator.free(matched_bodies);
-        for (continuations.field_joins, 0..) |target, index| {
-            matched_bodies[index] = try self.jumpToGeneratedJoin(
-                target,
-                &.{try self.localExpr(rest_local, state_ty)},
-                &.{},
-                &.{},
-                ret_ty,
-            );
-        }
-
-        return try self.lowerParseRecordNamedDispatchBody(
-            key_local,
-            key_ty,
-            renamed_field_locals,
-            renamed_field_lengths,
-            renamed_field_texts,
-            matched_bodies,
-            .{ .skip_join = continuations.skip_join, .rest_local = rest_local, .state_ty = state_ty },
-            mode,
-            ret_ty,
-        );
-    }
-
-    /// The jump an unknown field takes to the skip join. The field dispatch
-    /// reaches it from several branches, and each one gets its own jump.
-    fn parseRecordUnknownFieldBody(self: *BodyContext, unknown: ParseRecordUnknownField, ret_ty: Type.TypeId) Allocator.Error!DraftExprId {
         return try self.jumpToGeneratedJoin(
-            unknown.skip_join,
-            &.{try self.localExpr(unknown.rest_local, unknown.state_ty)},
+            continuations.dispatch_join,
+            &.{
+                try self.fieldHandleIndexExpr(field_local, field_ty, u64_ty),
+                try self.localExpr(rest_local, state_ty),
+            },
             &.{},
             &.{},
             ret_ty,
@@ -46692,30 +46843,64 @@ const BodyContext = struct {
         return try self.sequenceTryTo(skip_expr, skip_try_ty, skipped_local, ok_body, ret_ty, error_join);
     }
 
-    fn lowerParseMatchedRecordFieldNext(
+    /// Jump to field `field_index`'s continuation: its type group's join,
+    /// told which field of the group it is.
+    fn jumpToRecordField(
         self: *BodyContext,
-        field: Type.Field,
-        field_cursor: CheckedCodecCursor,
+        continuations: ParseRecordContinuations,
         field_index: usize,
+        rest_expr: DraftExprId,
+        ret_ty: Type.TypeId,
+    ) Allocator.Error!DraftExprId {
+        return try self.jumpToGeneratedJoin(
+            continuations.group_joins[continuations.field_groups[field_index]],
+            &.{ rest_expr, try self.intLiteralExpr(field_index, try self.primitiveType(.u64)) },
+            &.{},
+            &.{},
+            ret_ty,
+        );
+    }
+
+    /// The continuation shared by the record fields of one type: parse a
+    /// value of that type once, then store it in the slot of the field named
+    /// by `field_index_local` and set that field's presence bit.
+    fn lowerParseRecordFieldGroup(
+        self: *BodyContext,
+        record_fields: []const Type.Field,
+        cursor: CheckedCodecCursor,
+        field_groups: []const u32,
+        group: u32,
         encoding_expr: DraftExprId,
         encoding_ty: Type.TypeId,
         state_ty: Type.TypeId,
         record_slots: ParseRecordSlots,
         precomputed_plan: ?*const ParserPrecomputedPlan,
         rest_local: DraftLocalId,
+        field_index_local: DraftLocalId,
         ret_ty: Type.TypeId,
         entry_end_join: DraftExprId,
         error_join: DraftExprId,
     ) Allocator.Error!DraftExprId {
+        var group_field_count: usize = 0;
+        var first_field_index: usize = 0;
+        for (field_groups, 0..) |field_group, index| {
+            if (field_group != group) continue;
+            if (group_field_count == 0) first_field_index = index;
+            group_field_count += 1;
+        }
+        if (group_field_count == 0) Common.invariant("record parser field group had no fields");
+        const field_ty = record_fields[first_field_index].ty;
+        const field_cursor = self.stepCursorRecordField(cursor, record_fields[first_field_index].name);
+
         const ret_info = self.tryInfo(ret_ty);
-        const maybe_missing_try = try self.missingTryInfo(field.ty, field_cursor, .consume);
-        const maybe_slot = self.optionalFieldSlot(field.ty);
+        const maybe_missing_try = try self.missingTryInfo(field_ty, field_cursor, .consume);
+        const maybe_slot = self.optionalFieldSlot(field_ty);
         const field_parse_ty = if (maybe_missing_try) |info|
             info.ok_ty
         else if (maybe_slot) |slot|
             slot.payload_ty
         else
-            field.ty;
+            field_ty;
         const field_parse_cursor = if (maybe_missing_try != null)
             (tryStepCursorTryOk(field_cursor) orelse field_cursor)
         else
@@ -46737,39 +46922,65 @@ const BodyContext = struct {
         const rest_name = try self.nameStoreMut().internRecordFieldLabel("rest");
         const parsed_value_local = try self.addLocal(self.builder.symbols.fresh(), field_parse_ty);
         const field_value = if (maybe_missing_try != null)
-            try self.tryOk(field.ty, try self.localExpr(parsed_value_local, field_parse_ty))
+            try self.tryOk(field_ty, try self.localExpr(parsed_value_local, field_parse_ty))
         else if (maybe_slot) |slot|
             // A matched `?:` field parses at the slot's Present payload type
             // and wraps in the `#Present` tag (design.md "Field Kinds").
-            try self.optionalSlotPresentExpr(field.ty, slot, try self.localExpr(parsed_value_local, field_parse_ty))
+            try self.optionalSlotPresentExpr(field_ty, slot, try self.localExpr(parsed_value_local, field_parse_ty))
         else
             try self.localExpr(parsed_value_local, field_parse_ty);
-        const field_value_local = try self.addLocal(self.builder.symbols.fresh(), field.ty);
+        const field_value_local = try self.addLocal(self.builder.symbols.fresh(), field_ty);
         const parsed_rest_local = try self.addLocal(self.builder.symbols.fresh(), state_ty);
-        const presence_word = recordPresenceWordIndex(field_index);
-        const loop_params = [_]BodyTypedLocal{
-            .{ .local = record_slots.payload_locals[field_index], .ty = record_slots.payload_tys[field_index] },
-            .{ .local = record_slots.presence_locals[presence_word], .ty = record_slots.presence_tys[presence_word] },
-        };
-        // Payload replacement must precede marking the slot initialized. ARC
-        // cleanup of a duplicate field therefore tests the previous presence
-        // bit and never decrefs an uninitialized payload.
-        const loop_values = [_]DraftExprId{
-            try self.localExpr(field_value_local, field.ty),
-            try self.recordPresenceWithBit(
-                record_slots.presence_locals[presence_word],
-                record_slots.presence_tys[presence_word],
-                recordPresenceMask(field_index),
-            ),
-        };
-        const ok_body = try self.jumpToGeneratedJoin(
-            entry_end_join,
-            &.{try self.localExpr(parsed_rest_local, state_ty)},
-            &loop_params,
-            &loop_values,
-            ret_ty,
-        );
-        const with_field_value = try self.wrapLet(field_value_local, field.ty, field_value, ok_body, ret_ty);
+
+        // The last field of the group is the match's catch-all, so a group of
+        // one field stores without testing its index.
+        const u64_ty = try self.primitiveType(.u64);
+        const branches = try self.allocator.alloc(DraftBranch, group_field_count);
+        defer self.allocator.free(branches);
+        var branch_index: usize = 0;
+        for (field_groups, 0..) |field_group, field_index| {
+            if (field_group != group) continue;
+            const presence_word = recordPresenceWordIndex(field_index);
+            const loop_params = [_]BodyTypedLocal{
+                .{ .local = record_slots.payload_locals[field_index], .ty = record_slots.payload_tys[field_index] },
+                .{ .local = record_slots.presence_locals[presence_word], .ty = record_slots.presence_tys[presence_word] },
+            };
+            // Payload replacement must precede marking the slot initialized. ARC
+            // cleanup of a duplicate field therefore tests the previous presence
+            // bit and never decrefs an uninitialized payload.
+            const loop_values = [_]DraftExprId{
+                try self.localExpr(field_value_local, field_ty),
+                try self.recordPresenceWithBit(
+                    record_slots.presence_locals[presence_word],
+                    record_slots.presence_tys[presence_word],
+                    recordPresenceMask(field_index),
+                ),
+            };
+            const store = try self.jumpToGeneratedJoin(
+                entry_end_join,
+                &.{try self.localExpr(parsed_rest_local, state_ty)},
+                &loop_params,
+                &loop_values,
+                ret_ty,
+            );
+            const is_last = branch_index + 1 == group_field_count;
+            branches[branch_index] = .{
+                .pat = if (is_last)
+                    try self.addPat(.{ .ty = u64_ty, .data = .wildcard })
+                else
+                    try self.addPat(.{ .ty = u64_ty, .data = .{ .int_lit = unsignedIntLiteral(field_index) } }),
+                .body = store,
+            };
+            branch_index += 1;
+        }
+        const ok_body = if (group_field_count == 1)
+            branches[0].body
+        else
+            try self.addExpr(.{ .ty = ret_ty, .data = .{ .match_ = .{
+                .scrutinee = try self.localExpr(field_index_local, u64_ty),
+                .branches = try self.addBranchSpan(branches),
+            } } });
+        const with_field_value = try self.wrapLet(field_value_local, field_ty, field_value, ok_body, ret_ty);
         return try self.sequenceTryRecordTo(
             parse_expr,
             parse_ret_ty,
@@ -48551,27 +48762,29 @@ const BodyContext = struct {
         );
     }
 
+    /// The parser's successful result, `Ok({ value: record, rest })`, built
+    /// in tail position from the payload slots once every required field's
+    /// presence bit is checked; a missing required field jumps to
+    /// `missing_join` with its renamed name.
     fn finishGeneratedRecordSlots(
         self: *BodyContext,
         record_slots: ParseRecordSlots,
         record_ty: Type.TypeId,
         cursor: CheckedCodecCursor,
+        state_ty: Type.TypeId,
         ret_ty: Type.TypeId,
-        encoding_expr: DraftExprId,
+        rest_expr: DraftExprId,
         renamed_field_locals: []const DraftLocalId,
-        error_join: DraftExprId,
+        missing_join: ?DraftExprId,
     ) Allocator.Error!DraftExprId {
-        const ret_info = self.tryInfo(ret_ty);
-        self.assertSameType(ret_info.ok_ty, record_ty, "record finish Try Ok type differed from record type");
-
         const record_fields = try GuardedList.dupe(self.allocator, Type.Field, switch (shapeContent(self.typeStore(), record_ty)) {
             .record => |span| self.typeStore().fieldSpan(span),
             .zst => self.typeStore().fieldSpan(.empty()),
             .primitive, .named, .tuple, .tag_union, .list, .box, .func, .erased, .hole => Common.invariant("record finish Ok type was not a record"),
         });
         defer self.allocator.free(record_fields);
-        if (record_fields.len != record_slots.fieldCount()) Common.invariant("record parse state arity did not match finish record field count");
-        if (record_fields.len != renamed_field_locals.len) Common.invariant("record parse renamed field arity did not match finish record field count");
+        if (record_fields.len != record_slots.payload_locals.len) Common.invariant("record parse state arity did not match finish record field count");
+        if (renamed_field_locals.len != record_fields.len) Common.invariant("record parse renamed field arity did not match finish record field count");
 
         const out_fields = try self.allocator.alloc(DraftFieldExpr, record_fields.len);
         defer self.allocator.free(out_fields);
@@ -48586,18 +48799,15 @@ const BodyContext = struct {
         }
 
         const record_expr = try self.addExpr(.{
-            .ty = ret_info.ok_ty,
+            .ty = record_ty,
             .data = .{ .record = try self.addFieldExprSpan(out_fields) },
         });
-        var body = try self.tryOk(ret_ty, record_expr);
+        var body = try self.parseResultOk(ret_ty, record_expr, rest_expr, state_ty);
         var field_index = record_fields.len;
         while (field_index > 0) {
             field_index -= 1;
             const field_cursor = self.stepCursorRecordField(cursor, record_fields[field_index].name);
             const maybe_default = self.parserFieldDefaultFor(record_ty, record_fields[field_index].name);
-            const field_can_be_missing = (try self.missingTryInfo(record_fields[field_index].ty, field_cursor, .peek)) != null or
-                self.optionalFieldSlot(record_fields[field_index].ty) != null or
-                maybe_default != null;
             body = if (maybe_default) |default|
                 try self.finishDefaultedRecordFieldFromPresencePayload(
                     body,
@@ -48608,7 +48818,7 @@ const BodyContext = struct {
                     field_locals[field_index],
                     default,
                 )
-            else if (field_can_be_missing)
+            else if (try self.parserFieldCanBeMissing(record_ty, record_fields[field_index], field_cursor))
                 try self.finishOptionalRecordFieldFromPresencePayload(
                     body,
                     ret_ty,
@@ -48636,21 +48846,10 @@ const BodyContext = struct {
             field_index -= 1;
             const field = record_fields[field_index];
             const field_cursor = self.stepCursorRecordField(cursor, field.name);
-            const field_can_be_missing = (try self.missingTryInfo(field.ty, field_cursor, .peek)) != null or
-                self.optionalFieldSlot(field.ty) != null or
-                self.parserFieldDefaultFor(record_ty, field.name) != null;
-            if (field_can_be_missing) continue;
-
-            const renamed_field_ty = try self.localType(renamed_field_locals[field_index]);
-            const missing_error = try self.missingRequiredFieldError(
-                cursor,
-                encoding_expr,
-                try self.localExpr(renamed_field_locals[field_index], renamed_field_ty),
-                ret_info.err_ty,
-            );
+            if (try self.parserFieldCanBeMissing(record_ty, field, field_cursor)) continue;
             const missing_body = try self.jumpToGeneratedJoin(
-                error_join,
-                &.{missing_error},
+                missing_join orelse Common.invariant("record parser with a required field had no missing-field continuation"),
+                &.{try self.localExpr(renamed_field_locals[field_index], try self.primitiveType(.str))},
                 &.{},
                 &.{},
                 ret_ty,
@@ -49061,41 +49260,15 @@ const BodyContext = struct {
         return try self.lowLevelExpr(.str_is_eq, &.{ key_expr, field_expr }, try self.primitiveType(.bool));
     }
 
-    fn recordFieldNameStaticSmallExactMatch(
-        self: *BodyContext,
-        key_local: DraftLocalId,
-        key_ty: Type.TypeId,
-        field_text: []const u8,
-    ) Allocator.Error!DraftExprId {
-        if (field_text.len > 24) Common.invariant("static small field match requested for a long field name");
-
-        var words = [3]u64{ 0, 0, 0 };
-        for (field_text, 0..) |byte, index| {
-            words[index / @sizeOf(u64)] |= @as(u64, byte) << @intCast((index % @sizeOf(u64)) * 8);
-        }
-
-        const u64_ty = try self.primitiveType(.u64);
-        const key_expr = try self.localExpr(key_local, key_ty);
-        const args = [_]DraftExprId{
-            key_expr,
-            try self.intLiteralExpr(@intCast(field_text.len), u64_ty),
-            try self.intLiteralExpr(words[0], u64_ty),
-            try self.intLiteralExpr(words[1], u64_ty),
-            try self.intLiteralExpr(words[2], u64_ty),
-        };
-        return try self.lowLevelExpr(.str_is_eq_static_small, &args, try self.primitiveType(.bool));
-    }
-
     fn recordFieldNameStaticSmallWordMatch(
         self: *BodyContext,
-        comptime caseless: bool,
         key_local: DraftLocalId,
         key_ty: Type.TypeId,
         field_text: []const u8,
         offset: u32,
         active_len: u32,
     ) Allocator.Error!DraftExprId {
-        if (field_text.len > 24) Common.invariant(if (caseless) "static small caseless field lane requested for a long field name" else "static small field lane requested for a long field name");
+        if (field_text.len > 24) Common.invariant("static small caseless field lane requested for a long field name");
         const word = staticFieldLaneWord(field_text, offset, active_len);
 
         const u64_ty = try self.primitiveType(.u64);
@@ -49106,7 +49279,7 @@ const BodyContext = struct {
             try self.intLiteralExpr(active_len, u64_ty),
             try self.intLiteralExpr(word, u64_ty),
         };
-        return try self.lowLevelExpr(if (caseless) .str_static_small_word_caseless_eq else .str_static_small_word_eq, &args, try self.primitiveType(.bool));
+        return try self.lowLevelExpr(.str_static_small_word_caseless_eq, &args, try self.primitiveType(.bool));
     }
 
     fn recordFieldNameStaticSmallCaselessMatch(
@@ -49124,7 +49297,7 @@ const BodyContext = struct {
             offset -= 8;
             const remaining: u32 = @intCast(field_text.len - offset);
             const active_len: u32 = @min(remaining, 8);
-            const cond = try self.recordFieldNameStaticSmallWordMatch(true, key_local, key_ty, field_text, offset, active_len);
+            const cond = try self.recordFieldNameStaticSmallWordMatch(key_local, key_ty, field_text, offset, active_len);
             body = try self.ifExpr(cond, body, try self.boolLiteral(false, bool_ty), bool_ty);
         }
 
@@ -49176,13 +49349,7 @@ const BodyContext = struct {
     ) Allocator.Error!DraftExprId {
         return switch (mode) {
             .direct => Common.invariant("direct field handles do not use string matching"),
-            .exact => if (precomputed_field_text) |field_text|
-                if (field_text.len <= 24)
-                    try self.recordFieldNameStaticSmallExactMatch(key_local, key_ty, field_text)
-                else
-                    try self.recordFieldNameExactMatch(key_local, key_ty, field_expr)
-            else
-                try self.recordFieldNameExactMatch(key_local, key_ty, field_expr),
+            .exact => try self.recordFieldNameExactMatch(key_local, key_ty, field_expr),
             .caseless => blk: {
                 if (precomputed_field_text) |field_text| {
                     if (field_text.len <= 24) break :blk try self.recordFieldNameStaticSmallCaselessMatch(key_local, key_ty, field_text);
@@ -54524,6 +54691,20 @@ const BodyContext = struct {
         const previous = self.evidence;
         self.evidence = rootEvidence(self.owner_template, &.{});
         return previous;
+    }
+
+    /// Whether a derived parser accepts input that omits `field` of
+    /// `record_ty`: the field is a missing-able `Try`, an optional `?:` field,
+    /// or carries a `??` default.
+    fn parserFieldCanBeMissing(
+        self: *BodyContext,
+        record_ty: Type.TypeId,
+        field: Type.Field,
+        field_cursor: CheckedCodecCursor,
+    ) Allocator.Error!bool {
+        return (try self.missingTryInfo(field.ty, field_cursor, .peek)) != null or
+            self.optionalFieldSlot(field.ty) != null or
+            self.parserFieldDefaultFor(record_ty, field.name) != null;
     }
 
     /// The explicit `??` identity carried by a field in `record_ty`.
