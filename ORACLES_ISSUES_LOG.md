@@ -28,7 +28,7 @@
 ## Integrated on `builtin-oracles` (Ready for GH Issue Filing)
 
 ### T-capture-entry: ARC unread parameter field deaths and TCE pass-through loop double-free
-- **Status:** Integrated on `builtin-oracles` (needs GH issue)
+- **Status:** Filed: `#14041` (https://github.com/roc-lang/roc/issues/14041)
 - **Discovery source:** Builtin correctness oracle suite (PR #13883), `listMutBuild` + integrated ARC field-death coverage
 - **Root cause:**
   1. Unread fields of owned parameter containers were held until the record's last read instead of released where their bodies begin (`0a3e3c703a`), and field-death / whole-move residuals lacked a committed-container assertion (`591ebcf6b4`).
@@ -37,42 +37,42 @@
 - **Fix commit(s):** `591ebcf6b4`, `0a3e3c703a`, `0e7322b130`, `90c5c1fadd`
 
 ### T-segv: Boxy lambda-scope template records missing for unlowered lambda owners
-- **Status:** Integrated on `builtin-oracles` (needs GH issue)
+- **Status:** Filed: `#14042` (https://github.com/roc-lang/roc/issues/14042)
 - **Discovery source:** Builtin correctness oracle suite (PR #13883), `intRange` (`--opt=dev` / `--opt=interpreter`) and `reexported_closure_constant` (`roc check` segfault)
 - **Root cause:** A unit that never lowered a lambda owner (such as a re-exported constant's entry wrapper) emitted no export record for its template worker, causing `roc check` to segfault and `--opt=dev`/`--opt=interpreter` to hit `"a link's encoding names a template worker its module's object exports no record of"`.
 - **Regression test(s):** `418189a883`, `878f5c6e01`, `59d9c50911` (`test/fx/reexported_closure_constant` + compile-module scope-template unit tests)
 - **Fix commit(s):** `418189a883` (procedure-less `boxy_scope_templates` export records, cache format 30→31), `878f5c6e01` (`min_export_record_size = 102`), `3a5ebac1b0` (shared `ExportInterfaces.putUnit`), `8a8b2507ac` (source scope-template records from `StoredFn` encoder), `59d9c50911`
 
 ### T-errstop (part 1): Boxy codec family phantom `_shape` argument included in variables
-- **Status:** Integrated on `builtin-oracles` (needs GH issue)
+- **Status:** Filed: `#14043` (https://github.com/roc-lang/roc/issues/14043)
 - **Discovery source:** Builtin correctness oracle suite (PR #13883), codec family / `Encoding.FieldName.FieldNames`
 - **Root cause:** Generated codec family variable collection and Boxy type conversion visited the phantom `_shape` type parameter of `Encoding.FieldName.FieldNames` and `Encoding.FieldName`, even though Boxy drops `_shape`.
 - **Regression test(s):** Included in `77d127dedc`, `abf6f9c56b`
 - **Fix commit(s):** `77d127dedc`, `abf6f9c56b` (shared `boxy.types.nominalHoldsArguments` across type conversion and codec envs + `design.md`)
 
 ### T-errstop (part 2): Erroneous anonymous-recursion cycles reached lowering and crashed or hung
-- **Status:** Integrated on `builtin-oracles` (needs GH issue)
+- **Status:** Commented on `#13758` (https://github.com/roc-lang/roc/issues/13758#issuecomment-7860434347)
 - **Discovery source:** Builtin correctness oracle suite (PR #13883), `roc test` / `roc run` / `roc build` past anonymous-recursion type errors
 - **Root cause:** Settled infinite-type checking marked a cycle variable `.err` without retiring expressions reaching it when no binding root's type reached the cycle (e.g. `List.map([Nil], |x| if x == Cons(x) 1 else 0)`), so Boxy/Monotype lowered erroneous checked types and crashed/hung. A linear reverse-edge reachability pass (`RejectedCycleReach`) tracking `own_reaching` separately from call/dispatch reaching retires only expressions that truly evaluate the cycle without poisoning sound bindings or untaken branches/lambdas.
 - **Regression test(s):** `12480f40fe` (`test/cli/AnonymousRecursionCallBoundByName.roc`, `...CallNeverRun.roc`, `...InMatchScrutinee.roc`, `test/echo/anonymous_recursion_call_bound_by_name.roc` + `parallel_cli_runner.zig` entries)
 - **Fix commit(s):** `d8fc8447fb`, `ea3fe5ecad`, `12480f40fe`
 
 ### T-unique: `List.keep_if` double-free over unique seamless slice & `owned_query_gate` soundness
-- **Status:** Integrated on `builtin-oracles` (reviewed, needs GH issue)
+- **Status:** Filed: `#14044` (https://github.com/roc-lang/roc/issues/14044)
 - **Discovery source:** Builtin correctness oracle suite (PR #13883), `listMut*` / unique seamless slice under `--opt=speed`
 - **Root cause:** ARC check-free `list_owned_unique` proofs (and loop versioning carried flags) cover unique seamless slices and unallocated lists, whereas `list_set_len_unsafe` assumes ownership of the whole allocation. `List.keep_if`'s in-place arm cut a unique seamless slice of heap strings with `list_set_len_unsafe`, freeing rejected/moved strings twice.
 - **Regression test(s):** `d178147ab6` (`test/echo/keep_if_over_unique_seamless_slice.roc` + ARC/loop promotion unit tests), `2244e6fe1c` (pointer/list move gate unit tests), `8689076275` (SCC gate tests), `4cc565c6b7` (`src/lir/arc.zig`, `src/lir/loop_append_promote.zig`, `src/eval/test/lir_inline_test.zig`), `12fd9983b8` (`test/echo/unique_seamless_slice_in_place_ops.roc`, `src/eval/test/eval_regression_repros.zig`)
 - **Fix commit(s):** `d178147ab6` (`LowLevel.listOwnershipAssumption()` + `src/lir/owned_query_gate.zig` + slice-safe `List.keep_if`), `2244e6fe1c` (complete may-hold relation for pointer/list moves), `8689076275` (call-graph SCC summary & once-per-proc `ProcGate`), `59d228ccfa` (docs), `4cc565c6b7` (`Uniqueness.checkCondition` view-chain seeding + `owned_query_gate` invariant hardening + `loop_append_promote` `proc_gate` invalidation), `3018f2f204` (interpreter check-free `list_owned_unique` parity), `12fd9983b8` (`allocation_test_lower_options` + seamless-slice tests)
 
 ### T-simdstore: ARC certifier loses discriminant-to-container link at join bodies
-- **Status:** Integrated on `builtin-oracles` (reviewed, needs GH issue)
+- **Status:** Commented on `#13955` (https://github.com/roc-lang/roc/issues/13955#issuecomment-7860434599)
 - **Discovery source:** Builtin correctness oracle suite (PR #13883), `simdStore` (`store!`)
 - **Root cause:** In `src/lir/arc_certify.zig`, `LocalSummary` carried `known_variant` per summarized value across joins, but `Summary`/`JoinGroup` did not carry `State.variant_discriminants` (scalar discriminant local -> container dense repr). `stateFromSummary` therefore rebuilt join-body states without `variant_discriminants`, preventing `switch_stmt` pruning from finding the container when reusing a discriminant local read before a join (hitting `"payload read of discriminant 1 on a value proven to hold discriminant 0"` even though emitted LIR was sound).
 - **Regression test(s):** `1b6412c7e4` (`src/lir/arc_certify.zig`: `"certify reused discriminant across join prunes infeasible variant arm"`, `"certify reused discriminant drops association when overwritten on another jump"`, `"certify reused discriminant tracks container across alias partition refinement"`, `"certify reused discriminant across nested join frame exit"`, verified fails pre-fix at `9083ce92f1`, passes post-fix)
 - **Fix commit(s):** `1b6412c7e4` (carry `variant_discriminants` in `Summary`/`JoinGroup`, `summaryDigest`, intersection meet across same/refined partitions, `stateFromSummary` restoration, and `buildArrivalFrame`/`mergeFrameRecord` frame preservation gated by region scalar writes + `design.md` `"Debug Borrow Certifier"` update)
 
 ### T-intrange-boxy: `KnownTagJump` fails to thread flag loops through short-circuit header joins (`.boxy` `Iter` O(N) allocations)
-- **Status:** Integrated on `builtin-oracles` (reviewed, needs GH issue)
+- **Status:** Filed: `#14045` (https://github.com/roc-lang/roc/issues/14045)
 - **Discovery source:** Builtin correctness oracle suite (PR #13883), `intRange` (`--opt=dev` / `--opt=interpreter`)
 - **Root cause:** In `walk`'s `while $going and $n < limit { match Iter.next($rest) { ... Done => { $going = Bool.False } } }`, the short-circuit `and` introduces an intermediate join `j2 params=[cond]` whose remainder writes `cond` directly via payload-free `assign_tag` and jumps back to `j2`. `KnownTagJump.candidateAt` (`src/lir/known_tag_jump.zig`) stopped at the outer switch arm when `exitObserves` rejected `j2`, did not handle payload-free `assign_tag` or directly written join parameters (only `set_local`), and cleared outer `env` bindings across forwarding joins. Failing to thread `Done` to the loop exit kept `$rest` live on the `Done` back-edge, causing ARC to `incref $rest` before `Iter.next($rest)` so `step` closure refcount became 2 and `reuse_closure` could not repack in place.
 - **Regression test(s):** `1a6944963f` (`src/lir/known_tag_jump.zig`: `"known tag jump threads a flag loop through a short-circuit header join"`, `"known tag jump rejects an unmatched set_local alongside a directly written parameter"`, `"known tag jump lets a later direct assign_tag overwrite an earlier set_local"`; `src/eval/test/eval_iter_alloc_tests.zig`: 6 `.boxy` `allocations_at_most` cases for `U8.to`, `U8.until`, and `U8.range_exclusive_to.iter()` across flag-loop `walk` and `Iter.fold`; verified fails pre-fix, passes post-fix on interpreter, dev, and wasm)
@@ -80,7 +80,7 @@
 - **Notes / Decisions:** Under `--opt=speed` (`.lss`), integer range iterators are zero-alloc / zero-dealloc (`IntModel.none!`). Under `--opt=dev` / `--opt=interpreter` (`.boxy`), a uniquely owned integer range iterator walked to completion allocates O(1) closures (`<= 2` for `walk`/`for`, `<= 3` for `Iter.fold` because `Iter.fold` borrows via `Iter.iter`), whereas `intRange.roc`'s `IntModel.none!` (`allocs == 0, deallocs == 0`) is strictly an `.lss` contract because `observe!` constructs and shares `iter` outside and captures it in `|| walk(iter, cap)`. Also observed an unrelated pre-existing `.boxy` issue in `IntModel.pick` (`arc_dismantle` hoisting `ref.field` before `erased_capture_load_borrowed` + `dyn.table_entry` defines the descriptor).
 
 ### T-dispatch: Lambda parameters erroneously pinned body-required `where` contracts (`Json.parse`, `Json.to_str`, `Iter.sum`)
-- **Status:** Integrated on `builtin-oracles` (reviewed, needs GH issue)
+- **Status:** Filed: `#14046` (https://github.com/roc-lang/roc/issues/14046)
 - **Discovery source:** Builtin correctness oracle suite / static dispatch callback audit (`Json.parse(text).map_ok(|l| l.drop_last(1))`, reviewer corpus `c02..c44` including `c13`, `c32`, `c33`)
 - **Root cause:** `finishAmbiguityPinnableSets` (`src/check/Check.zig`) added all checked lambda parameters into `pinnable_vars` for every ambiguity candidate. Because body-required `where` contracts (`parser_for`, `encoder_for`, `default`/`plus`) dispatch on the type alone and a lambda's caller can pass values leaving the receiver open (`[]`, `Err`, function values), lambda parameters never pin them. In addition, `instantiationArgumentsCanPin` checked transitive reachability, `recordCalleeUseConsumer` missed callees forwarded through `e_block`/`e_if`/`e_match`, and `judgeAmbiguityCandidate`'s generalized-rank argument-position escape ran before excluding `lambda_param_pinnable`.
 - **Regression test(s):** `4b100c9169` (`src/check/test/lambda_param_pinning_frontier_test.zig`: 28 unit cases including `c13`, `c32`, `c33`, `held_if`, `held_block`, `held_match`, `held_eta`, `apply`, `List.map`, `wrap`/`go2`; `test/echo/missing_method_parser_outside_callback.roc` + 4 runner entries in `src/cli/test/parallel_cli_runner.zig`; `test/snapshots/static_dispatch_unresolved_through_callback.md`; verified pre-fix `missing_method_parser_outside_callback.roc` passed `roc check` erroneously and crashed at runtime with `"dispatch on a value that can never exist"`)
@@ -88,7 +88,7 @@
 - **Notes / Decisions:** Decision (rule (a), already recorded in PR #13883): a lambda parameter never excuses an unresolved body-required `where` contract.
 
 ### T-polyconst: Closed codec types (`FieldNames`, `FieldName`, `ParseTagUnionSpec`) had conflicting runtime representations across producers, polymorphic constants, and freeze boundaries
-- **Status:** Integrated on `builtin-oracles` (reviewed, needs GH issue)
+- **Status:** Filed: `#14047` (https://github.com/roc-lang/roc/issues/14047)
 - **Discovery source:** Builtin correctness oracle suite (PR #13883), `heFieldNames`, `heCodecDispatch`, `elemsTryCodec`, `elemsSetCodec`
 - **Root cause:** A closed `FieldNames(S)` / `FieldName(S)` / `ParseTagUnionSpec(S, ...)` received `.checked_public` wherever no producer reached it inside the body draft (function values in data, boxes, polymorphic-constant instance roots), disagreeing with format methods under a codec contract (`ParseTagUnionSpec.parse` also inherited payload codec contracts rather than reading payload parsers from the spec). In addition, three `freezeRelations` sites (`lowerContextFreeSpecializationType`, `lowerNominalBackingType`, `instantiateTemplateRootAt`) froze without calling `materializePendingCodecViews`, and `codecShapeRecordFields` / `codecShapeTagRow` rejected `.unresolved` row tails at freeze even as `sealNode` materialized them to `{}` / `[]`.
 - **Regression test(s):** `6ca200a02a`, `9c5699b930`, `aaf58353a7` (`src/eval/test/eval_regression_repros.zig`: 21 `underEachStrategy` tests across `.lss` and `.boxy` `(specialize=no)`; `src/postcheck/monotype/solve.zig`: `"codecShapeRecordFields and codecShapeTagRow distinguish open rows from freeze defaults"`; verified pre-fix failure on `9083ce92f1` and `04030e09f9`)
@@ -96,14 +96,14 @@
 - **Notes / Decisions:** Decisions already in PR #13883: a closed codec type has exactly one runtime representation, and a generated `ParseTagUnionSpec` carries its payload parsers.
 
 ### T-rowjoin: Widened match-closed uncommitted tag rows failed to lift into target nominals
-- **Status:** Integrated on `builtin-oracles` (reviewed, needs GH issue)
+- **Status:** Filed: `#14048` (https://github.com/roc-lang/roc/issues/14048)
 - **Discovery source:** Builtin correctness oracle suite (PR #13883), `elemsIterPipeline`
 - **Root cause:** In `src/check/Check.zig`, `widenedRowCopy` only tracked kept-tail rows in `widened_kept_tail_rows`, skipping liftable re-opened closed rows (`uncommitted_tag_tail` where `kept_tail == null`), failed to mark unliftable copies (`!tagRowCanLift`) with `annotation_tag_union`, and cleared `widened_kept_tail_rows` in `widenedClosedRowsCopy`. In addition, `probeBranchCompatible` and `checkBranchBodyAgainstExpected` missed checking `liftKeptTailSources` on branch lift ranges, and copies whose liftability settled later (after `IfCheck`/`MatchCheck` merged `branch_acc` with `expected_ret`, or at generalization boundaries / finalization) had no rank-scoped settlement pass (`liftPendingWidenedSources`). A match-closed `var` returned as `Try(...)` stayed a structural `[Err, Ok]` tag union while its widened copy became nominal `Try`, triggering `rowWidenStep`'s `"row join value and destination had different representations"` invariant in `src/postcheck/solved_lir_lower.zig`.
 - **Regression test(s):** `68ef2f223e` (`src/eval/test/eval_regression_repros.zig`: `match_closed_var_widens_into_try`, `match_closed_var_in_branch_widens_into_try`, `match_closed_var_in_polymorphic_branch_widens_into_try`; `src/check/Check.zig` whitebox `.err`/`.suppressed_by_error` termination test; `src/check/test/uncommitted_record_tail_test.zig`: 7 new check unit tests; verified 3 eval cases crash pre-fix at `9083ce92f1` and pass post-fix)
 - **Fix commit(s):** `68ef2f223e` (`src/check/Check.zig`: `tagRowCanLift`, `.boundary`-scoped `widened_kept_tail_rows`, `WidenedLiftScope` `.branch_settle`/`.boundary_open`/`.boundary`/`.finalize`, `freshFromContentAtRank` avoiding inner-rank leakage, `.err`/`.suppressed_by_error` termination, rollback ranges; `design.md` `"Row Subsumption"`)
 
 ### T-delayed: `lambda_solved` missed `.box` variables materialized in place into pre-allocated slots during `finishBindingGroup`
-- **Status:** Integrated on `builtin-oracles` (reviewed, needs GH issue)
+- **Status:** Filed: `#14049` (https://github.com/roc-lang/roc/issues/14049)
 - **Discovery source:** Builtin correctness oracle suite (PR #13883), `fdDecRange`, `fdDecRangeLen`, `convNumeral`, `intRange` (`roc build`)
 - **Root cause:** `solveBodies` (`src/postcheck/lambda_solved/solve.zig`) pre-allocates `local_tys` and `fn_tys` (holding lazy `.mono` leaves) before any binding group begins, while `finishBindingGroup` scanned `eraseCallablesHeldByBoxesFrom(group_erasure_scan_start)` by `TypeVarId` index. When a group materialized a `.box` in place (`Store.set`) into an older pre-allocated `TypeVarId` (`< group_erasure_scan_start`) containing a delayed `.image` from a discovery-only `.crash` stub, `finishBindingGroup` skipped the `.box`, `generalizeGroup` sealed the group, and `finishSolve`'s full scan later hit `imageIsSealed` (`"a delayed image was expanded in a generalized group's types after the group finished"`).
 - **Regression test(s):** `86289d25b3` (`src/postcheck/lambda_solved/solve.zig`: `"pre-allocated box holding a delayed image erases when its group finishes before sealing"`, verified crashes pre-fix at `9083ce92f1` and passes post-fix alongside all 4 oracle targets)
@@ -127,7 +127,7 @@
 - [x] **T-intrange-boxy**: `.boxy` `Iter` steps allocating per item (`U8.to` / `KnownTagJump` threading, `1a6944963f`)
 - [ ] **T-codec (Task 1)**: Monotype codec contracts addressed by checked cursor instead of sealed type
 - [ ] **T-codec (Task 2 / Bug D)**: Generic `Dict(k, Str)` parsing under `--specialize=no` (`.structural` vs `.constraint` evidence)
-- [ ] **T-arc-field-take** (`#13722`): `post-check arc` panic `ARC field take reached an absent aggregate resource` on `dictInsertAlias`, `dictInsertOverwriteRefcounted`, `dictOps`, `dictRefcountAlias`
+- [ ] **T-arc-field-take** (`#13722`): `post-check arc` panic `ARC field take reached an absent aggregate resource` on `dictInsertAlias`, `dictInsertOverwriteRefcounted`, `dictOps`, `dictRefcountAlias` (commented: https://github.com/roc-lang/roc/issues/13722#issuecomment-7860433976 — post follow-up comment with fix SHA when landed)
 - [ ] **T-http-header-u64**: `Encoding.HttpHeaderEncoding.parse_u64` calls unguarded `u64_from_str`, accepting Roc literal syntax (`2_7`) in RFC 9110 headers (`heHttpHeader`)
 - [ ] **T-arc-setbuild-field-death**: ARC misses field-death release of dead unique `list` after `Set.from_list(list)` while sibling `keeper` stays live (`elemsSetBuild`)
 - [ ] **T-arc-setreserve-uniqueness**: ARC loses uniqueness on `prepared.entries` entering `Set.reserve`, shrinking capacity (`setCollisions`)
