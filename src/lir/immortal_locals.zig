@@ -28,10 +28,13 @@
 //!
 //! A local qualifies only when every write to it is a static-backed literal or
 //! a read of all or part of a local that qualifies, so a loop that carries a
-//! constant list in a join parameter releases it for free. `writers` marks the
-//! writes that are not binders and classifies literals and copies; every other
-//! binder comes from the shared definition walk, whose exhaustive switch
-//! forces a decision for each new statement kind.
+//! constant list in a join parameter releases it for free. A procedure's
+//! parameter holds what its caller passed, which is a write no statement
+//! shows, so it does not qualify even when every statement that writes it
+//! does; a self tail call compiled to a loop writes its parameters that way.
+//! `writers` marks the writes that are not binders and classifies literals
+//! and copies; every other binder comes from the shared definition walk,
+//! whose exhaustive switch forces a decision for each new statement kind.
 
 const std = @import("std");
 const invariant = @import("base").invariant;
@@ -78,7 +81,9 @@ pub const ImmortalLocals = struct {
 /// literal, or a read of all or part of a local that holds image data (a
 /// `set_local`, such as a join parameter's initialization, or an
 /// `assign_ref`). Every allocation a frozen value reaches is frozen with it,
-/// so a part of image data is image data too.
+/// so a part of image data is image data too. A procedure's parameter is
+/// written by its callers, so it never qualifies, whatever the body writes
+/// to it afterwards.
 ///
 /// Copies form cycles through loop-carried join parameters, so a local is
 /// ruled out only when one of its writes is something else, or copies a
@@ -96,14 +101,26 @@ pub fn compute(allocator: Allocator, store: *const LirStore, literals: Literals)
     };
     defer pass.deinit(allocator);
     for (0..store.cfStmtCount()) |index| try pass.writers(allocator, @fromBackingInt(@intCast(@as(u32, @intCast(index)))));
+    // Every caller writes a procedure's parameters, with whatever it passes:
+    // its arguments, an erased callable's hidden reuse and capture inputs,
+    // and the address of a dynamic result's storage. No statement stands for
+    // that write, and the body may write a parameter too: a tail call turned
+    // into a loop makes each one a join parameter the jumps initialize.
+    for (0..store.procSpecCount()) |index| {
+        const proc = store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(index)))));
+        const args = store.getLocalSpan(proc.args);
+        for (0..args.len) |arg_index| pass.markOther(GuardedList.at(args, arg_index));
+        for ([_]collections.OptionalId(LocalId){ proc.erased_reuse_arg, proc.erased_capture_arg, proc.dyn_result }) |hidden| {
+            if (hidden.get()) |local| pass.markOther(local);
+        }
+    }
 
     var copies = try CopyTargets.init(allocator, count, pass.copies.items);
     defer copies.deinit(allocator);
     var work: std.ArrayList(u32) = .empty;
     defer work.deinit(allocator);
 
-    // A local with no write at all, such as a procedure argument, holds
-    // whatever its caller passed.
+    // A local with no write at all holds no value a statement supplies.
     var ruled_out = try pass.static_written.clone(allocator);
     defer ruled_out.deinit(allocator);
     ruled_out.setUnion(pass.copy_written);
@@ -486,6 +503,39 @@ test "a join parameter that also copies an unwritten local does not hold image d
     // The alias copies the parameter around the back edge, so it is ruled
     // out with it.
     try std.testing.expect(!immortal.contains(fixture.alias));
+}
+
+test "a procedure parameter a loop rewrites with a static literal does not hold image data" {
+    // join j [carried] { alias = carried; carried := alias; jump j }, entered
+    // with `carried := s` after `s = static_data`, in a procedure that
+    // declares `carried` as a parameter. Every statement that writes
+    // `carried` gives it image data, but each caller writes it too, so a
+    // count on it or on `alias` is real. The same holds for each hidden
+    // parameter.
+    const Declared = enum { argument, erased_reuse, erased_capture, dyn_result };
+    for ([_]Declared{ .argument, .erased_reuse, .erased_capture, .dyn_result }) |declared| {
+        var store = LirStore.init(std.testing.allocator);
+        defer store.deinit();
+        const fixture = try loopCarriedFixture(&store, false);
+        const proc = try store.addProcSpec(.{
+            .identity = LIR.ProcIdentity.forTest(0),
+            .name = store.freshSyntheticSymbol(),
+            .args = try store.addLocalSpan(if (declared == .argument) &.{fixture.carried} else &.{}),
+            .ret_layout = .str,
+        }, .none);
+        const spec = store.getProcSpecPtr(proc);
+        switch (declared) {
+            .argument => {},
+            .erased_reuse => spec.erased_reuse_arg = .some(fixture.carried),
+            .erased_capture => spec.erased_capture_arg = .some(fixture.carried),
+            .dyn_result => spec.dyn_result = .some(fixture.carried),
+        }
+        var immortal = try compute(std.testing.allocator, &store, .static_data);
+        defer immortal.deinit(std.testing.allocator);
+        try std.testing.expect(immortal.contains(fixture.static));
+        try std.testing.expect(!immortal.contains(fixture.carried));
+        try std.testing.expect(!immortal.contains(fixture.alias));
+    }
 }
 
 test "copy targets are grouped by source" {
