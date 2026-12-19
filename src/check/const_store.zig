@@ -814,7 +814,7 @@ const StoredFn = struct {
 
 comptime {
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(StoredFn) == 132);
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(StoredValue) == 32);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(StoredValue) == 24);
 }
 
 /// A type node as `ConstTypeStore` keeps it: `ConstType` with its two large
