@@ -57,7 +57,7 @@ const Resolved = union(enum) {
     /// A procedure, through its checked evidence edge. A local procedure
     /// (a method of a type declared in a function body) is the family's
     /// local value `local`.
-    callable: struct { node: static_dispatch.EvidenceNodeId, fn_ty: TypeId, checked_fn: checked.CheckedTypeId, local: ?u32 = null },
+    callable: struct { node: static_dispatch.EvidenceNodeId, fn_ty: TypeId, checked_fn: checked.CheckedTypeId, env: types.Env, local: ?u32 = null },
     /// A nested generated derivation, walked structurally by this family.
     structural: DerivationId,
     /// A call checking rejected.
@@ -109,6 +109,9 @@ pub const Family = struct {
     names: std.ArrayList(NameEntry) = .empty,
     /// The first name of each record's fields, by record type.
     record_names: collections.DenseMapUnmanaged(TypeId, u32) = .empty,
+    /// Explicit dict key route by dict type (`TypeId`) and key type (`TypeId`).
+    dict_routes: collections.DenseMapUnmanaged(TypeId, static_dispatch.DictKeyRoute) = .empty,
+    key_routes: collections.DenseMapUnmanaged(TypeId, static_dispatch.DictKeyRoute) = .empty,
     /// The function values the family calls: local procedures, whose values
     /// a use builds in its own body, where they are declared, and the
     /// dictionaries of forwarded calls, which a use supplies from its own
@@ -205,6 +208,8 @@ pub const State = struct {
             family.calls.deinit(allocator);
             family.names.deinit(allocator);
             family.record_names.deinit(allocator);
+            family.dict_routes.deinit(allocator);
+            family.key_routes.deinit(allocator);
             family.locals.deinit(allocator);
             family.dict_slots.deinit(allocator);
         }
@@ -1128,41 +1133,48 @@ fn collectCalls(program: *Program, family_index: u32, forwarded_refs: []const u3
     const root_env = program.codec.families.items[family_index].env;
     const table = program.module(module).view.static_dispatch_plans;
     const names = program.module(module).nameStore();
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    var visited: collections.DenseMapUnmanaged(DerivationId, void) = .empty;
+    const env_arena = program.arena.allocator();
+    const VisitKey = struct { id: DerivationId, shape: TypeId };
+    const CallDerivationTask = struct { id: DerivationId, env: types.Env, shape: TypeId };
+    var visited: std.AutoHashMapUnmanaged(VisitKey, void) = .empty;
     defer visited.deinit(allocator);
-    const CallDerivationTask = struct { id: DerivationId, env: types.Env };
     var pending: std.ArrayList(CallDerivationTask) = .empty;
     defer pending.deinit(allocator);
     var slots_seen: collections.DenseMapUnmanaged(u32, void) = .empty;
     defer slots_seen.deinit(allocator);
     var slot_codecs_seen: collections.DenseMapUnmanaged(DerivationId, void) = .empty;
     defer slot_codecs_seen.deinit(allocator);
-    try pending.append(allocator, .{ .id = program.codec.families.items[family_index].root, .env = root_env });
-    try visited.put(allocator, program.codec.families.items[family_index].root, {});
+    const root_id = program.codec.families.items[family_index].root;
+    const root_shape = program.codec.families.items[family_index].shape;
+    try pending.append(allocator, .{ .id = root_id, .env = root_env, .shape = root_shape });
+    try visited.put(allocator, .{ .id = root_id, .shape = root_shape }, {});
     while (pending.pop()) |entry_task| {
         const derivation = table.generated_codec_derivations.items()[@backingInt(entry_task.id)];
         const env = entry_task.env;
         for (derivation.callsSlice(table)) |call| {
             const method = try methodName(program, names.methodNameText(call.method));
-            const subject: ?TypeId = if (call.subject_ty.get()) |subject_ty|
-                try subjectKey(program, method, try convertIn(program, env, subject_ty))
+            const raw_subject_mono: ?TypeId = if (call.subject_ty.get()) |subject_ty|
+                try convertIn(program, env, subject_ty)
+            else
+                null;
+            const subject: ?TypeId = if (raw_subject_mono) |subj_ty|
+                try subjectKey(program, method, subj_ty)
             else
                 null;
             const resolved: Resolved = switch (call.resolution) {
                 .pending => invariant("a generated codec contract retained an unlinked call"),
                 .checked_error => .{ .checked_error = try convertIn(program, env, call.callable_ty) },
-                .callable => |node| .{ .callable = .{ .node = node, .fn_ty = try convertIn(program, env, call.callable_ty), .checked_fn = call.callable_ty } },
+                .callable => |node| .{ .callable = .{ .node = node, .fn_ty = try convertIn(program, env, call.callable_ty), .checked_fn = call.callable_ty, .env = env } },
                 .forwarded => |ref| .{ .forwarded = .{
                     .local = @intCast(std.mem.findScalar(u32, forwarded_refs, ref) orelse invariant("a forwarded generated codec call is outside its family's forwarded calls")),
                     .fn_ty = try convertIn(program, env, call.callable_ty),
                 } },
                 .structural => |nested| blk: {
-                    if ((try visited.getOrPut(allocator, nested)).found_existing == false) {
+                    const target_shape = raw_subject_mono orelse invariant("nested structural codec call lacked a subject");
+                    if ((try visited.getOrPut(allocator, .{ .id = nested, .shape = target_shape })).found_existing == false) {
                         const nested_env = try nestedDerivationEnv(
                             program,
-                            arena.allocator(),
+                            env_arena,
                             module,
                             table,
                             env,
@@ -1170,12 +1182,32 @@ fn collectCalls(program: *Program, family_index: u32, forwarded_refs: []const u3
                             call.callable_ty,
                             nested,
                         );
-                        try pending.append(allocator, .{ .id = nested, .env = nested_env });
+                        try pending.append(allocator, .{ .id = nested, .env = nested_env, .shape = target_shape });
                     }
                     break :blk .{ .structural = nested };
                 },
             };
             const family = &program.codec.families.items[family_index];
+            if (call.dict_key_route != .none) {
+                const dict_ty = subject orelse invariant("generated dict key route call had no subject");
+                const route_entry = try family.dict_routes.getOrPut(allocator, dict_ty);
+                if (route_entry.found_existing) {
+                    if (route_entry.value_ptr.* != call.dict_key_route) {
+                        invariant("generated dict calls on one subject disagreed on dict key route");
+                    }
+                } else {
+                    route_entry.value_ptr.* = call.dict_key_route;
+                }
+                const dict_args = builtinArgs(program, dict_ty, .dict) orelse invariant("dict key route subject was not a Dict nominal");
+                const key_entry = try family.key_routes.getOrPut(allocator, dict_args[0]);
+                if (key_entry.found_existing) {
+                    if (key_entry.value_ptr.* != call.dict_key_route) {
+                        invariant("generated dict calls on one key type disagreed on dict key route");
+                    }
+                } else {
+                    key_entry.value_ptr.* = call.dict_key_route;
+                }
+            }
             const entry = try family.calls.getOrPut(allocator, .{ .method = method, .subject = subject });
             if (!entry.found_existing) {
                 var value = resolved;
@@ -1184,7 +1216,7 @@ fn collectCalls(program: *Program, family_index: u32, forwarded_refs: []const u3
                         callable.local = @intCast(family.locals.items.len);
                         try family.locals.append(allocator, .{ .source = .{ .local_proc = callable.node }, .fn_ty = callable.fn_ty });
                     } else if (forwarded_refs.len != 0) {
-                        try collectNodeDictSlots(program, arena.allocator(), family_index, env, module, table, callable.node, callable.fn_ty, forwarded_refs, &slots_seen, &slot_codecs_seen);
+                        try collectNodeDictSlots(program, env_arena, family_index, env, module, table, callable.node, callable.fn_ty, forwarded_refs, &slots_seen, &slot_codecs_seen);
                     },
                     .forwarded => |*forwarded| {
                         const position = forwarded.local;
@@ -1336,23 +1368,14 @@ fn recordFields(program: *Program, record_ty: TypeId) []const types.Field {
     };
 }
 
-/// A dict key the format renders as a key string: a scalar, or a structural
-/// union of payload-free tags.
-fn keyIsUnitTags(program: *Program, ty: TypeId) bool {
-    const tag_union = switch (program.store.get(ty)) {
-        .tag_union => |tag_union| tag_union,
-        .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function, .variable => return false,
-    };
-    const tags = program.store.tagSpan(tag_union.tags);
-    if (tags.len == 0) return false;
-    for (tags) |tag| {
-        if (tag.payloads.len != 0) return false;
-    }
-    return true;
+fn dictKeyRoute(program: *const Program, family_index: u32, dict_ty: TypeId) static_dispatch.DictKeyRoute {
+    return program.codec.families.items[family_index].dict_routes.get(dict_ty) orelse
+        invariant("a generated dict codec lacked a checker-authored dict_key_route");
 }
 
-fn keyIsStringRendered(program: *Program, ty: TypeId) bool {
-    return scalarOf(program, ty) != null or keyIsUnitTags(program, ty);
+fn dictKeyRouteForKey(program: *const Program, family_index: u32, key_ty: TypeId) static_dispatch.DictKeyRoute {
+    return program.codec.families.items[family_index].key_routes.get(key_ty) orelse
+        invariant("a generated dict key thunk lacked a checker-authored dict_key_route");
 }
 
 /// Record every record the family reaches, in the order the checked codec
@@ -1385,7 +1408,9 @@ fn planNames(program: *Program, family_index: u32) Allocator.Error!void {
             .set => |elem| try pending.append(allocator, .{ .ty = elem, .field_payload = false }),
             .dict => |dict| {
                 try pending.append(allocator, .{ .ty = dict.value, .field_payload = false });
-                if (!keyIsStringRendered(program, dict.key)) try pending.append(allocator, .{ .ty = dict.key, .field_payload = false });
+                if (dictKeyRoute(program, family_index, ty) == .codec_with_key_start) {
+                    try pending.append(allocator, .{ .ty = dict.key, .field_payload = false });
+                }
             },
             .list => |list_ty| try pending.append(allocator, .{ .ty = program.store.get(list_ty).list, .field_payload = false }),
             .box => |payload| try pending.append(allocator, .{ .ty = payload, .field_payload = false }),
@@ -2103,6 +2128,9 @@ const Gen = struct {
                 // nested evidence (design.md "Workers And Hidden Inputs").
                 const target_worker = program_.worker(callee).*;
                 const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+                const saved_env = b.env;
+                b.env = callable.env;
+                defer b.env = saved_env;
                 const instance = switch (node.instantiation) {
                     .alias => blk: {
                         if (b.module != self.fam().module) invariant("a generated codec piece is lowered outside its family's module");
@@ -2646,19 +2674,25 @@ const Gen = struct {
         const worker = self.b.currentWorker().*;
         const key = values[0];
         const state = frame.args[0];
-        const result = if (scalarOf(program_, key_ty)) |scalar| blk: {
-            var buf: [40]u8 = undefined;
-            const method = std.fmt.bufPrint(&buf, "encode_key_{s}", .{@tagName(scalar)}) catch unreachable; // scalar names are short
-            const written = try self.callFormat(method, key_ty, &.{ self.encoding, key, state });
-            break :blk try self.injectTry(written.value, written.ty, worker.ret);
-        } else if (keyIsUnitTags(program_, key_ty)) blk: {
-            const text = try self.unitTagName(key, key_ty);
-            const written = try self.callFormat("encode_key_str", try self.strTy(), &.{ self.encoding, text, state });
-            break :blk try self.injectTry(written.value, written.ty, worker.ret);
-        } else blk: {
-            const started = try self.callFormat("encode_key_start", null, &.{ self.encoding, state });
-            const opened = try self.unwrap(started.value, started.ty, .{ .ret = worker.ret });
-            break :blk try self.callHelper(.encoder, key_ty, worker.ret, &.{ key, opened });
+        const result = switch (dictKeyRouteForKey(program_, self.familyIndex(), key_ty)) {
+            .scalar_key => blk: {
+                const scalar = scalarOf(program_, key_ty) orelse invariant("scalar dict key route had a non-scalar key");
+                var buf: [40]u8 = undefined;
+                const method = std.fmt.bufPrint(&buf, "encode_key_{s}", .{@tagName(scalar)}) catch unreachable; // scalar names are short
+                const written = try self.callFormat(method, key_ty, &.{ self.encoding, key, state });
+                break :blk try self.injectTry(written.value, written.ty, worker.ret);
+            },
+            .unit_tag_key => blk: {
+                const text = try self.unitTagName(key, key_ty);
+                const written = try self.callFormat("encode_key_str", try self.strTy(), &.{ self.encoding, text, state });
+                break :blk try self.injectTry(written.value, written.ty, worker.ret);
+            },
+            .codec_with_key_start => blk: {
+                const started = try self.callFormat("encode_key_start", null, &.{ self.encoding, state });
+                const opened = try self.unwrap(started.value, started.ty, .{ .ret = worker.ret });
+                break :blk try self.callHelper(.encoder, key_ty, worker.ret, &.{ key, opened });
+            },
+            .none => invariant("generated dict encoder key had .none dict_key_route"),
         };
         try self.ret(result);
         try self.finishErased(frame);
@@ -2932,7 +2966,7 @@ const Gen = struct {
                 after_entry = parsed.rest;
             },
             .dict => |dict| {
-                const key = try self.parseKey(dict.key, entry_state, ret_ty);
+                const key = try self.parseKey(container_ty, dict.key, entry_state, ret_ty);
                 const separated = try self.callFormat("parse_dict_after_key", container_ty, &.{ self.encoding, key.rest });
                 const value_state = try self.unwrap(separated.value, separated.ty, on_err);
                 const parsed = try self.parseWith(dict.value, value_state, ret_ty, on_err);
@@ -2970,38 +3004,43 @@ const Gen = struct {
         return appended;
     }
 
-    /// A dict key: a key string for scalars and payload-free tag unions,
-    /// otherwise the key's own parser after `parse_key_start`.
-    fn parseKey(self: *Gen, key_ty: TypeId, state: LocalId, ret_ty: TypeId) Allocator.Error!Parsed {
+    /// A dict key: routed explicitly by the checker's `dict_key_route`.
+    fn parseKey(self: *Gen, dict_ty: TypeId, key_ty: TypeId, state: LocalId, ret_ty: TypeId) Allocator.Error!Parsed {
         const program_ = self.program();
         const on_err: OnErr = .{ .ret = ret_ty };
-        if (scalarOf(program_, key_ty)) |scalar| {
-            var buf: [40]u8 = undefined;
-            const result = try self.callFormat(scalarMethod(&buf, "parse_key_", scalar), key_ty, &.{ self.encoding, state });
-            return try self.unwrapParsed(result.value, result.ty, on_err);
+        switch (dictKeyRoute(program_, self.familyIndex(), dict_ty)) {
+            .scalar_key => {
+                const scalar = scalarOf(program_, key_ty) orelse invariant("scalar dict key route had a non-scalar key");
+                var buf: [40]u8 = undefined;
+                const result = try self.callFormat(scalarMethod(&buf, "parse_key_", scalar), key_ty, &.{ self.encoding, state });
+                return try self.unwrapParsed(result.value, result.ty, on_err);
+            },
+            .unit_tag_key => {
+                const result = try self.callFormat("parse_key_str", try self.strTy(), &.{ self.encoding, state });
+                const parsed = try self.unwrapParsed(result.value, result.ty, on_err);
+                const tags = try self.b.allocator.dupe(types.Tag, unionTags(program_, key_ty));
+                defer self.b.allocator.free(tags);
+                const merged = try self.merge(key_ty);
+                for (tags) |tag_info| {
+                    const literal = try self.b.strLiteral(program_.store.nameText(tag_info.name));
+                    const matches = try self.lowLevelLayout(.str_is_eq, &.{ parsed.value, literal }, .bool);
+                    const miss = try self.branchIf(matches);
+                    try self.jump(merged.id, &.{merged.param}, &.{try self.b.buildTag(key_ty, tag_info.name, &.{})});
+                    self.b.hole = miss;
+                }
+                // A name no tag has is the one key failure the codec detects.
+                const invalid = try self.callFormat("invalid_value", null, &.{ self.encoding, parsed.rest });
+                try self.failWith(invalid.value, invalid.ty, on_err);
+                self.b.hole = merged.after;
+                return .{ .value = merged.param, .rest = parsed.rest };
+            },
+            .codec_with_key_start => {
+                const started = try self.callFormat("parse_key_start", key_ty, &.{ self.encoding, state });
+                const opened = try self.unwrap(started.value, started.ty, on_err);
+                return try self.parseWith(key_ty, opened, ret_ty, on_err);
+            },
+            .none => invariant("generated dict parser key had .none dict_key_route"),
         }
-        if (keyIsUnitTags(program_, key_ty)) {
-            const result = try self.callFormat("parse_key_str", try self.strTy(), &.{ self.encoding, state });
-            const parsed = try self.unwrapParsed(result.value, result.ty, on_err);
-            const tags = try self.b.allocator.dupe(types.Tag, unionTags(program_, key_ty));
-            defer self.b.allocator.free(tags);
-            const merged = try self.merge(key_ty);
-            for (tags) |tag_info| {
-                const literal = try self.b.strLiteral(program_.store.nameText(tag_info.name));
-                const matches = try self.lowLevelLayout(.str_is_eq, &.{ parsed.value, literal }, .bool);
-                const miss = try self.branchIf(matches);
-                try self.jump(merged.id, &.{merged.param}, &.{try self.b.buildTag(key_ty, tag_info.name, &.{})});
-                self.b.hole = miss;
-            }
-            // A name no tag has is the one key failure the codec detects.
-            const invalid = try self.callFormat("invalid_value", null, &.{ self.encoding, parsed.rest });
-            try self.failWith(invalid.value, invalid.ty, on_err);
-            self.b.hole = merged.after;
-            return .{ .value = merged.param, .rest = parsed.rest };
-        }
-        const started = try self.callFormat("parse_key_start", key_ty, &.{ self.encoding, state });
-        const opened = try self.unwrap(started.value, started.ty, on_err);
-        return try self.parseWith(key_ty, opened, ret_ty, on_err);
     }
 
     /// A tuple has a static arity: the format is told the element count.

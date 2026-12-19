@@ -65910,6 +65910,7 @@ fn recordGeneratedCodecDerivationSnapshot(
             .callable_var = @backingInt(copied_callable),
             .evidence_var = call.evidence_var,
             .subject_var = copied_subject,
+            .dict_key_route = call.dict_key_route,
         });
     }
     if (cursor != copied_vars.len) unreachable; // the loop consumes exactly the vars appended to roots for each call
@@ -66397,6 +66398,24 @@ fn hasReusableGeneratedCodecCall(
             (@as(Ident.Idx, @bitCast(call.method_ident))).eql(method_name))
         {
             return true;
+        }
+    }
+    return false;
+}
+
+fn hasSubjectGeneratedCodecCall(
+    self: *const Self,
+    subject_var: Var,
+    method_name: Ident.Idx,
+    walk: *const DerivedCodecWalk,
+) bool {
+    const resolved_subject = self.types.resolveVar(subject_var).var_;
+    for (self.scratch_generated_codec_calls.items[walk.generated_calls_start..]) |call| {
+        if ((@as(Ident.Idx, @bitCast(call.method_ident))).eql(method_name)) {
+            if (call.subject_var.get()) |raw| {
+                const call_subject: Var = @fromBackingInt(raw);
+                if (self.types.resolveVar(call_subject).var_ == resolved_subject) return true;
+            }
         }
     }
     return false;
@@ -67954,6 +67973,9 @@ const NominalCodecFrame = struct {
         parent_generated_calls_start: usize,
         parent_encode_key_start_call: ?usize,
     } = null,
+    /// Dict calls range & explicit key route for this nominal frame.
+    dict_calls_start: usize = 0,
+    dict_key_route: ModuleEnv.GeneratedCodecCall.DictKeyRoute = .none,
     /// The dictionary value to validate once the key is validated.
     dict_value: Var = undefined,
 };
@@ -68180,17 +68202,22 @@ fn stepDerivedParse(
                 // Anywhere else the shape gate has already decided such a
                 // variable, so reaching one here is unsupported.
                 .flex => .{ .done = if (walk.nominal_backing_depth > 0) self.derivedParseBackingVariable(resolved.var_) else .unsupported },
-                // Outside a backing, a type variable the enclosing definition
-                // constrains is read through its declared `parser_for`.
-                .rigid => .{
-                    .done = if (walk.nominal_backing_depth > 0) .ok else blk: {
-                        // Every occurrence of the variable is read by the one
-                        // validated call on it.
-                        if ((try walk.visited.getOrPut(resolved.var_)).found_existing) break :blk .ok;
-                        const expected_ret = try self.freshParseResultTryVar(task.var_, inputs.state_var, inputs.err_var, inputs.env, inputs.region);
-                        const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{inputs.state_var}, expected_ret), inputs.env, inputs.region);
-                        const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{inputs.encoding_var}, expected_runtime_fn), inputs.env, inputs.region);
-                        break :blk try self.validateDerivedCodecVariable(task.var_, self.cir.idents.parser_for, expected_fn, inputs.constraint, inputs.env, inputs.failure_expr);
+                // A type variable the enclosing definition constrains is read
+                // through its declared `parser_for`, even inside a nominal's
+                // backing. Inside a backing, an unconstrained parameter stands
+                // for an application's argument.
+                .rigid => |rigid| .{
+                    .done = blk: {
+                        if (self.rigidCodecRequirement(rigid, self.cir.idents.parser_for) != null) {
+                            // Every occurrence of the variable within one derivation is
+                            // read by one validated call on it.
+                            if (self.hasSubjectGeneratedCodecCall(resolved.var_, self.cir.idents.parser_for, walk)) break :blk .ok;
+                            const expected_ret = try self.freshParseResultTryVar(task.var_, inputs.state_var, inputs.err_var, inputs.env, inputs.region);
+                            const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{inputs.state_var}, expected_ret), inputs.env, inputs.region);
+                            const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{inputs.encoding_var}, expected_runtime_fn), inputs.env, inputs.region);
+                            break :blk try self.validateDerivedCodecVariable(task.var_, self.cir.idents.parser_for, expected_fn, inputs.constraint, inputs.env, inputs.failure_expr);
+                        }
+                        break :blk if (walk.nominal_backing_depth > 0) .ok else .unsupported;
                     },
                 },
                 .field_presence => .{ .done = .unsupported },
@@ -68424,12 +68451,15 @@ fn stepDerivedParseNominal(
         .start => {},
         .checked_payload => return shape(frame.then_var),
         .set_from_list => {
-            if (derivedCodecFailed(try self.validateGeneratedNominalMethodCall(nominal_var, nominal, "from_list", &.{frame.vars.items[0]}, nominal_var, constraint, env, region))) |result| return .{ .done = result };
+            if (derivedCodecFailed(try self.validateGeneratedNominalMethodCall(nominal_var, nominal, "from_list", &.{frame.vars.items[0]}, nominal_var, .none, constraint, env, region))) |result| return .{ .done = result };
             return shape(frame.then_var);
         },
         .dict_keys => {
             const args = self.nominalDictKeyValueVars(nominal).?;
             const closed_unit_tag_key = try self.closeDerivedCodecUnitTagDictKeyRow(args.key, env, region);
+            const route = try self.dictKeyRouteForDictKeyVar(args.key, closed_unit_tag_key);
+            frame.nominal.dict_key_route = route;
+            self.setDictKeyRouteForSubject(frame.nominal.dict_calls_start, nominal_var, route);
             if (closed_unit_tag_key or try self.varSupportsStringRenderedDictKey(args.key)) {
                 frame.stage = .dict_unit_keys;
                 return try self.startParseMethodChecks(frame, &.{.{ .key = args.key }});
@@ -68453,7 +68483,7 @@ fn stepDerivedParseNominal(
         },
         .dict_construction => {
             const args = self.nominalDictKeyValueVars(nominal).?;
-            if (derivedCodecFailed(try self.validateDictConstructionMethods(nominal_var, nominal, args.key, args.value, constraint, env, region))) |result| return .{ .done = result };
+            if (derivedCodecFailed(try self.validateDictConstructionMethods(nominal_var, nominal, args.key, args.value, frame.nominal.dict_key_route, constraint, env, region))) |result| return .{ .done = result };
             return shape(args.value);
         },
         .dict_key_start => {
@@ -68465,7 +68495,7 @@ fn stepDerivedParseNominal(
         },
         .dict_key => {
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };
-            if (derivedCodecFailed(try self.validateDictConstructionMethods(nominal_var, nominal, frame.vars.items[0], frame.nominal.dict_value, constraint, env, region))) |result| return .{ .done = result };
+            if (derivedCodecFailed(try self.validateDictConstructionMethods(nominal_var, nominal, frame.vars.items[0], frame.nominal.dict_value, frame.nominal.dict_key_route, constraint, env, region))) |result| return .{ .done = result };
             return shape(frame.nominal.dict_value);
         },
         .backing => {
@@ -68528,6 +68558,7 @@ fn stepDerivedParseNominal(
     if (self.nominalDictKeyValueVars(nominal)) |args| {
         if (!try self.varSupportsStructuralDerive(.equality, args.key)) return .{ .done = .unsupported };
         if (!try self.varSupportsStructuralDerive(.hash, args.key)) return .{ .done = .unsupported };
+        frame.nominal.dict_calls_start = self.scratch_generated_codec_calls.items.len;
         frame.stage = .dict_keys;
         return try self.startParseMethodChecks(frame, &.{
             .{ .dict_protocol = .{ .subject_var = nominal_var, .method = .parse_dict_start } },
@@ -68811,10 +68842,39 @@ fn validateSetToListMethod(
         "to_list",
         &.{set_var},
         list_var,
+        .none,
         constraint,
         env,
         region,
     );
+}
+
+fn dictKeyRouteForDictKeyVar(
+    self: *Self,
+    key_var: Var,
+    closed_unit_tag_key: bool,
+) Allocator.Error!ModuleEnv.GeneratedCodecCall.DictKeyRoute {
+    if (closed_unit_tag_key or try self.varIsClosedUnitTagUnion(key_var)) return .unit_tag_key;
+    if (try self.varSupportsStringRenderedDictKey(key_var)) {
+        if (self.types.resolveThroughAliases(key_var).desc.content == .err) return .none;
+        return .scalar_key;
+    }
+    return .codec_with_key_start;
+}
+
+fn setDictKeyRouteForSubject(
+    self: *Self,
+    calls_start: usize,
+    subject_var: Var,
+    route: ModuleEnv.GeneratedCodecCall.DictKeyRoute,
+) void {
+    const resolved_subject = self.types.resolveVar(subject_var).var_;
+    for (self.scratch_generated_codec_calls.items[calls_start..]) |*call| {
+        const call_subject = call.subject_var.get() orelse continue;
+        if (self.types.resolveVar(@fromBackingInt(@intCast(call_subject))).var_ == resolved_subject) {
+            call.dict_key_route = @backingInt(route);
+        }
+    }
 }
 
 fn validateDictToListMethod(
@@ -68823,6 +68883,7 @@ fn validateDictToListMethod(
     dict_nominal: types_mod.NominalType,
     key_var: Var,
     value_var: Var,
+    dict_key_route: ModuleEnv.GeneratedCodecCall.DictKeyRoute,
     constraint: StaticDispatchConstraint,
     env: *Env,
     region: Region,
@@ -68838,6 +68899,7 @@ fn validateDictToListMethod(
         "to_list",
         &.{dict_var},
         entries_var,
+        dict_key_route,
         constraint,
         env,
         region,
@@ -68850,6 +68912,7 @@ fn validateDictConstructionMethods(
     dict_nominal: types_mod.NominalType,
     key_var: Var,
     value_var: Var,
+    dict_key_route: ModuleEnv.GeneratedCodecCall.DictKeyRoute,
     constraint: StaticDispatchConstraint,
     env: *Env,
     region: Region,
@@ -68861,6 +68924,7 @@ fn validateDictConstructionMethods(
         "with_capacity",
         &.{u64_var},
         dict_var,
+        dict_key_route,
         constraint,
         env,
         region,
@@ -68871,6 +68935,7 @@ fn validateDictConstructionMethods(
         "insert",
         &.{ dict_var, key_var, value_var },
         dict_var,
+        dict_key_route,
         constraint,
         env,
         region,
@@ -68884,6 +68949,7 @@ fn validateGeneratedNominalMethodCall(
     method_text: []const u8,
     arg_vars: []const Var,
     ret_var: Var,
+    dict_key_route: ModuleEnv.GeneratedCodecCall.DictKeyRoute,
     constraint: StaticDispatchConstraint,
     env: *Env,
     region: Region,
@@ -68910,7 +68976,12 @@ fn validateGeneratedNominalMethodCall(
             .method_name = method_name,
         },
     });
-    return try self.finishGeneratedCodecMethodValidation(result, method_name, dispatcher_var, expected_fn, expected_fn, dispatcher_var);
+    const prev_len = self.scratch_generated_codec_calls.items.len;
+    const validation = try self.finishGeneratedCodecMethodValidation(result, method_name, dispatcher_var, expected_fn, expected_fn, dispatcher_var);
+    if (validation == .ok and dict_key_route != .none and self.scratch_generated_codec_calls.items.len > prev_len) {
+        self.scratch_generated_codec_calls.items[self.scratch_generated_codec_calls.items.len - 1].dict_key_route = @backingInt(dict_key_route);
+    }
+    return validation;
 }
 
 /// One position of a derived-encoder validation walk.
@@ -69024,15 +69095,18 @@ fn stepDerivedEncode(
                 // its encoder, and the generated encoder gives a tag that
                 // carries it no branch.
                 .flex => .{ .done = if (walk.nominal_backing_depth > 0) .ok else .unsupported },
-                .rigid => .{
-                    .done = if (walk.nominal_backing_depth > 0) .ok else blk: {
-                        // Every occurrence of the variable is written by the one
-                        // validated call on it.
-                        if ((try walk.visited.getOrPut(resolved.var_)).found_existing) break :blk .ok;
-                        const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
-                        const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ var_, state_var }, expected_ret), env, region);
-                        const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{encoding_var}, expected_runtime_fn), env, region);
-                        break :blk try self.validateDerivedCodecVariable(var_, self.cir.idents.encoder_for, expected_fn, constraint, env, null);
+                .rigid => |rigid| .{
+                    .done = blk: {
+                        if (self.rigidCodecRequirement(rigid, self.cir.idents.encoder_for) != null) {
+                            // Every occurrence of the variable within one derivation is
+                            // written by one validated call on it.
+                            if (self.hasSubjectGeneratedCodecCall(resolved.var_, self.cir.idents.encoder_for, walk)) break :blk .ok;
+                            const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
+                            const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ var_, state_var }, expected_ret), env, region);
+                            const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{encoding_var}, expected_runtime_fn), env, region);
+                            break :blk try self.validateDerivedCodecVariable(var_, self.cir.idents.encoder_for, expected_fn, constraint, env, null);
+                        }
+                        break :blk if (walk.nominal_backing_depth > 0) .ok else .unsupported;
                     },
                 },
                 .field_presence => .{ .done = .unsupported },
@@ -69146,7 +69220,7 @@ fn stepDerivedEncodeNominal(
         .start => {},
         .dict_key => {
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };
-            if (derivedCodecFailed(try self.validateDictToListMethod(nominal_var, nominal, frame.vars.items[0], frame.nominal.dict_value, constraint, env, region))) |result| return .{ .done = result };
+            if (derivedCodecFailed(try self.validateDictToListMethod(nominal_var, nominal, frame.vars.items[0], frame.nominal.dict_value, frame.nominal.dict_key_route, constraint, env, region))) |result| return .{ .done = result };
             return component(frame.nominal.dict_value);
         },
         .backing => {
@@ -69195,8 +69269,11 @@ fn stepDerivedEncodeNominal(
         return component(payload_var);
     }
     if (self.nominalDictKeyValueVars(nominal)) |args| {
+        const dict_calls_start = self.scratch_generated_codec_calls.items.len;
         if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, nominal_var, .dict, err_var, constraint, env, region))) |result| return .{ .done = result };
         const closed_unit_tag_key = try self.closeDerivedCodecUnitTagDictKeyRow(args.key, env, region);
+        const route = try self.dictKeyRouteForDictKeyVar(args.key, closed_unit_tag_key);
+        self.setDictKeyRouteForSubject(dict_calls_start, nominal_var, route);
         if (closed_unit_tag_key or try self.varSupportsStringRenderedDictKey(args.key)) {
             if (derivedCodecFailed(try self.validateEncodeKeyMethod(args.key, encoding_var, state_var, err_var, constraint, env, region))) |result| return .{ .done = result };
             if (try self.varIsClosedUnitTagUnion(args.key)) {
@@ -69208,11 +69285,12 @@ fn stepDerivedEncodeNominal(
             // the format cannot render as a key string.
             if (derivedCodecFailed(try self.validateEncodeKeyStartMethod(inputs))) |result| return .{ .done = result };
             try frame.vars.append(self.gpa, args.key);
+            frame.nominal.dict_key_route = route;
             frame.nominal.dict_value = args.value;
             frame.stage = .dict_key;
             return .{ .child = .{ .var_ = args.key } };
         }
-        if (derivedCodecFailed(try self.validateDictToListMethod(nominal_var, nominal, args.key, args.value, constraint, env, region))) |result| return .{ .done = result };
+        if (derivedCodecFailed(try self.validateDictToListMethod(nominal_var, nominal, args.key, args.value, route, constraint, env, region))) |result| return .{ .done = result };
         return component(args.value);
     }
     if (try self.nullTryInfoFromNominal(nominal)) |info| {

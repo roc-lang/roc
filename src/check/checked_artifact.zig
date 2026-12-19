@@ -14681,10 +14681,17 @@ const EvidencePass = struct {
     /// Generated codec calls on a type variable of the definition whose
     /// dispatch selects their contract, linked by that site's chain.
     forwarded_codec_calls: std.ArrayListUnmanaged(ForwardedCodecCall) = .empty,
-    /// Generated codec derivations currently active in `linkForwardedCodecCalls`,
+    /// Generated codec derivations currently active in `drainPendingCodecLinks`,
     /// guarding re-entrant cycles when a callable inside a contract requires
     /// the same contract via an evidence parameter.
     codec_derivations_linking: collections.DenseMapUnmanaged(static_dispatch.GeneratedCodecDerivationId, void) = .empty,
+    /// Generated codec derivations discovered while resolving obligations that
+    /// still need their forwarded and deferred callable calls linked against
+    /// the active chain. Queued here and drained iteratively so linking never
+    /// nests native calls across alternating custom/derived codecs.
+    pending_codec_links: std.ArrayListUnmanaged(static_dispatch.GeneratedCodecDerivationId) = .empty,
+    /// True while `drainPendingCodecLinks` is draining `pending_codec_links`.
+    linking_forwarded_codecs: bool = false,
     /// Generated codec calls to concrete procedures, local procedures, or
     /// callable bindings whose nested obligations may reference type variables
     /// of the definition whose dispatch selects their contract, linked by that
@@ -14789,6 +14796,7 @@ const EvidencePass = struct {
         self.generated_codec_by_source.deinit();
         self.forwarded_codec_calls.deinit(self.allocator);
         self.codec_derivations_linking.deinit(self.allocator);
+        self.pending_codec_links.deinit(self.allocator);
         self.deferred_codec_callable_calls.deinit(self.allocator);
         self.where_method_use_by_fn_var.deinit();
         self.where_method_use_by_fn_root.deinit();
@@ -15662,19 +15670,34 @@ const EvidencePass = struct {
         }
     }
 
-    /// Link the forwarded calls of the contract a site selects, and of every
-    /// contract it nests, through the site's evidence `chain`: each names the evidence
-    /// parameter of the enclosing definition whose where clause declares the
-    /// call's method on the call's type variable. A contract one site already
-    /// linked keeps its links. The selected contract is marked as reaching a
-    /// forwarded call, which is what tells lowering to read the site's evidence
-    /// for it.
-    fn linkForwardedCodecCalls(
+    /// Queue a structural generated-codec derivation to have its forwarded and
+    /// deferred callable calls linked once the enclosing obligation step exits,
+    /// keeping native call depth bounded independently of codec nesting depth.
+    fn queueForwardedCodecLink(
         self: *EvidencePass,
         derivation_id: static_dispatch.GeneratedCodecDerivationId,
-        chain: []const ChainLevel,
     ) Allocator.Error!void {
         if (self.forwarded_codec_calls.items.len == 0 and self.deferred_codec_callable_calls.items.len == 0) return;
+        try self.pending_codec_links.append(self.allocator, derivation_id);
+    }
+
+    /// Link the forwarded and deferred callable calls of every queued contract,
+    /// and of every contract they nest, through `chain`. Any further derivations
+    /// discovered while resolving nested callable evidence are queued onto
+    /// `self.pending_codec_links` and drained by this same loop rather than
+    /// recursing natively through `evidenceNodeForTarget`.
+    fn drainPendingCodecLinks(
+        self: *EvidencePass,
+        chain: []const ChainLevel,
+    ) Allocator.Error!void {
+        if (self.linking_forwarded_codecs or self.pending_codec_links.items.len == 0) return;
+        if (self.forwarded_codec_calls.items.len == 0 and self.deferred_codec_callable_calls.items.len == 0) {
+            self.pending_codec_links.clearRetainingCapacity();
+            return;
+        }
+        self.linking_forwarded_codecs = true;
+        defer self.linking_forwarded_codecs = false;
+
         const module_env = self.module.moduleEnvConst();
         var pending = std.ArrayListUnmanaged(static_dispatch.GeneratedCodecDerivationId).empty;
         defer pending.deinit(self.allocator);
@@ -15683,17 +15706,28 @@ const EvidencePass = struct {
             for (entered.items) |id| _ = self.codec_derivations_linking.remove(id);
             entered.deinit(self.allocator);
         }
-        if ((try self.codec_derivations_linking.getOrPut(self.allocator, derivation_id)).found_existing) return;
-        try entered.append(self.allocator, derivation_id);
-        try pending.append(self.allocator, derivation_id);
-        var reaches_forwarded = false;
-        while (pending.pop()) |id| {
+        while (true) {
+            for (self.pending_codec_links.items) |derivation_id| {
+                if (!(try self.codec_derivations_linking.getOrPut(self.allocator, derivation_id)).found_existing) {
+                    try entered.append(self.allocator, derivation_id);
+                    try pending.append(self.allocator, derivation_id);
+                }
+            }
+            self.pending_codec_links.clearRetainingCapacity();
+            const id = pending.pop() orelse break;
+
             const derivation = self.plan_table.generated_codec_derivations.items()[@backingInt(id)];
             const calls = self.plan_table.generated_codec_calls.items()[derivation.calls.start..][0..derivation.calls.len];
+            var reaches_forwarded = false;
             for (calls) |call| switch (call.resolution) {
-                .structural => |nested| if (!(try self.codec_derivations_linking.getOrPut(self.allocator, nested)).found_existing) {
-                    try entered.append(self.allocator, nested);
-                    try pending.append(self.allocator, nested);
+                .structural => |nested| {
+                    if (!(try self.codec_derivations_linking.getOrPut(self.allocator, nested)).found_existing) {
+                        try entered.append(self.allocator, nested);
+                        try pending.append(self.allocator, nested);
+                    }
+                    if (self.plan_table.generated_codec_derivations.items()[@backingInt(nested)].forwarded) {
+                        reaches_forwarded = true;
+                    }
                 },
                 .forwarded => reaches_forwarded = true,
                 .callable => |node_id| if (try self.evidenceNodeHasConstraint(node_id)) {
@@ -15769,8 +15803,8 @@ const EvidencePass = struct {
                 call.resolution = .{ .forwarded = ref_index };
                 reaches_forwarded = true;
             }
+            if (reaches_forwarded) self.plan_table.generated_codec_derivations.items()[@backingInt(id)].forwarded = true;
         }
-        if (reaches_forwarded) self.plan_table.generated_codec_derivations.items()[@backingInt(derivation_id)].forwarded = true;
     }
 
     fn evidenceNodeHasConstraint(self: *EvidencePass, root: static_dispatch.EvidenceNodeId) Allocator.Error!bool {
@@ -15880,6 +15914,13 @@ const EvidencePass = struct {
         defer scratch.deinit();
         for (self.plan_table.generated_codec_derivations.items()) |derivation| {
             const calls = derivation.callsSlice(self.plan_table);
+            var has_checked_error = false;
+            for (calls) |c| {
+                if (c.resolution == .checked_error) {
+                    has_checked_error = true;
+                    break;
+                }
+            }
             for (calls, 0..) |call, index| {
                 switch (call.resolution) {
                     .pending => checkedArtifactInvariant(
@@ -16010,6 +16051,103 @@ const EvidencePass = struct {
                         "checked generated codec method roles were not dense in producer order",
                         .{},
                     );
+                }
+                if (call.dict_key_route != .none) {
+                    const dict_subject = call.subject_ty.get() orelse checkedArtifactInvariant(
+                        "checked generated dict key route call had no subject type",
+                        .{},
+                    );
+                    for (calls[0..index]) |previous| {
+                        if (previous.dict_key_route == .none) continue;
+                        const prev_subject = previous.subject_ty.get() orelse continue;
+                        if (try type_view.rootAliasTransparentEql(&scratch, prev_subject, dict_subject) and
+                            previous.dict_key_route != call.dict_key_route)
+                        {
+                            checkedArtifactInvariant(
+                                "checked generated codec calls on the same dict subject disagreed on dict key route",
+                                .{},
+                            );
+                        }
+                    }
+                    if (!has_checked_error and call.dict_key_route == .codec_with_key_start) {
+                        const expected_start = switch (derivation.kind) {
+                            .parser => "parse_key_start",
+                            .encoder => "encode_key_start",
+                        };
+                        const expected_start_id = self.names.lookupMethodName(expected_start);
+                        var has_key_start = false;
+                        if (expected_start_id) |start_id| {
+                            for (calls) |other| {
+                                if (other.method == start_id) {
+                                    has_key_start = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!has_key_start) {
+                            checkedArtifactInvariant(
+                                "checked generated dict call with .codec_with_key_start was missing its key-start call",
+                                .{},
+                            );
+                        }
+                        var dict_ty = dict_subject;
+                        while (type_view.payload(dict_ty) == .alias) {
+                            dict_ty = type_view.payload(dict_ty).alias.backing;
+                        }
+                        const dict_nominal = switch (type_view.payload(dict_ty)) {
+                            .nominal => |nominal| nominal,
+                            .pending, .field_kind, .err, .flex, .rigid, .alias, .record, .empty_record, .tuple, .tag_union, .empty_tag_union, .function => checkedArtifactInvariant("checked dict key route subject was not a Dict nominal", .{}),
+                        };
+                        if (dict_nominal.builtin != .dict or dict_nominal.args.len != 2) {
+                            checkedArtifactInvariant("checked dict key route subject was not a binary builtin Dict nominal", .{});
+                        }
+                        var key_ty = dict_nominal.args[0];
+                        var key_is_null_try = false;
+                        while (true) {
+                            switch (type_view.payload(key_ty)) {
+                                .alias => |alias| key_ty = alias.backing,
+                                .nominal => |nominal| {
+                                    if (nominal.builtin == .box and nominal.args.len == 1) {
+                                        key_ty = nominal.args[0];
+                                    } else {
+                                        if (nominal.builtin == .try_ and nominal.args.len == 2) key_is_null_try = true;
+                                        break;
+                                    }
+                                },
+                                .pending, .field_kind, .err, .flex, .rigid, .record, .empty_record, .tuple, .tag_union, .empty_tag_union, .function => break,
+                            }
+                        }
+                        switch (type_view.payload(key_ty)) {
+                            .err, .flex, .empty_tag_union => {},
+                            .pending, .field_kind, .rigid, .alias, .record, .empty_record, .tuple, .tag_union, .nominal, .function => {
+                                var has_key_call = false;
+                                const null_method = switch (derivation.kind) {
+                                    .parser => "parse_null",
+                                    .encoder => "encode_null",
+                                };
+                                const null_method_id = if (key_is_null_try) self.names.lookupMethodName(null_method) else null;
+                                for (calls) |other| {
+                                    if (other.subject_ty.get()) |other_subject| {
+                                        if (try type_view.rootAliasTransparentEql(&scratch, other_subject, key_ty)) {
+                                            has_key_call = true;
+                                            break;
+                                        }
+                                    } else if (null_method_id) |null_id| {
+                                        if (other.method == null_id) {
+                                            has_key_call = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!has_key_call) {
+                                    checkedArtifactInvariant(
+                                        "checked generated dict call with .codec_with_key_start was missing its key codec call",
+                                        .{},
+                                    );
+                                }
+                            },
+                        }
+                    }
                 }
             }
         }
@@ -16446,7 +16584,10 @@ const EvidencePass = struct {
             chain,
             policy,
         )) {
-            .resolved => |resolution| resolution orelse return,
+            .resolved => |resolution| blk: {
+                try self.drainPendingCodecLinks(chain);
+                break :blk resolution orelse return;
+            },
             .node => |request| .{ .direct_pending = try self.evidenceNodeForTarget(
                 request.target,
                 request.dispatcher_ty,
@@ -16571,10 +16712,12 @@ const EvidencePass = struct {
         chain: []const ChainLevel,
         policy: UnpinnedPolicy,
     ) Allocator.Error!?static_dispatch.CheckedCallResolution {
-        return switch (try self.resolveObligationStep(dispatcher_var, dispatcher_ty, method, structural_kind, constraint_fn_var, literal_kind, chain, policy)) {
+        const result: ?static_dispatch.CheckedCallResolution = switch (try self.resolveObligationStep(dispatcher_var, dispatcher_ty, method, structural_kind, constraint_fn_var, literal_kind, chain, policy)) {
             .resolved => |resolution| resolution,
             .node => |request| .{ .direct_pending = try self.evidenceNodeForTarget(request.target, request.dispatcher_ty, request.constraint_fn_var, null, request.selection, policy) },
         };
+        try self.drainPendingCodecLinks(chain);
+        return result;
     }
 
     /// A procedure target whose evidence node the obligation resolves to.
@@ -16647,7 +16790,7 @@ const EvidencePass = struct {
                 if (derivation_kind) |expected_kind| {
                     if (constraint_fn_var) |fn_var| {
                         if (self.generatedCodecDerivationForSourceConstraint(fn_var, expected_kind)) |derivation_id| {
-                            try self.linkForwardedCodecCalls(derivation_id, chain);
+                            try self.queueForwardedCodecLink(derivation_id);
                             return .{ .resolved = .{ .structural = try self.structuralDerivation(kind, constraint_fn_var) } };
                         }
                     }
@@ -17162,7 +17305,10 @@ const EvidencePass = struct {
                 _ = self.record_in_progress.remove(finished.record_idx);
                 return err;
             };
-            if (frames.items.len == 0) return node_id;
+            if (frames.items.len == 0) {
+                try self.drainPendingCodecLinks(self.current_chain);
+                return node_id;
+            }
             delivered = node_id;
         }
     }
@@ -41381,8 +41527,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x9C, 0xF3, 0x55, 0xE8, 0x73, 0xA7, 0x78, 0xD7, 0x56, 0x61, 0x9D, 0x02, 0x53, 0x61, 0x78, 0x23,
-        0xDC, 0xAB, 0x27, 0x2F, 0xD2, 0x3A, 0xD9, 0x69, 0x91, 0x3B, 0x5C, 0xDE, 0x66, 0xE9, 0x22, 0x93,
+        0xAD, 0x83, 0x4F, 0x6F, 0x54, 0xCC, 0x03, 0x7E, 0x6E, 0xFB, 0x57, 0xFF, 0x9C, 0xA5, 0x09, 0x78,
+        0xED, 0xE7, 0x3B, 0xA1, 0x7C, 0xE3, 0x87, 0x3A, 0x6E, 0x08, 0xDE, 0xFC, 0xA5, 0xD5, 0x08, 0xA4,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }
