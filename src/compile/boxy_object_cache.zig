@@ -19,7 +19,7 @@
 const std = @import("std");
 const base = @import("base");
 const collections = @import("collections");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 
 const Allocator = std.mem.Allocator;
 
@@ -83,7 +83,7 @@ pub const KeyInput = struct {
 pub fn key(input: KeyInput) Key {
     var hasher = base.Sha256.init(.{});
     hasher.update("roc-boxy-object-key-v2");
-    hasher.update(&build_options.compiler_compatibility_hash);
+    hasher.update(&compiler_identity.compiler_compatibility_hash);
     hashU32(&hasher, format_version);
     hasher.update(&input.object_input);
     if (input.hosted_bindings) |bindings| {

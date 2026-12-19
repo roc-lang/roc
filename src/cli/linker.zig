@@ -30,11 +30,15 @@ const suppress_linker_warnings = !build_options.linker_warnings;
 /// The embedded LLD entrypoints are only linked into LLVM-enabled CLI builds.
 const llvm_available = if (@import("builtin").is_test) false else @import("config").llvm;
 const binaryen_available = if (@import("builtin").is_test) false else @import("config").binaryen;
+const host_only_targets = if (@import("builtin").is_test) false else @import("config").host_only;
 
 /// The libSystem stub (src/cli/darwin) every Mach-O link without a platform
-/// sysroot links against. Test builds embed an empty file.
-const libsystem_tbd = if (builtin.is_test) "" else @import("embedded_assets").file("darwin/libSystem.tbd");
-const libsystem_tbd_digest = if (builtin.is_test) blk: {
+/// sysroot links against. Test builds and non-macOS host-only builds embed an empty file.
+const libsystem_tbd = if (builtin.is_test or (host_only_targets and builtin.target.os.tag != .macos))
+    ""
+else
+    @import("embedded_assets").file("darwin/libSystem.tbd");
+const libsystem_tbd_digest = if (builtin.is_test or (host_only_targets and builtin.target.os.tag != .macos)) blk: {
     @setEvalBranchQuota(20_000);
     break :blk link_artifacts.Identity.of("").digest;
 } else @import("embedded_digests").darwin_libsystem_tbd_blake3;
