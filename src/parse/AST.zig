@@ -406,6 +406,7 @@ fn addTokenNote(ctx: ParseReportContext, report: *reporting.Report) Allocator.Er
         token_tag == .KwDbg or
         token_tag == .KwElse or
         token_tag == .KwExpect or
+        token_tag == .KwExpectBang or
         token_tag == .KwExposes or
         token_tag == .KwExposing or
         token_tag == .KwFor or
@@ -1078,6 +1079,15 @@ pub const TypeDeclKind = enum {
     where_alias,
 };
 
+/// Whether an `expect` may run effects.
+pub const ExpectKind = enum(u8) {
+    /// `expect`: a pure condition, run wherever its statement runs.
+    pure,
+    /// `expect!`: an effectful condition, written only at the top level and
+    /// run only by `roc test` through the platform's isolated-effects host.
+    effectful,
+};
+
 /// Which iteration protocol a `for` loop uses.
 pub const ForKind = enum(u8) {
     /// `for`: calls `iter` on the operand and pulls items with the pure `next`.
@@ -1108,6 +1118,7 @@ pub const Statement = union(enum) {
     },
 
     expect: struct {
+        kind: ExpectKind,
         body: Expr.Idx,
         region: TokenizedRegion,
     },
@@ -1326,7 +1337,10 @@ pub const Statement = union(enum) {
                 try tree.endNode(begin, attrs);
             },
             .expect => |a| {
-                const begin = try ast.beginSexprNodeAt(env, tree, "s-expect", a.region);
+                const begin = try ast.beginSexprNodeAt(env, tree, switch (a.kind) {
+                    .pure => "s-expect",
+                    .effectful => "s-expect-effectful",
+                }, a.region);
                 const attrs = tree.beginNode();
 
                 try ast.store.getExpr(a.body).pushToSExprTree(gpa, env, ast, tree);

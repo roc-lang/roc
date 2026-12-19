@@ -1173,6 +1173,11 @@ pub const RootRequestKind = enum(u8) {
     dev_expr,
     compile_time_constant,
     compile_time_callable,
+    /// A top-level `expect!`. It has the `test_expect` ABI and is run only
+    /// by `roc test`, in a process linked with the platform's
+    /// isolated-effects host; nothing evaluates it at compile time or in the
+    /// compiler's own process.
+    test_expect_effectful,
 };
 
 /// Public `RootAbi` declaration.
@@ -1389,7 +1394,7 @@ pub const RootRequestTable = struct {
                 .kind = switch (root.kind) {
                     .constant, .hoisted_constant, .hoisted_validation, .numeral_conversion, .quote_conversion, .interpolation_conversion, .literal_argument => .compile_time_constant,
                     .callable_binding => .compile_time_callable,
-                    .expect => .test_expect,
+                    .expect => if (root.effectful_expect) .test_expect_effectful else .test_expect,
                     .repl_expr => .repl_expr,
                 },
                 .source = root.source,
@@ -1570,7 +1575,7 @@ fn collectCompileTimeRootRequests(
     defer entries.deinit(allocator);
 
     for (requests) |request| {
-        if (request.abi != .compile_time and !(include_expects and request.abi == .test_expect)) continue;
+        if (request.abi != .compile_time and !(include_expects and request.kind == .test_expect)) continue;
         const root_id = compileTimeRootIdForRequest(compile_time_roots, request);
         var scheduled = request;
         // A root whose type mentions a platform's abstract type is evaluated
@@ -2422,7 +2427,7 @@ fn compileTimeRootKindMatchesRequest(
     return switch (root_kind) {
         .constant, .hoisted_constant, .hoisted_validation => request_kind == .compile_time_constant,
         .callable_binding => request_kind == .compile_time_callable,
-        .expect => request_kind == .test_expect,
+        .expect => request_kind == .test_expect or request_kind == .test_expect_effectful,
         .repl_expr => request_kind == .repl_expr,
         .numeral_conversion, .quote_conversion, .interpolation_conversion, .literal_argument => request_kind == .compile_time_constant,
     };
@@ -26707,6 +26712,9 @@ pub const CompileTimeRoot = struct {
     /// reads other constants, each one the writer completes too, so the
     /// writer completes the ones its own module holds first.
     reads_constants: bool = false,
+    /// For an `expect` root: the statement is an `expect!`, whose body may
+    /// run effects.
+    effectful_expect: bool = false,
 
     /// The payload available to this strategy. A completed function in the
     /// other strategy's representation is still pending for this producer.
@@ -27510,6 +27518,7 @@ pub const CompileTimeRootTable = struct {
                 module_index,
                 statement_idx,
                 stmt.body,
+                stmt.kind,
             );
         }
 
@@ -27735,6 +27744,7 @@ pub const CompileTimeRootTable = struct {
         guarded: bool = false,
         literal_argument: ?LiteralArgumentRoot = null,
         completion: CompileTimeRootCompletion = .evaluate,
+        effectful_expect: bool = false,
     };
 
     /// Collect one top-level `expect` as a test root. Expects evaluated inside
@@ -27747,6 +27757,7 @@ pub const CompileTimeRootTable = struct {
         module_index: *const ModuleIndex,
         statement_idx: CIR.Statement.Idx,
         body_expr: CIR.Expr.Idx,
+        kind: CIR.ExpectKind,
     ) Allocator.Error!void {
         try appendCompileTimeRoot(roots, allocator, .{
             .module_idx = module.moduleIndex(),
@@ -27756,6 +27767,7 @@ pub const CompileTimeRootTable = struct {
             .expr = reachedRootExpr(module_index, body_expr),
             .checked_type = try checkedTypeIdForVar(allocator, module, checked_types, ModuleEnv.varFrom(body_expr)),
             .payload = .expect,
+            .effectful_expect = kind == .effectful,
         });
     }
 
@@ -27785,6 +27797,7 @@ pub const CompileTimeRootTable = struct {
             .guarded = entry.guarded,
             .literal_argument = entry.literal_argument,
             .completion = entry.completion,
+            .effectful_expect = entry.effectful_expect,
         }) catch |err| {
             if (entry.hoisted_body) |body| hoist_roots.deinitBody(allocator, body);
             return err;
@@ -36172,6 +36185,7 @@ pub const CheckedModuleArtifact = struct {
                 }
             }
             if (request.kind == .test_expect or
+                request.kind == .test_expect_effectful or
                 request.kind == .compile_time_constant or
                 request.kind == .compile_time_callable)
             {
@@ -38060,6 +38074,7 @@ fn scanLoweringVisibleNames(module_env: *const ModuleEnv, visitor: anytype) Allo
             .diag_redundant_exposed,
             .diag_if_expr_without_else,
             .diag_break_outside_loop,
+            .diag_effectful_expect_not_top_level,
             .diag_infinite_loop_never_exits,
             .diag_trailing_try_suffix,
             .diag_return_outside_fn,

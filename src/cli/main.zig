@@ -15825,7 +15825,7 @@ fn checkCliOutcomeOwnership(operation: CliOutcomeOwnershipTest) (Allocator.Error
     var roots: [2]check.CheckedArtifact.RootRequest = undefined;
     for (&roots, 0..) |*root, index| {
         const start: u32 = @intCast(index * 10);
-        const statement = try env.store.addStatement(.{ .s_expect = .{ .body = body } }, base.Region.from_raw_offsets(start, start + 9));
+        const statement = try env.store.addStatement(.{ .s_expect = .{ .body = body, .kind = .pure } }, base.Region.from_raw_offsets(start, start + 9));
         root.* = .{
             .order = @intCast(index),
             .module_idx = 0,
