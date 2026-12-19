@@ -4,28 +4,19 @@
 //! throughout the LSP codebase, particularly in syntax.zig and completion/builder.zig.
 //! It provides common functions for:
 //! - Extracting identifiers from patterns
-//! - Finding definitions by name
-//! - Getting type variables for patterns
 //! - Extracting statement parts
+//! - Finding a module by identity
 
 const std = @import("std");
 const can = @import("can");
 const base = @import("base");
+const compile = @import("compile");
 
 const CIR = can.CIR;
 const ModuleEnv = can.ModuleEnv;
 const NodeStore = can.NodeStore;
 const Ident = base.Ident;
-
-/// Information about a found definition.
-pub const DefinitionInfo = struct {
-    /// The pattern index where the definition is bound
-    pattern_idx: CIR.Pattern.Idx,
-    /// The expression index (if the definition has an expression)
-    expr_idx: ?CIR.Expr.Idx,
-    /// The identifier for the definition
-    ident_idx: Ident.Idx,
-};
+const BuildEnv = compile.BuildEnv;
 
 /// Parts extracted from a statement for common processing.
 /// Used to access pattern, expression(s), and annotation from any statement type.
@@ -77,70 +68,6 @@ pub fn getDeclarationPattern(statement: CIR.Statement) ?CIR.Pattern.Idx {
         .s_runtime_error,
         => null,
     };
-}
-
-// Definition Search Functions
-
-/// Find a definition by name, searching through all_defs and all_statements.
-/// Returns information about the first matching definition found.
-pub fn findDefinitionByName(module_env: *ModuleEnv, name: []const u8) ?DefinitionInfo {
-    return findDefinitionByModuleMember(module_env, module_env.module_name, name);
-}
-
-/// Find a definition by an explicit module/type name and member name.
-/// This is useful for qualified definitions such as `List.append` in Builtin.roc,
-/// whose containing module is `Builtin` rather than `List`.
-pub fn findDefinitionByModuleMember(module_env: *ModuleEnv, module_name: []const u8, name: []const u8) ?DefinitionInfo {
-    const matches_name = struct {
-        fn check(ident_name: []const u8, qualifier: []const u8, member: []const u8) bool {
-            if (std.mem.eql(u8, ident_name, member)) return true;
-            if (qualifier.len == 0) return false;
-
-            const qualified_len = qualifier.len + 1 + member.len;
-            return ident_name.len == qualified_len and
-                std.mem.startsWith(u8, ident_name, qualifier) and
-                ident_name[qualifier.len] == '.' and
-                std.mem.eql(u8, ident_name[qualifier.len + 1 ..], member);
-        }
-    }.check;
-
-    // Search through all_defs first
-    const defs_slice = module_env.store.sliceDefs(module_env.all_defs);
-    for (defs_slice) |def_idx| {
-        const def = module_env.store.getDef(def_idx);
-        if (extractIdentFromPattern(&module_env.store, def.pattern)) |ident_idx| {
-            const ident_name = module_env.getIdentText(ident_idx);
-            if (matches_name(ident_name, module_name, name)) {
-                return DefinitionInfo{
-                    .pattern_idx = def.pattern,
-                    .expr_idx = def.expr,
-                    .ident_idx = ident_idx,
-                };
-            }
-        }
-    }
-
-    // Search through all_statements
-    const statements_slice = module_env.store.sliceStatements(module_env.all_statements);
-    for (statements_slice) |stmt_idx| {
-        const stmt = module_env.store.getSourceStatement(stmt_idx);
-        const parts = getStatementParts(stmt);
-
-        if (parts.pattern) |pattern_idx| {
-            if (extractIdentFromPattern(&module_env.store, pattern_idx)) |ident_idx| {
-                const ident_name = module_env.getIdentText(ident_idx);
-                if (matches_name(ident_name, module_name, name)) {
-                    return DefinitionInfo{
-                        .pattern_idx = pattern_idx,
-                        .expr_idx = parts.expr,
-                        .ident_idx = ident_idx,
-                    };
-                }
-            }
-        }
-    }
-
-    return null;
 }
 
 // Module Lookup Functions
@@ -215,68 +142,6 @@ pub fn getStatementParts(stmt: CIR.Statement) StatementParts {
 
 // Binding Search Functions
 
-// Iterator Helpers
-
-/// Iterator over all definitions in a module (from both all_defs and all_statements).
-pub const DefinitionIterator = struct {
-    module_env: *ModuleEnv,
-    defs_slice: []const CIR.Def.Idx,
-    statements_slice: []const CIR.Statement.Idx,
-    defs_index: usize = 0,
-    statements_index: usize = 0,
-
-    pub fn init(module_env: *ModuleEnv) DefinitionIterator {
-        return .{
-            .module_env = module_env,
-            .defs_slice = module_env.store.sliceDefs(module_env.all_defs),
-            .statements_slice = module_env.store.sliceStatements(module_env.all_statements),
-        };
-    }
-
-    pub fn next(self: *DefinitionIterator) ?DefinitionInfo {
-        // First iterate through defs
-        while (self.defs_index < self.defs_slice.len) {
-            const def_idx = self.defs_slice[self.defs_index];
-            self.defs_index += 1;
-
-            const def = self.module_env.store.getDef(def_idx);
-            if (extractIdentFromPattern(&self.module_env.store, def.pattern)) |ident_idx| {
-                return DefinitionInfo{
-                    .pattern_idx = def.pattern,
-                    .expr_idx = def.expr,
-                    .ident_idx = ident_idx,
-                };
-            }
-        }
-
-        // Then iterate through statements
-        while (self.statements_index < self.statements_slice.len) {
-            const stmt_idx = self.statements_slice[self.statements_index];
-            self.statements_index += 1;
-
-            const stmt = self.module_env.store.getSourceStatement(stmt_idx);
-            const parts = getStatementParts(stmt);
-
-            if (parts.pattern) |pattern_idx| {
-                if (extractIdentFromPattern(&self.module_env.store, pattern_idx)) |ident_idx| {
-                    return DefinitionInfo{
-                        .pattern_idx = pattern_idx,
-                        .expr_idx = parts.expr,
-                        .ident_idx = ident_idx,
-                    };
-                }
-            }
-        }
-
-        return null;
-    }
-};
-
-/// Create an iterator over all definitions in a module.
-pub fn iterateDefinitions(module_env: *ModuleEnv) DefinitionIterator {
-    return DefinitionIterator.init(module_env);
-}
-
 // Tests
 
 test "getStatementParts returns correct parts for s_break" {
@@ -286,4 +151,36 @@ test "getStatementParts returns correct parts for s_break" {
     try std.testing.expect(parts.pattern == null);
     try std.testing.expect(parts.expr == null);
     try std.testing.expect(parts.expr2 == null);
+}
+
+/// The checked environment of the module `module_env` names by `identity`.
+pub fn moduleEnvForIdentity(env: *BuildEnv, module_env: *ModuleEnv, identity: base.ModuleIdentity.Idx) ?*ModuleEnv {
+    if (identity == module_env.selfModuleIdentity()) return module_env;
+    const target_hash = module_env.moduleIdentityHash(identity);
+    const builtin_env = env.builtin_modules.builtin_module.env;
+    if (builtin_env.contentIdentityHash()) |builtin_hash| {
+        if (std.mem.eql(u8, builtin_hash, target_hash)) return builtin_env;
+    }
+    const mod_state = findModuleByContentIdentity(env, target_hash) orelse return null;
+    return mod_state.moduleEnv();
+}
+
+/// The module of the build whose checked environment has the given content
+/// identity hash.
+pub fn findModuleByContentIdentity(env: *BuildEnv, target_hash: *const [32]u8) ?*compile.coordinator.ModuleState {
+    const coord = env.coordinator orelse return null;
+    var pkg_it = coord.packages.iterator();
+    while (pkg_it.next()) |entry| {
+        const pkg = entry.value_ptr.*;
+        for (pkg.modules.items) |*mod| {
+            if (mod.moduleEnv()) |mod_env| {
+                if (mod_env.contentIdentityHash()) |hash| {
+                    if (std.mem.eql(u8, hash, target_hash)) {
+                        return mod;
+                    }
+                }
+            }
+        }
+    }
+    return null;
 }

@@ -700,6 +700,18 @@ pub const RocStr = extern struct {
         return update_mode == .InPlace or self.isUnique();
     }
 
+    /// This string as the result of an op whose `RcEffect` claims
+    /// `result_unique` (`base/LowLevel.zig`), checked against the runtime
+    /// count in debug builds; see `RocList.uniqueResult`.
+    pub inline fn uniqueResult(self: RocStr, roc_ops: *RocOps) RocStr {
+        if (comptime builtin.mode == .debug) {
+            if (!self.isUnique()) {
+                utils.builtinInvariant(roc_ops, "an op whose row claims result_unique returned a string another reference still holds");
+            }
+        }
+        return self;
+    }
+
     /// Returns true when this string is a big string holding the only
     /// reference to its allocation, so allocation-resize/reuse paths are safe.
     /// The allocation can extend past the visible value: a string shortened
@@ -1476,7 +1488,7 @@ pub fn strConcat(
         // here would break the op's `result_unique` claim (`base/LowLevel.zig`)
         // and let ARC treat a shared allocation as freshly owned; a shared
         // first argument falls through to the copying path below.
-        return arg1;
+        return arg1.uniqueResult(roc_ops);
     } else {
         const combined_length = arg1.len() +| arg2.len();
 
@@ -1500,7 +1512,7 @@ pub fn strConcat(
         // `arg2` may be a seamless slice into the buffer `result` reuses.
         @memmove(dest, src);
 
-        return result;
+        return result.uniqueResult(roc_ops);
     }
 }
 
@@ -2334,7 +2346,7 @@ inline fn strWithAsciiCase(
     for (new_str_bytes) |*c| {
         c.* = convert(c.*);
     }
-    return new_str;
+    return new_str.uniqueResult(roc_ops);
 }
 
 /// Str.with_ascii_lowercased
@@ -2717,11 +2729,11 @@ pub fn reserve(
     // op's `result_unique` claim (`base/LowLevel.zig`) lets ARC treat it as
     // freshly owned, and static data records capacity it has no room for.
     if (string.getCapacity() >= desired_length and string.isExclusive(update_mode)) {
-        return string;
+        return string.uniqueResult(roc_ops);
     } else {
         var output = string.reallocate(desired_length, update_mode, roc_ops);
         output.setLen(old_length);
-        return output;
+        return output.uniqueResult(roc_ops);
     }
 }
 
@@ -2827,7 +2839,7 @@ pub fn strReleaseExcessCapacity(
         // SmallStr has no excess capacity.
         return string;
     } else if (string.canReuseAllocation(update_mode) and string.getCapacity() == old_length) {
-        return string;
+        return string.uniqueResult(roc_ops);
     } else if (old_length == 0) {
         string.decref(roc_ops);
         return RocStr.empty();
@@ -2839,7 +2851,7 @@ pub fn strReleaseExcessCapacity(
         @memcpy(dest_ptr[0..old_length], source_ptr[0..old_length]);
         string.decref(roc_ops);
 
-        return output;
+        return output.uniqueResult(roc_ops);
     }
 }
 
