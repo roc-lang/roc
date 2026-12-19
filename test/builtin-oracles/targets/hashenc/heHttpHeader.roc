@@ -301,14 +301,14 @@ check! = |what, text, verdict| {
 }
 
 limit : U64 -> { calls : U64, bytes : U64 }
-limit = |n| { calls: 4 * n + 16, bytes: 8 * n + 512 }
+limit = |n| { calls: 2 * n + 16, bytes: 6 * n + 512 }
 
 over : { calls : U64, bytes : U64 }, Star.Stats -> Bool
 over = |l, stats| stats.allocs + stats.reallocs > l.calls or stats.requested_bytes > l.bytes
 
 test! : Input => Fuzz.Outcome
 test! = |input| {
-	if input.lines.len() > 12 or input.lines.any(|l| l.value.len() > 16) {
+	if input.lines.len() > 12 or input.lines.any(|l| l.value.len() > 32) {
 		return Fuzz.reject
 	}
 	text = text_of(input)
@@ -325,6 +325,20 @@ test! = |input| {
 				crash "parsing changed its input"
 			}
 			check!("record", text, judge(expected, parsed.value))
+			slice_owner = "X-Pad: 1\r\n${text}tail"
+			slice_snap = slice_owner.to_utf8()
+			sliced_text = (slice_owner.drop_first_bytes(10) ?? crash "http slice front").drop_last_bytes(4) ?? crash "http slice back"
+			sliced_parsed : Try(Headers, _)
+			sliced_parsed = Encoding.HttpHeader.parse(sliced_text)
+			if sliced_parsed != parsed.value or slice_owner.to_utf8() != slice_snap {
+				crash "record slice parse disagreed or mutated owner"
+			}
+			spare_text = Str.with_capacity(n + 32).concat(text)
+			spare_parsed : Try(Headers, _)
+			spare_parsed = Encoding.HttpHeader.parse(spare_text)
+			if spare_parsed != parsed.value {
+				crash "record spare parse disagreed"
+			}
 			parser = Encoding.HttpHeader.parser_for()
 			again : Try(Headers, _)
 			again = parser(text)
@@ -487,15 +501,29 @@ property = Fuzz.target_with!({
 		example("form feed after a number value", [lnw(0, 4200 * 256, "", 0x11, 0x19), complete.get(1) ?? crash "line", complete.get(2) ?? crash "line"], 1, 0),
 		example("no-break space in a string output", [lnw(1, 0, "value", 0x0F, 0x3A)], 0, 1),
 		example("line separator in a number output", [lnw(8, 1 + 99 * 256, "", 0x95, 0x1C)], 1, 2),
+		example("23 and 24 byte values with colons", [ln(0, 4200 * 256, "", 0x11), ln(1, 0, "twenty-three-byte:value", 0x01), ln(2, 0, "twenty-four-byte:value!!", 0x01)], 1, 0),
 	],
-	test!,
+	test!: |input| {
+		utf8_nul = "content-length:7\r\nhost: café-🦆:8080 \r\nx-request-id:a\u(0000)b:c\r\n"
+		res_utf8 : Try(Headers, _)
+		res_utf8 = Encoding.HttpHeader.parse(utf8_nul)
+		if res_utf8 != Ok({ content_length: 7, host: "café-🦆:8080", x_request_id: "a\u(0000)b:c" }) {
+			crash "UTF-8/NUL/colon header parse failed: ${Str.inspect(res_utf8)}"
+		}
+		str_utf8 : Try(Str, _)
+		str_utf8 = Encoding.HttpHeader.parse("  café-🦆:8080\u(0000)tail  ")
+		if str_utf8 != Ok("café-🦆:8080\u(0000)tail") {
+			crash "UTF-8/NUL/colon Str header parse failed: ${Str.inspect(str_utf8)}"
+		}
+		test!(input)
+	},
 	show: Str.inspect,
 }).with_goals(["parse record", "parse string", "parse number", "record value", "caseless names", "text after the blank line", "bad header", "missing header", "several missing headers", "repeated header", "string output", "number output", "number output rejected", "non-OWS whitespace kept", "non-OWS whitespace in a bad header", "non-OWS whitespace in a string output", "non-OWS whitespace in a number output", "mutant:untrimmed value", "mutant:trim every whitespace", "mutant:case-sensitive names", "mutant:skip lines without a colon", "mutant:undashed missing name", "mutant:wrong number"])
 
 ## Parsing time grows linearly with the number of skipped header lines.
 skipped = Bench.workload({
 	name: "skipped header lines",
-	cases: [64, 256, 1024],
+	cases: [64, 128, 256, 512, 1024, 2048, 4096],
 	setup: |count| List.repeat("x-unknown: value", count).concat(["content-length: 1", "host: h", "x-request-id: i"]) |> Str.join_with("\r\n"),
 	run: |text| {
 		parsed : Try(Headers, _)

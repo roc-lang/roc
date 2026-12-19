@@ -105,7 +105,10 @@ test! = |input| {
 	tol = { rel, abs }
 
 	# Comparing scalar operands requires zero allocations and thus zero bytes.
-	result = Star.expect_allocs_at_most!(0, || F64.is_approx_eq(a, b, tol))
+	{ value: result, stats } = Star.measure!("is_approx_eq", || F64.is_approx_eq(a, b, tol))
+	if stats.allocs != 0 or stats.reallocs != 0 or stats.requested_bytes != 0 {
+		crash "unexpected allocation in F64.is_approx_eq"
+	}
 
 	expected = reference(a, b, rel, abs)
 	verdict = Approx.check(expected, result)

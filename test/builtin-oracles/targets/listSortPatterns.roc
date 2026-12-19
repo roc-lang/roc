@@ -105,6 +105,8 @@ property = Fuzz.target_with!({
 target = Star.suite([
 	property,
 	Bench.in_place({ name: "ascending runs", cases: SortProbe.sizes, setup: |n| build(sample(0, n)), update: sort, max_growth: Linear }),
+	Bench.in_place({ name: "descending", cases: SortProbe.sizes, setup: |n| build(sample(1, n)), update: sort, max_growth: Linear }),
+	Bench.in_place({ name: "all equal", cases: SortProbe.sizes, setup: |n| build(sample(2, n)), update: sort, max_growth: Linear }),
 	Bench.in_place({ name: "sawtooth", cases: SortProbe.sizes, setup: |n| build(sample(3, n)), update: sort, max_growth: NLogN }),
 	Bench.in_place({ name: "organ pipe", cases: SortProbe.sizes, setup: |n| build(sample(4, n)), update: sort, max_growth: NLogN }),
 ])

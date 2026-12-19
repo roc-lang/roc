@@ -301,6 +301,8 @@ property = Fuzz.target_with!({
 target = Star.suite([
 	property,
 	Bench.workload({ name: "iterate", cases: StrKit.sizes, setup: StrKit.sample, run: |s| checksum(iter_utf8(s)), max_growth: Linear }),
-	Bench.workload({ name: "to_utf8 inline then heap", cases: StrKit.sizes, setup: StrKit.sample, run: to_utf8, max_growth: Linear }),
+	Bench.workload({ name: "to_utf8 inline then heap", cases: [8.U64, 16, 23, 24, 64, 256, 1024, 4096, 16384], setup: StrKit.sample, run: to_utf8, max_growth: Linear }),
 	Bench.workload({ name: "count", cases: StrKit.sizes, setup: StrKit.sample, run: count, max_growth: Constant }),
+	Bench.workload({ name: "drop_first_bytes", cases: StrKit.sizes, setup: StrKit.sample, run: |s| drop_first(s, 10), max_growth: Constant }),
+	Bench.workload({ name: "drop_last_bytes", cases: StrKit.sizes, setup: StrKit.sample, run: |s| drop_last(s, 10), max_growth: Constant }),
 ])

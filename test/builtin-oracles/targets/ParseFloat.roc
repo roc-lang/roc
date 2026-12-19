@@ -111,7 +111,7 @@ ParseFloat :: {}.{
 						}
 						Star.mark!("mutant:ignore suffix")
 					}
-					Err(BadNumStr) if text.starts_with("1e+") => {
+					Err(BadNumStr) if text.starts_with("1e+") and text.count_utf8_bytes() > 3 and text.to_utf8().drop_first(3).all(|b| b >= '0' and b <= '9') => {
 						if FloatOracle.judge(fmt, snapshot, Ok(fmt.infinity)) != Overflow {
 							crash "finite syntax returning infinity went undetected"
 						}

@@ -64,6 +64,7 @@ filter! = |keys, rule, shape, make, pad, key, heap| {
 	storage = if (alias) ListHoProbe.borrowed else ListHoProbe.own
 	kept_items = ListHoProbe.fresh(kept, make)
 	dropped_items = ListHoProbe.fresh(dropped, make)
+	pad_heap = if (shape == Slice and !keys.is_empty()) heap(make(253, keys.len() + 1)) + heap(make(255, keys.len() + 2)) else 0
 	stats = ListHoProbe.run!({
 		label: "keep_if",
 		keys,
@@ -74,7 +75,7 @@ filter! = |keys, rule, shape, make, pad, key, heap| {
 		op: |xs| xs.keep_if(|x| pass(key(x))),
 		expected: kept_items,
 		storage,
-		owned: if (retained) 0 else ListHoProbe.heap_sum(kept_items, heap),
+		owned: if (retained) 0 else ListHoProbe.heap_sum(kept_items, heap) + (if (all_kept) pad_heap else 0),
 		limit: filter_limit(shape, all_kept),
 	})
 	if ListHoProbe.owned(shape) and !all_kept and !none_kept and stats.allocs == 0 {
@@ -93,7 +94,7 @@ filter! = |keys, rule, shape, make, pad, key, heap| {
 		op: |xs| xs.drop_if(|x| pass(key(x))),
 		expected: dropped_items,
 		storage: if (retained and none_kept) ListHoProbe.borrowed else ListHoProbe.own,
-		owned: if (retained) 0 else ListHoProbe.heap_sum(dropped_items, heap),
+		owned: if (retained) 0 else ListHoProbe.heap_sum(dropped_items, heap) + (if (none_kept) pad_heap else 0),
 		limit: filter_limit(shape, none_kept),
 	})
 	_ = ListHoProbe.run!({
@@ -238,16 +239,17 @@ witnesses! = |{ keys, rule }| {
 		# The first rejected item of an owned input, released only after the
 		# call, is one allocation too many right after it.
 		texts = ListHoProbe.fresh(keys, ListHoProbe.text)
-		heavy = ListHoProbe.heap_sum(ListHoProbe.fresh(dropped, ListHoProbe.text), ListHoProbe.heap_text)
-		base = Star.live_alloc_count!()
-		strings = ListHoProbe.fresh(keys, ListHoProbe.text)
-		filtered = Star.measure!("retained control", || strings.keep_if(|s| pass(s.count_utf8_bytes())))
-		now = Star.live_alloc_count!()
-		expected = ListHoProbe.own(filtered.value) + ListHoProbe.heap_sum(filtered.value, ListHoProbe.heap_text)
-		if heavy > 0 and ListHoProbe.balance(base + expected, now) != Leaked or strings != texts {
-			crash "rejected items kept alive past the call went undetected"
-		}
+		dropped_texts = select(keys, ListHoProbe.text, ListHoProbe.key_text, |k| !pass(k))
+		heavy = ListHoProbe.heap_sum(ListHoProbe.fresh(dropped_texts, ListHoProbe.text), ListHoProbe.heap_text)
 		if heavy > 0 {
+			base = Star.live_alloc_count!()
+			strings = ListHoProbe.fresh(keys, ListHoProbe.text)
+			filtered = Star.measure!("retained control", || strings.keep_if(|s| pass(ListHoProbe.key_text(s))))
+			now = Star.live_alloc_count!()
+			expected = ListHoProbe.own(filtered.value) + ListHoProbe.heap_sum(filtered.value, ListHoProbe.heap_text)
+			if ListHoProbe.balance(base + expected, now) != Leaked or strings != texts {
+				crash "rejected items kept alive past the call went undetected"
+			}
 			Star.mark!("mutant:retained rejects")
 		}
 	}
@@ -270,6 +272,35 @@ witnesses! = |{ keys, rule }| {
 	}
 }
 
+zst! : List(U8), U8, ListHoProbe.Shape => {}
+zst! = |keys, rule, shape| {
+	pred = rule % 2 == 0
+	n = keys.len()
+	base = Star.live_alloc_count!()
+	storage = ListHoProbe.owner(keys, ListHoProbe.zst, {}, shape)
+	keep = ListHoProbe.alias(storage, shape)
+	input = ListHoProbe.view(storage, shape)
+	res = Star.measure!(
+		"zst keep",
+		|| (
+			input.keep_if(|{}| pred),
+			input.drop_if(|{}| pred),
+			input.count_if(|{}| pred),
+		),
+	)
+	now = Star.live_alloc_count!()
+	(kept, dropped, counted) = res.value
+	expected_kept = if (pred) List.repeat({}, n) else []
+	expected_dropped = if (pred) [] else List.repeat({}, n)
+	if kept != expected_kept or dropped != expected_dropped or counted != expected_kept.len() or keep != ListHoProbe.snapshot(keys, ListHoProbe.zst, {}, shape) {
+		crash "ZST list keep/drop/count wrong result"
+	}
+	if res.stats.allocs + res.stats.reallocs + res.stats.requested_bytes != 0 {
+		crash "ZST list keep/drop/count allocated: ${Str.inspect(res.stats)}"
+	}
+	ListHoProbe.live!(base, now, 0, || "ZST list keep")
+}
+
 test! : Input => Fuzz.Outcome
 test! = |input| {
 	{ keys, rule } = input
@@ -284,6 +315,8 @@ test! = |input| {
 		ListHoProbe.settled!(base, || "filters on a ${ListHoProbe.name(shape)} list")
 		tries!(keys, rule, shape)
 		ListHoProbe.settled!(base, || "keep_oks and keep_errs on a ${ListHoProbe.name(shape)} list")
+		zst!(keys, rule, shape)
+		ListHoProbe.settled!(base, || "ZST filters on a ${ListHoProbe.name(shape)} list")
 	}
 	mode = rule % 8
 	if keys.is_empty() {
@@ -335,8 +368,8 @@ numbers = |n| List.repeat(3.U64, n).map_with_index(|x, i| x + i)
 
 target = Star.suite([
 	property,
-	Bench.workload({ name: "keep_if unique half", cases: ListHoProbe.sizes, setup: numbers, run: |xs| xs.keep_if(|x| x % 2 == 0), max_growth: Linear }),
-	Bench.workload({ name: "drop_if", cases: ListHoProbe.sizes, setup: numbers, run: |xs| xs.drop_if(|x| x % 3 == 0), max_growth: Linear }),
-	Bench.workload({ name: "keep_oks", cases: ListHoProbe.sizes, setup: numbers, run: |xs| xs.keep_oks(|x| if (x % 2 == 0) Ok(x) else Err(x)), max_growth: Linear }),
+	Bench.in_place({ name: "keep_if unique half", cases: ListHoProbe.sizes, setup: numbers, update: |xs| xs.keep_if(|x| x % 2 == 0), max_growth: Linear }),
+	Bench.in_place({ name: "drop_if", cases: ListHoProbe.sizes, setup: numbers, update: |xs| xs.drop_if(|x| x % 3 == 0), max_growth: Linear }),
+	Bench.in_place({ name: "keep_oks", cases: ListHoProbe.sizes, setup: numbers, update: |xs| xs.keep_oks(|x| if (x % 2 == 0) Ok(x) else Err(x)), max_growth: Linear }),
 	Bench.workload({ name: "count_if", cases: ListHoProbe.sizes, setup: numbers, run: |xs| xs.count_if(|x| x % 2 == 0), max_growth: Linear }),
 ])

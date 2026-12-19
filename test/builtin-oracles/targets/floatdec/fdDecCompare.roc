@@ -190,10 +190,10 @@ witness! = |x, y, o, hashes| {
 		Star.mark!("one atto")
 		mutant!("mutant:positive-misses-an-atto", x, y, { ..o, is_positive: Bool.False }, hashes, WrongPositive)
 	}
-	mutant!("mutant:allocates", x, y, o, hashes, Correct)
 	if judge(x, y, o, hashes, 1) != Allocated {
 		crash "a heap allocation went undetected"
 	}
+	Star.mark!("mutant:allocates")
 }
 
 ## Predicates, comparisons, ordering and min/max must agree with the word

@@ -302,10 +302,10 @@ FloatOrder :: {}.{
 			mutant!("mutant:subnormal-flushed", fmt, a, b, { ..o, is_zero: Bool.True }, hashes, WrongZero)
 			mutant!("mutant:hash-flushes-subnormal", fmt, a, b, o, Equal, WrongHash)
 		}
-		mutant!("mutant:allocates", fmt, a, b, o, hashes, Correct)
 		if judge(fmt, a, b, o, hashes, 1) != Allocated {
 			crash "a heap allocation went undetected"
 		}
+		Star.mark!("mutant:allocates")
 	}
 
 	## Does `bits` round a constant correctly? `digits` holds the constant's

@@ -1,5 +1,6 @@
 app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
 
+import pf.Bench
 import pf.Fuzz
 import pf.Star
 import TryProbe exposing [Shape]
@@ -151,6 +152,29 @@ check_empty! = |_c|
 			u = Star.measure!("unbox {}", || Box.unbox(boxed))
 			after_unbox = Star.live_alloc_count!()
 			TryProbe.expect!("unbox {}", u.value == {}, { before: before_unbox, after: after_unbox, stats: u.stats }, 0, blocks)
+			# Shared Box({}) keeps the alias valid and leaves its block (if any) alive.
+			shared_b = TryProbe.fence!(Box.box({}))
+			alias = shared_b
+			u_shared = Star.measure!("unbox shared {}", || Box.unbox(shared_b))
+			if u_shared.value != {} or Box.unbox(alias) != {} or u_shared.stats.allocs + u_shared.stats.reallocs != 0 {
+				crash "shared Box({}) unbox failed"
+			}
+		},
+	)
+
+## Recursive Box ADT: build and walk without leaks or double-frees.
+check_chain! : Case => {}
+check_chain! = |c|
+	TryProbe.balanced!(
+		"recursive box",
+		|| {
+			depth = c.spec.len()
+			chain = build_chain(depth)
+			expected_sum = depth * (depth.minus_saturated(1)) // 2
+			sum = walk_chain(chain)
+			if sum != expected_sum {
+				crash "recursive Box chain sum: expected ${expected_sum.to_str()}, got ${sum.to_str()}"
+			}
 		},
 	)
 
@@ -172,6 +196,7 @@ test! = |c| {
 	run!(c, card)
 	check_scalar!(c)
 	check_empty!(c)
+	check_chain!(c)
 	# The case stays owned here until every check is done, so no check's
 	# baseline sees its blocks released by an early last use.
 	kept = TryProbe.fence!(c)
@@ -197,7 +222,7 @@ cases = [
 	("single heap word shared", { spec: [63], shared: Bool.True, scalar: 42 }),
 ]
 
-target = Fuzz.target_with!({
+property = Fuzz.target_with!({
 	name: "elemsBox",
 	examples: cases.map(|(name, value)| Fuzz.example({ name, revision: "1", make: || value })),
 	generator: case_gen,
@@ -224,4 +249,51 @@ target = Fuzz.target_with!({
 	"mutant:alias write",
 	"mutant:stale payload",
 	"mutant:off-by-one payload",
+])
+
+Chain := [Nil, Cons(U64, Box(Chain))]
+
+build_chain : U64 -> Chain
+build_chain = |n| {
+	var $cur = Chain.Nil
+	var $i = 0.U64
+	while $i < n {
+		$cur = Chain.Cons($i, Box.box($cur))
+		$i = $i + 1
+	}
+	$cur
+}
+
+walk_chain : Chain -> U64
+walk_chain = |chain| {
+	var $cur = chain
+	var $sum = 0.U64
+	while Bool.True {
+		match $cur {
+			Nil => break
+			Cons(v, rest) => {
+				$sum = $sum.plus_wrap(v)
+				$cur = Box.unbox(rest)
+			}
+		}
+	}
+	$sum
+}
+
+target = Star.suite([
+	property,
+	Bench.workload({
+		name: "build Box chain",
+		cases: [256.U64, 512, 1024, 2048, 4096, 8192],
+		setup: |n| n,
+		run: build_chain,
+		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "walk Box chain",
+		cases: [256.U64, 512, 1024, 2048, 4096, 8192],
+		setup: build_chain,
+		run: walk_chain,
+		max_growth: Linear,
+	}),
 ])

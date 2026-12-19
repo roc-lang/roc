@@ -162,11 +162,11 @@ bench_fill = |dict, n| {
 
 target = Star.suite([
 	property,
-	Bench.workload({
+	Bench.in_place({
 		name: "fill pre-sized table",
 		cases: DictProbe.sizes,
-		setup: |n| (Dict.with_capacity(n), n),
-		run: |(d, n)| bench_fill(d, n),
+		setup: |n| { dict: Dict.with_capacity(n), n },
+		update: |{ dict, n }| { dict: bench_fill(dict, n), n },
 		max_growth: Linear,
 	}),
 ])

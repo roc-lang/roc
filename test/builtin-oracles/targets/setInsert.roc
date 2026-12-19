@@ -289,10 +289,10 @@ property = Fuzz.target_with!({
 target = Star.suite([
 	property,
 	Bench.workload({
-		name: "insert repeated bytes",
+		name: "insert distinct keys",
 		cases: [256.U64, 512, 1024, 2048, 4096, 8192, 16384],
-		setup: |n| List.from_iter((0.U64).until(n).iter().map(U64.to_u8_wrap)),
-		run: build,
+		setup: |n| List.from_iter((0.U64).until(n).iter()),
+		run: |xs| xs.fold(Set.empty(), Set.insert),
 		max_growth: Linear,
 	}),
 ])

@@ -41,6 +41,35 @@ TextProbe :: {}.{
 		{ owner, slice }
 	}
 
+	Shape : [Fresh, Spare, Slice, Shared, SharedSlice]
+
+	shapes : List(Shape)
+	shapes = [Fresh, Spare, Slice, Shared, SharedSlice]
+
+	fresh : Str -> Str
+	fresh = |value| {
+		raw = bytes(value)
+		utf8(List.with_capacity(raw.len()).concat(raw)).release_excess_capacity()
+	}
+
+	shape : Str, Shape -> { value : Str, holder : Str, holder_bytes : List(U8) }
+	shape = |str_val, kind| {
+		raw = bytes(str_val)
+		match kind {
+			Fresh => { value: fresh(str_val), holder: "", holder_bytes: [] }
+			Spare => { value: Str.with_capacity(raw.len() + 32).concat(fresh(str_val)), holder: "", holder_bytes: [] }
+			Slice => { value: window(fresh(str_val)).slice, holder: "", holder_bytes: [] }
+			Shared => {
+				v = fresh(str_val)
+				{ value: v, holder: v, holder_bytes: raw }
+			}
+			SharedSlice => {
+				{ owner, slice } = window(fresh(str_val))
+				{ value: slice, holder: owner, holder_bytes: bytes(owner) }
+			}
+		}
+	}
+
 	matches : List(U8), List(U8), U64 -> Bool
 	matches = |haystack, needle, at| {
 		if at + needle.len() > haystack.len() {

@@ -301,6 +301,53 @@ witnesses! = |{ keys, rule }| {
 	}
 }
 
+zst! : List(U8), U8, ListHoProbe.Shape => {}
+zst! = |keys, rule, shape| {
+	n = keys.len()
+	break_early = rule % 2 == 0 and n > 0
+	base = Star.live_alloc_count!()
+	storage = ListHoProbe.owner(keys, ListHoProbe.zst, {}, shape)
+	keep = ListHoProbe.alias(storage, shape)
+	input = ListHoProbe.view(storage, shape)
+	res = Star.measure!(
+		"zst fold",
+		|| {
+			f = input.fold(0.U64, |acc, {}| acc + 1)
+			fr = input.fold_rev(0.U64, |{}, acc| acc + 1)
+			fu = input.fold_until(0.U64, |acc, {}| if (break_early) Break(acc + 10) else Continue(acc + 1))
+			fi = input.fold_with_index(0.U64, |acc, {}, i| acc + i + 1)
+			fiu = input.fold_with_index_until(0.U64, |acc, {}, i| if (break_early) Break(acc + i + 10) else Continue(acc + i + 1))
+			(f, fr, fu, fi, fiu)
+		},
+	)
+	now = Star.live_alloc_count!()
+	(f, fr, fu, fi, fiu) = res.value
+	expected_sum = n * (n + 1) // 2
+	expected_u = if (break_early) 10 else n
+	expected_iu = if (break_early) 10 else expected_sum
+	if f != n or fr != n or fu != expected_u or fi != expected_sum or fiu != expected_iu or keep != ListHoProbe.snapshot(keys, ListHoProbe.zst, {}, shape) {
+		crash "ZST list fold wrong result"
+	}
+	if res.stats.allocs + res.stats.reallocs + res.stats.requested_bytes != 0 {
+		crash "ZST list fold allocated: ${Str.inspect(res.stats)}"
+	}
+	ListHoProbe.live!(base, now, 0, || "ZST list fold")
+	call = "zst for_each"
+	fe_rules = if (n == 0) [Forbidden(call)] else [Count(call, n)]
+	fe_res = Star.measure!(
+		"zst for_each",
+		|| {
+			Star.trace_rules!(fe_rules)
+			input.for_each!(|{}| Star.mark!(call))
+		},
+	)
+	now_fe = Star.live_alloc_count!()
+	if fe_rules.is_empty() or fe_res.stats.allocs + fe_res.stats.reallocs + fe_res.stats.requested_bytes != 0 {
+		crash "ZST list for_each allocated: ${Str.inspect(fe_res.stats)}"
+	}
+	ListHoProbe.live!(base, now_fe, 0, || "ZST list for_each")
+}
+
 test! : Input => Fuzz.Outcome
 test! = |input| {
 	{ keys, rule } = input
@@ -319,6 +366,7 @@ test! = |input| {
 		ListHoProbe.settled!(base, || "folds on a ${ListHoProbe.name(shape)} list")
 		picks!(input, shape, ListHoProbe.text, "", ListHoProbe.key_text, ListHoProbe.heap_text, || Str.repeat("i", initial_len), 1, "Str")
 		picks!(input, shape, ListHoProbe.texts, [], ListHoProbe.key_texts, ListHoProbe.heap_texts, || [Str.repeat("i", initial_len), "j"], 2, "List(Str)")
+		zst!(keys, rule, shape)
 		ListHoProbe.settled!(base, || "refcounted folds on a ${ListHoProbe.name(shape)} list")
 	}
 	poisoned!(input)
@@ -385,4 +433,5 @@ target = Star.suite([
 	Bench.workload({ name: "fold", cases: ListHoProbe.sizes, setup: sample, run: |xs| xs.fold(0, |s, x| mix(s, x)), max_growth: Linear }),
 	Bench.workload({ name: "fold_rev", cases: ListHoProbe.sizes, setup: sample, run: |xs| xs.fold_rev(0, |x, s| mix(s, x)), max_growth: Linear }),
 	Bench.workload({ name: "fold_with_index_until", cases: ListHoProbe.sizes, setup: sample, run: |xs| xs.fold_with_index_until(0, |s, x, i| Continue(mix(s, x + i))), max_growth: Linear }),
+	Bench.workload({ name: "fold_until break at 0", cases: ListHoProbe.sizes, setup: sample, run: |xs| xs.fold_until(0, |s, _| Break(s)), max_growth: Constant }),
 ])

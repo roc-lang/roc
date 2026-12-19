@@ -1,5 +1,6 @@
 """Negative controls for the PR smoke gate and the coverage listing check."""
 
+import argparse
 import stat
 import sys
 import tempfile
@@ -25,7 +26,8 @@ class GateTests(unittest.TestCase):
             "outcome": "passed",
             "examples": [{
                 "name": "boundary", "outcome": "passed", "metric_valid": True,
-                "trace_rules_passed": True, "observations": [{"complete": True}],
+                "trace_rules_passed": True,
+                "observations": [{"name": "op", "complete": True}],
             }],
             "goals": {
                 "status": "reached", "required": True, "declared": 2,
@@ -73,6 +75,51 @@ class GateTests(unittest.TestCase):
                        {"inventory": goals["inventory"][:1], "declared": 1}]:
             with patch.dict(goals, change), self.assertRaises(ValueError):
                 runner.validate(self.report, "control", "check")
+
+    def test_requires_user_measure_except_allowlist(self):
+        with patch.dict(self.report["examples"][0], {"observations": [{"name": "$property", "complete": True}]}):
+            with self.assertRaisesRegex(ValueError, "Star.measure!"):
+                runner.validate(self.report, "control", "check")
+            with patch.dict(self.report, {"target": "convNumeral"}):
+                runner.validate(self.report, "convNumeral", "check")
+
+    def test_explore_validation(self):
+        explore_report = {
+            "format": "roc-star-quality/2", "target": "control", "command": "explore",
+            "outcome": "passed",
+            "examples": [],
+            "exploration": {"status": "passed"},
+            "goals": self.report["goals"],
+        }
+        runner.validate(explore_report, "control", "explore")
+        with patch.dict(explore_report, {"exploration": {"status": "finding"}}):
+            with self.assertRaises(ValueError):
+                runner.validate(explore_report, "control", "explore")
+
+    def test_bench_detection_via_imports(self):
+        (self.root / "targets/Helper.roc").write_text("Helper :: {}.\nbench = Bench.workload({})\n")
+        (self.root / "targets/with_bench.roc").write_text("app [target] {}\nimport Helper\n")
+        (self.root / "targets/no_bench.roc").write_text("app [target] {}\n")
+        targets = {
+            "with_bench": (self.root / "targets/with_bench.roc", b"\x00"),
+            "no_bench": (self.root / "targets/no_bench.roc", b"\x00"),
+        }
+        self.assertEqual(runner.bench_targets(self.root, targets), ["with_bench"])
+
+    def test_repro_command_is_mode_aware(self):
+        crash = self.root / "explore" / "failures" / "crash-1"
+        crash.parent.mkdir(parents=True)
+        crash.write_bytes(b"123")
+        args = argparse.Namespace(
+            opt="dev", specialize="no", fuzz=True, bench=False, replay=None,
+            time=12, fail_on=None, scale=None, sizes=None,
+        )
+        repro = runner.repro_command(Path("roc"), "control", args, self.root)
+        self.assertIn("--opt dev", repro)
+        self.assertIn("--specialize no", repro)
+        self.assertIn("--fuzz --time 12 control", repro)
+        self.assertIn("--replay", repro)
+        self.assertIn("crash-1", repro)
 
 
 class CoverageTests(unittest.TestCase):

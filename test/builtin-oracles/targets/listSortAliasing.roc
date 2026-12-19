@@ -18,6 +18,14 @@ test! = |input| {
 	if n > 300 {
 		return Fuzz.reject
 	}
+	Star.expect_no_leaks!(|| run_test!(input))
+	Fuzz.keep
+}
+
+run_test! : Input => {}
+run_test! = |input| {
+	base = input.values
+	n = base.len()
 	SortProbe.boundary!(n)
 	snapshot = base.map(|value| value)
 	expected = SortNumbers.reference(snapshot, False)
@@ -68,7 +76,23 @@ test! = |input| {
 	if n >= 32 {
 		Star.mark!("spare capacity")
 	}
-	Fuzz.keep
+
+	# Refcounted List(Str) aliasing (shared, slice, spare).
+	str_base = snapshot.map(|x| "sort-str-${(x % 97).to_str()}-padded-past-small")
+	str_snap = str_base.map(|s| s)
+	str_shared = str_base.sort_with(|a, b| a.count_utf8_bytes().order_relative_to(b.count_utf8_bytes()))
+	if str_base != str_snap or str_shared.len() != n {
+		crash "refcounted shared sort mutated alias"
+	}
+	str_slice = str_base.sublist({ start, len: width }).sort_with(|a, b| a.count_utf8_bytes().order_relative_to(b.count_utf8_bytes()))
+	if str_base != str_snap or str_slice.len() != $window.len() {
+		crash "refcounted slice sort mutated backing list"
+	}
+	str_spare = str_base.map(|s| s).reserve(64).sort_with(|a, b| a.count_utf8_bytes().order_relative_to(b.count_utf8_bytes()))
+	if str_spare != str_shared {
+		crash "refcounted spare sort disagreed with shared sort"
+	}
+	Star.mark!("refcounted aliasing")
 }
 
 property = Fuzz.target_with!({
@@ -81,7 +105,7 @@ property = Fuzz.target_with!({
 	),
 	test!,
 	show: Str.inspect,
-}).with_goals(SortNumbers.goals.concat(["shared", "interior slice", "clamped slice", "spare capacity", "mutant:sorted alias"]))
+}).with_goals(SortNumbers.goals.concat(["shared", "interior slice", "clamped slice", "spare capacity", "refcounted aliasing", "mutant:sorted alias"]))
 
 target = Star.suite([
 	property,

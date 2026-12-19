@@ -16,6 +16,8 @@ import tempfile
 
 ROOT = Path("test/builtin-oracles")
 CACHE = Path(".zig-cache/builtin-oracles")
+UNMEASURED_TARGETS = frozenset({"convNumeral"})
+LOCAL_IMPORT = re.compile(r"^\s*import\s+([A-Za-z0-9_.]+)", re.MULTILINE)
 PACKAGES = (
     ("roc-star", "0.10.0", "HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp",
      "bf21eefded900c498ec7f57747d5677945eb7962887f0917b776ed1a697fbb28"),
@@ -136,19 +138,48 @@ def check_coverage(roc):
     print(f"coverage lists all {len(public)} public builtin functions")
 
 
+def _has_bench_workload(path, seen):
+    if path in seen or not path.exists():
+        return False
+    seen.add(path)
+    text = path.read_text()
+    if "Bench." in text:
+        return True
+    for match in LOCAL_IMPORT.finditer(text):
+        module = match.group(1)
+        if module.startswith(("pf.", "sat.")):
+            continue
+        parts = module.split(".")
+        candidate = path.parent.joinpath(*parts[:-1], f"{parts[-1]}.roc")
+        if _has_bench_workload(candidate, seen):
+            return True
+    return False
+
+
+def bench_targets(root, targets):
+    return [name for name, (source, _) in targets.items() if _has_bench_workload(source, set())]
+
+
 def validate(report, name, command):
     if (report["format"] != "roc-star-quality/2" or report["target"] != name
             or report["command"] != command or report["outcome"] != "passed"):
         raise ValueError(f"{name}: unexpected {command} report")
-    examples = report["examples"]
-    if not examples or (command == "replay" and len(examples) != 1):
-        raise ValueError(f"{name}: invalid {command} example count")
-    for case in examples:
-        if (case["outcome"] != "passed" or case["metric_valid"] is not True
-                or case["trace_rules_passed"] is not True or not case["observations"]
-                or not all(obs["complete"] for obs in case["observations"])):
-            raise ValueError(f"{name}: failed or unmeasured example {case['name']}")
-    if command == "check":
+    if command == "explore":
+        if report.get("exploration", {}).get("status") != "passed":
+            raise ValueError(f"{name}: exploration did not pass")
+    else:
+        examples = report["examples"]
+        if not examples or (command == "replay" and len(examples) != 1):
+            raise ValueError(f"{name}: invalid {command} example count")
+        for case in examples:
+            observations = case["observations"]
+            if (case["outcome"] != "passed" or case["metric_valid"] is not True
+                    or case["trace_rules_passed"] is not True or not observations
+                    or not all(obs["complete"] for obs in observations)):
+                raise ValueError(f"{name}: failed or unmeasured example {case['name']}")
+            if name not in UNMEASURED_TARGETS and not any(obs.get("name") != "$property" for obs in observations):
+                raise ValueError(f"{name}: example {case['name']} has no Star.measure! observation")
+    if command in ("check", "explore"):
         goals = report["goals"]
         labels = {goal["name"] for goal in goals["inventory"] if goal["reached"]}
         mutants = {label for label in labels if label.startswith("mutant:")}
@@ -157,18 +188,105 @@ def validate(report, name, command):
             raise ValueError(f"{name}: missing coverage or mutation evidence: {goals}")
 
 
+def build_command(roc, flags, source, binary, args):
+    build = [str(roc), "build", f"--opt={args.opt}"]
+    if args.specialize is not None:
+        build.append(f"--specialize={args.specialize}")
+    if args.bench:
+        build.append("--debug")
+    if args.fuzz:
+        build.append("--fuzz")
+    build.extend([*flags, str(source), f"--output={binary}"])
+    return build
+
+
+def repro_command(roc, name, args, directory):
+    cmd = ["python3", "ci/builtin_oracles.py", "--roc", str(roc)]
+    if args.opt != "speed":
+        cmd.extend(["--opt", args.opt])
+    if args.specialize is not None:
+        cmd.extend(["--specialize", args.specialize])
+    if args.fuzz:
+        cmd.append("--fuzz")
+        if args.time is not None:
+            cmd.extend(["--time", str(args.time)])
+    elif args.bench:
+        cmd.append("--bench")
+        if args.fail_on:
+            cmd.extend(["--fail-on", args.fail_on])
+        if args.scale:
+            cmd.extend(["--scale", args.scale])
+        if args.sizes:
+            cmd.extend(["--sizes", args.sizes])
+        if args.time is not None:
+            cmd.extend(["--time", str(args.time)])
+    elif args.replay:
+        cmd.extend(["--replay", str(args.replay)])
+    else:
+        cmd.append("--smoke")
+    cmd.append(name)
+    lines = [f"Reproduce: {shlex.join(cmd)}"]
+    if args.fuzz:
+        failures = sorted((directory / "explore" / "failures").glob("*"))
+        for failure in failures:
+            if failure.is_file():
+                replay_cmd = ["python3", "ci/builtin_oracles.py", "--roc", str(roc)]
+                if args.opt != "speed":
+                    replay_cmd.extend(["--opt", args.opt])
+                if args.specialize is not None:
+                    replay_cmd.extend(["--specialize", args.specialize])
+                replay_cmd.extend(["--replay", str(failure), name])
+                lines.append(f"Replay artifact: {shlex.join(replay_cmd)}")
+    return "\n".join(lines)
+
+
 def run_target(roc, flags, name, source, seed, directory, args):
     directory.mkdir()
     binary = directory / name
-    build = [str(roc), "build", "--opt=speed", *flags, str(source), f"--output={binary}"]
-    if args.bench:
-        build.append("--debug")
+    build = build_command(roc, flags, source, binary, args)
     (directory / "build.txt").write_text(shlex.join(build) + "\n")
     with (directory / "build.log").open("w") as log:
         subprocess.run(build, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=240)
     if args.bench:
-        subprocess.run([f"./{name}", "bench"], cwd=directory, check=True, timeout=1800)
-        return
+        listed = subprocess.run([f"./{name}", "--list-targets"], cwd=directory, check=True,
+                                capture_output=True, text=True, timeout=30)
+        if not any("\tbench " in line for line in listed.stdout.splitlines()):
+            return "skipped (no Bench workloads)"
+        bench_out = (args.output / name) if args.output else (directory / "bench")
+        bench_out.mkdir(parents=True, exist_ok=True)
+        cmd = [f"./{name}", "bench", f"--output={bench_out.resolve()}", "--agent"]
+        if args.fail_on:
+            cmd.append(f"--fail-on={args.fail_on}")
+        if args.scale:
+            cmd.append(f"--scale={args.scale}")
+        if args.sizes:
+            cmd.append(f"--sizes={args.sizes}")
+        if args.time is not None:
+            cmd.append(f"--time={args.time}")
+        log_dir = directory / "bench"
+        log_dir.mkdir(exist_ok=True)
+        with (log_dir / "run.log").open("w") as log:
+            subprocess.run(cmd, cwd=directory, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=1800)
+        return "passed"
+    if args.fuzz:
+        corpus = directory / "corpus"
+        corpus.mkdir()
+        (corpus / "seed.bin").write_bytes(seed)
+        seconds = args.time if args.time is not None else 60
+        cmd = [
+            f"./{name}",
+            f"--target={name}",
+            "explore",
+            "corpus",
+            f"--time={seconds}",
+            "--timeout=10",
+            "--memory-limit=2048",
+            "--report-dir=explore",
+            "--agent",
+        ]
+        subprocess.run(cmd, cwd=directory, check=True, timeout=max(seconds + 120, 300))
+        validate(json.loads((directory / "explore" / "report.json").read_text()), name, "explore")
+        return "passed"
     (directory / "seed.bin").write_bytes(seed)
     commands = [["check"], ["replay", "seed.bin"]]
     if args.replay:
@@ -178,6 +296,7 @@ def run_target(roc, flags, name, source, seed, directory, args):
         subprocess.run([f"./{name}", f"--target={name}", *command, f"--report-dir={mode}"],
                        cwd=directory, check=True, timeout=180)
         validate(json.loads((directory / mode / "report.json").read_text()), name, mode)
+    return "passed"
 
 
 def main():
@@ -187,8 +306,20 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--smoke", action="store_true", help="check all examples, goals and original seeds")
     mode.add_argument("--replay", type=Path, help="replay a saved input against one target")
-    mode.add_argument("--bench", action="store_true", help="run a target's growth workloads locally")
+    mode.add_argument("--bench", action="store_true", help="run Bench workloads locally (defaults to all Bench targets)")
+    mode.add_argument("--fuzz", action="store_true", help="run coverage-guided fuzz exploration against targets")
     mode.add_argument("--coverage", action="store_true", help="check coverage/*.txt lists every public builtin")
+    parser.add_argument("--opt", choices=("speed", "size", "dev"), default="speed",
+                        help="compiler optimization mode (default: speed)")
+    parser.add_argument("--specialize", choices=("yes", "no"), default=None,
+                        help="compiler specialization mode (yes or no)")
+    parser.add_argument("--time", type=int, default=None,
+                        help="campaign seconds for --fuzz (default: 60) or per-case seconds for --bench")
+    parser.add_argument("--fail-on", default=None, help="bench growth failure policy (max-growth, super-linear, none)")
+    parser.add_argument("--scale", default=None, help="bench size multiplier passed to roc-star bench")
+    parser.add_argument("--sizes", default=None, help="bench sizes override passed to roc-star bench")
+    parser.add_argument("--output", type=Path, default=None, help="bench output root directory")
+    parser.add_argument("--keep-binaries", action="store_true", help="retain compiled target binaries in report directory")
     parser.add_argument("--jobs", type=int, default=os.cpu_count(), help="targets to run concurrently")
     parser.add_argument("targets", nargs="*")
     args = parser.parse_args()
@@ -198,9 +329,16 @@ def main():
         check_coverage(args.roc.resolve(strict=True))
         return
     targets = inventory(ROOT)
-    if args.replay and len(args.targets) != 1 or args.bench and not args.targets:
-        parser.error("specify targets for --bench and exactly one for --replay")
-    selected = args.targets or list(targets)
+    if args.replay and len(args.targets) != 1:
+        parser.error("specify exactly one target for --replay")
+    if args.time is not None and args.time < 0:
+        parser.error("--time must be non-negative")
+    if args.targets:
+        selected = args.targets
+    elif args.bench:
+        selected = bench_targets(ROOT, targets)
+    else:
+        selected = list(targets)
     if len(set(selected)) != len(selected) or set(selected) - targets.keys():
         parser.error("duplicate or unknown target")
     if args.jobs < 1:
@@ -213,30 +351,50 @@ def main():
     results = Path(tempfile.mkdtemp(dir=args.out))
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     version = subprocess.check_output([roc, "version"], text=True).strip()
-    (results / "build.txt").write_text(f"{revision}\n{roc}\n{version}\n--opt=speed\n{PACKAGES}\n")
+    mode_name = "fuzz" if args.fuzz else "bench" if args.bench else "replay" if args.replay else "smoke"
+    spec_text = args.specialize if args.specialize is not None else "default"
+    (results / "build.txt").write_text(
+        f"{revision}\n{roc}\n{version}\nmode={mode_name}\n--opt={args.opt}\n--specialize={spec_text}\n{PACKAGES}\n"
+    )
     print(f"{version}, {revision}, reports in {results}", flush=True)
 
     def attempt(name):
         directory = results / name
         try:
-            run_target(roc, flags, name, *targets[name], directory, args)
-            return name, None
+            status = run_target(roc, flags, name, *targets[name], directory, args)
+            return name, status, None
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as err:
             logs = [path.read_text(errors="replace")[-4000:]
                     for path in [directory / "build.log", *sorted(directory.glob("*/run.log"))] if path.exists()]
-            return name, "\n".join([f"{name}: {err}", *logs,
-                                     f"Reproduce: python3 ci/builtin_oracles.py --roc {roc} --smoke {name}"])
+            repro = repro_command(roc, name, args, directory)
+            return name, "failed", "\n".join([f"{name}: {err}", *logs, repro])
         finally:
-            (directory / name).unlink(missing_ok=True)
+            if not args.keep_binaries:
+                (directory / name).unlink(missing_ok=True)
 
     failed = []
+    summary_lines = [
+        f"version: {version}",
+        f"revision: {revision}",
+        f"mode: {mode_name}",
+        f"opt: {args.opt}",
+        f"specialize: {spec_text}",
+        f"selected: {len(selected)}",
+        "",
+    ]
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        for name, failure in pool.map(attempt, selected):
+        for name, status, failure in pool.map(attempt, selected):
             if failure:
                 print(failure, file=sys.stderr, flush=True)
                 failed.append(name)
+                summary_lines.append(f"FAIL {name}")
+                summary_lines.append(repro_command(roc, name, args, results / name))
             else:
-                print(f"{name}: passed", flush=True)
+                print(f"{name}: {status}", flush=True)
+                summary_lines.append(f"PASS {name} ({status})")
+    summary_lines.append("")
+    summary_lines.append(f"{len(selected) - len(failed)}/{len(selected)} passed")
+    (results / "summary.txt").write_text("\n".join(summary_lines) + "\n")
     print(f"{len(selected) - len(failed)}/{len(selected)} passed")
     if failed:
         sys.exit(f"Failed: {', '.join(failed)}")

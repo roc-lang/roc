@@ -176,14 +176,14 @@ property = Fuzz.target_with!({
 
 target = Star.suite([
 	property,
-	Bench.workload({
+	Bench.in_place({
 		name: "fill reserved table",
 		cases: [128, 256, 512, 1024, 2048, 4096, 8192],
 		setup: |n| {
 			table = Dict.with_capacity(n)
-			(table, List.from_iter((0.U64).until(table.capacity()).iter()))
+			{ table, keys: List.from_iter((0.U64).until(table.capacity()).iter()) }
 		},
-		run: |(table, keys)| keys.fold(table, |d, k| d.insert(k, k)),
+		update: |{ table, keys }| { table: keys.fold(table, |d, k| d.insert(k, k)), keys },
 		max_growth: Linear,
 	}),
 ])

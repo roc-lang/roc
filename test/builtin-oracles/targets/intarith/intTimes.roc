@@ -117,7 +117,9 @@ check_with! = |w, input, pow_try!| {
 
 	if !product.fits {
 		Star.mark!("${name} times overflows ${if (product.above) "above" else "below"}")
-		witness!(judge(w, am, bm, em, { ..got, times_saturated: got.times_wrap }), "times_saturated", "mutant:product saturates by wrapping")
+		if !got.times_wrap.is_eq(got.times_saturated) {
+			witness!(judge(w, am, bm, em, { ..got, times_saturated: got.times_wrap }), "times_saturated", "mutant:product saturates by wrapping")
+		}
 		witness!(judge(w, am, bm, em, { ..got, times_try: Ok(got.times_wrap) }), "times_try", "mutant:times_try ignores overflow")
 		wrong_way = if (product.above) model.lowest else model.highest
 		witness!(judge(w, am, bm, em, { ..got, times_saturated: (w.of)(wrong_way) }), "times_saturated", "mutant:product saturates toward the wrong bound")

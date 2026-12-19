@@ -42,10 +42,11 @@ observe = |result| result.map_ok(|{ before, after }| { before: StrKit.bytes_of(b
 split! : Str, (Str, Str -> Try({ before : Str, after : Str }, [NotFound])), List(U8), List(U8), StrKit.Kind, Parts => Try({ before : Str, after : Str }, [NotFound])
 split! = |label, op, bytes, needle, kind, expected| {
 	{ value, held } = StrKit.shape(bytes, kind)
-	delimiter = StrKit.fresh(needle)
+	delim_kind = if (kind == Fresh) Slice else if (kind == Slice) SharedSlice else kind
+	{ value: delimiter, held: delim_held } = StrKit.shape(needle, delim_kind)
 	{ value: result, stats } = Star.measure!(label, || op(value, delimiter))
 	got = observe(result)
-	if got != expected or !StrKit.holder_intact(held) {
+	if got != expected or !StrKit.holder_intact(held) or !StrKit.holder_intact(delim_held) {
 		crash "${label}(${Str.inspect(bytes)}, ${Str.inspect(needle)}) of ${StrKit.kind_name(kind)} gave ${Str.inspect(got)}, expected ${Str.inspect(expected)}"
 	}
 	match result {
@@ -66,9 +67,10 @@ check_contains! : List(U8), List(U8), StrKit.Kind => Bool
 check_contains! = |bytes, needle, kind| {
 	expected = StrKit.first_index(bytes, needle).is_ok()
 	{ value, held } = StrKit.shape(bytes, kind)
-	delimiter = StrKit.fresh(needle)
+	delim_kind = if (kind == Fresh) SharedSlice else Slice
+	{ value: delimiter, held: delim_held } = StrKit.shape(needle, delim_kind)
 	{ value: got, stats } = Star.measure!("contains", || contains(value, delimiter))
-	if got != expected or !StrKit.holder_intact(held) or StrKit.bytes_of(value) != bytes {
+	if got != expected or !StrKit.holder_intact(held) or !StrKit.holder_intact(delim_held) or StrKit.bytes_of(value) != bytes {
 		crash "contains(${Str.inspect(bytes)}, ${Str.inspect(needle)}) gave ${Str.inspect(got)}"
 	}
 	StrKit.check_budget("contains", StrKit.none, stats)
@@ -183,6 +185,9 @@ test! = |input| {
 	if n >= 24 and first.is_ok() and !needle.is_empty() and (kind == Slice or kind == SharedSlice) {
 		Star.mark!("heap parts")
 	}
+	if needle.len() > 16 {
+		Star.mark!("two-way needle")
+	}
 	StrKit.resource_controls!(StrKit.none, n)
 	Fuzz.keep
 }
@@ -211,6 +216,10 @@ property = Fuzz.target_with!({
 		ex("inline limit", "abcdefghijklmnopqrstuv,", ",", 0),
 		ex("heap boundary", "abcdefghijklmnopqrstuvw,", ",", 3),
 		ex("missing heap", "a long haystack without the delimiter in it", "zz", 1),
+		ex("two-way 17B periodic", "abababababababababababababababababab", "ababababababababa", 0),
+		ex("two-way 17B backward", "Xabababababababab-mid-Xabababababababab", "Xabababababababab", 2),
+		ex("two-way 24B non-periodic", "head-0123456789abcdefghijklmn-tail", "0123456789abcdefghijklmn", 3),
+		ex("two-way 32B missing", "0123456789abcdef0123456789abcdeX0123456789abcdef", "0123456789abcdef0123456789abcdef", 4),
 	],
 	test!,
 	show: Str.inspect,
@@ -224,6 +233,7 @@ property = Fuzz.target_with!({
 		"match at start",
 		"overlapping candidates",
 		"heap parts",
+		"two-way needle",
 		"mutant:found when missing",
 		"mutant:first for last",
 		"mutant:after includes delimiter byte",
@@ -235,6 +245,9 @@ property = Fuzz.target_with!({
 target = Star.suite([
 	property,
 	Bench.workload({ name: "contains missing", cases: StrKit.sizes, setup: |n| "a".repeat(n), run: |s| contains(s, "ab"), max_growth: Linear }),
-	Bench.workload({ name: "split first at end", cases: StrKit.sizes, setup: |n| "a".repeat(n).concat("b"), run: |s| split_first(s, "ab"), max_growth: Linear }),
+	Bench.workload({ name: "split first at end", cases: [4096.U64, 8192, 16384, 32768, 65536, 131072], setup: |n| "a".repeat(n).concat("b"), run: |s| split_first(s, "ab"), max_growth: Linear }),
 	Bench.workload({ name: "split last at start", cases: StrKit.sizes, setup: |n| "b".concat("a".repeat(n)), run: |s| split_last(s, "ba"), max_growth: Linear }),
+	Bench.workload({ name: "two-way periodic contains", cases: StrKit.sizes, setup: |n| ("a".repeat(n), "a".repeat(n // 2).concat("b")), run: |(s, needle)| contains(s, needle), max_growth: Linear }),
+	Bench.workload({ name: "two-way periodic split_first", cases: StrKit.sizes, setup: |n| ("a".repeat(n), "a".repeat(n // 2).concat("b")), run: |(s, needle)| split_first(s, needle), max_growth: Linear }),
+	Bench.workload({ name: "two-way periodic split_last", cases: StrKit.sizes, setup: |n| ("a".repeat(n), "b".concat("a".repeat(n // 2))), run: |(s, needle)| split_last(s, needle), max_growth: Linear }),
 ])

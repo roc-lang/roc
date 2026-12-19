@@ -34,10 +34,16 @@ copy : List(U8) -> List(U8)
 copy = |bytes| bytes.fold(List.with_capacity(bytes.len()), |out, byte| out.append(byte))
 
 test! : Input => Fuzz.Outcome
-test! = |{ left, right }| {
-	if left.len() > 256 or right.len() > 256 {
+test! = |input| {
+	if input.left.len() > 256 or input.right.len() > 256 {
 		return Fuzz.reject
 	}
+	Star.expect_no_leaks!(|| run_test!(input))
+	Fuzz.keep
+}
+
+run_test! : Input => {}
+run_test! = |{ left, right }| {
 	a = copy(left)
 	b = copy(right)
 	shared = Star.measure!("shared", || left.concat(right))
@@ -81,13 +87,27 @@ test! = |{ left, right }| {
 		Star.mark!("overlap")
 	}
 
-	# Nest a heap string and the original list to exercise element ownership.
-	l = [("heap string retained on the left: ${a.len().to_str()}", left)]
-	r = [("heap string retained on the right: ${b.len().to_str()}", right)]
+	# Nest a heap string and the original list to exercise element ownership,
+	# plus multi-element List(Str), unique slice, and ZST List({}).
+	l = [("heap string retained on the left: ${a.len().to_str()}", left), ("heap string two on left: ${b.len().to_str()}", copy(left))]
+	r = [("heap string retained on the right: ${b.len().to_str()}", right), ("heap string two on right: ${a.len().to_str()}", copy(right))]
 	nested = Star.expect_allocs_at_most!(1, || l.concat(r))
 	if check(l, r, nested) != Correct or left != a or right != b {
 		crash "nested concat changed a value"
 	}
+
+	str_a = a.map(|byte| "left-elem-${byte.to_str()}-padded-past-small")
+	str_b = b.map(|byte| "right-elem-${byte.to_str()}-padded-past-small")
+	str_slice_a = str_a.prepend("pad-head-padded-past-small").append("pad-tail-padded-past-small").sublist({ start: 1, len: str_a.len() })
+	str_cat = str_slice_a.concat(str_b)
+	if check(str_a, str_b, str_cat) != Correct {
+		crash "unique-slice List(Str) concat failed"
+	}
+	zst = List.repeat({}, a.len()).concat(List.repeat({}, b.len()))
+	if zst.len() != a.len() + b.len() {
+		crash "ZST concat returned wrong length"
+	}
+	Star.mark!("zst and str slice")
 
 	if !a.is_empty() and !b.is_empty() and a.first() != b.first() {
 		if check(a, b, b.concat(a)) != WrongItem {
@@ -112,7 +132,6 @@ test! = |{ left, right }| {
 		}
 		Star.mark!("mutant:quadratic copies")
 	}
-	Fuzz.keep
 }
 
 cases : List(Input)
@@ -130,7 +149,7 @@ property = Fuzz.target_with!({
 	test!,
 	show: Str.inspect,
 	examples: cases.map_with_index(|input, i| Fuzz.example({ name: "pair-${i.to_str()}", revision: "1", make: || input })),
-}).with_goals(["shared", "growth", "overlap", "empty left", "empty right", "mutant:reversed", "mutant:truncated", "mutant:wrong suffix", "mutant:quadratic copies"])
+}).with_goals(["shared", "growth", "overlap", "empty left", "empty right", "zst and str slice", "mutant:reversed", "mutant:truncated", "mutant:wrong suffix", "mutant:quadratic copies"])
 
 target = Star.suite([
 	property,

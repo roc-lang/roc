@@ -489,6 +489,46 @@ witnesses! = |input| {
 	}
 }
 
+zst! : Input, ListHoProbe.Shape => {}
+zst! = |{ a, b, c, d }, shape| {
+	shape_b = ListHoProbe.rotate(shape, 1)
+	shape_c = ListHoProbe.rotate(shape, 2)
+	shape_d = ListHoProbe.rotate(shape, 3)
+	n = a.len()
+	n2 = n.min(b.len())
+	n3 = n2.min(c.len())
+	n4 = n3.min(d.len())
+	base = Star.live_alloc_count!()
+	s1 = ListHoProbe.owner(a, ListHoProbe.zst, {}, shape)
+	k1 = ListHoProbe.alias(s1, shape)
+	i1 = ListHoProbe.view(s1, shape)
+	s2 = ListHoProbe.owner(b, ListHoProbe.zst, {}, shape_b)
+	i2 = ListHoProbe.view(s2, shape_b)
+	s3 = ListHoProbe.owner(c, ListHoProbe.zst, {}, shape_c)
+	i3 = ListHoProbe.view(s3, shape_c)
+	s4 = ListHoProbe.owner(d, ListHoProbe.zst, {}, shape_d)
+	i4 = ListHoProbe.view(s4, shape_d)
+	mapped = Star.measure!(
+		"zst map",
+		|| (
+			i1.map(|{}| {}),
+			i1.map_with_index(|{}, _| {}),
+			i1.map2(i2, |{}, {}| {}),
+			i1.map3(i2, i3, |{}, {}, {}| {}),
+			i1.map4(i2, i3, i4, |{}, {}, {}, {}| {}),
+		),
+	)
+	now = Star.live_alloc_count!()
+	(m1, mi, m2, m3, m4) = mapped.value
+	if m1 != List.repeat({}, n) or mi != List.repeat({}, n) or m2 != List.repeat({}, n2) or m3 != List.repeat({}, n3) or m4 != List.repeat({}, n4) or k1 != ListHoProbe.snapshot(a, ListHoProbe.zst, {}, shape) {
+		crash "ZST list map wrong result"
+	}
+	if mapped.stats.allocs + mapped.stats.reallocs + mapped.stats.requested_bytes != 0 {
+		crash "ZST list map allocated: ${Str.inspect(mapped.stats)}"
+	}
+	ListHoProbe.live!(base, now, 0, || "ZST list map")
+}
+
 test! : Input => Fuzz.Outcome
 test! = |input| {
 	{ a, b, c, d } = input
@@ -503,6 +543,8 @@ test! = |input| {
 		ListHoProbe.settled!(base, || "map_with_index on a ${ListHoProbe.name(shape)} list")
 		zip!(input, shape)
 		ListHoProbe.settled!(base, || "zipped maps on a ${ListHoProbe.name(shape)} list")
+		zst!(input, shape)
+		ListHoProbe.settled!(base, || "ZST map on a ${ListHoProbe.name(shape)} list")
 	}
 	if a.is_empty() {
 		Star.mark!("empty")
@@ -558,7 +600,7 @@ numbers = |n| List.repeat(3.U64, n)
 
 target = Star.suite([
 	property,
-	Bench.workload({ name: "map unique in place", cases: ListHoProbe.sizes, setup: numbers, run: |xs| xs.map(triple), max_growth: Linear }),
+	Bench.in_place({ name: "map unique in place", cases: ListHoProbe.sizes, setup: numbers, update: |xs| xs.map(triple), max_growth: Linear }),
 	Bench.workload({
 		name: "map shared copy",
 		cases: ListHoProbe.sizes,

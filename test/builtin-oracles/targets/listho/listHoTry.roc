@@ -246,7 +246,8 @@ keep_try! = |{ keys, rule, fail }, shape, make, pad, key, heap, family| {
 		Ok(list) => if (retained and all_kept) 0 else ListHoProbe.own(list)
 		Err(_) => 0
 	}
-	owned = if (failed or retained) 0 else ListHoProbe.heap_sum(kept, heap)
+	pad_heap = if (shape == Slice and n > 0) heap(make(253, n + 1)) + heap(make(255, n + 2)) else 0
+	owned = if (failed or retained) 0 else ListHoProbe.heap_sum(kept, heap) + (if (all_kept) pad_heap else 0)
 	limit = if (ListHoProbe.owned(shape) or all_kept) 0 else 1
 	predicate = |x| if (fails(fail, key(x))) Err(key(x)) else Ok(keeps(rule, key(x)))
 	stats = ListHoProbe.run!({ label: "keep_if_try ${family}", keys, shape, make, pad, heap, op: |xs| xs.keep_if_try(predicate), expected, storage, owned, limit })
@@ -312,7 +313,7 @@ fold_hash = |keys, make, key, fail| {
 	while $i < keys.len() {
 		k = key(make(at(keys, $i), $i))
 		if fails(fail, k) {
-			return Err($state * 7 + k)
+			return Err($state.times_wrap(7).plus_wrap(k))
 		}
 		$state = mix($state, k)
 		$i = $i + 1
@@ -321,7 +322,7 @@ fold_hash = |keys, make, key, fail| {
 }
 
 hash_step : U8, (a -> U64) -> (U64, a -> Try(U64, U64))
-hash_step = |fail, key| |state, x| if (fails(fail, key(x))) Err(state * 7 + key(x)) else Ok(mix(state, key(x)))
+hash_step = |fail, key| |state, x| if (fails(fail, key(x))) Err(state.times_wrap(7).plus_wrap(key(x))) else Ok(mix(state, key(x)))
 
 fold_hash! : Input, ListHoProbe.Shape, (U8, U64 -> a), a, (a -> U64), (a -> U64), Str => {} where [a.is_eq : a, a -> Bool]
 fold_hash! = |{ keys, fail, .. }, shape, make, pad, key, heap, family| {
@@ -433,7 +434,7 @@ poisoned! = |{ keys, rule, fail }| {
 		err = at(keys, f).to_u64()
 		mapped = items.map_try(|x| if (fails(fail, guard(x))) Err(x) else Ok(x))
 		filtered = items.keep_if_try(|x| if (fails(fail, guard(x))) Err(x) else Ok(keeps(rule, x)))
-		folded = items.fold_try(17, |state, x| if (fails(fail, guard(x))) Err(state * 7 + x) else Ok(mix(state, x)))
+		folded = items.fold_try(17, |state, x| if (fails(fail, guard(x))) Err(state.times_wrap(7).plus_wrap(x)) else Ok(mix(state, x)))
 		if mapped != Err(err) or filtered != Err(err) or folded != fold_hash(keys, ListHoProbe.u64, |x| x, fail) {
 			crash "a poisoned try returned the wrong Err"
 		}
@@ -487,15 +488,18 @@ witnesses! = |{ keys, rule, fail }| {
 		Star.mark!("mutant:state before failure")
 
 		# An input item kept alive past a failed call is one allocation too many.
-		texts = ListHoProbe.fresh(keys, ListHoProbe.text)
-		if ListHoProbe.heap_sum(texts, ListHoProbe.heap_text) > 0 {
-			base = Star.live_alloc_count!()
-			strings = ListHoProbe.fresh(keys, ListHoProbe.text)
-			failed = Star.measure!("retained control", || strings.map_try(|s| if (fails(fail, s.count_utf8_bytes())) Err({}) else Ok(s)))
-			if ListHoProbe.balance(base, Star.live_alloc_count!()) != Leaked or strings != texts or failed.value != Err({}) {
-				crash "an input kept alive past a failed call went undetected"
+		f_text = first_fail(keys, ListHoProbe.text, ListHoProbe.key_text, fail)
+		if f_text < n {
+			texts = ListHoProbe.fresh(keys, ListHoProbe.text)
+			if ListHoProbe.heap_sum(texts, ListHoProbe.heap_text) > 0 {
+				base = Star.live_alloc_count!()
+				strings = ListHoProbe.fresh(keys, ListHoProbe.text)
+				failed = Star.measure!("retained control", || strings.map_try(|s| if (fails(fail, ListHoProbe.key_text(s))) Err({}) else Ok(s)))
+				if ListHoProbe.balance(base, Star.live_alloc_count!()) != Leaked or strings != texts or failed.value != Err({}) {
+					crash "an input kept alive past a failed call went undetected"
+				}
+				Star.mark!("mutant:retained input")
 			}
-			Star.mark!("mutant:retained input")
 		}
 	}
 	kept = kept_items(keys, ListHoProbe.u64, |x| x, rule)
@@ -508,6 +512,41 @@ witnesses! = |{ keys, rule, fail }| {
 		}
 		Star.mark!("mutant:copied owned input")
 	}
+}
+
+zst! : List(U8), U8, U8, ListHoProbe.Shape => {}
+zst! = |keys, rule, fail, shape| {
+	n = keys.len()
+	keep = rule % 2 == 0
+	will_fail = fail % 3 == 0 and n > 0
+	base = Star.live_alloc_count!()
+	storage = ListHoProbe.owner(keys, ListHoProbe.zst, {}, shape)
+	alias = ListHoProbe.alias(storage, shape)
+	input = ListHoProbe.view(storage, shape)
+	res = Star.measure!(
+		"zst try",
+		|| {
+			mt = input.map_try(|{}| if (will_fail) Err(99.U64) else Ok({}))
+			kt = input.keep_if_try(|{}| if (will_fail) Err(99.U64) else Ok(keep))
+			ft = input.fold_try(0.U64, |acc, {}| if (will_fail) Err(99.U64) else Ok(acc + 1))
+			mt_eff = input.map_try!(|{}| if (will_fail) Err(99.U64) else Ok({}))
+			kt_eff = input.keep_if_try!(|{}| if (will_fail) Err(99.U64) else Ok(keep))
+			ft_eff = input.fold_try!(0.U64, |acc, {}| if (will_fail) Err(99.U64) else Ok(acc + 1))
+			(mt, kt, ft, mt_eff, kt_eff, ft_eff)
+		},
+	)
+	now = Star.live_alloc_count!()
+	(mt, kt, ft, mt_eff, kt_eff, ft_eff) = res.value
+	expected_m = if (will_fail) Err(99.U64) else Ok(List.repeat({}, n))
+	expected_k = if (will_fail) Err(99.U64) else Ok(if (keep) List.repeat({}, n) else [])
+	expected_f = if (will_fail) Err(99.U64) else Ok(n)
+	if mt != expected_m or kt != expected_k or ft != expected_f or mt_eff != expected_m or kt_eff != expected_k or ft_eff != expected_f or alias != ListHoProbe.snapshot(keys, ListHoProbe.zst, {}, shape) {
+		crash "ZST list try wrong result"
+	}
+	if res.stats.allocs + res.stats.reallocs + res.stats.requested_bytes != 0 {
+		crash "ZST list try allocated: ${Str.inspect(res.stats)}"
+	}
+	ListHoProbe.live!(base, now, 0, || "ZST list try")
 }
 
 test! : Input => Fuzz.Outcome
@@ -534,6 +573,7 @@ test! = |input| {
 		fold_traced!(input, shape)
 		fold_pick!(input, shape, ListHoProbe.text, "", ListHoProbe.key_text, ListHoProbe.heap_text, || Str.repeat("i", initial_len), 1)
 		fold_pick!(input, shape, ListHoProbe.texts, [], ListHoProbe.key_texts, ListHoProbe.heap_texts, || [Str.repeat("i", initial_len), "j"], 2)
+		zst!(keys, rule, fail, shape)
 		ListHoProbe.settled!(base, || "fold_try on a ${ListHoProbe.name(shape)} list")
 	}
 	poisoned!(input)
@@ -594,11 +634,14 @@ property = Fuzz.target_with!({
 ])
 
 sample : U64 -> List(U64)
-sample = |n| List.repeat(3.U64, n)
+sample = |n| List.repeat(3.U64, n).map_with_index(|x, i| x + i)
 
 target = Star.suite([
 	property,
 	Bench.workload({ name: "map_try all Ok", cases: ListHoProbe.sizes, setup: sample, run: |xs| xs.map_try(|x| Ok(x + 1)), max_growth: Linear }),
-	Bench.workload({ name: "keep_if_try unique", cases: ListHoProbe.sizes, setup: sample, run: |xs| xs.keep_if_try(|x| Ok(x % 2 == 1)), max_growth: Linear }),
+	Bench.in_place({ name: "keep_if_try unique", cases: ListHoProbe.sizes, setup: sample, update: |xs| xs.keep_if_try(|x| Ok(x % 2 == 1)) ?? [], max_growth: Linear }),
 	Bench.workload({ name: "fold_try sum", cases: ListHoProbe.sizes, setup: sample, run: |xs| xs.fold_try(0, |s, x| Ok(s + x)), max_growth: Linear }),
+	Bench.workload({ name: "map_try fail at 0", cases: ListHoProbe.sizes, setup: sample, run: |xs| xs.map_try(|x| if (x == 3) Err(0) else Ok(x)), max_growth: Constant }),
+	Bench.workload({ name: "keep_if_try fail at 0", cases: ListHoProbe.sizes, setup: sample, run: |xs| xs.keep_if_try(|x| if (x == 3) Err(0) else Ok(True)), max_growth: Constant }),
+	Bench.workload({ name: "fold_try fail at 0", cases: ListHoProbe.sizes, setup: sample, run: |xs| xs.fold_try(0, |_, x| if (x == 3) Err(0) else Ok(x)), max_growth: Constant }),
 ])

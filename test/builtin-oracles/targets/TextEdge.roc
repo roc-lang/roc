@@ -92,6 +92,26 @@ TextEdge :: {}.{
 			Star.mark!("interior slice")
 		}
 
+		for kind in TextProbe.shapes {
+			{ value: tv, holder: th, holder_bytes: thb } = TextProbe.shape(text, kind)
+			{ value: ev, holder: eh, holder_bytes: ehb } = TextProbe.shape(edge, kind)
+			shaped = Star.measure!("shape", || predicate(tv, ev))
+			TextProbe.check_budget(TextProbe.none, shaped.stats)
+			if inspect(before, needle, suffix, shaped.value) != Valid {
+				crash "edge check disagreed on ${Str.inspect(kind)}"
+			}
+			TextProbe.check(thb, th)
+			TextProbe.check(ehb, eh)
+		}
+		static_whole = "static-literal-prefix-and-suffix-text"
+		static_sub = "static-literal-prefix"
+		static_sub2 = "suffix-text"
+		static_check = Star.measure!("static edge", || (predicate(static_whole, static_sub), predicate(static_whole, static_sub2)))
+		TextProbe.check_budget(TextProbe.none, static_check.stats)
+		if static_check.value != (!suffix, suffix) {
+			crash "edge check disagreed on static literal"
+		}
+
 		# Guarantee a positive example even with independent random operands.
 		whole = if (suffix) text.concat(edge) else edge.concat(text)
 		affix = if (suffix) whole.drop_first_bytes(n) else whole.drop_last_bytes(n)

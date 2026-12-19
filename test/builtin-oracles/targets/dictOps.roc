@@ -353,6 +353,9 @@ check_alloc_invariants! = |shape, count| {
 		before = Star.live_alloc_count!()
 		unique_overwrites!(shape, count, owned)
 		DictProbe.settled!("unique overwrites", shape.name, before)
+	} else {
+		_ = Star.measure!("empty check", || Dict.insert(Dict.empty(), key_of(shape, 0), (shape.value)(0)))
+		{}
 	}
 	{}
 }
@@ -538,6 +541,61 @@ target = Star.suite([
 		cases: DictProbe.sizes,
 		setup: |n| List.repeat(0.U64, n).map_with_index(|_, i| (i, i)).fold(Dict.empty(), |d, (k, v)| d.insert(k, v)),
 		run: |table| table.map(|_, v| v.plus_wrap(1)),
+		max_growth: Linear,
+	}),
+	Bench.in_place({
+		name: "remove drain",
+		cases: DictProbe.sizes,
+		setup: |n| List.from_iter((0.U64).until(n).iter()).fold(Dict.with_capacity(n), |d, i| d.insert(i, i)),
+		update: |table| {
+			n = table.len()
+			var $d = table
+			for i in (0.U64).until(n) {
+				$d = $d.remove(i)
+			}
+			$d
+		},
+		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "from_list",
+		cases: DictProbe.sizes,
+		setup: |n| List.from_iter((0.U64).until(n).iter()).map(|i| (i, i)),
+		run: Dict.from_list,
+		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "insert_all",
+		cases: DictProbe.sizes,
+		setup: |n| {
+			half = n // 2
+			left = List.from_iter((0.U64).until(half).iter()).fold(Dict.with_capacity(half), |d, i| d.insert(i, i))
+			right = List.from_iter(half.until(n).iter()).fold(Dict.with_capacity(n - half), |d, i| d.insert(i, i))
+			(left, right)
+		},
+		run: |(left, right)| left.insert_all(right),
+		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "keep_shared",
+		cases: DictProbe.sizes,
+		setup: |n| {
+			left = List.from_iter((0.U64).until(n).iter()).fold(Dict.with_capacity(n), |d, i| d.insert(i, i))
+			right = List.from_iter((0.U64).until(n // 2).iter()).fold(Dict.with_capacity(n // 2), |d, i| d.insert(i * 2, i))
+			(left, right)
+		},
+		run: |(left, right)| left.keep_shared(right),
+		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "remove_all",
+		cases: DictProbe.sizes,
+		setup: |n| {
+			left = List.from_iter((0.U64).until(n).iter()).fold(Dict.with_capacity(n), |d, i| d.insert(i, i))
+			right = List.from_iter((0.U64).until(n // 2).iter()).fold(Dict.with_capacity(n // 2), |d, i| d.insert(i * 2, i))
+			(left, right)
+		},
+		run: |(left, right)| left.remove_all(right),
 		max_growth: Linear,
 	}),
 ])

@@ -261,11 +261,11 @@ edges = {
 		[0.U8, 2].map(|shape| Fuzz.example({ name: "edge op ${op.to_str()} shape ${shape.to_str()}", revision: "1", make: || { steps: [op, 24], fixed: 0, op, shape, knob: 1, pieces: text } })))
 }
 
-## Uppercase a string n times through a box and a dying record: in place
-## this is linear, a copy per step would be quadratic.
+## Uppercase a fixed-size heap string n times through a box and a dying record:
+## linear in n when updated in place.
 churn : U64 -> U64
 churn = |n| {
-	var $text = "a".repeat(n)
+	var $text = "a".repeat(64)
 	for k in (0.U64).until(n) {
 		holder = Box.unbox(Box.box({ text: $text, at: k }))
 		$text = if (holder.at % 2 == 0) holder.text.with_ascii_uppercased() else holder.text.with_ascii_lowercased()

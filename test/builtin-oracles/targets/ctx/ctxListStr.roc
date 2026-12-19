@@ -1,5 +1,6 @@
 app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
 
+import pf.Bench
 import pf.Fuzz
 import pf.Star
 import Ctx
@@ -281,10 +282,32 @@ sample = |n| List.repeat(0.U8, n).map_with_index(|_, k| ((k * 5 + 1) % 256).to_u
 example : Str, List(U8), U8, U8, U8, U64 -> Fuzz.Example(Input)
 example = |name, steps, fixed, op, shape, n| Fuzz.example({ name, revision: "1", make: || { steps, fixed, op, shape, knob: n * 3 + 1, words: sample(n) } })
 
-target = Fuzz.target_with!({
+property = Fuzz.target_with!({
 	name: "ctxListStr",
 	generator: Verdict.input(Fuzz.list(Fuzz.u8, 64), |steps, fixed, op, shape, knob, words| { steps, fixed, op, shape, knob, words }),
 	examples: Verdict.examples(ops.len(), example),
 	test!,
 	show: Str.inspect,
 }).with_goals(Verdict.goals.concat(ops.map(op_name)).concat(["mutant:leaked alias", "mutant:late drop", "mutant:alias write", "mutant:skipped op"]))
+
+bench_churn : List(Str) -> List(Str)
+bench_churn = |list| {
+	n = list.len()
+	var $l = list
+	for k in (0.U64).until(n) {
+		holder = Box.unbox(Box.box({ list: $l, k }))
+		$l = holder.list.update(holder.k, |t| t.with_ascii_lowercased()) ?? []
+	}
+	$l
+}
+
+target = Star.suite([
+	property,
+	Bench.in_place({
+		name: "list str churn through contexts",
+		cases: [128.U64, 256, 512, 1024, 2048, 4096],
+		setup: |n| List.repeat(0.U8, n).map_with_index(|_, i| item(i.to_u8_wrap())),
+		update: bench_churn,
+		max_growth: Linear,
+	}),
+])

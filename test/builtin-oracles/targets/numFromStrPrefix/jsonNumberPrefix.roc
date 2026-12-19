@@ -92,6 +92,22 @@ check_text! = |label, text, family, parse, from_str, render| {
 	if judge(expected, got) != Correct {
 		crash "${label}: Json.parse(${Str.inspect(text)}) = ${Str.inspect(got)}, expected ${Str.inspect(expected)}"
 	}
+	slice_owner = "pad:${text}!"
+	sliced_text = (slice_owner.drop_first_bytes(4) ?? crash "num slice front").drop_last_bytes(1) ?? crash "num slice back"
+	spare_text = Str.with_capacity(text.count_utf8_bytes() + 32).concat(text)
+	for (shape_name, variant) in [("slice", sliced_text), ("spare", spare_text)] {
+		var_dec = parse(variant)
+		var_got = match var_dec {
+			Ok(v) => Ok(render(v))
+			Err(_) => Err(Rejected)
+		}
+		if judge(expected, var_got) != Correct {
+			crash "${label} (${shape_name}): Json.parse(${Str.inspect(variant)}) = ${Str.inspect(var_got)}, expected ${Str.inspect(expected)}"
+		}
+	}
+	if slice_owner != "pad:${text}!" {
+		crash "${label}: sliced parse mutated owner"
+	}
 	match got {
 		Ok(value) => {
 			if judge(expected, Err(Rejected)) != RejectedValid {
@@ -289,6 +305,8 @@ property = Fuzz.target_with!({
 		("form feed", "\u(0C)1", 14),
 		("F32 tie plus a distant bit", f32_tie, 15),
 		("F32 overflow", "1e39", 16),
+		("inline boundary 23B", "                   1234", 17),
+		("heap boundary 24B", "                    1234", 18),
 	].map(|(name, text, a)| Fuzz.example({ name, revision: "1", make: || { body: text.to_utf8(), lead: 6.U8, trail: 7.U8, a, b: 3.U64 } })),
 	name: "jsonNumberPrefix",
 	generator,

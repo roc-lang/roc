@@ -58,9 +58,28 @@ test! = |input| {
 	TextProbe.check(second, slice)
 	TextProbe.check(first, left)
 	TextProbe.check(second, right)
+	# Exercise the 5-shape matrix (exact Fresh, Spare, unique Slice, Shared, SharedSlice) and static literals.
+	for kind in TextProbe.shapes {
+		{ value: lv, holder: lh, holder_bytes: lhb } = TextProbe.shape(left, kind)
+		{ value: rv, holder: rh, holder_bytes: rhb } = TextProbe.shape(right, kind)
+		shaped = Star.measure!("shape", || lv.concat(rv))
+		TextProbe.check_budget(budget(n), shaped.stats)
+		TextProbe.check(expected, shaped.value)
+		TextProbe.check(lhb, lh)
+		TextProbe.check(rhb, rh)
+	}
+	static_str = "static-literal-string-longer-than-23-bytes"
+	static_bytes = TextProbe.bytes(static_str)
+	static_left = Star.measure!("static left", || static_str.concat(right))
+	TextProbe.check_budget(budget(static_bytes.len() + second.len()), static_left.stats)
+	TextProbe.check(static_bytes.concat(second), static_left.value)
+	static_right = Star.measure!("static right", || left.concat(static_str))
+	TextProbe.check_budget(budget(first.len() + static_bytes.len()), static_right.stats)
+	TextProbe.check(first.concat(static_bytes), static_right.value)
+
 	if second.len() >= 24 {
 		Star.mark!("interior slice")
-		if TextProbe.content(snapshot, view.value.to_utf8()) != Length {
+		if TextProbe.content(snapshot, snapshot.update(0, |b| b.plus_wrap(1)) ?? snapshot) != Bytes {
 			crash "write through retained alias went undetected"
 		}
 		Star.mark!("mutant:alias")
@@ -105,4 +124,17 @@ property = Fuzz.target_with!({
 target = Star.suite([
 	property,
 	Bench.workload({ name: "equal sizes", cases: TextProbe.sizes, setup: |n| { left: TextProbe.sample(n), right: "y".repeat(n) }, run: |input| input.left.concat(input.right), max_growth: Linear }),
+	Bench.in_place({
+		name: "growth loop",
+		cases: TextProbe.sizes,
+		setup: |n| ("", n),
+		update: |(s, n)| {
+			var $out = s
+			for _ in (0.U64).until(n) {
+				$out = $out.concat("x")
+			}
+			($out, n)
+		},
+		max_growth: Linear,
+	}),
 ])

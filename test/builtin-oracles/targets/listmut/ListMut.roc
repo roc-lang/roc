@@ -212,7 +212,7 @@ ListMut :: {}.{
 			}
 			Spare(k) => {
 				list = build(values, kind, k.to_u64())
-				{ list, keep: [], keep_values: [], info: { storage: Whole, spare: k.to_u64(), had_block: owns(True), unit: kind.unit } }
+				{ list, keep: [], keep_values: [], info: { storage: Whole, spare: k.to_u64(), had_block: owns(list.capacity() > 0), unit: kind.unit } }
 			}
 			Shared => {
 				list = build(values, kind, 0)
@@ -220,7 +220,7 @@ ListMut :: {}.{
 			}
 			SharedSpare(k) => {
 				list = build(values, kind, k.to_u64())
-				{ list, keep: list, keep_values: values, info: { storage: Aliased, spare: k.to_u64(), had_block: owns(True), unit: kind.unit } }
+				{ list, keep: list, keep_values: values, info: { storage: Aliased, spare: k.to_u64(), had_block: owns(list.capacity() > 0), unit: kind.unit } }
 			}
 			Slice(k) => {
 				prefix = junk(values, k)
@@ -229,7 +229,7 @@ ListMut :: {}.{
 				if n == 0 or kind.unit {
 					# A unique list cut to nothing keeps its allocation and
 					# releases every element. Zero-sized elements own nothing.
-					{ list, keep: [], keep_values: [], info: { storage: Whole, spare: list.capacity() - n, had_block: owns(True), unit: kind.unit } }
+					{ list, keep: [], keep_values: [], info: { storage: Whole, spare: list.capacity() - n, had_block: owns(list.capacity() > 0), unit: kind.unit } }
 				} else {
 					hidden = weigh(prefix, kind.weight)
 					before = (kind.weight)(at_or_crash(prefix, k.to_u64() - 1))

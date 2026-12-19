@@ -51,6 +51,9 @@ PullStream :: {}.{
 					Stream.next!($rest)
 				},
 			)
+			if step.stats.allocs + step.stats.reallocs > 4 or step.stats.requested_bytes > 512 {
+				crash "Stream.next! step exceeded its budget: ${Str.inspect(step.stats)}"
+			}
 			match step.value {
 				One({ item, rest }) => {
 					PullTrace.check_item!(case.items, $pulled, item)

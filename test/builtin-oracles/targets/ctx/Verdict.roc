@@ -108,7 +108,7 @@ Verdict :: {}.{
 	input = |subject, make|
 		Fuzz.map2(
 			Fuzz.map2(Fuzz.list(Fuzz.u8, 4), Fuzz.map2(Fuzz.u8, Fuzz.u8, |fixed, op| (fixed, op)), |steps, (fixed, op)| (steps, fixed, op)),
-			Fuzz.map2(Fuzz.u8, Fuzz.map2(Fuzz.u64, subject, |knob, x| (knob, x)), |s, (knob, x)| (s, knob, x)),
+			Fuzz.map2(Fuzz.u8, Fuzz.map2(Fuzz.u64_in(0, U64.highest - 2), subject, |knob, x| (knob, x)), |s, (knob, x)| (s, knob, x)),
 			|(steps, fixed, op), (s, knob, x)| make(steps, fixed, op, s, knob, x),
 		)
 

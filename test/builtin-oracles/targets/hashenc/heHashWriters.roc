@@ -135,10 +135,8 @@ judge : List(Write), List(Write), Bool -> Verdict
 judge = |p, q, same| {
 	if p.map(canon) == q.map(canon) {
 		if (same) Correct else MissedEquality
-	} else if p.map(shape) == q.map(shape) {
-		if (same) Collision else Correct
 	} else {
-		Correct
+		if (same) Collision else Correct
 	}
 }
 
@@ -334,7 +332,53 @@ test! = |input| {
 	if p.map(|w| p.len() > 0 and input.op % 4 == 1 and respell(w, input.cut) != w).any(|x| x) {
 		Star.mark!("respelled value")
 	}
+	if input.cut == 32 and input.writes.len() == 2 and input.op == 0 {
+		check_domains_framing_and_tail!()
+	}
 	Fuzz.keep
+}
+
+check_domains_framing_and_tail! : () => {}
+check_domains_framing_and_tail! = || {
+	for route in [HashKey.writers, HashKey.via_to_hash] {
+		# Domain separation: distinct types carrying identical underlying byte 1.
+		if HashKey.same(route, [WU8(1)], [WBool(True)]) or HashKey.same(route, [WU8(1)], [WBytes([1])]) or HashKey.same(route, [WBool(True)], [WBytes([1])]) or HashKey.same(route, [WU8(1)], [WI8(1)]) or HashKey.same(route, [WStr("a")], [WBytes(['a'])]) {
+			crash "Wyhash domain separation collided"
+		}
+		# Length-prefix framing: ("ab", "c") vs ("a", "bc").
+		if HashKey.same(route, [WStr("ab"), WStr("c")], [WStr("a"), WStr("bc")]) or HashKey.same(route, [WBytes(['a', 'b']), WBytes(['c'])], [WBytes(['a']), WBytes(['b', 'c'])]) {
+			crash "Wyhash length-prefix framing collided"
+		}
+		# Sweep 0..32 bytes across WyhashStateless.final tail switch and 23/24B Str boundary.
+		for len in (0.U64).until(33) {
+			bytes = List.repeat(0x61.U8, len)
+			next = List.repeat(0x61.U8, len + 1)
+			if !HashKey.same(route, [WBytes(bytes)], [respell(WBytes(bytes), 1)]) {
+				crash "WBytes slice hash disagreed at len ${len.to_str()}"
+			}
+			if HashKey.same(route, [WBytes(bytes)], [WBytes(next)]) {
+				crash "WBytes len ${len.to_str()} collided with len ${(len + 1).to_str()}"
+			}
+			s = Str.from_utf8_lossy(bytes)
+			s_next = Str.from_utf8_lossy(next)
+			if !HashKey.same(route, [WStr(s)], [respell(WStr(s), 1)]) {
+				crash "WStr slice hash disagreed at len ${len.to_str()}"
+			}
+			if HashKey.same(route, [WStr(s)], [WStr(s_next)]) {
+				crash "WStr len ${len.to_str()} collided with len ${(len + 1).to_str()}"
+			}
+			if len > 0 {
+				flipped = bytes.set(len - 1, 0x62) ?? bytes
+				if HashKey.same(route, [WBytes(bytes)], [WBytes(flipped)]) or HashKey.same(route, [WStr(s)], [WStr(Str.from_utf8_lossy(flipped))]) {
+					crash "Wyhash tail byte change collided at len ${len.to_str()}"
+				}
+			}
+		}
+	}
+	Star.mark!("domain separation")
+	Star.mark!("length framing")
+	Star.mark!("0..32 tail sweep")
+	Star.mark!("23/24 byte str boundary")
 }
 
 spec : U8, U64, U64, List(U8) -> Spec
@@ -376,6 +420,7 @@ fixed = [
 	example("small string on the heap", [spec(15, 0, 0, ascii("abc"))], 1, 0, 0, 0, 0),
 	example("string slice", [spec(15, 0, 0, ascii("a string long enough to live on the heap"))], 1, 0, 0, 0, 1),
 	example("change a heap string", [spec(15, 0, 0, ascii("a string long enough to live on the heap"))], 2, 0, 0, 30, 0),
+	example("domain framing and tail sweep", [spec(14, 0, 0, ascii("ab")), spec(15, 0, 0, ascii("cd"))], 0, 0, 0, 0, 32),
 	example("every kind rebuilt", all_kinds, 0, 0, 0, 0, 2),
 	example("every kind, last changed", all_kinds, 2, 15, 0, 1, 0),
 	example("every kind respelled", all_kinds, 1, 0, 0, 0, 0),
@@ -392,7 +437,7 @@ kinds : List(Str)
 kinds = ["bool", "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "f32", "f64", "dec", "bytes", "str"]
 
 goals : List(Str)
-goals = ["lookup", "respelled value", "writers: equal", "writers: distinct", "to_hash: equal", "to_hash: distinct"]
+goals = ["lookup", "respelled value", "domain separation", "length framing", "0..32 tail sweep", "23/24 byte str boundary", "writers: equal", "writers: distinct", "to_hash: equal", "to_hash: distinct"]
 	.concat(kinds.map(|k| "writers equal: ${k}"))
 	.concat(kinds.map(|k| "writers distinct: ${k}"))
 	.concat(kinds.map(|k| "to_hash equal: ${k}"))

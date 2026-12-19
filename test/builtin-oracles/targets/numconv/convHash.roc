@@ -100,7 +100,7 @@ found! = |label, a, b, fillers| {
 		Probe.check!(name, Probe.none, stats)
 		Probe.baseline!(name, before)
 		# The set outlives the measured lookup, so its release is not counted there.
-		if set.is_empty() {
+		if !set.contains(a) or set.is_empty() {
 			crash "${label}: the set lost its member"
 		}
 		$all = $all and hit

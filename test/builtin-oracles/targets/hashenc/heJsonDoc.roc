@@ -325,13 +325,13 @@ parse_with = |mode, text| match mode {
 encode_budget : U64 -> { calls : U64, bytes : U64 }
 encode_budget = |n| {
 	steps = 64 - n.count_leading_zero_bits().to_u64()
-	{ calls: 2 * steps + 8, bytes: 4 * n + 512 }
+	{ calls: 2 * steps + 8, bytes: 6 * n + 1024 }
 }
 
 ## Decoding needs storage for the result's strings, lists and dicts, each
 ## bounded by the input, plus fixed costs.
 decode_budget : U64 -> { calls : U64, bytes : U64 }
-decode_budget = |n| { calls: 2 * n + 64, bytes: 16 * n + 4096 }
+decode_budget = |n| { calls: n + 64, bytes: 12 * n + 4096 }
 
 over : { calls : U64, bytes : U64 }, Star.Stats -> Bool
 over = |limit, stats| stats.allocs + stats.reallocs > limit.calls or stats.requested_bytes > limit.bytes
@@ -397,6 +397,19 @@ test! = |input| {
 	verdict = judge(mode, expected, decoded.value)
 	if verdict != Correct {
 		crash "${mode_name(mode)}: ${Str.inspect(verdict)} for ${Str.inspect(text)}: expected ${Str.inspect(expected)}, got ${Str.inspect(decoded.value)}"
+	}
+	# Sliced and spare-capacity input storage must decode identically.
+	slice_owner = "pad:${text}!"
+	slice_snap = slice_owner.to_utf8()
+	sliced_text = (slice_owner.drop_first_bytes(4) ?? crash "slice front").drop_last_bytes(1) ?? crash "slice back"
+	sliced_dec = Star.measure!("decode slice", || parse_with(mode, sliced_text))
+	if judge(mode, expected, sliced_dec.value) != Correct or slice_owner.to_utf8() != slice_snap {
+		crash "${mode_name(mode)} sliced decode failed or mutated owner"
+	}
+	spare_text = Str.with_capacity(text_bytes.len() + 32).concat(text)
+	spare_dec = Star.measure!("decode spare", || parse_with(mode, spare_text))
+	if judge(mode, expected, spare_dec.value) != Correct {
+		crash "${mode_name(mode)} spare decode failed"
 	}
 	Star.mark!("mode: ${mode_name(mode)}")
 	if !more.is_empty() {
@@ -575,6 +588,7 @@ property = Fuzz.target_with!({
 		example("line separator after the document", { ..base, edit: 3, byte: 22 }),
 		example("form feed in place of a space", locate({ ..base, edit: 6, byte: 9, style: [4, 4, 4, 4] }, " ", 0)),
 		example("long document", { ..base, strs: List.repeat(List.repeat(65, 12), 12), shape: List.repeat(3, 16), nums: List.from_iter((1.U64).until(17)) }),
+		example("23 and 24 byte strings", { ..base, strs: [List.repeat(0, 23), List.repeat(0, 24)] }),
 	],
 	test!,
 	show: Str.inspect,
@@ -615,7 +629,7 @@ property = Fuzz.target_with!({
 ## Encoding appends to one growing buffer, so its time is linear.
 encoding = Bench.workload({
 	name: "encode strings with escapes",
-	cases: [256, 1024, 4096],
+	cases: [128, 256, 512, 1024, 2048, 4096],
 	setup: |n| List.repeat("text \"quoted\"\n", n),
 	run: |items| Json.to_str(items).count_utf8_bytes(),
 	max_growth: Linear,
@@ -624,7 +638,7 @@ encoding = Bench.workload({
 ## Decoding consumes the text once, so its time is linear.
 decoding = Bench.workload({
 	name: "decode a document list",
-	cases: [16, 64, 256],
+	cases: [16, 32, 64, 128, 256, 512],
 	setup: |n| Json.to_str(List.repeat(doc_of({ ..base, strs: [[65, 66, 0]], shape: [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3] }), n)),
 	run: |text| {
 		parsed : Try(List(Doc), _)

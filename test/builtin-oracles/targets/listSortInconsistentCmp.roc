@@ -34,12 +34,24 @@ items = |values| values.map_with_index(|key, position| { key, position })
 sort : List(Item), U64 -> List(Item)
 sort = |data, seed| data.sort_with(|left, right| inconsistent_compare(seed, left, right))
 
+RefItem : { key : U64, position : U64, tag : Str }
+
+ref_item : U64, U64 -> RefItem
+ref_item = |key, position| { key, position, tag: "cmp-tag-${key.to_str()}-padded-past-small" }
+
 test! : Input => Fuzz.Outcome
 test! = |input| {
 	n = input.values.len()
 	if n > 400 {
 		return Fuzz.reject
 	}
+	Star.expect_no_leaks!(|| run_test!(input))
+	Fuzz.keep
+}
+
+run_test! : Input => {}
+run_test! = |input| {
+	n = input.values.len()
 	SortProbe.boundary!(n)
 	data = items(input.values)
 	{ value, stats } = Star.measure!("sort", || sort(data, input.seed))
@@ -55,6 +67,19 @@ test! = |input| {
 		},
 		value,
 	)
+	ref_data = input.values.map_with_index(ref_item)
+	ref_sorted = ref_data.sort_with(|left, right| inconsistent_compare(input.seed, { key: left.key, position: left.position }, { key: right.key, position: right.position }))
+	SortIndexed.check!(
+		{
+			length: n,
+			original: |i| ref_item(input.values.get(i) ?? crash "missing value", i),
+			position: |item| item.position,
+			reindex: |item, position| { ..item, position },
+			damage: |item| { ..item, tag: item.tag.concat("!") },
+			order: |_, _| Unconstrained,
+		},
+		ref_sorted,
+	)
 	if n >= 2 {
 		a = value.get(0) ?? crash "missing first"
 		b = value.get(1) ?? crash "missing second"
@@ -62,7 +87,6 @@ test! = |input| {
 			Star.mark!("contradiction")
 		}
 	}
-	Fuzz.keep
 }
 
 property = Fuzz.target_with!({

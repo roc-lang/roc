@@ -263,10 +263,10 @@ TrigCheck :: {}.{
 		if magnitude > one and magnitude < format.infinity {
 			Star.mark!("outside the inverse domain")
 		}
-		mutant!(width, "mutant:allocates", e, o, Correct)
 		if judge(format, width.slack, e, o, 1) != Allocated {
 			crash "an allocation went undetected"
 		}
+		Star.mark!("mutant:allocates")
 	}
 
 	goals : List(Str)

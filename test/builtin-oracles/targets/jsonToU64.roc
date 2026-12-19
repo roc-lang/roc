@@ -23,7 +23,12 @@ target = JsonScalar.suite(
 		("surrounding whitespace", "\t 12\r\n"),
 		("non-JSON space", "\u(A0)1"),
 	],
-	[],
+	[
+		("-0", Decoded("0"), AcceptedInvalid, "mutant:accept negative zero"),
+		("1_0", Decoded("10"), AcceptedInvalid, "mutant:accept separator"),
+		("1e3", Decoded("1000"), AcceptedInvalid, "mutant:accept exponent"),
+		("18446744073709551616", Decoded("0"), AcceptedInvalid, "mutant:wrap overflow"),
+	],
 	WholeNumber.generator,
 	JsonScalar.unsigned,
 	parse,

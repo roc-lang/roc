@@ -136,8 +136,10 @@ render! = |fmt, b, to_str!, inspect!| {
 			}
 			kill!("mutant:extra digit", b, fmt, shown.value, FloatText.render({ ..x, digits: x.digits * 10 + 1, exp: x.exp - 1 }))
 			kill!("mutant:missing digit", b, fmt, shown.value, FloatText.render({ ..x, digits: x.digits // 10, exp: x.exp + 1 }))
-			kill!("mutant:last digit up", b, fmt, shown.value, FloatText.render({ ..x, digits: x.digits + 1 }))
-			if x.digits > 1 {
+			if Exact.compare(2 * x.digits + 1, x.exp, f.m.to_u128(), f.e + 1) != Equal {
+				kill!("mutant:last digit up", b, fmt, shown.value, FloatText.render({ ..x, digits: x.digits + 1 }))
+			}
+			if x.digits > 1 and Exact.compare(2 * x.digits - 1, x.exp, f.m.to_u128(), f.e + 1) != Equal {
 				kill!("mutant:last digit down", b, fmt, shown.value, FloatText.render({ ..x, digits: x.digits - 1 }))
 			}
 			# A `+` in the exponent, or scientific notation everywhere.

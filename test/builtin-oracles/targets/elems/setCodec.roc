@@ -4,23 +4,23 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 
-## `Set.encoder_for` and `Set.parser_for`, the compiler-derived codec, through
-## roc-star's binary format. Every declared example is encoded with
-## `encoder_for` when the target starts and decoded with `parser_for` before
-## the property runs, so the property sees a decoded value. Each input
-## carries the sets together with `keys`, an independent description of
-## their contents: the decoded sets must hold exactly the first occurrence
-## of each key, in order, and must still work as hash tables: lookups,
-## inserts and removals on the decoded storage agree with the model.
-## `Fuzz.encode` must also give equal sets built in the same order the same
-## bytes, and the bytes must change when a member changes.
-Input : { keys : List(U8), words : Set(Str), nested : Set(List(Str)), bytes : Set(U8) }
+## `Set.encoder_for` and `Set.parser_for`, the compiler-derived codec, driven
+## through roc-star's binary format and JSON from an independent `keys` list.
+## Each input is `keys : List(U8)` (no redundant encoded `Set` fields in
+## the fuzzed wire input). The sets built from `keys` are round-tripped through
+## `Json.to_str` / `Json.parse` (driving `Set.encoder_for` and `Set.parser_for`)
+## and verified against `first_seen(keys)` and live hash-table lookups/inserts/
+## removals. `Fuzz.encode` must also give equal sets built in the same order
+## the same bytes, and the bytes must change when a member changes.
+Input : List(U8)
+
+Sets : { words : Set(Str), nested : Set(List(Str)), bytes : Set(U8) }
 
 text : U8 -> Str
 text = |k| "k".repeat(24 + k.to_u64())
 
 key_of : Str -> U8
-key_of = |s| (s.count_utf8_bytes() - 24).to_u8_wrap()
+key_of = |s| (s.count_utf8_bytes().minus_saturated(24)).to_u8_wrap()
 
 nested : U8 -> List(Str)
 nested = |k| [text(k), "nested ${k.to_str()}"]
@@ -28,9 +28,8 @@ nested = |k| [text(k), "nested ${k.to_str()}"]
 first_seen : List(U8) -> List(U8)
 first_seen = |keys| keys.fold([], |xs, k| if (xs.contains(k)) xs else xs.append(k))
 
-describe : List(U8) -> Input
+describe : List(U8) -> Sets
 describe = |keys| {
-	keys,
 	words: keys.fold(Set.empty(), |set, k| set.insert(text(k))),
 	nested: keys.fold(Set.empty(), |set, k| set.insert(nested(k))),
 	bytes: keys.fold(Set.empty(), |set, k| set.insert(k)),
@@ -118,16 +117,26 @@ check_bytes! = |keys| {
 }
 
 check! : Input => {}
-check! = |input| {
-	expected = first_seen(input.keys)
-	check_set!("words", input.words, expected, text, key_of)
-	check_set!("nested", input.nested, expected, nested, |xs| key_of(xs.first() ?? crash "empty member"))
-	check_set!("bytes", input.bytes, expected, |k| k, |k| k)
-	check_bytes!(input.keys)
+check! = |keys| {
+	expected = first_seen(keys)
+	built = describe(keys)
+	parsed_words : Try(Set(Str), _)
+	parsed_words = Json.parse(Json.to_str(built.words))
+	words_set = parsed_words ?? crash "Set.parser_for (Str) failed on Json.to_str output"
+	parsed_nested : Try(Set(List(Str)), _)
+	parsed_nested = Json.parse(Json.to_str(built.nested))
+	nested_set = parsed_nested ?? crash "Set.parser_for (List(Str)) failed on Json.to_str output"
+	parsed_bytes : Try(Set(U8), _)
+	parsed_bytes = Json.parse(Json.to_str(built.bytes))
+	bytes_set = parsed_bytes ?? crash "Set.parser_for (U8) failed on Json.to_str output"
+	check_set!("words", words_set, expected, text, key_of)
+	check_set!("nested", nested_set, expected, nested, |xs| key_of(xs.first() ?? crash "empty member"))
+	check_set!("bytes", bytes_set, expected, |k| k, |k| k)
+	check_bytes!(keys)
 	if expected.is_empty() {
 		Star.mark!("empty")
 	}
-	if expected.len() < input.keys.len() {
+	if expected.len() < keys.len() {
 		Star.mark!("duplicates")
 	}
 }
@@ -143,13 +152,13 @@ cases = [
 
 property = Fuzz.target_with!({
 	name: "elemsSetCodec",
-	examples: cases.map(|(name, keys)| Fuzz.example({ name, revision: "1", make: || describe(keys) })),
-	generator: Fuzz.map(Fuzz.list(Fuzz.u8_in(0, 63), 48), describe),
-	test!: |input| {
-		if input.keys.len() > 48 or input.keys.any(|k| k > 63) {
+	examples: cases.map(|(name, keys)| Fuzz.example({ name, revision: "1", make: || keys })),
+	generator: Fuzz.list(Fuzz.u8_in(0, 63), 48),
+	test!: |keys| {
+		if keys.len() > 48 or keys.any(|k| k > 63) {
 			return Fuzz.reject
 		}
-		Star.expect_no_leaks!(|| check!(input))
+		Star.expect_no_leaks!(|| check!(keys))
 		Fuzz.keep
 	},
 	show: Str.inspect,

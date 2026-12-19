@@ -196,22 +196,29 @@ expectation = |x, y|
 	} else {
 		ln_x = DecFixed.ln(x)
 		product = Limb.div(Limb.mul(Limb.magnitude(y), Limb.magnitude(ln_x)), DecModel.scale).quotient
+		ln_err = Limb.div(Limb.mul(Limb.magnitude(y), DecFixed.from_attos(150_000).to_u128_wrap()), DecModel.scale).quotient
 		shrinking = (y < 0) != (ln_x < 0)
 		if product.hi != 0 or product.lo >= 0x4000_0000_0000_0000_0000_0000_0000_0000 {
-			# |y ln x| >= 64: e^-64 is below one atto. The builtin crashes once
-			# y ln x no longer fits a Dec divided by ln 2, so stay far below.
-			if (shrinking and product.hi < 0x0100_0000_0000_0000) Near(0, 150_000) else Crash
+			# |y ln x| >= 64: e^-64 is below one atto. Only claim Near(0, ...)
+			# when |y ln x| still exceeds 64 after subtracting |y| * epsilon_ln,
+			# otherwise the ln error envelope reaches e^0 = 1 or overflow.
+			threshold = Limb.add(ln_err, Limb.from(0x4000_0000_0000_0000_0000_0000_0000_0000))
+			if (shrinking and product.hi < 0x0100_0000_0000_0000 and Limb.lte(threshold, product)) Near(0, 150_000) else Crash
+		} else if ln_err.hi != 0 or ln_err.lo >= 0x4000_0000_0000_0000_0000_0000_0000_0000 {
+			Crash
 		} else {
 			l = signed(shrinking, product.lo)
-			match DecFixed.exp_attos(l) {
-				Ok(v) => {
-					# The documented envelopes: 1e-13 for ln, carried through the
-					# product with y, and 1.5e-13 for pow itself.
-					relative = Limb.div(DecFixed.mul_wide(Limb.mul(v, DecModel.scale + Limb.magnitude(y)), 15), 100_000_000_000_000_000_000_000_000_000_000).quotient
-					tolerance = 150_000 + saturated(relative)
+			err_fixed = ln_err.lo.to_i128_wrap()
+			match (DecFixed.exp_attos(l), DecFixed.exp_attos(l - err_fixed), DecFixed.exp_attos(l + err_fixed)) {
+				(Ok(v), Ok(v_lo), Ok(v_hi)) => {
+					# Propagate the 1.5e-13 ln envelope nonlinearly via [exp(l - err), exp(l + err)],
+					# plus 1.5e-13 and 150_000 attos for exp/pow itself.
+					ln_spread = (v_hi - v).max(v - v_lo)
+					pow_rel = saturated(Limb.div(Limb.mul(v_hi, 15), 100_000_000_000_000).quotient)
+					tolerance = (150_000.U128).plus_saturated(ln_spread).plus_saturated(pow_rel)
 					if (tolerance > 0x7FFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF - v) Crash else Near(v.to_i128_wrap(), tolerance)
 				}
-				Err(Overflow) => Crash
+				_ => Crash
 			}
 		}
 	}

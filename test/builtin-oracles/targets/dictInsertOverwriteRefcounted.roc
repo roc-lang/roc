@@ -135,13 +135,21 @@ property = Fuzz.target_with!({
 	show: Str.inspect,
 }).with_goals(DictProbe.goals.concat(["reads", "overwrite", "byte lists", "strings", "lists", "nested", "released exactly once", "mutant:double release"]))
 
+overwrite_in_place : Input(k, v) -> Input(k, v)
+	where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher]
+overwrite_in_place = |{ dict, keys, vals }| {
+	dict: overwrite({ dict, keys, vals }),
+	keys,
+	vals,
+}
+
 target = Star.suite([
 	property,
-	Bench.workload({
+	Bench.in_place({
 		name: "overwrite heap entries",
 		cases: DictProbe.sizes,
 		setup: |n| prepare(bytelists, n),
-		run: overwrite,
+		update: overwrite_in_place,
 		max_growth: Linear,
 	}),
 ])

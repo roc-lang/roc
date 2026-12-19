@@ -93,12 +93,20 @@ property = Fuzz.target_with!({
 	show: Str.inspect,
 }).with_goals(Model.goals.append("mutant:replace representative").append("mutant:lost payload"))
 
+BenchKey := { id : U64 }.{
+	is_eq : BenchKey, BenchKey -> Bool
+	is_eq = |a, b| a.id == b.id
+
+	to_hash : BenchKey, Hasher -> Hasher
+	to_hash = |k, hasher| Hasher.write_u64(hasher, k.id // 8)
+}
+
 target = Star.suite([
 	property,
 	Bench.workload({
-		name: "setCollisions bounded keys",
+		name: "setCollisions clustered hashes",
 		cases: Model.sizes,
-		setup: |n| Model.inputs(n, make),
+		setup: |n| List.from_iter((0.U64).until(n).iter().map(|id| BenchKey.{ id })),
 		run: |xs| xs.fold(Set.empty(), Set.insert),
 		max_growth: Linear,
 	}),

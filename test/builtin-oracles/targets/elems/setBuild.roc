@@ -108,8 +108,12 @@ source = |shape, keys, form| {
 		0 => { list: items, keeper: [], owned: if (keys.is_empty()) 0 else 1, hidden: [] }
 		1 => { list: items, keeper: items, owned: 0, hidden: [] }
 		2 => {
-			big = [(shape.fresh)(0), (shape.fresh)(1)].concat(items)
-			{ list: big.drop_first(2), keeper: [], owned: 1, hidden: [0, 1] }
+			if keys.is_empty() {
+				{ list: items, keeper: [], owned: 0, hidden: [] }
+			} else {
+				big = [(shape.fresh)(0), (shape.fresh)(1)].concat(items)
+				{ list: big.drop_first(2), keeper: [], owned: 1, hidden: [0, 1] }
+			}
 		}
 		3 => {
 			big = [(shape.fresh)(0)].concat(items)

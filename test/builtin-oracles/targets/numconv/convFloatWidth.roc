@@ -40,8 +40,8 @@ step = |b, delta| match delta {
 	0 => if (b.bitwise_and(0x7FFF_FFFF_FFFF_FFFF) >= 2) b - 2 else b
 	1 => if (b.bitwise_and(0x7FFF_FFFF_FFFF_FFFF) >= 1) b - 1 else b
 	2 => b
-	3 => b + 1
-	_ => b + 2
+	3 => if (b.bitwise_and(0x7FFF_FFFF_FFFF_FFFF) <= 0x7FFF_FFFF_FFFF_FFFE) b + 1 else b
+	_ => if (b.bitwise_and(0x7FFF_FFFF_FFFF_FFFF) <= 0x7FFF_FFFF_FFFF_FFFD) b + 2 else b
 }
 
 f64_bits : Input -> U64

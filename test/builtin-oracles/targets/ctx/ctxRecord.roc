@@ -1,5 +1,6 @@
 app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
 
+import pf.Bench
 import pf.Fuzz
 import pf.Star
 import Ctx
@@ -173,7 +174,7 @@ test! = |input| {
 			crash "a temporary released one statement late went undetected"
 		}
 		Star.mark!("mutant:late drop")
-		if changed == snapshot {
+		if Verdict.alias_check(changed.items, snapshot.items) != ChangedAlias and Verdict.alias_check(changed.label, snapshot.label) != ChangedAlias {
 			crash "a write through a retained alias went undetected"
 		}
 		Star.mark!("mutant:alias write")
@@ -191,10 +192,32 @@ sample = |n| List.repeat(0.U64, n).map_with_index(|_, k| (k * 2654435761) % 1000
 example : Str, List(U8), U8, U8, U8, U64 -> Fuzz.Example(Input)
 example = |name, steps, fixed, op, shape, n| Fuzz.example({ name, revision: "1", make: || { steps, fixed, op, shape, knob: n * 3 + 1, items: sample(n) } })
 
-target = Fuzz.target_with!({
+property = Fuzz.target_with!({
 	name: "ctxRecord",
 	generator: Verdict.input(Fuzz.list(Fuzz.u64, 200), |steps, fixed, op, shape, knob, items| { steps, fixed, op, shape, knob, items }),
 	examples: Verdict.examples(ops.len(), example),
 	test!,
 	show: Str.inspect,
 }).with_goals(Verdict.goals.concat(ops.map(op_name)).concat(["mutant:leaked alias", "mutant:late drop", "mutant:alias write", "mutant:skipped op"]))
+
+bench_churn : Rec -> Rec
+bench_churn = |rec| {
+	n = rec.items.len()
+	var $r = rec
+	for k in (0.U64).until(n) {
+		holder = Box.unbox(Box.box({ rec: $r, k }))
+		$r = { ..holder.rec, items: holder.rec.items.set(holder.k, holder.k) ?? [], label: holder.rec.label.with_ascii_uppercased() }
+	}
+	$r
+}
+
+target = Star.suite([
+	property,
+	Bench.in_place({
+		name: "record update churn through contexts",
+		cases: [128.U64, 256, 512, 1024, 2048, 4096],
+		setup: |n| build(Unique, sample(n)),
+		update: bench_churn,
+		max_growth: Linear,
+	}),
+])

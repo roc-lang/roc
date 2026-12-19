@@ -139,7 +139,10 @@ witness! = |c, observed, items| {
 test! : Input => Fuzz.Outcome
 test! = |input| {
 	c = case_of(input)
-	observed = Star.expect_allocs_at_most!(0, || lengths(c))
+	{ value: observed, stats } = Star.measure!("range_len", || lengths(c))
+	if stats.allocs != 0 or stats.reallocs != 0 or stats.requested_bytes != 0 {
+		crash "unexpected allocation in Dec range length"
+	}
 	expected_items = DecRangeModel.prefix(c, limit)
 	# Judge the claims before iterating: iterating past an `Ok` claim
 	# crashes inside `Iter.custom`.

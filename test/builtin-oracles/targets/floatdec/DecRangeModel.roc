@@ -76,24 +76,34 @@ DecRangeModel :: {}.{
 			_ => To
 		}
 
-	## The number of members, saturating at U128.highest (only the full
-	## range at one-atto steps has 2^128 members).
-	count : Case -> U128
-	count = |case| {
+	## The zero-based index of the last member, or `Err(Empty)`.
+	## Only the full range at one-atto steps has 2^128 members (last index U128.highest),
+	## which never overflows a U128 index.
+	last_index : Case -> Try(U128, [Empty])
+	last_index = |case| {
 		lower = case.lower
 		upper = case.upper
 		step = case.step
 		bound = bound_of(case.shape)
 		if step <= 0 or upper < lower or (upper == lower and bound == Exclusive) {
-			0
+			Err(Empty)
 		} else {
 			# Between two I128 values, the wrapped U128 difference is exact.
 			distance = upper.to_u128_wrap().minus_wrap(lower.to_u128_wrap())
 			parts = Limb.div(Limb.from(distance), step.to_u128_wrap())
 			whole = parts.quotient.lo
-			if (bound == Exclusive and parts.remainder == 0) whole else whole.plus_saturated(1)
+			Ok(if (bound == Exclusive and parts.remainder == 0) whole - 1 else whole)
 		}
 	}
+
+	## The number of members, saturating at U128.highest (only the full
+	## range at one-atto steps has 2^128 members).
+	count : Case -> U128
+	count = |case|
+		match last_index(case) {
+			Err(Empty) => 0
+			Ok(last) => last.plus_saturated(1)
+		}
 
 	## The k-th member (k < count), in attos.
 	member : Case, U128 -> I128
@@ -101,24 +111,28 @@ DecRangeModel :: {}.{
 
 	## The first `limit` members in iteration order.
 	prefix : Case, U64 -> List(I128)
-	prefix = |case, limit| {
-		total = count(case)
-		take = total.min(limit.to_u128())
-		down = direction_of(case.shape) == From
-		var $members = List.with_capacity(take.to_u64_wrap())
-		var $i = 0.U128
-		while $i < take {
-			k = if (down) total - 1 - $i else $i
-			$members = $members.append(member(case, k))
-			$i = $i + 1
+	prefix = |case, limit|
+		match last_index(case) {
+			Err(Empty) => []
+			Ok(last) => {
+				take = if (last < limit.to_u128()) last.to_u64_wrap() + 1 else limit
+				down = direction_of(case.shape) == From
+				var $members = List.with_capacity(take)
+				var $i = 0.U128
+				while $i < take.to_u128() {
+					k = if (down) last - $i else $i
+					$members = $members.append(member(case, k))
+					$i = $i + 1
+				}
+				$members
+			}
 		}
-		$members
-	}
 
 	## The exact length when it fits in a U64.
 	len : Case -> Try(U64, [Unknown])
-	len = |case| {
-		n = count(case)
-		if (n <= U64.highest.to_u128()) Ok(n.to_u64_wrap()) else Err(Unknown)
-	}
+	len = |case|
+		match last_index(case) {
+			Err(Empty) => Ok(0)
+			Ok(last) => if (last < U64.highest.to_u128()) Ok(last.to_u64_wrap() + 1) else Err(Unknown)
+		}
 }

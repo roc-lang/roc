@@ -154,7 +154,7 @@ test! = |input| {
 	tokens = tokens_of(input)
 	want = expected(mode, tokens)
 	decoded = Star.measure!("decode record", || decode(format, tokens))
-	if decoded.stats.allocs + decoded.stats.reallocs > 40 * tokens.len() + 200 {
+	if decoded.stats.allocs + decoded.stats.reallocs > 16 * tokens.len() + 64 or decoded.stats.requested_bytes > 1024 * tokens.len() + 4096 {
 		crash "record decoding exceeded its budget: ${Str.inspect(decoded.stats)}"
 	}
 	got = decoded.value.map_ok(|r| r.value)
@@ -191,13 +191,18 @@ test! = |input| {
 		Err(_) => {}
 	}
 	match want {
-		Value(_) => Star.mark!(if (mode == 0) "decoded exact names" else "decoded renamed names")
+		Value(_) => {
+			Star.mark!(if (mode == 0) "decoded exact names" else "decoded renamed names")
+			typo_tokens = tokens.map(|t| if (t == "alpha") "alphb" else t)
+			typo_got = decode(AnyCandidate, typo_tokens).map_ok(|r| r.value)
+			if judge(Missing(["alpha"]), typo_got) == Correct {
+				crash "a same-size typo candidate went undetected"
+			}
+			Star.mark!("mutant:first candidate of the right size")
+		}
 		Bad => Star.mark!("bad token")
 		Missing(_) => Star.mark!("missing field")
 		Unspecified => Star.mark!("repeated field")
-	}
-	if tokens.any(|t| t == "alphb" or t == "beta_gammb") and judge(want, decode(AnyCandidate, tokens).map_ok(|r| r.value)) != Correct {
-		Star.mark!("mutant:first candidate of the right size")
 	}
 	Fuzz.keep
 }
@@ -253,7 +258,7 @@ property = Fuzz.target_with!({
 ## Each unknown key is resolved with one for_size lookup and skipped.
 skipping = Bench.workload({
 	name: "skip unknown keys",
-	cases: [64, 256, 1024],
+	cases: [64, 128, 256, 512, 1024, 2048, 4096],
 	setup: |n| List.repeat(["delta", "v"], n).join_map(|x| x).concat(["alpha", "1", "beta_gamma", "b", "c", "c"]),
 	run: |tokens| {
 		decoded : Try({ value : Rec, rest : RecordFormat.State }, _)

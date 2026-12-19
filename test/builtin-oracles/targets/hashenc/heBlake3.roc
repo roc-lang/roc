@@ -75,8 +75,23 @@ target = Star.suite([
 			("63 bytes", named(List.repeat(3, 63), [], 0, [4])),
 			("64 bytes", named(List.repeat(4, 64), [], 0, [5, 0])),
 			("65 bytes", named(List.repeat(5, 65), [], 0, [6])),
+			("merkle tree > 8 KiB", vector(9000, [10, 10, 10, 10])),
 		],
 	),
 	Bench.workload({ name: "BLAKE3 hash", cases: CryptoOracle.sizes, setup: |n| List.repeat(0x61, n), run: |bytes| Crypto.BLAKE3.hash(bytes).to_bytes(), max_growth: Linear }),
 	Bench.workload({ name: "BLAKE3 write", cases: CryptoOracle.sizes, setup: |n| List.repeat(0x61, n), run: |bytes| Crypto.BLAKE3.Hasher.empty().write(bytes).finish().to_bytes(), max_growth: Linear }),
+	Bench.workload({
+		name: "BLAKE3 hash_chunks",
+		cases: [128.U64, 256, 512, 1024, 2048, 4096],
+		setup: |n| List.repeat(List.repeat(0x61, 64), n),
+		run: |chunks| Crypto.BLAKE3.hash_chunks(chunks.iter()).to_bytes(),
+		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "BLAKE3 multi-write",
+		cases: [128.U64, 256, 512, 1024, 2048, 4096],
+		setup: |n| List.repeat(List.repeat(0x61, 64), n),
+		run: |chunks| chunks.fold(Crypto.BLAKE3.Hasher.empty(), Crypto.BLAKE3.Hasher.write).finish().to_bytes(),
+		max_growth: Linear,
+	}),
 ])

@@ -275,7 +275,20 @@ scan16 = |units| {
 	$sum
 }
 
+## Load every full U32x4 vector of a list: linear in its length.
+scan32 : List(U32) -> U64
+scan32 = |units| {
+	var $sum = 0.U64
+	var $i = 0
+	while $i + 4 <= units.len() {
+		$sum = $sum + (U32x4.load_units(units, $i) ?? crash "in bounds").sum_lanes().to_u64()
+		$i = $i + 4
+	}
+	$sum
+}
+
 target = Star.suite([
 	property,
 	Bench.workload({ name: "scan U16x8", cases: [1024, 4096, 16384, 65536], setup: |n| List.repeat(7.U16, n + 1).drop_first(1), run: scan16, max_growth: Linear }),
+	Bench.workload({ name: "scan U32x4", cases: [1024, 4096, 16384, 65536], setup: |n| List.repeat(7.U32, n + 1).drop_first(1), run: scan32, max_growth: Linear }),
 ])

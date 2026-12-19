@@ -89,7 +89,13 @@ check! = |shape, decoded, input| {
 		crash "Dict.parser_for (${shape.name}) decoded ${Str.inspect(DictModel.observe(shape, decoded))}, expected ${Str.inspect(model)}"
 	}
 	built = shaped(shape, input.pairs)
-	if Fuzz.encode(built) != Fuzz.encode(decoded) {
+	encoded_built = Star.measure!("encode built", || Fuzz.encode(built))
+	encoded_decoded = Star.measure!("encode decoded", || Fuzz.encode(decoded))
+	encoded_len = encoded_built.value.len()
+	if encoded_built.stats.allocs + encoded_built.stats.reallocs > 40 or encoded_built.stats.requested_bytes > 4 * encoded_len + 512 {
+		crash "Dict.encoder_for (${shape.name}) exceeded its budget: ${Str.inspect(encoded_built.stats)}"
+	}
+	if encoded_built.value != encoded_decoded.value {
 		crash "Dict.encoder_for (${shape.name}) encoded equal dictionaries in the same order differently"
 	}
 	# Equal content with a different history: reverse insertion order,

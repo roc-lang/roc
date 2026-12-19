@@ -1,5 +1,6 @@
 app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
 
+import pf.Bench
 import pf.Fuzz
 import pf.Star
 import Exact
@@ -275,7 +276,7 @@ test! = |input| {
 example : Str, U16, List(U8), U8, U8 -> Fuzz.Example(Input)
 example = |name, lead, sig, trail, point| Fuzz.example({ name, revision: "1", make: || { lead, sig, trail, point, flaw: 0, flaw_digit: 0, shape: 0 } })
 
-target = Fuzz.target_with!({
+property = Fuzz.target_with!({
 	name: "convDigits",
 	generator,
 	examples: [
@@ -344,3 +345,21 @@ target = Fuzz.target_with!({
 		"mutant:allocating conversion",
 	]),
 )
+
+target = Star.suite([
+	property,
+	Bench.workload({
+		name: "U128.from_int_digits",
+		cases: [64.U64, 128, 256, 512, 1024, 2048],
+		setup: |n| List.repeat(0.U8, n).concat([4, 2]),
+		run: U128.from_int_digits,
+		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "F64.from_dec_digits",
+		cases: [64.U64, 128, 256, 512, 1024, 2048],
+		setup: |n| (List.repeat(0.U8, n).concat([4, 2]), List.repeat(0.U8, n).concat([5])),
+		run: F64.from_dec_digits,
+		max_growth: Linear,
+	}),
+])

@@ -1,5 +1,6 @@
 app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
 
+import pf.Bench
 import pf.Fuzz
 import pf.Star
 import Ctx
@@ -153,10 +154,32 @@ test! = |input| {
 example : Str, List(U8), U8, U8, U8, U64 -> Fuzz.Example(Input)
 example = |name, steps, fixed, op, shape, n| Fuzz.example({ name, revision: "1", make: || { steps, fixed, op, shape, knob: n * 3 + 1, count: n.to_u8_wrap() } })
 
-target = Fuzz.target_with!({
+property = Fuzz.target_with!({
 	name: "ctxSet",
 	generator: Verdict.input(Fuzz.u8, |steps, fixed, op, shape, knob, count| { steps, fixed, op, shape, knob, count }),
 	examples: Verdict.examples(ops.len(), example),
 	test!,
 	show: Str.inspect,
 }).with_goals(Verdict.goals.concat(ops.map(op_name)).concat(["mutant:leaked alias", "mutant:late drop", "mutant:alias write", "mutant:skipped op"]))
+
+bench_churn : Set(Str) -> Set(Str)
+bench_churn = |set| {
+	n = set.len()
+	var $s = set
+	for k in (0.U64).until(n) {
+		holder = Box.unbox(Box.box({ set: $s, k }))
+		$s = holder.set.remove(item(holder.k)).insert(item(holder.k + n))
+	}
+	$s
+}
+
+target = Star.suite([
+	property,
+	Bench.in_place({
+		name: "set churn through contexts",
+		cases: [128.U64, 256, 512, 1024, 2048, 4096],
+		setup: |n| build(Unique, n),
+		update: bench_churn,
+		max_growth: Linear,
+	}),
+])

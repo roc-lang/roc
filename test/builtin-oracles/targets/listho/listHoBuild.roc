@@ -173,6 +173,18 @@ nothing! = |count| {
 	if repeated.value.len() != count or repeated.value.capacity() < count {
 		crash "repeat of {}: wrong length or capacity"
 	}
+	single_zst = List.single({})
+	reversed_zst = Star.measure!("rev of {}", || repeated.value.rev())
+	inserted_zst = Star.measure!("insert of {}", || single_zst.insert(0, {}))
+	prefetched_zst = Star.measure!("prefetched of {}", || repeated.value.prefetched(0))
+	sub_zst = Star.measure!("subscript of {}", || single_zst.subscript(0))
+	ListHoProbe.calls!("rev of {}", 0, reversed_zst.stats)
+	ListHoProbe.calls!("insert of {}", 0, inserted_zst.stats)
+	ListHoProbe.calls!("prefetched of {}", 0, prefetched_zst.stats)
+	ListHoProbe.calls!("subscript of {}", 0, sub_zst.stats)
+	if reversed_zst.value != List.repeat({}, count) or inserted_zst.value != Ok([{}, {}]) or prefetched_zst.value != List.repeat({}, count) or sub_zst.value != Ok({}) {
+		crash "ZST list build ops wrong result"
+	}
 }
 
 ## capacity on every shape, then filling a uniquely owned list to it.
@@ -215,6 +227,7 @@ shapes! = |{ keys, index, .. }, shape, make, pad, heap| {
 	items = ListHoProbe.fresh(keys, make)
 	items_heap = ListHoProbe.heap_sum(items, heap)
 	kept_items = if (retained) 0 else items_heap
+	pad_heap = if (shape == Slice and n > 0) heap(make(253, n + 1)) + heap(make(255, n + 2)) else 0
 	_ = ListHoProbe.run!({
 		label: "is_empty",
 		keys,
@@ -263,7 +276,7 @@ shapes! = |{ keys, index, .. }, shape, make, pad, heap| {
 		op: |xs| xs.rev(),
 		expected: backwards(items),
 		storage: ListHoProbe.own,
-		owned: kept_items,
+		owned: kept_items + pad_heap,
 		limit: if (n == 0) 0 else 1,
 	})
 	_ = ListHoProbe.run!({
@@ -276,7 +289,7 @@ shapes! = |{ keys, index, .. }, shape, make, pad, heap| {
 		op: |xs| xs.rev().rev(),
 		expected: items,
 		storage: ListHoProbe.own,
-		owned: kept_items,
+		owned: kept_items + pad_heap,
 		limit: if (n == 0) 0 else 2,
 	})
 	for at in [0, n // 2, n + 1000] {
@@ -290,7 +303,7 @@ shapes! = |{ keys, index, .. }, shape, make, pad, heap| {
 			op: |xs| xs.prefetched(at),
 			expected: items,
 			storage: if (retained) ListHoProbe.borrowed else ListHoProbe.own,
-			owned: kept_items,
+			owned: kept_items + pad_heap,
 			limit: 0,
 		})
 	}

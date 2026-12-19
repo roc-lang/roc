@@ -22,8 +22,8 @@ HashProbe :: {}.{
 		var $found = 0
 		var $s = 0
 		while $s < trials {
-			table = Set.single(Probe.{ value: a, salt: salt + $s, hash: hash_a })
-			if table.contains(Probe.{ value: b, salt: salt + $s, hash: hash_b }) {
+			table = Set.single(Probe.{ value: a, salt: salt.plus_wrap($s), hash: hash_a })
+			if table.contains(Probe.{ value: b, salt: salt.plus_wrap($s), hash: hash_b }) {
 				$found = $found + 1
 			}
 			$s = $s + 1

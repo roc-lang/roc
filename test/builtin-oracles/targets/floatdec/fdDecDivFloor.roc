@@ -60,6 +60,7 @@ test! = |input| {
 		_ => Bool.False
 	}
 	if !runs {
+		_ = Star.measure!("floor skipped", || a)
 		Star.mark!("floor skipped")
 		return Fuzz.keep
 	}
@@ -93,10 +94,10 @@ test! = |input| {
 		Star.mark!("fraction beyond 18 places")
 		mutant!("mutant:floors-truncated-quotient", expected, -2, WrongFloor)
 	}
-	mutant!("mutant:allocates", expected, floored, Correct)
 	if judge(expected, floored, 1) != Allocated {
 		crash "a heap allocation went undetected"
 	}
+	Star.mark!("mutant:allocates")
 	Fuzz.keep
 }
 

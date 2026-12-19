@@ -240,7 +240,9 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 				if value.is_ok() {
 					crash "copy then set accepted arguments outside the list"
 				}
-				ListMut.require(ListMut.footprint(info, { ..rejected, discarded: (kind.weight)(v) }, stats), "copy then set out of bounds", stats)
+				copy_calls = if (in_range and count > 0 and info.storage == Aliased) 1 else 0
+				temp_freed = if (info.storage == Aliased) stats.allocs else 0
+				ListMut.require(ListMut.footprint(info, { ..rejected, calls: copy_calls, discarded: (kind.weight)(v) + temp_freed }, stats), "copy then set out of bounds", stats)
 				{ cells, list: ListMut.build(values, kind, 0) }
 			}
 		}
@@ -256,6 +258,10 @@ test! : Case => Fuzz.Outcome
 test! = |case| {
 	if case.values.len() > 24 or case.steps.len() > 24 {
 		return Fuzz.reject
+	}
+	if case.steps.is_empty() {
+		_ = Star.measure!("empty", || List.with_capacity(0))
+		{}
 	}
 	Star.expect_no_leaks!(|| ListMut.run_cells!(case.values, case.steps, step!, ListMut.plain_kind))
 	Star.expect_no_leaks!(|| ListMut.run_cells!(case.values, case.steps, step!, ListMut.text_kind))

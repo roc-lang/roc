@@ -101,6 +101,10 @@ ListHoProbe :: {}.{
 	heap_none : a -> U64
 	heap_none = |_| 0
 
+	## Zero-sized items: `List({})` has no buffer or element storage.
+	zst : U8, U64 -> {}
+	zst = |_, _| {}
+
 	## Heap objects the items own, summed with an explicit loop.
 	heap_sum : List(a), (a -> U64) -> U64
 	heap_sum = |items, heap| {
@@ -125,16 +129,20 @@ ListHoProbe :: {}.{
 		$out
 	}
 
-	## The items between two pads that own no heap storage.
+	## The items between two freshly constructed pads. For heap-allocated
+	## element families (`Str`, `List(Str)`), the pads own heap storage so
+	## dropping an unshared `Slice` must decref hidden prefix and suffix items.
 	framed : List(U8), (U8, U64 -> a), a -> List(a)
-	framed = |keys, make, pad| {
-		var $out = List.with_capacity(keys.len() + 2).append(pad)
+	framed = |keys, make, _| {
+		front = make(253, keys.len() + 1)
+		back = make(255, keys.len() + 2)
+		var $out = List.with_capacity(keys.len() + 2).append(front)
 		var $i = 0
 		while $i < keys.len() {
 			$out = $out.append(make(keys.get($i) ?? crash "framed index", $i))
 			$i = $i + 1
 		}
-		$out.append(pad)
+		$out.append(back)
 	}
 
 	## The storage an input of `shape` lives in: the list itself, or the

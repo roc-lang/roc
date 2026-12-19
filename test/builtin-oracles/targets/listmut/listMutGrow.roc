@@ -196,7 +196,7 @@ step! = |{ shape, op }, values, carried, kind| {
 			Star.mark!(if (room) "reserve had room" else "reserve grew")
 			if !room and extra > 0 {
 				# Rounding the request up to a growth step.
-				if n + extra + 1 == want {
+				if value.capacity() == n + extra + 1 or want == value.capacity() + 1 {
 					crash "rounding a reservation up went undetected"
 				}
 				Star.mark!("mutant:rounded reservation")
@@ -216,7 +216,7 @@ step! = |{ shape, op }, values, carried, kind| {
 			Star.mark!(if (info.spare > 0) "release trimmed" else "release tight")
 			if info.spare > 0 {
 				# Returning the list untouched.
-				if n + info.spare == n {
+				if value.capacity() == n + info.spare {
 					crash "an untrimmed list went undetected"
 				}
 				Star.mark!("mutant:kept excess")
@@ -251,6 +251,10 @@ test! : Case => Fuzz.Outcome
 test! = |case| {
 	if case.values.len() > 24 or case.steps.len() > 24 {
 		return Fuzz.reject
+	}
+	if case.steps.is_empty() {
+		_ = Star.measure!("empty", || List.with_capacity(0))
+		{}
 	}
 	Star.expect_no_leaks!(|| ListMut.run!(case.values, case.steps, step!, ListMut.plain_kind))
 	Star.expect_no_leaks!(|| ListMut.run!(case.values, case.steps, step!, ListMut.text_kind))

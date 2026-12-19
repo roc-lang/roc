@@ -6,6 +6,7 @@ List.chunks_of listHoSplit
 List.concat listConcat
 List.contains listHoSearch
 List.count_if listHoKeep
+List.cycle listHoIter
 List.decode listHoCodec
 List.drop_first listHoPrefix
 List.drop_if listHoKeep

@@ -179,7 +179,7 @@ reference = |m, op|
 					if k % 3 == c % 3 {
 						acc
 					} else {
-						DictModel.insert(DictModel.insert(acc, k, v), (k + c) % 32, v.plus_wrap(1))
+						DictModel.insert(DictModel.insert(acc, k, v), (k + (c % 32)) % 32, v.plus_wrap(1))
 					},
 			)
 		InsertAll(pairs) => DictModel.from_pairs(pairs).fold(m, |acc, (k, v)| DictModel.insert(acc, k, v))
@@ -276,7 +276,7 @@ apply = |shape, model, dict, p, op|
 					if rk % 3 == c % 3 {
 						Dict.empty()
 					} else {
-						Dict.from_list([(k, v), ((shape.key)((rk + c) % 32), (shape.value)((shape.value_raw)(v).plus_wrap(1)))])
+						Dict.from_list([(k, v), ((shape.key)((rk + (c % 32)) % 32), (shape.value)((shape.value_raw)(v).plus_wrap(1)))])
 					}
 				},
 			)
@@ -319,7 +319,7 @@ cost : U64, U64, Star.Stats, Bool -> Cost
 cost = |work, reserved, stats, no_change|
 	if no_change and (stats.allocs + stats.reallocs > 0 or stats.requested_bytes > 0) {
 		Copied
-	} else if stats.allocs + stats.reallocs > 24 * work + 32 or stats.requested_bytes > 4096 + 4096 * work + 256 * reserved {
+	} else if stats.allocs + stats.reallocs > 16 * work + 32 or stats.requested_bytes > 4096 + 1024 * (work + reserved) {
 		OverBudget
 	} else {
 		Correct
@@ -585,8 +585,13 @@ run! = |shape, input| {
 		dict = $dict
 		observed = Star.measure!("operation", || apply(shape, before_model, dict, prepared, op))
 		work = before_model.len() + 8
+		reserve_arg = match op {
+			Reserve(extra) => extra.to_u64()
+			WithCapacity(cap) => cap.to_u64()
+			_ => 0
+		}
 		no_change = unchanged(before_model, op)
-		match cost(work, before_capacity, observed.stats, no_change) {
+		match cost(work, before_capacity + reserve_arg, observed.stats, no_change) {
 			Correct => {}
 			reason => crash "Dict.${label(op)} (${shape.name}) ${Str.inspect(reason)}: ${Str.inspect(observed.stats)}"
 		}
@@ -750,6 +755,12 @@ property = Fuzz.target_with!({
 	"in place",
 	"released exactly once",
 	"copy on write",
+	"shared clear",
+	"unique clear",
+	"unique input",
+	"shared input",
+	"sliced input",
+	"spare input",
 	"mutant:length-only equality",
 	"mutant:lost entry",
 	"mutant:stale value",
@@ -779,11 +790,11 @@ table = |n| List.from_iter((0.U64).until(n).iter()).fold(Dict.with_capacity(n), 
 
 target = Star.suite([
 	property,
-	Bench.workload({
+	Bench.in_place({
 		name: "update every key",
 		cases: sizes,
-		setup: |n| (table(n), List.from_iter((0.U64).until(n).iter()).map(|i| "key-${i.to_str()}-padded-beyond-small")),
-		run: |(d, keys)| keys.fold(d, |acc, k| acc.update(k, extend)),
+		setup: |n| { dict: table(n), keys: List.from_iter((0.U64).until(n).iter()).map(|i| "key-${i.to_str()}-padded-beyond-small") },
+		update: |{ dict, keys }| { dict: keys.fold(dict, |acc, k| acc.update(k, extend)), keys },
 		max_growth: Linear,
 	}),
 	Bench.workload({
@@ -791,6 +802,13 @@ target = Star.suite([
 		cases: sizes,
 		setup: table,
 		run: |d| (d.keys(), d.values()),
+		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "get and contains",
+		cases: sizes,
+		setup: |n| (table(n), List.from_iter((0.U64).until(n).iter()).map(|i| "key-${i.to_str()}-padded-beyond-small")),
+		run: |(d, keys)| keys.fold(0.U64, |hits, k| hits + (if (d.contains(k) and d.get(k).is_ok()) 1 else 0)),
 		max_growth: Linear,
 	}),
 ])

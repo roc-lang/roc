@@ -260,10 +260,10 @@ witness! = |x, y, e, o| {
 	if x == 0 and y == 0 {
 		Star.mark!("zeros")
 	}
-	mutant!("mutant:allocates", x, y, e, o, Correct)
 	if judge(x, y, e, o, 1) != Allocated {
 		crash "a heap allocation went undetected"
 	}
+	Star.mark!("mutant:allocates")
 }
 
 ## Every arithmetic operation must match the exact model, the crashing forms

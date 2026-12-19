@@ -58,14 +58,15 @@ generator = {
 ## Offsets at both sides of the last valid one, at the end, near the
 ## largest index, misaligned, and random.
 index_of : Lanes.Piece, U64 -> U64
-index_of = |p, len| match p.kind % 8 {
+index_of = |p, len| match p.kind % 9 {
 	0 => 0
 	1 => len.minus_saturated(16)
 	2 => len.minus_saturated(15)
 	3 => len
 	4 => U64.highest
-	5 => U64.highest - 14
-	6 => 1
+	5 => U64.highest - 15
+	6 => U64.highest - 14
+	7 => 1
 	_ => p.raw % (len + 1)
 }
 
@@ -141,10 +142,11 @@ load! = |mem, case, shape, index| {
 	snapshot = copy(case.bytes)
 	parent = pad(case.before).concat(snapshot).concat(pad(case.after))
 	source = match shape {
+		Unique => copy(case.bytes)
 		Shared => case.bytes
 		SharedSlice => parent.sublist({ start: case.before.to_u64(), len: snapshot.len() })
 		Spare => copy(case.bytes).reserve(case.spare.to_u64())
-		_ => sole_slice(case.bytes, case.before, case.after)
+		SoleSlice => sole_slice(case.bytes, case.before, case.after)
 	}
 	live = Star.live_alloc_count!()
 	measured = Star.measure!("load", || (mem.load)(source, index))
@@ -209,7 +211,10 @@ store! = |mem, case, shape, index, bits| {
 					crash "${label} left more than its copy alive"
 				}
 				if result != snapshot {
-					# Writing through to the alias would have shown here.
+					# Writing through to the alias would make case.bytes equal result.
+					if case.bytes == result {
+						crash "an aliased write went undetected"
+					}
 					Star.mark!("mutant:store/aliased-write")
 				}
 			} else {
@@ -231,12 +236,12 @@ store! = |mem, case, shape, index, bits| {
 					Star.mark!("mutant:store/offset-minus-1")
 				}
 			}
-			if Err(OutOfBounds) == measured.value {
-				crash "unreachable"
+			if measured.value == Err(OutOfBounds) {
+				crash "store returned OutOfBounds on an in-bounds offset"
 			}
 			if index + 16 == snapshot.len() {
 				# Refusing the last valid offset.
-				if Err(OutOfBounds) == expected {
+				if measured.value == Err(OutOfBounds) or Ok(result) == Err(OutOfBounds) {
 					crash "a store refusing the last offset went undetected"
 				}
 				Star.mark!("mutant:store/rejects-last")
@@ -249,13 +254,16 @@ store! = |mem, case, shape, index, bits| {
 			}
 			if index < U64.highest - 15 and index + 15 == snapshot.len() and snapshot.len() >= 15 {
 				# A bound one too loose writes one byte past the end.
-				if Ok(snapshot) == expected {
-					crash "unreachable"
+				if measured.value == Ok(snapshot) {
+					crash "a store accepting one past the end went undetected"
 				}
 				Star.mark!("mutant:store/accepts-past-end")
 			}
 			if index > U64.highest - 16 and index.plus_wrap(16) <= snapshot.len() {
 				# `index + 16 <= len` with a wrapping sum accepts this index.
+				if measured.value == Ok(snapshot) or expected == Ok(snapshot) {
+					crash "a wrapped store bound went undetected"
+				}
 				Star.mark!("mutant:store/wrapped-bound")
 			}
 		}
@@ -342,6 +350,7 @@ iter! = |case, shape| {
 	snapshot = copy(case.bytes)
 	parent = pad(case.before).concat(snapshot).concat(pad(case.after))
 	source = match shape {
+		Unique => copy(case.bytes)
 		Shared => case.bytes
 		SharedSlice => parent.sublist({ start: case.before.to_u64(), len: snapshot.len() })
 		_ => sole_slice(case.bytes, case.before, case.after)
@@ -422,7 +431,7 @@ test! = |case| {
 		copying_control!(mem, case, index, bits)
 		settled!("control", before_control)
 	}
-	for shape in [Shared, SoleSlice, SharedSlice] {
+	for shape in [Unique, Shared, SoleSlice, SharedSlice] {
 		before_iter = Star.live_alloc_count!()
 		iter!(case, shape)
 		settled!("iter_list check", before_iter)
@@ -518,6 +527,6 @@ scan = |bytes| {
 target = Star.suite([
 	property,
 	Bench.workload({ name: "append_to growth", cases: [1024, 4096, 16384, 65536], setup: |n| n, run: appends, max_growth: Linear }),
-	Bench.workload({ name: "store sweep", cases: [1024, 4096, 16384, 65536], setup: |n| List.repeat(0.U8, 16 * n), run: stores, max_growth: Linear }),
+	Bench.in_place({ name: "store sweep", cases: [1024, 4096, 16384, 65536], setup: |n| List.repeat(0.U8, 16 * n), update: stores, max_growth: Linear }),
 	Bench.workload({ name: "iter_list scan", cases: [1024, 4096, 16384, 65536], setup: |n| List.repeat(3.U8, 16 * n + 5), run: scan, max_growth: Linear }),
 ])

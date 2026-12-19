@@ -1,5 +1,6 @@
 app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
 
+import pf.Bench
 import pf.Fuzz
 import pf.Star
 import FloatOrder
@@ -157,6 +158,13 @@ plain64 = |lower, upper, shape|
 		_ => F64.range_exclusive_to(lower, upper).iter()
 	}
 
+plain32 : F32, F32, Shape -> Iter(F32)
+plain32 = |lower, upper, shape|
+	match shape {
+		InclusiveTo => F32.range_inclusive_to(lower, upper).iter()
+		_ => F32.range_exclusive_to(lower, upper).iter()
+	}
+
 count_walk : Iter(a) -> U64
 count_walk = |it| it.fold(0, |n, _| n + 1)
 
@@ -192,7 +200,6 @@ witness! = |input, expected, o| {
 		Star.mark!("inclusive on a sum")
 		mutant!("mutant:inclusive-drops-upper", expected, { ..o, items: o.items.drop_last(1), walked: o.walked - 1 }, WrongCount)
 		mutant!("mutant:claims-one-too-many", expected, { ..o, len: Ok(5), iter_len: Ok(5) }, WrongLength)
-		mutant!("mutant:iter-drops-claim", expected, { ..o, iter_len: Err(Unknown) }, if (o.len == Err(Unknown)) Correct else LengthNotExact)
 	}
 	if expected.len() == 1 and o.items == [FloatOrder.boundary(if (input.double) FloatOrder.double else FloatOrder.single, 15)] {
 		Star.mark!("stalled sum")
@@ -205,6 +212,7 @@ witness! = |input, expected, o| {
 	if expected.is_empty() and o.len == Ok(0) {
 		Star.mark!("known empty")
 		mutant!("mutant:empty-claims-one", expected, { ..o, len: Ok(1), iter_len: Ok(1) }, WrongLength)
+		mutant!("mutant:iter-drops-claim", expected, { ..o, iter_len: Err(Unknown) }, LengthNotExact)
 	}
 	if expected.len() == 3 and o.len == Err(Unknown) {
 		Star.mark!("unknown length")
@@ -271,6 +279,13 @@ test! = |input| {
 			claims!(model, range_len, iter_len, Str.inspect({ double: input.double, lower: lower_bits, step: step_bits, shape }))
 			{ value: walked, stats } = Star.measure!("iterate", || count_walk(range32(lower, upper, step, shape).take_first(limit)))
 			items = range32(lower, upper, step, shape).take_first(limit).fold([], |acc, x| acc.append(F32.to_bits(x).to_u64()))
+			if step == 1 and shape != DirectFrom and !(shape == DirectTo(Exclusive)) and !(shape == DirectTo(Inclusive)) {
+				plain = plain32(lower, upper, shape).take_first(limit).fold([], |acc, x| acc.append(F32.to_bits(x).to_u64()))
+				if plain != items {
+					crash "F32 default step of one differs from step_by(1)"
+				}
+				Star.mark!("default step")
+			}
 			{
 				expected: model,
 				observed: { items, walked, len: range_len, iter_len },
@@ -282,10 +297,10 @@ test! = |input| {
 		crash "float range ${Str.inspect(verdict)} for ${Str.inspect({ double: input.double, lower: lower_bits, step: step_bits, shape })}: expected ${Str.inspect(expected)}, got ${Str.inspect(observed)}"
 	}
 	witness!(input, expected, observed)
-	mutant!("mutant:allocates", expected, observed, Correct)
 	if judge(expected, observed, 1) != Allocated {
 		crash "a heap allocation went undetected"
 	}
+	Star.mark!("mutant:allocates")
 	Fuzz.keep
 }
 
@@ -293,7 +308,7 @@ sample : Bool, U64, U64, U8, U8, U8 -> Input
 sample = |double, lower, step, count, offset, shape|
 	Input.{ double, lower: { kind: 1, raw: lower }, step: { kind: 1, raw: step }, upper: { kind: 1, raw: 0 }, count, offset, shape }
 
-target = Fuzz.target_with!({
+property = Fuzz.target_with!({
 	examples: [
 		# 0.1 three times: 0, 0.1, 0.2 below the third sum 0.30000000000000004.
 		Fuzz.example({ name: "exclusive-on-sum", revision: "1", make: || sample(Bool.True, 0, 0x3fb999999999999a, 3, 0, 0) }),
@@ -339,4 +354,22 @@ target = Fuzz.target_with!({
 	"mutant:claims-zero",
 	"mutant:multiplies-instead-of-adds",
 	"mutant:allocates",
+])
+
+target = Star.suite([
+	property,
+	Bench.workload({
+		name: "F64 stepped range",
+		cases: [1024.U64, 2048, 4096, 8192, 16384, 32768],
+		setup: |n| F64.range_inclusive_to(0.0, n.to_f64()).step_by(1.0),
+		run: |r| r.iter().fold(0.U64, |c, _| c + 1),
+		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "F32 stepped range",
+		cases: [1024.U64, 2048, 4096, 8192, 16384, 32768],
+		setup: |n| F32.range_inclusive_to(0.0, n.to_f32()).step_by(1.0),
+		run: |r| r.iter().fold(0.U64, |c, _| c + 1),
+		max_growth: Linear,
+	}),
 ])

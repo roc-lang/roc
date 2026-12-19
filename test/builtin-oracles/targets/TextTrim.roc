@@ -179,6 +179,26 @@ TextTrim :: {}.{
 		TextProbe.check(expected, view.value)
 		TextProbe.check(expected.append(33), view.value.concat("!"))
 		TextProbe.check(snapshot, owner)
+		for kind in TextProbe.shapes {
+			{ value: tv, holder: th, holder_bytes: thb } = TextProbe.shape(text, kind)
+			shaped = Star.measure!("shape", || trim(tv))
+			TextProbe.check_budget(TextProbe.none, shaped.stats)
+			TextProbe.check(expected, shaped.value)
+			TextProbe.check(thb, th)
+		}
+		static_trimmed = "  \u(00a0)static-literal-body-longer-than-24-bytes\t  "
+		static_core = "static-literal-body-longer-than-24-bytes"
+		static_expected = match side {
+			Left => "${static_core}\t  "
+			Right => "  \u(00a0)${static_core}"
+			Both => static_core
+		}
+		static_res = Star.measure!("static trim", || trim(static_trimmed))
+		TextProbe.check_budget(TextProbe.none, static_res.stats)
+		if static_res.value != static_expected {
+			crash "trim disagreed on static literal"
+		}
+
 		if expected.len() >= 24 and n > expected.len() {
 			Star.mark!("interior slice")
 		}
@@ -236,6 +256,8 @@ TextTrim :: {}.{
 		Star.suite([
 			property,
 			Bench.workload({ name: "all spaces", cases: TextProbe.sizes, setup: |n| " ".repeat(n), run: trim, max_growth: Linear }),
+			Bench.workload({ name: "multibyte unicode spaces", cases: TextProbe.sizes, setup: |n| "\u(3000)".repeat(n), run: trim, max_growth: Linear }),
+			Bench.workload({ name: "already trimmed", cases: TextProbe.sizes, setup: |n| "a".repeat(n), run: trim, max_growth: Constant }),
 		])
 	}
 }

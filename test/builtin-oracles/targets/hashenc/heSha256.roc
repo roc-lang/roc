@@ -55,4 +55,18 @@ target = Star.suite([
 	),
 	Bench.workload({ name: "SHA-256 hash", cases: CryptoOracle.sizes, setup: |n| List.repeat(0x61, n), run: |bytes| Crypto.SHA256.hash(bytes).to_bytes(), max_growth: Linear }),
 	Bench.workload({ name: "SHA-256 write", cases: CryptoOracle.sizes, setup: |n| List.repeat(0x61, n), run: |bytes| Crypto.SHA256.Hasher.empty().write(bytes).finish().to_bytes(), max_growth: Linear }),
+	Bench.workload({
+		name: "SHA-256 hash_chunks",
+		cases: [128.U64, 256, 512, 1024, 2048, 4096],
+		setup: |n| List.repeat(List.repeat(0x61, 64), n),
+		run: |chunks| Crypto.SHA256.hash_chunks(chunks.iter()).to_bytes(),
+		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "SHA-256 multi-write",
+		cases: [128.U64, 256, 512, 1024, 2048, 4096],
+		setup: |n| List.repeat(List.repeat(0x61, 64), n),
+		run: |chunks| chunks.fold(Crypto.SHA256.Hasher.empty(), Crypto.SHA256.Hasher.write).finish().to_bytes(),
+		max_growth: Linear,
+	}),
 ])

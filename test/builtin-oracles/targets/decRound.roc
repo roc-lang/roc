@@ -115,8 +115,8 @@ test! = |input| {
 	x = Dec.from_attos(x_attos)
 
 	# Scalar arithmetic has no heap storage, so both allocations and bytes are zero.
-	observed = Star.expect_allocs_at_most!(
-		0,
+	{ value: observed, stats } = Star.measure!(
+		"round",
 		|| {
 			rounded: Dec.round_try(x),
 			floored: Dec.floor_try(x),
@@ -124,6 +124,9 @@ test! = |input| {
 			truncated: Dec.trunc(x),
 		},
 	)
+	if stats.allocs != 0 or stats.reallocs != 0 or stats.requested_bytes != 0 {
+		crash "unexpected allocation in Dec rounding"
+	}
 
 	{ rounded, floored, ceiled, truncated } = observed
 	verdict = check(x_attos, observed)

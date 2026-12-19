@@ -208,7 +208,7 @@ change : Spec, U8 -> Spec
 change = |spec, at| {
 	i = at.to_u64() % U64.max(1, spec.items.len())
 	match spec.kind {
-		2 => { ..spec, bits: spec.bits + 1 }
+		2 => { ..spec, bits: spec.bits.plus_wrap(1) }
 		5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 => { ..spec, flip: at.to_u64() + 1 }
 		_ =>
 			match at % 4 {
@@ -333,7 +333,7 @@ property = Fuzz.target_with!({
 ## Hashing visits every element once.
 hashing = Bench.workload({
 	name: "hash a dict of strings",
-	cases: [256, 1024, 4096],
+	cases: [128, 256, 512, 1024, 2048, 4096],
 	setup: |n| List.from_iter((0.U64).until(n)).fold(Dict.empty(), |d, i| d.insert(i.to_str(), [i.to_u8_wrap()])),
 	run: |d| Set.empty().insert(CompoundKey.key(0, CDict(d))).contains(CompoundKey.key(0, CDict(d))),
 	max_growth: Linear,

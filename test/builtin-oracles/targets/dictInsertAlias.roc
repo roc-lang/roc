@@ -196,6 +196,9 @@ check_alloc_invariants! = |shape, count| {
 		before = Star.live_alloc_count!()
 		unique_overwrites!(shape, count, owned)
 		DictProbe.settled!("unique overwrites", shape.name, before)
+	} else {
+		_ = Star.measure!("empty check", || Dict.insert(Dict.empty(), (shape.key)(0), (shape.value)(0)))
+		{}
 	}
 	{}
 }

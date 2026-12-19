@@ -231,6 +231,19 @@ CryptoOracle :: {}.{
 			crash "finishing a hasher twice changed its digest"
 		}
 
+		# Unique (unretained) Hasher.write chain can update state in place without leaks.
+		Star.expect_no_leaks!(
+			|| {
+				var $unique_h = (algo.empty)()
+				for part in parts {
+					$unique_h = (algo.write)($unique_h, part)
+				}
+				unique_done = (algo.finish)($unique_h)
+				check_digest("unique hasher", expected, (algo.to_bytes)(unique_done))
+				unique_done
+			},
+		)
+
 		# Every retained intermediate hasher still finishes its own prefix,
 		# and can continue with a different suffix.
 		var $prefix = []
@@ -317,6 +330,16 @@ CryptoOracle :: {}.{
 					}
 				}
 				Err(_) => crash "from_hex rejected ${spelling}"
+			}
+			# Sliced Str into from_hex must preserve offsets and not mutate owner.
+			hex_owner = "pad:${spelling}!"
+			hex_slice = (hex_owner.drop_first_bytes(4) ?? crash "hex slice front").drop_last_bytes(1) ?? crash "hex slice back"
+			match (algo.from_hex)(hex_slice) {
+				Ok(back) => check_digest("sliced from_hex", expected, (algo.to_bytes)(back))
+				Err(_) => crash "from_hex rejected sliced ${spelling}"
+			}
+			if hex_owner != "pad:${spelling}!" {
+				crash "sliced from_hex mutated owner"
 			}
 		}
 

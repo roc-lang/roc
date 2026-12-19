@@ -1,5 +1,6 @@
 app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
 
+import pf.Bench
 import pf.Fuzz
 import pf.Star
 import TryProbe
@@ -198,10 +199,25 @@ cases = [
 	("heap ok", { ok: Bool.True, spec: [39, 0, 24, 2, 25], other: [], base: 9 }),
 ]
 
-target = Fuzz.target_with!({
+property = Fuzz.target_with!({
 	name: "elemsTryHash",
 	examples: cases.map(|(name, value)| Fuzz.example({ name, revision: "1", make: || value })),
 	generator: case_gen,
 	test!,
 	show: Str.inspect,
 }).with_goals(["storage", "to_hash", "shared", "Ok", "Err(Ok)", "Err(Err)", "heap payload", "mutant:no variant index", "mutant:payload ignored", "mutant:undocumented composition", "mutant:extra call", "mutant:double release"])
+
+target = Star.suite([
+	property,
+	Bench.workload({
+		name: "Try.to_hash on Try(List(Str), Str)",
+		cases: [128.U64, 256, 512, 1024, 2048, 4096],
+		setup: |n| {
+			v : Try(List(Str), Str)
+			v = Ok(List.repeat("payload-string-beyond-inline", n))
+			v
+		},
+		run: |v| Set.empty().insert(v).len(),
+		max_growth: Linear,
+	}),
+])

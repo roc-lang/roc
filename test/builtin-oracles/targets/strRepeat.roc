@@ -56,6 +56,24 @@ test! = |input| {
 		crash "repeat from an interior view corrupted the pattern"
 	}
 	TextProbe.check(snapshot, owner)
+	for kind in TextProbe.shapes {
+		{ value: tv, holder: th, holder_bytes: thb } = TextProbe.shape(text, kind)
+		shaped = Star.measure!("shape", || tv.repeat(count))
+		TextProbe.check_budget(limit, shaped.stats)
+		if inspect(before, count, shaped.value.to_utf8()) != Valid {
+			crash "repeat disagreed on ${Str.inspect(kind)}"
+		}
+		TextProbe.check(thb, th)
+	}
+	static_pat = "static-literal-pattern-over-24-bytes"
+	static_res = Star.measure!("static repeat", || static_pat.repeat(count.min(4)))
+	static_len = static_pat.count_utf8_bytes() * count.min(4)
+	static_limit = if (static_len < 24) TextProbe.none else { calls: 1, bytes: static_len + 8 }
+	TextProbe.check_budget(static_limit, static_res.stats)
+	if inspect(TextProbe.bytes(static_pat), count.min(4), static_res.value.to_utf8()) != Valid {
+		crash "repeat disagreed on static literal"
+	}
+
 	if before.len() >= 24 and count > 1 {
 		Star.mark!("interior slice")
 	}

@@ -187,6 +187,7 @@ splits! = |input, shape, make, pad, key, heap, width| {
 	n = keys.len()
 	retained = ListHoProbe.retains(shape)
 	all_heap = ListHoProbe.heap_sum(ListHoProbe.fresh(keys, make), heap)
+	pad_heap = if (shape == Slice and n > 0) heap(make(253, n + 1)) + heap(make(255, n + 2)) else 0
 	sought = make(delim, 0)
 	on = pieces(keys, |i| make(keys.get(i) ?? 0, i) == sought)
 	on_stats = ListHoProbe.run!({
@@ -235,7 +236,7 @@ splits! = |input, shape, make, pad, key, heap, width| {
 			op: |xs, d| xs.split_on_list(d),
 			expected: fresh_all(groups, make),
 			storage: if (part.is_empty()) |gs| ListHoProbe.own(gs) + (if (retained) 0 else (gs.get(0) ?? []).capacity().min(1)) else piece_storage,
-			owned: if (retained) 0 else if (part.is_empty()) all_heap else heap_all(groups, make, heap),
+			owned: if (retained) 0 else if (part.is_empty()) all_heap + pad_heap else heap_all(groups, make, heap),
 			slack: 0,
 			limit: budget(groups, width).calls,
 		})
@@ -254,6 +255,7 @@ splits! = |input, shape, make, pad, key, heap, width| {
 			before = slice(keys, 0, i)
 			after = slice(keys, i + 1, n)
 			reachable = heap_all([before, after], make, heap)
+			first_pads = if (!before.is_empty() or !after.is_empty()) pad_heap else 0
 			_ = ListHoProbe.run_within!(
 				{
 					label: "split_first",
@@ -265,7 +267,7 @@ splits! = |input, shape, make, pad, key, heap, width| {
 					op: |xs| xs.split_first(sought),
 					expected: Ok({ before: ListHoProbe.fresh(before, make), after: ListHoProbe.fresh(after, make) }),
 					storage: view_storage,
-					owned: if (retained) 0 else reachable,
+					owned: if (retained) 0 else reachable + first_pads,
 					limit: 0,
 				},
 				if (retained) 0 else all_heap - reachable,
@@ -274,6 +276,7 @@ splits! = |input, shape, make, pad, key, heap, width| {
 			last_before = slice(keys, 0, j)
 			last_after = slice(keys, j + 1, n)
 			last_reachable = heap_all([last_before, last_after], make, heap)
+			last_pads = if (!last_before.is_empty() or !last_after.is_empty()) pad_heap else 0
 			_ = ListHoProbe.run_within!(
 				{
 					label: "split_last",
@@ -285,7 +288,7 @@ splits! = |input, shape, make, pad, key, heap, width| {
 					op: |xs| xs.split_last(sought),
 					expected: Ok({ before: ListHoProbe.fresh(last_before, make), after: ListHoProbe.fresh(last_after, make) }),
 					storage: view_storage,
-					owned: if (retained) 0 else last_reachable,
+					owned: if (retained) 0 else last_reachable + last_pads,
 					limit: 0,
 				},
 				if (retained) 0 else all_heap - last_reachable,
@@ -319,7 +322,7 @@ splits! = |input, shape, make, pad, key, heap, width| {
 		op: |xs| xs.chunks_of(chunk),
 		expected: fresh_all(chunks, make),
 		storage: |cs| ListHoProbe.own(cs) + (if (holds_input) 1 else 0),
-		owned: if (holds_input) all_heap else 0,
+		owned: if (holds_input) all_heap + pad_heap else 0,
 		limit: if (chunks.is_empty()) 0 else 1,
 	})
 	{}
@@ -485,6 +488,31 @@ copy_each = |keys| {
 	$out
 }
 
+zst! : List(U8), U8, ListHoProbe.Shape => {}
+zst! = |keys, size, shape| {
+	n = keys.len()
+	chunk = (size % 12).to_u64()
+	base = Star.live_alloc_count!()
+	storage = ListHoProbe.owner(keys, ListHoProbe.zst, {}, shape)
+	keep = ListHoProbe.alias(storage, shape)
+	input = ListHoProbe.view(storage, shape)
+	sf = input.split_first({})
+	sl = input.split_last({})
+	so = input.split_on({})
+	si = input.split_if(|{}| Bool.True)
+	sol = input.split_on_list([{}])
+	ch = input.chunks_of(chunk)
+	now = Star.live_alloc_count!()
+	expected_empty_parts = List.repeat([], n + 1)
+	expected_sf = if (n == 0) Err(NotFound) else Ok({ before: [], after: List.repeat({}, n - 1) })
+	expected_sl = if (n == 0) Err(NotFound) else Ok({ before: List.repeat({}, n - 1), after: [] })
+	expected_chunks = chunk_keys(keys, chunk).map(|g| List.repeat({}, g.len()))
+	if sf != expected_sf or sl != expected_sl or so != expected_empty_parts or si != expected_empty_parts or sol != expected_empty_parts or ch != expected_chunks or keep != ListHoProbe.snapshot(keys, ListHoProbe.zst, {}, shape) {
+		crash "ZST list split wrong result"
+	}
+	ListHoProbe.live!(base, now, ListHoProbe.own(so) + ListHoProbe.own(si) + ListHoProbe.own(sol) + ListHoProbe.own(ch), || "ZST list split")
+}
+
 test! : Input => Fuzz.Outcome
 test! = |input| {
 	{ keys, delim, delims, size, .. } = input
@@ -496,6 +524,7 @@ test! = |input| {
 		splits!(input, shape, ListHoProbe.u64, 0, |x| x, ListHoProbe.heap_none, 8)
 		splits!(input, shape, ListHoProbe.text, "", ListHoProbe.key_text, ListHoProbe.heap_text, 24)
 		splits!(input, shape, ListHoProbe.texts, [], ListHoProbe.key_texts, ListHoProbe.heap_texts, 24)
+		zst!(keys, size, shape)
 		ListHoProbe.settled!(base, || "splits of a ${ListHoProbe.name(shape)} list")
 	}
 	early_exit!(input)
@@ -588,11 +617,15 @@ property = Fuzz.target_with!({
 alternating : U64 -> List(U64)
 alternating = |n| ListHoProbe.fresh(ListHoProbe.ramp(n, 1), |k, _| (k % 4).to_u64())
 
+periodic_needle : List(U64)
+periodic_needle = List.repeat(1.U64, 32).append(2)
+
 target = Star.suite([
 	property,
 	Bench.workload({ name: "split_on frequent", cases: ListHoProbe.sizes, setup: alternating, run: |xs| xs.split_on(0), max_growth: Linear }),
 	Bench.workload({ name: "split_if rare", cases: ListHoProbe.sizes, setup: alternating, run: |xs| xs.split_if(|x| x == 9), max_growth: Linear }),
 	Bench.workload({ name: "split_on_list", cases: ListHoProbe.sizes, setup: alternating, run: |xs| xs.split_on_list([1, 2]), max_growth: Linear }),
+	Bench.workload({ name: "split_on_list periodic", cases: ListHoProbe.sizes, setup: |n| List.repeat(1.U64, n), run: |xs| xs.split_on_list(periodic_needle), max_growth: Linear }),
 	Bench.workload({ name: "split_last", cases: ListHoProbe.sizes, setup: alternating, run: |xs| xs.split_last(9), max_growth: Linear }),
 	Bench.workload({ name: "chunks_of 3", cases: ListHoProbe.sizes, setup: alternating, run: |xs| xs.chunks_of(3), max_growth: Linear }),
 ])

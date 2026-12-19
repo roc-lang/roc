@@ -39,6 +39,26 @@ test! = |{ base, exponent }| {
 	if !PowCheck.meets(format, 0, expected, value.to_bits()) {
 		crash "F64.pow(${x.to_str()} bits, ${y.to_str()} bits) = ${value.to_bits().to_str()} bits, outside the one-ULP interval"
 	}
+	# F32.pow parity against HighFloat.binary32 for the corresponding 32-bit operands and defect pairs.
+	f32_pairs = [
+		(base.to_f32_wrap(), exponent.to_f32_wrap()),
+		(4.0, -0.5),
+		(1.0, 1e20),
+		(-1.0, 1e20),
+		(-1.0, -1e20),
+	]
+	for (b32, e32) in f32_pairs {
+		x32 = b32.to_bits().to_u64()
+		y32 = e32.to_bits().to_u64()
+		res32 = Star.measure!("pow F32", || F32.pow(b32, e32))
+		if res32.stats.allocs + res32.stats.reallocs + res32.stats.requested_bytes != 0 {
+			crash "F32.pow allocated"
+		}
+		exp32 = PowRef.expected(HighFloat.binary32, x32, y32)
+		if !PowCheck.meets(HighFloat.binary32, 0, exp32, res32.value.to_bits().to_u64()) {
+			crash "F32.pow(${x32.to_str()} bits, ${y32.to_str()} bits) = ${res32.value.to_bits().to_str()} bits, outside the one-ULP interval"
+		}
+	}
 	Star.mark!("pow")
 	if x == F64.to_bits(4.0) and y == F64.to_bits(-0.5) {
 		if PowCheck.meets(format, 0, expected, value.to_bits() + 2) {

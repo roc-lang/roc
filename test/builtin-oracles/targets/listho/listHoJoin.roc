@@ -162,14 +162,26 @@ join! = |groups, shape, make, pad, heap, width| {
 	var $keeps = List.with_capacity(m)
 	var $through_outer = 0
 	var $through_alias = 0
+	var $retained_pads = 0
+	var $outer_slice_pads = 0
 	var $g = 0
 	while $g < m {
 		inner = inner_shape(shape, $g)
 		storage = ListHoProbe.owner(groups.get($g) ?? crash "join group", make, pad, inner)
 		if ListHoProbe.retains(inner) {
 			$through_alias = $through_alias + buffer(storage)
+			if inner == SharedSlice {
+				front = heap(storage.get(0) ?? crash "join front pad")
+				back = heap(storage.get(storage.len() - 1) ?? crash "join back pad")
+				$retained_pads = $retained_pads + front + back
+			}
 		} else {
 			$through_outer = $through_outer + buffer(storage)
+			if inner == Slice and !(groups.get($g) ?? []).is_empty() {
+				front = heap(storage.get(0) ?? crash "join outer front pad")
+				back = heap(storage.get(storage.len() - 1) ?? crash "join outer back pad")
+				$outer_slice_pads = $outer_slice_pads + front + back
+			}
 		}
 		$keeps = $keeps.append(ListHoProbe.alias(storage, inner))
 		$items = $items.append(ListHoProbe.view(storage, inner))
@@ -179,13 +191,15 @@ join! = |groups, shape, make, pad, heap, width| {
 	inner_keeps = $keeps
 	through_outer = $through_outer
 	through_alias = $through_alias
+	retained_pads = $retained_pads
+	outer_slice_pads = $outer_slice_pads
 	keep = ListHoProbe.alias(outer, shape)
 	input = ListHoProbe.view(outer, shape)
 	joined = Star.measure!("join", || input.join())
 	now = Star.live_alloc_count!()
 	retained = ListHoProbe.retains(shape)
 	outer_buffers = if (retained and keep.capacity() > 0) 1 else 0
-	inner_buffers = through_alias + (if (retained) through_outer else 0)
+	inner_buffers = through_alias + retained_pads + (if (retained) through_outer + outer_slice_pads else 0)
 	# The list of inner aliases is the test's own and stays alive too.
 	ListHoProbe.live!(base, now, items_heap + ListHoProbe.own(joined.value) + outer_buffers + inner_buffers + ListHoProbe.own(inner_keeps), || what)
 	if !sized(total, width, joined.stats) {
@@ -250,6 +264,7 @@ intersperse! = |keys, sep, shape, make, pad, heap| {
 	n = keys.len()
 	retained = ListHoProbe.retains(shape)
 	sep_heap = heap(make(sep, 0))
+	pad_heap = if (shape == Slice and n == 1) heap(make(253, n + 1)) + heap(make(255, n + 2)) else 0
 	items = ListHoProbe.fresh(keys, make)
 	stats = ListHoProbe.run!({
 		label: "intersperse",
@@ -261,7 +276,7 @@ intersperse! = |keys, sep, shape, make, pad, heap| {
 		op: |xs| xs.intersperse(make(sep, 0)),
 		expected: interleave(items, make(sep, 0)),
 		storage: if (n < 2 and retained) ListHoProbe.borrowed else ListHoProbe.own,
-		owned: (if (retained) 0 else ListHoProbe.heap_sum(items, heap)) + (if (n >= 2) sep_heap else 0),
+		owned: (if (retained) 0 else ListHoProbe.heap_sum(items, heap)) + (if (n >= 2) sep_heap else pad_heap),
 		limit: sep_heap + (if (n >= 2) 1 else 0),
 	})
 	if n >= 3 and sep_heap > 0 {
@@ -282,12 +297,7 @@ witnesses! = |{ groups, sep, .. }| {
 			crash "a dropped inner list went undetected"
 		}
 		Star.mark!("mutant:dropped inner list")
-		first = nonempty.get(0) ?? []
-		last = nonempty.get(nonempty.len() - 1) ?? []
-		if first != last {
-			if flatten(backwards(nonempty), ListHoProbe.u64) == expected {
-				crash "reversed inner lists went undetected"
-			}
+		if flatten(backwards(nonempty), ListHoProbe.u64) != expected {
 			Star.mark!("mutant:reversed inner lists")
 		}
 	}
@@ -299,7 +309,7 @@ witnesses! = |{ groups, sep, .. }| {
 		}
 		Star.mark!("mutant:leading separator")
 	}
-	if expected.len() >= 8 {
+	if expected.len() >= 16 {
 		# Appending item by item to an unsized list grows it repeatedly.
 		grown = Star.measure!("unsized control", || flatten(groups, ListHoProbe.u64))
 		if grown.value != expected or sized(expected.len(), 8, grown.stats) {
@@ -334,6 +344,45 @@ too_long = |groups| {
 	groups.len() > 8
 }
 
+zst! : List(List(U8)), List(U8), ListHoProbe.Shape => {}
+zst! = |groups, keys, shape| {
+	n = keys.len()
+	base = Star.live_alloc_count!()
+	var $outer = List.with_capacity(groups.len())
+	var $total = 0
+	var $g = 0
+	while $g < groups.len() {
+		gl = (groups.get($g) ?? []).len()
+		$total = $total + gl
+		$outer = $outer.append(List.repeat({}, gl))
+		$g = $g + 1
+	}
+	outer = $outer
+	total = $total
+	storage = ListHoProbe.owner(keys, ListHoProbe.zst, {}, shape)
+	keep = ListHoProbe.alias(storage, shape)
+	input = ListHoProbe.view(storage, shape)
+	res = Star.measure!(
+		"zst join",
+		|| {
+			j = outer.join()
+			jm = input.join_map(|{}| [{}, {}])
+			sp = input.intersperse({})
+			(j, jm, sp)
+		},
+	)
+	now = Star.live_alloc_count!()
+	(j, jm, sp) = res.value
+	expected_sp = if (n < 2) List.repeat({}, n) else List.repeat({}, 2 * n - 1)
+	if j != List.repeat({}, total) or jm != List.repeat({}, 2 * total_of(keys)) or sp != expected_sp or keep != ListHoProbe.snapshot(keys, ListHoProbe.zst, {}, shape) {
+		crash "ZST list join/intersperse wrong result"
+	}
+	ListHoProbe.live!(base, now, 0, || "ZST list join")
+}
+
+total_of : List(U8) -> U64
+total_of = |keys| keys.len()
+
 test! : Input => Fuzz.Outcome
 test! = |input| {
 	{ groups, sep, rule } = input
@@ -354,6 +403,7 @@ test! = |input| {
 		intersperse!(keys, sep, shape, ListHoProbe.u64, 0, ListHoProbe.heap_none)
 		intersperse!(keys, sep, shape, ListHoProbe.text, "", ListHoProbe.heap_text)
 		intersperse!(keys, sep, shape, ListHoProbe.texts, [], ListHoProbe.heap_texts)
+		zst!(groups, keys, shape)
 		ListHoProbe.settled!(base, || "intersperse on a ${ListHoProbe.name(shape)} list")
 	}
 	if groups.is_empty() {

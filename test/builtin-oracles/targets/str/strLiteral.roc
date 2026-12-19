@@ -59,14 +59,12 @@ check_quote! = |bytes, kind| {
 	}
 }
 
-## The assembler appends a value and a segment per value. Each append may
-## copy a shared or inline accumulator or grow a unique one, so it makes
-## at most two requests, each at most twice the result or 64 bytes:
-## linear in the number of parts, never a copy per byte.
+## The assembler appends a value and a segment per value into one growing
+## accumulator, so requests and requested bytes stay linear in `values` and `out`.
 assemble_budget : U64, U64 -> StrKit.Budget
 assemble_budget = |values, out| {
 	calls = 4 * values + 2
-	{ calls, bytes: calls * ((if (out < 32) 64 else 2 * out) + 8), live: 1 }
+	{ calls, bytes: 6 * out + 128 * values + 256, live: 1 }
 }
 
 check_interpolation! : List(List(U8)), List(List(U8)), List(U8) => List(U8)

@@ -1,5 +1,6 @@
 app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
 
+import pf.Bench
 import pf.Fuzz
 import pf.Star
 import Ctx
@@ -54,7 +55,7 @@ Stored : { key : Str, value : List(Str) }
 stored : Op, U64, U64 -> Stored
 stored = |op, n, knob| {
 	k = if (op == InsertNew or n == 0) n else knob % n
-	{ key: key(k), value: value(knob + 1) }
+	{ key: key(k), value: value(knob.plus_wrap(1)) }
 }
 
 apply : Op, Dict(Str, List(Str)), Stored -> Dict(Str, List(Str))
@@ -72,10 +73,10 @@ expected = |op, entries, knob| {
 	n = entries.len()
 	k = if (op == InsertNew or n == 0) n else knob % n
 	target_key = key_bytes(k)
-	replaced = entries.map(|(kb, vb)| if (kb == target_key) (kb, value_bytes(knob + 1)) else (kb, vb))
+	replaced = entries.map(|(kb, vb)| if (kb == target_key) (kb, value_bytes(knob.plus_wrap(1))) else (kb, vb))
 	match op {
-		Overwrite => if (k < n) replaced else entries.append((target_key, value_bytes(knob + 1)))
-		InsertNew => entries.append((target_key, value_bytes(knob + 1)))
+		Overwrite => if (k < n) replaced else entries.append((target_key, value_bytes(knob.plus_wrap(1))))
+		InsertNew => entries.append((target_key, value_bytes(knob.plus_wrap(1))))
 		Remove => entries.keep_if(|(kb, _)| kb != target_key)
 		Update => replaced
 		Clear => []
@@ -191,10 +192,32 @@ test! = |input| {
 example : Str, List(U8), U8, U8, U8, U64 -> Fuzz.Example(Input)
 example = |name, steps, fixed, op, shape, n| Fuzz.example({ name, revision: "1", make: || { steps, fixed, op, shape, knob: n * 3 + 1, count: n.to_u8_wrap() } })
 
-target = Fuzz.target_with!({
+property = Fuzz.target_with!({
 	name: "ctxDict",
 	generator: Verdict.input(Fuzz.u8, |steps, fixed, op, shape, knob, count| { steps, fixed, op, shape, knob, count }),
 	examples: Verdict.examples(ops.len(), example),
 	test!,
 	show: Str.inspect,
 }).with_goals(Verdict.goals.concat(ops.map(op_name)).concat(["mutant:leaked alias", "mutant:late drop", "mutant:alias write", "mutant:skipped op"]))
+
+bench_churn : Dict(Str, List(Str)) -> Dict(Str, List(Str))
+bench_churn = |dict| {
+	n = dict.len()
+	var $d = dict
+	for k in (0.U64).until(n) {
+		holder = Box.unbox(Box.box({ dict: $d, k }))
+		$d = holder.dict.insert(key(holder.k), value(holder.k + 1))
+	}
+	$d
+}
+
+target = Star.suite([
+	property,
+	Bench.in_place({
+		name: "dict overwrites through context",
+		cases: [128.U64, 256, 512, 1024, 2048, 4096],
+		setup: |n| build(Unique, n),
+		update: bench_churn,
+		max_growth: Linear,
+	}),
+])

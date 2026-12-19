@@ -266,7 +266,8 @@ test! = |input| {
 			crash "a write through a retained alias went undetected"
 		}
 		Star.mark!("mutant:alias write")
-		if Verdict.result_check(input.items, expected(op, input.items, input.knob)) != Wrong and changed != input.items {
+		want_changed = expected(op, input.items, input.knob)
+		if want_changed != input.items and Verdict.result_check(input.items, want_changed) != Wrong {
 			crash "an operation that returned its input unchanged went undetected"
 		}
 		Star.mark!("mutant:skipped op")

@@ -216,6 +216,9 @@ encoders! = |{ keys, b, fail, .. }| {
 		if encoded.value != Ok(["start"].concat(tape(values))) {
 			crash "List.encoder_for wrote the wrong tape for a ${ListHoProbe.name(shape)} list: ${Str.inspect(encoded.value)}"
 		}
+		if encoded.stats.allocs + encoded.stats.reallocs > 2 * keys.len() + 8 or encoded.stats.requested_bytes > 256 * keys.len() + 512 {
+			crash "List.encoder_for exceeded its budget: ${Str.inspect(encoded.stats)}"
+		}
 		texts_storage = ListHoProbe.owner(keys, ListHoProbe.text, "", shape)
 		texts_keep = ListHoProbe.alias(texts_storage, shape)
 		texts_input = ListHoProbe.view(texts_storage, shape)
@@ -355,9 +358,9 @@ test! = |input| {
 	if keys.len() > 40 or b.len() > 40 or spaces.len() > 40 {
 		return Fuzz.reject
 	}
-	encoders!(input)
-	decoders!(input)
-	json!(input)
+	Star.expect_no_leaks!(|| encoders!(input))
+	Star.expect_no_leaks!(|| decoders!(input))
+	Star.expect_no_leaks!(|| json!(input))
 	if keys.is_empty() {
 		Star.mark!("empty")
 	}

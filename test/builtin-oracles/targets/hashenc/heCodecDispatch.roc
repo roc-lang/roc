@@ -45,7 +45,7 @@ source = |sliced, tokens| {
 }
 
 budget_ok : Star.Stats, U64 -> Bool
-budget_ok = |stats, calls| stats.allocs + stats.reallocs <= calls and stats.exit_live_allocs <= stats.entry_live_allocs + calls
+budget_ok = |stats, calls| stats.allocs + stats.reallocs <= calls and stats.requested_bytes <= calls * 256 + 128 and stats.exit_live_allocs <= stats.entry_live_allocs + calls
 
 test! : Input => Fuzz.Outcome
 test! = |input| {
@@ -407,26 +407,35 @@ test! = |input| {
 		crash "Str.decode returned ${Str.inspect(dec_str.value)}"
 	}
 	flag = a % 2 == 1
-	if !judge_encoded(if (flag) "bool:yes" else "bool:no", flag.encode(fmt)) {
-		crash "Bool.encode returned ${Str.inspect(flag.encode(fmt))}"
+	enc_bool = Star.measure!("encode Bool", || flag.encode(fmt))
+	if !judge_encoded(if (flag) "bool:yes" else "bool:no", enc_bool.value) or !budget_ok(enc_bool.stats, 1) {
+		crash "Bool.encode returned ${Str.inspect(enc_bool.value)} with ${Str.inspect(enc_bool.stats)}"
 	}
 	if judge_encoded(if (flag) "bool:yes" else "bool:no", (!flag).encode(fmt)) {
 		crash "an inverted Bool went undetected"
 	}
 	Star.mark!("mutant:inverted bool")
 	src_bool = source(input.sliced, [if (flag) "bool:yes" else "bool:no"])
-	if !judge_decoded(Ok(flag), tail, Bool.decode(src_bool, fmt)) {
-		crash "Bool.decode returned ${Str.inspect(Bool.decode(src_bool, fmt))}"
+	dec_bool = Star.measure!("decode Bool", || Bool.decode(src_bool, fmt))
+	if !judge_decoded(Ok(flag), tail, dec_bool.value) or !budget_ok(dec_bool.stats, 0) {
+		crash "Bool.decode returned ${Str.inspect(dec_bool.value)} with ${Str.inspect(dec_bool.stats)}"
 	}
 	Star.mark!(if (flag) "bool true" else "bool false")
 
 	# List.decode reads every item with the item type's decode.
 	list_tokens = ["list:${input.items.len().to_str()}"].concat(input.items.map(|x| "u8:${x.to_str()}"))
 	src_list = source(input.sliced, list_tokens)
-	dec_list : (Try(List(U8), [Empty]), List(Str))
-	dec_list = List.decode(src_list, fmt)
-	if !judge_decoded(Ok(input.items), tail, dec_list) {
-		crash "List.decode returned ${Str.inspect(dec_list)}"
+	dec_list_m = Star.measure!(
+		"decode List",
+		|| {
+			r : (Try(List(U8), [Empty]), List(Str))
+			r = List.decode(src_list, fmt)
+			r
+		},
+	)
+	dec_list = dec_list_m.value
+	if !judge_decoded(Ok(input.items), tail, dec_list) or dec_list_m.stats.allocs + dec_list_m.stats.reallocs > input.items.len() + 4 or dec_list_m.stats.requested_bytes > 64 * input.items.len() + 256 {
+		crash "List.decode returned ${Str.inspect(dec_list)} with ${Str.inspect(dec_list_m.stats)}"
 	}
 	if !input.items.is_empty() {
 		if judge_decoded(Ok(input.items), tail, (Ok(input.items.drop_last(1)), tail)) {
@@ -443,6 +452,20 @@ test! = |input| {
 	} else {
 		Star.mark!("empty list")
 	}
+	# Malformed and truncated List(Str) decode error paths must release already-decoded heap strings without leaking.
+	Star.expect_no_leaks!(
+		|| {
+			pad_tag = input.text.len().to_str()
+			trunc_strs : (Try(List(Str), [Empty]), List(Str))
+			trunc_strs = List.decode(["list:3", "str:first-heap-string-exceeding-24B-${pad_tag}", "str:second-heap-string-exceeding-24B"], fmt)
+			bad_mid_strs : (Try(List(Str), [Empty]), List(Str))
+			bad_mid_strs = List.decode(["list:3", "str:first-heap-string-exceeding-24B-${pad_tag}", "u8:7", "str:tail-unused"], fmt)
+			if trunc_strs.0.is_ok() or bad_mid_strs.0.is_ok() {
+				crash "truncated or malformed List(Str) decode succeeded"
+			}
+			{}
+		},
+	)
 	Star.mark!("mutant:wrong encode width")
 	Star.mark!("mutant:wrong decode width")
 	Star.mark!("mutant:source not advanced")
@@ -476,7 +499,7 @@ property = Fuzz.target_with!({
 ## List.decode hands each token to the item decoder once.
 listing = Bench.workload({
 	name: "decode a token list",
-	cases: [256, 1024, 4096],
+	cases: [128, 256, 512, 1024, 2048, 4096],
 	setup: |n| ["list:${n.to_str()}"].concat(List.repeat("u8:7", n)),
 	run: |tokens| {
 		decoded : (Try(List(U8), [Empty]), List(Str))

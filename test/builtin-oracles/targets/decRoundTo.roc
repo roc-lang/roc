@@ -138,7 +138,10 @@ test! = |input| {
 	options = { step, ties }
 
 	# Fixed-width scalar result. No heap storage is needed, even on overflow.
-	result = Star.expect_allocs_at_most!(0, || Dec.round_to_try(x, options))
+	{ value: result, stats } = Star.measure!("round_to", || Dec.round_to_try(x, options))
+	if stats.allocs != 0 or stats.reallocs != 0 or stats.requested_bytes != 0 {
+		crash "unexpected allocation in Dec.round_to_try"
+	}
 
 	verdict = check(x_attos, step_attos, ties, result)
 	if verdict != Correct {

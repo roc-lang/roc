@@ -85,6 +85,37 @@ test! = |input| {
 		crash "fields did not survive their input"
 	}
 
+	if !separator.is_empty() {
+		{ owner: delim_owner, slice: delim_slice } = TextProbe.window(delimiter)
+		delim_snap = TextProbe.bytes(delim_owner)
+		sliced_delim = Star.measure!("split sliced delimiter", || text.split_on(delim_slice))
+		if inspect(expected, sliced_delim.value) != Valid or delim_owner.to_utf8() != delim_snap {
+			crash "split_on failed or mutated sliced delimiter"
+		}
+		if separator.len() > 16 {
+			Star.mark!("two-way delimiter")
+		}
+	}
+
+	for kind in TextProbe.shapes {
+		{ value: tv, holder: th, holder_bytes: thb } = TextProbe.shape(text, kind)
+		{ value: dv, holder: dh, holder_bytes: dhb } = TextProbe.shape(delimiter, kind)
+		shaped = Star.measure!("shape", || tv.split_on(dv))
+		TextProbe.check_budget(limit, shaped.stats)
+		if inspect(expected, shaped.value) != Valid {
+			crash "split_on disagreed on ${Str.inspect(kind)}"
+		}
+		TextProbe.check(thb, th)
+		TextProbe.check(dhb, dh)
+	}
+	static_src = "static-literal--abc--static-literal--def--end"
+	static_delim = "static-literal--"
+	static_split = Star.measure!("static split", || static_src.split_on(static_delim))
+	TextProbe.check_budget({ calls: 1, bytes: 128 }, static_split.stats)
+	if static_split.value != ["", "abc--", "def--end"] {
+		crash "split_on disagreed on static literal"
+	}
+
 	if separator.is_empty() {
 		if inspect(expected, []) != Count {
 			crash "empty separator discarded input"
@@ -156,13 +187,17 @@ property = Fuzz.target_with!({
 		Fuzz.example({ name: "heap", revision: "1", make: || dense(24) }),
 		Fuzz.example({ name: "shared fields", revision: "1", make: || { text: TextProbe.sample(48).concat("::::").concat("世".repeat(16)), delimiter: "::" } }),
 		Fuzz.example({ name: "missing", revision: "1", make: || { text: TextProbe.sample(1024), delimiter: "xy" } }),
+		Fuzz.example({ name: "two-way 17B periodic", revision: "1", make: || { text: "abababababababababababababababababab", delimiter: "ababababababababa" } }),
+		Fuzz.example({ name: "two-way 24B non-periodic", revision: "1", make: || { text: "prefix-0123456789abcdefghijklmn-mid-0123456789abcdefghijklmn-end", delimiter: "0123456789abcdefghijklmn" } }),
+		Fuzz.example({ name: "two-way 32B backward periodic", revision: "1", make: || { text: "Xabababababababababababababababa-tail-Xabababababababababababababababa", delimiter: "Xabababababababababababababababa" } }),
 	],
 	test!,
 	show: Str.inspect,
-}).with_goals(TextProbe.goals.concat(["multibyte separator", "mutant:extra request", "mutant:empty separator", "mutant:unsplit", "mutant:leading empty", "mutant:trailing empty", "mutant:field order", "mutant:overlap", "mutant:coalesced"]))
+}).with_goals(TextProbe.goals.concat(["multibyte separator", "two-way delimiter", "mutant:extra request", "mutant:empty separator", "mutant:unsplit", "mutant:leading empty", "mutant:trailing empty", "mutant:field order", "mutant:overlap", "mutant:coalesced"]))
 
 target = Star.suite([
 	property,
 	Bench.workload({ name: "dense", cases: TextProbe.sizes, setup: dense, run: |input| input.text.split_on(input.delimiter), max_growth: Linear }),
 	Bench.workload({ name: "missing", cases: TextProbe.sizes, setup: TextProbe.sample, run: |text| text.split_on("xy"), max_growth: Linear }),
+	Bench.workload({ name: "two-way periodic missing", cases: TextProbe.sizes, setup: |n| { text: "a".repeat(n), delimiter: "a".repeat(n // 2).concat("b") }, run: |input| input.text.split_on(input.delimiter), max_growth: Linear }),
 ])

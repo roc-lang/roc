@@ -448,6 +448,29 @@ test! = |case| {
 	view_strict = strict!("view", view)
 	view_lossy = lossy!("view", view, expected)
 	_ = verify("view", expected, view_strict, view_lossy)
+	# Exhaustive Utf8Problem.is_eq matrix over all 6 variants.
+	problems : List(Str.Utf8Problem)
+	problems = [
+		InvalidStartByte,
+		UnexpectedEndOfSequence,
+		ExpectedContinuation,
+		OverlongEncoding,
+		EncodesSurrogateHalf,
+		CodepointTooLarge,
+	]
+	var $pi = 0
+	while $pi < problems.len() {
+		var $pj = 0
+		while $pj < problems.len() {
+			p1 = problems.get($pi) ?? InvalidStartByte
+			p2 = problems.get($pj) ?? InvalidStartByte
+			if (p1 == p2) != ($pi == $pj) {
+				crash "Utf8Problem.is_eq failed on (${Str.inspect(p1)}, ${Str.inspect(p2)})"
+			}
+			$pj = $pj + 1
+		}
+		$pi = $pi + 1
+	}
 	grow(view_strict, view_lossy, snapshot)
 	if parent != parent_snapshot or view != snapshot {
 		crash "decoding or growing a view changed its parent"

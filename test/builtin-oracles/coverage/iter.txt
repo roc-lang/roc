@@ -4,6 +4,7 @@ Iter.concat elemsIterPipeline
 Iter.custom elemsIterPipeline,iterCustom
 Iter.drop_first elemsIterPipeline
 Iter.drop_if elemsIterPipeline
+Iter.empty elemsIterPipeline
 Iter.first elemsIterPipeline
 Iter.fold elemsIterPipeline
 Iter.iter elemsIterPipeline

@@ -61,10 +61,12 @@ views! = |keys, k, rule, shape, make, pad, key, heap| {
 	retained = ListHoProbe.retains(shape)
 	all_heap = ListHoProbe.heap_sum(ListHoProbe.fresh(keys, make), heap)
 	storage = view_storage(shape)
+	pad_heap = if (shape == Slice and n > 0) heap(make(253, n + 1)) + heap(make(255, n + 2)) else 0
 	check! = |label, start, end, op| {
 		expected = window(keys, start, end, make)
 		inside = ListHoProbe.heap_sum(expected, heap)
-		least = if (retained) 0 else inside
+		slice_pads = if (expected.is_empty()) 0 else pad_heap
+		least = if (retained) 0 else inside + slice_pads
 		slack = if (retained) 0 else all_heap - inside
 		_ = ListHoProbe.run_within!(
 			{ label, keys, shape, make, pad, heap, op, expected, storage, owned: least, limit: 0 },
@@ -96,7 +98,7 @@ views! = |keys, k, rule, shape, make, pad, key, heap| {
 			op: |xs| xs.split_at(k),
 			expected: { before, others },
 			storage: split_storage,
-			owned: if (retained) 0 else reachable,
+			owned: if (retained) 0 else reachable + pad_heap,
 			limit: 0,
 		},
 		if (retained) 0 else all_heap - reachable,
@@ -173,6 +175,38 @@ witnesses! = |{ keys, count, rule }| {
 	}
 }
 
+zst! : List(U8), U64, U8, ListHoProbe.Shape => {}
+zst! = |keys, k, rule, shape| {
+	stop = rule % 2 == 0
+	n = keys.len()
+	c = clamp(k, n)
+	base = Star.live_alloc_count!()
+	storage = ListHoProbe.owner(keys, ListHoProbe.zst, {}, shape)
+	keep = ListHoProbe.alias(storage, shape)
+	input = ListHoProbe.view(storage, shape)
+	res = Star.measure!(
+		"zst prefix",
+		|| (
+			input.take_first(k),
+			input.take_last(k),
+			input.drop_first(k),
+			input.drop_last(k),
+			input.keep_until(|{}| stop),
+			input.keep_while(|{}| !stop),
+			input.split_at(k),
+		),
+	)
+	now = Star.live_alloc_count!()
+	(tf, tl, df, dl, ku, kw, sp) = res.value
+	if tf != List.repeat({}, c) or tl != List.repeat({}, c) or df != List.repeat({}, n - c) or dl != List.repeat({}, n - c) or ku != (if (stop) [] else List.repeat({}, n)) or kw != (if (stop) [] else List.repeat({}, n)) or sp.before != List.repeat({}, c) or sp.others != List.repeat({}, n - c) or keep != ListHoProbe.snapshot(keys, ListHoProbe.zst, {}, shape) {
+		crash "ZST list prefix wrong result"
+	}
+	if res.stats.allocs + res.stats.reallocs + res.stats.requested_bytes != 0 {
+		crash "ZST list prefix allocated: ${Str.inspect(res.stats)}"
+	}
+	ListHoProbe.live!(base, now, 0, || "ZST list prefix")
+}
+
 test! : Input => Fuzz.Outcome
 test! = |input| {
 	{ keys, count, rule } = input
@@ -185,6 +219,7 @@ test! = |input| {
 		views!(keys, k, rule, shape, ListHoProbe.u64, 0, |x| x, ListHoProbe.heap_none)
 		views!(keys, k, rule, shape, ListHoProbe.text, "", ListHoProbe.key_text, ListHoProbe.heap_text)
 		views!(keys, k, rule, shape, ListHoProbe.texts, [], ListHoProbe.key_texts, ListHoProbe.heap_texts)
+		zst!(keys, k, rule, shape)
 		ListHoProbe.settled!(base, || "views of a ${ListHoProbe.name(shape)} list")
 	}
 	early_exit!(keys, rule)

@@ -232,7 +232,8 @@ Ctx :: {}.{
 	## or only dispatch `steps_` when `fixed` selects none.
 	route! : U8, List(Step), s, Env, (s, Env, U64 => Out(s)) => Out(s)
 		where [s.is_eq : s, s -> Bool]
-	route! = |fixed, steps_, v, env, final!| {
+	route! = |fixed, steps_, v, raw_env, final!| {
+		env = { ..raw_env, knob: if (raw_env.knob >= U64.highest - 1) raw_env.knob % (U64.highest - 1) else raw_env.knob }
 		k! = |x, st| deliver!(steps_, 0, x, env, st, final!)
 		match static_index(fixed) {
 			1 => boxed!(v, env, 0, |a, s1| field!(a, env, s1, k!))

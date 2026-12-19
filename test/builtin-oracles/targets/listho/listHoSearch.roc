@@ -327,6 +327,49 @@ witnesses! = |{ keys, rule, probe, .. }| {
 	}
 }
 
+zst! : Input, ListHoProbe.Shape => {}
+zst! = |{ keys, needle, rule, .. }, shape| {
+	hit = rule % 2 == 0
+	n = keys.len()
+	m = needle.len()
+	base = Star.live_alloc_count!()
+	storage = ListHoProbe.owner(keys, ListHoProbe.zst, {}, shape)
+	keep = ListHoProbe.alias(storage, shape)
+	input = ListHoProbe.view(storage, shape)
+	pat_storage = ListHoProbe.owner(needle, ListHoProbe.zst, {}, ListHoProbe.rotate(shape, 1))
+	pat = ListHoProbe.view(pat_storage, ListHoProbe.rotate(shape, 1))
+	res = Star.measure!(
+		"zst search",
+		|| (
+			input.all(|{}| hit),
+			input.any(|{}| hit),
+			input.contains({}),
+			input.find_first(|{}| hit),
+			input.find_first_index(|{}| hit),
+			input.find_last(|{}| hit),
+			input.find_last_index(|{}| hit),
+			input.starts_with(pat),
+			input.ends_with(pat),
+		),
+	)
+	now = Star.live_alloc_count!()
+	(is_all, is_any, has_item, f1, fi1, f2, fi2, sw, ew) = res.value
+	ok_all = if (n == 0) True else hit
+	ok_any = n > 0 and hit
+	ok_has = n > 0
+	ok_f1 = if (ok_any) Ok({}) else Err(NotFound)
+	ok_fi1 = if (ok_any) Ok(0) else Err(NotFound)
+	ok_fi2 = if (ok_any) Ok(n - 1) else Err(NotFound)
+	ok_sub = m <= n
+	if is_all != ok_all or is_any != ok_any or has_item != ok_has or f1 != ok_f1 or fi1 != ok_fi1 or f2 != ok_f1 or fi2 != ok_fi2 or sw != ok_sub or ew != ok_sub or keep != ListHoProbe.snapshot(keys, ListHoProbe.zst, {}, shape) {
+		crash "ZST list search wrong result"
+	}
+	if res.stats.allocs + res.stats.reallocs + res.stats.requested_bytes != 0 {
+		crash "ZST list search allocated: ${Str.inspect(res.stats)}"
+	}
+	ListHoProbe.live!(base, now, 0, || "ZST list search")
+}
+
 test! : Input => Fuzz.Outcome
 test! = |input| {
 	if input.keys.len() > 40 or input.needle.len() > 6 {
@@ -337,6 +380,7 @@ test! = |input| {
 		search!(input, shape, ListHoProbe.u64, 0, |x| x, ListHoProbe.heap_none)
 		search!(input, shape, ListHoProbe.text, "", ListHoProbe.key_text, ListHoProbe.heap_text)
 		search!(input, shape, ListHoProbe.texts, [], ListHoProbe.key_texts, ListHoProbe.heap_texts)
+		zst!(input, shape)
 		ListHoProbe.settled!(base, || "searches of a ${ListHoProbe.name(shape)} list")
 	}
 	early_exit!(input)

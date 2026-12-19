@@ -241,10 +241,10 @@ PowCheck :: {}.{
 			Star.mark!("negative infinity to the half")
 			mutant!(width, "mutant:pow-half-of-negative-infinity", case, e, { ..o, pow: nan }, WrongPow)
 		}
-		mutant!(width, "mutant:allocates", case, e, o, Correct)
 		if judge(format, width.slack, x, y, e, o, 1) != Allocated {
 			crash "an allocation went undetected"
 		}
+		Star.mark!("mutant:allocates")
 	}
 
 	goals : List(Str)

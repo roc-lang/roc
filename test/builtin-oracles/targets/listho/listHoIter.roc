@@ -153,6 +153,41 @@ family! = |{ keys, rule, extra }, shape, make, pad, heap, width| {
 	_ = collect!("Iter.collect", |xs| xs.iter().collect(), items, exact)
 	_ = collect!("Stream.collect!", |xs| xs.iter().stream().collect!(), items, exact)
 
+	# List.cycle: empty list yields Ok(0) and Done; non-empty repeats lazily with Unknown length.
+	if n == 0 {
+		if Iter.len_if_known(walked.input.cycle()) != Ok(0) {
+			crash "cycle over empty ${what}: wrong hint"
+		}
+		_ = collect!("cycle empty", |xs| List.from_iter(xs.cycle()), [], exact)
+	} else {
+		if Iter.len_if_known(walked.input.cycle()) != Err(Unknown) {
+			crash "cycle over ${what}: expected Unknown hint"
+		}
+		cycle_len = 2 * n + 1
+		var $cycled_expected = List.with_capacity(cycle_len)
+		var $ci = 0
+		while $ci < cycle_len {
+			$cycled_expected = $cycled_expected.append(items.get($ci % n) ?? crash "cycle index")
+			$ci = $ci + 1
+		}
+		cycled_snap = ListHoProbe.snapshot(keys, make, pad, shape)
+		c_base = Star.live_alloc_count!()
+		c_storage = ListHoProbe.owner(keys, make, pad, shape)
+		c_keep = ListHoProbe.alias(c_storage, shape)
+		c_input = ListHoProbe.view(c_storage, shape)
+		c_res = Star.measure!("cycle", || List.from_iter(c_input.cycle().take_first(cycle_len)))
+		c_now = Star.live_alloc_count!()
+		if c_res.value != $cycled_expected {
+			crash "cycle over ${what}: wrong items"
+		}
+		budget!("cycle over ${what}", grow_ok(cycle_len, width, c_res.stats), c_res.stats)
+		c_owned = if (retained) 0 else ListHoProbe.heap_sum(items, heap)
+		ListHoProbe.live!(c_base, c_now, ListHoProbe.kept(c_keep, heap) + ListHoProbe.own(c_res.value) + c_owned, || "cycle over ${what}")
+		if c_keep != cycled_snap {
+			crash "cycle over ${what}: the retained alias changed"
+		}
+	}
+
 	# keep_if hides the length, so collection grows.
 	pass = |x| (heap(x) + rule.to_u64()) % 2 == 0
 	kept = items.keep_if(pass)
@@ -197,12 +232,43 @@ witnesses! = |{ keys, extra, .. }| {
 	# first buffer already holds 8 items, so the defect shows only when that
 	# capacity differs from the length.
 	grown = Star.measure!("growth control", || items.iter().fold([], |acc, x| acc.append(x)))
-	if grown.value.capacity() != n {
+	if n > 8 and grown.value.capacity() != n {
 		if grown.value != items or collect_ok(n, 8, grown.stats) {
 			crash "collection that ignores the known length went undetected: ${Str.inspect(grown.stats)}"
 		}
 		Star.mark!("mutant:ignored hint")
 	}
+}
+
+zst! : List(U8), ListHoProbe.Shape => {}
+zst! = |keys, shape| {
+	n = keys.len()
+	items = List.repeat({}, n)
+	base = Star.live_alloc_count!()
+	storage = ListHoProbe.owner(keys, ListHoProbe.zst, {}, shape)
+	keep = ListHoProbe.alias(storage, shape)
+	input = ListHoProbe.view(storage, shape)
+	res = Star.measure!(
+		"zst iter",
+		|| {
+			a = List.from_iter(input.iter())
+			b = List.from_iter(input.iter_rev())
+			c = input.iter().collect()
+			d = input.iter().stream().collect!()
+			e = if (n == 0) List.from_iter(input.cycle()) else List.from_iter(input.cycle().take_first(2 * n + 1))
+			(a, b, c, d, e)
+		},
+	)
+	now = Star.live_alloc_count!()
+	(a, b, c, d, e) = res.value
+	expected_cycle = List.repeat({}, if (n == 0) 0 else 2 * n + 1)
+	if a != items or b != items or c != items or d != items or e != expected_cycle or keep != ListHoProbe.snapshot(keys, ListHoProbe.zst, {}, shape) {
+		crash "ZST list iteration wrong result"
+	}
+	if res.stats.allocs + res.stats.reallocs + res.stats.requested_bytes != 0 {
+		crash "ZST list iteration allocated: ${Str.inspect(res.stats)}"
+	}
+	ListHoProbe.live!(base, now, 0, || "ZST list iteration")
 }
 
 test! : Input => Fuzz.Outcome
@@ -216,6 +282,7 @@ test! = |input| {
 		family!(input, shape, ListHoProbe.u64, 0, ListHoProbe.heap_none, 8)
 		family!(input, shape, ListHoProbe.text, "", ListHoProbe.heap_text, 24)
 		family!(input, shape, ListHoProbe.texts, [], ListHoProbe.heap_texts, 24)
+		zst!(keys, shape)
 		ListHoProbe.settled!(base, || "iteration over a ${ListHoProbe.name(shape)} list")
 	}
 	if keys.is_empty() {
@@ -260,5 +327,5 @@ target = Star.suite([
 	property,
 	Bench.workload({ name: "from_iter of iter", cases: ListHoProbe.sizes, setup: numbers, run: |xs| List.from_iter(xs.iter()), max_growth: Linear }),
 	Bench.workload({ name: "from_iter of iter_rev", cases: ListHoProbe.sizes, setup: numbers, run: |xs| List.from_iter(xs.iter_rev()), max_growth: Linear }),
-	Bench.workload({ name: "walk iter_rev", cases: ListHoProbe.sizes, setup: numbers, run: |xs| walk(xs.iter_rev(), reversed(xs)), max_growth: Linear }),
+	Bench.workload({ name: "walk iter_rev", cases: ListHoProbe.sizes, setup: |n| { xs: numbers(n), rev: reversed(numbers(n)) }, run: |{ xs, rev }| walk(xs.iter_rev(), rev), max_growth: Linear }),
 ])

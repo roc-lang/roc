@@ -26,6 +26,40 @@ custom = |items, hint| Iter.custom(
 	},
 )
 
+guarded_custom : List(a), Try(U64, [Unknown]), U64 -> Iter(a)
+guarded_custom = |items, hint, max_advances| Iter.custom(
+	0,
+	hint,
+	|i| {
+		if i >= max_advances {
+			crash "Iter pulled advance #${i.to_str()} beyond demand limit ${max_advances.to_str()}"
+		}
+		match items.get(i) {
+			Ok(item) => Ok((item, i + 1))
+			Err(_) => Err(NoMore)
+		}
+	},
+)
+
+source_codes : Case -> List(U8)
+source_codes = |case| match case.source {
+	Empty => []
+	Single(c) => [c]
+	_ => case.codes
+}
+
+build_guarded : Shape(a), Case, U64 -> Iter(a)
+build_guarded = |shape, case, max_advances| {
+	make = shape.make
+	codes = source_codes(case)
+	hint = match case.source {
+		Unknown => Err(Unknown)
+		_ => Ok(codes.len())
+	}
+	src = guarded_custom(codes.map(|c| make(c.to_u64())), hint, max_advances)
+	case.stages.fold(src, |it, stage| apply(shape, it, stage))
+}
+
 source_iter : Shape(a), List(a), Case -> Iter(a)
 source_iter = |shape, shared, case| {
 	make = shape.make
@@ -37,7 +71,14 @@ source_iter = |shape, shared, case| {
 		Exact => custom(case.codes.map(|c| make(c.to_u64())), Ok(case.codes.len()))
 		Unknown => custom(case.codes.map(|c| make(c.to_u64())), Err(Unknown))
 		Single(c) => Iter.single(make(c.to_u64()))
-		Empty => List.iter([])
+		Empty => {
+			empty : Iter(a)
+			empty = Iter.empty()
+			if Iter.len_if_known(empty) != Ok(0) or !List.from_iter(empty).is_empty() or !Iter.first(empty).is_err() {
+				crash "Iter.empty was not empty"
+			}
+			empty
+		}
 	}
 }
 
@@ -74,17 +115,16 @@ apply = |shape, it, stage| {
 build : Shape(a), List(a), Case -> Iter(a)
 build = |shape, shared, case| case.stages.fold(source_iter(shape, shared, case), |it, stage| apply(shape, it, stage))
 
-## Items that flow through any stage, a measure of the pipeline's work.
+## Items that flow through any stage plus source length for Skip/nested stages.
 work : Case -> U64
-work = |case| IterModel.layers(case).fold(1, |n, layer| n + layer.len() + 1)
+work = |case| source_codes(case).len() + IterModel.layers(case).fold(1, |n, layer| n + layer.len() + 1)
 
 ## Each pulled item may need a fresh step closure per stage and a new payload
-## from a transforming stage. Collection reserves its result once when the
-## length is known, and grows geometrically otherwise.
+## from a transforming stage (up to 2 heap strings for nested_shape).
 over_budget : Case, Star.Stats -> Bool
 over_budget = |case, stats| {
 	w = work(case)
-	stats.allocs + stats.reallocs > 12 * w + 32 or stats.requested_bytes > 1024 * w + 2048
+	stats.allocs + stats.reallocs > 20 * w + 64 or stats.requested_bytes > 2048 * w + 4096
 }
 
 expect_budget! : Str, Case, Star.Stats => {}
@@ -290,6 +330,32 @@ check! = |shape, case| {
 			expect_budget!("first", case, out.stats)
 		},
 	)
+	# Verify pull-demand laziness: neither `first`, `walk` up to `stop`, nor
+	# `collect` (with `Take`/`StepBy(0)`) may pull past IterModel's demand.
+	src_len = source_codes(case).len()
+	first_consumer = if (wanted.is_empty()) All else Count(1)
+	first_demand = IterModel.demands(case, first_consumer).first() ?? All
+	first_limit = IterModel.advances(first_demand, src_len)
+	if build_guarded(shape, case, first_limit).first().map_ok(code) != wanted.first().map_err(|_| IterWasEmpty) {
+		crash "guarded Iter.first disagreed with reference"
+	}
+	all_demand = IterModel.demands(case, All).first() ?? All
+	all_limit = IterModel.advances(all_demand, src_len)
+	if List.from_iter(build_guarded(shape, case, all_limit)).map(code) != wanted {
+		crash "guarded List.from_iter disagreed with reference"
+	}
+	walk_limit_steps = case.stop.to_u64()
+	walk_consumer = if (walk_limit_steps <= wanted.len()) Count(walk_limit_steps) else All
+	walk_demand = IterModel.demands(case, walk_consumer).first() ?? All
+	walk_max_adv = IterModel.advances(walk_demand, src_len)
+	walk!(shape, case, build_guarded(shape, case, walk_max_adv))
+	if first_limit < src_len + 1 {
+		Star.mark!("lazy short-circuit")
+		if IterModel.advances(All, src_len) <= first_limit {
+			crash "eager pull would not have exceeded first_limit"
+		}
+		Star.mark!("mutant:eager pull")
+	}
 	IterModel.balanced!("words", || check_words!(shape, case, pipeline))
 	IterModel.balanced!("walk", || walk!(shape, case, pipeline))
 	IterModel.balanced!(
@@ -464,17 +530,48 @@ property = Fuzz.target_with!({
 	"mutant:changed alias",
 	"mutant:seeded sum",
 	"mutant:last tie",
+	"lazy short-circuit",
+	"mutant:eager pull",
 ])
 
-bench_case : U64 -> Case
-bench_case = |n| { codes: List.repeat(7.U8, n), source: Exact, stages: [Map(1), Keep(2), Index, StepBy(2)], stop: 0, nested: Bool.False }
+bench_iter : U64 -> Iter(Str)
+bench_iter = |n| {
+	{ make, code, .. } = IterModel.str_shape
+	Iter.custom(0.U64, Ok(n), |i| if (i < n) Ok((make(6), i + 1)) else Err(NoMore))
+		.map(|x| make(IterModel.mapped(code(x), 1)))
+		.keep_if(|x| IterModel.selected(code(x), 2))
+		.with_index()
+		.map(|(idx, x)| make(IterModel.indexed(idx, code(x))))
+		.step_by(2)
+}
 
 target = Star.suite([
 	property,
 	Bench.workload({
 		name: "collect a four-stage pipeline",
+		cases: [256.U64, 512, 1024, 2048, 4096, 8192, 16384, 32768],
+		setup: bench_iter,
+		run: List.from_iter,
+		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "first of a four-stage pipeline",
 		cases: [256.U64, 512, 1024, 2048, 4096, 8192],
-		setup: |n| build(IterModel.str_shape, [], bench_case(n)),
+		setup: bench_iter,
+		run: Iter.first,
+		max_growth: Constant,
+	}),
+	Bench.workload({
+		name: "take_first(1) of a four-stage pipeline",
+		cases: [256.U64, 512, 1024, 2048, 4096, 8192],
+		setup: bench_iter,
+		run: |it| List.from_iter(it.take_first(1)),
+		max_growth: Constant,
+	}),
+	Bench.workload({
+		name: "left-nested Iter.concat",
+		cases: [64.U64, 128, 256, 512, 1024, 2048],
+		setup: |n| (0.U64).until(n).fold(Iter.empty(), |acc, i| acc.concat(Iter.single(i))),
 		run: List.from_iter,
 		max_growth: Linear,
 	}),

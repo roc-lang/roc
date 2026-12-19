@@ -135,4 +135,6 @@ property = Fuzz.target_with!({
 target = Star.suite([
 	property,
 	Bench.in_place({ name: "heap strings", cases: SortProbe.sizes, setup: |n| items(sample(n)), update: sort, max_growth: NLogN }),
+	Bench.workload({ name: "shared heap strings", cases: SortProbe.sizes, setup: |n| items(sample(n)), run: sort, max_growth: NLogN }),
+	Bench.in_place({ name: "sliced heap strings", cases: SortProbe.sizes, setup: |n| items(sample(n + 2)).sublist({ start: 1, len: n }), update: sort, max_growth: NLogN }),
 ])

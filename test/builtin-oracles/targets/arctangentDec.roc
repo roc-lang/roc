@@ -73,13 +73,16 @@ test! : Input => Fuzz.Outcome
 test! = |input| {
 	{ x, y } = input
 	# Both operations return inline scalars, so no heap storage is needed.
-	actual = Star.expect_allocs_at_most!(
-		0,
+	{ value: actual, stats } = Star.measure!(
+		"atan",
 		|| {
 			angle: Dec.atan2({ x, y }),
 			unary: Dec.atan(y),
 		},
 	)
+	if stats.allocs != 0 or stats.reallocs != 0 or stats.requested_bytes != 0 {
+		crash "unexpected allocation in Dec atan/atan2"
+	}
 	{ angle, unary } = actual
 	verdict = check(input, actual)
 	if verdict != Correct {

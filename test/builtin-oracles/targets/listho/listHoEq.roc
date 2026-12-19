@@ -251,6 +251,36 @@ witnesses! = |{ a, spot, edit, .. }| {
 	Star.mark!("mutant:flattened nested hash")
 }
 
+zst! : Input, ListHoProbe.Shape => {}
+zst! = |{ a, b, .. }, shape| {
+	shape_b = ListHoProbe.rotate(shape, 1)
+	base = Star.live_alloc_count!()
+	ls = ListHoProbe.owner(a, ListHoProbe.zst, {}, shape)
+	lk = ListHoProbe.alias(ls, shape)
+	li = ListHoProbe.view(ls, shape)
+	rs = ListHoProbe.owner(b, ListHoProbe.zst, {}, shape_b)
+	rk = ListHoProbe.alias(rs, shape_b)
+	ri = ListHoProbe.view(rs, shape_b)
+	rs_same = ListHoProbe.owner(a, ListHoProbe.zst, {}, shape_b)
+	ri_same = ListHoProbe.view(rs_same, shape_b)
+	res = Star.measure!(
+		"zst eq",
+		|| (
+			li == ri,
+			li == ri_same,
+		),
+	)
+	now = Star.live_alloc_count!()
+	(eq_ab, eq_aa) = res.value
+	if eq_ab != (a.len() == b.len()) or !eq_aa or !agree!(li, ri_same) or lk != ListHoProbe.snapshot(a, ListHoProbe.zst, {}, shape) or rk != ListHoProbe.snapshot(b, ListHoProbe.zst, {}, shape_b) {
+		crash "ZST list eq/to_hash wrong result"
+	}
+	if res.stats.allocs + res.stats.reallocs + res.stats.requested_bytes != 0 {
+		crash "ZST list eq/to_hash allocated: ${Str.inspect(res.stats)}"
+	}
+	ListHoProbe.live!(base, now, 0, || "ZST list eq")
+}
+
 test! : Input => Fuzz.Outcome
 test! = |input| {
 	{ a, b, .. } = input
@@ -262,6 +292,7 @@ test! = |input| {
 		family!(input, shape, ListHoProbe.u64, 0, ListHoProbe.heap_none)
 		family!(input, shape, ListHoProbe.text, "", ListHoProbe.heap_text)
 		family!(input, shape, ListHoProbe.texts, [], ListHoProbe.heap_texts)
+		zst!(input, shape)
 		ListHoProbe.settled!(base, || "equality and hashing on a ${ListHoProbe.name(shape)} list")
 	}
 	floats!(input)

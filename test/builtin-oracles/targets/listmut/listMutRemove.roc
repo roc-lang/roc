@@ -184,6 +184,10 @@ test! = |case| {
 	if case.values.len() > 24 or case.steps.len() > 24 {
 		return Fuzz.reject
 	}
+	if case.steps.is_empty() {
+		_ = Star.measure!("empty", || List.with_capacity(0))
+		{}
+	}
 	Star.expect_no_leaks!(|| ListMut.run!(case.values, case.steps, step!, ListMut.plain_kind))
 	Star.expect_no_leaks!(|| ListMut.run!(case.values, case.steps, step!, ListMut.text_kind))
 	Star.expect_no_leaks!(|| ListMut.run!(case.values, case.steps, step!, ListMut.nested_kind))
@@ -266,5 +270,5 @@ target = Star.suite([
 	Bench.in_place({ name: "drop_at last", cases: sizes, setup: sample, update: drain(|l| l.drop_at(l.len() - 1)), max_growth: Linear }),
 	Bench.in_place({ name: "drop_at first", cases: sizes, setup: sample, update: drain(|l| l.drop_at(0)), max_growth: Linear }),
 	Bench.in_place({ name: "drop_swap first", cases: sizes, setup: sample, update: drain(|l| l.drop_swap(0)), max_growth: Linear }),
-	Bench.in_place({ name: "clear", cases: sizes, setup: sample, update: |l| l.clear(), max_growth: Linear }),
+	Bench.in_place({ name: "clear", cases: sizes, setup: sample, update: |l| l.clear(), max_growth: Constant }),
 ])

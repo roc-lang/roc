@@ -66,15 +66,16 @@ replace! : Str, (Str, Str, Str -> Str), List(U8), List(U8), List(U8), StrKit.Kin
 replace! = |label, op, bytes, needle, repl, kind, repl_kind, expected, limit| {
 	{ value, held } = StrKit.shape(bytes, kind)
 	{ value: replacement, held: repl_held } = StrKit.shape(repl, repl_kind)
-	delimiter = StrKit.fresh(needle)
+	delim_kind = if (kind == Fresh) Slice else if (kind == Slice) SharedSlice else kind
+	{ value: delimiter, held: delim_held } = StrKit.shape(needle, delim_kind)
 	{ value: result, stats } = Star.measure!(label, || op(value, delimiter, replacement))
 	actual = StrKit.bytes_of(result)
 	outcome = StrKit.judge(expected, actual, held, StrKit.bytes_of(held.holder))
-	if outcome != Correct or !StrKit.holder_intact(repl_held) {
+	if outcome != Correct or !StrKit.holder_intact(repl_held) or !StrKit.holder_intact(delim_held) {
 		crash "${label}(${Str.inspect(bytes)}, ${Str.inspect(needle)}, ${Str.inspect(repl)}) of ${StrKit.kind_name(kind)}: ${Str.inspect(outcome)}, got ${Str.inspect(actual)}, expected ${Str.inspect(expected)}"
 	}
 	grown = result.concat("!")
-	if StrKit.bytes_of(grown) != expected.append('!') or !StrKit.holder_intact(held) or !StrKit.holder_intact(repl_held) {
+	if StrKit.bytes_of(grown) != expected.append('!') or !StrKit.holder_intact(held) or !StrKit.holder_intact(repl_held) or !StrKit.holder_intact(delim_held) {
 		crash "${label}: growing the result changed it or an operand"
 	}
 	StrKit.check_budget(label, limit, stats)
@@ -176,6 +177,9 @@ test! = |input| {
 	if expected_each.len() >= 24 and rewritten {
 		Star.mark!("heap result")
 	}
+	if needle.len() > 16 {
+		Star.mark!("two-way needle")
+	}
 	StrKit.resource_controls!(one_budget(rewritten, expected_first.len()), expected_first.len())
 	Fuzz.keep
 }
@@ -206,6 +210,10 @@ property = Fuzz.target_with!({
 		ex("inline limit", "abcdefghijklmnopqrstuv,", ",", "", 0),
 		ex("heap boundary", "abcdefghijklmnopqrstuvw,", ",", "-", 3),
 		ex("missing heap", "a long heap source that lacks the needle!", "zz", "Q", 3),
+		ex("two-way 17B periodic", "abababababababababababababababababab", "ababababababababa", "Z", 0),
+		ex("two-way 17B backward", "Xabababababababab-mid-Xabababababababab", "Xabababababababab", "Y", 2),
+		ex("two-way 24B non-periodic", "head-0123456789abcdefghijklmn-tail", "0123456789abcdefghijklmn", "REPL", 3),
+		ex("two-way 32B periodic", "0123456789abcdef0123456789abcdef-0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef", "X", 4),
 	],
 	test!,
 	show: Str.inspect,
@@ -217,6 +225,7 @@ property = Fuzz.target_with!({
 		"several matches",
 		"overlapping match",
 		"heap result",
+		"two-way needle",
 		"mutant:insert at empty delimiter",
 		"mutant:drop replacement",
 		"mutant:each replaces one",
@@ -231,4 +240,7 @@ target = Star.suite([
 	Bench.workload({ name: "replace each dense", cases: StrKit.sizes, setup: |n| ",".repeat(n), run: |s| replace_each(s, ",", "ab"), max_growth: Linear }),
 	Bench.workload({ name: "replace first at end", cases: StrKit.sizes, setup: |n| "a".repeat(n).concat(","), run: |s| replace_first(s, ",", "ab"), max_growth: Linear }),
 	Bench.workload({ name: "replace last at start", cases: StrKit.sizes, setup: |n| ",".concat("a".repeat(n)), run: |s| replace_last(s, ",", "ab"), max_growth: Linear }),
+	Bench.workload({ name: "two-way periodic replace_each", cases: StrKit.sizes, setup: |n| ("a".repeat(n), "a".repeat(n // 2).concat("b")), run: |(s, needle)| replace_each(s, needle, "ab"), max_growth: Linear }),
+	Bench.workload({ name: "two-way periodic replace_first", cases: StrKit.sizes, setup: |n| ("a".repeat(n), "a".repeat(n // 2).concat("b")), run: |(s, needle)| replace_first(s, needle, "ab"), max_growth: Linear }),
+	Bench.workload({ name: "two-way periodic replace_last", cases: StrKit.sizes, setup: |n| ("a".repeat(n), "b".concat("a".repeat(n // 2))), run: |(s, needle)| replace_last(s, needle, "ab"), max_growth: Linear }),
 ])

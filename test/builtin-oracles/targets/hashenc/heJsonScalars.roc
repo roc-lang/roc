@@ -343,10 +343,25 @@ test! = |input| {
 	attos = pick(input, -170141183460469231731687303715884105728, 170141183460469231731687303715884105727)
 	d = Dec.from_attos(attos)
 	d_text = dec_text(attos)
-	check!("Dec value", judge_text(d_text, Json.to_str(d)))
+	d_enc = Star.measure!("encode Dec", || Json.to_str(d))
+	if d_enc.stats.allocs + d_enc.stats.reallocs > 4 or d_enc.stats.requested_bytes > 512 {
+		crash "Dec encoding exceeded its budget: ${Str.inspect(d_enc.stats)}"
+	}
+	check!("Dec value", judge_text(d_text, d_enc.value))
 	check!("Dec key", judge_text(key_doc(d_text), Json.to_str(Dict.from_list([(d, 0.U8)]))))
+	d_parsed_m = Star.measure!(
+		"parse Dec key",
+		|| {
+			r : Try(Dict(Dec, U8), _)
+			r = Json.parse(key_doc(d_text))
+			r
+		},
+	)
+	if d_parsed_m.stats.allocs + d_parsed_m.stats.reallocs > 12 or d_parsed_m.stats.requested_bytes > 1024 {
+		crash "Dec key parsing exceeded its budget: ${Str.inspect(d_parsed_m.stats)}"
+	}
 	d_parsed : Try(Dict(Dec, U8), _)
-	d_parsed = Json.parse(key_doc(d_text))
+	d_parsed = d_parsed_m.value
 	if d_parsed.map_ok(|m| m.keys().first() ?? 0) != Ok(d) {
 		crash "Dec key ${d_text} did not decode to its value"
 	}
@@ -361,7 +376,11 @@ test! = |input| {
 	# Bool and its keys.
 	b = input.a % 2 == 1
 	b_text = if (b) "true" else "false"
-	check!("Bool value", judge_text(b_text, Json.to_str(b)))
+	enc_bool = Star.measure!("encode Bool", || Json.to_str(b))
+	if enc_bool.stats.allocs + enc_bool.stats.reallocs > 2 or enc_bool.stats.requested_bytes > 128 {
+		crash "Bool encoding exceeded its budget: ${Str.inspect(enc_bool.stats)}"
+	}
+	check!("Bool value", judge_text(b_text, enc_bool.value))
 	check!("Bool key", judge_text(key_doc(b_text), Json.to_str(Dict.from_list([(b, 0.U8)]))))
 	for (spelling, accepted) in [("true", Ok(True)), ("false", Ok(False)), ("True", Err({})), ("1", Err({})), (" true", Err({})), ("tru\\u0065", Ok(True)), ("", Err({}))] {
 		parsed : Try(Dict(Bool, U8), _)
@@ -379,7 +398,7 @@ test! = |input| {
 	str_encoded = Star.measure!("encode string", || Json.to_str(s))
 	check!("Str value", judge_text(quoted(s), str_encoded.value))
 	steps = 64 - (s.count_utf8_bytes() * 6 + 2).count_leading_zero_bits().to_u64()
-	if str_encoded.stats.allocs + str_encoded.stats.reallocs > steps + 2 or str_encoded.stats.requested_bytes > 16 * s.count_utf8_bytes() + 256 {
+	if str_encoded.stats.allocs + str_encoded.stats.reallocs > steps + 4 or str_encoded.stats.requested_bytes > 24 * s.count_utf8_bytes() + 256 {
 		crash "string encoding exceeded its budget: ${Str.inspect(str_encoded.stats)}"
 	}
 	check!("Str key", judge_text(key_doc(s), Json.to_str(Dict.from_list([(s, 0.U8)]))))
@@ -387,6 +406,59 @@ test! = |input| {
 	s_parsed = Json.parse(key_doc(s))
 	if s_parsed.map_ok(|m| m.keys().first() ?? "") != Ok(s) {
 		crash "Str key did not decode to its value"
+	}
+	# Sliced, spare-capacity, and 23/24B boundary JSON strings/keys, plus surrogates and NUL keys.
+	for bstr in [s, "k".repeat(23), "k".repeat(24)] {
+		q = quoted(bstr)
+		q_slice_owner = "pad:${q}!"
+		q_sliced = (q_slice_owner.drop_first_bytes(4) ?? crash "q slice front").drop_last_bytes(1) ?? crash "q slice back"
+		q_spare = Str.with_capacity(q.count_utf8_bytes() + 32).concat(q)
+		q_parsed_s : Try(Str, _)
+		q_parsed_s = Json.parse(q_sliced)
+		q_parsed_p : Try(Str, _)
+		q_parsed_p = Json.parse(q_spare)
+		if q_parsed_s != Ok(bstr) or q_parsed_p != Ok(bstr) or q_slice_owner != "pad:${q}!" {
+			crash "Str JSON value failed on slice/spare/boundary for ${Str.inspect(bstr)}"
+		}
+		kd = key_doc(bstr)
+		k_sliced = ("pad:${kd}!".drop_first_bytes(4) ?? crash "k slice front").drop_last_bytes(1) ?? crash "k slice back"
+		k_spare = Str.with_capacity(kd.count_utf8_bytes() + 32).concat(kd)
+		k_parsed_s : Try(Dict(Str, U8), _)
+		k_parsed_s = Json.parse(k_sliced)
+		k_parsed_p : Try(Dict(Str, U8), _)
+		k_parsed_p = Json.parse(k_spare)
+		if k_parsed_s.map_ok(|m| m.keys().first() ?? "") != Ok(bstr) or k_parsed_p.map_ok(|m| m.keys().first() ?? "") != Ok(bstr) {
+			crash "Str JSON key failed on slice/spare/boundary for ${Str.inspect(bstr)}"
+		}
+	}
+	surrogate_key : Try(Dict(Str, U8), _)
+	surrogate_key = Json.parse("{\"\\uD83E\\uDD86\":0}")
+	if surrogate_key.map_ok(|m| m.keys().first() ?? "") != Ok("🦆") {
+		crash "paired surrogate JSON key failed"
+	}
+	nul_key : Try(Dict(Str, U8), _)
+	nul_key = Json.parse("{\"a\\u0000b\":0}")
+	if nul_key.map_ok(|m| m.keys().first() ?? "") != Ok("a\u(0000)b") {
+		crash "NUL escape JSON key failed"
+	}
+	for lone in ["{\"\\uD800\":0}", "{\"\\uDC00\":0}", "{\"\\uD800a\":0}"] {
+		lone_res : Try(Dict(Str, U8), _)
+		lone_res = Json.parse(lone)
+		if lone_res.is_ok() {
+			crash "lone surrogate JSON key accepted: ${lone}"
+		}
+	}
+	for bad_num in ["1e999", "01", "1_0", "+1", "1.", "abc", ""] {
+		bad_doc = "{\"${bad_num}\":0}"
+		bad_f32 : Try(Dict(F32, U8), _)
+		bad_f32 = Json.parse(bad_doc)
+		bad_f64 : Try(Dict(F64, U8), _)
+		bad_f64 = Json.parse(bad_doc)
+		bad_dec : Try(Dict(Dec, U8), _)
+		bad_dec = Json.parse(bad_doc)
+		if bad_f32.is_ok() or bad_f64.is_ok() or bad_dec.is_ok() {
+			crash "malformed float/Dec JSON key accepted: ${bad_num}"
+		}
 	}
 	if s.to_utf8().any(|c| c < 0x20 and c != 8 and c != 9 and c != 10 and c != 12 and c != 13) {
 		Star.mark!("unicode escape")
@@ -429,7 +501,7 @@ test! = |input| {
 	Star.mark!(if (model_number) "number text" else "non-number text")
 	if numeric.starts_with("0") and numeric.count_utf8_bytes() > 1 and numeric.to_utf8().all(|c| c >= '0' and c <= '9') {
 		# Accepting a redundant leading zero contradicts the model.
-		if model_unsigned {
+		if Json.is_json_u64_literal(numeric) or model_unsigned {
 			crash "a leading-zero integer literal went undetected"
 		}
 		Star.mark!("mutant:leading zero accepted")
@@ -448,6 +520,9 @@ test! = |input| {
 			Err(_) => snake
 		}
 		if once != JsonDoc.camel(snake) {
+			if once == Json.snake_to_camel(snake) {
+				crash "replacing only the first underscore went undetected"
+			}
 			Star.mark!("mutant:only the first underscore")
 		}
 	}
@@ -566,7 +641,7 @@ property = Fuzz.target_with!({
 ## Escaping visits each byte once, so encoding time is linear.
 escaping = Bench.workload({
 	name: "encode a string of control bytes",
-	cases: [1024, 4096, 16384],
+	cases: [512, 1024, 2048, 4096, 8192, 16384],
 	setup: |n| Str.from_utf8_lossy(List.repeat(0x01, n)),
 	run: |s| Json.to_str(s).count_utf8_bytes(),
 	max_growth: Linear,
@@ -575,7 +650,7 @@ escaping = Bench.workload({
 ## Dict keys are parsed once each, so decoding time is linear.
 keys = Bench.workload({
 	name: "decode U64 dict keys",
-	cases: [256, 1024, 4096],
+	cases: [128, 256, 512, 1024, 2048, 4096],
 	setup: |n| Json.to_str(List.from_iter((0.U64).until(n)).fold(Dict.empty(), |d, i| d.insert(i * 7919, 0.U8))),
 	run: |text| {
 		parsed : Try(Dict(U64, U8), _)

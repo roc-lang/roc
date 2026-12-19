@@ -11,13 +11,16 @@ test! : Input => Fuzz.Outcome
 test! = |{ x, y }| {
 	# Scalar arithmetic needs no heap storage. Keep the reference,
 	# diagnostics and mutation checks outside the measured region.
-	{ unary, angle } = Star.expect_allocs_at_most!(
-		0,
+	{ value: { unary, angle }, stats } = Star.measure!(
+		"atan",
 		|| {
 			unary: F32.atan(y),
 			angle: F32.atan2({ x, y }),
 		},
 	)
+	if stats.allocs != 0 or stats.reallocs != 0 or stats.requested_bytes != 0 {
+		crash "unexpected allocation in F32 atan/atan2"
+	}
 	FloatAtan.verify!(Single, x.to_f64(), y.to_f64(), { unary: unary.to_f64(), angle: angle.to_f64() })
 	if !y.is_nan() and unary.to_bits() != F32.atan(y.negate()).negate().to_bits() {
 		crash "atan must be odd, including signed zero"

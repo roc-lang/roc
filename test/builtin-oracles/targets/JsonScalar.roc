@@ -109,12 +109,10 @@ JsonScalar :: {}.{
 		}
 	}
 
-	## Retain the original allocation bound. Also bound the total traffic
-	## in bytes, allowing up to 16 full copies and 512 bytes of fixed costs
-	## for normalization, conversion and diagnostics on the error path.
+	## Bound allocation calls (including reallocs) and total byte traffic.
 	judge : Result, Result, U64, U64, U64 -> Failure
 	judge = |expected, actual, len, allocs, requested| {
-		if allocs > 4 * len + 16 {
+		if allocs > len + 16 {
 			return TooManyAllocs
 		}
 		if requested > 16 * len + 512 {
@@ -145,6 +143,16 @@ JsonScalar :: {}.{
 	## judge must report for it.
 	Witness : (Str, Result, Failure, Str)
 
+	pad_to : Str, U64 -> Str
+	pad_to = |s, target_len| {
+		len = s.count_utf8_bytes()
+		if len < target_len {
+			Str.repeat(" ", target_len - len).concat(s)
+		} else {
+			s
+		}
+	}
+
 	suite : Str, List((Str, Str)), List(Witness), Fuzz.Generator(Str), (Str -> Result), (Str -> Try(a, [InvalidJson(Str)])), (a -> Str), (a -> Str), (U64 -> Str) -> Target
 	suite = |name, fixtures, own_witnesses, generator, reference, parse, render, encode, setup| {
 		# A form feed is whitespace to many trimming routines but not to JSON.
@@ -157,6 +165,8 @@ JsonScalar :: {}.{
 				fixtures.concat([
 					("empty", ""),
 					("wrong type", "null"),
+					("inline boundary 23B", pad_to(setup(0), 23)),
+					("heap boundary 24B", pad_to(setup(0), 24)),
 					("long valid", setup(256)),
 					("trailing data", setup(16).concat(" x")),
 					("form feed", form_feed),
@@ -177,9 +187,31 @@ JsonScalar :: {}.{
 					Ok(v) => Decoded(render(v))
 					Err(InvalidJson(_)) => Invalid
 				}
-				failure = judge(expected, actual, n, stats.allocs, stats.requested_bytes)
+				failure = judge(expected, actual, n, stats.allocs + stats.reallocs, stats.requested_bytes)
 				if failure != Correct {
 					crash "${name}(${Str.inspect(input)}): ${Str.inspect(failure)}, expected ${Str.inspect(expected)}, got ${Str.inspect(actual)}"
+				}
+
+				# Sliced and spare-capacity backing storage must decode identically.
+				slice_owner = "pad:${input}!"
+				slice_snap = slice_owner.to_utf8()
+				sliced = (slice_owner.drop_first_bytes(4) ?? crash "slice front").drop_last_bytes(1) ?? crash "slice back"
+				slice_res = Star.measure!("decode slice", || parse(sliced))
+				slice_actual = match slice_res.value {
+					Ok(v) => Decoded(render(v))
+					Err(InvalidJson(_)) => Invalid
+				}
+				if judge(expected, slice_actual, n, slice_res.stats.allocs + slice_res.stats.reallocs, slice_res.stats.requested_bytes) != Correct or slice_owner.to_utf8() != slice_snap {
+					crash "${name} slice(${Str.inspect(input)}) failed or mutated owner"
+				}
+				spare = Str.with_capacity(n + 32).concat(input)
+				spare_res = Star.measure!("decode spare", || parse(spare))
+				spare_actual = match spare_res.value {
+					Ok(v) => Decoded(render(v))
+					Err(InvalidJson(_)) => Invalid
+				}
+				if judge(expected, spare_actual, n, spare_res.stats.allocs + spare_res.stats.reallocs, spare_res.stats.requested_bytes) != Correct {
+					crash "${name} spare(${Str.inspect(input)}) failed"
 				}
 
 				for (text, fault, reason, label) in witnesses {
@@ -199,7 +231,7 @@ JsonScalar :: {}.{
 						if cost.allocs > 4 or cost.requested_bytes > 16 * encoded.count_utf8_bytes() + 256 {
 							crash "JSON encoding exceeded its output budget"
 						}
-						if name == "jsonToU64" and cost.allocs > 1 {
+						if name == "jsonToU64" and cost.allocs + cost.reallocs > 1 {
 							crash "U64 JSON encoding used more than one allocation"
 						}
 						if reference(encoded) != expected or parse(encoded).map_ok(render) != Ok(render(decoded)) {

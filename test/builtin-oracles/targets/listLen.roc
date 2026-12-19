@@ -19,7 +19,10 @@ test! = |{ n, offset, spare }| {
 	start = offset.to_u64()
 	parent = List.repeat(offset, n + start).reserve(spare.to_u64())
 	view = parent.drop_first(start)
-	actual = Star.expect_allocs_at_most!(0, || view.len())
+	{ value: actual, stats } = Star.measure!("len", || view.len())
+	if stats.allocs != 0 or stats.reallocs != 0 or stats.requested_bytes != 0 {
+		crash "unexpected allocation while measuring list length"
+	}
 	if !verify(n, actual) or parent.len() != n + start {
 		crash "wrong visible length"
 	}

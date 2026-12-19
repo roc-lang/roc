@@ -67,6 +67,9 @@ Encoding.Json.is_json_signed_int_literal heJsonDoc,heJsonScalars,jsonNumberPrefi
 Encoding.Json.is_json_u64_literal heJsonDoc,heJsonScalars,jsonNumberPrefix,jsonToU64
 Encoding.Json.is_json_unsigned_int_literal heJsonDoc,heJsonScalars,jsonNumberPrefix,jsonToU64
 Encoding.Json.json_dec_digits_are_zero jsonToDec,jsonNumberPrefix
+Encoding.Json.json_item_count heJsonDoc
+Encoding.Json.json_kind_description heJsonDoc,heJsonScalars,jsonNumberPrefix,jsonToU64
+Encoding.Json.json_value_kind heJsonDoc,heJsonScalars,jsonNumberPrefix,jsonToU64
 Encoding.Json.next_object_tag_payload heJsonDoc
 Encoding.Json.next_string_tag_payload heJsonDoc,heJsonScalars,jsonToStr
 Encoding.Json.normalize_json_dec_digits jsonToDec,jsonNumberPrefix
@@ -130,6 +133,9 @@ Encoding.Json.upper_first_ascii heJsonDoc,heJsonScalars
 Encoding.Json.write_dict_entry heJsonDoc
 Encoding.Json.write_record_field heJsonDoc
 Encoding.Json.write_sequence_item heJsonDoc
+Encoding.Json.wrong_item_count heJsonDoc
+Encoding.Json.wrong_kind heJsonDoc,heJsonScalars
+Encoding.Json.wrong_number heJsonDoc,heJsonScalars,jsonNumberPrefix,jsonToU64
 Encoding.ParseTagUnionSpec.parse heJsonDoc
 F32.decode heCodecDispatch
 F32.encode heCodecDispatch

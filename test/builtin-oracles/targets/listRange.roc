@@ -91,10 +91,17 @@ property = Fuzz.target_with!({
 target = Star.suite([
 	property,
 	Bench.workload({
-		name: "collect range",
+		name: "collect U8 range",
 		cases: [8, 16, 32, 64, 128, 256],
 		setup: |n| { start: 0.U8, end: (n - 1).to_u8_wrap(), inclusive: True },
 		run: materialize,
+		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "collect U64 range",
+		cases: [1024.U64, 2048, 4096, 8192, 16384, 32768, 65536],
+		setup: |n| (0.U64).until(n),
+		run: List.from_iter,
 		max_growth: Linear,
 	}),
 ])

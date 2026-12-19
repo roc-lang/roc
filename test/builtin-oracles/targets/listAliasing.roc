@@ -61,11 +61,62 @@ valid = |input, snapshot, actual, expected|
 		Correct
 	}
 
+ref_str : U64 -> Str
+ref_str = |v| "list-alias-heap-${v.to_str()}-padded-past-24"
+
+check_extra_shapes! : List(U64) => {}
+check_extra_shapes! = |snapshot| {
+	n = snapshot.len()
+	width = n // 2
+	expected = snapshot.concat(copy_range(snapshot, 2, 1 + width))
+
+	# Unique & spare-capacity shapes.
+	unique_dst = snapshot.map(|x| x)
+	unique_src = snapshot.sublist({ start: 1, len: width })
+	if unique_dst.append_sublist(unique_src, { start: 1, len: width }) != expected {
+		crash "unique append_sublist failed"
+	}
+	spare_dst = snapshot.map(|x| x).reserve(width + 16)
+	spare_got = Star.expect_allocs_at_most!(0, || spare_dst.append_sublist(snapshot.sublist({ start: 1, len: width }), { start: 1, len: width }))
+	if spare_got != expected {
+		crash "spare append_sublist failed"
+	}
+	# Unique slice (parent dropped before append_sublist).
+	unique_slice = snapshot.map(|x| x).prepend(999).append(888).sublist({ start: 1, len: n })
+	if unique_slice.append_sublist(snapshot.sublist({ start: 1, len: width }), { start: 1, len: width }) != expected {
+		crash "unique slice append_sublist failed"
+	}
+
+	# Multi-element refcounted List(Str).
+	str_items = snapshot.map(ref_str)
+	str_snap = str_items.map(|s| s)
+	str_win = str_items.sublist({ start: 1, len: width })
+	str_res = str_items.append_sublist(str_win, { start: 1, len: width })
+	str_exp = expected.map(ref_str)
+	if str_res != str_exp or str_items != str_snap {
+		crash "refcounted List(Str) append_sublist failed or mutated alias"
+	}
+
+	# ZST List({}).
+	zst = List.repeat({}, n)
+	zst_win = zst.sublist({ start: 1, len: width })
+	if zst.append_sublist(zst_win, { start: 1, len: width }).len() != expected.len() {
+		crash "ZST append_sublist failed"
+	}
+	Star.mark!("shapes and zst")
+}
+
 test! : List(U64) => Fuzz.Outcome
 test! = |items| {
 	if items.len() > 512 {
 		return Fuzz.reject
 	}
+	Star.expect_no_leaks!(|| run_test!(items))
+	Fuzz.keep
+}
+
+run_test! : List(U64) => {}
+run_test! = |items| {
 	snapshot = copy_range(items, 0, items.len())
 	n = snapshot.len()
 	width = n // 2
@@ -101,6 +152,7 @@ test! = |items| {
 	if folded.stats.requested_bytes > 512 + 128 * n {
 		crash "fold copied the input repeatedly"
 	}
+	check_extra_shapes!(snapshot)
 
 	if width >= 2 and snapshot.get(1) != snapshot.get(2) {
 		wrong = snapshot.concat(copy_range(snapshot, 1, width))
@@ -117,7 +169,6 @@ test! = |items| {
 		}
 		Star.mark!("mutant:short range")
 	}
-	Fuzz.keep
 }
 
 sample : U64 -> List(U64)
@@ -130,7 +181,7 @@ aliases = Fuzz.target_with!({
 	show: Str.inspect,
 	examples: [0.U64, 1, 2, 3, 4, 5, 8, 31, 32, 63, 128, 257, 512].map(|n|
 		Fuzz.example({ name: "length-${n.to_str()}", revision: "1", make: || sample(n) })),
-}).with_goals(["empty", "clamped", "overlapping windows", "offset", "interior", "siblings", "fold", "mutant:offset", "mutant:alias", "mutant:short range"])
+}).with_goals(["empty", "clamped", "overlapping windows", "offset", "interior", "siblings", "fold", "shapes and zst", "mutant:offset", "mutant:alias", "mutant:short range"])
 
 sizes : List(U64)
 sizes = [256, 512, 1024, 2048, 4096, 8192]

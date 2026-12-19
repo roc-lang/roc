@@ -315,8 +315,9 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 			ListMut.check_content(list, values, kind, "from_iter input")
 			# The input stays alive; the result is its only new allocation.
 			# A known length sizes it exactly with one request; an unknown
-			# one grows geometrically, at most five steps to 24 elements.
-			limit = if (iter_kind == Unsized) 5 else 1
+			# one grows geometrically in O(log n) steps.
+			unsized_limit = 64 - (U64.max(n, 1)).count_leading_zero_bits().to_u64() + 4
+			limit = if (iter_kind == Unsized) unsized_limit else 1
 			out = ListMut.ones(value.capacity() > 0 and !kind.unit)
 			if stats.allocs + stats.reallocs > (if (kind.unit) 0 else limit) or stats.exit_live_allocs != stats.entry_live_allocs + out {
 				crash "from_iter: ${Str.inspect(stats)}"
@@ -393,6 +394,10 @@ test! : Case => Fuzz.Outcome
 test! = |case| {
 	if case.values.len() > 24 or case.steps.len() > 24 {
 		return Fuzz.reject
+	}
+	if case.steps.is_empty() {
+		_ = Star.measure!("empty", || List.with_capacity(0))
+		{}
 	}
 	Star.expect_no_leaks!(|| ListMut.run_cells!(case.values, case.steps, step!, ListMut.plain_kind))
 	Star.expect_no_leaks!(|| ListMut.run_cells!(case.values, case.steps, step!, ListMut.text_kind))
@@ -474,9 +479,9 @@ sample = |n| List.repeat(0.U64, n).map_with_index(|_, index| index)
 
 target = Star.suite([
 	property,
-	Bench.workload({ name: "rev", cases: sizes, setup: sample, run: |l| l.rev(), max_growth: Linear }),
-	Bench.workload({ name: "intersperse", cases: sizes, setup: sample, run: |l| l.intersperse(0), max_growth: Linear }),
-	Bench.workload({ name: "insert middle", cases: sizes, setup: sample, run: |l| l.insert(l.len() // 2, 0), max_growth: Linear }),
+	Bench.in_place({ name: "rev", cases: sizes, setup: sample, update: |l| l.rev(), max_growth: Linear }),
+	Bench.in_place({ name: "intersperse", cases: sizes, setup: sample, update: |l| l.intersperse(0), max_growth: Linear }),
+	Bench.in_place({ name: "insert middle", cases: sizes, setup: |n| sample(n).reserve(1), update: |l| l.insert(l.len() // 2, 0) ?? [], max_growth: Linear }),
 	Bench.workload({ name: "chunks of 8", cases: sizes, setup: sample, run: |l| l.chunks_of(8), max_growth: Linear }),
 	Bench.workload({ name: "repeat", cases: sizes, setup: |n| n, run: |n| List.repeat(7.U64, n), max_growth: Linear }),
 	Bench.workload({ name: "join pairs", cases: sizes, setup: |n| sample(n).chunks_of(2), run: |l| l.join(), max_growth: Linear }),

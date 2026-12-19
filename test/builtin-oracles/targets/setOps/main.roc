@@ -89,10 +89,61 @@ property = Fuzz.target_with!({
 target = Star.suite([
 	property,
 	Bench.workload({
-		name: "setOps bounded keys",
+		name: "setOps distinct keys",
 		cases: Model.sizes,
-		setup: |n| Model.inputs(n, make),
+		setup: |n| List.from_iter((0.U64).until(n).iter()),
 		run: |xs| xs.fold(Set.empty(), Set.insert),
+		max_growth: Linear,
+	}),
+	Bench.in_place({
+		name: "remove drain",
+		cases: Model.sizes,
+		setup: |n| List.from_iter((0.U64).until(n).iter()).fold(Set.with_capacity(n), Set.insert),
+		update: |set| {
+			n = set.len()
+			var $s = set
+			for i in (0.U64).until(n) {
+				$s = $s.remove(i)
+			}
+			$s
+		},
+		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "union",
+		cases: Model.sizes,
+		setup: |n| (
+			List.from_iter((0.U64).until(n).iter()).fold(Set.with_capacity(n), Set.insert),
+			List.from_iter((n // 2).until(n + n // 2).iter()).fold(Set.with_capacity(n), Set.insert),
+		),
+		run: |(a, b)| a.union(b),
+		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "intersection",
+		cases: Model.sizes,
+		setup: |n| (
+			List.from_iter((0.U64).until(n).iter()).fold(Set.with_capacity(n), Set.insert),
+			List.from_iter((n // 2).until(n + n // 2).iter()).fold(Set.with_capacity(n), Set.insert),
+		),
+		run: |(a, b)| a.intersection(b),
+		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "difference",
+		cases: Model.sizes,
+		setup: |n| (
+			List.from_iter((0.U64).until(n).iter()).fold(Set.with_capacity(n), Set.insert),
+			List.from_iter((n // 2).until(n + n // 2).iter()).fold(Set.with_capacity(n), Set.insert),
+		),
+		run: |(a, b)| a.difference(b),
+		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "to_hash",
+		cases: Model.sizes,
+		setup: |n| List.from_iter((0.U64).until(n).iter()).fold(Set.with_capacity(n), Set.insert),
+		run: |s| Set.empty().insert(s).len(),
 		max_growth: Linear,
 	}),
 ])

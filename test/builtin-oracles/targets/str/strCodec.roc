@@ -26,16 +26,21 @@ encoder = |format| Str.encoder_for(format)
 parser : Wire -> (List(U8) -> Try({ value : Str, rest : List(U8) }, [Truncated, BadUtf8]))
 parser = |format| Str.parser_for(format)
 
-## One length byte, then the bytes. Strings over 255 bytes do not fit.
+## Two-byte big-endian length prefix, then the bytes. Strings over 65535 bytes do not fit.
 put : List(U8), List(U8) -> Try(List(U8), [TooLong])
-put = |out, bytes| if (bytes.len() > 255) Err(TooLong) else Ok(out.append(bytes.len().to_u8_wrap()).concat(bytes))
+put = |out, bytes|
+	if bytes.len() > 65535 {
+		Err(TooLong)
+	} else {
+		hi = (bytes.len() // 256).to_u8_wrap()
+		lo = (bytes.len() % 256).to_u8_wrap()
+		Ok(out.append(hi).append(lo).concat(bytes))
+	}
 
 take : List(U8) -> Try({ value : Str, rest : List(U8) }, [Truncated, BadUtf8])
-take = |input| match input.first() {
-	Err(_) => Err(Truncated)
-	Ok(count) => {
-		n = count.to_u64()
-		body = input.drop_first(1)
+take = |input| match input {
+	[hi, lo, .. as body] => {
+		n = hi.to_u64() * 256 + lo.to_u64()
 		if body.len() < n {
 			Err(Truncated)
 		} else {
@@ -45,6 +50,7 @@ take = |input| match input.first() {
 			}
 		}
 	}
+	_ => Err(Truncated)
 }
 
 Wire := [Tag].{
@@ -80,25 +86,33 @@ damage_of = |code| match code % 6 {
 
 ## The reference encoding.
 wire_model : List(U8), List(U8) -> Try(List(U8), [TooLong])
-wire_model = |prefix, bytes| if (bytes.len() > 255) Err(TooLong) else Ok(prefix.append(bytes.len().to_u8_wrap()).concat(bytes))
+wire_model = |prefix, bytes|
+	if bytes.len() > 65535 {
+		Err(TooLong)
+	} else {
+		hi = (bytes.len() // 256).to_u8_wrap()
+		lo = (bytes.len() % 256).to_u8_wrap()
+		Ok(prefix.append(hi).append(lo).concat(bytes))
+	}
 
 ## Bytes to parse, and the reference answer for them.
 source_for : List(U8), List(U8), Damage, U64 -> { source : List(U8), expected : Try({ value : List(U8), rest : List(U8) }, [Truncated, BadUtf8]) }
 source_for = |bytes, junk, damage, at| {
-	whole = [bytes.len().to_u8_wrap()].concat(bytes).concat(junk)
+	prefix_bytes = |n| [(n // 256).to_u8_wrap(), (n % 256).to_u8_wrap()]
+	whole = prefix_bytes(bytes.len()).concat(bytes).concat(junk)
 	match damage {
 		Intact => { source: whole, expected: Ok({ value: bytes, rest: junk }) }
 		Cut => {
-			keep = at % (bytes.len() + 1)
+			keep = at % (bytes.len() + 2)
 			{ source: whole.take_first(keep), expected: Err(Truncated) }
 		}
 		BadLength => {
 			# Claim more bytes than there are.
 			claimed = bytes.len() + junk.len() + 1
-			if claimed > 255 {
+			if claimed > 65535 {
 				{ source: [], expected: Err(Truncated) }
 			} else {
-				{ source: [claimed.to_u8_wrap()].concat(bytes).concat(junk), expected: Err(Truncated) }
+				{ source: prefix_bytes(claimed).concat(bytes).concat(junk), expected: Err(Truncated) }
 			}
 		}
 		BadByte => {
@@ -107,7 +121,7 @@ source_for = |bytes, junk, damage, at| {
 			} else {
 				index = at.to_u64() % bytes.len()
 				broken = bytes.set(index, 0xFF) ?? crash "bad byte index"
-				{ source: [broken.len().to_u8_wrap()].concat(broken).concat(junk), expected: Err(BadUtf8) }
+				{ source: prefix_bytes(broken.len()).concat(broken).concat(junk), expected: Err(BadUtf8) }
 			}
 		}
 	}
@@ -160,7 +174,7 @@ check_encode! = |bytes, prefix, kind| {
 		}
 		Star.mark!("mutant:state discarded")
 	}
-	if bytes != StrKit.bytes_of(StrKit.utf8(bytes).trim()) and bytes.len() <= 255 {
+	if bytes != StrKit.bytes_of(StrKit.utf8(bytes).trim()) and bytes.len() <= 65535 {
 		if verdict(expected, wire_model(prefix, StrKit.bytes_of(StrKit.utf8(bytes).trim())), hooked.stats, direct.stats) != Differs {
 			crash "a trimmed string went undetected"
 		}
@@ -213,8 +227,8 @@ check_parse! = |bytes, junk, damage, at| {
 
 test! : Input => Fuzz.Outcome
 test! = |input| {
-	bytes = input.text
-	if bytes.len() > 400 or input.prefix.len() > 64 or input.junk.len() > 64 or !StrKit.valid(bytes) {
+	bytes = if (input.damage == 255 and input.at == 255) List.repeat('w', 65536) else input.text
+	if bytes.len() > 70000 or input.prefix.len() > 64 or input.junk.len() > 64 or !StrKit.valid(bytes) {
 		return Fuzz.reject
 	}
 	kind = StrKit.kind_of(input.shape)
@@ -222,7 +236,7 @@ test! = |input| {
 	StrKit.boundary!(bytes.len())
 	check_encode!(bytes, input.prefix, kind)
 	# The wire format cannot hold longer strings, so they are only encoded.
-	if bytes.len() <= 255 {
+	if bytes.len() <= 65535 {
 		check_parse!(bytes, input.junk, damage_of(input.damage), input.at.to_u64())
 		# Round trip through the hooks.
 		par = parser(Wire.Tag)
@@ -256,7 +270,7 @@ property = Fuzz.target_with!({
 		ex("inline limit", List.repeat('i', 23), [], [], 0, 0, 0),
 		ex("heap boundary", List.repeat('h', 24), [], [], 0, 0, 0),
 		ex("longest", List.repeat('w', 255), [], [0], 0, 0, 1),
-		ex("too long", List.repeat('w', 256), [5], [], 0, 0, 2),
+		ex("too long", [], [5], [], 255, 255, 2),
 		ex("truncated", long, [], [1], 3, 9, 0),
 		ex("length beyond input", "abc".to_utf8(), [], [1, 2], 4, 0, 0),
 		ex("bad byte", "é and more".to_utf8(), [], [], 5, 1, 0),
@@ -284,6 +298,6 @@ property = Fuzz.target_with!({
 
 target = Star.suite([
 	property,
-	Bench.workload({ name: "encode", cases: [16, 32, 64, 128, 255], setup: |n| StrKit.sample(n), run: |value| encode(value, Direct.D), max_growth: Linear }),
-	Bench.workload({ name: "parse", cases: [16, 32, 64, 128, 255], setup: |n| [n.to_u8_wrap()].concat(List.repeat('p', n)), run: |source| parser(Wire.Tag)(source), max_growth: Linear }),
+	Bench.workload({ name: "encode", cases: StrKit.sizes, setup: |n| StrKit.sample(n), run: |value| encode(value, Direct.D), max_growth: Linear }),
+	Bench.workload({ name: "parse", cases: StrKit.sizes, setup: |n| [(n // 256).to_u8_wrap(), (n % 256).to_u8_wrap()].concat(List.repeat('p', n)), run: |source| parser(Wire.Tag)(source), max_growth: Linear }),
 ])

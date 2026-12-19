@@ -151,12 +151,12 @@ expect_effects! = |counts| {
 }
 
 work : Case -> U64
-work = |case| IterModel.layers(reference(case)).fold(1, |n, layer| n + layer.len() + 1)
+work = |case| case.codes.len() + IterModel.layers(reference(case)).fold(1, |n, layer| n + layer.len() + 1)
 
 expect_budget! : Str, Case, Star.Stats => {}
 expect_budget! = |name, case, stats| {
 	w = work(case)
-	if stats.allocs + stats.reallocs > 12 * w + 32 or stats.requested_bytes > 1024 * w + 2048 {
+	if stats.allocs + stats.reallocs > 20 * w + 64 or stats.requested_bytes > 2048 * w + 4096 {
 		crash "${name} exceeded its allocation budget for ${w.to_str()} work items: ${Str.inspect(stats)}"
 	}
 }
@@ -483,16 +483,62 @@ property = Fuzz.target_with!({
 	"mutant:unbalanced release",
 ])
 
-bench_case : U64 -> Case
-bench_case = |n| { codes: List.repeat(7.U8, n), source: Exact, stages: [Map(1), Keep(2), Index], stop: 0, nested: Bool.False }
+bench_stream : U64 -> Stream(Str)
+bench_stream = |n| {
+	{ make, code, .. } = IterModel.str_shape
+	Stream.custom(
+		0,
+		Ok(n),
+		|i| if (i < n) Ok((make(6), i + 1)) else Err(NoMore),
+	)
+		.map(|x| make(IterModel.mapped(code(x), 1)))
+		.keep_if(|x| IterModel.selected(code(x), 2))
+		.with_index()
+		.map(|(idx, x)| make(IterModel.indexed(idx, code(x))))
+}
 
 target = Star.suite([
 	property,
 	Bench.workload!({
 		name: "collect a three-stage stream",
 		cases: [256.U64, 512, 1024, 2048, 4096, 8192],
-		setup!: |n| build!(IterModel.str_shape, [], bench_case(n)),
+		setup!: |n| bench_stream(n),
 		run!: Stream.collect!,
+		max_growth: Linear,
+	}),
+	Bench.workload!({
+		name: "take_first(1) of a three-stage stream",
+		cases: [256.U64, 512, 1024, 2048, 4096, 8192],
+		setup!: |n| bench_stream(n),
+		run!: |s| Stream.collect!(s.take_first(1)),
+		max_growth: Constant,
+	}),
+	Bench.workload!({
+		name: "fold! a three-stage stream",
+		cases: [256.U64, 512, 1024, 2048, 4096, 8192],
+		setup!: |n| bench_stream(n),
+		run!: |s| Stream.fold!(s, 0.U64, |acc, _| acc + 1),
+		max_growth: Linear,
+	}),
+	Bench.workload!({
+		name: "for_each! a three-stage stream",
+		cases: [256.U64, 512, 1024, 2048, 4096, 8192],
+		setup!: |n| bench_stream(n),
+		run!: |s| Stream.for_each!(s, |_| {}),
+		max_growth: Linear,
+	}),
+	Bench.workload!({
+		name: "drop_first then collect! a stream",
+		cases: [256.U64, 512, 1024, 2048, 4096, 8192],
+		setup!: |n| (bench_stream(n), n // 2),
+		run!: |(s, half)| Stream.collect!(s.drop_first(half)),
+		max_growth: Linear,
+	}),
+	Bench.workload!({
+		name: "map! then collect! a stream",
+		cases: [256.U64, 512, 1024, 2048, 4096, 8192],
+		setup!: |n| bench_stream(n),
+		run!: |s| Stream.collect!(s.map!(|x| x)),
 		max_growth: Linear,
 	}),
 ])

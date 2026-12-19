@@ -43,6 +43,40 @@ Wide : {
 	p11 : U64,
 }
 
+WideRef : {
+	key : U64,
+	position : U64,
+	label : Str,
+	extra : Str,
+	p1 : U64,
+	p2 : U64,
+	p3 : U64,
+	p4 : U64,
+	p5 : U64,
+	p6 : U64,
+	p7 : U64,
+	p8 : U64,
+}
+
+wide_ref : U64, U64, U8 -> WideRef
+wide_ref = |value, i, modulus| {
+	key: value % modulus.to_u64(),
+	position: i,
+	label: "wide-label-${value.to_str()}-padded-past-small",
+	extra: "wide-extra-${i.to_str()}-padded-past-small",
+	p1: value,
+	p2: i + 11,
+	p3: i + 22,
+	p4: i + 33,
+	p5: i + 44,
+	p6: i + 55,
+	p7: i + 66,
+	p8: i + 77,
+}
+
+sort_wide_ref : List(WideRef) -> List(WideRef)
+sort_wide_ref = |data| data.sort_with(|a, b| order(a.key, b.key))
+
 Input : { values : List(U64), modulus : U8, wide : Bool }
 
 # Each payload field is distinct so a stride error or field swap is
@@ -114,6 +148,13 @@ test! = |input| {
 	if input.modulus == 0 or n > 300 {
 		return Fuzz.reject
 	}
+	Star.expect_no_leaks!(|| run_test!(input))
+	Fuzz.keep
+}
+
+run_test! : Input => {}
+run_test! = |input| {
+	n = input.values.len()
 	SortProbe.boundary!(n)
 	if input.wide {
 		items = input.values.map_with_index(|v, i| wide(v, i, input.modulus))
@@ -129,6 +170,19 @@ test! = |input| {
 				order: |a, b| original_order(a.key, b.key),
 			},
 			value,
+		)
+		ref_items = input.values.map_with_index(|v, i| wide_ref(v, i, input.modulus))
+		ref_sorted = sort_wide_ref(ref_items)
+		SortIndexed.check!(
+			{
+				length: n,
+				original: |i| wide_ref(input.values.get(i) ?? crash "missing wide ref item", i, input.modulus),
+				position: |item| item.position,
+				reindex: |item, position| { ..item, position },
+				damage: |item| { ..item, label: item.label.concat("!") },
+				order: |a, b| original_order(a.key, b.key),
+			},
+			ref_sorted,
 		)
 		if n >= 132 {
 			Star.mark!("104 bytes")
@@ -152,7 +206,6 @@ test! = |input| {
 			Star.mark!("96 bytes")
 		}
 	}
-	Fuzz.keep
 }
 
 property = Fuzz.target_with!({

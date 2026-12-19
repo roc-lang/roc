@@ -116,8 +116,8 @@ property = Fuzz.target_with!({
 	show: Str.inspect,
 }).with_goals(DictProbe.goals.concat(["insert", "overwrite", "numbers", "strings", "lists", "nested", "released exactly once", "mutant:retained value"]))
 
-bench_write : { dict : Dict(U64, U64), n : U64 }, U64 -> Dict(U64, U64)
-bench_write = |{ dict, n }, increment| {
+bench_write : Dict(U64, U64), U64, U64 -> Dict(U64, U64)
+bench_write = |dict, n, increment| {
 	var $dict = dict
 	for i in (0.U64).until(n) {
 		$dict = $dict.insert(i, i + increment)
@@ -127,11 +127,11 @@ bench_write = |{ dict, n }, increment| {
 
 target = Star.suite([
 	property,
-	Bench.workload({
+	Bench.in_place({
 		name: "overwrite all entries",
 		cases: DictProbe.sizes,
-		setup: |n| { dict: bench_write({ dict: Dict.with_capacity(n), n }, 0), n },
-		run: |input| bench_write(input, 1),
+		setup: |n| bench_write(Dict.with_capacity(n), n, 0),
+		update: |dict| bench_write(dict, dict.len(), 1),
 		max_growth: Linear,
 	}),
 ])

@@ -230,7 +230,9 @@ step! = |{ shape, op }, values, carried, kind| {
 				if value.is_ok() {
 					crash "swap then set accepted an index past the end"
 				}
-				ListMut.require(ListMut.footprint(info, ListMut.rejected(values, kind, (kind.weight)(v)), stats), "swap then set out of bounds", stats)
+				swap_calls = if (i < n and j < n) write_calls(info) else 0
+				temp_freed = if (info.storage == Aliased) stats.allocs else 0
+				ListMut.require(ListMut.footprint(info, { ..ListMut.rejected(values, kind, (kind.weight)(v) + temp_freed), calls: swap_calls }, stats), "swap then set out of bounds", stats)
 				{ values, list: ListMut.build(values, kind, 0) }
 			}
 		}
