@@ -1,9 +1,10 @@
 //! Regression test for https://github.com/roc-lang/roc/issues/13879.
 //!
-//! A derived record parser's code grows with the record's field count at the
-//! rate of a hand-written positional parser over the same format: each added
-//! field costs at most twice the lowered statements a hand-written field read
-//! (call the field parser, match its `Try`, keep the value) costs.
+//! A derived record codec's code grows with the record's field count at the
+//! rate of a hand-written codec over the same format: each added field costs
+//! a derived parser at most twice the lowered statements a hand-written field
+//! read (call the field parser, match its `Try`, keep the value) costs, and a
+//! derived encoder at most twice what a hand-written field write costs.
 const std = @import("std");
 const lir = @import("lir");
 const harness = @import("lower_to_lir_harness.zig");
@@ -56,7 +57,7 @@ const format =
     \\
 ;
 
-const main =
+const parser_main =
     \\
     \\main! = |args| {
     \\    match parse_rec(Key(Str.join_with(args, ""))) {
@@ -80,7 +81,7 @@ fn recordType(comptime field_count: usize) []const u8 {
 fn derivedApp(comptime field_count: usize) []const u8 {
     @setEvalBranchQuota(100_000);
     return format ++ recordType(field_count) ++
-        "parse_rec = Rec.parser_for(Format.Default)\n" ++ main;
+        "parse_rec = Rec.parser_for(Format.Default)\n" ++ parser_main;
 }
 
 fn handWrittenApp(comptime field_count: usize) []const u8 {
@@ -96,7 +97,82 @@ fn handWrittenApp(comptime field_count: usize) []const u8 {
         values = values ++ std.fmt.comptimePrint("{s}f{d}: r{d}.value", .{ separator, index, index });
     }
     body = body ++ std.fmt.comptimePrint("    Ok({{ value: {{ {s} }}, rest: s{d} }})\n}}\n", .{ values, field_count });
-    return format ++ recordType(field_count) ++ body ++ main;
+    return format ++ recordType(field_count) ++ body ++ parser_main;
+}
+
+const encoder_format =
+    \\Format := [Default].{
+    \\    rename_field : Format, Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    encode_record : U64, U64, (U64, (U64, Str, (U64 -> Try(U64, err)) -> Try(U64, err)) -> Try(U64, err)) -> Try(U64, err)
+    \\    encode_record = |state, _, write_fields| write_fields(state, |field_state, name, write_value| write_value(field_state + name.count_utf8_bytes()))
+    \\
+    \\    encode_u64 : U64, U64 -> Try(U64, [Zero])
+    \\    encode_u64 = |value, state| if value == 0 { Err(Zero) } else { Ok(state + value) }
+    \\}
+    \\
+    \\
+;
+
+fn encoderRecordType(comptime field_count: usize) []const u8 {
+    var fields: []const u8 = "";
+    for (0..field_count) |index| {
+        const separator = if (index == 0) "" else ", ";
+        fields = fields ++ std.fmt.comptimePrint("{s}f{d} : U64", .{ separator, index });
+    }
+    return "Rec : { " ++ fields ++ " }\n\n" ++
+        "encode_rec : Rec, U64 -> Try(U64, [Zero])\n";
+}
+
+fn encoderMain(comptime field_count: usize) []const u8 {
+    var values: []const u8 = "";
+    for (0..field_count) |index| {
+        const separator = if (index == 0) "" else ", ";
+        values = values ++ std.fmt.comptimePrint("{s}f{d}: List.len(args) + {d}", .{ separator, index, index });
+    }
+    return "\nmain! = |args| {\n" ++
+        "    match encode_rec({ " ++ values ++ " }, 0) {\n" ++
+        "        Ok(n) => echo!(n.to_str())\n" ++
+        "        Err(_) => echo!(\"err\")\n" ++
+        "    }\n" ++
+        "    Ok({})\n" ++
+        "}\n";
+}
+
+fn derivedEncoderApp(comptime field_count: usize) []const u8 {
+    @setEvalBranchQuota(100_000);
+    var sample: []const u8 = "";
+    for (0..field_count) |index| {
+        const separator = if (index == 0) "" else ", ";
+        sample = sample ++ std.fmt.comptimePrint("{s}f{d}: 0", .{ separator, index });
+    }
+    return encoder_format ++
+        \\encoder_of : shape -> (shape, U64 -> Try(U64, err))
+        \\    where [shape.encoder_for : Format -> (shape, U64 -> Try(U64, err))]
+        \\encoder_of = |_| {
+        \\    Shape : shape
+        \\    Shape.encoder_for(Format.Default)
+        \\}
+        \\
+        \\
+    ++ encoderRecordType(field_count) ++
+        "encode_rec = encoder_of({ " ++ sample ++ " })\n" ++ encoderMain(field_count);
+}
+
+fn handWrittenEncoderApp(comptime field_count: usize) []const u8 {
+    @setEvalBranchQuota(100_000);
+    var body: []const u8 = std.fmt.comptimePrint("encode_rec = |rec, s0| Format.encode_record(s0, {d}, |state, write| {{\n", .{field_count});
+    var previous: []const u8 = "state";
+    for (0..field_count) |index| {
+        body = body ++ std.fmt.comptimePrint(
+            "    s{d} = write({s}, \"f{d}\", |field_state| Format.encode_u64(rec.f{d}, field_state))?\n",
+            .{ index, previous, index, index },
+        );
+        previous = std.fmt.comptimePrint("s{d}", .{index});
+    }
+    body = body ++ "    Ok(" ++ previous ++ ")\n})\n";
+    return encoder_format ++ encoderRecordType(field_count) ++ body ++ encoderMain(field_count);
 }
 
 var measured_statements: usize = 0;
@@ -118,27 +194,42 @@ fn statementsOf(app_body: []const u8) harness.LowerToLirHarnessError!usize {
     return measured_statements;
 }
 
-test "issue 13879: a derived record parser's code grows per field like a hand-written parser's" {
+const PerField = struct {
+    derived: usize,
+    hand_written: usize,
+};
+
+/// The lowered statements one more field adds, from 4 to 8 fields, to the
+/// derived and to the hand-written app.
+fn perField(comptime derived: fn (comptime usize) []const u8, comptime hand_written: fn (comptime usize) []const u8) harness.LowerToLirHarnessError!PerField {
     const small = 4;
     const large = 8;
-    const derived_small = try statementsOf(comptime derivedApp(small));
-    const derived_large = try statementsOf(comptime derivedApp(large));
-    const hand_small = try statementsOf(comptime handWrittenApp(small));
-    const hand_large = try statementsOf(comptime handWrittenApp(large));
-
+    const derived_small = try statementsOf(comptime derived(small));
+    const derived_large = try statementsOf(comptime derived(large));
+    const hand_small = try statementsOf(comptime hand_written(small));
+    const hand_large = try statementsOf(comptime hand_written(large));
     try std.testing.expect(hand_large > hand_small);
     const added_fields = large - small;
-    const derived_per_field = (derived_large -| derived_small) / added_fields;
-    const hand_per_field = (hand_large - hand_small) / added_fields;
-    if (derived_per_field > 2 * hand_per_field) {
-        std.debug.print("lowered statements per field: derived {d} ({d} to {d}), hand-written {d} ({d} to {d})\n", .{
-            derived_per_field,
-            derived_small,
-            derived_large,
-            hand_per_field,
-            hand_small,
-            hand_large,
-        });
+    return .{
+        .derived = (derived_large -| derived_small) / added_fields,
+        .hand_written = (hand_large - hand_small) / added_fields,
+    };
+}
+
+test "issue 13879: a derived record parser's code grows per field like a hand-written parser's" {
+    const cost = try perField(derivedApp, handWrittenApp);
+    std.debug.print("TMPCOST {d} {d}\n", .{ cost.derived, cost.hand_written });
+    if (cost.derived > 2 * cost.hand_written) {
+        std.debug.print("lowered statements per field: derived parser {d}, hand-written parser {d}\n", .{ cost.derived, cost.hand_written });
         return error.DerivedParserGrewFasterThanHandWritten;
+    }
+}
+
+test "issue 13879: a derived record encoder's code grows per field like a hand-written encoder's" {
+    const cost = try perField(derivedEncoderApp, handWrittenEncoderApp);
+    std.debug.print("TMPCOST {d} {d}\n", .{ cost.derived, cost.hand_written });
+    if (cost.derived > 2 * cost.hand_written) {
+        std.debug.print("lowered statements per field: derived encoder {d}, hand-written encoder {d}\n", .{ cost.derived, cost.hand_written });
+        return error.DerivedEncoderGrewFasterThanHandWritten;
     }
 }
