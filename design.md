@@ -31418,6 +31418,16 @@ against the borrow typing rules:
   uninitialized edge removes its possible unit and binding. Presence
   conditions never survive an edge that has proved them true, so independent
   tests do not accumulate stale mode dimensions at later joins
+- proven tag-union variants (`known_variant`) and scalar discriminant
+  associations (`variant_discriminants`, mapping each discriminant local to
+  its container's alias-class representative) are carried in join and memo
+  summaries and met by intersection across incoming jumps—translating
+  container representatives through the refined must-alias partition and
+  dropping entries whose paths disagree—so a join body switching on a
+  discriminant computed before the join still prunes infeasible arms of a
+  proven variant; inner-join arrival frames preserve discriminant
+  associations of frame containers whose discriminant local is not written
+  inside the inner region
 - every call site satisfies the callee variant's signature, and every pinned
   signature holds
 
