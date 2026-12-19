@@ -31723,7 +31723,9 @@ row: a callee's result born unique as a whole may still hold fields that
 other values share. A definition that states nothing about the fields (a
 field take, an op's result, a nominal or reinterpreting alias) vetoes every
 field. A borrowed argument position the callee only reads
-(`read_only_params`: no consuming use, no holder-adding occurrence) adds no
+(`read_only_params`: no consuming use, no holder-adding occurrence, no
+result holding its allocation or one a field read reaches from it, and no
+kept read or kept view of a value reached from it) adds no
 holder to the caller's argument; every other borrowed position is treated
 as a holder that may outlive the call.
 
@@ -31743,13 +31745,115 @@ as a field take, must not hand on a unit that the target shares. The place is th
 local anchored on it, which is the place emission keeps alive: a borrowed
 view of the source read after the edge needs the source's allocation, so
 emission retains the transferred value. A store into an aggregate and a
-call's row edge carry an operand's unit under the same rule. The order is
+call's row edge carry an operand's unit under the same rule.
+
+A value that holds an argument's allocation without being a pure alias of
+it is a second holder of that allocation from the statement that makes it.
+There are four kinds:
+
+- A consuming use whose result keeps the consumed unit and may be the
+  argument's own allocation (`result_aliases_consumed_args` without
+  `result_unique`: `list_sublist`, `list_drop_at`, the string trims). The
+  unit goes to a new outer value with no tracked origin. Where the argument
+  is used again, emission retained the argument for the operation. An
+  operation with a borrowing variant is read as the operation emission
+  materializes: the consuming one when its result is solved owned, and
+  otherwise the borrowing one.
+- An operation that leaves its argument with its owner and gives its result
+  handles into the argument's allocation (`result_shares_args`: the string
+  splits, `str_to_utf8`, `str_from_utf8`). The result holds counts the
+  operation itself added.
+- A borrowed result that views its lender's own allocation (`borrowedResult`
+  is `lender_allocation`: `list_sublist_borrowed`, `str_drop_prefix`,
+  `str_drop_suffix`, `str_substring_unsafe`), and a string pattern's capture,
+  which views the matched string. It holds nothing while it is only read.
+  It is a holder once it holds a unit of its own: an owned binding is
+  retained where it is bound, and a borrowed one where a statement consumes
+  it or adds a holder to it. An item, box payload or capture record read out
+  of a lender (`stored_value`) is another allocation and adds no holder to
+  its lender.
+- Whatever a callee keeps of a borrowed argument it does not only read. The
+  call is the statement that makes it.
+
+The holder shares the allocation with every value that names it: the
+argument, the value the argument views or aliases (each source of a view
+that several paths bind), and the lender a borrowed view was cut from, link
+by link. Each of those that is used again after the
+holder's statement loses its uniqueness; one that is never used again keeps
+the claims made before that statement, so a string built in a loop and split
+afterwards is still appended in place.
+
+A value read out of a field without taking it names the field's allocation,
+so a holder of that value holds part of what the container stores. So does
+the read itself once it holds a unit of its own (a kept read): an owned read
+is retained where it is bound and a borrowed one where a statement consumes
+it or another occurrence adds a holder, and an emitted body states each as an
+`incref` of the read or of a value aliasing it. Either way the read counts as
+a copy of the field with its own unit: a take of that field that can follow
+the read does not inherit the field's uniqueness.
+
+The take may go through another container. Containers joined by a view (an
+aggregate alias, a view of a union's struct payload, a union wrapping a
+struct payload, a join parameter receiving the value) store the same fields,
+so two containers can name one stored field when one flows into the other or
+one container flows into both. A payload that is not a struct (a string, a
+list, another union) is the union's single field on both sides: the
+statement that builds the union stores it there, and a view of it reads that
+field, so what the union knows about it is whether the payload as a whole is
+unique, never anything about fields inside it. A kept read of a field through one of them rejects a take
+of that field through the other. A second unit of the whole value rejects
+every take through the other, since it is a second holder of every field,
+and there are three ways to make one. A consuming use of a container hands
+the consumer a unit, and the container's own stays with whatever still names
+the value. A view of a union's payload that holds a
+unit of its own while the payload stays in the union (a kept view) is
+retained where it is bound, and a field moved out of it is a copy of the
+field the union still stores. The definition that hands a container's fields
+to its view (the union built around a record, the join parameter written,
+the alias bound) consumes its source, and adds a unit only when the source
+is used again afterwards. An emitted body states each of these as an
+`incref`, which is what the certifier reads.
+
+Between a read and a take of one container the order stops where the
+container is redefined. Between two containers the value is followed from
+holder to holder: where the kept read, the consuming use or the retain runs,
+the value can be held only by the containers that container's fields come
+from and those they flow into, apart from one that statement itself defines
+with another value (the result of the call that consumed the container),
+and from there it moves on only through a view whose statement reads a
+holder before that holder is defined again. A
+take is rejected when it reads a holder before that holder is defined again.
+A jump into a join that declares a holder hands the join's body the value
+the holder was given before the jump, whether a statement wrote the
+parameter or defined it, so the value is followed into the body. A loop that
+wraps its state record on one path and takes the record's fields on another
+thus keeps its claims: each round's record is a new value in every name.
+
+The container of such a read, the union a kept view was cut from, and every
+local their fields come from (the value it views or aliases, the union a
+payload record was read out of, the record a nested one was read out of), is
+marked as shared with a result, and so is each value a join parameter that
+is so marked receives. That mark
+leaves the local's own origin and its other fields alone; it is what keeps a
+borrowed parameter out of `read_only_params`, so a callee that splits a
+field of its parameter, or keeps or returns a copy of one, on any of its
+paths, adds a holder to the caller's record.
+
+The order is
 answered over the procedure's predecessor edges, following jumps through the
 procedure's joins and stopping at a redefinition of the local: the oracle
 marks backward once per local from that local's uses and answers every edge
 of that local from the marks, so the cost is one pass per local rather than
 one walk per use. Reference-counting statements are never uses, so the debug
-certifier re-derives the same verdict from the emitted procedure.
+certifier re-derives the same verdict from the emitted procedure. It holds
+each check-free claim against the births and against these holders: a claim
+on a value used after a holder of its allocation is bound, named directly or
+through a chain of single-source aliases, is rejected, and so is a
+`read_only_params` claim on a parameter the emitted body marks as shared with
+a result. The emitted procedure
+names the consuming operation it chose and states each unit a view holds as
+an `incref` of the view, of a value aliasing it, or of the matched string at
+the head of the arm that binds a capture.
 
 Uniqueness also flows through aggregate fields. Storing a local into a fresh
 struct or tag is the local's consuming use; when the local was unique and the
@@ -31760,8 +31864,9 @@ tag's payload view, and is settled in the same worklist as alias and join
 edges. A field read inherits the field's uniqueness only when it is the
 committed take that moves the container's stored unit, since any other read
 retains and leaves count 2; and not when a copy holding its own unit can reach
-the take: a consuming use of the container, or a retained read of the same
-field. A value with a second holder shares every stored field with that
+the take: a consuming use of the container, or a kept read of the same
+field, through that container or another that can name the same stored
+fields. A value with a second holder shares every stored field with that
 holder, and so does every container viewing its fields (an aggregate alias, a
 tag's payload view, a join parameter), so no field read through such a value
 inherits. One bit per value records this: it starts on the values with a
