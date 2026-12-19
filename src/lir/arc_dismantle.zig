@@ -4757,7 +4757,10 @@ pub fn compute(
                         try reread_sites.append(gpa, .{ .read_index = @intCast(read_index), .interval = interval });
                     }
                     const Order = struct {
-                        fn lessThan(context: struct { store: *const LirStore, reads: []const Read }, a: RereadSite, b: RereadSite) bool {
+                        store: *const LirStore,
+                        reads: []const Read,
+
+                        fn lessThan(context: @This(), a: RereadSite, b: RereadSite) bool {
                             const left = context.reads[a.read_index];
                             const right = context.reads[b.read_index];
                             if (left.slots.first != right.slots.first) return left.slots.first < right.slots.first;
@@ -4769,7 +4772,7 @@ pub fn compute(
                             return a.interval.enter < b.interval.enter;
                         }
                     };
-                    std.sort.pdq(RereadSite, reread_sites.items, .{ .store = store, .reads = candidate.reads.items }, Order.lessThan);
+                    std.sort.pdq(RereadSite, reread_sites.items, Order{ .store = store, .reads = candidate.reads.items }, Order.lessThan);
                 }
                 // An owned call position or owned same-value binding that
                 // receives the container whole while it is read again
