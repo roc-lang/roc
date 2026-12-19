@@ -102,6 +102,13 @@
 - **Regression test(s):** `68ef2f223e` (`src/eval/test/eval_regression_repros.zig`: `match_closed_var_widens_into_try`, `match_closed_var_in_branch_widens_into_try`, `match_closed_var_in_polymorphic_branch_widens_into_try`; `src/check/Check.zig` whitebox `.err`/`.suppressed_by_error` termination test; `src/check/test/uncommitted_record_tail_test.zig`: 7 new check unit tests; verified 3 eval cases crash pre-fix at `9083ce92f1` and pass post-fix)
 - **Fix commit(s):** `68ef2f223e` (`src/check/Check.zig`: `tagRowCanLift`, `.boundary`-scoped `widened_kept_tail_rows`, `WidenedLiftScope` `.branch_settle`/`.boundary_open`/`.boundary`/`.finalize`, `freshFromContentAtRank` avoiding inner-rank leakage, `.err`/`.suppressed_by_error` termination, rollback ranges; `design.md` `"Row Subsumption"`)
 
+### T-delayed: `lambda_solved` missed `.box` variables materialized in place into pre-allocated slots during `finishBindingGroup`
+- **Status:** Integrated on `builtin-oracles` (reviewed, needs GH issue)
+- **Discovery source:** Builtin correctness oracle suite (PR #13883), `fdDecRange`, `fdDecRangeLen`, `convNumeral`, `intRange` (`roc build`)
+- **Root cause:** `solveBodies` (`src/postcheck/lambda_solved/solve.zig`) pre-allocates `local_tys` and `fn_tys` (holding lazy `.mono` leaves) before any binding group begins, while `finishBindingGroup` scanned `eraseCallablesHeldByBoxesFrom(group_erasure_scan_start)` by `TypeVarId` index. When a group materialized a `.box` in place (`Store.set`) into an older pre-allocated `TypeVarId` (`< group_erasure_scan_start`) containing a delayed `.image` from a discovery-only `.crash` stub, `finishBindingGroup` skipped the `.box`, `generalizeGroup` sealed the group, and `finishSolve`'s full scan later hit `imageIsSealed` (`"a delayed image was expanded in a generalized group's types after the group finished"`).
+- **Regression test(s):** `86289d25b3` (`src/postcheck/lambda_solved/solve.zig`: `"pre-allocated box holding a delayed image erases when its group finishes before sealing"`, verified crashes pre-fix at `9083ce92f1` and passes post-fix alongside all 4 oracle targets)
+- **Fix commit(s):** `86289d25b3` (`src/postcheck/lambda_solved/type.zig`: track every `TypeVarId` written with `.box` in `Store.boxes` on `Store.add`/`Store.set`; `src/postcheck/lambda_solved/solve.zig`: scan `boxes.items[group_erasure_box_start..]` in `finishBindingGroup` and `[0..]` in `finishSolve`; `design.md` `"Erased Callable Requirements"`)
+
 ### Smaller `builtin-oracles` compiler/doc commits to verify against `origin/main` before filing
 - `0530adfaa4`: Exempt only maybe-initialized join parameters from read-based release
 - `585c1e3fea`: Treat checked float arithmetic as a compiler invariant in every backend
@@ -115,7 +122,7 @@
 - [x] **T-polyconst**: Closed codec types (`FieldNames`, `FieldName`, `ParseTagUnionSpec`) runtime representation (`6ca200a02a`, `9c5699b930`, `aaf58353a7`)
 - [x] **T-dispatch**: Lambda parameter pinning body-required `where` contract (`4b100c9169`)
 - [x] **T-simdstore**: ARC certifier `LocalSummary` missing `variant_discriminants` at join bodies (`1b6412c7e4`)
-- [ ] **T-delayed**: `lambda_solve`: delayed image expanded after generalized group finished
+- [x] **T-delayed**: `lambda_solve`: delayed image expanded after generalized group finished (`86289d25b3`)
 - [x] **T-rowjoin**: `solved_lir_lower`: row join value and destination representation mismatch (`68ef2f223e`)
 - [x] **T-intrange-boxy**: `.boxy` `Iter` steps allocating per item (`U8.to` / `KnownTagJump` threading, `1a6944963f`)
 - [ ] **T-codec (Task 1)**: Monotype codec contracts addressed by checked cursor instead of sealed type

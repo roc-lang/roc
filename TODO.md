@@ -26,7 +26,7 @@
 
 ## Current State
 
-- **Already landed & removed from this list:** `T-capture-entry`, `T-segv` (core + hardening), `T-errstop` (both fixes + tests), `T-maptry` (upstream PR #13914 + oracle fix), `T-lebytes`, `T-unique` (`d178147ab6`..`12fd9983b8`, reviewed & integrated), `T-codec-dicthash-size` (`dbba7f65a6`), `T-roc-debug` (draft PR #14028, merged into `builtin-oracles` at `857b34265b`), `T-simdstore` (`1b6412c7e4`, reviewed & integrated), `T-intrange-boxy` (`1a6944963f`, reviewed & integrated), `T-dispatch` (`4b100c9169`, reviewed & integrated), `T-polyconst` (`6ca200a02a`, `9c5699b930`, `aaf58353a7`, reviewed & integrated), and `T-rowjoin` (`68ef2f223e`, reviewed & integrated).
+- **Already landed & removed from this list:** `T-capture-entry`, `T-segv` (core + hardening), `T-errstop` (both fixes + tests), `T-maptry` (upstream PR #13914 + oracle fix), `T-lebytes`, `T-unique` (`d178147ab6`..`12fd9983b8`, reviewed & integrated), `T-codec-dicthash-size` (`dbba7f65a6`), `T-roc-debug` (draft PR #14028, merged into `builtin-oracles` at `857b34265b`), `T-simdstore` (`1b6412c7e4`, reviewed & integrated), `T-intrange-boxy` (`1a6944963f`, reviewed & integrated), `T-dispatch` (`4b100c9169`, reviewed & integrated), `T-polyconst` (`6ca200a02a`, `9c5699b930`, `aaf58353a7`, reviewed & integrated), `T-rowjoin` (`68ef2f223e`, reviewed & integrated), and `T-delayed` (`86289d25b3`, reviewed & integrated).
 - **Stale worktrees:** 42 stale worktrees (37 `roc-oracles*` + 5 root-partition snap worktrees) already pruned. Active worktrees:
   - `/home/lbw/Documents/Github/roc-oracles` (`builtin-oracles` @ `857b34265b`+tracking)
   - `/home/lbw/Documents/Github/roc-oracles-fix-polyconst` (`fix/fix-polyconst` @ `b8c4682849`)
@@ -35,29 +35,9 @@
 
 ## Execution Waves
 
-- **Wave 1 (remaining parallel tracks):** `T-delayed` (`T-simdstore`, `T-intrange-boxy`, `T-dispatch`, `T-polyconst`, `T-rowjoin` landed).
-- **Wave 2 (now unblocked):** `T-codec` Task 1 (design-first) + Task 2 (Bug D).
+- **Wave 1 (ALL 6 tracks landed):** `T-simdstore`, `T-intrange-boxy`, `T-dispatch`, `T-polyconst`, `T-rowjoin`, `T-delayed`.
+- **Wave 2 (in progress):** `T-codec` Task 1 (design-first) + Task 2 (Bug D).
 - **Wave 3 (final gate—after ALL tasks above are removed):** `listHoTry` mutation sweep → full Debug smoke → file clean upstream GitHub issues from `ORACLES_ISSUES_LOG.md` → delete `TODO.md` & `ORACLES_ISSUES_LOG.md` → final `ReleaseFast` smoke + single full `zig build minici`.
-
----
-
-## Wave 1 Tasks (Parallel)
-
-### T-delayed: `lambda_solve` "delayed image was expanded … after the group finished"
-
-Create fresh worktree from Wave 0 `builtin-oracles`. Affects `fdDecRange`, `fdDecRangeLen`, `convNumeral`, `intRange` (`roc build` panics; `roc check` passes).
-
-Path: `finishSolve` (`src/postcheck/lambda_solved/solve.zig:1718`, final `eraseCallablesHeldByBoxesFrom(0)`) → `markErasedCallablesReachedByTypeInner` (`:3028`) → `unify(func.callable, erased)` (`:3073`) → `processUnifyPair` (`:4495`) → `expandImage` → `imageIsSealed` (`:1190`).
-Hypotheses:
-- (a) `generalizeGroup` creates/leaves images after `finishBindingGroup`'s erasure walk.
-- (b) A root-group box reaches images whose chain `home` is a sealed group (`consChain` sets `.home = outer_row.home`).
-
-Next steps:
-1. Instrument `expandImage` to log box var + group, image inst/home/group/`isGeneric`, path from box to image, and whether var was created in `generalizeGroup` to decide (a) vs (b).
-2. Reduce to a minimal eval regression test in `src/eval/test/eval_regression_repros.zig`.
-3. Fix the stage `design.md` assigns (**do not weaken the invariant**).
-4. Verify all 4 oracle targets (`fdDecRange`, `fdDecRangeLen`, `convNumeral`, `intRange`) + `run-test-zig-module-postcheck -Dhost-only` + `run-test-eval -Dhost-only`.
-5. Get independent review, integrate, remove temporary worktree, log SHAs in `ORACLES_ISSUES_LOG.md`, and remove this section.
 
 ---
 
