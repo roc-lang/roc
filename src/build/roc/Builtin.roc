@@ -2206,9 +2206,13 @@ Builtin :: [].{
 			parse_u64 = |_, state| {
 				value_parts = HttpHeader.take_header_value(state.raw)?
 
-				match u64_from_str(value_parts.value) {
-					Ok(value) => Ok({ value, rest: HttpHeaderState.{ raw: value_parts.after } })
-					Err(_) => Err(BadHeader)
+				if http_header_is_digits(value_parts.value) {
+					match u64_from_str(value_parts.value) {
+						Ok(value) => Ok({ value, rest: HttpHeaderState.{ raw: value_parts.after } })
+						Err(_) => Err(BadHeader)
+					}
+				} else {
+					Err(BadHeader)
 				}
 			}
 
@@ -28511,6 +28515,27 @@ http_header_trim_ows = |s| {
 		# both cuts are next to ASCII whitespace, so they are UTF-8 boundaries
 		str_substring_unsafe(s, $start, $end - $start)
 	}
+}
+
+## Non-empty ASCII decimal digits (`1*DIGIT` per RFC 9110).
+http_header_is_digits : Str -> Bool
+http_header_is_digits = |s| {
+	len = Str.count_utf8_bytes(s)
+	if len == 0 {
+		return False
+	}
+
+	var $index = 0
+	while $index < len {
+		byte = str_get_utf8_byte_unsafe(s, $index)
+		if byte >= '0' and byte <= '9' {
+			$index = $index + 1
+		} else {
+			return False
+		}
+	}
+
+	True
 }
 
 ## A byte that ends a JSON scalar: `,`, `}`, `]`, or JSON whitespace.
