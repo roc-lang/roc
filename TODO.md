@@ -26,7 +26,7 @@
 
 ## Current State
 
-- **Already landed & removed from this list:** `T-capture-entry`, `T-segv` (core + hardening), `T-errstop` (both fixes + tests), `T-maptry` (upstream PR #13914 + oracle fix), `T-lebytes`, `T-unique` (`d178147ab6`..`12fd9983b8`, reviewed & integrated), `T-codec-dicthash-size` (`dbba7f65a6`), and `T-roc-debug` (draft PR #14028, merged into `builtin-oracles` at `857b34265b`).
+- **Already landed & removed from this list:** `T-capture-entry`, `T-segv` (core + hardening), `T-errstop` (both fixes + tests), `T-maptry` (upstream PR #13914 + oracle fix), `T-lebytes`, `T-unique` (`d178147ab6`..`12fd9983b8`, reviewed & integrated), `T-codec-dicthash-size` (`dbba7f65a6`), `T-roc-debug` (draft PR #14028, merged into `builtin-oracles` at `857b34265b`), and `T-simdstore` (`1b6412c7e4`, reviewed & integrated).
 - **Stale worktrees:** 42 stale worktrees (37 `roc-oracles*` + 5 root-partition snap worktrees) already pruned. Active worktrees:
   - `/home/lbw/Documents/Github/roc-oracles` (`builtin-oracles` @ `857b34265b`+tracking)
   - `/home/lbw/Documents/Github/roc-oracles-fix-polyconst` (`fix/fix-polyconst` @ `b8c4682849`)
@@ -35,7 +35,7 @@
 
 ## Execution Waves
 
-- **Wave 1 (6 parallel tracks from `builtin-oracles`):** `T-polyconst` (priority—unblocks Wave 2), `T-dispatch`, `T-simdstore`, `T-delayed`, `T-rowjoin`, `T-intrange-boxy`.
+- **Wave 1 (6 parallel tracks from `builtin-oracles`):** `T-polyconst` (priority—unblocks Wave 2), `T-dispatch`, `T-delayed`, `T-rowjoin`, `T-intrange-boxy` (`T-simdstore` landed).
 - **Wave 2 (after `T-polyconst`):** `T-codec` Task 1 (design-first) + Task 2 (Bug D).
 - **Wave 3 (final gate—after ALL tasks above are removed):** `listHoTry` mutation sweep → full Debug smoke → file clean upstream GitHub issues from `ORACLES_ISSUES_LOG.md` → delete `TODO.md` & `ORACLES_ISSUES_LOG.md` → final `ReleaseFast` smoke + single full `zig build minici`.
 
@@ -70,19 +70,6 @@ Next steps (use fast debug loop):
 2. Run `zig build roc-debug -Dhost-only`, `zig build run-test-zig-module-check -Dhost-only`, `zig build run-snapshot-tool -Dhost-only`, filtered `zig build run-test-cli -Dhost-only`, and `zig build run-test-eval -Dhost-only`.
 3. Verify the reviewer's corpus (`c02, c03, c09–c13, c17, c18, c24–c26, c29, c32, c33, c35, c43, c44`, confirming `c13` is rejected) and confirm new tests fail pre-fix.
 4. Send for re-review, integrate onto `builtin-oracles`, remove worktree `/home/lbw/Documents/Github/roc-oracles-fix-dispatch`, log SHAs in `ORACLES_ISSUES_LOG.md`, and remove this section.
-
-### T-simdstore: ARC certifier loses discriminant→container link at join body (root cause known)
-
-Create fresh worktree from Wave 0 `builtin-oracles`. Affects `simdStore` (`store!`): `"payload read of discriminant 1 on a value proven to hold discriminant 0"`. **Emitted LIR is correct**; the certifier walks an infeasible arm after `jump j284` reusing discriminant local `l5867`.
-
-Root cause in `src/lir/arc_certify.zig`:
-- `stateFromSummary` rebuilds a join body's state from `LocalSummary`, which carries `known_variant` per value but not `State.variant_discriminants`, so `switch_stmt` pruning cannot find the container.
-
-Next steps:
-1. Add a `CertifyTest` unit test modelled on `certifyKnownVariantJoin` (bind RC tag union, `disc = ref.discriminant tag`, switch on `disc` with default arm declaring `join J`, remainder `jump J`, J's body switching on `disc` with `case 1: ref.tag_payload_struct tag v1`) and confirm it fails at HEAD.
-2. Add a `variant_discriminants` summary component (mapping discriminant local → container dense repr, met by intersection over incoming jumps), include in `summaryDigest` and summary merging, re-establish via `setVariantDiscriminant` in `stateFromSummary`, and document in `design.md` ("Debug Borrow Certifier").
-3. Verify `zig build run-test-zig-module-lir` and `python3 ci/builtin_oracles.py --roc zig-out/bin/roc --smoke simdStore`.
-4. Get independent review, integrate, remove temporary worktree, log SHAs in `ORACLES_ISSUES_LOG.md`, and remove this section.
 
 ### T-delayed: `lambda_solve` "delayed image was expanded … after the group finished"
 

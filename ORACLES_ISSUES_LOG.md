@@ -64,6 +64,13 @@
 - **Regression test(s):** `d178147ab6` (`test/echo/keep_if_over_unique_seamless_slice.roc` + ARC/loop promotion unit tests), `2244e6fe1c` (pointer/list move gate unit tests), `8689076275` (SCC gate tests), `4cc565c6b7` (`src/lir/arc.zig`, `src/lir/loop_append_promote.zig`, `src/eval/test/lir_inline_test.zig`), `12fd9983b8` (`test/echo/unique_seamless_slice_in_place_ops.roc`, `src/eval/test/eval_regression_repros.zig`)
 - **Fix commit(s):** `d178147ab6` (`LowLevel.listOwnershipAssumption()` + `src/lir/owned_query_gate.zig` + slice-safe `List.keep_if`), `2244e6fe1c` (complete may-hold relation for pointer/list moves), `8689076275` (call-graph SCC summary & once-per-proc `ProcGate`), `59d228ccfa` (docs), `4cc565c6b7` (`Uniqueness.checkCondition` view-chain seeding + `owned_query_gate` invariant hardening + `loop_append_promote` `proc_gate` invalidation), `3018f2f204` (interpreter check-free `list_owned_unique` parity), `12fd9983b8` (`allocation_test_lower_options` + seamless-slice tests)
 
+### T-simdstore: ARC certifier loses discriminant-to-container link at join bodies
+- **Status:** Integrated on `builtin-oracles` (reviewed, needs GH issue)
+- **Discovery source:** Builtin correctness oracle suite (PR #13883), `simdStore` (`store!`)
+- **Root cause:** In `src/lir/arc_certify.zig`, `LocalSummary` carried `known_variant` per summarized value across joins, but `Summary`/`JoinGroup` did not carry `State.variant_discriminants` (scalar discriminant local -> container dense repr). `stateFromSummary` therefore rebuilt join-body states without `variant_discriminants`, preventing `switch_stmt` pruning from finding the container when reusing a discriminant local read before a join (hitting `"payload read of discriminant 1 on a value proven to hold discriminant 0"` even though emitted LIR was sound).
+- **Regression test(s):** `1b6412c7e4` (`src/lir/arc_certify.zig`: `"certify reused discriminant across join prunes infeasible variant arm"`, `"certify reused discriminant drops association when overwritten on another jump"`, `"certify reused discriminant tracks container across alias partition refinement"`, `"certify reused discriminant across nested join frame exit"`, verified fails pre-fix at `9083ce92f1`, passes post-fix)
+- **Fix commit(s):** `1b6412c7e4` (carry `variant_discriminants` in `Summary`/`JoinGroup`, `summaryDigest`, intersection meet across same/refined partitions, `stateFromSummary` restoration, and `buildArrivalFrame`/`mergeFrameRecord` frame preservation gated by region scalar writes + `design.md` `"Debug Borrow Certifier"` update)
+
 ### Smaller `builtin-oracles` compiler/doc commits to verify against `origin/main` before filing
 - `0530adfaa4`: Exempt only maybe-initialized join parameters from read-based release
 - `585c1e3fea`: Treat checked float arithmetic as a compiler invariant in every backend
@@ -76,7 +83,7 @@
 
 - [ ] **T-polyconst**: Closed codec types (`FieldNames`, `FieldName`, `ParseTagUnionSpec`) runtime representation
 - [ ] **T-dispatch**: Lambda parameter pinning body-required `where` contract
-- [ ] **T-simdstore**: ARC certifier `LocalSummary` missing `variant_discriminants` at join bodies
+- [x] **T-simdstore**: ARC certifier `LocalSummary` missing `variant_discriminants` at join bodies (`1b6412c7e4`)
 - [ ] **T-delayed**: `lambda_solve`: delayed image expanded after generalized group finished
 - [ ] **T-rowjoin**: `solved_lir_lower`: row join value and destination representation mismatch
 - [ ] **T-intrange-boxy**: `.boxy` `Iter` steps allocating per item (`U8.to` / `Iter.next` reuse)
