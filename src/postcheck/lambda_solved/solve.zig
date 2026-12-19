@@ -3922,8 +3922,6 @@ const Solver = struct {
             // their results hold no function: numbers, strings, and byte lists,
             // or an answer about an operand that the operation only reads.
             .str_is_eq,
-            .str_is_eq_static_small,
-            .str_static_small_word_eq,
             .str_static_small_word_caseless_eq,
             .str_concat,
             .str_append,

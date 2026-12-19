@@ -218,7 +218,6 @@ fn perField(comptime derived: fn (comptime usize) []const u8, comptime hand_writ
 
 test "issue 13879: a derived record parser's code grows per field like a hand-written parser's" {
     const cost = try perField(derivedApp, handWrittenApp);
-    std.debug.print("TMPCOST {d} {d}\n", .{ cost.derived, cost.hand_written });
     if (cost.derived > 2 * cost.hand_written) {
         std.debug.print("lowered statements per field: derived parser {d}, hand-written parser {d}\n", .{ cost.derived, cost.hand_written });
         return error.DerivedParserGrewFasterThanHandWritten;
@@ -227,7 +226,6 @@ test "issue 13879: a derived record parser's code grows per field like a hand-wr
 
 test "issue 13879: a derived record encoder's code grows per field like a hand-written encoder's" {
     const cost = try perField(derivedEncoderApp, handWrittenEncoderApp);
-    std.debug.print("TMPCOST {d} {d}\n", .{ cost.derived, cost.hand_written });
     if (cost.derived > 2 * cost.hand_written) {
         std.debug.print("lowered statements per field: derived encoder {d}, hand-written encoder {d}\n", .{ cost.derived, cost.hand_written });
         return error.DerivedEncoderGrewFasterThanHandWritten;

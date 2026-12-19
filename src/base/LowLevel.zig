@@ -11,8 +11,6 @@ const numeric_conversion = @import("numeric_conversion.zig");
 pub const LowLevel = enum(u16) {
     // String operations
     str_is_eq,
-    str_is_eq_static_small,
-    str_static_small_word_eq,
     str_static_small_word_caseless_eq,
     str_concat,
     /// `str_concat` for a piece a generated rendering joins onto the string
@@ -1391,8 +1389,6 @@ pub const LowLevel = enum(u16) {
         .ptr_cast = byType(.none()),
 
         .str_is_eq = byType(.none()).total(),
-        .str_is_eq_static_small = byType(.none()).total(),
-        .str_static_small_word_eq = byType(.none()).total(),
         .str_static_small_word_caseless_eq = byType(.none()).total(),
         .str_contains = byType(.none()).total(),
         .str_caseless_ascii_equals = byType(.none()).total(),

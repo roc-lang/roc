@@ -45537,7 +45537,7 @@ const BodyContext = struct {
             index -= 1;
             const length = renamed_field_lengths[index];
             if (fieldLengthAlreadyHandled(renamed_field_lengths, index, length)) continue;
-            const static_lane: ?StaticFieldLane = if ((mode == .exact or mode == .caseless) and length <= 24)
+            const static_lane: ?StaticFieldLane = if (mode == .caseless and length <= 24)
                 if (renamed_field_texts) |texts| selectStaticFieldLane(renamed_field_lengths, texts, length) else null
             else
                 null;
@@ -45552,22 +45552,14 @@ const BodyContext = struct {
                 if (static_lane) |lane| {
                     const texts = renamed_field_texts orelse Common.invariant("static field lane requested without field text");
                     const field_text = texts[field_index];
-                    const probe = switch (mode) {
-                        .direct => Common.invariant("direct field handles do not use string matching"),
-                        .exact => try self.recordFieldNameStaticSmallWordMatch(false, key_local, key_ty, field_text, lane.offset, lane.active_len),
-                        .caseless => try self.recordFieldNameStaticSmallWordMatch(true, key_local, key_ty, field_text, lane.offset, lane.active_len),
-                    };
+                    const probe = try self.recordFieldNameStaticSmallWordMatch(key_local, key_ty, field_text, lane.offset, lane.active_len);
                     // The cheap probe runs first, and the full comparison only
                     // when the probe matches; either failing falls through to
                     // the rest of the group, which is built once.
                     const cond = if (lane.offset == 0 and lane.active_len == length)
                         probe
                     else blk: {
-                        const full_cond = switch (mode) {
-                            .direct => Common.invariant("direct field handles do not use string matching"),
-                            .exact => try self.recordFieldNameStaticSmallExactMatch(key_local, key_ty, field_text),
-                            .caseless => try self.recordFieldNameStaticSmallCaselessMatch(key_local, key_ty, field_text),
-                        };
+                        const full_cond = try self.recordFieldNameStaticSmallCaselessMatch(key_local, key_ty, field_text);
                         break :blk try self.ifExpr(probe, full_cond, try self.boolLiteral(false, bool_ty), bool_ty);
                     };
                     group_body = try self.ifExpr(cond, matched, group_body, u64_ty);
@@ -48209,41 +48201,15 @@ const BodyContext = struct {
         return try self.lowLevelExpr(.str_is_eq, &.{ key_expr, field_expr }, try self.primitiveType(.bool));
     }
 
-    fn recordFieldNameStaticSmallExactMatch(
-        self: *BodyContext,
-        key_local: DraftLocalId,
-        key_ty: Type.TypeId,
-        field_text: []const u8,
-    ) Allocator.Error!DraftExprId {
-        if (field_text.len > 24) Common.invariant("static small field match requested for a long field name");
-
-        var words = [3]u64{ 0, 0, 0 };
-        for (field_text, 0..) |byte, index| {
-            words[index / @sizeOf(u64)] |= @as(u64, byte) << @intCast((index % @sizeOf(u64)) * 8);
-        }
-
-        const u64_ty = try self.primitiveType(.u64);
-        const key_expr = try self.localExpr(key_local, key_ty);
-        const args = [_]DraftExprId{
-            key_expr,
-            try self.intLiteralExpr(@intCast(field_text.len), u64_ty),
-            try self.intLiteralExpr(words[0], u64_ty),
-            try self.intLiteralExpr(words[1], u64_ty),
-            try self.intLiteralExpr(words[2], u64_ty),
-        };
-        return try self.lowLevelExpr(.str_is_eq_static_small, &args, try self.primitiveType(.bool));
-    }
-
     fn recordFieldNameStaticSmallWordMatch(
         self: *BodyContext,
-        comptime caseless: bool,
         key_local: DraftLocalId,
         key_ty: Type.TypeId,
         field_text: []const u8,
         offset: u32,
         active_len: u32,
     ) Allocator.Error!DraftExprId {
-        if (field_text.len > 24) Common.invariant(if (caseless) "static small caseless field lane requested for a long field name" else "static small field lane requested for a long field name");
+        if (field_text.len > 24) Common.invariant("static small caseless field lane requested for a long field name");
         const word = staticFieldLaneWord(field_text, offset, active_len);
 
         const u64_ty = try self.primitiveType(.u64);
@@ -48254,7 +48220,7 @@ const BodyContext = struct {
             try self.intLiteralExpr(active_len, u64_ty),
             try self.intLiteralExpr(word, u64_ty),
         };
-        return try self.lowLevelExpr(if (caseless) .str_static_small_word_caseless_eq else .str_static_small_word_eq, &args, try self.primitiveType(.bool));
+        return try self.lowLevelExpr(.str_static_small_word_caseless_eq, &args, try self.primitiveType(.bool));
     }
 
     fn recordFieldNameStaticSmallCaselessMatch(
@@ -48272,7 +48238,7 @@ const BodyContext = struct {
             offset -= 8;
             const remaining: u32 = @intCast(field_text.len - offset);
             const active_len: u32 = @min(remaining, 8);
-            const cond = try self.recordFieldNameStaticSmallWordMatch(true, key_local, key_ty, field_text, offset, active_len);
+            const cond = try self.recordFieldNameStaticSmallWordMatch(key_local, key_ty, field_text, offset, active_len);
             body = try self.ifExpr(cond, body, try self.boolLiteral(false, bool_ty), bool_ty);
         }
 
@@ -48323,13 +48289,7 @@ const BodyContext = struct {
     ) Allocator.Error!DraftExprId {
         return switch (mode) {
             .direct => Common.invariant("direct field handles do not use string matching"),
-            .exact => if (precomputed_field_text) |field_text|
-                if (field_text.len <= 24)
-                    try self.recordFieldNameStaticSmallExactMatch(key_local, key_ty, field_text)
-                else
-                    try self.recordFieldNameExactMatch(key_local, key_ty, field_expr)
-            else
-                try self.recordFieldNameExactMatch(key_local, key_ty, field_expr),
+            .exact => try self.recordFieldNameExactMatch(key_local, key_ty, field_expr),
             .caseless => blk: {
                 if (precomputed_field_text) |field_text| {
                     if (field_text.len <= 24) break :blk try self.recordFieldNameStaticSmallCaselessMatch(key_local, key_ty, field_text);
