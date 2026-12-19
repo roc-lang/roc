@@ -3,19 +3,22 @@
 //! The typecheck fuzzer still needs typed adapters to call these functions, but
 //! this keeps those adapters grounded in the actual builtin source instead of a
 //! hand-maintained copy of method names.
+//!
+//! The build scans Builtin.roc into the `builtin_surface_table` module (see
+//! `builtin_surface_gen.zig`), which declares each function under the name
+//! `Owner.name`. Only the signatures the fuzzer asks for are parsed here.
 
 const std = @import("std");
-const compiled_builtins = @import("compiled_builtins");
+const table = @import("builtin_surface_table");
+const BuiltinSurfaceScan = @import("BuiltinSurfaceScan.zig");
 
-pub const source = compiled_builtins.builtin_source;
+const trimLine = BuiltinSurfaceScan.trimLine;
+const isTrimByte = BuiltinSurfaceScan.isTrimByte;
+const isIdentifierChar = BuiltinSurfaceScan.isIdentifierChar;
+const isLower = BuiltinSurfaceScan.isLower;
+const isUpper = BuiltinSurfaceScan.isUpper;
 
-pub const Function = struct {
-    owner: []const u8,
-    name: []const u8,
-    signature: []const u8,
-    line: u32,
-    has_where: bool,
-};
+pub const Function = BuiltinSurfaceScan.Function;
 
 pub const max_sig_nodes = 32;
 pub const max_sig_extra = 32;
@@ -64,36 +67,17 @@ pub const ParsedSignature = struct {
     has_where: bool,
 };
 
-const Owner = struct {
-    name: []const u8,
-    indent: usize,
-};
-
-const max_functions = 4096;
-const max_owner_depth = 64;
-
-const Parsed = struct {
-    items: [max_functions]Function,
-    len: usize,
-};
-
-const parsed = parseFunctions();
-
-pub const functions: []const Function = parsed.items[0..parsed.len];
-
-pub fn count() usize {
-    return functions.len;
-}
-
 pub fn find(comptime owner: []const u8, comptime name: []const u8) ?Function {
-    @setEvalBranchQuota(20_000_000);
-
-    inline for (functions) |function| {
-        if (std.mem.eql(u8, function.owner, owner) and std.mem.eql(u8, function.name, name)) {
-            return function;
-        }
-    }
-    return null;
+    const key = owner ++ "." ++ name;
+    if (!@hasDecl(table, key)) return null;
+    const function = @field(table, key);
+    return .{
+        .owner = function.owner,
+        .name = function.name,
+        .signature = function.signature,
+        .line = function.line,
+        .has_where = function.has_where,
+    };
 }
 
 pub fn has(comptime owner: []const u8, comptime name: []const u8) bool {
@@ -115,85 +99,6 @@ pub fn parseSignature(comptime owner: []const u8, comptime name: []const u8) Par
     @setEvalBranchQuota(20_000_000);
     const func = find(owner, name) orelse @compileError("Builtin.roc no longer exposes " ++ owner ++ "." ++ name);
     return parseSignatureText(owner, name, func.signature, func.has_where);
-}
-
-fn parseFunctions() Parsed {
-    @setEvalBranchQuota(20_000_000);
-
-    var result: Parsed = .{ .items = undefined, .len = 0 };
-    var owners: [max_owner_depth]Owner = undefined;
-    var owner_count: usize = 0;
-    var pending_owner: ?Owner = null;
-    var last_fn_index: ?usize = null;
-
-    var lines = std.mem.splitScalar(u8, source, '\n');
-    var line_number: u32 = 1;
-    while (lines.next()) |line| : (line_number += 1) {
-        const trimmed = trimLine(line);
-        if (trimmed.len == 0 or std.mem.startsWith(u8, trimmed, "##")) continue;
-
-        if (last_fn_index) |fn_idx| {
-            if (std.mem.startsWith(u8, trimmed, "where ") or std.mem.startsWith(u8, trimmed, "where[") or std.mem.eql(u8, trimmed, "where")) {
-                result.items[fn_idx].has_where = true;
-            }
-            last_fn_index = null;
-        }
-
-        const indent = leadingIndent(line);
-
-        while (owner_count > 0 and std.mem.eql(u8, trimmed, "}") and indent <= owners[owner_count - 1].indent) {
-            owner_count -= 1;
-        }
-        if (pending_owner) |owner| {
-            if (std.mem.startsWith(u8, trimmed, "].{") or std.mem.startsWith(u8, trimmed, "}.{")) {
-                if (owner_count >= owners.len) @compileError("Builtin.roc associated block nesting exceeded parser capacity");
-                owners[owner_count] = owner;
-                owner_count += 1;
-                pending_owner = null;
-                continue;
-            }
-            if (std.mem.eql(u8, trimmed, "}") and indent <= owner.indent) {
-                pending_owner = null;
-                continue;
-            }
-            if (indent <= owner.indent and associatedOwnerStart(trimmed) != null) {
-                pending_owner = null;
-            } else {
-                continue;
-            }
-        }
-
-        if (std.mem.eql(u8, trimmed, "}")) continue;
-
-        if (associatedOwnerStart(trimmed)) |name| {
-            const owner: Owner = .{ .name = name, .indent = indent };
-            if (std.mem.find(u8, trimmed, ".{") != null) {
-                if (owner_count >= owners.len) @compileError("Builtin.roc associated block nesting exceeded parser capacity");
-                owners[owner_count] = owner;
-                owner_count += 1;
-            } else {
-                pending_owner = owner;
-            }
-            continue;
-        }
-
-        if (owner_count == 0) continue;
-        if (functionName(trimmed)) |name| {
-            if (result.len >= result.items.len) @compileError("Builtin.roc associated function count exceeded parser capacity");
-            const inline_where = std.mem.find(u8, trimmed, " where ") != null or std.mem.find(u8, trimmed, " where[") != null;
-            result.items[result.len] = .{
-                .owner = owners[owner_count - 1].name,
-                .name = name,
-                .signature = trimmed,
-                .line = line_number,
-                .has_where = inline_where,
-            };
-            last_fn_index = result.len;
-            result.len += 1;
-        }
-    }
-
-    return result;
 }
 
 const SigParser = struct {
@@ -433,91 +338,4 @@ fn parseSignatureText(comptime owner: []const u8, comptime name: []const u8, com
         .type_var_count = parser.var_count,
         .has_where = has_where,
     };
-}
-
-fn associatedOwnerStart(line: []const u8) ?[]const u8 {
-    if (line.len == 0 or !isUpper(line[0])) return null;
-    const name_end = identifierEnd(line, 0);
-    const after_name = trimLeft(skipTypeParams(line[name_end..]));
-    if (!(std.mem.startsWith(u8, after_name, "::") or std.mem.startsWith(u8, after_name, ":="))) return null;
-    return line[0..name_end];
-}
-
-fn functionName(line: []const u8) ?[]const u8 {
-    if (line.len == 0 or !isLower(line[0])) return null;
-    if (std.mem.find(u8, line, "->") == null and std.mem.find(u8, line, "=>") == null) return null;
-
-    const name_end = functionIdentifierEnd(line, 0);
-    const after_name = trimLeft(line[name_end..]);
-    if (!std.mem.startsWith(u8, after_name, ":")) return null;
-    return line[0..name_end];
-}
-
-fn leadingIndent(line: []const u8) usize {
-    var indent: usize = 0;
-    while (indent < line.len and (line[indent] == ' ' or line[indent] == '\t')) : (indent += 1) {}
-    return indent;
-}
-
-fn trimLeft(line: []const u8) []const u8 {
-    var index: usize = 0;
-    while (index < line.len and (line[index] == ' ' or line[index] == '\t')) : (index += 1) {}
-    return line[index..];
-}
-
-fn skipTypeParams(line: []const u8) []const u8 {
-    var rest = trimLeft(line);
-    if (rest.len == 0 or rest[0] != '(') return rest;
-
-    var depth: usize = 0;
-    for (rest, 0..) |byte, index| {
-        if (byte == '(') {
-            depth += 1;
-        } else if (byte == ')') {
-            depth -= 1;
-            if (depth == 0) {
-                rest = rest[index + 1 ..];
-                return rest;
-            }
-        }
-    }
-    return rest;
-}
-
-fn trimLine(line: []const u8) []const u8 {
-    var start: usize = 0;
-    while (start < line.len and isTrimByte(line[start])) : (start += 1) {}
-
-    var end = line.len;
-    while (end > start and isTrimByte(line[end - 1])) : (end -= 1) {}
-
-    return line[start..end];
-}
-
-fn isTrimByte(byte: u8) bool {
-    return byte == ' ' or byte == '\t' or byte == '\r';
-}
-
-fn identifierEnd(line: []const u8, start: usize) usize {
-    var index = start;
-    while (index < line.len and isIdentifierChar(line[index])) : (index += 1) {}
-    return index;
-}
-
-fn functionIdentifierEnd(line: []const u8, start: usize) usize {
-    var index = start;
-    while (index < line.len and (isIdentifierChar(line[index]) or line[index] == '!')) : (index += 1) {}
-    return index;
-}
-
-fn isIdentifierChar(byte: u8) bool {
-    return isLower(byte) or isUpper(byte) or std.ascii.isDigit(byte) or byte == '_';
-}
-
-fn isLower(byte: u8) bool {
-    return byte >= 'a' and byte <= 'z';
-}
-
-fn isUpper(byte: u8) bool {
-    return byte >= 'A' and byte <= 'Z';
 }
