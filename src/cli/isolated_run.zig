@@ -78,6 +78,8 @@ pub const Shared = struct {
     control_offset: usize,
 };
 
+/// Everything that can go wrong while giving each slot its executable and
+/// coordination file.
 pub const PrepareError = Allocator.Error || std.Io.Dir.CopyFileError || std.Io.Dir.HardLinkError || std.Io.Dir.CreateDirPathError ||
     std.Io.File.OpenError || std.Io.File.Writer.Error;
 
