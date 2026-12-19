@@ -259,6 +259,9 @@ const ModuleDocRefResolver = struct {
             refs.deinit(gpa);
         }
 
+        var links = try MarkdownLinkMatches.init(gpa, doc);
+        defer links.deinit(gpa);
+
         var i: usize = 0;
         var line_start: usize = 0;
         var in_fence = false;
@@ -288,7 +291,7 @@ const ModuleDocRefResolver = struct {
             }
 
             if (doc[i] == '[') {
-                if (parseMarkdownLink(doc, i)) |link| {
+                if (links.parse(doc, i)) |link| {
                     i = link.end;
                     continue;
                 }
@@ -809,40 +812,77 @@ pub const MarkdownLink = struct {
     end: usize,
 };
 
-/// Parses a `[label](url)` markdown link starting at `start`, which must point
-/// to `[`. Returns null if the pattern doesn't match.
-pub fn parseMarkdownLink(text: []const u8, start: usize) ?MarkdownLink {
-    std.debug.assert(text[start] == '[');
-    var j = start + 1;
-    while (j < text.len and text[j] != ']') {
-        if (text[j] == '\n') return null;
-        j += 1;
-    }
-    if (j >= text.len) return null;
-    const label_end = j;
-    if (label_end + 1 >= text.len or text[label_end + 1] != '(') return null;
-    // Allow balanced parentheses inside the URL (e.g. a trailing ')' in a
-    // Wikipedia link like `Union_(set_theory)`): only a `)` at depth 0
-    // terminates the destination.
-    var k = label_end + 2;
-    var depth: usize = 0;
-    while (k < text.len) : (k += 1) {
-        const c = text[k];
-        if (c == '\n') return null;
-        if (c == '(') {
-            depth += 1;
-        } else if (c == ')') {
-            if (depth == 0) break;
-            depth -= 1;
+/// Where each `[label](url)` link in one doc comment ends, worked out in a
+/// single pass so that finding every link takes time linear in the comment's
+/// length, however many brackets a line leaves unclosed.
+const MarkdownLinkMatches = struct {
+    /// Indexed by position in the doc comment, and meaningful only at a `[` or
+    /// `(`. A `[` maps to the first `]` after it on its line, which ends its
+    /// label. A `(` maps to the `)` that balances it on its line, so a URL may
+    /// contain balanced parentheses (e.g. a trailing ')' in a Wikipedia link
+    /// like `Union_(set_theory)`). Either is `unmatched` when there is none.
+    closer: []usize,
+
+    const unmatched = std.math.maxInt(usize);
+
+    fn init(gpa: Allocator, text: []const u8) Allocator.Error!MarkdownLinkMatches {
+        const closer = try gpa.alloc(usize, text.len);
+        errdefer gpa.free(closer);
+        @memset(closer, unmatched);
+
+        // The `[`s since the last `]`, all of which that `]` closes.
+        var labels_from: usize = 0;
+        var open_labels = false;
+        var open_parens = std.ArrayList(usize).empty;
+        defer open_parens.deinit(gpa);
+        for (text, 0..) |c, i| {
+            switch (c) {
+                '\n' => {
+                    open_labels = false;
+                    open_parens.clearRetainingCapacity();
+                },
+                '[' => if (!open_labels) {
+                    open_labels = true;
+                    labels_from = i;
+                },
+                ']' => if (open_labels) {
+                    for (text[labels_from..i], labels_from..) |opener, at| {
+                        if (opener == '[') closer[at] = i;
+                    }
+                    open_labels = false;
+                },
+                '(' => try open_parens.append(gpa, i),
+                ')' => if (open_parens.pop()) |open| {
+                    closer[open] = i;
+                },
+                else => {},
+            }
         }
+        return .{ .closer = closer };
     }
-    if (k >= text.len) return null;
-    return .{
-        .label = text[start + 1 .. label_end],
-        .url = text[label_end + 2 .. k],
-        .end = k + 1,
-    };
-}
+
+    fn deinit(self: *MarkdownLinkMatches, gpa: Allocator) void {
+        gpa.free(self.closer);
+    }
+
+    /// Parses the `[label](url)` link starting at the `[` at `start` in the
+    /// text the matches were computed for. Returns null if the pattern
+    /// doesn't match.
+    fn parse(self: *const MarkdownLinkMatches, text: []const u8, start: usize) ?MarkdownLink {
+        std.debug.assert(text[start] == '[');
+        const label_end = self.closer[start];
+        if (label_end == unmatched) return null;
+        const url_start = label_end + 1;
+        if (url_start >= text.len or text[url_start] != '(') return null;
+        const url_end = self.closer[url_start];
+        if (url_end == unmatched) return null;
+        return .{
+            .label = text[start + 1 .. label_end],
+            .url = text[url_start + 1 .. url_end],
+            .end = url_end + 1,
+        };
+    }
+};
 
 /// Parsed shorthand doc reference, `[Name]` or `[Name.member]`.
 pub const ParsedDocRef = struct {
