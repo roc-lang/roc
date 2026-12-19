@@ -34944,18 +34944,22 @@ the entrypoint to run, the `Bool` it returned, the source region of a failing
 `?`, whether a checked compilation error was reached, and a bounded event
 buffer of `dbg`, inline `expect` failure and crash records.
 
-Each slot has its own path to the executable in its own directory (a hard
-link to the one linked executable, or a copy where the file system API offers
-no hard link), with a coordination file beside it naming the mapping, its
+Each slot has its own path to the executable in its own directory, with a coordination file beside it naming the mapping, its
 size, the control region's offset and the slot index. A process finds its coordination file from its own
 executable path, as a dev `roc run` does, so a slot is bound to a process by
 where the process was started from, with no argument, environment variable or
-inherited descriptor number the host would have to pass through.
+inherited descriptor number the host would have to pass through. On Linux the
+slot's path is a hard link to the one linked executable, since a Linux process
+is told the path it was started from. Other systems may name any link of a
+file that has several, so there each slot's path is a copy.
 
 For each root, a worker thread owning a slot resets the slot with the root's
-ordinal (`Slot.assign`), starts the slot's executable with no stdin and
-stdout and stderr piped (`Stdio.captured`), waits for it to exit, and only
-then reads the slot.
+ordinal (`Slot.assign`), starts the slot's executable with no stdin and with
+stdout and stderr writing to two files in the slot's directory
+(`Stdio.captured`), waits for it to exit, and only then reads the slot and
+the first mebibyte of each file. Files instead of pipes mean the wait ends
+when the process does, whatever it left running, and that a process never
+stalls on a full pipe.
 A slot is therefore never read and written at the same time and needs no
 synchronization beyond process exit.
 
@@ -34986,6 +34990,10 @@ crashed process through the host's `roc_crashed` after recording it, as does
 a crash on a host thread other than the one that called `roc_isolated_run`,
 which has no frame of that call to return to. The slot's final state is
 decided once, by whichever of the return and the first crash comes first.
+
+The last part of a slot's event buffer (`crashReserve`) takes crash records
+only, and a crash record that does not fit is cut to the space left instead
+of dropped, so no number of `dbg` events keeps a crash from being reported.
 
 A failing top-level expect body lowers to `expect_err`, whose builtin records
 the failing source region through `expectErrRegionRecorder` before crashing
@@ -35032,10 +35040,12 @@ from the problems checking recorded
 checker's `effectful_comptime_expression` problem, which checking reports for
 exactly the REPL expression root performing effects, the input is sound
 everywhere but in where it runs, and the session hands the runner a second
-program: the same definitions followed by one `expect!` whose body binds the
-input's value, prints `Str.inspect` of it with `echo!`, and ends in
-`Bool.True`. Any other error is rendered as before, as is an effectful input in a
-session with no runner (the playground), where it stays the checking error.
+program: the same definitions followed by one `expect!` whose body prints
+`Str.inspect` of the input's value with `echo!` (or, for a statement input,
+is just the statement) and ends in `Bool.True`. An input with any other
+error is rendered without the effect problem, since the other errors are
+what keep it from running. In a session with no runner (the playground) an
+effectful input stays the checking error.
 
 The runner writes that program to a file in a scratch directory and runs the
 `roc test` pipeline on it in the REPL's own process with `--pure=excluded`,
@@ -35044,8 +35054,10 @@ runs exactly as in "The Test Process", in one isolated-effects process on the
 default host, with two presentation differences selected by
 `TestArgs.repl_effect_source_dir`: the process inherits the REPL's stdin,
 stdout and stderr (`Stdio.inherited`), so effects and the printed value appear
-as they happen, and instead of a test summary the command prints the root's
-`dbg` values and, when it did not run to its end, why.
+as they happen, and instead of progress and a test summary the command prints
+the root's `dbg` values and, when it did not run to its end, why. A failure
+to run the input at all is reported and the session continues. Each run uses
+its own arena for the command's allocations, released with the input.
 
 Each effectful input is one fresh process, and definitions stay pure: a
 top-level definition that performs an effect is the same checking error in

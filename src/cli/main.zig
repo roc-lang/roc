@@ -2351,9 +2351,6 @@ fn updateHashBool(hasher: *base.Sha256, value: bool) void {
     hasher.update(if (value) "\x01" else "\x00");
 }
 
-/// The host executable a shared-memory run launches: the platform's host
-/// linked with the shim library and a generated platform shim, cached by
-/// the checked host interface and the link inputs.
 fn fileContentsDigest(ctx: *CliCtx, path: []const u8) CliError![32]u8 {
     const file = std.Io.Dir.cwd().openFile(ctx.io.std_io, path, .{}) catch |err| {
         return ctx.fail(.{ .file_read_failed = .{
@@ -2506,6 +2503,9 @@ fn shimHostExeCacheDigest(inputs: ShimHostExeCacheInputs) [32]u8 {
     return hasher.finalResult();
 }
 
+/// The host executable a shared-memory run launches: the platform's host
+/// linked with the shim library and a generated platform shim, cached by
+/// the checked host interface and the link inputs.
 const RunShimHost = struct {
     shim_kind: ShimLibraryKind,
     platform_link: RunPlatformLink,
@@ -17973,7 +17973,18 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     const stdout = ctx.io.stdout();
     const stderr = ctx.io.stderr();
 
-    var reporter = makeReporter(ctx, "roc test", args.timings);
+    // An effectful REPL input shares the terminal with the command, which
+    // therefore draws no progress over it.
+    var reporter = if (args.repl_effect_source_dir != null)
+        progress.Reporter.init(.{
+            .std_io = ctx.io.std_io,
+            .writer = ctx.io.stderr(),
+            .op_label = "roc repl",
+            .timings_flag = false,
+            .is_tty = false,
+        })
+    else
+        makeReporter(ctx, "roc test", args.timings);
     defer reporter.deinit();
     reporter.start();
     errdefer reporter.fail();
@@ -18075,7 +18086,6 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     const isolated_link: ?IsolatedTestLink = if (collected_isolated_roots.len != 0)
         requireIsolatedTestLink(ctx, &build_env) catch |err| {
             reporter.fail();
-            try ctx.renderProblemsTo(stderr);
             return err;
         }
     else
@@ -18354,7 +18364,6 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         &total,
     ) catch |err| {
         reporter.fail();
-        try ctx.renderProblemsTo(stderr);
         return err;
     };
     try coalesceInlineExpectResults(ctx.gpa, module_results.items, &total);
@@ -19823,7 +19832,6 @@ fn rocRepl(ctx: *CliCtx, repl_args: cli_args.ReplArgs) CliMainError!void {
         ctx.io.flush();
     }
 
-    if (effect_runner.failure) |failure| return failure;
     if (mode == .batch and had_diagnostics) {
         return error.CliError;
     }
@@ -19835,19 +19843,33 @@ fn rocRepl(ctx: *CliCtx, repl_args: cli_args.ReplArgs) CliMainError!void {
 const ReplEffectRunner = struct {
     ctx: *CliCtx,
     mode: ReplMode,
-    /// A failure to run an input at all, which ends the REPL with that error.
-    failure: ?CliMainError = null,
-
     fn run(context: *anyopaque, source: []const u8) ReplSession.ReplStepError!ReplSession.StepResult {
         const self: *ReplEffectRunner = @ptrCast(@alignCast(context));
-        self.runSource(source) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            // Both were reported where they were found.
-            error.CompilationFailed, error.TestsFailed => return .{ .diagnostic = try self.ctx.gpa.alloc(u8, 0) },
-            else => {
-                self.failure = err;
-                return .{ .diagnostic = try self.ctx.gpa.alloc(u8, 0) };
-            },
+        const ctx = self.ctx;
+        // Everything one input's run allocates for the command is released
+        // with the input, so a long session does not grow with every effect.
+        var input_arena = std.heap.ArenaAllocator.init(ctx.gpa);
+        defer input_arena.deinit();
+        const session_arena = ctx.arena;
+        ctx.arena = input_arena.allocator();
+        defer ctx.arena = session_arena;
+
+        self.runSource(source) catch |err| {
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // Both were reported where they were found.
+                error.CompilationFailed, error.TestsFailed => {},
+                // The input could not be run. Say why, and keep the session.
+                else => if (!ctx.hasProblems()) {
+                    ctx.addProblemIgnoreError(.{ .unreported_error = .{ .err_name = @errorName(err) } });
+                },
+            }
+            ctx.renderProblemsTo(ctx.io.stderr()) catch |render_err| switch (render_err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.WriteFailed => {},
+            };
+            ctx.clear();
+            return .{ .diagnostic = try ctx.gpa.alloc(u8, 0) };
         };
         return .none;
     }
@@ -19931,10 +19953,6 @@ fn processReplInput(
             },
             .none => {},
             .exit => return true,
-        }
-        if (session.effect_runner) |runner| {
-            const effect_runner: *ReplEffectRunner = @ptrCast(@alignCast(runner.context));
-            if (effect_runner.failure != null) return true;
         }
     }
 

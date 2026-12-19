@@ -130,13 +130,15 @@ pub const Session = struct {
             try cwd.createDirPath(io, slot_dir);
             const path = try std.fs.path.join(gpa, &.{ slot_dir, exe_name });
             errdefer gpa.free(path);
-            // Every slot runs the same file, so a link to it is enough. Zig's
-            // `std.Io` has no hard links on Windows, where each slot gets a
-            // copy.
-            if (builtin.os.tag == .windows) {
-                try cwd.copyFile(exe_path, cwd, path, io, .{ .permissions = .executable_file });
-            } else {
+            // Every slot runs the same file, but a process must find its own
+            // slot's path when it asks for its executable's. Linux answers
+            // with the path the process was started from, so a link is
+            // enough there. Other systems may answer with any name of a
+            // file that has several, so each slot gets a copy.
+            if (builtin.os.tag == .linux) {
                 try cwd.hardLink(exe_path, cwd, path, io, .{});
+            } else {
+                try cwd.copyFile(exe_path, cwd, path, io, .{ .permissions = .executable_file });
             }
 
             const coordination_path = try std.fmt.allocPrint(gpa, "{s}.txt", .{slot_dir});
@@ -198,11 +200,45 @@ pub const Session = struct {
         }
     }
 
-    const RunProcessError = std.process.RunError || std.process.SpawnError || std.process.Child.WaitError;
+    const RunProcessError = Allocator.Error || std.process.SpawnError || std.process.Child.WaitError ||
+        std.Io.File.OpenError || std.Io.File.StatError || std.Io.File.ReadPositionalError;
 
+    /// The most a captured stream keeps of what a process wrote to it.
+    const captured_output_limit = 1024 * 1024;
+
+    /// Run one slot's executable to its exit. Captured streams go to files
+    /// in the slot's directory instead of pipes, so the wait ends when the
+    /// process does, whatever it left running with those streams open, and
+    /// a process cannot stall on a full pipe.
     fn runProcess(self: *Session, exe_path: []const u8, stdio: Stdio) RunProcessError!std.process.RunResult {
         switch (stdio) {
-            .captured => return std.process.run(self.gpa, self.io, .{ .argv = &.{exe_path} }),
+            .captured => {
+                // `prepare` built every executable path inside its slot's directory.
+                const slot_dir = std.fs.path.dirname(exe_path).?;
+                const cwd = std.Io.Dir.cwd();
+                const stdout_path = try std.fs.path.join(self.gpa, &.{ slot_dir, "stdout" });
+                defer self.gpa.free(stdout_path);
+                const stderr_path = try std.fs.path.join(self.gpa, &.{ slot_dir, "stderr" });
+                defer self.gpa.free(stderr_path);
+                const stdout_file = try cwd.createFile(self.io, stdout_path, .{ .read = true });
+                defer stdout_file.close(self.io);
+                const stderr_file = try cwd.createFile(self.io, stderr_path, .{ .read = true });
+                defer stderr_file.close(self.io);
+
+                var child = try std.process.spawn(self.io, .{
+                    .argv = &.{exe_path},
+                    .stdin = .ignore,
+                    .stdout = .{ .file = stdout_file },
+                    .stderr = .{ .file = stderr_file },
+                });
+                defer child.kill(self.io);
+                const term = try child.wait(self.io);
+
+                const stdout = try self.readCaptured(stdout_file);
+                errdefer self.gpa.free(stdout);
+                const stderr = try self.readCaptured(stderr_file);
+                return .{ .term = term, .stdout = stdout, .stderr = stderr };
+            },
             .inherited => {
                 var child = try std.process.spawn(self.io, .{ .argv = &.{exe_path} });
                 defer child.kill(self.io);
@@ -211,6 +247,20 @@ pub const Session = struct {
                 return .{ .term = term, .stdout = try self.gpa.alloc(u8, 0), .stderr = try self.gpa.alloc(u8, 0) };
             },
         }
+    }
+
+    /// Read what a process wrote to a captured stream's file, keeping the
+    /// first `captured_output_limit` bytes and saying so when there was more.
+    fn readCaptured(self: *Session, file: std.Io.File) RunProcessError![]u8 {
+        const truncation_note = "\n[output truncated]\n";
+        const length = (try file.stat(self.io)).size;
+        const kept: usize = @intCast(@min(length, captured_output_limit));
+        const note: []const u8 = if (length > captured_output_limit) truncation_note else "";
+        const bytes = try self.gpa.alloc(u8, kept + note.len);
+        errdefer self.gpa.free(bytes);
+        const read = try file.readPositionalAll(self.io, bytes[0..kept], 0);
+        @memcpy(bytes[read..][0..note.len], note);
+        return self.gpa.realloc(bytes, read + note.len);
     }
 
     fn runOne(self: *Session, slot_index: u32, ordinal: u32, stdio: Stdio) Allocator.Error!Outcome {
@@ -280,7 +330,10 @@ pub const Session = struct {
                 } };
                 break :crashed .{ .crashed = message };
             },
-            .runner_failed => .{ .crashed = try self.gpa.dupe(u8, crash_message orelse "The isolated-effects process could not load the compiled Roc program.") },
+            .runner_failed => if (crash_message) |message|
+                .{ .crashed = try std.fmt.allocPrint(self.gpa, "The isolated-effects process could not load the compiled Roc program: {s}", .{message}) }
+            else
+                .{ .crashed = try self.gpa.dupe(u8, "The isolated-effects process could not load the compiled Roc program.") },
             .running => .{ .crashed = try std.fmt.allocPrint(self.gpa, "The process {s} before the expect finished.", .{ending}) },
             .assigned => if (crash_message) |message|
                 .{ .crashed = try std.fmt.allocPrint(self.gpa, "The isolated-effects process {s} before running the expect: {s}", .{ ending, message }) }

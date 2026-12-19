@@ -152,26 +152,32 @@ pub const Slot = extern struct {
 
     /// Append one event record. Safe to call from several threads of the
     /// child at once. An event that does not fit is dropped and the slot
-    /// marked truncated.
+    /// marked truncated, except that a crash record is cut to the space
+    /// that is left. The last `crashReserve` bytes take crash records only,
+    /// so no number of other events keeps a crash from being reported.
     pub fn record(self: *Slot, capacity: u32, kind: EventKind, payload: []const u8) void {
-        const needed = std.math.add(usize, event_header_len, payload.len) catch {
-            @atomicStore(u32, &self.events_truncated, 1, .release);
-            return;
+        const limit: usize = switch (kind) {
+            .crashed => capacity,
+            .dbg, .expect_failed => capacity - crashReserve(capacity),
         };
         var start = @atomicLoad(u32, &self.events_len, .acquire);
+        var stored: []const u8 = payload;
         while (true) {
-            if (needed > capacity - start) {
+            const available = limit -| @as(usize, start);
+            stored = payload;
+            if (available < event_header_len or stored.len > available - event_header_len) {
                 @atomicStore(u32, &self.events_truncated, 1, .release);
-                return;
+                if (kind != .crashed or available < event_header_len) return;
+                stored = payload[0 .. available - event_header_len];
             }
-            const end: u32 = @intCast(start + needed);
+            const end: u32 = @intCast(start + event_header_len + stored.len);
             start = @cmpxchgWeak(u32, &self.events_len, start, end, .acq_rel, .acquire) orelse break;
         }
-        const bytes = self.eventBytes(capacity)[start..][0..needed];
+        const bytes = self.eventBytes(capacity)[start..][0 .. event_header_len + stored.len];
         // The kind is written last: a record whose kind byte is still the
         // reserved value was claimed by a thread that never finished it.
-        std.mem.writeInt(u32, bytes[1..5], @intCast(payload.len), .little);
-        @memcpy(bytes[event_header_len..], payload);
+        std.mem.writeInt(u32, bytes[1..5], @intCast(stored.len), .little);
+        @memcpy(bytes[event_header_len..], stored);
         @atomicStore(u8, &bytes[0], @backingInt(kind) + 1, .release);
     }
 
@@ -183,6 +189,11 @@ pub const Slot = extern struct {
 };
 
 const event_header_len = 5;
+
+/// How much of an event buffer only crash records may use.
+fn crashReserve(capacity: u32) u32 {
+    return @min(capacity / 4, 16 * 1024);
+}
 
 /// One recorded event, borrowing the slot's bytes.
 pub const Event = struct {
@@ -287,6 +298,32 @@ test "an event that does not fit is dropped and marks the slot truncated" {
     try std.testing.expectEqualStrings("fits", iterator.next().?.payload);
     try std.testing.expect(iterator.next() == null);
     try std.testing.expectEqual(@as(u32, 1), slot.events_truncated);
+}
+
+test "a crash is recorded after other events have filled their share" {
+    const capacity = 64;
+    var storage: [regionSize(1, capacity)]u8 align(@alignOf(Control)) = undefined;
+    @memset(&storage, 0);
+    const control: *Control = @ptrCast(&storage);
+    control.* = .{ .slot_count = 1, .event_capacity = capacity, .image_offset = 0, .image_end = 0 };
+    const slot = slotAt(control, 0);
+    slot.assign(capacity, 0);
+    var dbg_count: usize = 0;
+    while (slot.events_truncated == 0) : (dbg_count += 1) slot.record(capacity, .dbg, "0123456789");
+    // A crash message longer than what is left is cut, not dropped.
+    slot.record(capacity, .crashed, "a crash message that is longer than the reserve");
+
+    var iterator = slot.events(capacity);
+    var seen: usize = 0;
+    var crash: ?[]const u8 = null;
+    while (iterator.next()) |event| switch (event.kind) {
+        .dbg => seen += 1,
+        .crashed => crash = event.payload,
+        .expect_failed => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(dbg_count - 1, seen);
+    try std.testing.expect(crash.?.len != 0);
+    try std.testing.expect(std.mem.startsWith(u8, "a crash message that is longer than the reserve", crash.?));
 }
 
 test "a reused slot shows nothing of its previous child" {

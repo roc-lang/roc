@@ -2198,6 +2198,22 @@ pub fn renderParsedResourcesProblemsWithConfig(
     return renderCheckedModuleProblemsWithConfig(allocator, &main, "repl", config);
 }
 
+/// Render the problems that keep an input from running in a REPL session
+/// that runs effectful inputs: every problem except that the input's
+/// expression performs effects.
+pub fn renderEffectsReplProblemsWithConfig(
+    allocator: Allocator,
+    parsed: *const ParsedResources,
+    config: reporting.ReportingConfig,
+) Error![]u8 {
+    var reports: std.ArrayList(reporting.Report) = .empty;
+    defer check.module_reports.deinit(allocator, &reports);
+    try check.module_reports.appendSyntax(allocator, &reports, parsed.parse_ast, &parsed.module_env.common, "repl");
+    try check.module_reports.appendCanonicalize(allocator, &reports, parsed.module_env, 0, "repl");
+    try check.module_reports.appendTypesOfEffectsRepl(allocator, &reports, parsed.module_env, parsed.checker, "repl");
+    return renderReports(allocator, reports.items, config);
+}
+
 /// Render reported problems for a source string checked with explicit import modules.
 pub fn renderProblemsWithConfigAndImports(
     allocator: Allocator,
@@ -2222,11 +2238,14 @@ fn renderCheckedModuleProblemsWithConfig(
     var reports: std.ArrayList(reporting.Report) = .empty;
     defer check.module_reports.deinit(allocator, &reports);
     try check.module_reports.appendModule(allocator, &reports, main.parse_ast, main.module_env, main.checker, filename, &.{});
+    return renderReports(allocator, reports.items, config);
+}
 
+fn renderReports(allocator: Allocator, reports: []const reporting.Report, config: reporting.ReportingConfig) Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    for (reports.items) |report| {
-        try reporting.renderReportWithConfig(&report, &out.writer, config);
+    for (reports) |*report| {
+        try reporting.renderReportWithConfig(report, &out.writer, config);
     }
     const raw = try out.toOwnedSlice();
     return reporting.trimOwnedTrailingLineBreaks(allocator, raw);

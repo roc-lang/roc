@@ -560,7 +560,6 @@ pub const TargetsConfig = struct {
         return null;
     }
 
-    /// Get all supported targets.
     /// Whether any target has an isolated-effects link (design.md
     /// "Isolated Effects").
     pub fn supportsIsolatedEffects(self: TargetsConfig) bool {
@@ -570,6 +569,7 @@ pub const TargetsConfig = struct {
         return false;
     }
 
+    /// Get all supported targets.
     pub fn getSupportedTargets(self: TargetsConfig) []const TargetLinkSpec {
         return self.targets;
     }

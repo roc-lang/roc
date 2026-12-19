@@ -696,10 +696,13 @@ on its own. It returns `true` when the test ran to completion (whether it passed
 `false` when the test crashed. After a crash, whatever memory the test had allocated was never
 freed, so a host that checks for leaks when it cleans up should skip that check.
 
-> Note that the host's `roc_dbg`, `roc_expect_failed`, and `roc_crashed` aren't called in an
-> isolated process. `roc test` collects those itself so that it can report them alongside the
-> test they came from. The host still has to define them, since the same hosted functions and
-> builtins link against them.
+> Note that the host's `roc_dbg` and `roc_expect_failed` aren't called in an isolated process, and
+> its `roc_crashed` usually isn't either. `roc test` collects those itself so that it can report
+> them alongside the test they came from. The host still has to define them, since the same hosted
+> functions and builtins link against them. `roc_crashed` is still called, after `roc test` has
+> recorded the crash, when there's no way to return from `roc_isolated_run`: the crash happened on a
+> thread other than the one that called it, or the program couldn't be loaded at all. As always,
+> `roc_crashed` must not return.
 
 The process should exit with status 0 unless the host itself ran into trouble. `roc test` reports
 any other exit status, or the process dying to a signal, as a failure of that test.

@@ -1450,9 +1450,9 @@ fn evaluateExpression(self: *ReplSession, expr: []const u8, report_config: repor
     // evaluation and archives the resulting Str directly in ConstStore.
     const source = try std.fmt.allocPrint(self.allocator, "{s}\nmain = || Str.inspect((\n{s}\n))\n", .{ definitions, expr });
     defer self.allocator.free(source);
-    // Should the expression turn out to perform effects, it runs once as the
-    // body of an `expect!`, which prints its value where its effects wrote.
-    const effectful_source = try std.fmt.allocPrint(self.allocator, "{s}\nexpect! {{\nrepl_value = (\n{s}\n)\necho!(\"${{Str.inspect(repl_value)}}\\n\")\nBool.True\n}}\n", .{ definitions, expr });
+    // Should the expression turn out to perform effects, it runs once inside
+    // an `expect!`, which prints its value where its effects wrote.
+    const effectful_source = try std.fmt.allocPrint(self.allocator, "{s}\nexpect! {{\necho!(Str.concat(Str.inspect((\n{s}\n)), \"\\n\"))\nBool.True\n}}\n", .{ definitions, expr });
     defer self.allocator.free(effectful_source);
     return self.evaluateMainSource(source, effectful_source, report_config);
 }
@@ -1465,7 +1465,7 @@ fn evaluateStatement(self: *ReplSession, statement: []const u8, report_config: r
 
     const source = try std.fmt.allocPrint(self.allocator, "{s}\nmain = || {{\n{s}\nStr.inspect({{}})\n}}\n", .{ definitions, statement });
     defer self.allocator.free(source);
-    const effectful_source = try std.fmt.allocPrint(self.allocator, "{s}\nexpect! {{\n{s}\necho!(\"{{}}\\n\")\nBool.True\n}}\n", .{ definitions, statement });
+    const effectful_source = try std.fmt.allocPrint(self.allocator, "{s}\nexpect! {{\n{s}\nBool.True\n}}\n", .{ definitions, statement });
     defer self.allocator.free(effectful_source);
     return self.evaluateMainSource(source, effectful_source, report_config);
 }
@@ -1521,11 +1521,10 @@ fn evaluateMainSource(self: *ReplSession, source: []const u8, effectful_source: 
                 report_config,
             ) };
         },
-        .other => return .{ .diagnostic = try eval.Inspected.renderParsedResourcesProblemsWithConfig(
-            self.allocator,
-            &resources,
-            report_config,
-        ) },
+        .other => return .{ .diagnostic = if (self.effect_runner != null)
+            try eval.Inspected.renderEffectsReplProblemsWithConfig(self.allocator, &resources, report_config)
+        else
+            try eval.Inspected.renderParsedResourcesProblemsWithConfig(self.allocator, &resources, report_config) },
     }
 
     const output = try eval.Inspected.finalizedComptimeReplStr(&resources);
@@ -2388,6 +2387,63 @@ test "Repl - compile-time evaluation rejects one-way effects" {
         testing.allocator.free(events);
     }
     try testing.expectEqual(@as(usize, 0), events.len);
+}
+
+const RecordingEffectRunner = struct {
+    runs: usize = 0,
+    last_source: ?[]u8 = null,
+
+    fn run(context: *anyopaque, source: []const u8) ReplStepError!StepResult {
+        const self: *RecordingEffectRunner = @ptrCast(@alignCast(context));
+        if (self.last_source) |previous| testing.allocator.free(previous);
+        self.last_source = try testing.allocator.dupe(u8, source);
+        self.runs += 1;
+        return .none;
+    }
+
+    fn deinit(self: *RecordingEffectRunner) void {
+        if (self.last_source) |source| testing.allocator.free(source);
+    }
+};
+
+test "Repl - effect runner receives exactly the effectful inputs" {
+    var repl = try testRepl(.interpreter);
+    defer repl.deinit();
+    var recorder: RecordingEffectRunner = .{};
+    defer recorder.deinit();
+    repl.effect_runner = .{ .context = &recorder, .run = RecordingEffectRunner.run };
+    const config = reporting.ReportingConfig.initForTesting();
+
+    // A pure input is evaluated at compile time, with `echo!` in scope.
+    const pure = try repl.stepLanguageWithConfig("1 + 1", config);
+    defer pure.deinit(testing.allocator);
+    switch (pure) {
+        .expression => |output| try testing.expectEqualStrings("2.0", output),
+        .definition, .statement, .diagnostic, .runtime_crash, .none => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(usize, 0), recorder.runs);
+
+    // An effectful expression is handed to the runner as one `expect!`.
+    const effectful = try repl.stepLanguageWithConfig("echo!(\"hi\")", config);
+    defer effectful.deinit(testing.allocator);
+    switch (effectful) {
+        .statement => {},
+        .expression, .definition, .diagnostic, .runtime_crash, .none => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(usize, 1), recorder.runs);
+    const source = recorder.last_source.?;
+    try testing.expect(std.mem.find(u8, source, "expect! {") != null);
+    try testing.expect(std.mem.find(u8, source, "echo!(\"hi\")") != null);
+    try testing.expect(std.mem.find(u8, source, implicit_main_source) != null);
+
+    // An effectful input with another error is a diagnostic and never runs.
+    const mistyped = try repl.stepLanguageWithConfig("echo!(1 + \"a\")", config);
+    defer mistyped.deinit(testing.allocator);
+    switch (mistyped) {
+        .diagnostic => {},
+        .expression, .definition, .statement, .runtime_crash, .none => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(usize, 1), recorder.runs);
 }
 
 test "Repl - compile-time evaluation records dbg events" {
