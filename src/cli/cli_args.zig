@@ -2979,6 +2979,8 @@ test "every flag sets the field its table entry names" {
                             try testing.expectEqual(flag.levels[flag.levels.len - 1], value);
                         } else if (Field == ?SpecializationStrategy) {
                             try testing.expectEqual(SpecializationStrategy.boxy, value.?);
+                        } else if (Field == PureSelection) {
+                            try testing.expectEqual(PureSelection.excluded, value);
                         } else if (Field == []const u8) {
                             try testing.expectEqualStrings("sample", value);
                         } else if (Field == ?[]const u8) {
@@ -3012,6 +3014,8 @@ fn flagSample(comptime cmd: Command, comptime flag: Flag, comptime written: []co
         @tagName(flag.levels[flag.levels.len - 1])
     else if (Field == ?SpecializationStrategy)
         "no"
+    else if (Field == PureSelection)
+        "excluded"
     else if (Field == []const u8 or Field == ?[]const u8)
         "sample"
     else if (flag.int != null)
@@ -3072,6 +3076,37 @@ test "roc test takes --main with an attached value, as its help says" {
     {
         const result = try parse(gpa, testing.io, &.{ "test", "--main", "app.roc" });
         try testing.expectEqualStrings("--main", result.problem.missing_flag_value.flag);
+    }
+}
+
+test "roc test --pure selects which expects run" {
+    const gpa = testing.allocator;
+    {
+        const result = try parse(gpa, testing.io, &.{ "test", "foo.roc" });
+        defer result.deinit(gpa);
+        try testing.expectEqual(PureSelection.included, result.test_cmd.pure);
+        try testing.expect(result.test_cmd.pure.runsPure());
+        try testing.expect(result.test_cmd.pure.runsEffectful());
+    }
+    {
+        const result = try parse(gpa, testing.io, &.{ "test", "--pure=only", "foo.roc" });
+        defer result.deinit(gpa);
+        try testing.expectEqual(PureSelection.only, result.test_cmd.pure);
+        try testing.expect(result.test_cmd.pure.runsPure());
+        try testing.expect(!result.test_cmd.pure.runsEffectful());
+    }
+    {
+        const result = try parse(gpa, testing.io, &.{ "test", "--pure=excluded", "foo.roc" });
+        defer result.deinit(gpa);
+        try testing.expectEqual(PureSelection.excluded, result.test_cmd.pure);
+        try testing.expect(!result.test_cmd.pure.runsPure());
+        try testing.expect(result.test_cmd.pure.runsEffectful());
+    }
+    {
+        const result = try parse(gpa, testing.io, &.{ "test", "--pure=sometimes", "foo.roc" });
+        defer result.deinit(gpa);
+        try testing.expectEqualStrings("--pure", result.problem.invalid_flag_value.flag);
+        try testing.expectEqualStrings("sometimes", result.problem.invalid_flag_value.value);
     }
 }
 

@@ -138,7 +138,8 @@ var platform_checked_error: ?CheckedErrorRecorder = null;
 /// process calls this once, before any Roc code runs, so the compiler command
 /// that started it can report them (design.md "Isolated Effects").
 pub fn redirectSymbolDiagnostics(diagnostics: SymbolDiagnostics) void {
-    comptime std.debug.assert(host_abi.host_role == .platform);
+    // Only a platform-role process starts as an isolated-effects process.
+    std.debug.assert(host_abi.host_role == .platform);
     symbol_backed_ops.roc_dbg = diagnostics.dbg;
     symbol_backed_ops.roc_expect_failed = diagnostics.expect_failed;
     symbol_backed_ops.roc_crashed = diagnostics.crashed;

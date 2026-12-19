@@ -2136,7 +2136,7 @@ test "fromAST rejects an isolated entry that replaces a file with itself" {
 
 test "fromAST rejects an isolated entry whose replacement is not a string" {
     try expectInvalidIsolatedSubstitution(
-        \\        isolated: { "libhost.a": app },
+        \\        isolated: { "libhost.a": 5 },
         \\        x64musl: { inputs: ["libhost.a", app] },
         \\
     , .expected_file_name, "libhost.a");

@@ -18752,7 +18752,9 @@ fn cliTestResultItemFromIsolatedOutcome(
         .events = events,
     });
     errdefer deinitCliTestResultItemPayload(ctx.gpa, item);
-    if (item.result == .passed) return item;
+    // A passing expect reports nothing, and an expect that reached a
+    // compilation error is reported by that error alone.
+    if (outcome.verdict == .checked_error or item.result == .passed) return item;
 
     if (outcome.events_truncated) {
         item.transcript = try appendCliTestTranscriptEvent(ctx.gpa, item.transcript, .stderr, .host_output, "(some `dbg` and `expect` output was dropped because there was too much of it)\n");
