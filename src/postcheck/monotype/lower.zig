@@ -24727,10 +24727,6 @@ const BodyContext = struct {
         presence_tys: []const Type.TypeId,
         payload_locals: []const DraftLocalId,
         payload_tys: []const Type.TypeId,
-
-        fn fieldCount(self: ParseRecordSlots) usize {
-            return self.payload_locals.len;
-        }
     };
 
     /// Producer-authored control-flow for one derived record parser. All three
@@ -47723,7 +47719,7 @@ const BodyContext = struct {
             .primitive, .named, .tuple, .tag_union, .list, .box, .func, .erased, .hole => Common.invariant("record finish Ok type was not a record"),
         });
         defer self.allocator.free(record_fields);
-        if (record_fields.len != record_slots.fieldCount()) Common.invariant("record parse state arity did not match finish record field count");
+        if (record_fields.len != record_slots.payload_locals.len) Common.invariant("record parse state arity did not match finish record field count");
         if (renamed_field_locals.len != record_fields.len) Common.invariant("record parse renamed field arity did not match finish record field count");
 
         const out_fields = try self.allocator.alloc(DraftFieldExpr, record_fields.len);
