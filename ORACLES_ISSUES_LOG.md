@@ -158,6 +158,11 @@
 - `f4989b42d4`: State exactly what a loop promotion owned flag of one guarantees
 - `428f3c7847`, `9021a2814c`, `0627d3838c`: Builtin doc clarifications (`_try` truncation, `List.clear`, signed `mod_by`)
 
+### Newly Exposed Open Bugs from `T-suite-upgrades` (`--bench` / `--fuzz`, Ready for GH Issue Deduplication & Filing)
+- **Bug (perf / `Str.contains`):** `strSearch --bench` (`two-way periodic contains`): `Str.contains` scales quadratically (`> Linear`) on periodic `needle.len > 16` (`Str.split_first` and `Str.split_last` pass `Linear`).
+- **Bug (perf / `Iter.concat`):** `elemsIterPipeline --bench` (`left-nested Iter.concat`): scales quadratically (`exponent ~ 2.00` in instructions/allocs/time at `Builtin:3433`).
+- **Bug (codec / `Dict` internal layout):** `elemsDictHash --fuzz`: `Dict` uses compiler-derived `parser_for`/`encoder_for : _` over internal `HashMap({ entries, buckets, max_entries_before_grow, shifts })`, so equal dictionaries with different bucket/shift layouts encode differently (`Dict.encoder_for (heap) encoded equal dictionaries in the same order differently`).
+
 ---
 
 ## Pending Tasks (append entry here as each Wave 1–2 fix lands)
