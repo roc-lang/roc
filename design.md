@@ -14502,15 +14502,16 @@ body, a branch of an `if` or `match` in result position, the value of a
 `return`—and whose type reaches a closed tag union that is not a host-boundary
 row (the reach is fixed below) relates to the result through a copy of its type in which each such closed row
 is re-opened (`Check.widenedClosedRowsCopy`), with every open row and every
-position outside the reach shared with the value. An open row whose payload
-reaches a closed row—the open row a construction mints, as in `Err(x)` with a
-closed parameter `x`—is copied with its own tail kept: the copy lists the
-re-opened payload, and every tag either row gains through that shared tail is
-the other's too. A coercion never changes a value's nominal identity, so
-when the relation lifts such a copy into a nominal (the `Try` of an annotated
+position outside the reach shared with the value. Each re-opened copy preserves
+its source row's liftability (`annotation_tag_union` when `tagRowCanLift` is
+false), and every liftable row copied—whether an open row that kept its tail or
+a re-opened row whose tail is uncommitted—is paired with its copy. A coercion
+never changes a value's nominal identity, so whenever the relation (or a later
+enclosing relation) lifts such a copy into a nominal (the `Try` of an annotated
 result, or any other nominal), the value's own row lifts into the same nominal
-at its own arguments (`Check.liftKeptTailSources`), and the coercion relates
-the nominal at the value's arguments to the nominal at the result's. A
+at its own arguments (`Check.liftKeptTailSources`,
+`Check.liftPendingWidenedSources`), and the coercion relates the nominal at the
+value's arguments to the nominal at the result's. A
 nominal's arguments are outside the reach, so its backing then relates to the
 value's payloads exactly as an uncoerced value's would. A forwarding
 construction is then interchangeable with one that builds the same payload

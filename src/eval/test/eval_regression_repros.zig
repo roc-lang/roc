@@ -36,7 +36,10 @@ pub const tests = regression_cases ++
     underEachStrategy(open_row_field_names_function_value) ++
     underEachStrategy(open_row_parse_tag_union_spec_function_value) ++
     underEachStrategy(root_returning_parse_tag_union_spec_parse_list) ++
-    underEachStrategy(root_returning_open_row_field_names_list);
+    underEachStrategy(root_returning_open_row_field_names_list) ++
+    underEachStrategy(match_closed_var_widens_into_try) ++
+    underEachStrategy(match_closed_var_in_branch_widens_into_try) ++
+    underEachStrategy(match_closed_var_in_polymorphic_branch_widens_into_try);
 
 /// `case` lowered with specialization, then without (`--specialize=no`).
 /// The wasm evaluator runs a module without the Boxy runtime object that a
@@ -304,6 +307,74 @@ const parse_tag_union_spec_parse_used_as_function_value: TestCase = .{
     \\main = parse("One")
     ,
     .expected = .{ .inspect_str = "Ok(One({ foo: \"payload\" }))" },
+};
+
+// Regression for T-rowjoin / elemsIterPipeline: a match-closed variable carries
+// an uncommitted tag tail, so returning it into a nominal type (`Try`) must
+// lift the source variable into that nominal alongside its widening copy.
+const match_closed_var_widens_into_try: TestCase = .{
+    .name = "match-closed var returned into Try lifts into Try",
+    .source_kind = .module,
+    .source =
+    \\extreme_ref : Bool -> Try(U64, [Empty])
+    \\extreme_ref = |flag| {
+    \\    var $best = Err(Empty)
+    \\    take = match $best {
+    \\        Err(_) => flag
+    \\        Ok(_) => False
+    \\    }
+    \\    if take {
+    \\        $best = Ok(1)
+    \\    }
+    \\    $best
+    \\}
+    \\main = (extreme_ref(True) == Ok(1), extreme_ref(False) == Err(Empty))
+    ,
+    .expected = .{ .inspect_str = "(True, True)" },
+};
+
+const match_closed_var_in_branch_widens_into_try: TestCase = .{
+    .name = "match-closed var returned in an if branch into Try lifts into Try",
+    .source_kind = .module,
+    .source =
+    \\extreme_ref : Bool -> Try(U64, [Empty])
+    \\extreme_ref = |flag| {
+    \\    var $best = Err(Empty)
+    \\    take = match $best {
+    \\        Err(_) => flag
+    \\        Ok(_) => False
+    \\    }
+    \\    if take {
+    \\        $best = Ok(1)
+    \\    }
+    \\    if flag { $best } else { Err(Empty) }
+    \\}
+    \\main = (extreme_ref(True) == Ok(1), extreme_ref(False) == Err(Empty))
+    ,
+    .expected = .{ .inspect_str = "(True, True)" },
+};
+
+const match_closed_var_in_polymorphic_branch_widens_into_try: TestCase = .{
+    .name = "match-closed var returned through polymorphic id(if ...) into Try lifts into Try",
+    .source_kind = .module,
+    .source =
+    \\id : a -> a
+    \\id = |x| x
+    \\extreme_ref : Bool -> Try(U64, [Empty])
+    \\extreme_ref = |flag| {
+    \\    var $best = Err(Empty)
+    \\    take = match $best {
+    \\        Err(_) => flag
+    \\        Ok(_) => False
+    \\    }
+    \\    if take {
+    \\        $best = Ok(1)
+    \\    }
+    \\    id(if flag { $best } else { Err(Empty) })
+    \\}
+    \\main = (extreme_ref(True) == Ok(1), extreme_ref(False) == Err(Empty))
+    ,
+    .expected = .{ .inspect_str = "(True, True)" },
 };
 
 // A top-level nominal record destructure in an imported type module must

@@ -935,9 +935,15 @@ literal_rule_pairs: std.ArrayListUnmanaged(LiteralRulePair) = .empty,
 /// Scratch for `widenedReachCopy`: one row's tags, gathered along its
 /// extension chain.
 widened_use_tags: std.ArrayListUnmanaged(types_mod.Tag) = .empty,
-/// Scratch for `widenedReachCopy`: each copy of an open row that kept the
-/// row's own tail, paired with that row (`liftKeptTailSources`).
+/// Each copy of a liftable tag row (with a kept tail or an uncommitted/re-opened
+/// closed row) whose source may still need to lift into the nominal the copy
+/// lifted into (`liftKeptTailSources`, `liftPendingWidenedSources`). Owned under
+/// the `.boundary` discipline: entries whose source belongs to an enclosing rank
+/// stay pending until that rank's boundary or module finalization.
 widened_kept_tail_rows: std.ArrayListUnmanaged(KeptTailRow) = .empty,
+/// Cursor of the earliest entry in `widened_kept_tail_rows` not yet settled
+/// (`liftPendingWidenedSources`).
+first_pending_widened_lift: usize = 0,
 /// Every row a use's widening copy re-opened, paired with the value's row it
 /// copies (`WidenedUseRow`), which `settleUnwidenedResults` compares.
 widened_use_rows: std.ArrayListUnmanaged(WidenedUseRow) = .empty,
@@ -1915,7 +1921,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .literal_rule_counts = .scratch,
     .literal_rule_pairs = .scratch,
     .widened_use_tags = .scratch,
-    .widened_kept_tail_rows = .scratch,
+    .widened_kept_tail_rows = .boundary,
+    .first_pending_widened_lift = .boundary,
     .occurs_scratch = .scratch,
     .seen_annos = .scratch,
     .env_pool = .input,
@@ -6409,6 +6416,7 @@ fn generalizeRank(self: *Self, env: *Env, roots: []const Var) Allocator.Error!vo
     // generalizes nothing: its variables share the enclosing scope's rank and
     // are generalized when that scope is.
     if (!env.var_pool.generalizesInnermostScope()) return;
+    try self.liftPendingWidenedSources(env, self.first_pending_widened_lift, .boundary);
     try self.generalizer.adjust(self.gpa, &env.var_pool, env.rank());
     // A closed parameter row ends in a fresh uncommitted tag tail at this
     // rank, which the boundary quantifies like every other class it owns
@@ -27885,7 +27893,11 @@ fn widenedRowCopy(self: *Self, row: Var, env: *Env, region: Region) std.mem.Allo
     if (kept_tail) |tail| {
         if (!payload_widened) return self.types.resolveVar(row).var_;
         const copy = try self.freshFromContent(try self.types.mkTagUnion(tags, tail), env, region);
-        try self.widened_kept_tail_rows.append(self.gpa, .{ .source = self.types.resolveVar(row).var_, .copy = copy });
+        if (!self.tagRowCanLift(row)) {
+            try self.types.markAnnotationTagUnion(copy);
+        } else {
+            try self.widened_kept_tail_rows.append(self.gpa, .{ .source = self.types.resolveVar(row).var_, .copy = copy });
+        }
         return copy;
     }
     const ext = try self.freshFromContent(.{ .flex = Flex.init() }, env, region);
@@ -27902,6 +27914,13 @@ fn widenedRowCopy(self: *Self, row: Var, env: *Env, region: Region) std.mem.Allo
             .alias, .rigid, .field_presence, .err => false,
         });
     }
+    // Preserve unliftability across re-opening (`annotation_tag_union`), and
+    // record liftable rows so lifting the copy lifts the source row too.
+    if (!self.tagRowCanLift(row)) {
+        try self.types.markAnnotationTagUnion(copy);
+    } else {
+        try self.widened_kept_tail_rows.append(self.gpa, .{ .source = self.types.resolveVar(row).var_, .copy = copy });
+    }
     try self.widened_use_rows.append(self.gpa, .{ .value_row = self.types.resolveVar(row).var_, .use_row = copy });
     return copy;
 }
@@ -27913,7 +27932,6 @@ fn widenedRowCopy(self: *Self, row: Var, env: *Env, region: Region) std.mem.Allo
 fn widenedClosedRowsCopy(self: *Self, value_var: Var, use_expr: CIR.Expr.Idx, env: *Env, region: Region, scope: ?*ResultScope) std.mem.Allocator.Error!?Var {
     try self.computeCoercionReach(value_var, env, scope);
     self.widened_use_copies.clearRetainingCapacity();
-    self.widened_kept_tail_rows.clearRetainingCapacity();
     self.widen_closed_rows_only = true;
     defer self.widen_closed_rows_only = false;
     const copy = try self.widenedReachCopy(value_var, use_expr, env, region);
@@ -27930,6 +27948,8 @@ const ResultWidening = struct {
     wide_var: Var,
     rows_start: u32,
     rows_end: u32,
+    lifts_start: u32,
+    lifts_end: u32,
     /// The copy's placeholders in `deferred_result_relations`.
     deferred_start: u32,
     deferred_end: u32,
@@ -27948,6 +27968,7 @@ const ResultWidening = struct {
 fn widenResultValue(self: *Self, expr_idx: CIR.Expr.Idx, env: *Env, scope: *ResultScope) std.mem.Allocator.Error!?ResultWidening {
     try self.judgeRecordDestructBinds(env);
     const rows_start: u32 = @intCast(self.widened_use_rows.items.len);
+    const lifts_start: u32 = @intCast(self.widened_kept_tail_rows.items.len);
     const deferred_start: u32 = @intCast(self.deferred_result_relations.items.len);
     const wide_var = try self.widenedClosedRowsCopy(
         ModuleEnv.varFrom(expr_idx),
@@ -27955,49 +27976,203 @@ fn widenResultValue(self: *Self, expr_idx: CIR.Expr.Idx, env: *Env, scope: *Resu
         env,
         self.cir.store.getExprRegion(expr_idx),
         if (self.result_relation_defers) scope else null,
-    ) orelse return null;
+    ) orelse {
+        std.debug.assert(self.widened_use_rows.items.len == rows_start);
+        std.debug.assert(self.widened_kept_tail_rows.items.len == lifts_start);
+        std.debug.assert(self.deferred_result_relations.items.len == deferred_start);
+        return null;
+    };
     return .{
         .expr_idx = expr_idx,
         .wide_var = wide_var,
         .rows_start = rows_start,
         .rows_end = @intCast(self.widened_use_rows.items.len),
+        .lifts_start = lifts_start,
+        .lifts_end = @intCast(self.widened_kept_tail_rows.items.len),
         .deferred_start = deferred_start,
         .deferred_end = @intCast(self.deferred_result_relations.items.len),
     };
 }
 
-/// An open row the widening copy kept the tail of, and that copy.
+/// A liftable row copied by widening (`source`), paired with that `copy`.
 const KeptTailRow = struct {
     source: Var,
     copy: Var,
+    done: bool = false,
 };
 
 /// A row coercion never changes a value's nominal identity (design.md "Row
-/// Subsumption"): a kept-tail copy the relation lifted into a nominal has a
+/// Subsumption"): a liftable copy the relation lifted into a nominal has a
 /// source that is the same construction, so the source lifts into that
 /// nominal at its own arguments. The coercion then relates the nominal at
 /// the value's arguments to the nominal at the result's. Returns whether
 /// every source lifted.
-/// Inside a probe (`probe`), each lift is a relation the probe keeps.
-fn liftKeptTailSources(self: *Self, env: *Env, ctx: problem.Context, probe: ?*Probe) std.mem.Allocator.Error!bool {
-    for (self.widened_kept_tail_rows.items) |kept| {
-        const nominal = self.resolvedNominalOrNull(kept.copy) orelse continue;
-        if (self.resolvedNominalOrNull(kept.source) != null) continue;
-        const arg_count = self.types.sliceNominalArgs(nominal).len;
-        const region = self.getRegionAt(kept.source);
-        const args = try self.gpa.alloc(Var, arg_count);
-        defer self.gpa.free(args);
-        for (args) |*arg| arg.* = try self.fresh(env, region);
-        var lifted = nominal;
-        lifted.args = try self.types.appendVars(args);
-        const target = try self.freshFromContent(.{ .structure = .{ .nominal_type = lifted } }, env, region);
-        const opts = unifyOptionsForContext(ctx, .write_no_report);
-        if (probe) |open| {
-            if (!(try self.probeRelate(open, kept.source, target, opts)).isAccepted()) return false;
-            try self.probeKeep(open, target);
-        } else if (!(try self.runUnify(kept.source, target, env, &opts)).isAccepted()) return false;
+/// Inside a probe (`probe`), each lift is a relation the probe keeps (when
+/// `probe.env != null`).
+fn liftKeptTailSources(self: *Self, env: ?*Env, ctx: problem.Context, probe: ?*Probe, start: usize) std.mem.Allocator.Error!bool {
+    while (true) {
+        var progressed = false;
+        for (self.widened_kept_tail_rows.items[start..]) |kept| {
+            if (kept.done) continue;
+            const nominal = self.resolvedNominalOrNull(kept.copy) orelse continue;
+            const resolved_source = self.types.resolveVar(kept.source);
+            if (resolved_source.desc.content == .err) continue;
+            if (self.resolvedNominalOrNull(kept.source) != null) continue;
+            const source_rank = resolved_source.desc.rank;
+            const arg_count = self.types.sliceNominalArgs(nominal).len;
+            const region = self.getRegionAt(kept.source);
+            const args = try self.gpa.alloc(Var, arg_count);
+            defer self.gpa.free(args);
+            const target = target: {
+                if (probe) |open| {
+                    if (open.env == null) {
+                        for (args) |*arg| {
+                            arg.* = try self.types.fresh();
+                            try self.setVarRegion(arg.*, region);
+                        }
+                        var lifted = nominal;
+                        lifted.args = try self.types.appendVars(args);
+                        const v = try self.types.freshFromContent(.{ .structure = .{ .nominal_type = lifted } });
+                        try self.setVarRegion(v, region);
+                        break :target v;
+                    }
+                }
+                if (source_rank == .generalized) return false;
+                const active_env = if (probe) |open| open.env.? else env.?;
+                const target_rank = if (@backingInt(source_rank) < @backingInt(active_env.rank())) source_rank else active_env.rank();
+                for (args) |*arg| arg.* = try self.freshFromContentAtRank(.{ .flex = Flex.init() }, active_env, region, target_rank);
+                var lifted = nominal;
+                lifted.args = try self.types.appendVars(args);
+                break :target try self.freshFromContentAtRank(.{ .structure = .{ .nominal_type = lifted } }, active_env, region, target_rank);
+            };
+            const opts = unifyOptionsForContext(ctx, .write_no_report);
+            if (probe) |open| {
+                if (!(try self.probeRelate(open, kept.source, target, opts)).isAccepted()) return false;
+                if (open.env != null) try self.probeKeep(open, target);
+            } else if (!(try self.runUnify(kept.source, target, env.?, &opts)).isAccepted()) return false;
+            if (self.resolvedNominalOrNull(kept.source) != null) progressed = true;
+        }
+        if (!progressed) return true;
     }
-    return true;
+}
+
+const WidenedLiftScope = enum {
+    /// Check inside an `if`/`match` result accumulator after branches unify; do not retire entries yet.
+    branch_settle,
+    /// Lift entries owned by `env.rank()` (or enclosing? No, skip `source_rank < env.rank()`) before defaulting/dispatch, keeping unlifted copies open.
+    boundary_open,
+    /// Judge and retire entries owned by `env.rank()` at its generalization boundary; leave `source_rank < env.rank()` pending.
+    boundary,
+    /// Settle all remaining entries at module finalization.
+    finalize,
+};
+
+/// Settle any recorded widened source whose copy later lifted into a nominal
+/// (for instance when a branch accumulator unified with an expected result or
+/// enclosing binding).
+fn liftPendingWidenedSources(self: *Self, env: *Env, start: usize, scope: WidenedLiftScope) std.mem.Allocator.Error!void {
+    const defer_enclosing = scope == .boundary_open or scope == .boundary;
+    const mark_lifted = scope != .branch_settle;
+    while (true) {
+        var progressed = false;
+        for (self.widened_kept_tail_rows.items[start..]) |*kept| {
+            if (kept.done) continue;
+            const resolved_source = self.types.resolveVar(kept.source);
+            if (resolved_source.desc.content == .err) {
+                if (mark_lifted) kept.done = true;
+                continue;
+            }
+            const source_rank = resolved_source.desc.rank;
+            if (source_rank == .generalized) {
+                if (mark_lifted) kept.done = true;
+                continue;
+            }
+            if (defer_enclosing and @backingInt(source_rank) < @backingInt(env.rank())) continue;
+            if (self.resolvedNominalOrNull(kept.source) != null) {
+                if (mark_lifted) kept.done = true;
+                continue;
+            }
+            const nominal = self.resolvedNominalOrNull(kept.copy) orelse continue;
+            const target_rank = if (@backingInt(source_rank) < @backingInt(env.rank())) source_rank else env.rank();
+            const arg_count = self.types.sliceNominalArgs(nominal).len;
+            const region = self.getRegionAt(kept.source);
+            const args = try self.gpa.alloc(Var, arg_count);
+            defer self.gpa.free(args);
+            for (args) |*arg| arg.* = try self.freshFromContentAtRank(.{ .flex = Flex.init() }, env, region, target_rank);
+            var lifted = nominal;
+            lifted.args = try self.types.appendVars(args);
+            const target = try self.freshFromContentAtRank(.{ .structure = .{ .nominal_type = lifted } }, env, region, target_rank);
+            var probe = self.beginProbe(.widened_result, env);
+            const result = try self.probeRelate(&probe, target, kept.source, unifyOptionsForContext(.none, .write_no_report));
+            if (result.isAccepted()) {
+                try self.probeKeep(&probe, kept.source);
+                try self.probeYes(&probe);
+                if (self.resolvedNominalOrNull(kept.source) != null) progressed = true;
+                if (mark_lifted) kept.done = true;
+                continue;
+            }
+            try self.probeNo(&probe);
+            const mismatch_ctx = self.mismatchContext(.none, kept.source);
+            _ = try self.appendTypeMismatch(target, kept.source, mismatch_ctx);
+            try self.types.poisonOnMismatch(target, kept.source);
+            if (mark_lifted) kept.done = true;
+        }
+        if (!progressed) break;
+    }
+    switch (scope) {
+        .branch_settle, .boundary_open => {},
+        .boundary => {
+            for (self.widened_kept_tail_rows.items[start..]) |*kept| {
+                if (kept.done) continue;
+                const resolved_source = self.types.resolveVar(kept.source);
+                if (resolved_source.desc.content == .err or
+                    resolved_source.desc.rank == .generalized or
+                    @backingInt(resolved_source.desc.rank) >= @backingInt(env.rank()))
+                {
+                    kept.done = true;
+                }
+            }
+        },
+        .finalize => {
+            for (self.widened_kept_tail_rows.items[start..]) |*kept| kept.done = true;
+        },
+    }
+    if (mark_lifted) {
+        while (self.first_pending_widened_lift < self.widened_kept_tail_rows.items.len and
+            self.widened_kept_tail_rows.items[self.first_pending_widened_lift].done)
+        {
+            self.first_pending_widened_lift += 1;
+        }
+    }
+}
+
+/// Whether `row` is a tag union whose own shape allows lifting into a nominal
+/// type (mirrors `unify.unifyTagUnionWithNominal` and `unify.tagRowLiftable`).
+fn tagRowCanLift(self: *const Self, row: Var) bool {
+    var current = row;
+    var at_tag_head = true;
+    var remaining = self.types.len();
+    while (remaining > 0) : (remaining -= 1) {
+        const resolved = self.types.resolveVar(current);
+        switch (resolved.desc.content) {
+            .alias => |alias| current = self.types.getAliasBackingVar(alias),
+            .structure => |flat| switch (flat) {
+                .tag_union => |tag_union| {
+                    if (at_tag_head) {
+                        at_tag_head = false;
+                        if (resolved.desc.flags.nominal_backing_structure) return false;
+                    }
+                    if (resolved.desc.flags.annotation_tag_union) return false;
+                    current = tag_union.ext;
+                },
+                .empty_tag_union => return resolved.desc.flags.uncommitted_tag_tail or resolved.desc.flags.nominal_backing_structure,
+                .record, .empty_record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return false,
+            },
+            .flex => return !resolved.desc.flags.bounded_row_ext,
+            .rigid, .field_presence, .err => return false,
+        }
+    }
+    base.invariant("checker invariant violated: a tag row's extension chain is cyclic", .{});
 }
 
 /// The nominal type `var_` resolves to through aliases, or null.
@@ -28037,6 +28212,9 @@ fn recordResultWidening(self: *Self, widening: ResultWidening, expected: Var, ct
 fn discardResultWidening(self: *Self, widening: ResultWidening) void {
     std.debug.assert(self.widened_use_rows.items.len == widening.rows_end);
     self.widened_use_rows.shrinkRetainingCapacity(widening.rows_start);
+    std.debug.assert(self.widened_kept_tail_rows.items.len == widening.lifts_end);
+    self.widened_kept_tail_rows.shrinkRetainingCapacity(widening.lifts_start);
+    self.first_pending_widened_lift = @min(self.first_pending_widened_lift, widening.lifts_start);
     std.debug.assert(self.deferred_result_relations.items.len == widening.deferred_end);
     self.deferred_result_relations.shrinkRetainingCapacity(widening.deferred_start);
 }
@@ -39335,6 +39513,7 @@ const IfCheck = struct {
     remaining_index: usize = 0,
     phase: IfCheckPhase = .schedule_first_cond,
     started: bool = false,
+    branch_lifts_start: u32 = 0,
     saved_call_position: ?CallPositionFlags = null,
 };
 
@@ -39363,6 +39542,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
     if (!state.started) {
         state.started = true;
         std.debug.assert(branches.len > 0);
+        state.branch_lifts_start = @intCast(self.widened_kept_tail_rows.items.len);
         state.branch_acc = if (expected.branch_result) |expected_ret|
             try self.instantiateVarOrphanFlexed(expected_ret, env, .use_last_var)
         else
@@ -39434,7 +39614,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                         .parent_if_expr = if_expr_idx,
                         .last_if_branch = first_branch_idx,
                     } };
-                    _ = try self.checkBranchBodyAgainstExpected(first_branch.body, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target);
+                    _ = try self.checkBranchBodyAgainstExpected(first_branch.body, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start);
                 }
                 state.branch_var = if (try self.operandIsErroneousValue(first_branch.body))
                     try self.fresh(env, frame.expr_region)
@@ -39473,7 +39653,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                         .parent_if_expr = if_expr_idx,
                         .last_if_branch = state.last_if_branch,
                     } };
-                    _ = try self.checkBranchBodyAgainstExpected(branch.body, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target);
+                    _ = try self.checkBranchBodyAgainstExpected(branch.body, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start);
                 } else if (!try self.operandIsErroneousValue(branch.body)) {
                     const body_var: Var = ModuleEnv.varFrom(branch.body);
                     const previous_relation = try self.enterRelation(.of(.branch, if_expr_idx, @intCast(state.branch_index)));
@@ -39569,10 +39749,12 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                         branch_ctx,
                         env,
                         expected.branch_target,
+                        state.branch_lifts_start,
                     );
                     const if_expr_var: Var = ModuleEnv.varFrom(if_expr_idx);
                     _ = try self.unify(if_expr_var, state.branch_acc.?, env);
                     _ = try self.unify(if_expr_var, expected_ret, env);
+                    try self.liftPendingWidenedSources(env, state.branch_lifts_start, .branch_settle);
                 } else {
                     if (!try self.operandIsErroneousValue(if_.final_else)) {
                         const final_else_var: Var = ModuleEnv.varFrom(if_.final_else);
@@ -39627,6 +39809,7 @@ const MatchCheck = struct {
     branch_value_rejected: bool = false,
     /// `match_tag_patterns`' length when the match began.
     match_tag_patterns_start: usize = 0,
+    branch_lifts_start: u32 = 0,
 };
 
 fn abortMatchCheck(self: *Self, state: *MatchCheck) void {
@@ -39662,6 +39845,7 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
             // probes and error reports compare against (design.md "Field
             // Kinds (All-Dynamic Optional Fields)").
             state.match_tag_patterns_start = self.match_tag_patterns.items.len;
+            state.branch_lifts_start = @intCast(self.widened_kept_tail_rows.items.len);
             state.branch_acc = if (expected_branch_ret) |expected_ret|
                 try self.instantiateVarOrphanFlexed(expected_ret, env, .use_last_var)
             else
@@ -39788,7 +39972,7 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
                             .num_branches = @intCast(match.branches.span.len),
                             .match_expr = expr_idx,
                         } };
-                    if (try self.checkBranchBodyAgainstExpected(branch.value, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target) == .rejected) state.branch_value_rejected = true;
+                    if (try self.checkBranchBodyAgainstExpected(branch.value, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start) == .rejected) state.branch_value_rejected = true;
                 }
             } else {
                 // Check branch body against expected return type BEFORE
@@ -39802,7 +39986,7 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
                         .num_branches = @intCast(match.branches.span.len),
                         .match_expr = expr_idx,
                     } };
-                    if (try self.checkBranchBodyAgainstExpected(branch.value, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target) == .rejected) state.branch_value_rejected = true;
+                    if (try self.checkBranchBodyAgainstExpected(branch.value, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start) == .rejected) state.branch_value_rejected = true;
                 } else if (!try self.operandIsErroneousValue(branch.value)) {
                     const previous_relation = try self.enterRelation(.of(.branch, expr_idx, @intCast(branch_cur_index)));
                     const branch_result = try self.unifyInContext(state.val_var, ModuleEnv.varFrom(branch.value), env, .{ .match_branch = .{
@@ -39860,6 +40044,7 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
         // name, which then fail to unify.
         _ = try self.unify(ModuleEnv.varFrom(expr_idx), state.branch_acc.?, env);
         _ = try self.unify(ModuleEnv.varFrom(expr_idx), expected_ret, env);
+        try self.liftPendingWidenedSources(env, state.branch_lifts_start, .branch_settle);
     } else {
         _ = try self.unify(ModuleEnv.varFrom(expr_idx), state.val_var, env);
         if (frame.annotation == null) {
@@ -48137,7 +48322,9 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
 
     // Every definition has reached its boundary, so the methods called on the
     // plain records and tag unions still waiting are decided now, against
-    // their defaulted types.
+    // their defaulted types. Lift any widened source whose copy lifted during
+    // defaulting/tuple access before plain-row dispatch decisions run.
+    try self.liftPendingWidenedSources(env, self.first_pending_widened_lift, .boundary_open);
     self.deciding_plain_rank = .outermost;
     if (self.plain_decisions_waiting) {
         self.plain_decisions_waiting = false;
@@ -48168,6 +48355,7 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
     }
     try self.validateResolvedOpenNumeralLiterals(env);
     try self.finalizeGeneratedCodecConstraintsToQuiescence(env, if (scope == .module) .all else .none);
+    try self.liftPendingWidenedSources(env, self.first_pending_widened_lift, .finalize);
     try self.settleUnwidenedResults();
     try self.resolvePendingTupleAccesses(env, true);
     try self.checkAllConstraints(env);
@@ -52577,7 +52765,7 @@ fn relateWidenedResultValue(
         const result = try self.probeRelate(&probe, expected, related, unifyOptionsForContext(ctx, .write_no_report));
         const accepted = result.isAccepted() and accepted: {
             try self.probeKeep(&probe, related);
-            break :accepted (widening == null or try self.liftKeptTailSources(env, ctx, &probe)) and !try scope.escapes(self);
+            break :accepted (widening == null or try self.liftKeptTailSources(env, ctx, &probe, widening.?.lifts_start)) and !try scope.escapes(self);
         };
         if (accepted) {
             try self.probeYes(&probe);
@@ -52599,7 +52787,7 @@ fn relateWidenedResultValue(
         self.discardResultWidening(widening.?);
         return null;
     }
-    if (try self.liftKeptTailSources(env, ctx, null)) {
+    if (try self.liftKeptTailSources(env, ctx, null, widening.?.lifts_start)) {
         try self.recordResultWidening(widening.?, expected, ctx);
         return result;
     }
@@ -52726,6 +52914,7 @@ fn dischargeDeferredResultRelations(self: *Self, env: *Env) std.mem.Allocator.Er
         try self.dischargeDeferredResultRelation(pending, env);
     }
     self.deferred_result_relations.shrinkRetainingCapacity(retained);
+    try self.liftPendingWidenedSources(env, self.first_pending_widened_lift, .boundary_open);
 }
 
 /// Relate one deferred relation's variable to the result position it must
@@ -52760,6 +52949,7 @@ fn dischargeDeferredResultRelation(self: *Self, pending: DeferredResultRelation,
     // The relation runs in a probe so that a rejection reports the
     // variable's type as the enclosing scope determined it.
     const rows_start = self.widened_use_rows.items.len;
+    const lifts_start = self.widened_kept_tail_rows.items.len;
     const deferred_len = self.deferred_result_relations.items.len;
     var probe = self.beginProbe(.deferred_result, env);
     std.debug.assert(!self.result_relation_defers);
@@ -52769,7 +52959,7 @@ fn dischargeDeferredResultRelation(self: *Self, pending: DeferredResultRelation,
     const related = copy orelse pending.escaped;
     var accepted = (try self.probeRelate(&probe, target, related, unifyOptionsForContext(pending.ctx, .write_no_report))).isAccepted();
     if (accepted) try self.probeKeep(&probe, related);
-    if (accepted and copy != null) accepted = try self.liftKeptTailSources(env, pending.ctx, &probe);
+    if (accepted and copy != null) accepted = try self.liftKeptTailSources(env, pending.ctx, &probe, lifts_start);
     if (accepted) accepted = !(try self.varReachesAny(pending.escaped, self.scratch_vars.sliceFromStart(rigids_start)));
     if (accepted) {
         try self.probeYes(&probe);
@@ -52777,6 +52967,8 @@ fn dischargeDeferredResultRelation(self: *Self, pending: DeferredResultRelation,
     }
     try self.probeNo(&probe);
     self.widened_use_rows.shrinkRetainingCapacity(rows_start);
+    self.widened_kept_tail_rows.shrinkRetainingCapacity(lifts_start);
+    self.first_pending_widened_lift = @min(self.first_pending_widened_lift, lifts_start);
     self.deferred_result_relations.shrinkRetainingCapacity(deferred_len);
 
     // The report shows the whole result the value flowed into, with the
@@ -69635,10 +69827,12 @@ test "a probe relates random small type pairs as a direct relation does, and a d
 /// live solver state is disturbed. A relation stopped by an already-reported
 /// `.err` inside either type is accepted: that error owns the diagnostic, so
 /// the branch adds none.
-fn probeBranchCompatible(self: *Self, body_var: Var, target: Var, scope: *const ResultScope) std.mem.Allocator.Error!bool {
+fn probeBranchCompatible(self: *Self, body_var: Var, target: Var, scope: *const ResultScope, lifts_start: ?usize) std.mem.Allocator.Error!bool {
     var probe = self.beginProbe(.branch_compatible, null);
     defer self.probeDiscard(&probe);
-    return (try self.probeRelate(&probe, body_var, target, .{})).isAccepted() and !try scope.escapes(self);
+    return (try self.probeRelate(&probe, body_var, target, .{})).isAccepted() and
+        (lifts_start == null or try self.liftKeptTailSources(null, .none, &probe, lifts_start.?)) and
+        !try scope.escapes(self);
 }
 
 /// Record a branch-vs-`mismatch_against` diagnostic (actual = the expression
@@ -69705,6 +69899,7 @@ fn checkBranchBodyAgainstExpected(
     ctx: problem.Context,
     env: *Env,
     target: ResultTarget,
+    branch_lifts_start: usize,
 ) std.mem.Allocator.Error!BranchBodyRelation {
     const body_var = ModuleEnv.varFrom(body_expr_idx);
 
@@ -69738,7 +69933,7 @@ fn checkBranchBodyAgainstExpected(
     // Probe (1): does the body match the annotated return type? That relation
     // reads only this branch's value.
     try self.collectScopeRigids(&scope, expected_ret, env);
-    const compatible = try self.probeBranchCompatible(related_var, expected_ret, &scope);
+    const compatible = try self.probeBranchCompatible(related_var, expected_ret, &scope, if (widening) |w| w.lifts_start else null);
     if (!compatible) {
         if (widening) |w| self.discardResultWidening(w);
         const previous_relation = try self.enterRelation(.of(.value, body_expr_idx, 0));
@@ -69760,7 +69955,7 @@ fn checkBranchBodyAgainstExpected(
         const result = try self.probeRelate(&probe, related_var, acc, unifyOptionsForContext(ctx, .write_no_report));
         const accepted = result.isAccepted() and accepted: {
             try self.probeKeep(&probe, acc);
-            break :accepted widening == null or try self.liftKeptTailSources(env, ctx, &probe);
+            break :accepted try self.liftKeptTailSources(env, ctx, &probe, branch_lifts_start);
         };
         if (accepted) {
             try self.probeYes(&probe);
@@ -70627,4 +70822,51 @@ test "an unconstrained to_inspect taking any value is an inspect override" {
     defer test_env.deinit();
     try test_env.assertNoErrors();
     try std.testing.expectEqual(@as(usize, 1), test_env.module_env.inspect_override_instances.len());
+}
+
+test "liftKeptTailSources and liftPendingWidenedSources terminate on err and suppressed_by_error" {
+    const TestEnv = @import("test/TestEnv.zig");
+    var test_env = try TestEnv.initOpen("LiftErr",
+        \\Choice := [One(U64), Two(Str)]
+        \\c : Choice
+        \\c = One(1)
+    );
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+
+    const checker = &test_env.checker;
+    var env = try Env.init(checker.gpa, .outermost);
+    defer env.deinit(checker.gpa);
+
+    const c_var = ModuleEnv.varFrom(try test_env.defExpr("c"));
+    const c_nominal = checker.resolvedNominalOrNull(c_var).?;
+    const region = Region.zero();
+
+    // Case 1: `source` is directly `.err` while `copy` lifted to `Choice`.
+    const err_source = try checker.freshFromContent(.err, &env, region);
+    const err_copy = try checker.freshFromContent(.{ .structure = .{ .nominal_type = c_nominal } }, &env, region);
+    const start_1 = checker.widened_kept_tail_rows.items.len;
+    try checker.widened_kept_tail_rows.append(checker.gpa, .{ .source = err_source, .copy = err_copy });
+    try std.testing.expect(try checker.liftKeptTailSources(&env, .none, null, start_1));
+    try checker.liftPendingWidenedSources(&env, start_1, .branch_settle);
+
+    // Case 2: `source` is `[One(.err), ..flex]`, so `unifyTagUnionWithNominal`
+    // passes `tagRowLiftable`, absorbs `Two` into `flex`, and then hits `.err`
+    // on `One`'s payload, returning `.suppressed_by_error` while leaving `source`
+    // non-nominal.
+    const one_name = try test_env.module_env.insertIdent(Ident.for_text("One"));
+    const tag_err_payload = try checker.freshFromContent(.err, &env, region);
+    const open_tail = try checker.fresh(&env, region);
+    const suppressed_source = try checker.freshFromContent(
+        try checker.types.mkTagUnion(&.{.{ .name = one_name, .args = try checker.types.appendVars(&.{tag_err_payload}) }}, open_tail),
+        &env,
+        region,
+    );
+    const suppressed_copy = try checker.freshFromContent(.{ .structure = .{ .nominal_type = c_nominal } }, &env, region);
+    const start_2 = checker.widened_kept_tail_rows.items.len;
+    try checker.widened_kept_tail_rows.append(checker.gpa, .{ .source = suppressed_source, .copy = suppressed_copy });
+    try std.testing.expect(try checker.liftKeptTailSources(&env, .none, null, start_2));
+    try checker.liftPendingWidenedSources(&env, start_2, .branch_settle);
+    try std.testing.expect(checker.resolvedNominalOrNull(suppressed_source) == null);
+    try checker.liftPendingWidenedSources(&env, start_1, .finalize);
 }
