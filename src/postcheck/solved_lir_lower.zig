@@ -13941,6 +13941,15 @@ const Lowerer = struct {
                     .tag_union, .callable, .callable_to_erased => unreachable, // fields boundaries are built only for record, tuple, and capture_record kinds
                 };
                 if (task.kind == .tuple and target_len != self.types.span(task.source_span).len) Common.invariant("tuple boundary saw different arities");
+                // A record or tuple whose fields are all zero-sized has a
+                // zero-sized layout, and so does any source converting into
+                // it: there is no field to convert.
+                if (self.isZstLocal(task.target)) {
+                    if (!self.isZstLocal(task.source)) {
+                        Common.invariant("fields boundary tried to store non-zero-sized source into zero-sized target");
+                    }
+                    return .{ .ret = try self.assignZst(where, task.target, task.next) };
+                }
                 frame.locals = try self.allocator.alloc(LIR.LocalId, target_len);
                 for (frame.locals, 0..) |*local, i| local.* = try self.addLocalForLayout(self.localFieldLayout(task.target, @intCast(i)));
                 frame.current = try self.result.store.addCFStmt(.{ .assign_struct = .{
