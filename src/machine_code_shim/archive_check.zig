@@ -130,6 +130,8 @@ const darwin_imports = [_][]const u8{
     "sys_icache_invalidate",
     // The support image's system library calls are resolved by name.
     "dlsym",
+    // LLVM lowers a fill with a repeating 16-byte pattern to this.
+    "memset_pattern16",
     // libunwind's registration of a run image's call frame information.
                    "__register_frame",       "__deregister_frame",
 };
