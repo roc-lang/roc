@@ -136,6 +136,11 @@ pub const FnIdentity = struct {
     /// has no function template (`Mono.Def.root_identity`). Null when
     /// `source` is present.
     root_identity: ?names.TypeDigest = null,
+    /// Where the function is defined (`Mono.Def.decl_loc`): the lambda it
+    /// was written as, or the expression it evaluates. A procedure lowered
+    /// from this function is located here; `none` for a function with no
+    /// source definition.
+    decl_loc: base.SourceLoc = .none,
 };
 
 /// What a lifted function body contains, recorded by whoever emitted its
@@ -1605,6 +1610,24 @@ pub const Program = struct {
     /// explicit function references of the bodies, so a pass that changes
     /// which functions a body references must run before this is taken.
     pub fn bindingGroups(self: *const Program, allocator: std.mem.Allocator) std.mem.Allocator.Error!BindingGroups {
+        return try self.bindingGroupsWith(allocator, null);
+    }
+
+    /// Which Monotypes of this program contain a function type and which a
+    /// tag row, one bit per type, at any depth.
+    pub const TypeClasses = struct {
+        contains_callable: *const std.DynamicBitSetUnmanaged,
+        contains_tag_row: *const std.DynamicBitSetUnmanaged,
+    };
+
+    /// `bindingGroups`, also classifying every function as first-order or
+    /// not (`BindingGroups.first_order`, `BindingGroups.row_free`) in the
+    /// same walk over the bodies.
+    pub fn bindingGroupsClassified(self: *const Program, allocator: std.mem.Allocator, classes: TypeClasses) std.mem.Allocator.Error!BindingGroups {
+        return try self.bindingGroupsWith(allocator, classes);
+    }
+
+    fn bindingGroupsWith(self: *const Program, allocator: std.mem.Allocator, classes: ?TypeClasses) std.mem.Allocator.Error!BindingGroups {
         const fn_count = self.fnCount();
         if (fn_count == 0) return .empty;
         if (std.math.cast(u32, fn_count) == null) return error.OutOfMemory;
@@ -1621,6 +1644,32 @@ pub const Program = struct {
         @memset(expr_fns, .none);
         var sharing = try std.DynamicBitSetUnmanaged.initEmpty(allocator, fn_count);
         defer sharing.deinit(allocator);
+        // Every function starts first-order and row-free; the walk clears
+        // the bits a type or a reference rules out.
+        var first_order: std.DynamicBitSetUnmanaged = .{};
+        errdefer first_order.deinit(allocator);
+        var row_free: std.DynamicBitSetUnmanaged = .{};
+        errdefer row_free.deinit(allocator);
+        var row_types = std.ArrayList(Type.TypeId).empty;
+        defer row_types.deinit(allocator);
+        var row_type_starts: []u32 = &.{};
+        errdefer allocator.free(row_type_starts);
+        // The function, plus one, whose span last recorded each type.
+        var row_type_owner: []u32 = &.{};
+        defer allocator.free(row_type_owner);
+        if (classes) |known| {
+            first_order = try std.DynamicBitSetUnmanaged.initFull(allocator, fn_count);
+            row_free = try std.DynamicBitSetUnmanaged.initFull(allocator, fn_count);
+            row_type_starts = try allocator.alloc(u32, fn_count + 1);
+            row_type_owner = try allocator.alloc(u32, known.contains_tag_row.bit_length);
+            @memset(row_type_owner, 0);
+        }
+        var classifier: FnClassifier = .{
+            .first_order = &first_order,
+            .row_free = &row_free,
+            .row_types = &row_types,
+            .row_type_owner = row_type_owner,
+        };
         // One work stack serves every body. Which functions a body names does
         // not depend on the order its positions are visited in.
         var pending = std.ArrayList(ExprChild).empty;
@@ -1628,9 +1677,20 @@ pub const Program = struct {
         for (0..fn_count) |raw| {
             edge_starts[raw] = std.math.cast(u32, edges.items.len) orelse return error.OutOfMemory;
             const fn_id: FnId = @fromBackingInt(@intCast(raw));
-            switch (self.getFn(fn_id).body) {
+            const fn_ = self.getFn(fn_id);
+            switch (fn_.body) {
                 .roc => |body_expr| try pending.append(allocator, .{ .expr = body_expr }),
-                .hosted => {},
+                .hosted => if (classes != null) first_order.unset(raw),
+            }
+            if (classes) |known| {
+                row_type_starts[raw] = std.math.cast(u32, row_types.items.len) orelse return error.OutOfMemory;
+                classifier.classes = known;
+                classifier.raw = raw;
+                try classifier.classify(allocator, fn_.ret);
+                for ([_]Span(TypedLocal){ fn_.args, fn_.captures }) |locals| {
+                    const values = self.typedLocalSpan(locals);
+                    for (0..values.len) |index| try classifier.classify(allocator, GuardedList.at(values, index).ty);
+                }
             }
             while (pending.pop()) |child| switch (child) {
                 .stmt => |stmt_id| try appendStmtChildren(allocator, self, stmt_id, &pending),
@@ -1644,8 +1704,14 @@ pub const Program = struct {
                     } else {
                         first.* = .some(@intCast(raw));
                     }
-                    const data = self.getExpr(expr_id).data;
-                    if (data == .fn_ref) try edges.append(allocator, @backingInt(data.fn_ref.fn_id));
+                    const expr = self.getExpr(expr_id);
+                    const data = expr.data;
+                    if (classes != null) try classifier.classify(allocator, expr.ty);
+                    if (data == .fn_ref) {
+                        try edges.append(allocator, @backingInt(data.fn_ref.fn_id));
+                        // A function value's lambda set names the function.
+                        if (classes != null) first_order.unset(@backingInt(data.fn_ref.fn_id));
+                    }
                     if (data == .call_proc) switch (data.call_proc.callee) {
                         .lifted => |callee| try edges.append(allocator, @backingInt(callee)),
                         .func => Common.invariant("unlifted call target reached Monotype Lifted binding groups"),
@@ -1653,8 +1719,12 @@ pub const Program = struct {
                     try appendChildren(allocator, self, expr_id, &pending);
                 },
             };
+            // Only a function whose own types hold no function type keeps
+            // its row types; a later `fn_ref` may still clear its bit.
+            if (classes != null and !first_order.isSet(raw)) row_types.shrinkRetainingCapacity(row_type_starts[raw]);
         }
         edge_starts[fn_count] = std.math.cast(u32, edges.items.len) orelse return error.OutOfMemory;
+        if (classes != null) row_type_starts[fn_count] = std.math.cast(u32, row_types.items.len) orelse return error.OutOfMemory;
 
         const fns = try allocator.alloc(FnId, fn_count);
         errdefer allocator.free(fns);
@@ -1732,12 +1802,95 @@ pub const Program = struct {
         const group_starts = try starts.toOwnedSlice(allocator);
         errdefer allocator.free(group_starts);
         const shares_exprs = try allocator.alloc(bool, group_starts.len - 1);
+        errdefer allocator.free(shares_exprs);
         for (shares_exprs, 0..) |*shares, group_index| {
             shares.* = for (fns[group_starts[group_index]..group_starts[group_index + 1]]) |fn_id| {
                 if (sharing.isSet(@backingInt(fn_id))) break true;
             } else false;
         }
-        return .{ .fns = fns, .starts = group_starts, .shares_exprs = shares_exprs };
+        if (classes) |known| if (@import("builtin").mode == .debug) {
+            var first_order_fns = first_order.iterator(.{});
+            while (first_order_fns.next()) |raw| {
+                var checker: FirstOrderLocals = .{ .program = self, .contains_callable = known.contains_callable };
+                try self.visitFnLocals(allocator, @fromBackingInt(@intCast(raw)), &checker);
+            }
+        };
+        const owned_row_types = try row_types.toOwnedSlice(allocator);
+        return .{
+            .fns = fns,
+            .starts = group_starts,
+            .shares_exprs = shares_exprs,
+            .first_order = first_order,
+            .row_free = row_free,
+            .row_types = owned_row_types,
+            .row_type_starts = row_type_starts,
+        };
+    }
+
+    /// Debug builds: every local a first-order function names holds no
+    /// function type. A local may hold a tag row even in a row-free
+    /// function: a local that any expression or pattern relates has a type
+    /// the walk recorded, and one nothing relates (an uninitialized `var`
+    /// whose only reassignment is erroneous) keeps the type it is given
+    /// before any body is solved, whether or not its body is solved.
+    const FirstOrderLocals = struct {
+        program: *const Program,
+        contains_callable: *const std.DynamicBitSetUnmanaged,
+
+        pub fn bindLocal(self: *FirstOrderLocals, local: LocalId) std.mem.Allocator.Error!void {
+            const ty = @backingInt(self.program.getLocal(local).ty);
+            if (self.contains_callable.isSet(ty)) Common.invariant("a first-order function names a local holding a function");
+        }
+    };
+
+    /// Classifies the types of one function at a time for
+    /// `bindingGroupsClassified`.
+    const FnClassifier = struct {
+        classes: TypeClasses = undefined,
+        raw: usize = 0,
+        first_order: *std.DynamicBitSetUnmanaged,
+        row_free: *std.DynamicBitSetUnmanaged,
+        row_types: *std.ArrayList(Type.TypeId),
+        row_type_owner: []u32,
+
+        /// Clear the function's first-order bit when `ty` contains a
+        /// function type, and its row-free bit when `ty` contains a tag
+        /// row, recording each distinct such type once.
+        fn classify(self: *FnClassifier, allocator: std.mem.Allocator, ty: Type.TypeId) std.mem.Allocator.Error!void {
+            const index = @backingInt(ty);
+            if (self.classes.contains_callable.isSet(index)) self.first_order.unset(self.raw);
+            if (!self.classes.contains_tag_row.isSet(index)) return;
+            self.row_free.unset(self.raw);
+            const owner: u32 = @intCast(self.raw + 1);
+            if (self.row_type_owner[index] == owner) return;
+            self.row_type_owner[index] = owner;
+            try self.row_types.append(allocator, ty);
+        }
+    };
+
+    /// Call `visitor.bindLocal` with every local function `fn_id` names: its
+    /// arguments, its capture slots, and every local its body binds or
+    /// reads.
+    pub fn visitFnLocals(self: *const Program, allocator: std.mem.Allocator, fn_id: FnId, visitor: anytype) std.mem.Allocator.Error!void {
+        const fn_ = self.getFn(fn_id);
+        try visitSignatureLocals(self, fn_, visitor);
+        const body_expr = switch (fn_.body) {
+            .roc => |body_expr| body_expr,
+            .hosted => return,
+        };
+        var pending = std.ArrayList(ExprChild).empty;
+        defer pending.deinit(allocator);
+        try pending.append(allocator, .{ .expr = body_expr });
+        while (pending.pop()) |child| switch (child) {
+            .stmt => |stmt_id| {
+                try visitStmtLocals(allocator, self, stmt_id, visitor);
+                try appendStmtChildren(allocator, self, stmt_id, &pending);
+            },
+            .expr => |expr_id| {
+                try visitExprLocals(allocator, self, expr_id, visitor);
+                try appendChildren(allocator, self, expr_id, &pending);
+            },
+        };
     }
 
     /// A local that functions of two binding groups both name—as an
@@ -2687,6 +2840,23 @@ pub const BindingGroups = struct {
     /// body outside the group (SpecConstr reuses unchanged expressions of a
     /// body it copies). Such an expression has one type for both bodies.
     shares_exprs: []bool = &.{},
+    /// Per function, when the groups were taken with `TypeClasses`
+    /// (`bindingGroupsClassified`), and empty otherwise: whether the
+    /// function is first-order. A first-order function has a Roc body, no
+    /// `fn_ref` anywhere in the program names it, and no function type
+    /// occurs in its arguments, capture slots or result, or in the type of
+    /// any expression of its body. Lambda Solved leaves such a function's
+    /// body unsolved (design.md "First-Order Functions").
+    first_order: std.DynamicBitSetUnmanaged = .{},
+    /// Per function, alongside `first_order`: whether no tag row occurs in
+    /// any of those types either.
+    row_free: std.DynamicBitSetUnmanaged = .{},
+    /// Per function with a Roc body whose own types hold no function type:
+    /// each distinct one of those types that holds a tag row, once.
+    /// Function `f`'s are `row_types[row_type_starts[f]..row_type_starts[f + 1]]`;
+    /// every other function's span is empty.
+    row_types: []Type.TypeId = &.{},
+    row_type_starts: []u32 = &.{},
 
     pub const empty: BindingGroups = .{};
 
@@ -2694,7 +2864,17 @@ pub const BindingGroups = struct {
         allocator.free(self.fns);
         allocator.free(self.starts);
         allocator.free(self.shares_exprs);
+        self.first_order.deinit(allocator);
+        self.row_free.deinit(allocator);
+        allocator.free(self.row_types);
+        allocator.free(self.row_type_starts);
         self.* = .empty;
+    }
+
+    /// The distinct tag-row-bearing types of function `fn_id` (`row_types`).
+    pub fn rowTypes(self: BindingGroups, fn_id: FnId) []const Type.TypeId {
+        const raw = @backingInt(fn_id);
+        return self.row_types[self.row_type_starts[raw]..self.row_type_starts[raw + 1]];
     }
 
     pub fn count(self: BindingGroups) usize {
