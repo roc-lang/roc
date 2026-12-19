@@ -26701,8 +26701,9 @@ each function value reached has an erased callable slot.
 
 The boundaries a binding group's own types carry are applied when the group
 finishes, before any later group is solved: the signatures of its hosted
-functions, and every `Box` among the types created since the previous group
-finished. Platform and hosted roots, layout
+functions, and every `Box` written or materialized since the previous group
+finished (including a `Box` materialized in place into an older pre-allocated
+function, local, or lazy leaf variable). Platform and hosted roots, layout
 requests and runtime schema requests are requests about the whole program
 rather than properties of any binding group, so they are applied once every
 group is solved, and closing unfilled callable slots needs every group's
