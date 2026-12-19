@@ -95,6 +95,13 @@
 - **Fix commit(s):** `6ca200a02a` (closed `FieldNames`/`FieldName` generated representation + `design.md`), `9c5699b930` (`ParseTagUnionSpec` carries its payload parsers + `design.md`), `aaf58353a7` (`materializePendingCodecViews` at all 4 `freezeRelations` sites + `InstGraph.CodecShapeMode` `.open`/`.at_freeze` with `row_default` precedence + `design.md`)
 - **Notes / Decisions:** Decisions already in PR #13883: a closed codec type has exactly one runtime representation, and a generated `ParseTagUnionSpec` carries its payload parsers.
 
+### T-rowjoin: Widened match-closed uncommitted tag rows failed to lift into target nominals
+- **Status:** Integrated on `builtin-oracles` (reviewed, needs GH issue)
+- **Discovery source:** Builtin correctness oracle suite (PR #13883), `elemsIterPipeline`
+- **Root cause:** In `src/check/Check.zig`, `widenedRowCopy` only tracked kept-tail rows in `widened_kept_tail_rows`, skipping liftable re-opened closed rows (`uncommitted_tag_tail` where `kept_tail == null`), failed to mark unliftable copies (`!tagRowCanLift`) with `annotation_tag_union`, and cleared `widened_kept_tail_rows` in `widenedClosedRowsCopy`. In addition, `probeBranchCompatible` and `checkBranchBodyAgainstExpected` missed checking `liftKeptTailSources` on branch lift ranges, and copies whose liftability settled later (after `IfCheck`/`MatchCheck` merged `branch_acc` with `expected_ret`, or at generalization boundaries / finalization) had no rank-scoped settlement pass (`liftPendingWidenedSources`). A match-closed `var` returned as `Try(...)` stayed a structural `[Err, Ok]` tag union while its widened copy became nominal `Try`, triggering `rowWidenStep`'s `"row join value and destination had different representations"` invariant in `src/postcheck/solved_lir_lower.zig`.
+- **Regression test(s):** `68ef2f223e` (`src/eval/test/eval_regression_repros.zig`: `match_closed_var_widens_into_try`, `match_closed_var_in_branch_widens_into_try`, `match_closed_var_in_polymorphic_branch_widens_into_try`; `src/check/Check.zig` whitebox `.err`/`.suppressed_by_error` termination test; `src/check/test/uncommitted_record_tail_test.zig`: 7 new check unit tests; verified 3 eval cases crash pre-fix at `9083ce92f1` and pass post-fix)
+- **Fix commit(s):** `68ef2f223e` (`src/check/Check.zig`: `tagRowCanLift`, `.boundary`-scoped `widened_kept_tail_rows`, `WidenedLiftScope` `.branch_settle`/`.boundary_open`/`.boundary`/`.finalize`, `freshFromContentAtRank` avoiding inner-rank leakage, `.err`/`.suppressed_by_error` termination, rollback ranges; `design.md` `"Row Subsumption"`)
+
 ### Smaller `builtin-oracles` compiler/doc commits to verify against `origin/main` before filing
 - `0530adfaa4`: Exempt only maybe-initialized join parameters from read-based release
 - `585c1e3fea`: Treat checked float arithmetic as a compiler invariant in every backend
@@ -109,7 +116,7 @@
 - [x] **T-dispatch**: Lambda parameter pinning body-required `where` contract (`4b100c9169`)
 - [x] **T-simdstore**: ARC certifier `LocalSummary` missing `variant_discriminants` at join bodies (`1b6412c7e4`)
 - [ ] **T-delayed**: `lambda_solve`: delayed image expanded after generalized group finished
-- [ ] **T-rowjoin**: `solved_lir_lower`: row join value and destination representation mismatch
+- [x] **T-rowjoin**: `solved_lir_lower`: row join value and destination representation mismatch (`68ef2f223e`)
 - [x] **T-intrange-boxy**: `.boxy` `Iter` steps allocating per item (`U8.to` / `KnownTagJump` threading, `1a6944963f`)
 - [ ] **T-codec (Task 1)**: Monotype codec contracts addressed by checked cursor instead of sealed type
 - [ ] **T-codec (Task 2 / Bug D)**: Generic `Dict(k, Str)` parsing under `--specialize=no` (`.structural` vs `.constraint` evidence)
