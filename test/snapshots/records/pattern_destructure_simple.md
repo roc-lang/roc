@@ -38,8 +38,8 @@ UNUSED VARIABLE - pattern_destructure_simple.md:2:13:2:16
 			(annotated symbol-unqualified "age")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If this variable is intentionally unused, rename it to ")
-			(annotated symbol-unqualified "_age")
+			(reflow "If this field's value is intentionally unused, write the field as ")
+			(annotated code "age: _age")
 			(reflow ".")
 			(line-break)
 			(source-region (file "pattern_destructure_simple.md") (start 2 13) (end 2 16) (annotation error) (line-text "    { name, age } => name")))))
