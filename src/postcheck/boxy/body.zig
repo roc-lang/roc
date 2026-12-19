@@ -8179,7 +8179,17 @@ pub const Builder = struct {
         for (bound, 0..) |*slot, index| {
             const ty = if (index < related.len) related[index].get() else null;
             if (row_vars[index] and ty != null) {
-                slot.* = ty.?;
+                // The residual omits every tag the open row names, but the
+                // variable's checked instance can list one of them again: a
+                // composed `?` row's tail can be a method's error row that
+                // repeats a tag the row's heads list (design.md "Row Union
+                // Normalization"). The variable's other occurrences, such as
+                // that method's requirement, need every tag of its instance.
+                // A field's kind variable takes the field's storage instead.
+                slot.* = if (recorded and target.kinds.payloads.get(index) == null and self.view.types().payloadTag(subst[index]) != .err)
+                    try self.program.rowWithTagsOf(ty.?, try self.convert(subst[index]))
+                else
+                    ty.?;
                 continue;
             }
             if (index >= first_node) {

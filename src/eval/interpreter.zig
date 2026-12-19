@@ -1827,7 +1827,7 @@ pub const Interpreter = struct {
                         const field_layout = self.layout_store.getLayout(field.layout);
                         const expands = field_layout.tag == .struct_ and self.layout_store.layoutContainsRefcounted(field_layout);
                         if (!expands) {
-                            const slot = slot_base + self.layout_store.ownershipSlotBase(layout_idx, field.index);
+                            const slot = slot_base + self.layout_store.ownershipSlotBaseAt(layout_idx, @intCast(i));
                             var is_absent = false;
                             for (0..absent_fields.len) |absent_index| {
                                 if (GuardedList.at(absent_fields, absent_index) == slot) {
@@ -8089,6 +8089,7 @@ pub const Interpreter = struct {
     /// Callers and workers share an exact ABI: a call's result already has
     /// the representation of the statement's target.
     fn checkCallResultLayout(self: *LirInterpreter, actual_layout: layout_mod.Idx, expected_layout: layout_mod.Idx) Error!void {
+        if (!std.debug.runtime_safety) return;
         const actual = self.layout_store.runtimeRepresentationLayoutIdx(actual_layout);
         const expected = self.layout_store.runtimeRepresentationLayoutIdx(expected_layout);
         if (actual != expected and !try self.layout_store.acceptsAtHoles(self.allocator, actual, expected))

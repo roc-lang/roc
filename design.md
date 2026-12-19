@@ -6584,7 +6584,14 @@ reached through that child when the child's own generalization visits it at
 its lowered rank. Otherwise a younger variable beneath an older value's row,
 such as the tail of a top-level value's tag row widened by a generalized
 function's use, would be quantified by that function while the value still
-shares it. Pinned by `src/check/test/issue_13011_test.zig`, the rank tests
+shares it. A node created at generalized rank lowers nothing: it is part of a
+scheme, which a pattern meets directly when it destructures a value alias
+(`{ c, .. } = rec`), and a child at an ordinary rank is a variable the scheme
+shares with every use of it, such as a weak constant's numeral. Generalized
+rank is not an outer rank, so making that child generalized would quantify a
+variable no generalization chose, and the numeral would then never default
+with the constant. Pinned by `src/compile/test/issue_13760_test.zig`. The
+younger-child rule is pinned by `src/check/test/issue_13011_test.zig`, the rank tests
 in `src/check/test/unify_test.zig`, and `test/cli/Issue13011StoreWrites.roc`.
 
 ### Type Store Pools
@@ -13812,6 +13819,21 @@ projected cells still relate to preserve the enclosing shape's equalities.
 Calls with no
 arguments and closed monomorphic method targets need no such guidance.
 
+The call's projection copies each closed tag row of the expected result with
+a fresh extension, which may bind to a row variable of the actual result but
+may take no tag: an actual row with a tag the expected row does not list
+rejects the projection, as the closed row would. The actual row's own
+extension is left open, because it can be a residual tail that an argument
+decides later and that may list a tag the row's heads list too (Try
+Return-Row Composition, Row Union Normalization): a callback's error row, or
+the result row of a dispatch requirement whose receiver is an argument. A
+closed copy would split the expected tags between heads and tail before that
+tail is known: `describe(run(source))`, with `describe` taking `Try(U64,
+[Bad, Interrupted, Serve])` and an unannotated `run` whose `?` forwards a
+method's `[Bad, Interrupted]` into `[Bad, Serve, ..e]`, would fix `e` as
+`[Interrupted]` and then refuse the method its `Bad`. Whether the result row
+is closed is the owning result relation's to check.
+
 A record update carries its base variable and supplied field identity as
 borrowed context. A consuming aggregate reads the current row on demand,
 including aliases and extensions; a nominal base requires the same opacity
@@ -14075,6 +14097,19 @@ report their own errors. The fold runs exactly one relation per argument.
 defaults` in `type_checking_integration.zig` pins the accepted side, and
 `issue 10763 - a stored call result is monomorphic` pins that two wrong
 arguments of one call are each reported.
+
+Once every argument has related, the dispatch requirements those relations
+determined settle before the call's result relates to anything around it, as
+a method call's own dispatch settles at the call. An instantiated callee's
+requirement learns its receiver from an argument, and its result row can be
+the residual tail of the callee's composed `?` row (Try Return-Row
+Composition), which may list a tag the composed row's heads list too. Relating
+the call's result to an annotation or a closed parameter first would split the
+row's tags between heads and tail as if the tail could not hold the heads'
+tags, and the method would then be refused a tag the annotation lists. Only a
+call whose own check queued a deferred relation drains the queue. Pinned by
+`src/check/test/issue_13467_test.zig` and
+`test/echo/issue_13467_method_error_row_under_annotation.roc`.
 
 ### Polarity: Output-Position Tag Unions Are Implicitly Open
 
@@ -14982,7 +15017,13 @@ reach (Sealed Result Rows). An open row of a generic body stays dynamic: its
 descriptor is a type table word whose recipe names its explicit tags and its
 row variable, and an instantiation fixes the row variable to the residual of
 the actual row (the actual row's tags the open row does not name), so the
-word's layout is the actual row's committed layout. A `where` result
+word's layout is the actual row's committed layout. The variable also takes
+every tag of its checked instance (the call's scheme-use substitution): a
+composed `?` row's tail can be a method's error row that repeats a tag the
+open row names (Row Union Normalization), and the variable's other
+occurrences, such as that method's requirement, carry the repeated tag.
+Substituting such a binding into the open row lists the repeated tag once, so
+the word's layout is still the actual row's. A `where` result
 opened per use is such an open row. A ground value that flows into an
 open-row destination of a generic body is re-tagged by tag name into the
 layout of the destination's descriptor (Row Coercion Primitive).
