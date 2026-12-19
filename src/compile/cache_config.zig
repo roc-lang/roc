@@ -452,7 +452,9 @@ pub const Constants = struct {
     /// 213: whole-file literal nodes name their file dependency.
     /// 215: an access with nothing after its dot is a runtime error that
     /// evaluates its receiver.
-    pub const CACHE_VERSION = 215;
+    /// 216: each module records the capture slots of its top-level expects'
+    /// final expressions.
+    pub const CACHE_VERSION = 216;
 };
 
 /// Configuration for the Roc cache system.

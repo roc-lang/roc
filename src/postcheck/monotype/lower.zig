@@ -6264,18 +6264,6 @@ const StaticDataSource = union(enum) {
     }
 };
 
-/// How many items the list image `image` holds, or zero when its value is
-/// not a list.
-fn imageListLen(store: *const check.ConstStore.ConstStore, image: check.ConstStore.ConstImageId) u32 {
-    const view = store.image(image);
-    var ty = view.root_type;
-    while (true) switch (store.type_store.get(ty)) {
-        .named => |named| ty = (named.backing.get() orelse return 0).ty,
-        .list => return @intCast(std.mem.readInt(u64, view.bytes[check.ConstStore.image_word_size..][0..check.ConstStore.image_word_size], .little)),
-        .primitive, .record, .tuple, .tag_union, .box, .func, .erased, .zst => return 0,
-    };
-}
-
 fn constStaticDataStorage(view: ModuleView, node: checked.ConstNodeId) Common.StaticDataStorage {
     // A root stored as an image needs a string's backing when it is a
     // string, possibly inside named types (design.md "Stored Images").
@@ -13749,20 +13737,17 @@ const Builder = struct {
                     try items.add(child);
                     break :blk null;
                 },
-                .list => |list| switch (list.items) {
-                    .empty => true,
-                    .nodes => |children| blk: {
-                        // An item stored as the item before it adds nothing
-                        // to the conjunction: a list of copies of one value
-                        // names it once per item.
-                        var previous: ?checked.ConstNodeId = null;
-                        for (children) |child| {
-                            if (previous == child) continue;
-                            previous = child;
-                            try items.add(child);
-                        }
-                        break :blk null;
-                    },
+                .list => |list| blk: {
+                    // An item stored as the item before it adds nothing
+                    // to the conjunction: a list of copies of one value
+                    // names it once per item.
+                    var previous: ?checked.ConstNodeId = null;
+                    for (list.items) |child| {
+                        if (previous == child) continue;
+                        previous = child;
+                        try items.add(child);
+                    }
+                    break :blk null;
                 },
                 .tuple,
                 .record,
@@ -13792,20 +13777,12 @@ const Builder = struct {
         }
     };
 
-    /// What a stored value static data freezes straight from its node or
-    /// image (`Ast.StoredStaticList`): how many items a list has, and zero
-    /// for a box or product.
-    const StoredListShape = struct {
-        item_count: u32,
-    };
-
-    /// The shape of `node`'s value when static data freezes it straight from
-    /// the store: a value stored as an image, which is data alone (design.md
-    /// "Stored Images"). Null for any other value: one stored as nodes holds
-    /// a function.
-    fn storedListShape(_: *Builder, view: ModuleView, node: checked.ConstNodeId) Allocator.Error!?StoredListShape {
-        const image = view.const_store.imageOf(node) orelse return null;
-        return .{ .item_count = imageListLen(view.const_store, image) };
+    /// Whether static data freezes `node`'s value straight from the store:
+    /// a value stored as an image, which is data alone (design.md "Stored
+    /// Images"). False for any other value: one stored as nodes holds a
+    /// function.
+    fn storedAsImage(_: *Builder, view: ModuleView, node: checked.ConstNodeId) bool {
+        return view.const_store.imageOf(node) != null;
     }
 
     fn constValueMayUseStaticDataCandidate(_: *Builder, view: ModuleView, value_in: checked.ConstValue) bool {
@@ -17720,7 +17697,7 @@ const DraftStaticDataCandidate = struct {
 /// A draft `Ast.StaticDataCandidateValue`.
 const DraftStaticDataCandidateValue = union(enum) {
     runtime: DraftExprId,
-    stored: DraftStoredStaticList,
+    stored,
 
     fn subexpression(self: DraftStaticDataCandidateValue) ?DraftExprId {
         return switch (self) {
@@ -17728,11 +17705,6 @@ const DraftStaticDataCandidateValue = union(enum) {
             .stored => null,
         };
     }
-};
-
-/// A draft `Ast.StoredStaticList`.
-const DraftStoredStaticList = struct {
-    item_count: u32,
 };
 
 const DraftFieldAccessSegment = struct {
@@ -18772,10 +18744,7 @@ fn constNodeRestoresAsLeaf(value: checked.ConstValue) bool {
         // datum (`restoredImagePart`).
         .image => true,
         .pending, .crash, .checked_error => true,
-        .list => |list| switch (list.items) {
-            .nodes => false,
-            .empty => true,
-        },
+        .list => |list| list.items.len == 0,
         .box, .tuple, .record, .tag, .nominal, .fn_value => false,
     };
 }
@@ -21991,9 +21960,7 @@ const BodyDraftStore = struct {
                     .storage = candidate.storage,
                     .value = switch (candidate.value) {
                         .runtime => |runtime| .{ .runtime = ids.expr(runtime) },
-                        .stored => |stored| .{ .stored = .{
-                            .item_count = stored.item_count,
-                        } },
+                        .stored => .stored,
                     },
                 } };
             },
@@ -37401,15 +37368,11 @@ const BodyContext = struct {
         str_ty: Type.TypeId,
     ) Allocator.Error!DraftExprId {
         const snippet_text = self.view.bodies.text(snippet);
-        const prefix_text = try std.fmt.allocPrint(
-            self.builder.allocator,
-            "The `?` operator in `{s}` evaluated an `Err` inside an `expect`. The value was: Err(",
-            .{snippet_text},
-        );
+        const prefix_text = try base.expect_err_message.prefix(self.builder.allocator, snippet_text);
         defer self.builder.allocator.free(prefix_text);
         const prefix = try self.stringExpr(prefix_text, str_ty);
         const with_value = try self.appendExpr(prefix, rendered, str_ty);
-        const suffix = try self.stringExpr(")", str_ty);
+        const suffix = try self.stringExpr(base.expect_err_message.suffix, str_ty);
         return try self.appendExpr(with_value, suffix, str_ty);
     }
 
@@ -39767,20 +39730,10 @@ const BodyContext = struct {
             },
             .str => |segments| {
                 const expr_node = try self.lowerExprTypeNode(expr_id);
-                // A string literal whose node the surrounding context already
-                // pinned to a different primitive is a reported
-                // literal-conversion mismatch; like a numeral that cannot fit
-                // its target, it lowers to the conversion's failure mapping
-                // instead of a value the target cannot hold. Checking reports
-                // every such literal, so this is reachable only while running
-                // a program with reported errors.
+                // Checking retires every string literal whose conversion it
+                // rejected, so a builtin string literal is at `Str`.
                 switch ((try self.graph.content(expr_node))) {
-                    .primitive => |primitive| if (primitive != .str) {
-                        return self.exprInnerDone(task, try self.addExprWithTypeCell(
-                            DraftTypeCell.fromGraphNode(expr_node),
-                            .{ .crash = try self.addStringLiteral("invalid string literal") },
-                        ));
-                    },
+                    .primitive => |primitive| if (primitive != .str) Common.invariant("a builtin string literal is at a primitive other than Str"),
                     .redirect, .leaf, .unresolved, .list, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => {},
                 }
                 try self.graph.unify(expr_node, try self.graph.importMono(try self.primitiveType(.str)));
@@ -51194,8 +51147,8 @@ const BodyContext = struct {
             errdefer if (opened) self.dropConstRestoreScope();
             if (try self.materializedStaticDataCandidateExpr(id, ty)) |existing| return try self.leaveConstRestoreScope(opened, existing);
 
-            const value: DraftStaticDataCandidateValue = if (try self.builder.storedListShape(store_view, node)) |shape|
-                .{ .stored = .{ .item_count = shape.item_count } }
+            const value: DraftStaticDataCandidateValue = if (self.builder.storedAsImage(store_view, node))
+                .stored
             else runtime: {
                 const previous_part_root = self.static_data_part_root;
                 self.static_data_part_root = staticDataPartRootFor(store_view, node, const_locator, checked_type, type_view.key);
@@ -51315,9 +51268,8 @@ const BodyContext = struct {
         const candidate = self.constRestorationIsClosed() and
             try self.builder.constNodeHasStableStaticDataRepresentation(store_view, node) and
             try self.builder.constNodeMayUseStaticDataCandidate(store_view, node);
-        const stored_shape = if (candidate) try self.builder.storedListShape(store_view, node) else null;
-        const value: DraftStaticDataCandidateValue = if (stored_shape) |shape|
-            .{ .stored = .{ .item_count = shape.item_count } }
+        const value: DraftStaticDataCandidateValue = if (candidate and self.builder.storedAsImage(store_view, node))
+            .stored
         else runtime: {
             const previous_part_root = self.static_data_part_root;
             self.static_data_part_root = if (candidate) staticDataPartRootFor(store_view, node, const_locator, checked_type, type_view.key) else null;
@@ -51383,10 +51335,9 @@ const BodyContext = struct {
             .boxy_fn => Common.invariant("a function value a `.boxy` compilation stored reached Monotype"),
             // A part holding no function is its own static datum.
             .image => false,
-            .list => |list| switch (list.items) {
-                .nodes => |items| items.len != 0,
-                .empty => list.capacity != list.items.len(),
-            },
+            // A list with room for an item has an allocation; one with
+            // none restores as the empty literal.
+            .list => |list| list.capacity != 0,
             .box => true,
             .pending, .tuple, .record, .crash, .checked_error, .tag, .nominal, .fn_value => false,
         };
@@ -51413,8 +51364,8 @@ const BodyContext = struct {
 
         self.static_data_part_root = null;
         defer self.static_data_part_root = root;
-        const value: DraftStaticDataCandidateValue = if (try self.builder.storedListShape(store_view, node)) |shape|
-            .{ .stored = .{ .item_count = shape.item_count } }
+        const value: DraftStaticDataCandidateValue = if (self.builder.storedAsImage(store_view, node))
+            .stored
         else
             .{ .runtime = try self.restoreConstValue(store_view, type_view, node, ty, root.const_locator, true) };
         const candidate_expr = try self.addExpr(.{ .ty = ty, .data = .{ .static_data_candidate = .{
@@ -51437,8 +51388,8 @@ const BodyContext = struct {
         const value: DraftStaticDataCandidateValue = value: {
             self.static_data_part_root = null;
             defer self.static_data_part_root = root;
-            if (try self.builder.storedListShape(store_view, node)) |shape| {
-                break :value .{ .stored = .{ .item_count = shape.item_count } };
+            if (self.builder.storedAsImage(store_view, node)) {
+                break :value .stored;
             }
             break :value .{ .runtime = try self.restoreConstNodeAtNodeInScope(store_view, store_view, node, request_node, root.const_locator, true) };
         };
@@ -51607,14 +51558,11 @@ const BodyContext = struct {
         switch (value) {
             .boxy_fn => Common.invariant("a function value a `.boxy` compilation stored reached Monotype"),
             .image => Common.invariant("a stored image reached a ConstStore node restore"),
-            .list => |list| switch (list.items) {
-                .nodes => |items| {
-                    const element_node = try self.graph.listElementNode(request_node);
-                    frame.children = items;
-                    frame.child_nodes = try self.allocator.alloc(NodeId, items.len);
-                    @memset(frame.child_nodes, element_node);
-                },
-                .empty => {},
+            .list => |list| if (list.items.len != 0) {
+                const element_node = try self.graph.listElementNode(request_node);
+                frame.children = list.items;
+                frame.child_nodes = try self.allocator.alloc(NodeId, list.items.len);
+                @memset(frame.child_nodes, element_node);
             },
             .box => |payload| {
                 frame.single_child = payload;
@@ -51699,15 +51647,12 @@ const BodyContext = struct {
                         store_view.const_store.strBytes(str),
                     ) },
                     .list => |list| list: {
-                        const items: BodyExprData = switch (list.items) {
-                            .nodes => .{ .list = try self.addExprSpan(lowered_children) },
-                            .empty => .{ .list = try self.addExprSpan(&.{}) },
-                        };
-                        const spare = list.capacity - list.items.len();
+                        const items: BodyExprData = .{ .list = try self.addExprSpan(lowered_children) };
+                        const spare = list.capacity - list.items.len;
                         if (spare == 0) break :list items;
                         break :list try constListWithSpareCapacity(
                             self,
-                            if (list.items == .empty) null else try self.addExprWithTypeCell(cell, items),
+                            if (list.items.len == 0) null else try self.addExprWithTypeCell(cell, items),
                             spare,
                         );
                     },
@@ -55182,7 +55127,7 @@ const BodyContext = struct {
             .scalar, .tag => return try self.imageLiteralExprAtNode(view, literal, request_node),
             .str => |str| if (str.capacity == str.bytes.len) return try self.imageLiteralExprAtNode(view, literal, request_node),
         };
-        return try self.storedRootImageCandidate(view, node, image, checked_type, cell);
+        return try self.storedRootImageCandidate(view, node, checked_type, cell);
     }
 
     /// The value of `node` of `view`, a part holding no function of a stored
@@ -55214,7 +55159,7 @@ const BodyContext = struct {
         return try self.addExprWithTypeCell(cell, .{ .static_data_candidate = .{
             .static_data = id,
             .storage = constStaticDataStorage(view, node),
-            .value = .{ .stored = .{ .item_count = imageListLen(view.const_store, image) } },
+            .value = .stored,
         } });
     }
 
@@ -55232,16 +55177,15 @@ const BodyContext = struct {
             .scalar, .tag => return try self.imageLiteralExpr(view, literal, ty),
             .str => |str| if (str.capacity == str.bytes.len) return try self.imageLiteralExpr(view, literal, ty),
         };
-        return try self.storedRootImageCandidate(view, node, image, checked_type, cell);
+        return try self.storedRootImageCandidate(view, node, checked_type, cell);
     }
 
-    /// The stored static data candidate of root image `image`, node `node`
-    /// of `view`, at `checked_type` of `view`, typed `cell`.
+    /// The stored static data candidate of root node `node` of `view`, which
+    /// is stored as an image, at `checked_type` of `view`, typed `cell`.
     fn storedRootImageCandidate(
         self: *BodyContext,
         view: ModuleView,
         node: checked.ConstNodeId,
-        image: check.ConstStore.ConstImageId,
         checked_type: checked.CheckedTypeId,
         cell: DraftTypeCell,
     ) Allocator.Error!DraftExprId {
@@ -55257,7 +55201,7 @@ const BodyContext = struct {
         return try self.addExprWithTypeCell(cell, .{ .static_data_candidate = .{
             .static_data = id,
             .storage = constStaticDataStorage(view, node),
-            .value = .{ .stored = .{ .item_count = imageListLen(view.const_store, image) } },
+            .value = .stored,
         } });
     }
 
@@ -60649,7 +60593,9 @@ const BodyContext = struct {
 
     const EncodeFrame = struct {
         task: EncodeTask,
-        stage: u8 = 0,
+        /// How many times the frame's task has been stepped. A tag union or
+        /// record steps once per tag or field, so this is as wide as a span.
+        stage: u32 = 0,
         /// The callable-body demand scope this frame entered, left when the
         /// frame finishes.
         scope: ?CallableBodyDemandScope = null,
@@ -61294,7 +61240,7 @@ const BodyContext = struct {
     fn stepEncodeShape(
         self: *BodyContext,
         task: *@FieldType(EncodeTask, "shape"),
-        stage: u8,
+        stage: u32,
         input: ?EncodeResult,
     ) Allocator.Error!EncodeStep {
         const value = task.value;
@@ -61377,7 +61323,7 @@ const BodyContext = struct {
     fn stepEncodeDef(
         self: *BodyContext,
         task: *@FieldType(EncodeTask, "def"),
-        stage: u8,
+        stage: u32,
         input: ?EncodeResult,
     ) Allocator.Error!EncodeStep {
         const address = GeneratedEncoderDefAddress{
@@ -61466,7 +61412,7 @@ const BodyContext = struct {
         self: *BodyContext,
         frame: *EncodeFrame,
         task: *@FieldType(EncodeTask, "dict"),
-        stage: u8,
+        stage: u32,
         input: ?EncodeResult,
     ) Allocator.Error!EncodeStep {
         const dict_ty = task.value.shape_ty;
@@ -61529,7 +61475,7 @@ const BodyContext = struct {
         self: *BodyContext,
         frame: *EncodeFrame,
         task: *@FieldType(EncodeTask, "record"),
-        stage: u8,
+        stage: u32,
         input: ?EncodeResult,
     ) Allocator.Error!EncodeStep {
         const value = task.value;
@@ -61616,7 +61562,7 @@ const BodyContext = struct {
     fn stepEncodeRecordFields(
         self: *BodyContext,
         task: *@FieldType(EncodeTask, "record_fields"),
-        stage: u8,
+        stage: u32,
         input: ?EncodeResult,
     ) Allocator.Error!EncodeStep {
         const method = task.method;
@@ -61738,7 +61684,7 @@ const BodyContext = struct {
     fn stepEncodeTagUnion(
         self: *BodyContext,
         task: *@FieldType(EncodeTask, "tag_union"),
-        stage: u8,
+        stage: u32,
         input: ?EncodeResult,
     ) Allocator.Error!EncodeStep {
         if (stage == 0) {
@@ -66297,7 +66243,9 @@ const BodyContext = struct {
         ctx: DerivationCtx,
     ) Allocator.Error!DraftExprId {
         _ = try self.ensureGeneratedHelpers();
-        const Frame = struct { task: DerivationTask(D), stage: u8 = 0 };
+        // `stage` counts the task's steps: once per field, item or tag of an
+        // aggregate or tag union, so it is as wide as a span.
+        const Frame = struct { task: DerivationTask(D), stage: u32 = 0 };
         var frames = std.ArrayList(Frame).empty;
         defer {
             var index = frames.items.len;
@@ -66376,7 +66324,7 @@ const BodyContext = struct {
         self: *BodyContext,
         comptime D: type,
         task: *DerivationTask(D),
-        stage: u8,
+        stage: u32,
         input: ?DerivationResult,
         ctx: DerivationCtx,
     ) Allocator.Error!DerivationStep(D) {
@@ -74015,10 +73963,7 @@ fn beginConstRestoreNode(
         .boxy_fn => Common.invariant("a function value a `.boxy` compilation stored reached Monotype"),
         .image => Common.invariant("a stored image reached a ConstStore node restore"),
         .box => |payload| frame.single_child = payload,
-        .list => |list| switch (list.items) {
-            .nodes => |items| frame.children = items,
-            .empty => {},
-        },
+        .list => |list| frame.children = list.items,
         .tuple => |items| {
             if (tupleItemTypes(restorer.typeStore(), ty).len != items.len) Common.invariant("ConstStore tuple length differs from checked type");
             frame.children = items;
@@ -74115,15 +74060,12 @@ fn constRestoreData(
             .args = try restorer.addExprSpan(lowered),
         } },
         .list => |list| blk: {
-            const items: BodyExprData = switch (list.items) {
-                .nodes => .{ .list = try restorer.addExprSpan(lowered) },
-                .empty => .{ .list = try restorer.addExprSpan(&.{}) },
-            };
-            const spare = list.capacity - list.items.len();
+            const items: BodyExprData = .{ .list = try restorer.addExprSpan(lowered) };
+            const spare = list.capacity - list.items.len;
             if (spare == 0) break :blk items;
             break :blk try constListWithSpareCapacity(
                 restorer,
-                if (list.items == .empty) null else try restorer.addExpr(.{ .ty = frame.ty, .data = items }),
+                if (list.items.len == 0) null else try restorer.addExpr(.{ .ty = frame.ty, .data = items }),
                 spare,
             );
         },
