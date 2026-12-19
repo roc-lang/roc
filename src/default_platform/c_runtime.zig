@@ -14,9 +14,22 @@ const RocList = @import("roc_str_view").RocList;
 const roc_args = @import("roc_args");
 const shim_symbols = @import("shim_symbols");
 const runtime_shared = @import("runtime_shared.zig");
+const audit_allocator = @import("audit_allocator.zig");
 const SourceFrame = runtime_shared.SourceFrame;
 const normalizedAlignment = runtime_shared.normalizedAlignment;
 const alignForward = runtime_shared.alignForward;
+
+/// Whether `-Daudit-allocator` replaces the malloc-backed allocator with the
+/// auditing one. Only the macOS runtime has it: a compiler built with the flag
+/// also builds this file for Windows and OpenBSD programs, which keep the
+/// ordinary allocator.
+const use_audit_allocator = default_platform_options.audit_allocator and audit_allocator.supported;
+
+/// The allocator behind both the exported symbols and the runtime's own
+/// allocations, so whichever one allocated a pointer also frees it.
+const allocFn = if (use_audit_allocator) audit_allocator.rocAlloc else rocAlloc;
+const reallocFn = if (use_audit_allocator) audit_allocator.rocRealloc else rocRealloc;
+const deallocFn = if (use_audit_allocator) audit_allocator.rocDealloc else rocDealloc;
 
 const c = switch (builtin.os.tag) {
     .windows => struct {
@@ -112,9 +125,9 @@ comptime {
     @export(&rocExpectFailed, .{ .name = shim_symbols.roc_expect_failed });
     @export(&rocCrashed, .{ .name = shim_symbols.roc_crashed });
     @export(&rocDefaultCrashedWithFrames, .{ .name = shim_symbols.roc_default_crashed_with_frames });
-    @export(&rocAlloc, .{ .name = shim_symbols.roc_alloc });
-    @export(&rocRealloc, .{ .name = shim_symbols.roc_realloc });
-    @export(&rocDealloc, .{ .name = shim_symbols.roc_dealloc });
+    @export(&allocFn, .{ .name = shim_symbols.roc_alloc });
+    @export(&reallocFn, .{ .name = shim_symbols.roc_realloc });
+    @export(&deallocFn, .{ .name = shim_symbols.roc_dealloc });
     if (default_platform_options.include_process_entrypoint) {
         @export(&cMain, .{ .name = "main" });
     }
@@ -139,7 +152,7 @@ fn cMain(argc: c_int, argv: [*][*:0]u8) callconv(.c) c_int {
             return 1;
         }
     else
-        roc_args.fromPosixArgv(@intCast(@max(argc, 0)), argv, &rocAlloc) orelse {
+        roc_args.fromPosixArgv(@intCast(@max(argc, 0)), argv, &allocFn) orelse {
             writeAll(2, "Unable to allocate command-line arguments\n");
             return 1;
         };
@@ -152,7 +165,7 @@ fn windowsArgs() ?RocList {
     var argc: c_int = 0;
     const argv = windows.CommandLineToArgvW(windows.GetCommandLineW(), &argc) orelse return null;
     defer _ = windows.LocalFree(@ptrCast(argv));
-    return roc_args.fromWindowsArgv(@intCast(@max(argc, 0)), argv, &rocAlloc);
+    return roc_args.fromWindowsArgv(@intCast(@max(argc, 0)), argv, &allocFn);
 }
 
 /// The CRT opens stdout and stderr in text mode, which turns every `\n` a
@@ -269,7 +282,14 @@ const darwin_stack_overflow = struct {
             const ucontext: *const Ucontext = @ptrCast(@alignCast(raw));
             break :blk @intCast(ucontext.mcontext.sp);
         } else null;
-        switch (memory_fault.classifyFault(@intFromPtr(info.addr), stack_pointer, main_stack_bounds)) {
+        const fault_address = @intFromPtr(info.addr);
+        // A fault in the auditing allocator's reservation is a heap fault
+        // however close to the stack pointer it is.
+        const kind: memory_fault.FaultKind = if (use_audit_allocator and audit_allocator.ownsAddress(fault_address))
+            .access_violation
+        else
+            memory_fault.classifyFault(fault_address, stack_pointer, main_stack_bounds);
+        switch (kind) {
             .stack_overflow => {
                 writeAll(2, runtime_shared.stack_overflow_message);
                 _exit(1);
@@ -343,7 +363,7 @@ fn defaultEchoLine(str: RocStr) callconv(.c) void {
     var owned = str;
     const message = owned.asSlice();
     writeAll(1, message);
-    owned.decref(rocDealloc);
+    owned.decref(deallocFn);
 }
 
 fn rocDbg(bytes: [*]const u8, len: usize) callconv(.c) void {
