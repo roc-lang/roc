@@ -1095,9 +1095,17 @@ const Analysis = struct {
     /// Records a field read of `source`, and returns whether it defined a
     /// view, whose definition is then already recorded.
     fn noteFieldRead(self: *Analysis, stmt: LIR.CFStmtId, source: LIR.LocalId, field_idx: u32, target: LIR.LocalId) Error!bool {
-        if (self.solution.isRepresentationListField(target)) return false;
-        const target_index = @backingInt(target);
         const through_view = self.isView(source);
+        if (self.solution.isRepresentationListField(target)) {
+            if (!through_view) return false;
+            const root = self.resolveRoot(source);
+            const candidate = (try self.entryOf(root)) orelse return false;
+            const through: OptionalU32 = .some(self.view_head.get(@backingInt(source)));
+            const slots: SlotRange = .{ .first = self.view_base[@backingInt(source)], .count = 0 };
+            try self.recordSlotRead(candidate, .{ .stmt = stmt, .target = target, .slots = slots, .through = through }, through);
+            return false;
+        }
+        const target_index = @backingInt(target);
         const through: OptionalU32 = if (through_view) .some(self.view_head.get(@backingInt(source))) else .none;
         // A refcounted field read through a borrowed source observes the
         // source's stored unit at the read itself when the target retains.
@@ -1936,6 +1944,68 @@ fn isControlSplit(store: *const LirStore, stmt: LIR.CFStmtId) bool {
     };
 }
 
+/// When `local` carries dynamic descriptor or frame metadata that a straight-line
+/// Boxy entry prologue initializes after `start` (before `local` is first read
+/// through its own descriptor), returns the last prologue statement defining that
+/// metadata or allocating the dynamic frame (`frame_alloc`). Field-death
+/// releases must run after that tail rather than at the uninitialized prologue
+/// entry. A `.param` dynamic local may address word 0 via an explicit
+/// descriptor operand (`field_addr.desc != info.dyn.?.desc`) during this
+/// prologue to read its type table before composing its full descriptor.
+fn dynamicPrologueTail(store: *const LirStore, start: LIR.CFStmtId, local: LIR.LocalId) ?LIR.CFStmtId {
+    const info = store.getLocal(local);
+    if (info.dyn == null and info.product == .none) return null;
+    const ReadCheck = struct {
+        target: LIR.LocalId,
+        found: bool = false,
+        fn note(self: *@This(), used: LIR.LocalId) void {
+            if (used == self.target) self.found = true;
+        }
+    };
+    var tail: ?LIR.CFStmtId = null;
+    var cursor = start;
+    while (true) {
+        const stmt = store.getCFStmtImmediate(cursor).*;
+        const next = body_clone.linearNextOrNull(stmt) orelse break;
+        const is_param_explicit_field_addr = if (stmt == .dyn and
+            info.dyn != null and
+            info.dyn.?.storage == .param)
+        blk: {
+            const dyn_op = store.stmtRow(stmt.dyn.data);
+            break :blk dyn_op == .field_addr and
+                dyn_op.field_addr.base == local and
+                dyn_op.field_addr.desc != info.dyn.?.desc;
+        } else false;
+        if (!is_param_explicit_field_addr) {
+            var reads: ReadCheck = .{ .target = local };
+            body_clone.forEachStmtRead(store, stmt, &reads, ReadCheck.note);
+            if (reads.found) break;
+        }
+        const is_frame_alloc = stmt == .dyn and store.stmtRow(stmt.dyn.data) == .frame_alloc;
+        const defines_meta = blk: {
+            const def = body_clone.definedTarget(stmt) orelse break :blk false;
+            if (info.dyn) |dyn_info| {
+                if (dyn_info.desc == def) break :blk true;
+            }
+            if (info.product != .none) {
+                const shape = store.stmtRow(info.product);
+                const descs = store.getLocalSpan(shape.descriptors);
+                for (0..descs.len) |i| {
+                    if (GuardedList.at(descs, i) == def) break :blk true;
+                }
+                const positions = store.getLocalSpan(shape.positions);
+                for (0..positions.len) |i| {
+                    if (GuardedList.at(positions, i) == def) break :blk true;
+                }
+            }
+            break :blk false;
+        };
+        if (is_frame_alloc or defines_meta) tail = cursor;
+        cursor = next;
+    }
+    return tail;
+}
+
 /// The points where fields of the container `local` die before the container
 /// does, from its solved future field observations. A field that no path
 /// observes past a point holds a stored unit nothing will read again, so it
@@ -1959,6 +2029,7 @@ fn collectFieldDeaths(
     local: LIR.LocalId,
     reads: *const collections.DenseMap(LIR.CFStmtId, ReadKind),
     definition: ?LIR.CFStmtId,
+    param_prologue_start: ?LIR.CFStmtId,
     param_body: ?LIR.CFStmtId,
     join_param_bodies: ?*const JoinParamBodies,
     rc_mask: u64,
@@ -1972,10 +2043,22 @@ fn collectFieldDeaths(
             if (later != 0 and dead != 0) try sites.append(gpa, .{ .point = .{ .stmt = def_stmt, .edge = .after }, .mask = dead });
         }
     }
+    var prologue_stmts = collections.DenseMap(LIR.CFStmtId, void).init(gpa);
+    defer prologue_stmts.deinit();
+    if (param_prologue_start) |start_stmt| {
+        if (definition) |def_stmt| {
+            var cursor = start_stmt;
+            while (cursor != def_stmt) {
+                try prologue_stmts.put(cursor, {});
+                cursor = body_clone.linearNextOrNull(store.getCFStmtImmediate(cursor).*) orelse break;
+            }
+        }
+    }
     var read_it = reads.constIterator();
     while (read_it.next()) |read| {
         const stmt_id = read.key_ptr.*;
         if (definition) |def_stmt| if (stmt_id == def_stmt) continue;
+        if (prologue_stmts.contains(stmt_id)) continue;
         const stmt = store.getCFStmtImmediate(stmt_id).*;
         // Past a write of the container itself the observations are of the
         // value it writes, whose own fields the write supplies afresh.
@@ -2005,6 +2088,77 @@ fn collectFieldDeaths(
             next_node = node.next;
         }
     }
+}
+
+test "dynamic prologue tail defers field deaths past explicit-descriptor param table reads" {
+    const gpa = std.testing.allocator;
+    var store = LirStore.init(gpa);
+    defer store.deinit();
+
+    const prefix_desc = try store.addLocal(.{ .layout_idx = .opaque_ptr });
+    const full_desc = try store.addLocal(.{ .layout_idx = .opaque_ptr });
+    const record_desc = try store.addLocal(.{ .layout_idx = .opaque_ptr });
+    const record = try store.addLocal(.{
+        .layout_idx = .opaque_ptr,
+        .dyn = .{ .desc = record_desc, .storage = .param },
+    });
+    const table = try store.addLocal(.{ .layout_idx = .opaque_ptr });
+    const f1_read = try store.addLocal(.{ .layout_idx = .str });
+
+    const ret_stmt = try store.addCFStmt(.{ .ret = .{ .value = f1_read } }, .test_fixture);
+    const read_f1 = try store.addCFStmt(.{ .assign_ref = .{
+        .target = f1_read,
+        .op = .field(record, 2),
+        .next = ret_stmt,
+    } }, .test_fixture);
+    const frame_alloc = try store.addCFStmt(.{ .dyn = .{
+        .target = null,
+        .data = try store.addStmtRow(LIR.DynOp, .frame_alloc),
+        .next = read_f1,
+    } }, .test_fixture);
+    const assign_desc = try store.addCFStmt(.{ .assign_ref = .{
+        .target = record_desc,
+        .op = .local(full_desc),
+        .next = frame_alloc,
+    } }, .test_fixture);
+    const table_stmt = try store.addCFStmt(.{ .dyn = .{
+        .target = table,
+        .data = try store.addStmtRow(LIR.DynOp, .{ .field_addr = .{
+            .base = record,
+            .desc = prefix_desc,
+            .field_index = .{ .immediate = 0 },
+        } }),
+        .next = assign_desc,
+    } }, .test_fixture);
+
+    try std.testing.expectEqual(@as(?LIR.CFStmtId, frame_alloc), dynamicPrologueTail(&store, table_stmt, record));
+
+    var joins = collections.DenseMap(u32, LIR.CFStmtId).init(gpa);
+    defer joins.deinit();
+    var reads = collections.DenseMap(LIR.CFStmtId, ReadKind).init(gpa);
+    defer reads.deinit();
+    try reads.put(table_stmt, .{ .bit = ~@as(u64, 0), .consuming = false });
+    try reads.put(read_f1, .{ .bit = 4, .consuming = false });
+
+    var solution: arc_solve.Solution = undefined;
+    solution.sigs = &.{};
+    var leaders = [_]u32{ 0, 1, 2, 3, 4, 5 };
+    solution.leader = &leaders;
+    solution.join_param = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(gpa, 6);
+    defer solution.join_param.deinit(gpa);
+
+    var future = FutureFields.init(gpa);
+    defer future.deinit(gpa);
+    const graph = try future.buildProcGraph(gpa, &store, &.{table_stmt}, &joins);
+    try future.compute(gpa, &store, &solution, record, graph, &reads, &.{}, null);
+
+    var sites: std.ArrayList(FieldDeathSite) = .empty;
+    defer sites.deinit(gpa);
+    // Bit 2 (field 1) and bit 4 (field 2) are RC; only bit 4 is read after the prologue.
+    try collectFieldDeaths(gpa, &store, &future, graph, record, &reads, frame_alloc, table_stmt, null, null, 2 | 4, &sites);
+    try std.testing.expectEqual(@as(usize, 1), sites.items.len);
+    try std.testing.expectEqual(FieldDeathPoint{ .stmt = frame_alloc, .edge = .after }, sites.items[0].point);
+    try std.testing.expectEqual(@as(u64, 2), sites.items[0].mask);
 }
 
 /// The fields of a container received where `body` begins that nothing
@@ -4902,11 +5056,11 @@ pub fn compute(
                     field_restitutions.clearRetainingCapacity();
                     for (whole_move_sites.items) |*site| site.mask = 0;
                     for (candidate.reads.items, read_masks.items, 0..) |read, bit, read_index| {
+                        if (readsThroughHeldView(&analysis, &held_views, read.through, reads_stop)) continue;
                         if (bit == 0) {
                             if (shell_bit != 0) try read_kinds.put(read.stmt, .{ .bit = shell_bit, .consuming = false });
                             continue;
                         }
-                        if (readsThroughHeldView(&analysis, &held_views, read.through, reads_stop)) continue;
                         const target_index = @backingInt(read.target);
                         // A borrowed binding holds no unit of its own, so its read
                         // consumes nothing unless it defines a held view.
@@ -5133,9 +5287,22 @@ pub fn compute(
                             // including the entering jump, so its body begins
                             // at its joins' bodies as well.
                             const is_join_param = solution.isJoinParam(local);
-                            const param_body: ?LIR.CFStmtId = if (!is_join_param and candidate.def_count == 0) spine_start else null;
+                            const prologue_after: ?LIR.CFStmtId = if (redefinition) |def_stmt|
+                                (if (body_clone.linearNextOrNull(store.getCFStmtImmediate(def_stmt).*)) |next|
+                                    dynamicPrologueTail(store, next, local) orelse def_stmt
+                                else
+                                    def_stmt)
+                            else if (!is_join_param and candidate.def_count == 0)
+                                dynamicPrologueTail(store, spine_start, local)
+                            else
+                                null;
+                            const param_prologue_start: ?LIR.CFStmtId = if (redefinition == null and !is_join_param and candidate.def_count == 0 and prologue_after != null)
+                                spine_start
+                            else
+                                null;
+                            const param_body: ?LIR.CFStmtId = if (!is_join_param and candidate.def_count == 0 and prologue_after == null) spine_start else null;
                             const join_param_bodies: ?*const JoinParamBodies = if (is_join_param) &proc_join_param_bodies[owner] else null;
-                            try collectFieldDeaths(gpa, store, &future_fields, proc_graphs[owner], local, &read_kinds, redefinition, param_body, join_param_bodies, rc_mask, &death_sites);
+                            try collectFieldDeaths(gpa, store, &future_fields, proc_graphs[owner], local, &read_kinds, prologue_after, param_prologue_start, param_body, join_param_bodies, rc_mask, &death_sites);
                         }
                         if (candidate_mask == 0 and whole_move_mask == 0) break :solve 0;
                         body_states.clearRetainingCapacity();
