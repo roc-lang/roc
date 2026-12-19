@@ -561,6 +561,15 @@ pub const TargetsConfig = struct {
     }
 
     /// Get all supported targets.
+    /// Whether any target has an isolated-effects link (design.md
+    /// "Isolated Effects").
+    pub fn supportsIsolatedEffects(self: TargetsConfig) bool {
+        for (self.getSupportedTargets()) |spec| {
+            if (spec.isolated() != null) return true;
+        }
+        return false;
+    }
+
     pub fn getSupportedTargets(self: TargetsConfig) []const TargetLinkSpec {
         return self.targets;
     }
@@ -1964,4 +1973,171 @@ test "fromAST accepts nested relative target paths" {
     try testing.expectEqualStrings("./crt1.o", items[1].file_path);
     try testing.expectEqualStrings("..hidden/lib.a", items[2].file_path);
     try testing.expect(items[3] == .app);
+}
+
+fn expectIsolatedItems(spec: TargetLinkSpec, expected: ?[]const []const u8) error{ TestExpectedEqual, TestUnexpectedResult }!void {
+    const isolated_spec = spec.isolated() orelse {
+        if (expected != null) return error.TestUnexpectedResult;
+        return;
+    };
+    const names = expected orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(OutputKind.exe, isolated_spec.output);
+    try testing.expectEqual(names.len, isolated_spec.items.len);
+    for (names, isolated_spec.items) |name, item| {
+        if (std.mem.eql(u8, name, "app")) {
+            try testing.expect(item == .app);
+        } else {
+            try testing.expectEqualStrings(name, item.file_path);
+        }
+    }
+}
+
+test "fromAST applies the isolated record to every target that lists a replaced input" {
+    const allocator = testing.allocator;
+
+    const source_copy = try allocator.dupe(u8, platformSourceWithTargets(
+        \\        inputs_dir: "targets/",
+        \\        isolated: {
+        \\            "libhost.a": "libhost_isolated.a",
+        \\            "host.lib": "host_isolated.lib",
+        \\        },
+        \\        x64musl: { inputs: ["crt1.o", "libhost.a", app, "libc.a"] },
+        \\        x64win: { inputs: ["host.lib", app] },
+        \\        arm64mac: { inputs: ["other.a", app] },
+        \\
+    ));
+    defer allocator.free(source_copy);
+
+    var env = try base.CommonEnv.init(allocator, source_copy);
+    defer env.deinit(allocator);
+
+    const ast = try parse.file(allocator, &env);
+    defer ast.deinit();
+    try testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+
+    var diagnostic: TargetsConfigDiagnostic = undefined;
+    const config = (try TargetsConfig.fromAST(allocator, ast, &diagnostic)) orelse return error.TestUnexpectedResult;
+    defer config.deinit(allocator);
+
+    try testing.expect(config.supportsIsolatedEffects());
+    try expectIsolatedItems(config.getLinkSpec(.x64musl).?, &.{ "crt1.o", "libhost_isolated.a", "app", "libc.a" });
+    try expectIsolatedItems(config.getLinkSpec(.x64win).?, &.{ "host_isolated.lib", "app" });
+    // No entry replaces one of this target's inputs, so it has no
+    // isolated-effects link.
+    try expectIsolatedItems(config.getLinkSpec(.arm64mac).?, null);
+    // The ordinary link is unchanged.
+    try testing.expectEqualStrings("libhost.a", config.getLinkSpec(.x64musl).?.items[1].file_path);
+}
+
+test "fromAST lets a target list its whole isolated link" {
+    const allocator = testing.allocator;
+
+    const source_copy = try allocator.dupe(u8, platformSourceWithTargets(
+        \\        inputs_dir: "targets/",
+        \\        isolated: { "libhost.a": "libhost_isolated.a" },
+        \\        x64musl: { inputs: ["libhost.a", app], isolated_inputs: ["crt1.o", "runner.a", app] },
+        \\        arm64musl: { inputs: ["libhost.a", app] },
+        \\
+    ));
+    defer allocator.free(source_copy);
+
+    var env = try base.CommonEnv.init(allocator, source_copy);
+    defer env.deinit(allocator);
+
+    const ast = try parse.file(allocator, &env);
+    defer ast.deinit();
+    try testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+
+    var diagnostic: TargetsConfigDiagnostic = undefined;
+    const config = (try TargetsConfig.fromAST(allocator, ast, &diagnostic)) orelse return error.TestUnexpectedResult;
+    defer config.deinit(allocator);
+
+    try expectIsolatedItems(config.getLinkSpec(.x64musl).?, &.{ "crt1.o", "runner.a", "app" });
+    try expectIsolatedItems(config.getLinkSpec(.arm64musl).?, &.{ "libhost_isolated.a", "app" });
+}
+
+test "a targets section without isolated inputs supports no isolated effects" {
+    const allocator = testing.allocator;
+
+    const source_copy = try allocator.dupe(u8, platformSourceWithTargets(
+        \\        inputs_dir: "targets/",
+        \\        x64musl: { inputs: ["libhost.a", app] },
+        \\
+    ));
+    defer allocator.free(source_copy);
+
+    var env = try base.CommonEnv.init(allocator, source_copy);
+    defer env.deinit(allocator);
+
+    const ast = try parse.file(allocator, &env);
+    defer ast.deinit();
+
+    var diagnostic: TargetsConfigDiagnostic = undefined;
+    const config = (try TargetsConfig.fromAST(allocator, ast, &diagnostic)) orelse return error.TestUnexpectedResult;
+    defer config.deinit(allocator);
+
+    try testing.expect(!config.supportsIsolatedEffects());
+    try expectIsolatedItems(config.getLinkSpec(.x64musl).?, null);
+}
+
+fn expectInvalidIsolatedSubstitution(
+    comptime targets: []const u8,
+    expected_problem: IsolatedSubstitutionProblem,
+    expected_file: []const u8,
+) (Allocator.Error || error{ TestExpectedEqual, TestExpectedError })!void {
+    const allocator = testing.allocator;
+
+    const source_copy = try allocator.dupe(u8, platformSourceWithTargets(targets));
+    defer allocator.free(source_copy);
+
+    var env = try base.CommonEnv.init(allocator, source_copy);
+    defer env.deinit(allocator);
+
+    const ast = try parse.file(allocator, &env);
+    defer ast.deinit();
+    try testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+
+    var diagnostic: TargetsConfigDiagnostic = undefined;
+    const result = TargetsConfig.fromAST(allocator, ast, &diagnostic);
+    if (result) |maybe_config| {
+        if (maybe_config) |config| config.deinit(allocator);
+        return error.TestExpectedError;
+    } else |err| {
+        try testing.expectEqual(error.InvalidTargetConfig, err);
+    }
+
+    try testing.expectEqual(expected_problem, diagnostic.isolated.problem);
+    try testing.expectEqualStrings(expected_file, diagnostic.isolated.file_name);
+}
+
+test "fromAST rejects an isolated entry that replaces no target's input" {
+    try expectInvalidIsolatedSubstitution(
+        \\        isolated: { "libhost.a": "libhost_isolated.a", "missing.a": "other.a" },
+        \\        x64musl: { inputs: ["libhost.a", app] },
+        \\
+    , .replaces_no_input, "missing.a");
+}
+
+test "fromAST rejects an isolated entry given twice" {
+    try expectInvalidIsolatedSubstitution(
+        \\        isolated: { "libhost.a": "a.a", "libhost.a": "b.a" },
+        \\        x64musl: { inputs: ["libhost.a", app] },
+        \\
+    , .duplicate_file, "libhost.a");
+}
+
+test "fromAST rejects an isolated entry that replaces a file with itself" {
+    try expectInvalidIsolatedSubstitution(
+        \\        isolated: { "libhost.a": "libhost.a" },
+        \\        x64musl: { inputs: ["libhost.a", app] },
+        \\
+    , .replaced_by_itself, "libhost.a");
+}
+
+test "fromAST rejects an isolated entry whose replacement is not a string" {
+    try expectInvalidIsolatedSubstitution(
+        \\        isolated: { "libhost.a": app },
+        \\        x64musl: { inputs: ["libhost.a", app] },
+        \\
+    , .expected_file_name, "libhost.a");
 }

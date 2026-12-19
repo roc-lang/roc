@@ -234,11 +234,18 @@ fn selectRunTargetForParsed(
 /// chooses one, except that its ordinary output need not be an executable:
 /// an isolated-effects link always produces one.
 pub fn selectIsolatedTarget(config: TargetsConfig, host_cpu_level: CpuLevel) ?TargetLinkSpec {
+    const link_spec = selectHostRunnableTarget(config, host_cpu_level) orelse return null;
+    return link_spec.isolated();
+}
+
+/// The target of `config` this machine runs, chosen as the default `roc`
+/// command chooses one whatever each target's output kind is.
+pub fn selectHostRunnableTarget(config: TargetsConfig, host_cpu_level: CpuLevel) ?TargetLinkSpec {
     const has_native_abi = hasNativeAbiTarget(config, host_cpu_level, false);
     for (config.getSupportedTargets()) |link_spec| {
         if (displacedByNativeAbi(link_spec.target, has_native_abi)) continue;
         if (!isRunnableOnHost(link_spec.target, host_cpu_level)) continue;
-        return link_spec.isolated();
+        return link_spec;
     }
     return null;
 }

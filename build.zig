@@ -6435,6 +6435,7 @@ fn addMachineCodeShimLib(
     while (eval_imports.next()) |entry| shim_eval.addImport(entry.key_ptr.*, entry.value_ptr.*);
     machine_code_shim_lib.root_module.addImport("eval", shim_eval);
     machine_code_shim_lib.root_module.addImport("ipc", roc_modules.ipc);
+    machine_code_shim_lib.root_module.addImport("sljmp", roc_modules.sljmp);
     machine_code_shim_lib.root_module.addImport("lir", roc_modules.lir);
     machine_code_shim_lib.root_module.addImport("vendor_parse_float", roc_modules.vendor_parse_float);
     machine_code_shim_lib.root_module.addImport("vendor_ryu", roc_modules.vendor_ryu);

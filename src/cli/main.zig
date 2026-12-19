@@ -1452,7 +1452,7 @@ fn generatePlatformHostShimFromLirData(
     package_symbols: []const []const u8,
     embedded_lir_image: ?[]const u8,
     image_cache_len: usize,
-    default_run_start: bool,
+    process_start: llvm_codegen.MonoLlvmCodeGen.ShimProcessStart,
     debug: bool,
 ) (Allocator.Error || error{ CliError, LLVMCompilationFailed })!?[]const u8 {
     // Check if LLVM is available (this is a compile-time check)
@@ -1494,7 +1494,7 @@ fn generatePlatformHostShimFromLirData(
         hosted_symbols,
         package_symbols,
         embedded_lir_image,
-        default_run_start,
+        process_start,
     ) catch |err| {
         return ctx.fail(.{ .shim_generation_failed = .{ .err = err } });
     };
@@ -1520,7 +1520,11 @@ fn generatePlatformHostShimFromLirData(
     std.mem.writeInt(u64, &image_len_bytes, @intCast(image_cache_len), .little);
     hash.update(&image_len_bytes);
     hash.update(if (embedded_lir_image != null) "embed" else "dispatch");
-    hash.update(if (default_run_start) "default-run-start" else "host-provided-start");
+    hash.update(switch (process_start) {
+        .host => "host-provided-start",
+        .default_run => "default-run-start",
+        .default_isolated => "default-isolated-start",
+    });
     for (entrypoint_names) |name| {
         hash.update(name);
         hash.update(&[_]u8{0});
@@ -1603,7 +1607,7 @@ fn generatePlatformHostShim(
     target: RocTarget,
     lir_image: []const u8,
     embed_image: bool,
-    default_run_start: bool,
+    process_start: llvm_codegen.MonoLlvmCodeGen.ShimProcessStart,
     debug: bool,
 ) (Allocator.Error || error{ CliError, LLVMCompilationFailed })!?[]const u8 {
     // Check if LLVM is available before viewing the image.
@@ -1638,7 +1642,7 @@ fn generatePlatformHostShim(
         &.{},
         if (embed_image) lir_image else null,
         lir_image.len,
-        default_run_start,
+        process_start,
         debug,
     );
 }
@@ -2342,12 +2346,13 @@ const PlatformShimSource = union(enum) {
     isolated: *const lir.CheckedPipeline.LoweredProgram,
 };
 
-/// The host executable a shared-memory run launches: the platform's host
-/// linked with the shim library and a generated platform shim, cached by
-/// the checked host interface and the link inputs.
 fn updateHashBool(hasher: *base.Sha256, value: bool) void {
     hasher.update(if (value) "\x01" else "\x00");
 }
+
+/// The host executable a shared-memory run launches: the platform's host
+/// linked with the shim library and a generated platform shim, cached by
+/// the checked host interface and the link inputs.
 
 fn fileContentsDigest(ctx: *CliCtx, path: []const u8) CliError![32]u8 {
     const file = std.Io.Dir.cwd().openFile(ctx.io.std_io, path, .{}) catch |err| {
@@ -2513,6 +2518,9 @@ const RunShimHost = struct {
     /// run without one.
     cache: ?*CacheManager,
     enable_debug: bool,
+    /// The host is the compiler's own default platform: its startup object
+    /// and the rest of its inputs are linked around the platform's items.
+    default_platform: bool = false,
 
     const cache_scope = "run-host";
 
@@ -2577,7 +2585,7 @@ const RunShimHost = struct {
         self: *const RunShimHost,
         ctx: *CliCtx,
         entrypoint_names: []const []const u8,
-        hosted_symbols: []const []const u8,
+        hosted_symbols: ?[]const []const u8,
         platform_shim_source: PlatformShimSource,
         referenced_hosted_symbols: []const []const u8,
         run_package_objects: RunPackageObjects,
@@ -2623,7 +2631,7 @@ const RunShimHost = struct {
                     run_package_objects.symbols,
                     null,
                     0,
-                    false,
+                    .host,
                     enable_debug,
                 );
             },
@@ -2635,7 +2643,7 @@ const RunShimHost = struct {
                 selected_target,
                 shm_image_bytes,
                 false,
-                false,
+                .host,
                 enable_debug,
             ),
             .isolated => |lowered| try generatePlatformHostShimFromLirData(
@@ -2650,7 +2658,7 @@ const RunShimHost = struct {
                 run_package_objects.symbols,
                 null,
                 0,
-                false,
+                if (self.default_platform) .default_isolated else .host,
                 enable_debug,
             ),
         };
@@ -2668,6 +2676,13 @@ const RunShimHost = struct {
 
         // Process each link item in order
         var host_input_paths = std.ArrayList([]const u8).empty;
+
+        var default_inputs = std.array_list.Managed([]const u8).init(ctx.arena);
+        if (self.default_platform) {
+            try appendDefaultPlatformLinkInputs(ctx, &default_inputs, temp_dir_path, selected_target);
+            try object_files.append(default_inputs.items[0]);
+            try host_input_paths.appendSlice(ctx.arena, default_inputs.items);
+        }
 
         for (platform_link.items) |item| {
             switch (item) {
@@ -2714,9 +2729,14 @@ const RunShimHost = struct {
             }
         }
 
+        if (self.default_platform) try object_files.appendSlice(default_inputs.items[1..]);
+
         // Carry the target's runtime ABI into the linker without reconstructing
         // it from the object format or platform inputs.
-        const target_abi = linker.TargetAbi.fromRocTarget(platform_link.target);
+        const target_abi = if (self.default_platform)
+            buildLinkAbi(platform_link.target, true)
+        else
+            linker.TargetAbi.fromRocTarget(platform_link.target);
         std.log.debug("Target ABI: {?}", .{target_abi});
 
         // No pre/post files needed - everything comes from link spec in order
@@ -2735,10 +2755,10 @@ const RunShimHost = struct {
             host_input_paths.items,
             referenced_hosted_symbols,
             target_name,
-            false,
+            self.default_platform,
         );
 
-        const link_config = linker.LinkConfig{
+        var link_config = linker.LinkConfig{
             .target_abi = target_abi,
             .output_path = self.exe_path,
             .object_files = object_files.items,
@@ -2750,6 +2770,11 @@ const RunShimHost = struct {
             .platform_files_dir = platform_files_dir,
             .scratch_dir = temp_dir_path,
         };
+        if (self.default_platform) {
+            link_config.target_format = linker.TargetFormat.detectFromOs(selected_target.toOsTag());
+            link_config.target_os = selected_target.toOsTag();
+            link_config.target_arch = selected_target.toCpuArch();
+        }
 
         linker.link(ctx, link_config) catch |err| {
             return failLink(ctx, err, @tagName(platform_link.target));
@@ -3577,7 +3602,7 @@ fn rocRunDefaultAppSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, staged
             if (boxy_runtime) backend.boxy_runtime_symbols else &.{},
             null,
             0,
-            true,
+            .default_run,
             enable_debug,
         )) orelse return ctx.fail(.{ .shim_generation_failed = .{ .err = error.LLVMCompilationFailed } });
 
@@ -8652,7 +8677,11 @@ fn rocBuildDefaultApp(ctx: *CliCtx, args: cli_args.BuildArgs, staged: *default_a
     try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = platform_main_path, .data = defaultBuildPlatformSource(args) });
     try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = echo_module_path, .data = echo_platform.echo_module_source });
 
-    try writeDefaultWindowsRuntime(ctx, platform_dir, args);
+    if (args.target) |name| {
+        if (RocTarget.fromString(name)) |target| try writeDefaultWindowsRuntime(ctx, platform_dir, target);
+    } else {
+        try writeDefaultWindowsRuntime(ctx, platform_dir, roc_target.host_cpu.nativeTarget());
+    }
 
     var synthetic_args = args;
     synthetic_args.path = app_path;
@@ -8673,11 +8702,7 @@ fn rocBuildDefaultApp(ctx: *CliCtx, args: cli_args.BuildArgs, staged: *default_a
 
 /// Writes the embedded C runtime a Windows default-platform link declares as
 /// explicit inputs. Neither Windows ABI takes anything from the machine.
-fn writeDefaultWindowsRuntime(ctx: *CliCtx, platform_dir: []const u8, args: cli_args.BuildArgs) CliMainError!void {
-    const target = if (args.target) |name|
-        RocTarget.fromString(name) orelse return
-    else
-        roc_target.host_cpu.nativeTarget();
+fn writeDefaultWindowsRuntime(ctx: *CliCtx, platform_dir: []const u8, target: RocTarget) CliMainError!void {
     const abi = target.windowsAbi() orelse return;
     const target_dir = try std.fs.path.join(ctx.arena, &.{ platform_dir, "targets", @tagName(target) });
     try std.Io.Dir.cwd().createDirPath(ctx.io.std_io, target_dir);
@@ -13359,7 +13384,7 @@ fn rocBuildEmbedded(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildRe
         target,
         lir_image,
         true,
-        false,
+        .host,
         enable_debug,
     );
 
@@ -18058,15 +18083,20 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     // Top-level `expect!`s run after the pure expects, each in a process
     // linked with the platform's isolated-effects host. A platform that
     // cannot run them is reported before anything runs.
-    const isolated_roots: []CliIsolatedTestRoot = if (args.pure.runsEffectful())
+    const collected_isolated_roots: []CliIsolatedTestRoot = if (args.pure.runsEffectful())
         try collectCliIsolatedTestRoots(ctx.gpa, modules)
     else
         try ctx.gpa.alloc(CliIsolatedTestRoot, 0);
-    defer ctx.gpa.free(isolated_roots);
-    const isolated_link: ?RunPlatformLink = if (isolated_roots.len != 0)
-        try requireIsolatedTestLink(ctx, &build_env, args.path)
+    defer ctx.gpa.free(collected_isolated_roots);
+    const isolated_link: ?IsolatedTestLink = if (collected_isolated_roots.len != 0)
+        requireIsolatedTestLink(ctx, &build_env) catch |err| {
+            reporter.fail();
+            try ctx.renderProblemsTo(stderr);
+            return err;
+        }
     else
         null;
+    const isolated_roots: []const CliIsolatedTestRoot = if (isolated_link != null) collected_isolated_roots else &.{};
 
     const specialization_strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt);
 
@@ -18322,7 +18352,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
             total.modules_with_tests += summary.modules_with_tests;
         }
     }
-    if (isolated_link) |link| try runCliIsolatedTests(
+    if (isolated_link) |link| runCliIsolatedTests(
         ctx,
         &build_env,
         args,
@@ -18332,7 +18362,11 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         runtime_config.target,
         &module_results,
         &total,
-    );
+    ) catch |err| {
+        reporter.fail();
+        try ctx.renderProblemsTo(stderr);
+        return err;
+    };
     try coalesceInlineExpectResults(ctx.gpa, module_results.items, &total);
     total.modules_with_tests = test_plan.modules_with_tests;
     total.diagnostic_errors = diag.errors;
@@ -18402,15 +18436,22 @@ fn isolatedTestPlanMetadata(root: CliIsolatedTestRoot, isolated_index: usize, re
     };
 }
 
+/// What `roc test` links this machine's isolated-effects processes from.
+const IsolatedTestLink = union(enum) {
+    /// The selected platform's isolated-effects link.
+    platform: RunPlatformLink,
+    /// The compiler's default platform, for a root no platform was selected
+    /// for. Its inputs are staged where the link runs.
+    default_platform,
+};
+
 /// The isolated-effects link `roc test` runs this machine's `expect!`s
-/// with, or the reported reason there is none.
-fn requireIsolatedTestLink(ctx: *CliCtx, build_env: *BuildEnv, path: []const u8) CliMainError!RunPlatformLink {
-    const root_file = build_env.getPlatformRootFile() orelse
-        return ctx.fail(.{ .effectful_expect_without_platform = .{ .path = path } });
-    const config = build_env.getPlatformTargetsConfig() orelse {
-        renderValidationError(ctx, .{ .missing_targets_section = .{ .platform_path = root_file } });
-        return error.PlatformNotSupported;
-    };
+/// with. Null when the platform declares none for any target, which checking
+/// reports at each `expect!`. Otherwise a missing link is reported here.
+fn requireIsolatedTestLink(ctx: *CliCtx, build_env: *BuildEnv) CliMainError!?IsolatedTestLink {
+    const root_file = build_env.getPlatformRootFile() orelse return .default_platform;
+    const config = build_env.getPlatformTargetsConfig() orelse return null;
+    if (!config.supportsIsolatedEffects()) return null;
     const spec = target_selection.selectIsolatedTarget(config, roc_target.host_cpu.level()) orelse
         return ctx.fail(.{ .isolated_effects_unsupported = .{
             .platform_path = root_file,
@@ -18420,7 +18461,41 @@ fn requireIsolatedTestLink(ctx: *CliCtx, build_env: *BuildEnv, path: []const u8)
         _ = try build_env.renderDiagnostics(ctx.io.stderr(), ctx.reportConfig(.stderr));
         return err;
     };
-    return try RunPlatformLink.init(ctx.arena, .{ .root_file = root_file, .config = config }, spec, build_env.getPlatformBundleHash());
+    return .{ .platform = try RunPlatformLink.init(ctx.arena, .{ .root_file = root_file, .config = config }, spec, build_env.getPlatformBundleHash()) };
+}
+
+/// Stage the default platform under `temp_dir_path` and return the link of
+/// the target this machine runs. The default platform's host is the
+/// compiler's own startup object, so the isolated-effects link differs from
+/// the ordinary one only in what the compiler generates for `app`.
+fn stageDefaultIsolatedLink(ctx: *CliCtx, temp_dir_path: []const u8) CliMainError!RunPlatformLink {
+    const source = try ctx.arena.dupe(u8, echo_platform.platform_main_source);
+    var env = try base.CommonEnv.init(ctx.gpa, source);
+    defer env.deinit(ctx.gpa);
+    const ast = try parse.file(ctx.gpa, &env);
+    defer ast.deinit();
+    var diagnostic: roc_target.TargetsConfigDiagnostic = undefined;
+    const config = (roc_target.TargetsConfig.fromAST(ctx.arena, ast, &diagnostic) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidTargetConfig => base.invariant("roc test invariant violated: the default platform's targets section is invalid", .{}),
+    }) orelse base.invariant("roc test invariant violated: the default platform has no targets section", .{});
+    const spec = target_selection.selectHostRunnableTarget(config, roc_target.host_cpu.level()) orelse
+        return ctx.fail(.{ .isolated_effects_unsupported = .{
+            .platform_path = "the default platform",
+            .target = @tagName(roc_target.host_cpu.nativeTarget()),
+        } });
+
+    const platform_dir = try std.fs.path.join(ctx.arena, &.{ temp_dir_path, default_app.platform_dir_name });
+    std.Io.Dir.cwd().createDirPath(ctx.io.std_io, platform_dir) catch |err| {
+        return ctx.fail(.{ .directory_create_failed = .{ .path = platform_dir, .err = err } });
+    };
+    try writeDefaultWindowsRuntime(ctx, platform_dir, spec.target);
+    return RunPlatformLink.init(
+        ctx.arena,
+        .{ .root_file = try std.fs.path.join(ctx.arena, &.{ platform_dir, "main.roc" }), .config = config },
+        spec,
+        null,
+    );
 }
 
 /// Lower a `.boxy` command's `expect!` roots as a program of their own.
@@ -18474,13 +18549,23 @@ fn runCliIsolatedTests(
     ctx: *CliCtx,
     build_env: *BuildEnv,
     args: cli_args.TestArgs,
-    link: RunPlatformLink,
+    test_link: IsolatedTestLink,
     roots: []const CliIsolatedTestRoot,
     shared: ?*lir.CheckedPipeline.LoweredProgram,
     target_config: lir.CheckedPipeline.TargetConfig,
     module_results: *std.ArrayList(CliModuleTestResult),
     total: *CliTestRunSummary,
 ) CliMainError!void {
+    const temp_dir_path = createUniqueTempDir(ctx) catch |err| {
+        return ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
+    };
+    defer releaseScratchDir(ctx, temp_dir_path);
+    const default_platform = test_link == .default_platform;
+    const link: RunPlatformLink = switch (test_link) {
+        .platform => |platform_link| platform_link,
+        .default_platform => try stageDefaultIsolatedLink(ctx, temp_dir_path),
+    };
+
     var owned_program: ?lir.CheckedPipeline.LoweredProgram = null;
     defer if (owned_program) |*program| program.deinit();
     const program: *lir.CheckedPipeline.LoweredProgram = shared orelse lowered: {
@@ -18543,14 +18628,18 @@ fn runCliIsolatedTests(
     shm_owned = false;
     defer closeSharedMemoryHandle(shm_handle);
 
-    // Link the platform's isolated-effects host with the machine-code shim,
-    // or take the executable an earlier command filed.
-    const temp_dir_path = createUniqueTempDir(ctx) catch |err| {
-        return ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
-    };
-    defer releaseScratchDir(ctx, temp_dir_path);
+    // Link the isolated-effects host with the machine-code shim, or take
+    // the executable an earlier command filed.
     const exe_path = try std.fs.path.join(ctx.arena, &.{ temp_dir_path, if (is_windows) "roc-isolated-effects.exe" else "roc-isolated-effects" });
-    const hosted_symbols = if (build_env.getPlatformLinkSymbols()) |symbols| symbols.hosted else
+    const referenced_hosted_symbols = try hostedSymbolsFromLir(ctx.arena, &program.lir_result.store);
+    // A platform's shim lists every hosted function its header declares, so
+    // the executable serves every program of that platform. The default
+    // platform has no header to read them from, and lists the ones called.
+    const hosted_symbols: ?[]const []const u8 = if (default_platform)
+        null
+    else if (build_env.getPlatformLinkSymbols()) |symbols|
+        symbols.hosted
+    else
         base.invariant("roc test invariant violated: the isolated-effects platform has no link symbols", .{});
     var run_package_objects: RunPackageObjects = .{};
     const boxy_runtime = program.lir_result.store.runtime_contract == .boxy;
@@ -18560,15 +18649,23 @@ fn runCliIsolatedTests(
     }
     var identity_hasher = base.Sha256.init(.{});
     updateHashBytes(&identity_hasher, "roc-isolated-effects-host-v1");
-    updateHashU32(&identity_hasher, @intCast(hosted_symbols.len));
-    for (hosted_symbols) |symbol| updateHashBytes(&identity_hasher, symbol);
+    updateHashBool(&identity_hasher, default_platform);
+    const identity_symbols = hosted_symbols orelse referenced_hosted_symbols;
+    updateHashU32(&identity_hasher, @intCast(identity_symbols.len));
+    for (identity_symbols) |symbol| updateHashBytes(&identity_hasher, symbol);
     updateHashBool(&identity_hasher, boxy_runtime);
     if (boxy_runtime) {
-        if (EmbeddedTargetObjects.native.boxy_runtime_digest) |digest| identity_hasher.update(&digest);
+        if (EmbeddedTargetObjects.forTarget(link.target).boxy_runtime_digest) |digest| identity_hasher.update(&digest);
     }
-    const shim_host = try RunShimHost.init(ctx, .machine_code, link, if (args.no_cache) null else build_env.cache_manager, temp_dir_path, exe_path, &.{}, identity_hasher.finalResult());
+    if (default_platform) {
+        const embedded = EmbeddedTargetObjects.forTarget(link.target);
+        if (embedded.default_platform_link_digest) |digest| identity_hasher.update(&digest);
+        if (embedded.default_compiler_rt_link_digest) |digest| identity_hasher.update(&digest);
+    }
+    var shim_host = try RunShimHost.init(ctx, .machine_code, link, if (args.no_cache) null else build_env.cache_manager, temp_dir_path, exe_path, &.{}, identity_hasher.finalResult());
+    shim_host.default_platform = default_platform;
     if (!shim_host.restore(ctx)) {
-        try shim_host.link(ctx, &.{}, hosted_symbols, .{ .isolated = program }, try hostedSymbolsFromLir(ctx.arena, &program.lir_result.store), run_package_objects);
+        try shim_host.link(ctx, &.{}, hosted_symbols, .{ .isolated = program }, referenced_hosted_symbols, run_package_objects);
         shim_host.publish();
     }
 
@@ -18660,8 +18757,10 @@ fn cliTestResultItemFromIsolatedOutcome(
     if (outcome.events_truncated) {
         item.transcript = try appendCliTestTranscriptEvent(ctx.gpa, item.transcript, .stderr, .host_output, "(some `dbg` and `expect` output was dropped because there was too much of it)\n");
     }
+    // What a failing expect's process wrote is part of its report, so both
+    // of its streams go where the report goes.
     if (outcome.stdout.len != 0) {
-        item.transcript = try appendCliTestTranscriptEvent(ctx.gpa, item.transcript, .stdout, .host_output, outcome.stdout);
+        item.transcript = try appendCliTestTranscriptEvent(ctx.gpa, item.transcript, .stderr, .host_output, outcome.stdout);
     }
     if (outcome.stderr.len != 0) {
         item.transcript = try appendCliTestTranscriptEvent(ctx.gpa, item.transcript, .stderr, .host_output, outcome.stderr);

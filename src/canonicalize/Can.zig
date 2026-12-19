@@ -22742,10 +22742,13 @@ fn injectEchoPlatform(self: *Self) std.mem.Allocator.Error!void {
     try self.env.store.scratch.?.patterns.append(arg_pattern_idx);
     const args_span = try self.env.store.patternSpanFrom(patterns_start);
 
-    // Create e_hosted_lambda expression (sole hosted function)
+    // Create e_hosted_lambda expression (sole hosted function). Its linker
+    // symbol is the one the default platform's header gives `Echo.line!`,
+    // which the default platform's startup object defines.
+    const symbol_ident = try self.env.insertIdent(base.Ident.for_text(builtins.shim_symbols.roc_default_echo_line));
     const expr_idx = try self.env.addExpr(.{
         .e_hosted_lambda = .{
-            .symbol_name = echo_ident,
+            .symbol_name = symbol_ident,
             .args = args_span,
         },
     }, synthetic_region);

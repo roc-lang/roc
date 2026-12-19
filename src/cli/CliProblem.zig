@@ -190,12 +190,6 @@ pub const CliProblem = union(enum) {
         app_path: []const u8,
     },
 
-    /// A file has a top-level `expect!` but nothing supplies a platform to
-    /// run its effects
-    effectful_expect_without_platform: struct {
-        path: []const u8,
-    },
-
     /// A file has a top-level `expect!` but its platform cannot run effects
     /// in isolation on this machine
     isolated_effects_unsupported: struct {
@@ -494,7 +488,6 @@ pub const CliProblem = union(enum) {
             .wasm_host_parameter_limit,
             .file_not_found,
             .no_platform_found,
-            .effectful_expect_without_platform,
             .isolated_effects_unsupported,
             .platform_requires_app,
             .build_not_supported_for_headerless,
@@ -566,7 +559,6 @@ pub const CliProblem = union(enum) {
             .temp_dir_failed => |info| try createTempDirFailedReport(allocator, info),
             .cache_dir_unavailable => |info| try createCacheDirUnavailableReport(allocator, info),
             .no_platform_found => |info| try createNoPlatformFoundReport(allocator, info),
-            .effectful_expect_without_platform => |info| try createEffectfulExpectWithoutPlatformReport(allocator, info),
             .isolated_effects_unsupported => |info| try createIsolatedEffectsUnsupportedReport(allocator, info),
             .platform_requires_app => |info| try createPlatformRequiresAppReport(allocator, info),
             .platform_source_not_found => |info| try createPlatformSourceNotFoundReport(allocator, info),
@@ -1046,14 +1038,6 @@ fn createNoPlatformFoundReport(allocator: Allocator, info: anytype) Allocator.Er
     try report.document.addCodeBlock(
         \\app [main] { pf: platform "https://..." }
     );
-
-    return report;
-}
-
-fn createEffectfulExpectWithoutPlatformReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
-    var report = try Report.initWithPath(allocator, "No Platform For Effectful Expects", "The file ", info.path, " has a top-level `expect!`, but no platform is available to run its effects.", .fatal, .build);
-
-    try report.document.addText("An `expect!` runs its effects through a platform. Test the file from an app that names one, or pass that app with `--main`. To run only the pure `expect`s, pass `--pure=only`.");
 
     return report;
 }

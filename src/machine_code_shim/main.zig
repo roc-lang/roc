@@ -13,6 +13,7 @@ const backend = @import("backend");
 const instruction_cache = backend.dev.instruction_cache;
 const builtins = @import("builtins");
 const ipc = @import("ipc");
+const sljmp = @import("sljmp");
 const shim_host_abi = @import("shim_host_abi");
 const shim_io = @import("shim_io");
 
@@ -269,13 +270,21 @@ fn isolatedExpectFailed(bytes: [*]const u8, len: usize) callconv(.c) void {
     isolated_recorder.?.record(.expect_failed, bytes, len);
 }
 
-/// Record the crash for the compiler command, then let the host end the
-/// process. The compiler command reports the crash, so an isolated-effects
-/// host's `roc_crashed` only has to stop.
+/// Where a crash in the isolated entrypoint resumes: inside
+/// `roc_isolated_run`, which then returns to the host.
+var isolated_crash_return: sljmp.JmpBuf = undefined;
+var isolated_crash_return_set = false;
+
+/// Record the crash for the compiler command and leave the Roc code. The
+/// compiler command reports the crash, so the host is not told about it:
+/// `roc_isolated_run` returns to the host as it does when the entrypoint
+/// returns. Only a target with no way back to `roc_isolated_run`, or a crash
+/// outside the entrypoint, ends the process through the host's `roc_crashed`.
 fn isolatedCrashed(bytes: [*]const u8, len: usize) callconv(.c) noreturn {
     const run = isolated_recorder.?;
     run.record(.crashed, bytes, len);
-    run.slot.setState(.crashed);
+    if (run.slot.getState() == .running) run.slot.setState(.crashed);
+    if (isolated_crash_return_set) sljmp.longjmp(&isolated_crash_return, 1);
     builtins.host_abi.extern_host.roc_crashed(bytes, len);
     @trap();
 }
@@ -1165,10 +1174,14 @@ comptime {
     @export(&shimIsolatedRun, .{ .name = shim_symbols.roc_isolated_run });
 }
 
-/// Run the entrypoint this process was started for and record its result
+/// Run the entrypoint this process was started for and record what it did
 /// (design.md "Isolated Effects"). An isolated-effects host calls this once,
 /// between its own setup and teardown.
-fn shimIsolatedRun() callconv(.c) void {
+///
+/// Returns whether the entrypoint ran to its end. When it crashed instead,
+/// the crash is already recorded and whatever the Roc code had allocated was
+/// abandoned, so a host that checks for leaks at teardown should not.
+fn shimIsolatedRun() callconv(.c) bool {
     stack_probe.retain();
     const ops = shim_host_abi.getOps();
     const state = ensureRuntimeState(ops);
@@ -1177,10 +1190,20 @@ fn shimIsolatedRun() callconv(.c) void {
     if (run.slot.getState() != .assigned) ops.crash("roc_isolated_run was called more than once");
 
     run.slot.setState(.running);
+    if (sljmp.supported) {
+        isolated_crash_return_set = true;
+        if (sljmp.setjmp(&isolated_crash_return) != 0) {
+            // The entrypoint crashed, and `isolatedCrashed` recorded it.
+            isolated_crash_return_set = false;
+            return false;
+        }
+    }
     var result: u8 align(16) = 0;
     executeDevEntrypoint(state.program, run.slot.ordinal, ops, &result, null);
+    isolated_crash_return_set = false;
     run.slot.result = result;
     run.slot.setState(.returned);
+    return true;
 }
 
 fn shimGetOps() callconv(.c) *anyopaque {
