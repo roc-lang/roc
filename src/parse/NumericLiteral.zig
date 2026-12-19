@@ -1538,7 +1538,7 @@ test "parse enormous positive scientific exponent without expanding zeros" {
     try std.testing.expectEqual(@as(usize, 0), literal.after.len);
 }
 
-fn expectBase256MatchesBigInt(text: []const u8, prefix_len: usize, radix: u8) !void {
+fn expectBase256MatchesBigInt(text: []const u8, prefix_len: usize, radix: u8) (Allocator.Error || error{ InvalidBase, InvalidCharacter, TestUnexpectedResult, TestExpectedEqual })!void {
     var literal = try parse(std.testing.allocator, text, .int);
     defer literal.deinit(std.testing.allocator);
     try std.testing.expect(literal.is_materialized);
@@ -1618,7 +1618,7 @@ test "a large exponent converts to the exact power of ten" {
     try std.testing.expectEqualSlices(u8, expected_bytes, literal.before);
 }
 
-fn decimalConversionStepsFor(text: []const u8) !u64 {
+fn decimalConversionStepsFor(text: []const u8) Allocator.Error!u64 {
     test_decimal_conversion_steps = 0;
     var literal = try parse(std.testing.allocator, text, .frac);
     defer literal.deinit(std.testing.allocator);
