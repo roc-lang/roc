@@ -1746,6 +1746,11 @@ rejected_tuple_accesses: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
 /// some caller can still pin) of one judgment event. Init-allocated; cleared
 /// and rebuilt per event.
 pinnable_vars: collections.EpochBitSet(Var, .unlisted),
+/// Scratch for the ambiguity judgment: vars reachable from the parameters of
+/// the lambdas the judged definition checked (rebuilt per judgment event).
+/// They pin only a dispatch on a value of the receiver's type, never an
+/// instantiated `where` contract (`judgeAmbiguityCandidate`).
+lambda_param_pinnable: collections.EpochBitSet(Var, .unlisted),
 /// Scratch for the ambiguity verdict apply: dispatcher vars already reported,
 /// shared by the instantiation and creation applies to avoid double-reporting.
 reported_dispatch_vars: collections.DenseMap(Var, void),
@@ -2345,6 +2350,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .pending_tuple_accesses = .boundary,
     .rejected_tuple_accesses = .settled,
     .pinnable_vars = .scratch,
+    .lambda_param_pinnable = .scratch,
     .reported_dispatch_vars = .keyed,
     .ambiguity_verdict_vars = .scratch,
     .external_pinnable = .scratch,
@@ -5169,6 +5175,7 @@ fn initAssumePrepared(
         .binder_source_exprs = collections.DenseMap(CIR.Pattern.Idx, CIR.Expr.Idx).init(gpa),
         .has_can_diagnostics = if (cir.store.scratch) |scratch| scratch.diagnostics.top() > 0 else false,
         .pinnable_vars = collections.EpochBitSet(Var, .unlisted).init(gpa),
+        .lambda_param_pinnable = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .use_instance_by_fn_var = collections.DenseMap(Var, u32).init(gpa),
         .own_dispatch_exprs = collections.DenseMap(Var, CIR.Expr.Idx).init(gpa),
         .callee_use_calls = collections.DenseMap(CIR.Expr.Idx, CIR.Expr.Idx).init(gpa),
@@ -19697,10 +19704,13 @@ fn markRetiredPatternBindersErroneous(self: *Self, pattern_idx: CIR.Pattern.Idx)
 ///   reported as undetermined. Generalized entries are deliberately NOT skipped: a
 ///   generalized literal stays open and resolves per instantiation, which is
 ///   exactly why its chain is pinnable.
-/// - Everything reachable from the given lambda parameter spans (recorded as
-///   each lambda was checked—explicit upstream data): a direct dispatch
-///   hidden inside an uncalled function value can still be pinned when that
-///   function is called.
+///
+/// Everything reachable from the given lambda parameter spans (recorded as
+/// each lambda was checked—explicit upstream data) goes to the separate
+/// `lambda_param_pinnable`. A dispatch on a value of the receiver's type
+/// hidden inside a function value runs only once a call supplies that value,
+/// so those parameters can still pin it; an instantiated `where` contract can
+/// run on the type alone, so they never pin it (`judgeAmbiguityCandidate`).
 ///
 /// At a generalization event the inputs are the generalizing definition's own
 /// scheme root, open literals, and lambdas (`*_def_start` cursors); at the
@@ -19762,9 +19772,10 @@ fn finishAmbiguityPinnableSets(
         try self.collectReachableVars(resolved.var_, &self.pinnable_vars);
     }
 
+    self.lambda_param_pinnable.clearRetainingCapacity();
     for (lambda_param_spans) |arg_span| {
         for (self.cir.store.slicePatterns(arg_span)) |pattern_idx| {
-            try self.collectReachableVars(ModuleEnv.varFrom(pattern_idx), &self.pinnable_vars);
+            try self.collectReachableVars(ModuleEnv.varFrom(pattern_idx), &self.lambda_param_pinnable);
         }
     }
 
@@ -21012,9 +21023,9 @@ const AmbiguitySelection = struct {
 ///   constraint's body actually requires the method or an in-module dispatch
 ///   uses it. The caller-pinnability test in `judgeAmbiguityCandidate` then
 ///   distinguishes a valid polymorphic obligation (the receiver reaches the
-///   exported scheme interface or a generalized instantiated function's
-///   arguments) from a body-local dead end. This applies equally to direct
-///   discards and values discarded through local aliases.
+///   exported scheme interface, or is an argument type of a generalized
+///   instantiated function) from a body-local dead end. This applies equally
+///   to direct discards and values discarded through local aliases.
 /// - A receiver carrying a literal-conversion constraint is never reported as
 ///   ambiguous: defaulting owns it. The selection still identifies a
 ///   body-required non-literal contract, when present, because the shared
@@ -21134,10 +21145,18 @@ fn selectAmbiguityConstraint(
 /// Variables exported through the enclosing scheme's arguments or result still
 /// count, but lambda parameters local to the already-instantiated call do not
 /// (issue 9657: a receiver pinned to a type that lacks the method). Everything
-/// else uses the broader set: its dispatch lives in another body (the
-/// body-forced hole, issue 9644) or is a direct dispatch on a value a future
-/// call can still pin, so an (even nested) lambda parameter an enclosing caller
-/// can pin is not a dead end.
+/// else uses the broader set: the scheme interface, open literals and the
+/// requirement relations.
+///
+/// Lambda parameters (`lambda_param_pinnable`) pin only a dispatch on a value
+/// of the receiver's type: that value exists only once a caller supplies one.
+/// They never pin an instantiated `where` contract the scheme's body requires
+/// (the body-forced hole, issue 9644). That body can dispatch on the type
+/// alone (`Json.parse` calls `Shape.parser_for`, `Iter.sum` calls
+/// `item.default`), and a lambda's caller can supply a value of the
+/// parameter's type that leaves the receiver open (`run = |f| f([])` calling
+/// `|l| Json.to_str(l)`), so the contract would run with no owner. Generalized
+/// rank pins nothing either.
 fn judgeAmbiguityCandidate(
     self: *Self,
     candidate: AmbiguityCandidate,
@@ -21173,27 +21192,45 @@ fn judgeAmbiguityCandidate(
     }
 
     // A generalized constrained function value can outlive this judgment even
-    // when a temporary scheme copy is absent from the current outer root. Its
-    // future caller can pin receivers that occur in the function's arguments.
-    // Result-only receivers do not qualify here: they must escape through the
-    // enclosing scheme interface (covered by the sets below), which distinguishes
-    // a generic wrapper from a discarded Json.parse result.
+    // when a temporary scheme copy is absent from the current outer root. A
+    // future call of it can pin a receiver that is one of the function's
+    // argument types: the call supplies a value of exactly that type, and a
+    // value of a type nothing determines exists only where a dispatch that is
+    // judged on its own produced it. A use that is a call's callee (direct or
+    // forwarded through a block, conditional, or match) has no future call: its
+    // arguments are the ones this call supplies, so it is judged by the sets
+    // below. A receiver reachable from a lambda parameter never qualifies
+    // either: higher-order calls like `(|f| f(v))(Json.to_str)` or
+    // `List.map(xs, Json.to_str)` inside an enclosing function still leave the
+    // contract unpinned when the lambda parameter is unpinned. A receiver that
+    // is only a component of an argument's type does not qualify either: the
+    // argument can leave it open (an empty list, an `Err`, a function), as
+    // `Iter.sum(List.iter(xs))` does when `xs` is empty. Result-only receivers
+    // must escape through the enclosing scheme interface (covered by the sets
+    // below), which distinguishes a generic wrapper from a discarded
+    // Json.parse result.
+    const use_is_called = selection != null and self.calleeUseConsumer(selection.?.constraint.fn_var) != null;
     if (!candidate.requires_current_resolution and
         only_where_clause_contracts and
+        !use_is_called and
+        !self.lambda_param_pinnable.contains(resolved_var) and
         resolved_rank == .generalized and
         candidate.source == .instantiation and
-        try self.instantiationArgumentsCanPin(candidate.instantiation_expr.get(), resolved_var))
+        self.receiverIsInstantiatedArgument(candidate.instantiation_expr.get(), resolved_var))
     {
         return;
     }
 
+    const contract = selection != null and selection.?.is_instantiated_where_clause;
     const pinnable = if (candidate.requires_current_resolution or
-        (selection != null and
-            selection.?.is_instantiated_where_clause and
-            selection.?.where_dispatch_use != null))
+        (contract and selection.?.where_dispatch_use != null))
         self.external_pinnable.contains(resolved_var)
+    else if (self.pinnable_vars.contains(resolved_var))
+        true
+    else if (contract)
+        false
     else
-        self.pinnable_vars.contains(resolved_var);
+        self.lambda_param_pinnable.contains(resolved_var);
     if (pinnable) return;
 
     // An unpinned scheme instantiation with a default is not ambiguous. Its
@@ -21235,20 +21272,19 @@ fn isFinalCodecInstanceCopy(self: *Self, resolved_var: Var) bool {
     return false;
 }
 
-fn instantiationArgumentsCanPin(
+/// Whether `resolved_var` is itself one of the argument types of the function
+/// the instantiation at `instantiation_expr` produced.
+fn receiverIsInstantiatedArgument(
     self: *Self,
     instantiation_expr: ?CIR.Expr.Idx,
     resolved_var: Var,
-) Allocator.Error!bool {
+) bool {
     const expr_idx = instantiation_expr orelse return false;
     const func = self.functionTypeFromVar(ModuleEnv.varFrom(expr_idx)) orelse return false;
-
-    var reached = self.reach_marks.acquire();
-    defer self.reach_marks.release(&reached);
     for (self.types.sliceVars(func.args)) |arg| {
-        try self.collectReachableVars(arg, &reached);
+        if (self.types.resolveVar(arg).var_ == resolved_var) return true;
     }
-    return reached.contains(resolved_var);
+    return false;
 }
 
 /// The generalization-time ambiguity rule. Runs immediately after a
@@ -56754,16 +56790,108 @@ fn registerUseInstance(self: *Self, scheme_root: Var, instance_root: Var, record
     });
 }
 
-/// Record `call` as the consumer of the use its callee `callee` registered,
-/// if the callee's check (which began with `uses_start` uses registered)
-/// registered one: the call relates that use's instance to its arguments and
+/// Record `call` as the consumer of every use in `uses_start..` that
+/// resides in a value-producing result position of `callee` (`e_block.final_expr`,
+/// `e_if` branch bodies and `final_else`, `e_match` branch values, or `callee`
+/// itself): the call relates each such use's instance to its arguments and
 /// result, so it owns the use's copied requirements (`calleeUseConsumer`).
 fn recordCalleeUseConsumer(self: *Self, uses_start: u32, callee: CIR.Expr.Idx, call: CIR.Expr.Idx) Allocator.Error!void {
+    const uses = self.use_instances.items[uses_start..];
+    if (uses.len == 0) return;
+
     const scheme_uses = self.cir.scheme_uses.items();
-    for (self.use_instances.items[uses_start..]) |use| {
-        if (scheme_uses[use.record].node_idx != @backingInt(callee)) continue;
-        try self.callee_use_calls.put(callee, call);
-        return;
+    var work: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+    defer work.deinit(self.gpa);
+    try work.append(self.gpa, callee);
+
+    while (work.pop()) |expr_idx| {
+        switch (self.cir.store.exprKind(expr_idx)) {
+            .e_block => {
+                const block = self.cir.store.exprView(expr_idx).e_block.decode();
+                if (self.cir.blockIsExpectValueCapture(expr_idx)) {
+                    const decl = self.cir.store.getStatement(self.cir.store.statementAt(block.stmts, 0)).s_decl;
+                    try work.append(self.gpa, decl.expr);
+                } else {
+                    try work.append(self.gpa, block.final_expr);
+                }
+            },
+            .e_if => {
+                const if_expr = self.cir.store.exprView(expr_idx).e_if.decode();
+                for (self.cir.store.sliceIfBranches(if_expr.branches)) |branch_idx| {
+                    try work.append(self.gpa, self.cir.store.getIfBranch(branch_idx).body);
+                }
+                try work.append(self.gpa, if_expr.final_else);
+            },
+            .e_match => {
+                const match_expr = self.cir.store.exprView(expr_idx).e_match.decode();
+                for (self.cir.store.sliceMatchBranches(match_expr.branches)) |branch_idx| {
+                    try work.append(self.gpa, self.cir.store.getMatchBranch(branch_idx).value);
+                }
+            },
+            .e_num,
+            .e_frac_f32,
+            .e_frac_f64,
+            .e_dec,
+            .e_dec_small,
+            .e_num_from_numeral,
+            .e_typed_int,
+            .e_typed_frac,
+            .e_typed_num_from_numeral,
+            .e_str_segment,
+            .e_str,
+            .e_bytes_literal,
+            .e_lookup_local,
+            .e_lookup_external,
+            .e_lookup_associated_local,
+            .e_lookup_associated,
+            .e_lookup_associated_resolved,
+            .e_lookup_required,
+            .e_list,
+            .e_empty_list,
+            .e_tuple,
+            .e_call,
+            .e_record,
+            .e_empty_record,
+            .e_tag,
+            .e_nominal,
+            .e_nominal_external,
+            .e_zero_argument_tag,
+            .e_binop,
+            .e_unary_minus,
+            .e_field_access,
+            .e_method_call,
+            .e_dispatch_call,
+            .e_interpolation,
+            .e_structural_eq,
+            .e_structural_hash,
+            .e_method_eq,
+            .e_type_method_call,
+            .e_type_dispatch_call,
+            .e_tuple_access,
+            .e_runtime_error,
+            .e_crash,
+            .e_dbg,
+            .e_expect_err,
+            .e_expect,
+            .e_ellipsis,
+            .e_anno_only,
+            .e_derived_method,
+            .e_return,
+            .e_break,
+            .e_for,
+            .e_lambda,
+            .e_closure,
+            .e_hosted_lambda,
+            .e_run_low_level,
+            .e_deferred_import_ref,
+            => {
+                const raw = @backingInt(expr_idx);
+                for (uses) |use| {
+                    if (scheme_uses[use.record].node_idx != raw) continue;
+                    try self.callee_use_calls.put(expr_idx, call);
+                }
+            },
+        }
     }
 }
 

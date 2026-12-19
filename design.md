@@ -25484,13 +25484,74 @@ therefore remains valid and must still be checked on its own edge.
 Generalized rank is not evidence that an edge can pin a constrained var. A
 body-required `where` constraint may remain unresolved only while its receiver
 is in an explicit pinning frontier: reachable from a callable's exported
-arguments or result, from a lambda parameter whose call is still outside the
-checked body, or from an open literal whose deterministic defaulting pass will
-select the owner. Result-position pinning applies to generalized schemes whose
-body is evaluated per specialization; an already-evaluated, non-generalized
-value cannot gain an owner from a later use. A receiver that occurs only in a
-body-local result discarded directly or through local aliases is not in that
-frontier and is therefore statically unreachable during checking.
+arguments or result, or from an open literal whose deterministic defaulting
+pass will select the owner. Result-position pinning applies to generalized
+schemes whose body is evaluated per specialization; an already-evaluated,
+non-generalized value cannot gain an owner from a later use. A receiver that
+occurs only in a body-local result discarded directly or through local aliases
+is not in that frontier and is therefore statically unreachable during
+checking.
+
+A lambda parameter is never in that frontier for a body-required `where`
+contract a use copies. The scheme's body can dispatch on the type alone
+(`Json.parse` calls `Shape.parser_for`, `Iter.sum` calls `item.default`), so
+the contract runs whenever the use is evaluated, with no value of the
+receiver's type. A lambda the program does not let-generalize has its
+parameter's type fixed when its enclosing definition generalizes, and its
+caller supplies whatever value of that type it likes: `run = |f| f([])` calls
+`|l| Json.to_str(l)` with an empty list, whose item type nothing determines,
+and an `Err` or a function value leaves a component open the same way. The
+lambda's call therefore never pins the receiver, whether the use is inside the
+lambda or outside it, called or never called. A body-required contract on a
+receiver only a lambda parameter reaches is reported, including in a lambda
+nothing calls (`ignore(|v| Json.to_str(v))`).
+
+A generalized constrained function instantiation is an explicit pinning
+frontier only for a receiver that is itself one of the instantiated function's
+argument types, only when every receiver constraint is a copied `where`
+contract, only for a use that is not itself a call's callee (including a
+callee forwarded through a block, conditional, or match), and only when no
+lambda parameter in the judged definition reaches the receiver. A later call
+of that function value supplies a value of exactly that type, and a value of a
+type nothing determines exists only where a dispatch that is judged on its own
+produced it, so a nested generalized helper used as a value
+(`wrap = |y| { go2 = |z| run(z); go2(y) }`) stays accepted. A use that is a
+call's callee has no later call: its arguments are the ones the call supplies,
+so `ignore(|v| Json.to_str(v))` (and forwarded-callee forms) are reported like
+any other receiver only a lambda parameter reaches; likewise higher-order
+calls like `(|f| f(v))(Json.to_str)` or `List.map(xs, Json.to_str)` inside an
+enclosing function never excuse a receiver reachable from a lambda parameter.
+A receiver that is only a component of an argument's type is not in the
+frontier: the argument can leave it open just as a lambda's caller can, as
+`Iter.sum(List.iter(xs))` does when `xs` is empty. Result-only receivers must
+escape through the enclosing scheme interface. This rule follows the
+instantiated function type recorded at the use; it does not infer reachability
+from generalized rank.
+
+A dispatch on a value of the receiver's type (a method call, an operator, a
+structural component of one, or such a requirement a use copied) is different.
+It cannot run until such a value exists, and a value of a type only a lambda
+parameter reaches exists only once a call to the lambda supplies one, so the
+parameters of the lambdas the definition checked stay in its frontier: in
+`ignore(|x| x.to_str())` or `combine(Baz, Baz, |a, b| a + b) == Baz` the
+dispatch is statically unreachable, classified by the sealed default of a type
+no value has.
+
+In
+
+```roc
+parse : Str -> Try(List(U64), [InvalidJson(Str)])
+parse = |text| Json.parse(text).map_ok(|l| l.drop_last(1))
+```
+
+the `Json.parse` use copies its body-required `parser_for` contract onto the
+`Ok` payload's variable, which `l` shares. The annotation fixes only what
+`drop_last` returns, and a method call resolves from its receiver, never from
+its result, so nothing gives the variable a type: the use is reported as a
+missing method at `Json.parse`, exactly as the same function written with
+`match` is, instead of running `parser_for` on a type with no owner. Pinned by
+`src/check/test/lambda_param_pinning_frontier_test.zig` and the snapshot
+`static_dispatch_unresolved_through_callback`.
 
 An explicit zero-argument root request is called by its compilation consumer.
 Its direct body is therefore not a future-call frontier: a body-required
@@ -25516,16 +25577,6 @@ call. The report names the variable when the program wrote one, says which
 method or operator needs it, and when the dispatch is inside the called
 function also shows the argument the receiver's type comes from. The call
 becomes a runtime error.
-
-A generalized constrained function instantiation is also an explicit pinning
-frontier for receivers reachable from that function's argument positions. This
-rule follows the instantiated function type recorded at the use; it does not
-infer reachability from generalized rank. It preserves nested generalized
-helpers whose temporary scheme copy is absent from an enclosing root, while a
-result-only receiver must still escape through the enclosing scheme interface.
-This frontier applies only when every receiver constraint is a copied `where`
-contract; any concrete-use constraint on the same receiver requires resolution
-at the current call.
 
 **Compiler-generated edges.** Structural derivations, builtin helpers, and
 restored compile-time function values call or specialize schemes with no
