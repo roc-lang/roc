@@ -2117,6 +2117,53 @@ pub fn parsedResourcesHaveErrorDiagnostics(
     return false;
 }
 
+/// What stands between checked REPL resources and evaluating their
+/// expression at compile time.
+pub const ErrorClass = enum {
+    /// No error diagnostics.
+    none,
+    /// The only errors say that the REPL expression performs effects
+    /// (checking's `effectful_comptime_expression` problem), so the
+    /// expression is sound and can run where effects can.
+    effectful_repl_expression,
+    /// Some other error.
+    other,
+};
+
+/// Classify the error diagnostics of checked REPL resources from the
+/// problems checking recorded.
+pub fn classifyParsedResourcesErrors(
+    allocator: Allocator,
+    parsed: *const ParsedResources,
+) Allocator.Error!ErrorClass {
+    for (parsed.extra_modules) |*module| {
+        if (try moduleDiagnosticsHaveErrors(allocator, module.module_env, module.checker)) return .other;
+    }
+    const error_count = try moduleErrorDiagnosticCount(allocator, parsed.module_env, parsed.checker);
+    if (error_count == 0) return .none;
+    var effectful_count: usize = 0;
+    for (parsed.checker.problems.problems.items) |problem| {
+        effectful_count += @intFromBool(problem == .effectful_comptime_expression);
+    }
+    return if (effectful_count == error_count) .effectful_repl_expression else .other;
+}
+
+fn moduleErrorDiagnosticCount(
+    allocator: Allocator,
+    module_env: *ModuleEnv,
+    checker: *Check,
+) Allocator.Error!usize {
+    var reports: std.ArrayList(reporting.Report) = .empty;
+    defer check.module_reports.deinit(allocator, &reports);
+    try check.module_reports.appendCanonicalize(allocator, &reports, module_env, 0, "repl");
+    try check.module_reports.appendTypes(allocator, &reports, module_env, checker, "repl", &.{}, null);
+    var count: usize = 0;
+    for (reports.items) |report| {
+        if (report.severity.isError()) count += 1;
+    }
+    return count;
+}
+
 fn moduleDiagnosticsHaveErrors(
     allocator: Allocator,
     module_env: *ModuleEnv,

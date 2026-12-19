@@ -85,6 +85,26 @@ owns_builtin_modules: bool,
 /// Directory that imported sibling modules are resolved against. Defaults to the
 /// process working directory (`.`); tests point it at a fixture directory.
 module_root: []const u8 = ".",
+/// Runs inputs that perform effects, for a frontend that has a host to run
+/// them with. Without one, an effectful input is the compile-time error it
+/// is everywhere else that evaluates at compile time.
+effect_runner: ?EffectRunner = null,
+
+/// A frontend's way of running one effectful input (design.md "Isolated
+/// Effects").
+pub const EffectRunner = struct {
+    context: *anyopaque,
+    /// Run `source`, a default app whose one top-level `expect!` evaluates the
+    /// input and prints its value, in a process of its own. The frontend
+    /// reports everything the input did; the returned result is what remains
+    /// for the session's caller to show.
+    run: *const fn (context: *anyopaque, source: []const u8) ReplStepError!StepResult,
+};
+
+/// The `main!` an effects-capable session's program has when the user has
+/// defined none. A headerless program with a `main!` is a default app, which
+/// is what gives the session `echo!` and the default host.
+const implicit_main_source = "main! = |_args| Ok({})\n";
 
 /// Outcome of evaluating a single REPL input line.
 pub const StepResult = union(enum) {
@@ -350,7 +370,9 @@ pub fn stepLanguageWithConfig(self: *ReplSession, input: []const u8, report_conf
                     .message = message,
                 } },
                 .runtime_crash => |message| .{ .runtime_crash = message },
-                .none, .exit => error.Internal,
+                // The effect runner ran the input and reported what it did.
+                .none => .statement,
+                .exit => error.Internal,
             };
         },
         .statement => {
@@ -366,7 +388,9 @@ pub fn stepLanguageWithConfig(self: *ReplSession, input: []const u8, report_conf
                     .message = message,
                 } },
                 .runtime_crash => |message| .{ .runtime_crash = message },
-                .none, .exit => error.Internal,
+                // The effect runner ran the input and reported what it did.
+                .none => .statement,
+                .exit => error.Internal,
             };
         },
         .definition => {
@@ -494,6 +518,9 @@ pub fn definitionsSource(self: *const ReplSession) Allocator.Error![]u8 {
     for (self.definitions.items.items) |definition| {
         try out.appendSlice(self.allocator, definition.source);
         try out.append(self.allocator, '\n');
+    }
+    if (self.effect_runner != null and !self.definitions.hasKind("main!", .value)) {
+        try out.appendSlice(self.allocator, implicit_main_source);
     }
 
     return out.toOwnedSlice(self.allocator);
@@ -1423,7 +1450,11 @@ fn evaluateExpression(self: *ReplSession, expr: []const u8, report_config: repor
     // evaluation and archives the resulting Str directly in ConstStore.
     const source = try std.fmt.allocPrint(self.allocator, "{s}\nmain = || Str.inspect((\n{s}\n))\n", .{ definitions, expr });
     defer self.allocator.free(source);
-    return self.evaluateMainSource(source, report_config);
+    // Should the expression turn out to perform effects, it runs once as the
+    // body of an `expect!`, which prints its value where its effects wrote.
+    const effectful_source = try std.fmt.allocPrint(self.allocator, "{s}\nexpect! {{\nrepl_value = (\n{s}\n)\necho!(\"${{Str.inspect(repl_value)}}\\n\")\nBool.True\n}}\n", .{ definitions, expr });
+    defer self.allocator.free(effectful_source);
+    return self.evaluateMainSource(source, effectful_source, report_config);
 }
 
 /// Evaluate a value-less statement (`expect`, `for`, `while`) by running it
@@ -1434,10 +1465,15 @@ fn evaluateStatement(self: *ReplSession, statement: []const u8, report_config: r
 
     const source = try std.fmt.allocPrint(self.allocator, "{s}\nmain = || {{\n{s}\nStr.inspect({{}})\n}}\n", .{ definitions, statement });
     defer self.allocator.free(source);
-    return self.evaluateMainSource(source, report_config);
+    const effectful_source = try std.fmt.allocPrint(self.allocator, "{s}\nexpect! {{\n{s}\necho!(\"{{}}\\n\")\nBool.True\n}}\n", .{ definitions, statement });
+    defer self.allocator.free(effectful_source);
+    return self.evaluateMainSource(source, effectful_source, report_config);
 }
 
-fn evaluateMainSource(self: *ReplSession, source: []const u8, report_config: reporting.ReportingConfig) ReplStepError!StepResult {
+/// Evaluate `source`, whose `main` is the input as a compile-time root. An
+/// input that checking accepts except for performing effects runs instead as
+/// `effectful_source` through the session's effect runner, when it has one.
+fn evaluateMainSource(self: *ReplSession, source: []const u8, effectful_source: []const u8, report_config: reporting.ReportingConfig) ReplStepError!StepResult {
     const import_sources = switch (try self.resolveImports()) {
         .resolved => |s| s,
         .failed => |msg| return .{ .diagnostic = msg },
@@ -1474,12 +1510,22 @@ fn evaluateMainSource(self: *ReplSession, source: []const u8, report_config: rep
     // leave the session definitions intact instead of executing the explicit
     // runtime-error node and aborting the remaining batch input. Warnings
     // (e.g. an unused loop binder) never block evaluation.
-    if (try eval.Inspected.parsedResourcesHaveErrorDiagnostics(self.allocator, &resources)) {
-        return .{ .diagnostic = try eval.Inspected.renderParsedResourcesProblemsWithConfig(
+    switch (try eval.Inspected.classifyParsedResourcesErrors(self.allocator, &resources)) {
+        .none => {},
+        .effectful_repl_expression => if (self.effect_runner) |runner| {
+            return runner.run(runner.context, effectful_source);
+        } else {
+            return .{ .diagnostic = try eval.Inspected.renderParsedResourcesProblemsWithConfig(
+                self.allocator,
+                &resources,
+                report_config,
+            ) };
+        },
+        .other => return .{ .diagnostic = try eval.Inspected.renderParsedResourcesProblemsWithConfig(
             self.allocator,
             &resources,
             report_config,
-        ) };
+        ) },
     }
 
     const output = try eval.Inspected.finalizedComptimeReplStr(&resources);

@@ -83,6 +83,16 @@ pub const Shared = struct {
 pub const PrepareError = Allocator.Error || std.Io.Dir.CopyFileError || std.Io.Dir.HardLinkError || std.Io.Dir.CreateDirPathError ||
     std.Io.File.OpenError || std.Io.File.Writer.Error;
 
+/// Where a process's standard streams go.
+pub const Stdio = enum {
+    /// Standard input is empty, and standard output and error are collected
+    /// into the outcome.
+    captured,
+    /// The process shares the streams of the command that started it, so it
+    /// can be used interactively. The outcome's output is empty.
+    inherited,
+};
+
 /// A set of slots, each with its own path to the host executable.
 pub const Session = struct {
     gpa: Allocator,
@@ -104,8 +114,8 @@ pub const Session = struct {
         exe_path: []const u8,
         scratch_dir: []const u8,
     ) PrepareError!Session {
-        // The caller published this control block itself.
-        const control = isolated.controlAt(shared.base[0..shared.size], shared.control_offset) orelse unreachable;
+        const control = isolated.controlAt(shared.base[0..shared.size], shared.control_offset) orelse
+            unreachable; // the caller published this control block at this offset itself
         const exe_paths = try gpa.alloc([]u8, control.slot_count);
         var prepared: usize = 0;
         errdefer {
@@ -156,14 +166,14 @@ pub const Session = struct {
     /// Run each of `ordinals` in a process of its own and store what it
     /// observed at the same index of `outcomes`. Runs as many at once as the
     /// session has slots.
-    pub fn run(self: *Session, ordinals: []const u32, outcomes: []Outcome) Allocator.Error!void {
+    pub fn run(self: *Session, ordinals: []const u32, outcomes: []Outcome, stdio: Stdio) Allocator.Error!void {
         std.debug.assert(ordinals.len == outcomes.len);
         // Each index is written by the one worker that claimed it and read
         // only after every worker has finished.
         const stored = try self.gpa.alloc(bool, ordinals.len);
         defer self.gpa.free(stored);
         @memset(stored, false);
-        var queue: Queue = .{ .session = self, .ordinals = ordinals, .outcomes = outcomes, .stored = stored };
+        var queue: Queue = .{ .session = self, .ordinals = ordinals, .outcomes = outcomes, .stored = stored, .stdio = stdio };
         const worker_count = @min(self.exe_paths.len, ordinals.len);
         if (worker_count == 1) {
             queue.work(0);
@@ -188,13 +198,28 @@ pub const Session = struct {
         }
     }
 
-    fn runOne(self: *Session, slot_index: u32, ordinal: u32) Allocator.Error!Outcome {
+    const RunProcessError = std.process.RunError || std.process.SpawnError || std.process.Child.WaitError;
+
+    fn runProcess(self: *Session, exe_path: []const u8, stdio: Stdio) RunProcessError!std.process.RunResult {
+        switch (stdio) {
+            .captured => return std.process.run(self.gpa, self.io, .{ .argv = &.{exe_path} }),
+            .inherited => {
+                var child = try std.process.spawn(self.io, .{ .argv = &.{exe_path} });
+                defer child.kill(self.io);
+                const term = try child.wait(self.io);
+                // Zero-length allocations take no memory and cannot fail.
+                return .{ .term = term, .stdout = try self.gpa.alloc(u8, 0), .stderr = try self.gpa.alloc(u8, 0) };
+            },
+        }
+    }
+
+    fn runOne(self: *Session, slot_index: u32, ordinal: u32, stdio: Stdio) Allocator.Error!Outcome {
         const slot = isolated.slotAt(self.control, slot_index);
         const capacity = self.control.event_capacity;
         slot.assign(capacity, ordinal);
 
         const exe_path = self.exe_paths[slot_index];
-        const run_result = std.process.run(self.gpa, self.io, .{ .argv = &.{exe_path} }) catch |err| switch (err) {
+        const run_result = self.runProcess(exe_path, stdio) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => |spawn_err| return .{
                 .verdict = .{ .crashed = try std.fmt.allocPrint(self.gpa, "The isolated-effects process could not be run: {s}", .{@errorName(spawn_err)}) },
@@ -284,6 +309,7 @@ const Queue = struct {
     ordinals: []const u32,
     outcomes: []Outcome,
     stored: []bool,
+    stdio: Stdio,
     next: std.atomic.Value(usize) = .init(0),
     out_of_memory: std.atomic.Value(bool) = .init(false),
 
@@ -291,7 +317,7 @@ const Queue = struct {
         while (!self.out_of_memory.load(.acquire)) {
             const index = self.next.fetchAdd(1, .acq_rel);
             if (index >= self.ordinals.len) return;
-            self.outcomes[index] = self.session.runOne(slot, self.ordinals[index]) catch {
+            self.outcomes[index] = self.session.runOne(slot, self.ordinals[index], self.stdio) catch {
                 self.out_of_memory.store(true, .release);
                 return;
             };

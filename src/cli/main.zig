@@ -216,6 +216,7 @@ comptime {
         std.testing.refAllDecls(@import("test/platform_config.zig"));
         std.testing.refAllDecls(@import("ReplLine.zig"));
         std.testing.refAllDecls(@import("ReplSession.zig"));
+        std.testing.refAllDecls(isolated_run);
         std.testing.refAllDecls(@import("macho/DyldExportStrip.zig"));
         std.testing.refAllDecls(@import("macho/DwarfSplice.zig"));
     }
@@ -17993,6 +17994,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         // artifacts: the app/platform entrypoint pairing is not part of what
         // running the root file's `expect`s needs.
         .post_check_publication_mode = .none,
+        .source_dir_override = args.repl_effect_source_dir,
     });
     defer build_env.deinit();
     build_env.defer_post_check = true;
@@ -18158,6 +18160,9 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     var diag = BuildEnv.RenderDiagnosticsResult{ .errors = 0, .warnings = 0 };
     for (command_diagnostics) |module| for (module.reports) |*report| {
         if (report.severity.isError()) diag.errors += 1 else diag.warnings += 1;
+        // The REPL shows an input's warnings no more than it shows a pure
+        // input's.
+        if (args.repl_effect_source_dir != null and !report.severity.isError()) continue;
         reporting.renderReportToTerminal(report, stderr, reporting.ColorUtils.getPaletteForConfig(ctx.reportConfig(.stderr)), ctx.reportConfig(.stderr)) catch {};
     };
     reporter.recordCounters("Test outcome admission", &.{
@@ -18360,6 +18365,13 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     if (test_mode == .dev) recordDevTestExecution(&reporter, &dev_timing);
     reporter.finish();
 
+    if (args.repl_effect_source_dir != null) {
+        try renderReplEffectResults(stderr, module_results.items);
+        if (diag.errors > 0) return error.CompilationFailed;
+        if (!total.allPassed()) return error.TestsFailed;
+        return;
+    }
+
     // Calculate elapsed time
     const end_time = std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
     const elapsed_ns = @as(u64, @intCast(end_time - start_time));
@@ -18407,6 +18419,22 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     // test root has run; they never gate checked-artifact execution.
     if (diag.errors > 0) return error.CompilationFailed;
     return error.TestsFailed;
+}
+
+/// Report what an effectful `roc repl` input did besides writing to the
+/// terminal it shares with the REPL: its `dbg` values, and why it stopped
+/// when it did not run to its end.
+fn renderReplEffectResults(stderr: *std.Io.Writer, module_results: []const CliModuleTestResult) ReportRenderError!void {
+    for (module_results) |module_result| {
+        for (module_result.results) |result| {
+            try renderCliTestTranscriptEvents(stderr, stderr, result.transcript);
+            if (result.result == .passed) continue;
+            if (result.failure_detail) |detail| {
+                try stderr.writeAll(detail);
+                if (detail.len != 0 and detail[detail.len - 1] != '\n') try stderr.writeByte('\n');
+            }
+        }
+    }
 }
 
 /// The test-plan slot of one `expect!` root: its index among the command's
@@ -18672,7 +18700,8 @@ fn runCliIsolatedTests(
     for (ordinals, 0..) |*ordinal, index| ordinal.* = @intCast(index);
     const outcomes = try ctx.gpa.alloc(isolated_run.Outcome, roots.len);
     defer ctx.gpa.free(outcomes);
-    try session.run(ordinals, outcomes);
+    // A REPL input is interactive: its process shares the terminal.
+    try session.run(ordinals, outcomes, if (args.repl_effect_source_dir != null) .inherited else .captured);
     defer for (outcomes) |*outcome| outcome.deinit(ctx.gpa);
 
     // The roots are in module order, so each module's results are a run.
@@ -19719,6 +19748,9 @@ fn rocRepl(ctx: *CliCtx, repl_args: cli_args.ReplArgs) CliMainError!void {
     );
     defer session.deinit();
 
+    var effect_runner: ReplEffectRunner = .{ .ctx = ctx, .mode = mode };
+    session.effect_runner = .{ .context = &effect_runner, .run = ReplEffectRunner.run };
+
     if (mode == .interactive) {
         try stdout.writeAll(if (use_color) REPL_WELCOME_COLOR else REPL_WELCOME_PLAIN);
         try stdout.writeAll(REPL_SHORT_INSTRUCTIONS);
@@ -19791,10 +19823,72 @@ fn rocRepl(ctx: *CliCtx, repl_args: cli_args.ReplArgs) CliMainError!void {
         ctx.io.flush();
     }
 
+    if (effect_runner.failure) |failure| return failure;
     if (mode == .batch and had_diagnostics) {
         return error.CliError;
     }
 }
+
+/// Runs an effectful `roc repl` input the way `roc test` runs an `expect!`:
+/// in an isolated-effects process on the compiler's default host, sharing
+/// the REPL's terminal (design.md "Isolated Effects").
+const ReplEffectRunner = struct {
+    ctx: *CliCtx,
+    mode: ReplMode,
+    /// A failure to run an input at all, which ends the REPL with that error.
+    failure: ?CliMainError = null,
+
+    fn run(context: *anyopaque, source: []const u8) ReplSession.ReplStepError!ReplSession.StepResult {
+        const self: *ReplEffectRunner = @ptrCast(@alignCast(context));
+        self.runSource(source) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // Both were reported where they were found.
+            error.CompilationFailed, error.TestsFailed => return .{ .diagnostic = try self.ctx.gpa.alloc(u8, 0) },
+            else => {
+                self.failure = err;
+                return .{ .diagnostic = try self.ctx.gpa.alloc(u8, 0) };
+            },
+        };
+        return .none;
+    }
+
+    fn runSource(self: *ReplEffectRunner, source: []const u8) CliMainError!void {
+        const ctx = self.ctx;
+        const dir = try createUniqueTempDir(ctx);
+        defer {
+            std.Io.Dir.cwd().deleteTree(ctx.io.std_io, dir) catch {};
+            releaseScratchDir(ctx, dir);
+        }
+        const path = try std.fs.path.join(ctx.arena, &.{ dir, "repl.roc" });
+        try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = path, .data = source });
+
+        // What the REPL has printed so far precedes what the input prints.
+        ctx.io.flush();
+
+        // The interactive REPL ignores SIGINT, and an ignored signal stays
+        // ignored in a child process. A handler does not, so Ctrl-C stops the
+        // input and leaves the REPL running.
+        const restore_sigint = self.mode == .interactive and builtin.os.tag != .windows;
+        var previous_sigint: std.posix.Sigaction = undefined;
+        if (restore_sigint) {
+            const handle_sigint = std.posix.Sigaction{
+                .handler = .{ .handler = ignoreSignal },
+                .mask = std.posix.sigemptyset(),
+                .flags = std.posix.SA.RESTART,
+            };
+            std.posix.sigaction(std.posix.SIG.INT, &handle_sigint, &previous_sigint);
+        }
+        defer if (restore_sigint) std.posix.sigaction(std.posix.SIG.INT, &previous_sigint, null);
+
+        try rocTest(ctx, .{
+            .path = path,
+            .pure = .excluded,
+            .repl_effect_source_dir = ".",
+        }, "roc");
+    }
+
+    fn ignoreSignal(_: std.posix.SIG) callconv(.c) void {}
+};
 
 fn processReplInput(
     ctx: *CliCtx,
@@ -19837,6 +19931,10 @@ fn processReplInput(
             },
             .none => {},
             .exit => return true,
+        }
+        if (session.effect_runner) |runner| {
+            const effect_runner: *ReplEffectRunner = @ptrCast(@alignCast(runner.context));
+            if (effect_runner.failure != null) return true;
         }
     }
 

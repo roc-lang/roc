@@ -34829,8 +34829,9 @@ Checking remains responsible for validating implementations and entrypoint types
 ## Isolated Effects
 
 A top-level `expect!` is a test whose body may perform effects. It is the only
-construct that runs effects outside an application's entrypoints, so it is also
-the only consumer of the machinery in this section.
+construct that runs effects outside an application's entrypoints. `roc test`
+runs it with the machinery in this section, and `roc repl` runs an effectful
+input by writing it as one ("Effectful `roc repl` Inputs").
 
 ### The `expect!` Root
 
@@ -34841,6 +34842,11 @@ reports "Effectful Expect Not At Top Level" anywhere else. Checking gives its
 body the same `Bool` requirement and the same `?` treatment as a top-level
 `expect`, but in an effectful context, and records it as a root of kind
 `test_expect_effectful`.
+
+Publication writes the `expect!` requests of a module to
+`RootRequestTable.effectful_expect_requests` as it collects the module's other
+root request subsets, so a consumer that needs a module's `expect!`s reads
+that list instead of scanning every root.
 
 That root kind is never a compile-time root. Checking does not evaluate it,
 `roc check`, `roc build` and `roc run` never lower it, and no lowered program
@@ -34938,16 +34944,18 @@ the entrypoint to run, the `Bool` it returned, the source region of a failing
 `?`, whether a checked compilation error was reached, and a bounded event
 buffer of `dbg`, inline `expect` failure and crash records.
 
-Each slot has its own copy of the executable in its own directory, with a
-coordination file beside it naming the mapping, its size, the control region's
-offset and the slot index. A process finds its coordination file from its own
+Each slot has its own path to the executable in its own directory (a hard
+link to the one linked executable, or a copy where the file system API offers
+no hard link), with a coordination file beside it naming the mapping, its
+size, the control region's offset and the slot index. A process finds its coordination file from its own
 executable path, as a dev `roc run` does, so a slot is bound to a process by
 where the process was started from, with no argument, environment variable or
 inherited descriptor number the host would have to pass through.
 
 For each root, a worker thread owning a slot resets the slot with the root's
 ordinal (`Slot.assign`), starts the slot's executable with no stdin and
-stdout and stderr piped, waits for it to exit, and only then reads the slot.
+stdout and stderr piped (`Stdio.captured`), waits for it to exit, and only
+then reads the slot.
 A slot is therefore never read and written at the same time and needs no
 synchronization beyond process exit.
 
@@ -34959,8 +34967,10 @@ Inside the process, the shim's `roc_isolated_run`:
    run does;
 3. replaces the `dbg`, `expect_failed` and `crashed` entries of the `RocOps`
    table, and the symbol-level diagnostics the builtins call
-   (`in_process_host.redirectSymbolDiagnostics`), with recorders that write
-   into the slot, leaving allocation and hosted calls to the host;
+   (`in_process_host.redirectSymbolDiagnostics`, and
+   `roc_desc_redirect_diagnostics` for the Boxy runtime's own copy when the
+   image links it), with recorders that write into the slot, leaving
+   allocation and hosted calls to the host;
 4. marks the slot `running`, saves a return point, and calls the root's
    entrypoint;
 5. on a normal return stores the `Bool` and marks the slot `returned`; on a
@@ -35004,6 +35014,43 @@ process wrote to stdout and stderr is part of a failing root's report and is
 printed immediately before it; a passing root's output is discarded. Results
 are reported per module in plan order after the pure results, independent of
 the order processes finished in.
+
+### Effectful `roc repl` Inputs
+
+`roc repl` evaluates each input as a compile-time root of a program made of
+the session's definitions. The command-line REPL gives its session an
+`EffectRunner`, and a session with one differs in two ways.
+
+Its program always has a `main!`: the user's, or `main! = |_args| Ok({})`
+appended to the definitions. A headerless program with a `main!` is a default
+app, so `echo!` is in scope in every input and the compiler's default platform
+is the program's host.
+
+When checking the input's program reports errors, the session classifies them
+from the problems checking recorded
+(`eval.Inspected.classifyParsedResourcesErrors`). If every error is the
+checker's `effectful_comptime_expression` problem, which checking reports for
+exactly the REPL expression root performing effects, the input is sound
+everywhere but in where it runs, and the session hands the runner a second
+program: the same definitions followed by one `expect!` whose body binds the
+input's value, prints `Str.inspect` of it with `echo!`, and ends in
+`Bool.True`. Any other error is rendered as before, as is an effectful input in a
+session with no runner (the playground), where it stays the checking error.
+
+The runner writes that program to a file in a scratch directory and runs the
+`roc test` pipeline on it in the REPL's own process with `--pure=excluded`,
+resolving sibling imports from the REPL's directory. The `expect!` therefore
+runs exactly as in "The Test Process", in one isolated-effects process on the
+default host, with two presentation differences selected by
+`TestArgs.repl_effect_source_dir`: the process inherits the REPL's stdin,
+stdout and stderr (`Stdio.inherited`), so effects and the printed value appear
+as they happen, and instead of a test summary the command prints the root's
+`dbg` values and, when it did not run to its end, why.
+
+Each effectful input is one fresh process, and definitions stay pure: a
+top-level definition that performs an effect is the same checking error in
+the REPL as in a module, so no effect's result is stored in the session and
+re-evaluating the definitions for a later input never repeats an effect.
 
 ### Invariants
 

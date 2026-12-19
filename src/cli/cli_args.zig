@@ -291,6 +291,7 @@ pub const TestArgs = struct {
     resolve_limits: ResolveLimitArgs = .{}, // package download size limits
     root_source_url: ?[]const u8 = null, // internal: bundle URL provenance when the source was a URL or installed shorthand
     main_source_url: ?[]const u8 = null, // internal: bundle URL provenance when --main was a URL or installed shorthand
+    repl_effect_source_dir: ?[]const u8 = null, // internal: the file is one effectful `roc repl` input; resolve its sibling imports from this directory
 };
 
 /// Arguments for `roc fmt`
@@ -1021,7 +1022,7 @@ const commands = [_]Command{
         .resolve = .limits_and_replace_deps,
         .min_column = 38,
         .positionals = &.{.{ .field = "path" }},
-        .derived = &.{ "root_source_url", "main_source_url" },
+        .derived = &.{ "root_source_url", "main_source_url", "repl_effect_source_dir" },
     },
     .{
         .name = "repl",
