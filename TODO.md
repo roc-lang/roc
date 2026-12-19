@@ -26,7 +26,7 @@
 
 ## Current State
 
-- **Already landed & removed from this list:** `T-capture-entry`, `T-segv` (core + hardening), `T-errstop` (both fixes + tests), `T-maptry` (upstream PR #13914 + oracle fix), `T-lebytes`, `T-unique` (`d178147ab6`..`12fd9983b8`, reviewed & integrated), `T-codec-dicthash-size` (`dbba7f65a6`), `T-roc-debug` (draft PR #14028, merged into `builtin-oracles` at `857b34265b`), `T-simdstore` (`1b6412c7e4`, reviewed & integrated), `T-intrange-boxy` (`1a6944963f`, reviewed & integrated), and `T-dispatch` (`4b100c9169`, reviewed & integrated).
+- **Already landed & removed from this list:** `T-capture-entry`, `T-segv` (core + hardening), `T-errstop` (both fixes + tests), `T-maptry` (upstream PR #13914 + oracle fix), `T-lebytes`, `T-unique` (`d178147ab6`..`12fd9983b8`, reviewed & integrated), `T-codec-dicthash-size` (`dbba7f65a6`), `T-roc-debug` (draft PR #14028, merged into `builtin-oracles` at `857b34265b`), `T-simdstore` (`1b6412c7e4`, reviewed & integrated), `T-intrange-boxy` (`1a6944963f`, reviewed & integrated), `T-dispatch` (`4b100c9169`, reviewed & integrated), and `T-polyconst` (`6ca200a02a`, `9c5699b930`, `aaf58353a7`, reviewed & integrated).
 - **Stale worktrees:** 42 stale worktrees (37 `roc-oracles*` + 5 root-partition snap worktrees) already pruned. Active worktrees:
   - `/home/lbw/Documents/Github/roc-oracles` (`builtin-oracles` @ `857b34265b`+tracking)
   - `/home/lbw/Documents/Github/roc-oracles-fix-polyconst` (`fix/fix-polyconst` @ `b8c4682849`)
@@ -35,29 +35,13 @@
 
 ## Execution Waves
 
-- **Wave 1 (6 parallel tracks from `builtin-oracles`):** `T-polyconst` (priority—unblocks Wave 2), `T-delayed`, `T-rowjoin` (`T-simdstore`, `T-intrange-boxy`, `T-dispatch` landed).
-- **Wave 2 (after `T-polyconst`):** `T-codec` Task 1 (design-first) + Task 2 (Bug D).
+- **Wave 1 (remaining parallel tracks):** `T-delayed`, `T-rowjoin` (`T-simdstore`, `T-intrange-boxy`, `T-dispatch`, `T-polyconst` landed).
+- **Wave 2 (now unblocked):** `T-codec` Task 1 (design-first) + Task 2 (Bug D).
 - **Wave 3 (final gate—after ALL tasks above are removed):** `listHoTry` mutation sweep → full Debug smoke → file clean upstream GitHub issues from `ORACLES_ISSUES_LOG.md` → delete `TODO.md` & `ORACLES_ISSUES_LOG.md` → final `ReleaseFast` smoke + single full `zig build minici`.
 
 ---
 
 ## Wave 1 Tasks (Parallel)
-
-### T-polyconst: One runtime representation for closed codec types (coded, verification incomplete—unblocks T-codec)
-
-Worktree `/home/lbw/Documents/Github/roc-oracles-fix-polyconst`, branch `fix/fix-polyconst` @ `b8c4682849` (based on `38aad597b5`):
-- `1cf841d14d` (fix 1), `969bcdf6a3` (comment fixup—fold via autosquash), `b8c4682849` (fix 2).
-- Decision ("a closed codec type has exactly one runtime representation", "a generated `ParseTagUnionSpec` carries its payload parsers") is already in PR #13883's Decisions.
-
-Root cause: a closed `FieldNames(S)` / `FieldName(S)` / `ParseTagUnionSpec(S, …)` got the public view wherever no producer reached it inside the draft (function values carried as data, polymorphic-constant instance roots), disagreeing with format methods under a codec contract.
-
-Next steps (use fast debug loop):
-1. Rebase onto Wave 0 `builtin-oracles` (inherits `roc-debug`) and squash fixup `969bcdf6a3`.
-2. Run `zig build run-test-eval -Dhost-only` (fix 2 + PTUS tests have not been through it yet) and prove new eval tests fail pre-fix.
-3. Run `zig build run-test-cli -Dhost-only -- --suite subcommands --filter FieldNames --filter parse_tag_union --filter ParseTagUnionSpec --filter 'issue 13052' --filter parser --filter Parser --filter 'field names'` and platforms suite with `--filter field_names --filter parser --filter record_parser`.
-4. Run oracle smoke: `heFieldNames`, `heCodecDispatch`, `elemsTryCodec`, `elemsSetCodec`.
-5. Decide whether the remaining `freezeRelations` sites (const roots, template instantiation) also need `materializePendingCodecViews`.
-6. Get independent review, integrate onto `builtin-oracles`, remove worktree `/home/lbw/Documents/Github/roc-oracles-fix-polyconst`, log SHAs in `ORACLES_ISSUES_LOG.md`, and remove this section.
 
 ### T-delayed: `lambda_solve` "delayed image was expanded … after the group finished"
 

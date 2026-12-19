@@ -87,6 +87,14 @@
 - **Fix commit(s):** `4b100c9169` (`src/check/Check.zig`: separate `lambda_param_pinnable` for value dispatches only, replace `instantiationArgumentsCanPin` with `receiverIsInstantiatedArgument` excluding `lambda_param_pinnable` and `!use_is_called`, walk value-producing result positions in `recordCalleeUseConsumer`; `design.md`: `"Generalized rank is not evidence..."`)
 - **Notes / Decisions:** Decision (rule (a), already recorded in PR #13883): a lambda parameter never excuses an unresolved body-required `where` contract.
 
+### T-polyconst: Closed codec types (`FieldNames`, `FieldName`, `ParseTagUnionSpec`) had conflicting runtime representations across producers, polymorphic constants, and freeze boundaries
+- **Status:** Integrated on `builtin-oracles` (reviewed, needs GH issue)
+- **Discovery source:** Builtin correctness oracle suite (PR #13883), `heFieldNames`, `heCodecDispatch`, `elemsTryCodec`, `elemsSetCodec`
+- **Root cause:** A closed `FieldNames(S)` / `FieldName(S)` / `ParseTagUnionSpec(S, ...)` received `.checked_public` wherever no producer reached it inside the body draft (function values in data, boxes, polymorphic-constant instance roots), disagreeing with format methods under a codec contract (`ParseTagUnionSpec.parse` also inherited payload codec contracts rather than reading payload parsers from the spec). In addition, three `freezeRelations` sites (`lowerContextFreeSpecializationType`, `lowerNominalBackingType`, `instantiateTemplateRootAt`) froze without calling `materializePendingCodecViews`, and `codecShapeRecordFields` / `codecShapeTagRow` rejected `.unresolved` row tails at freeze even as `sealNode` materialized them to `{}` / `[]`.
+- **Regression test(s):** `6ca200a02a`, `9c5699b930`, `aaf58353a7` (`src/eval/test/eval_regression_repros.zig`: 21 `underEachStrategy` tests across `.lss` and `.boxy` `(specialize=no)`; `src/postcheck/monotype/solve.zig`: `"codecShapeRecordFields and codecShapeTagRow distinguish open rows from freeze defaults"`; verified pre-fix failure on `9083ce92f1` and `04030e09f9`)
+- **Fix commit(s):** `6ca200a02a` (closed `FieldNames`/`FieldName` generated representation + `design.md`), `9c5699b930` (`ParseTagUnionSpec` carries its payload parsers + `design.md`), `aaf58353a7` (`materializePendingCodecViews` at all 4 `freezeRelations` sites + `InstGraph.CodecShapeMode` `.open`/`.at_freeze` with `row_default` precedence + `design.md`)
+- **Notes / Decisions:** Decisions already in PR #13883: a closed codec type has exactly one runtime representation, and a generated `ParseTagUnionSpec` carries its payload parsers.
+
 ### Smaller `builtin-oracles` compiler/doc commits to verify against `origin/main` before filing
 - `0530adfaa4`: Exempt only maybe-initialized join parameters from read-based release
 - `585c1e3fea`: Treat checked float arithmetic as a compiler invariant in every backend
@@ -97,7 +105,7 @@
 
 ## Pending Tasks (append entry here as each Wave 1–2 fix lands)
 
-- [ ] **T-polyconst**: Closed codec types (`FieldNames`, `FieldName`, `ParseTagUnionSpec`) runtime representation
+- [x] **T-polyconst**: Closed codec types (`FieldNames`, `FieldName`, `ParseTagUnionSpec`) runtime representation (`6ca200a02a`, `9c5699b930`, `aaf58353a7`)
 - [x] **T-dispatch**: Lambda parameter pinning body-required `where` contract (`4b100c9169`)
 - [x] **T-simdstore**: ARC certifier `LocalSummary` missing `variant_discriminants` at join bodies (`1b6412c7e4`)
 - [ ] **T-delayed**: `lambda_solve`: delayed image expanded after generalized group finished
