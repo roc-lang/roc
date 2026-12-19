@@ -5850,13 +5850,91 @@ const OwnershipPlaces = struct {
         return members.row(self.group_of[index]);
     }
 
-    /// Whether some member of the local's place is used after `stmt`.
-    fn usedAfter(self: *const OwnershipPlaces, order: *UseOrder, index_to_local: []const u32, stmt: u32, index: u32) SolveError!bool {
-        var single: [1]u32 = undefined;
-        for (self.membersOf(index, &single)) |member| {
-            if (try order.usesAfter(stmt, @fromBackingInt(@intCast(index_to_local[member])))) return true;
+    /// Resolves `out_used[i]` for whether some member of `indices[i]`'s place
+    /// is used after `stmts[i]`, batching multi-member groups to avoid
+    /// O(members * queries) scans.
+    fn batchUsedAfter(
+        self: *const OwnershipPlaces,
+        allocator: Allocator,
+        order: *UseOrder,
+        index_to_local: []const u32,
+        indices: []const u32,
+        stmts: []const u32,
+        out_used: []bool,
+    ) SolveError!void {
+        std.debug.assert(indices.len == stmts.len and stmts.len == out_used.len);
+        const members = self.members orelse {
+            for (indices, stmts, out_used) |index, stmt, *used| {
+                used.* = try order.usesAfter(stmt, @fromBackingInt(@intCast(index_to_local[index])));
+            }
+            return;
+        };
+
+        const counts = try allocator.alloc(u32, index_to_local.len);
+        defer allocator.free(counts);
+        @memset(counts, 0);
+
+        var multi_count: usize = 0;
+        var active_groups = std.ArrayList(u32).empty;
+        defer active_groups.deinit(allocator);
+        for (indices, stmts, out_used) |index, stmt, *used| {
+            const group = self.group_of[index];
+            const row = members.row(group);
+            if (row.len <= 1) {
+                used.* = if (row.len == 1)
+                    try order.usesAfter(stmt, @fromBackingInt(@intCast(index_to_local[row[0]])))
+                else
+                    false;
+                continue;
+            }
+            if (counts[group] == 0) try active_groups.append(allocator, group);
+            counts[group] += 1;
+            multi_count += 1;
         }
-        return false;
+        if (multi_count == 0) return;
+
+        const offsets = try allocator.alloc(u32, index_to_local.len + 1);
+        defer allocator.free(offsets);
+        offsets[0] = 0;
+        for (0..index_to_local.len) |g| offsets[g + 1] = offsets[g] + counts[g];
+        const fill = try allocator.dupe(u32, offsets[0..index_to_local.len]);
+        defer allocator.free(fill);
+
+        const q_stmts = try allocator.alloc(u32, multi_count);
+        defer allocator.free(q_stmts);
+        const q_out_idx = try allocator.alloc(u32, multi_count);
+        defer allocator.free(q_out_idx);
+        for (indices, stmts, 0..) |index, stmt, orig_idx| {
+            const group = self.group_of[index];
+            if (members.row(group).len <= 1) continue;
+            const pos = fill[group];
+            fill[group] += 1;
+            q_stmts[pos] = stmt;
+            q_out_idx[pos] = @intCast(orig_idx);
+        }
+
+        var group_locals = std.ArrayList(LIR.LocalId).empty;
+        defer group_locals.deinit(allocator);
+        var group_used = std.ArrayList(bool).empty;
+        defer group_used.deinit(allocator);
+
+        for (active_groups.items) |group| {
+            const row = members.row(group);
+            group_locals.clearRetainingCapacity();
+            try group_locals.ensureTotalCapacity(allocator, row.len);
+            for (row) |member| {
+                group_locals.appendAssumeCapacity(@fromBackingInt(@intCast(index_to_local[member])));
+            }
+            const start = offsets[group];
+            const end = offsets[group + 1];
+            const g_stmts = q_stmts[start..end];
+            const g_out_idx = q_out_idx[start..end];
+            try group_used.resize(allocator, g_stmts.len);
+            try order.anyUsedAfterBatch(allocator, group_locals.items, g_stmts, group_used.items);
+            for (g_out_idx, group_used.items) |orig_idx, used| {
+                out_used[orig_idx] = used;
+            }
+        }
     }
 
     /// One check per member of the source's place other than the target,
@@ -8374,24 +8452,46 @@ fn computeUniquenessDetailed(
             return a.source < b.source;
         }
     }.lessThan);
-    for (field_stores.items) |edge| {
-        if (try places.usedAfter(order, index_to_local, edge.stmt, edge.source)) continue;
-        try live_stores.append(allocator, edge);
-    }
     // A call carries an argument's unit into the callee only when the call
     // is the argument's last use; otherwise the callee holds a retained
     // copy and the row's part of the result has a second holder.
     var live_calls = std.ArrayList(CallEdge).empty;
     defer live_calls.deinit(allocator);
-    for (call_edges.items) |edge| {
-        var live = true;
-        for (call_args.items[edge.args_start..][0..edge.args_len]) |arg| {
-            if (try places.usedAfter(order, index_to_local, edge.stmt, arg)) {
-                live = false;
-                break;
+    {
+        var call_arg_count: usize = 0;
+        for (call_edges.items) |edge| call_arg_count += edge.args_len;
+        const total_queries = field_stores.items.len + call_arg_count;
+        const q_indices = try allocator.alloc(u32, total_queries);
+        defer allocator.free(q_indices);
+        const q_stmts = try allocator.alloc(u32, total_queries);
+        defer allocator.free(q_stmts);
+        const q_used = try allocator.alloc(bool, total_queries);
+        defer allocator.free(q_used);
+        for (field_stores.items, 0..) |edge, i| {
+            q_indices[i] = edge.source;
+            q_stmts[i] = edge.stmt;
+        }
+        var write_pos = field_stores.items.len;
+        for (call_edges.items) |edge| {
+            for (call_args.items[edge.args_start..][0..edge.args_len]) |arg| {
+                q_indices[write_pos] = arg;
+                q_stmts[write_pos] = edge.stmt;
+                write_pos += 1;
             }
         }
-        if (live) try live_calls.append(allocator, edge);
+        try places.batchUsedAfter(allocator, order, index_to_local, q_indices, q_stmts, q_used);
+        for (field_stores.items, q_used[0..field_stores.items.len]) |edge, used| {
+            if (!used) try live_stores.append(allocator, edge);
+        }
+        var read_pos = field_stores.items.len;
+        for (call_edges.items) |edge| {
+            var live = true;
+            for (0..edge.args_len) |j| {
+                if (q_used[read_pos + j]) live = false;
+            }
+            read_pos += edge.args_len;
+            if (live) try live_calls.append(allocator, edge);
+        }
     }
     // A take inherits the field's uniqueness unless a copy of the
     // container or of the field, holding its own unit, can reach it: a
@@ -8910,8 +9010,9 @@ test "uniqueness workspace reuses topology and exact use queries across signatur
         // Re-querying all recorded edges must not walk a single predecessor.
         workspace.order.marked_local = .none;
         const visits = workspace.order.backward_visits;
-        for (workspace.use_answers.entries.items) |entry| {
-            try testing.expectEqual(entry.answer, try workspace.order.usesAfter(@backingInt(entry.stmt), entry.local));
+        var answer_iter = workspace.use_answers.answers.iterator();
+        while (answer_iter.next()) |entry| {
+            try testing.expectEqual(entry.value_ptr.*, try workspace.order.usesAfter(@backingInt(entry.key_ptr.stmt), entry.key_ptr.local));
         }
         try testing.expectEqual(visits, workspace.order.backward_visits);
     }
