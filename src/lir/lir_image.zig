@@ -120,7 +120,9 @@ pub const MAGIC: u32 = 0x52494c52; // "RLIR" in little-endian bytes.
 ///      (`TailCalls` holds no loop).
 /// v92: the layout store keeps each struct field's first ownership slot
 ///      (`struct_field_ownership_slots`).
-pub const FORMAT_VERSION: u32 = 92;
+/// v93: `RefExtra` marks representation-only list field reads
+///      (`representation_list_field`).
+pub const FORMAT_VERSION: u32 = 93;
 const StaticDataImage = @import("lir_image_static_data.zig").Schema(@This());
 
 /// Public `ImageError` declaration.

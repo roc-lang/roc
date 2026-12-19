@@ -594,9 +594,10 @@ const Solver = struct {
     /// uses can read one clone; giving each use its own would make every
     /// meeting of two uses unify the whole type again.
     shared_leaf_context: ?u32,
-    /// The first type the next finished binding group scans for boxes: every
-    /// type before it was scanned when an earlier group finished.
-    group_erasure_scan_start: usize = 0,
+    /// The first entry in `program.types.boxes` the next finished binding
+    /// group scans: every box written before it was scanned when an earlier
+    /// group finished.
+    group_erasure_box_start: usize = 0,
     body_order: BodyOrder = .binding_groups,
     /// Whether finished binding groups are generalized: only when bodies
     /// are solved group by group, callee groups first, and not for the
@@ -980,9 +981,10 @@ const Solver = struct {
     }
 
     /// Apply the erasure requirements a binding group's own types carry once
-    /// its bodies are solved: the signatures of its hosted functions, every
-    /// callable a `Box` holds, for the types created since the previous group finished (for the
-    /// first group, registration's types too).
+    /// its bodies are solved: the signatures of its hosted functions, and every
+    /// callable a `Box` holds for the boxes written or materialized since the
+    /// previous group finished (including pre-allocated leaves and images
+    /// expanded in place; for the first group, registration's types too).
     ///
     /// A later group can still bring new callables under one of these
     /// boundaries: a row join adds tags (and their payloads) to a row the
@@ -998,8 +1000,8 @@ const Solver = struct {
                 try self.markErasedCallablesAtFunctionBoundary(self.program.fn_tys.items[@backingInt(fn_id)]);
             }
         }
-        try self.eraseCallablesHeldByBoxesFrom(self.group_erasure_scan_start);
-        self.group_erasure_scan_start = self.program.types.varCount();
+        try self.eraseCallablesHeldByBoxes(self.group_erasure_box_start);
+        self.group_erasure_box_start = self.program.types.boxes.items.len;
     }
 
     // Lambda set generalization (design.md "Lambda Set Generalization").
@@ -1802,7 +1804,7 @@ const Solver = struct {
 
         try self.expandOpenImages();
         try self.finalizeMonoLeaves();
-        try self.eraseCallablesHeldByBoxesFrom(0);
+        try self.eraseCallablesHeldByBoxes(0);
         // After finalization so the materialized clones' callable slots close
         // exactly as their eager counterparts always did.
         try self.closeUnfilledCallableSlots();
@@ -3089,21 +3091,21 @@ const Solver = struct {
         }
     }
 
-    /// Erase every function held by a box among the types from `start` on,
-    /// including a box whose type no operation of this program touches and
-    /// whose callable slots would otherwise close as empty lambda sets. A
-    /// specialization request whose
-    /// function types all sit inside a `Box` is closed, so its key must name
-    /// the same solved types in every program. One traversal covers every box:
-    /// marking a root twice changes nothing, and a callable-free leaf ends
-    /// the walk where it stands. Expanding a leaf appends fresh vars, so the
-    /// bound is re-read every iteration.
-    fn eraseCallablesHeldByBoxesFrom(self: *Solver, start: usize) Allocator.Error!void {
+    /// Erase every function held by a box written from `start` on in
+    /// `program.types.boxes`, including a box whose type no operation of this
+    /// program touches and whose callable slots would otherwise close as empty
+    /// lambda sets. A specialization request whose function types all sit
+    /// inside a `Box` is closed, so its key must name the same solved types in
+    /// every program. One traversal covers every box: marking a root twice
+    /// changes nothing, and a callable-free leaf ends the walk where it
+    /// stands. Expanding a leaf may materialize more boxes, so the bound is
+    /// re-read every iteration.
+    fn eraseCallablesHeldByBoxes(self: *Solver, start: usize) Allocator.Error!void {
         var visited = self.solved_set_pool.acquire();
         defer self.solved_set_pool.release(&visited);
         var index: usize = start;
-        while (index < self.program.types.varCount()) : (index += 1) {
-            const ty: Type.TypeVarId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+        while (index < self.program.types.boxes.items.len) : (index += 1) {
+            const ty = self.program.types.boxes.items[index];
             const content = self.program.types.get(ty);
             if (std.meta.activeTag(content) == .box) try self.markErasedCallablesReachedByTypeInner(content.box, &visited);
         }
@@ -8909,4 +8911,91 @@ test "erasure reachability skips completed subgraphs and revisits changed childr
     const after_cycle = counts.erasure_nodes;
     try solver.markErasedCallablesReachedByType(cycle);
     try std.testing.expectEqual(after_cycle, counts.erasure_nodes);
+}
+
+test "pre-allocated box holding a delayed image erases when its group finishes before sealing" {
+    const allocator = std.testing.allocator;
+    var lifted = emptyLiftedProgramForTest(allocator);
+    var lifted_owned = true;
+    errdefer if (lifted_owned) lifted.deinit();
+    var symbols: Common.SymbolGen = .{};
+    const int = try lifted.types.add(.{ .primitive = .i64 });
+    const callback = try lifted.types.add(.{ .func = .{ .args = try lifted.types.addSpan(&.{int}), .ret = int } });
+    const box_callback = try lifted.types.add(.{ .box = callback });
+    const callback2 = try lifted.types.add(.{ .func = .{ .args = try lifted.types.addSpan(&.{int}), .ret = int } });
+    const box_callback2 = try lifted.types.add(.{ .box = callback2 });
+
+    // Solved in group 0 so later groups have `group_erasure_scan_start > 0`,
+    // below the pre-allocated `fn_tys` and `local_tys` slots.
+    const lam_param = try lifted.addLocal(symbols.fresh(), int);
+    const lam_ret = try lifted.addExpr(.{ .ty = int, .data = .{ .local = lam_param } });
+    const lam_fn = try lifted.addFn(.{
+        .symbol = symbols.fresh(),
+        .args = try lifted.addTypedLocalSpan(&.{.{ .local = lam_param, .ty = int }}),
+        .captures = .empty(),
+        .body = .{ .roc = lam_ret },
+        .ret = int,
+    });
+
+    // Reserve `make_box` before `stub_box` (just as callers often precede
+    // callees in `FnId` order), so `make_box`'s `fn_ty.ret` precedes `stub_box`'s
+    // in `Type.Store`, while `bindingGroups` still solves `stub_box` first.
+    const make_box = try lifted.reserveFnSlot();
+    const stub_box = try lifted.reserveFnSlot();
+
+    const stub_arg = try lifted.addLocal(symbols.fresh(), callback);
+    const crash_msg = try lifted.addStringLiteral("stub");
+    const stub_body = try lifted.addExpr(.{ .ty = box_callback, .data = .{ .crash = crash_msg } });
+    lifted.setFn(stub_box, .{
+        .symbol = symbols.fresh(),
+        .args = try lifted.addTypedLocalSpan(&.{.{ .local = stub_arg, .ty = callback }}),
+        .captures = .empty(),
+        .body = .{ .roc = stub_body },
+        .ret = box_callback,
+    });
+
+    const make_arg = try lifted.addLocal(symbols.fresh(), callback2);
+    const make_arg_expr = try lifted.addExpr(.{ .ty = callback2, .data = .{ .local = make_arg } });
+    const make_body = try lifted.addExpr(.{ .ty = box_callback2, .data = .{ .call_proc = .{
+        .callee = .{ .lifted = stub_box },
+        .args = try lifted.addExprSpan(&.{make_arg_expr}),
+    } } });
+    lifted.setFn(make_box, .{
+        .symbol = symbols.fresh(),
+        .args = try lifted.addTypedLocalSpan(&.{.{ .local = make_arg, .ty = callback2 }}),
+        .captures = .empty(),
+        .body = .{ .roc = make_body },
+        .ret = box_callback2,
+    });
+
+    const lam_expr = try lifted.addExpr(.{ .ty = callback2, .data = .{ .fn_ref = .{
+        .fn_id = lam_fn,
+    } } });
+    const call_make = try lifted.addExpr(.{ .ty = box_callback2, .data = .{ .call_proc = .{
+        .callee = .{ .lifted = make_box },
+        .args = try lifted.addExprSpan(&.{lam_expr}),
+    } } });
+    _ = try lifted.addFn(.{
+        .symbol = symbols.fresh(),
+        .args = .empty(),
+        .captures = .empty(),
+        .body = .{ .roc = call_make },
+        .ret = box_callback2,
+    });
+
+    var program = Ast.Program.init(allocator, lifted);
+    lifted_owned = false;
+    lifted = undefined;
+    defer program.deinit();
+    program.binding_groups = try program.lifted.bindingGroups(allocator);
+    var solver = try solveProgram(allocator, &program, .binding_groups, null, null);
+    defer solver.deinit();
+    const stub_group = program.poly.fn_groups.items[@backingInt(stub_box)];
+    const make_group = program.poly.fn_groups.items[@backingInt(make_box)];
+    try std.testing.expect(program.poly.schemes.items[stub_group].isGeneric());
+    try std.testing.expect(program.poly.schemes.items[make_group].isGeneric());
+    const make_fn_ty = program.types.rootContentCompressed(program.fn_tys.items[@backingInt(make_box)]).func;
+    const ret_elem = program.types.rootContentCompressed(make_fn_ty.ret).box;
+    const elem_fn = program.types.rootContentCompressed(ret_elem).func;
+    try std.testing.expect(program.types.rootContentCompressed(elem_fn.callable) == .erased);
 }

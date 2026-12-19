@@ -7233,7 +7233,7 @@ pub const MonoLlvmCodeGen = struct {
         lhs = try self.coerceScalar(lhs, result_ty, lhs_layout.isSigned());
         rhs = try self.coerceScalar(rhs, result_ty, self.localLayout(GuardedList.at(args, 1)).isSigned());
         const result = if (isFloatLayout(target_layout)) blk: {
-            if (checked_op != null) return error.UnsupportedLowLevel;
+            if (checked_op != null) unreachable; // CheckedArithmetic.checkedOp yields checked div/rem/mod only for integer layouts; F32/F64 division follows IEEE 754 and never traps
 
             if (plain_op == .num_div_trunc_by) {
                 const quotient = wip.bin(.fdiv, lhs, rhs, "") catch return error.OutOfMemory;
@@ -7643,7 +7643,7 @@ pub const MonoLlvmCodeGen = struct {
         const checked_op: ?lir.LowLevel = if (CheckedArithmetic.uncheckedOp(op) != null) op else null;
         const value = try self.loadLocalScalar(arg, self.localLayout(arg));
         const result = if (isFloatLayout(target_layout)) blk: {
-            if (checked_op != null) return error.UnsupportedLowLevel;
+            if (checked_op != null) unreachable; // CheckedArithmetic.checkedOp yields num_negate_checked only for signed integers and Dec; F32/F64 negation cannot overflow
             break :blk wip.un(.fneg, value, "") catch return error.OutOfMemory;
         } else blk: {
             if (checked_op) |checked| {
@@ -8523,7 +8523,7 @@ pub const MonoLlvmCodeGen = struct {
             return;
         }
         if (checked_op) |checked| {
-            if (isFloatLayout(target_layout)) return error.UnsupportedLowLevel;
+            if (isFloatLayout(target_layout)) unreachable; // CheckedArithmetic.checkedOp yields num_abs_checked only for signed integers and Dec; F32/F64 absolute value cannot overflow
             const lowest_value = CheckedArithmetic.signedLowestValue(target_layout) orelse
                 llvmInvariantFmt("checked abs on signed layout {d} with no lowest value", .{@backingInt(target_layout)});
             const lowest = builder.intValue(value.typeOfWip(wip), lowest_value) catch return error.OutOfMemory;
