@@ -3185,6 +3185,7 @@ const Inserter = struct {
                         .payload_boxable = self.store.stmtRowOrDefault(assign.extra).payload_boxable,
                         .releases_recursion_box = step.take_assign_ref_target and
                             (self.readsBoxableField(assign.op) or self.store.stmtRowOrDefault(assign.extra).payload_boxable),
+                        .representation_list_field = self.solution.isRepresentationListField(assign.target),
                         .residual_shell_absent_fields = try self.materializeResidualShellAbsentFields(
                             assign,
                             step.residual_shell_absent_mask,

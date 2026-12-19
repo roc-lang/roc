@@ -2534,16 +2534,18 @@ pub const Interpreter = struct {
                     }
                     const target_layout = self.store.getLocal(assign.target).layout_idx;
                     const value = try self.evalAssignRef(frame, assign.op, target_layout);
+                    const extra = self.store.stmtRowOrDefault(assign.extra);
                     try self.setLocalCheckedWithResidualShell(
                         frame,
                         current,
                         assign.target,
                         value,
                         false,
-                        self.store.stmtRowOrDefault(assign.extra).residual_shell_absent_fields,
+                        extra.residual_shell_absent_fields,
                         switch (assign.op.kind) {
                             .local, .list_reinterpret, .nominal => .descriptor,
-                            .field, .tag_payload, .tag_payload_struct, .discriminant => .items,
+                            .field => if (extra.representation_list_field) .descriptor else .items,
+                            .tag_payload, .tag_payload_struct, .discriminant => .items,
                         },
                     );
                     current = assign.next;
