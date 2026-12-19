@@ -582,6 +582,19 @@ local_value_processing_ptrns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, voi
 /// local binding's type reaches is reported at that binding
 /// (`rejectSettledInfiniteTypes`).
 local_binding_roots: std.ArrayListUnmanaged(LocalBindingRoot) = .empty,
+
+/// Every capture slot declaration of a diagrammed `expect`
+/// (`ModuleEnv.expectSlotDeclUnit`), in solve order. A slot binds no
+/// source name, so it is no binding root: a cycle in a captured value's type
+/// is reported at the source that makes it. A slot whose solved type is
+/// erroneous is retired by `retireErroneousExpectCaptures`.
+expect_slot_decls: std.ArrayListUnmanaged(LocalBindingRoot) = .empty,
+
+/// Every value capture block of a diagrammed `expect`
+/// (`ModuleEnv.blockIsExpectValueCapture`) with the expression it stands for,
+/// in solve order. A block whose solved type is erroneous is retired by
+/// `retireErroneousExpectCaptures`.
+expect_value_captures: std.ArrayListUnmanaged(ExpectValueCapture) = .empty,
 /// The name of the enclosing function, if known.
 /// Used to provide better error messages when type checking lambda arguments.
 enclosing_func_name: ?Ident.Idx = null,
@@ -2021,6 +2034,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .local_processing_ptrns = .lexical,
     .local_value_processing_ptrns = .lexical,
     .local_binding_roots = .settled,
+    .expect_slot_decls = .settled,
+    .expect_value_captures = .settled,
     .enclosing_func_name = .lexical,
     .type_writer = .input,
     .canonical_key_writer = .input,
@@ -7270,6 +7285,8 @@ fn conditionOutcome(
             .e_if => |conditional| blk: {
                 if (conditional.origin == .source) continue;
                 const branch = self.cir.store.getIfBranch(self.cir.store.sliceIfBranches(conditional.branches)[0]);
+                // A diagrammed expect's body is the condition.
+                if (conditional.origin == .expect_capture) break :blk branch.cond;
                 if (frame.phase == .start) break :blk branch.cond;
                 const rhs = if (conditional.origin == .short_circuit_and) branch.body else conditional.final_else;
                 const lhs = memo.get(branch.cond).?;
@@ -22986,7 +23003,9 @@ fn generateForClauseAliasApplication(
     self: *Self,
     anno_var: Var,
     decl_var: Var,
+    anno_name: Ident.Idx,
     anno_arg_vars: []const Var,
+    anno_region: Region,
     env: *Env,
 ) std.mem.Allocator.Error!void {
     const decl_resolved = self.types.resolveVar(decl_var).desc.content;
@@ -22996,12 +23015,20 @@ fn generateForClauseAliasApplication(
             try self.markErroneous(anno_var);
             return;
         },
-        .flex, .rigid, .field_presence, .structure => {
-            std.debug.assert(false);
-            try self.markErroneous(anno_var);
-            return;
-        },
+        .flex, .rigid, .field_presence, .structure => base.invariant("check invariant violated: a for-clause alias declaration resolves to an alias or an error", .{}),
     };
+
+    const num_expected_args = self.types.sliceAliasArgs(decl_alias).len;
+    if (anno_arg_vars.len != num_expected_args) {
+        _ = try self.problems.appendProblem(.{ .type_apply_mismatch_arities = .{
+            .type_name = anno_name,
+            .region = anno_region,
+            .num_expected_args = @intCast(num_expected_args),
+            .num_actual_args = @intCast(anno_arg_vars.len),
+        } });
+        try self.markErroneous(anno_var);
+        return;
+    }
 
     try self.unifyWith(
         anno_var,
@@ -30449,7 +30476,7 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
                 if (self.isForClauseAliasStatement(local.decl_idx)) {
                     // The annotation joins a variable every reference shares.
                     self.annotation_generation_is_retainable = false;
-                    try self.generateForClauseAliasApplication(anno_var, decl_var, anno_arg_vars, env);
+                    try self.generateForClauseAliasApplication(anno_var, decl_var, a.name, anno_arg_vars, anno_region, env);
                     return anno_gen_done;
                 }
 
@@ -31531,20 +31558,21 @@ fn setBuiltinTypeContent(
     defer trace.end();
 
     switch (anno_builtin_type) {
-        // Phase 5: Use nominal types from Builtin instead of special .num content
-        .u8 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.u8), env),
-        .u16 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.u16), env),
-        .u32 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.u32), env),
-        .u64 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.u64), env),
-        .u128 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.u128), env),
-        .i8 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.i8), env),
-        .i16 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.i16), env),
-        .i32 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.i32), env),
-        .i64 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.i64), env),
-        .i128 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.i128), env),
-        .f32 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.f32), env),
-        .f64 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.f64), env),
-        .dec => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.dec), env),
+        inline .u8, .u16, .u32, .u64, .u128, .i8, .i16, .i32, .i64, .i128, .f32, .f64, .dec => |number| {
+            // Number types take no type arguments.
+            if (anno_args.len != 0) {
+                _ = try self.problems.appendProblem(.{ .type_apply_mismatch_arities = .{
+                    .type_name = anno_builtin_name,
+                    .region = anno_region,
+                    .num_expected_args = 0,
+                    .num_actual_args = @intCast(anno_args.len),
+                } });
+                try self.markErroneous(anno_var);
+                return;
+            }
+
+            try self.unifyWith(anno_var, try self.mkNumberTypeContent(@field(CIR.NumKind, @tagName(number))), env);
+        },
         .list => {
             // Then check arity
             if (anno_args.len != 1) {
@@ -36010,7 +36038,7 @@ fn resumeNominalCheck(self: *Self, task: *ExprTask, state: *NominalCheck, env: *
 // block //
 
 const BlockCheck = struct {
-    phase: enum { start, statements, final_expr } = .start,
+    phase: enum { start, capture_value, statements, final_expr } = .start,
     hoist_scope: HoistLexicalScope = undefined,
     statements: BlockStatementsCheck = undefined,
     saved_call_position: CallPositionFlags = undefined,
@@ -36027,12 +36055,48 @@ fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env
         slot.* = acquired;
         break :blk acquired;
     };
+    // The effects of the statement child that just finished, if one did.
+    var resumed_statement_fx = child_does_fx;
 
     switch (state.phase) {
         .start => {
             state.hoist_scope = try self.beginHoistLexicalScope();
             state.statements.init(&nested_expected.forStatement());
+            if (self.cir.blockIsExpectValueCapture(frame.expr_idx)) {
+                // A capture block of a diagrammed `expect` stands where the
+                // expression its first statement binds was written (design.md
+                // "Expect Failure Diagrams"). That expression is checked as
+                // the block's own value, in the block's position and against
+                // everything the position expects, never as the right side
+                // of a binding.
+                const decl_idx = self.cir.store.statementAt(block.stmts, 0);
+                const decl = self.cir.store.getStatement(decl_idx).s_decl;
+                try self.setVarRank(ModuleEnv.varFrom(decl_idx), env);
+                _ = try self.checkPattern(decl.pattern, .{ .row_openness = .closed, .failure_owner = ModuleEnv.nodeIdxFrom(decl_idx) }, env);
+                state.phase = .capture_value;
+                state.saved_call_position = self.scopeChildCallPosition(frame.is_call_arg, frame.is_immediate_callee, true);
+                child_request.* = .{ .expr = decl.expr, .expected = nested_expected.* };
+                return .child;
+            }
             state.phase = .statements;
+        },
+        .capture_value => {
+            self.restoreCallPosition(state.saved_call_position);
+            task.does_fx = task.does_fx.with(child_does_fx.?);
+            const decl_idx = self.cir.store.statementAt(block.stmts, 0);
+            const decl = self.cir.store.getStatement(decl_idx).s_decl;
+            const pattern_var = ModuleEnv.varFrom(decl.pattern);
+            if (self.erroneous_value_exprs.contains(decl.expr)) {
+                try self.markErroneousValuePattern(decl.pattern);
+            } else {
+                try self.recordBinderSources(decl.pattern, decl.expr, false);
+            }
+            // The name is the value itself, so the two share one type.
+            _ = try self.unify(pattern_var, ModuleEnv.varFrom(decl.expr), env);
+            _ = try self.unify(ModuleEnv.varFrom(decl_idx), pattern_var, env);
+            state.statements.offset = 1;
+            state.phase = .statements;
+            resumed_statement_fx = null;
         },
         .statements => {},
         .final_expr => {
@@ -36041,7 +36105,14 @@ fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env
 
             // If the block diverges (has a return/crash), use a flex var for
             // the block's type since the final expression is unreachable
-            if (state.statements.diverges) {
+            if (self.cir.blockIsExpectValueCapture(frame.expr_idx)) {
+                // The block has the type of the expression it stands for,
+                // and is erroneous exactly when that expression is.
+                const captured = self.cir.store.getStatement(self.cir.store.statementAt(block.stmts, 0)).s_decl.expr;
+                _ = try self.unify(expr_var, ModuleEnv.varFrom(captured), env);
+                if (self.erroneous_value_exprs.contains(captured)) try self.markErroneousValueExpr(frame.expr_idx);
+                try self.expect_value_captures.append(self.gpa, .{ .block = frame.expr_idx, .captured = captured });
+            } else if (state.statements.diverges) {
                 try self.unifyWith(expr_var, .{ .flex = Flex.init() }, env);
             } else if (self.branchValueIsErroneous(block.final_expr)) {
                 // An erroneous final value is retired on its own, like an
@@ -36061,8 +36132,8 @@ fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env
     }
 
     // Check all statements in the block
-    const statement_step = if (state.phase == .statements and child_does_fx != null)
-        try self.resumeBlockStatements(&state.statements, block.stmts, env, child_does_fx.?, child_request)
+    const statement_step = if (state.phase == .statements and resumed_statement_fx != null)
+        try self.resumeBlockStatements(&state.statements, block.stmts, env, resumed_statement_fx.?, child_request)
     else
         try self.stepBlockStatements(&state.statements, block.stmts, env, child_request);
     if (statement_step == .child) return .child;
@@ -36082,12 +36153,24 @@ fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env
     return .child;
 }
 
+/// The expression whose value block `block_idx` produces: its final
+/// expression, or, for a capture block of a diagrammed `expect` (design.md
+/// "Expect Failure Diagrams"), the expression it stands for. A capture block
+/// is erroneous the way that expression is, never as a use of the name it
+/// binds the expression to.
+fn blockValueExpr(self: *const Self, block_idx: CIR.Expr.Idx) CIR.Expr.Idx {
+    const store = &self.cir.store;
+    const block = store.exprView(block_idx).e_block;
+    if (!self.cir.blockIsExpectValueCapture(block_idx)) return block.get(.final_expr);
+    return store.getStatement(store.statementAt(block.get(.stmts), 0)).s_decl.expr;
+}
+
 fn abortBlockCheck(self: *Self, state: *BlockCheck, env: *Env) void {
     defer self.releaseBlockCheck(state);
     switch (state.phase) {
         .start => return,
         .statements => self.abortBlockStatements(&state.statements, env),
-        .final_expr => self.restoreCallPosition(state.saved_call_position),
+        .capture_value, .final_expr => self.restoreCallPosition(state.saved_call_position),
     }
     self.endHoistLexicalScope(state.hoist_scope);
 }
@@ -36720,8 +36803,10 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             }
 
             // `var` statements are binding roots too (they never
-            // generalize, but their type can still be made cyclic).
-            try self.local_binding_roots.append(self.gpa, .{ .pattern = var_stmt.pattern_idx, .initialized = .{ .statement = stmt_idx, .expr = var_stmt.expr } });
+            // generalize, but their type can still be made cyclic), except
+            // the capture slots of a diagrammed `expect`.
+            const roots = if (self.cir.expectSlotDeclUnit(stmt_idx) != null) &self.expect_slot_decls else &self.local_binding_roots;
+            try roots.append(self.gpa, .{ .pattern = var_stmt.pattern_idx, .initialized = .{ .statement = stmt_idx, .expr = var_stmt.expr } });
             return .done;
         },
         .s_reassign => |reassign| {
@@ -38841,6 +38926,11 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                     state.phase = .schedule_first_body;
                     continue;
                 }
+                if (if_.origin == .expect_capture) {
+                    // The `expect` statement relates its body to `Bool`.
+                    state.phase = .schedule_first_body;
+                    continue;
+                }
                 const result = try self.checkBoolOperand(first_branch.cond, frame.expr_region, .if_condition, env);
                 if (if_.origin == .source and result.isEstablished()) {
                     try self.warnIfComptimeConditionalExpr(first_branch.cond, .if_condition, expected);
@@ -38862,6 +38952,10 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                             .binop_expr = if_expr_idx,
                         } }, env);
                     }
+                    state.phase = .schedule_final_else;
+                    continue;
+                }
+                if (if_.origin == .expect_capture) {
                     state.phase = .schedule_final_else;
                     continue;
                 }
@@ -38981,6 +39075,16 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                     // The operator's value is a `Bool` whatever its operands
                     // are; whoever consumes it owns that relation.
                     _ = try self.unify(ModuleEnv.varFrom(if_expr_idx), try self.freshBool(env, frame.expr_region), env);
+                    return .done;
+                }
+                if (if_.origin == .expect_capture) {
+                    // The `if` stands for the expect's body, its condition.
+                    const body = self.cir.store.getIfBranch(branches[0]).cond;
+                    const body_var = if (try self.operandIsErroneousValue(body))
+                        try self.fresh(env, frame.expr_region)
+                    else
+                        ModuleEnv.varFrom(body);
+                    _ = try self.unify(ModuleEnv.varFrom(if_expr_idx), body_var, env);
                     return .done;
                 }
                 if (expected.branch_result) |expected_ret| {
@@ -39502,6 +39606,7 @@ fn shortCircuitOperator(origin: CIR.Expr.IfOrigin) ?problem.Context.BinopContext
         .source => null,
         .short_circuit_and => .@"and",
         .short_circuit_or => .@"or",
+        .expect_capture => null,
     };
 }
 
@@ -39716,6 +39821,8 @@ fn retireCallLikeExprForErroneousOperands(
 
 const RetiredOperandSequence = struct { start: u32, len: u32 };
 
+const ExpectValueCapture = struct { block: CIR.Expr.Idx, captured: CIR.Expr.Idx };
+
 /// Record the operands an expression retired for an erroneous operand still
 /// evaluates (`retired_operand_sequences`): its operands in evaluation order
 /// up to and including the first erroneous one. Evaluation is strict, so
@@ -39757,7 +39864,7 @@ fn operandIsErroneousValue(self: *Self, operand: CIR.Expr.Idx) Allocator.Error!b
                 if (self.erroneous_value_patterns.contains(lookup.pattern_idx)) return true;
                 current = self.binder_source_exprs.get(lookup.pattern_idx) orelse return false;
             },
-            .e_block => current = self.cir.store.exprView(current).e_block.get(.final_expr),
+            .e_block => current = self.blockValueExpr(current),
             .e_num,
             .e_frac_f32,
             .e_frac_f64,
@@ -44987,7 +45094,7 @@ fn settledCauseSources(
     scratch.clearRetainingCapacity();
     const store = &self.cir.store;
     switch (store.exprKind(expr_idx)) {
-        .e_block => try scratch.append(self.gpa, store.exprView(expr_idx).e_block.get(.final_expr)),
+        .e_block => try scratch.append(self.gpa, self.blockValueExpr(expr_idx)),
         .e_tuple => try scratch.appendSlice(self.gpa, store.sliceExpr(store.exprView(expr_idx).e_tuple.get(.elems))),
         .e_tag => try scratch.appendSlice(self.gpa, store.sliceExpr(store.exprView(expr_idx).e_tag.get(.args))),
         .e_nominal => try scratch.append(self.gpa, store.exprView(expr_idx).e_nominal.get(.backing_expr)),
@@ -45247,7 +45354,46 @@ fn retireErroneousLookupOccurrence(self: *Self, expr_idx: CIR.Expr.Idx) Allocato
     try self.replaceExprWithRuntimeError(expr_idx, diagnostic_idx);
 }
 
+/// Retire every capture of a diagrammed `expect` whose solved type is
+/// erroneous, so the expect evaluates exactly what it evaluates without
+/// diagrams.
+///
+/// A value capture block stands for its captured expression, which is itself
+/// erroneous and crashes where it is evaluated: the block becomes a runtime
+/// error that evaluates only that expression.
+///
+/// A capture slot of such a value only has to stop existing: its declaration
+/// becomes the empty statement `{}`, which leaves everything the expect
+/// evaluates before the crash in place, and every use of the slot becomes a
+/// runtime error.
+fn retireErroneousExpectCaptures(self: *Self) Allocator.Error!void {
+    for (self.expect_value_captures.items) |capture| {
+        if (self.cir.store.exprKind(capture.block) == .e_runtime_error) continue;
+        if (!try self.varReachesError(ModuleEnv.varFrom(capture.block))) continue;
+        if (self.erroneous_value_exprs.contains(capture.block)) continue;
+        const start: u32 = @intCast(self.retired_operand_pool.items.len);
+        try self.retired_operand_pool.append(self.gpa, capture.captured);
+        try self.retired_operand_sequences.put(capture.block, .{ .start = start, .len = 1 });
+        try self.erroneous_value_exprs.put(self.gpa, capture.block, {});
+    }
+    for (self.expect_slot_decls.items) |slot| {
+        const statement = slot.initialized.?.statement;
+        if (self.cir.store.statementKind(statement) != .s_var) continue;
+        if (!try self.varReachesError(ModuleEnv.varFrom(slot.pattern))) continue;
+        try self.poisonPatternBindings(slot.pattern);
+        var work: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+        defer work.deinit(self.gpa);
+        try self.visitStatementChildren(statement, KeptOperandInvalidationVisitor{ .checker = self, .work = &work, .kept = &.{} });
+        var next: usize = 0;
+        while (next < work.items.len) : (next += 1) {
+            try self.markHoistInvalidatedExprChildren(work.items[next], &work);
+        }
+        self.cir.store.replaceExpectSlotDeclWithExprStatement(statement, self.cir.expectSlotDeclUnit(statement).?);
+    }
+}
+
 fn poisonErroneousValueExprs(self: *Self) Allocator.Error!void {
+    try self.retireErroneousExpectCaptures();
     try self.retireForLoopsOverLateRejectedIterables();
 
     var rejected_defs = self.rejected_destructure_defs.iterator();
@@ -62330,10 +62476,12 @@ fn finalizeLiteralDispatchResolutions(self: *Self) Allocator.Error!void {
     const plans = self.cir.store.literalDispatchPlans();
     if (plans.len == 0) return;
 
-    // Allocate only for rejected patterns. Finish sealing before retiring any
+    // Allocate only for rejected literals. Finish sealing before retiring any
     // subtree: retirement swap-removes records from the dense plan array.
     var failed_pattern_owners: std.ArrayListUnmanaged(CIR.Node.Idx) = .empty;
     defer failed_pattern_owners.deinit(self.gpa);
+    var failed_exprs: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+    defer failed_exprs.deinit(self.gpa);
 
     var visited = collections.DenseMap(Var, void).init(self.gpa);
     defer visited.deinit();
@@ -62455,8 +62603,16 @@ fn finalizeLiteralDispatchResolutions(self: *Self) Allocator.Error!void {
         if (resolution == .checked_error) {
             if (plan.patternFailureOwner(&self.cir.store)) |owner| {
                 try failed_pattern_owners.append(self.gpa, @fromBackingInt(@intCast(owner)));
+            } else if (isExprNodeTag(self.cir.store.nodes.get(@fromBackingInt(@intCast(plan.node_idx))).tag)) {
+                try failed_exprs.append(self.gpa, @fromBackingInt(@intCast(plan.node_idx)));
             }
         }
+    }
+    // A rejected literal expression is erroneous like the source of any
+    // other rejected dispatch: it becomes a runtime error, so no checked body
+    // holds a literal whose value its type cannot have.
+    for (failed_exprs.items) |expr_idx| {
+        if (!self.erroneous_value_exprs.contains(expr_idx)) try self.markErroneousValueExpr(expr_idx);
     }
     // Equivalent literals may have one owner. Sort only the failure worklist
     // so a large rejected destructure is not invalidated once per literal.
@@ -62471,7 +62627,7 @@ fn finalizeLiteralDispatchResolutions(self: *Self) Allocator.Error!void {
         previous_owner = owner;
         try self.rejectPatternFailureOwner(owner);
     }
-    if (failed_pattern_owners.items.len != 0) {
+    if (failed_pattern_owners.items.len != 0 or failed_exprs.items.len != 0) {
         try self.poisonErroneousValueExprs();
         try self.pruneSelectedHoistedRootsAfterSolving();
         try self.poisonErroneousValueUses();
