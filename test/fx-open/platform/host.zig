@@ -37,6 +37,9 @@ fn rocExpectFailedFn(ops: *builtins.host_abi.RocOps, bytes: [*]const u8, len: us
 /// Roc crashed function
 fn rocCrashedFn(ops: *builtins.host_abi.RocOps, bytes: [*]const u8, len: usize) callconv(.c) void {
     _ = ops;
+    // `roc test` records and reports a crash in an isolated-effects process
+    // itself, so there the host only ends the process.
+    if (isolated_effects) std.process.exit(1);
     const message = bytes[0..len];
     var buf: [512]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, "\n\x1b[31mRoc crashed:\x1b[0m {s}\n", .{message}) catch "\n\x1b[31mRoc crashed\x1b[0m\n";
@@ -44,9 +47,18 @@ fn rocCrashedFn(ops: *builtins.host_abi.RocOps, bytes: [*]const u8, len: usize) 
     std.process.exit(1);
 }
 
+/// Whether this archive is the platform's isolated-effects host, which
+/// `roc test` links to run a top-level `expect!` in a process of its own.
+/// `host_isolated.zig` is that archive's root and declares it.
+const isolated_effects = @hasDecl(@import("root"), "isolated_effects");
+
 // The app's entrypoint, exported under its provides symbol with its natural
 // C ABI: main_for_host! takes List(Str) and returns I32.
 extern fn roc_main(args: RocList) callconv(.c) i32;
+
+// Defined by the compiler in an isolated-effects link. It runs the one
+// `expect!` this process was started for and returns.
+extern fn roc_isolated_run() callconv(.c) void;
 
 // OS-specific entry point handling
 comptime {
@@ -236,6 +248,13 @@ fn platform_main(argc: c_int, argv: [*][*:0]u8) Allocator.Error!c_int {
         .hosted_fns = .{ .count = 0, .fns = undefined },
     };
     g_roc_ops = &roc_ops;
+
+    if (isolated_effects) {
+        // There is no app entrypoint to call: the host has set up what its
+        // hosted functions need, and tears it down once the expect returns.
+        roc_isolated_run();
+        return 0;
+    }
 
     // Build the args list; ownership transfers to the entrypoint.
     const args = buildArgsList(&roc_ops, argc, argv);

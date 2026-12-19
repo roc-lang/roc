@@ -233,6 +233,7 @@ const wasm_link = @import("wasm_link.zig");
 const wasm_host_image = @import("wasm_host_image.zig");
 const run_image_link = @import("run_image_link.zig");
 const unit_walk = @import("unit_walk.zig");
+const isolated_run = @import("isolated_run.zig");
 const builder = @import("builder.zig");
 const llvm_codegen = @import("llvm_codegen");
 
@@ -2336,6 +2337,9 @@ const PlatformShimSource = union(enum) {
     lir: *const lir.CheckedPipeline.LoweredProgram,
     /// The LIR image the interpreter shim embeds.
     lir_image: []const u8,
+    /// The LIR of a program an isolated-effects process runs. The shim
+    /// defines no platform entrypoint: the host calls `roc_isolated_run`.
+    isolated: *const lir.CheckedPipeline.LoweredProgram,
 };
 
 /// The host executable a shared-memory run launches: the platform's host
@@ -2631,6 +2635,21 @@ const RunShimHost = struct {
                 selected_target,
                 shm_image_bytes,
                 false,
+                false,
+                enable_debug,
+            ),
+            .isolated => |lowered| try generatePlatformHostShimFromLirData(
+                ctx,
+                temp_dir_path,
+                &.{},
+                hosted_symbols,
+                selected_target,
+                &lowered.lir_result.store,
+                &lowered.lir_result.layouts,
+                &.{},
+                run_package_objects.symbols,
+                null,
+                0,
                 false,
                 enable_debug,
             ),
@@ -6066,7 +6085,7 @@ fn rocInternalHotReloadDev(ctx: *CliCtx, raw_args: []const []const u8) CliMainEr
         ctx,
         &shm,
         selected_target,
-        lowered_result.entrypoint_names,
+        .{ .platform = lowered_result.entrypoint_names },
         lowered,
         successfulInternalStaticData(&lowered_result, "hot reload compiler"),
         .{
@@ -6152,11 +6171,21 @@ fn rebuildComposedRunImage(ctx: *CliCtx, args: HotReloadDevWorkerArgs, shm: *Sha
     shm.updateHeader();
 }
 
+/// Which of a lowered program's roots a dev run image exposes as entrypoints.
+const DevRunImageRoots = union(enum) {
+    /// The program's platform entrypoints, each at its platform ordinal, by
+    /// the symbol names the host calls them through.
+    platform: []const []const u8,
+    /// These root procedures, each at its index in the slice: the top-level
+    /// `expect!`s an isolated-effects process runs by ordinal.
+    isolated: []const lir.LirProcSpecId,
+};
+
 fn writeDevRunImageToSharedMemory(
     ctx: *CliCtx,
     shm: *SharedMemoryAllocator,
     selected_target: RocTarget,
-    entrypoint_names: []const []const u8,
+    roots: DevRunImageRoots,
     lowered: *const lir.CheckedPipeline.LoweredProgram,
     internal_static_data: []const backend.StaticDataExport,
     hot_reload_allocation: ?HotReloadImageAllocation,
@@ -6245,33 +6274,61 @@ fn writeDevRunImageToSharedMemory(
             };
             initialized_code_symbols += 1;
         }
-        const platform_entrypoints = try lowered.platformEntrypoints(ctx.gpa);
-        defer ctx.gpa.free(platform_entrypoints);
+        const entrypoints = switch (roots) {
+            .platform => |entrypoint_names| entrypoints: {
+                const platform_entrypoints = try lowered.platformEntrypoints(ctx.gpa);
+                defer ctx.gpa.free(platform_entrypoints);
 
-        const entrypoints = try ctx.gpa.alloc(backend.RunImage.EntrypointInput, platform_entrypoints.len);
+                const entrypoints = try ctx.gpa.alloc(backend.RunImage.EntrypointInput, platform_entrypoints.len);
+                errdefer ctx.gpa.free(entrypoints);
+
+                for (platform_entrypoints, 0..) |platform_entrypoint, i| {
+                    const ordinal: usize = @intCast(platform_entrypoint.ordinal);
+                    if (ordinal >= entrypoint_names.len) {
+                        base.invariant("dev run invariant violated: platform entrypoint ordinal {d} exceeds name table length {d}", .{ ordinal, entrypoint_names.len });
+                    }
+
+                    const proc = store.getProcSpec(platform_entrypoint.root_proc);
+                    const arg_layouts = try argLayoutsForProc(ctx.gpa, store, platform_entrypoint.root_proc);
+                    defer ctx.gpa.free(arg_layouts);
+
+                    const exported = try codegen.generateEntrypointWrapper(
+                        entrypoint_names[ordinal],
+                        platform_entrypoint.root_proc,
+                        arg_layouts,
+                        proc.ret_layout,
+                    );
+                    entrypoints[i] = .{
+                        .ordinal = platform_entrypoint.ordinal,
+                        .code_offset = exported.offset,
+                    };
+                }
+                break :entrypoints entrypoints;
+            },
+            .isolated => |root_procs| entrypoints: {
+                const entrypoints = try ctx.gpa.alloc(backend.RunImage.EntrypointInput, root_procs.len);
+                errdefer ctx.gpa.free(entrypoints);
+
+                for (root_procs, entrypoints, 0..) |root_proc, *entrypoint, ordinal| {
+                    const proc = store.getProcSpec(root_proc);
+                    const arg_layouts = try argLayoutsForProc(ctx.gpa, store, root_proc);
+                    defer ctx.gpa.free(arg_layouts);
+
+                    const exported = try codegen.generateEntrypointWrapper(
+                        try std.fmt.allocPrint(ctx.arena, "roc_isolated_expect_{d}", .{ordinal}),
+                        root_proc,
+                        arg_layouts,
+                        proc.ret_layout,
+                    );
+                    entrypoint.* = .{
+                        .ordinal = @intCast(ordinal),
+                        .code_offset = exported.offset,
+                    };
+                }
+                break :entrypoints entrypoints;
+            },
+        };
         defer ctx.gpa.free(entrypoints);
-
-        for (platform_entrypoints, 0..) |platform_entrypoint, i| {
-            const ordinal: usize = @intCast(platform_entrypoint.ordinal);
-            if (ordinal >= entrypoint_names.len) {
-                base.invariant("dev run invariant violated: platform entrypoint ordinal {d} exceeds name table length {d}", .{ ordinal, entrypoint_names.len });
-            }
-
-            const proc = store.getProcSpec(platform_entrypoint.root_proc);
-            const arg_layouts = try argLayoutsForProc(ctx.gpa, store, platform_entrypoint.root_proc);
-            defer ctx.gpa.free(arg_layouts);
-
-            const exported = try codegen.generateEntrypointWrapper(
-                entrypoint_names[ordinal],
-                platform_entrypoint.root_proc,
-                arg_layouts,
-                proc.ret_layout,
-            );
-            entrypoints[i] = .{
-                .ordinal = platform_entrypoint.ordinal,
-                .code_offset = exported.offset,
-            };
-        }
 
         try codegen.finishImage();
         const generated_code = codegen.getGeneratedCode();
@@ -6407,7 +6464,7 @@ fn writeDevRunImageFromSource(
     hot_reload_allocation: ?HotReloadImageAllocation,
 ) CliMainError!DevRunImagePublication {
     return switch (source) {
-        .lowered => |program| writeDevRunImageToSharedMemory(ctx, shm, selected_target, program.entrypoint_names, program.lowered, program.internal_static_data, hot_reload_allocation),
+        .lowered => |program| writeDevRunImageToSharedMemory(ctx, shm, selected_target, .{ .platform = program.entrypoint_names }, program.lowered, program.internal_static_data, hot_reload_allocation),
         .composed => |composed| writeComposedRunImage(ctx, composed.reporter, shm, composed.units, hot_reload_allocation),
     };
 }
@@ -13372,6 +13429,8 @@ const CliTestTranscriptEventKind = enum(u8) {
     expect_failed = 1,
     crashed = 2,
     crash_diagnostic = 3,
+    /// What an `expect!`'s process wrote to a standard stream, verbatim.
+    host_output = 4,
 };
 
 const CliTestTranscriptStream = enum(u8) {
@@ -13753,9 +13812,11 @@ fn summarizeTestResults(results: []const CliTestResultItem) CliTestRunSummary {
 fn collectTestRootRequests(
     allocator: std.mem.Allocator,
     artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
+    selection: cli_args.PureSelection,
 ) Allocator.Error![]check.CheckedArtifact.RootRequest {
     var roots = std.ArrayList(check.CheckedArtifact.RootRequest).empty;
     errdefer roots.deinit(allocator);
+    if (!selection.runsPure()) return try roots.toOwnedSlice(allocator);
 
     for (artifact.root_requests.requests.items()) |root| {
         if (root.kind != .test_expect or root.requires_pairing) continue;
@@ -13765,10 +13826,66 @@ fn collectTestRootRequests(
     return try roots.toOwnedSlice(allocator);
 }
 
+/// Whether `selection` runs a top-level expect of this kind.
+fn pureSelectionRunsRootKind(selection: cli_args.PureSelection, kind: check.CheckedArtifact.RootRequestKind) bool {
+    return switch (kind) {
+        .test_expect => selection.runsPure(),
+        .test_expect_effectful => selection.runsEffectful(),
+        .runtime_entrypoint,
+        .provided_export,
+        .platform_required_binding,
+        .hosted_export,
+        .repl_expr,
+        .dev_expr,
+        .compile_time_constant,
+        .compile_time_callable,
+        => false,
+    };
+}
+
+/// One top-level `expect!` that `roc test` runs in an isolated-effects
+/// process (design.md "Isolated Effects").
+const CliIsolatedTestRoot = struct {
+    module: BuildEnv.CompiledModuleInfo,
+    artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
+    /// Index in the complete source module plan.
+    module_index: u32,
+    root: check.CheckedArtifact.RootRequest,
+};
+
+/// Every top-level `expect!` of the modules `roc test` tests, in module and
+/// then source order.
+fn collectCliIsolatedTestRoots(
+    allocator: Allocator,
+    modules: []const BuildEnv.CompiledModuleInfo,
+) Allocator.Error![]CliIsolatedTestRoot {
+    var roots = std.ArrayList(CliIsolatedTestRoot).empty;
+    errdefer roots.deinit(allocator);
+    for (modules, 0..) |module, module_index| {
+        // The same modules whose pure expects run (`buildCliTestPlan`).
+        switch (module.package_origin) {
+            .root, .local_path_dependency => {},
+            .fetched, .compiler_owned => continue,
+        }
+        const artifact = module.semantic.checked_artifact orelse continue;
+        for (artifact.root_requests.requests.items()) |root| {
+            if (root.kind != .test_expect_effectful or root.requires_pairing) continue;
+            try roots.append(allocator, .{
+                .module = module,
+                .artifact = artifact,
+                .module_index = @intCast(module_index),
+                .root = root,
+            });
+        }
+    }
+    return try roots.toOwnedSlice(allocator);
+}
+
 fn buildCliTestPlan(
     ctx: *CliCtx,
     modules: []const BuildEnv.CompiledModuleInfo,
     module_results: *std.ArrayList(CliModuleTestResult),
+    selection: cli_args.PureSelection,
 ) Allocator.Error!CliTestPlan {
     var planned_modules = std.ArrayList(CliTestPlanModule).empty;
     var entries = std.ArrayList(CliTestPlanEntry).empty;
@@ -13790,7 +13907,7 @@ fn buildCliTestPlan(
             .fetched, .compiler_owned => continue,
         }
         const artifact = module.semantic.checked_artifact orelse continue;
-        const test_roots = try collectTestRootRequests(ctx.gpa, artifact);
+        const test_roots = try collectTestRootRequests(ctx.gpa, artifact, selection);
         errdefer ctx.gpa.free(test_roots);
 
         // An expect's condition is a `Bool`, so its root is ineligible only
@@ -13799,8 +13916,10 @@ fn buildCliTestPlan(
         // the checker's diagnostic is its only report.
         var checking_results = std.ArrayList(CliTestResultItem).empty;
         defer checking_results.deinit(ctx.gpa);
+        var runs_effectful_root = false;
         for (artifact.compile_time_roots.roots.items()) |root| {
             if (root.kind != .expect or root.request_eligibility != .ineligible) continue;
+            if (!(if (root.effectful_expect) selection.runsEffectful() else selection.runsPure())) continue;
             try checking_results.append(ctx.gpa, .{
                 .result = .compiler_error,
                 .order = @backingInt(root.id),
@@ -13811,7 +13930,11 @@ fn buildCliTestPlan(
         // `roc test` pairs no platform with an app, so an expect that reads a
         // value the platform `requires` has nothing to read and cannot run.
         for (artifact.root_requests.requests.items()) |root| {
-            if (root.kind != .test_expect or !root.requires_pairing) continue;
+            if (!pureSelectionRunsRootKind(selection, root.kind)) continue;
+            if (!root.requires_pairing) {
+                if (root.kind == .test_expect_effectful) runs_effectful_root = true;
+                continue;
+            }
             try checking_results.append(ctx.gpa, .{
                 .result = .compiler_error,
                 .order = root.order,
@@ -13819,7 +13942,7 @@ fn buildCliTestPlan(
                 .failure_detail = try ctx.gpa.dupe(u8, "This expect reads a value the platform requires from its app, and `roc test` runs platform expects without an app."),
             });
         }
-        if (test_roots.len != 0 or checking_results.items.len != 0) modules_with_tests += 1;
+        if (test_roots.len != 0 or checking_results.items.len != 0 or runs_effectful_root) modules_with_tests += 1;
         if (checking_results.items.len != 0) {
             const results = try checking_results.toOwnedSlice(ctx.gpa);
             errdefer ctx.gpa.free(results);
@@ -17552,6 +17675,7 @@ fn buildWatchChildArgv(ctx: *CliCtx, arg0: []const u8, command: WatchCommand, in
         .test_cmd => |args| {
             try argv.append(ctx.gpa, "test");
             try appendOwnedArg(ctx.gpa, &argv, &owned, "--opt={s}", .{@tagName(args.opt)});
+            if (args.pure != .included) try appendOwnedArg(ctx.gpa, &argv, &owned, "--pure={s}", .{@tagName(args.pure)});
             if (args.main) |main_path| try appendOwnedArg(ctx.gpa, &argv, &owned, "--main={s}", .{main_path});
             if (args.timings) try argv.append(ctx.gpa, "--timings");
             if (args.no_cache) try argv.append(ctx.gpa, "--no-cache");
@@ -17928,8 +18052,21 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         module_results.deinit(ctx.gpa);
     }
 
-    var test_plan = try buildCliTestPlan(ctx, modules, &module_results);
+    var test_plan = try buildCliTestPlan(ctx, modules, &module_results, args.pure);
     defer test_plan.deinit(ctx.gpa);
+
+    // Top-level `expect!`s run after the pure expects, each in a process
+    // linked with the platform's isolated-effects host. A platform that
+    // cannot run them is reported before anything runs.
+    const isolated_roots: []CliIsolatedTestRoot = if (args.pure.runsEffectful())
+        try collectCliIsolatedTestRoots(ctx.gpa, modules)
+    else
+        try ctx.gpa.alloc(CliIsolatedTestRoot, 0);
+    defer ctx.gpa.free(isolated_roots);
+    const isolated_link: ?RunPlatformLink = if (isolated_roots.len != 0)
+        try requireIsolatedTestLink(ctx, &build_env, args.path)
+    else
+        null;
 
     const specialization_strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt);
 
@@ -17965,6 +18102,18 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
             });
         }
     }
+    // Specialization prepares one program for every root the command runs,
+    // so its `expect!` roots are declared with the pure ones. A `.boxy`
+    // command lowers them on their own (`lowerCliIsolatedTestRoots`).
+    const isolated_in_shared_program = isolated_roots.len != 0 and specialization_strategy == .lss;
+    const pure_request_count = runtime_requests.items.len;
+    if (isolated_in_shared_program) {
+        for (isolated_roots, 0..) |isolated_root, isolated_index| {
+            try runtime_requests.append(ctx.gpa, isolated_root.root);
+            try runtime_sources.append(ctx.gpa, isolated_root.artifact.key.digest());
+            try runtime_metadata.append(ctx.gpa, isolatedTestPlanMetadata(isolated_root, isolated_index, runtime_metadata.items.len));
+        }
+    }
     const runtime_roots: lir.CheckedPipeline.RootRequestSet = .{
         .requests = runtime_requests.items,
         .source_modules = runtime_sources.items,
@@ -17981,8 +18130,8 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         .requests = discovery_requests.items,
         .source_modules = discovery_sources.items,
     };
-    if (test_plan.modules.len != 0) {
-        runtime_config.root_module = test_plan.modules[0].artifact;
+    if (test_plan.modules.len != 0 or isolated_roots.len != 0) {
+        runtime_config.root_module = if (test_plan.modules.len != 0) test_plan.modules[0].artifact else isolated_roots[0].artifact;
         // Even an all-hit plan explicitly supplies empty execution demand.
         // A file with no test plan instead retains ordinary checking, which
         // also handles modules that have no executable ownership anchor.
@@ -18022,9 +18171,9 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         false;
     var unit_test_program: if (unit_image_tests_supported) ?UnitImageTestProgram else ?void = null;
     defer if (comptime unit_image_tests_supported) if (unit_test_program) |*program| program.deinit();
-    if (runtime_requests.items.len != 0 and unit_image_tests) {
+    if (pure_request_count != 0 and unit_image_tests) {
         if (comptime unit_image_tests_supported) unit_test_program = try prepareUnitImageTests(ctx, &build_env, &reporter, &test_plan);
-    } else if (runtime_requests.items.len != 0) {
+    } else if (runtime_requests.items.len != 0 and !unit_image_tests) {
         shared_test_program = try build_env.runtimeProgramSession().?.takeRuntime(ctx.gpa, runtime_roots, runtime_config.target);
         const session_modules = build_env.runtimeProgramSession().?.modules;
         const test_static_data = compile.static_data_exports.buildStaticData(
@@ -18173,6 +18322,17 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
             total.modules_with_tests += summary.modules_with_tests;
         }
     }
+    if (isolated_link) |link| try runCliIsolatedTests(
+        ctx,
+        &build_env,
+        args,
+        link,
+        isolated_roots,
+        if (isolated_in_shared_program) &shared_test_program.? else null,
+        runtime_config.target,
+        &module_results,
+        &total,
+    );
     try coalesceInlineExpectResults(ctx.gpa, module_results.items, &total);
     total.modules_with_tests = test_plan.modules_with_tests;
     total.diagnostic_errors = diag.errors;
@@ -18230,6 +18390,285 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     return error.TestsFailed;
 }
 
+/// The test-plan slot of one `expect!` root: its index among the command's
+/// `expect!` roots is both its result slot and its entrypoint ordinal.
+fn isolatedTestPlanMetadata(root: CliIsolatedTestRoot, isolated_index: usize, request_index: usize) postcheck.Common.RootTestPlanMetadata {
+    return .{
+        .request_index = @intCast(request_index),
+        .root_order = root.root.order,
+        .result_index = @intCast(isolated_index),
+        .module_index = root.module_index,
+        .root_index = @intCast(isolated_index),
+    };
+}
+
+/// The isolated-effects link `roc test` runs this machine's `expect!`s
+/// with, or the reported reason there is none.
+fn requireIsolatedTestLink(ctx: *CliCtx, build_env: *BuildEnv, path: []const u8) CliMainError!RunPlatformLink {
+    const root_file = build_env.getPlatformRootFile() orelse
+        return ctx.fail(.{ .effectful_expect_without_platform = .{ .path = path } });
+    const config = build_env.getPlatformTargetsConfig() orelse {
+        renderValidationError(ctx, .{ .missing_targets_section = .{ .platform_path = root_file } });
+        return error.PlatformNotSupported;
+    };
+    const spec = target_selection.selectIsolatedTarget(config, roc_target.host_cpu.level()) orelse
+        return ctx.fail(.{ .isolated_effects_unsupported = .{
+            .platform_path = root_file,
+            .target = @tagName(roc_target.host_cpu.nativeTarget()),
+        } });
+    build_env.validateIsolatedTargetFiles(spec) catch |err| {
+        _ = try build_env.renderDiagnostics(ctx.io.stderr(), ctx.reportConfig(.stderr));
+        return err;
+    };
+    return try RunPlatformLink.init(ctx.arena, .{ .root_file = root_file, .config = config }, spec, build_env.getPlatformBundleHash());
+}
+
+/// Lower a `.boxy` command's `expect!` roots as a program of their own.
+fn lowerCliIsolatedTestRoots(
+    ctx: *CliCtx,
+    build_env: *BuildEnv,
+    roots: []const CliIsolatedTestRoot,
+    target_config: lir.CheckedPipeline.TargetConfig,
+) CliMainError!lir.CheckedPipeline.LoweredProgram {
+    const session = build_env.runtimeProgramSession() orelse
+        base.invariant("roc test invariant violated: expect! roots have no program session", .{});
+    const requests = try ctx.gpa.alloc(check.CheckedArtifact.RootRequest, roots.len);
+    defer ctx.gpa.free(requests);
+    const sources = try ctx.gpa.alloc(check.CheckedArtifact.ModuleId, roots.len);
+    defer ctx.gpa.free(sources);
+    const metadata = try ctx.gpa.alloc(postcheck.Common.RootTestPlanMetadata, roots.len);
+    defer ctx.gpa.free(metadata);
+    for (roots, requests, sources, metadata, 0..) |root, *request, *source, *slot, index| {
+        request.* = root.root;
+        source.* = root.artifact.key.digest();
+        slot.* = isolatedTestPlanMetadata(root, index, index);
+    }
+
+    var program = try eval.CompileTimeFinalization.lowerBoxyRuntime(ctx.gpa, session.modules, .{
+        .requests = requests,
+        .source_modules = sources,
+        .test_plan_metadata = metadata,
+    }, target_config);
+    errdefer program.deinit();
+    const static_data = compile.static_data_exports.buildStaticData(
+        ctx.gpa,
+        .{ .root = session.modules.root, .imports = session.modules.imports },
+        &program,
+        roc_target.RocTarget.detectNative(),
+        .{ .include_provided_exports = false },
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnsupportedTarget => return error.UnsupportedPlatform,
+    };
+    if (program.frozen_static_data) |*previous| previous.deinit();
+    program.frozen_static_data = .{ .allocator = ctx.gpa, .exports = static_data };
+    return program;
+}
+
+/// Run every `expect!` root in an isolated-effects process of its own and
+/// append each module's results (design.md "Isolated Effects").
+///
+/// `shared` is the command's lowered program when it already holds the
+/// roots; otherwise they are lowered here.
+fn runCliIsolatedTests(
+    ctx: *CliCtx,
+    build_env: *BuildEnv,
+    args: cli_args.TestArgs,
+    link: RunPlatformLink,
+    roots: []const CliIsolatedTestRoot,
+    shared: ?*lir.CheckedPipeline.LoweredProgram,
+    target_config: lir.CheckedPipeline.TargetConfig,
+    module_results: *std.ArrayList(CliModuleTestResult),
+    total: *CliTestRunSummary,
+) CliMainError!void {
+    var owned_program: ?lir.CheckedPipeline.LoweredProgram = null;
+    defer if (owned_program) |*program| program.deinit();
+    const program: *lir.CheckedPipeline.LoweredProgram = shared orelse lowered: {
+        owned_program = try lowerCliIsolatedTestRoots(ctx, build_env, roots, target_config);
+        break :lowered &owned_program.?;
+    };
+
+    // Each root's entrypoint ordinal is its index among the roots.
+    const root_procs = try ctx.gpa.alloc(lir.LirProcSpecId, roots.len);
+    defer ctx.gpa.free(root_procs);
+    var found_roots: usize = 0;
+    for (program.lir_result.root_procs.items, program.lir_result.root_metadata.items) |root_proc, metadata| {
+        if (metadata.kind != .test_expect_effectful) continue;
+        const slot = metadata.test_plan orelse
+            base.invariant("roc test invariant violated: a lowered expect! root has no test-plan slot", .{});
+        root_procs[slot.result_index] = root_proc;
+        found_roots += 1;
+    }
+    if (found_roots != roots.len) base.invariant("roc test invariant violated: {d} expect! roots lowered to {d} root procedures", .{ roots.len, found_roots });
+
+    const worker_count: u32 = @intCast(@min(args.max_threads orelse base.cpu_count.workerCount(), roots.len));
+
+    // Publish the image and the control block its processes record into.
+    const page_size = try SharedMemoryAllocator.getSystemPageSize();
+    var shm = try createExecutableSharedMemory(ctx.io.std_io, page_size);
+    var shm_owned = true;
+    errdefer if (shm_owned) shm.deinit(ctx.gpa);
+    _ = try writeDevRunImageToSharedMemory(
+        ctx,
+        &shm,
+        link.target,
+        .{ .isolated = root_procs },
+        program,
+        if (program.frozen_static_data) |frozen| frozen.exports else &.{},
+        null,
+    );
+    const image_offset = @sizeOf(SharedMemoryAllocator.Header);
+    const image_header: *const backend.RunImage.Header = @ptrCast(@alignCast(shm.base_ptr + image_offset));
+    const control_region = try shm.allocator().alignedAlloc(
+        u8,
+        .of(ipc.isolated.Control),
+        ipc.isolated.regionSize(worker_count, ipc.isolated.default_event_capacity),
+    );
+    @memset(control_region, 0);
+    const control: *ipc.isolated.Control = @ptrCast(control_region.ptr);
+    control.* = .{
+        .slot_count = worker_count,
+        .event_capacity = ipc.isolated.default_event_capacity,
+        .image_offset = image_offset,
+        .image_end = image_header.image_size,
+    };
+    shm.updateHeader();
+    const shm_handle: SharedMemoryHandle = .{
+        .fd = shm.handle,
+        .ptr = shm.base_ptr,
+        .size = shm.getUsedSize(),
+        .mapped_size = shm.total_size,
+        .page_size = shm.page_size,
+    };
+    shm_owned = false;
+    defer closeSharedMemoryHandle(shm_handle);
+
+    // Link the platform's isolated-effects host with the machine-code shim,
+    // or take the executable an earlier command filed.
+    const temp_dir_path = createUniqueTempDir(ctx) catch |err| {
+        return ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
+    };
+    defer releaseScratchDir(ctx, temp_dir_path);
+    const exe_path = try std.fs.path.join(ctx.arena, &.{ temp_dir_path, if (is_windows) "roc-isolated-effects.exe" else "roc-isolated-effects" });
+    const hosted_symbols = if (build_env.getPlatformLinkSymbols()) |symbols| symbols.hosted else
+        base.invariant("roc test invariant violated: the isolated-effects platform has no link symbols", .{});
+    var run_package_objects: RunPackageObjects = .{};
+    const boxy_runtime = program.lir_result.store.runtime_contract == .boxy;
+    if (boxy_runtime) {
+        const object = EmbeddedTargetObjects.forTarget(link.target).boxy_runtime orelse return error.UnsupportedTarget;
+        run_package_objects = try run_package_objects.withBoxyRuntime(ctx.arena, object);
+    }
+    var identity_hasher = base.Sha256.init(.{});
+    updateHashBytes(&identity_hasher, "roc-isolated-effects-host-v1");
+    updateHashU32(&identity_hasher, @intCast(hosted_symbols.len));
+    for (hosted_symbols) |symbol| updateHashBytes(&identity_hasher, symbol);
+    updateHashBool(&identity_hasher, boxy_runtime);
+    if (boxy_runtime) {
+        if (EmbeddedTargetObjects.native.boxy_runtime_digest) |digest| identity_hasher.update(&digest);
+    }
+    const shim_host = try RunShimHost.init(ctx, .machine_code, link, if (args.no_cache) null else build_env.cache_manager, temp_dir_path, exe_path, &.{}, identity_hasher.finalResult());
+    if (!shim_host.restore(ctx)) {
+        try shim_host.link(ctx, &.{}, hosted_symbols, .{ .isolated = program }, try hostedSymbolsFromLir(ctx.arena, &program.lir_result.store), run_package_objects);
+        shim_host.publish();
+    }
+
+    try makeSharedMemoryHandleInheritable(ctx, shm_handle);
+    var session = isolated_run.Session.prepare(ctx.gpa, ctx.io.std_io, .{
+        .handle = if (is_windows) @intFromPtr(shm_handle.fd) else @intCast(shm_handle.fd),
+        .base = @ptrCast(shm_handle.ptr),
+        .size = shm_handle.size,
+        .page_size = shm_handle.page_size,
+        .control_offset = @intFromPtr(control) - @intFromPtr(shm_handle.ptr),
+    }, exe_path, temp_dir_path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |prepare_err| return ctx.fail(.{ .file_write_failed = .{ .path = temp_dir_path, .err = prepare_err } }),
+    };
+    defer session.deinit();
+
+    const ordinals = try ctx.gpa.alloc(u32, roots.len);
+    defer ctx.gpa.free(ordinals);
+    for (ordinals, 0..) |*ordinal, index| ordinal.* = @intCast(index);
+    const outcomes = try ctx.gpa.alloc(isolated_run.Outcome, roots.len);
+    defer ctx.gpa.free(outcomes);
+    try session.run(ordinals, outcomes);
+    defer for (outcomes) |*outcome| outcome.deinit(ctx.gpa);
+
+    // The roots are in module order, so each module's results are a run.
+    var module_start: usize = 0;
+    while (module_start < roots.len) {
+        const module = roots[module_start].module;
+        var module_end = module_start;
+        while (module_end < roots.len and roots[module_end].module_index == roots[module_start].module_index) module_end += 1;
+
+        var results = std.ArrayList(CliTestResultItem).empty;
+        errdefer {
+            deinitCliTestResultItemPayloads(ctx.gpa, results.items);
+            results.deinit(ctx.gpa);
+        }
+        for (roots[module_start..module_end], outcomes[module_start..module_end]) |root, outcome| {
+            var item = try cliTestResultItemFromIsolatedOutcome(ctx, root, outcome);
+            errdefer deinitCliTestResultItemPayload(ctx.gpa, item);
+            item.reusable = false;
+            addCliTestResultToSummary(total, item.result);
+            try results.append(ctx.gpa, item);
+        }
+        const owned_results = try results.toOwnedSlice(ctx.gpa);
+        errdefer deinitCliTestResultItems(ctx.gpa, owned_results);
+        try module_results.append(ctx.gpa, .{
+            .env = &module.semantic.env.common,
+            .path = module.path,
+            .results = owned_results,
+        });
+        module_start = module_end;
+    }
+}
+
+/// The report item of one `expect!` root from what its process observed.
+/// A root that did not pass also shows what its process wrote to standard
+/// output and error.
+fn cliTestResultItemFromIsolatedOutcome(
+    ctx: *CliCtx,
+    root: CliIsolatedTestRoot,
+    outcome: isolated_run.Outcome,
+) Allocator.Error!CliTestResultItem {
+    const events = try ctx.gpa.alloc(eval.Inspected.BoolRootEvent, outcome.events.len);
+    defer ctx.gpa.free(events);
+    for (outcome.events, events) |event, *copy| copy.* = switch (event.kind) {
+        .dbg => .{ .dbg = event.payload },
+        .expect_failed => .{ .expect_failed = event.payload },
+    };
+    var item = try cliTestResultItemFromEval(ctx, .{
+        .root = root.root,
+        .env = root.module.semantic.env,
+        .region = testRootRegion(root.module.semantic.env, root.root.source),
+    }, .{
+        .outcome = switch (outcome.verdict) {
+            .returned => |passed| .{ .passed = passed },
+            .crashed => |message| .{ .crashed = message },
+            .expect_err => |failure| .{ .expect_err = .{
+                .message = failure.message,
+                .region_start = failure.region_start,
+                .region_end = failure.region_end,
+            } },
+            .checked_error => .checked_error,
+        },
+        .events = events,
+    });
+    errdefer deinitCliTestResultItemPayload(ctx.gpa, item);
+    if (item.result == .passed) return item;
+
+    if (outcome.events_truncated) {
+        item.transcript = try appendCliTestTranscriptEvent(ctx.gpa, item.transcript, .stderr, .host_output, "(some `dbg` and `expect` output was dropped because there was too much of it)\n");
+    }
+    if (outcome.stdout.len != 0) {
+        item.transcript = try appendCliTestTranscriptEvent(ctx.gpa, item.transcript, .stdout, .host_output, outcome.stdout);
+    }
+    if (outcome.stderr.len != 0) {
+        item.transcript = try appendCliTestTranscriptEvent(ctx.gpa, item.transcript, .stderr, .host_output, outcome.stderr);
+    }
+    return item;
+}
+
 fn testReportingConfig(ctx: *CliCtx) reporting.ReportingConfig {
     return ctx.reportConfig(.stderr);
 }
@@ -18258,6 +18697,10 @@ fn renderCliTestTranscriptEvent(
         .expect_failed => try writer.print("Expect failed: {s}\n", .{event.payload}),
         .crashed => {},
         .crash_diagnostic => try writer.print("Roc application crashed with this message:\n\n\t{s}\n\n", .{event.payload}),
+        .host_output => {
+            try writer.writeAll(event.payload);
+            if (event.payload.len != 0 and event.payload[event.payload.len - 1] != '\n') try writer.writeByte('\n');
+        },
     }
 }
 
@@ -18290,6 +18733,7 @@ fn renderCliTestTranscriptEventRecords(
             1 => .expect_failed,
             2 => .crashed,
             3 => .crash_diagnostic,
+            4 => .host_output,
             else => return error.WriteFailed,
         };
         const stream_raw = readU8(bytes, &offset) orelse return error.WriteFailed;

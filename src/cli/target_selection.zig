@@ -228,6 +228,21 @@ fn selectRunTargetForParsed(
     } };
 }
 
+/// The isolated-effects link of the target this machine runs `expect!`s
+/// for, or null when the platform supports isolated effects on no target
+/// this machine can run. The target is chosen as the default `roc` command
+/// chooses one, except that its ordinary output need not be an executable:
+/// an isolated-effects link always produces one.
+pub fn selectIsolatedTarget(config: TargetsConfig, host_cpu_level: CpuLevel) ?TargetLinkSpec {
+    const has_native_abi = hasNativeAbiTarget(config, host_cpu_level, false);
+    for (config.getSupportedTargets()) |link_spec| {
+        if (displacedByNativeAbi(link_spec.target, has_native_abi)) continue;
+        if (!isRunnableOnHost(link_spec.target, host_cpu_level)) continue;
+        return link_spec.isolated();
+    }
+    return null;
+}
+
 /// Select a host-runnable `output: Exe` target for the default `roc` command.
 pub fn selectRunTarget(config: TargetsConfig, target_arg: ?[]const u8, host_cpu_level: CpuLevel) SelectionResult {
     if (target_arg) |target_str| {

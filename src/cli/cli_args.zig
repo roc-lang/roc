@@ -249,9 +249,35 @@ pub const BuildArgs = struct {
     synthetic_root_header_lines: u32 = 0, // internal: newline count of that header, for diagnostic line remapping
 };
 
+/// Which of a file's top-level expects `roc test` runs: the pure ones
+/// (`expect`), the effectful ones (`expect!`), or both.
+pub const PureSelection = enum {
+    only,
+    included,
+    excluded,
+
+    /// Whether pure `expect`s run.
+    pub fn runsPure(self: PureSelection) bool {
+        return self != .excluded;
+    }
+
+    /// Whether effectful `expect!`s run.
+    pub fn runsEffectful(self: PureSelection) bool {
+        return self != .only;
+    }
+};
+
+/// The values `--pure` accepts.
+const pure_choices = [_]Choice{
+    .{ .name = "included", .description = "run both `expect` and `expect!` (the default)" },
+    .{ .name = "only", .description = "run only `expect`" },
+    .{ .name = "excluded", .description = "run only `expect!`" },
+};
+
 /// Arguments for `roc test`
 pub const TestArgs = struct {
     path: []const u8 = default_roc_file, // the path to the file to be tested
+    pure: PureSelection = .included, // whether pure expects, effectful expects, or both run
     opt: OptLevel = default_dev_opt, // the optimization level (dev, interpreter, size, speed)
     specialization_strategy: ?SpecializationStrategy = null, // explicit --specialize override, if provided
     main: ?[]const u8 = null, // the path to a roc file with an app header to be used to resolve dependencies
@@ -984,6 +1010,7 @@ const commands = [_]Command{
         .flags = &(watch_child_flags ++ [_]Flag{
             .{ .name = "--opt", .form = .attached, .field = "opt", .value_name = "<opt>", .help = "Execution mode:" },
             specialize_flag,
+            .{ .name = "--pure", .form = .attached, .field = "pure", .value_name = "<only|included|excluded>", .help = "Which expects run: both `expect` and `expect!` (included, the default), only `expect` (only), or only `expect!` (excluded)" },
             .{ .name = "--main", .form = .attached, .field = "main", .value_name = "<main>", .help = "The .roc file of the main app/package module to resolve dependencies from" },
             .{ .name = "--verbose", .field = "verbose", .help = "Enable verbose output showing individual test results" },
             .{ .name = "--timings", .field = "timings", .help = "Show how long each compilation and test phase took" },
@@ -1480,6 +1507,9 @@ fn setFlagValue(comptime flag: Flag, field: anytype, written: []const u8, value:
     } else if (Field == ?SpecializationStrategy) {
         field.* = SpecializationStrategy.fromCliValue(value) orelse
             return invalidFlagValue(written, value, .{ .choices = &specialization_choices });
+    } else if (Field == PureSelection) {
+        field.* = std.meta.stringToEnum(PureSelection, value) orelse
+            return invalidFlagValue(written, value, .{ .choices = &pure_choices });
     } else {
         const rule = comptime flag.int orelse @compileError(flag.name ++ " takes an integer, so it must declare what the integer must be");
         const Int = if (@typeInfo(Field) == .optional) @typeInfo(Field).optional.child else Field;
