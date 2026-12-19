@@ -119,36 +119,103 @@ expect parse("5")? == 5
 					(ty-tag-union
 						(ty-tag-name (name "BadNumber")))))))
 	(s-expect
-		(e-method-eq (negated "false")
-			(lhs
-				(e-match
-					(match
-						(cond
-							(e-call (constraint-fn-var 278)
-								(e-lookup-local
-									(p-assign (ident "parse")))
-								(e-string
-									(e-literal (string "5")))))
-						(branches
-							(branch
-								(patterns
-									(pattern (degenerate false)
-										(p-nominal-external (builtin)
-											(p-applied-tag))))
-								(value
+		(e-block
+			(s-var
+				(p-var-assign (ident "#expect_slot_0"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(s-var
+				(p-var-assign (ident "#expect_slot_1"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(e-if
+				(if-branches
+					(if-branch
+						(e-block
+							(s-let
+								(p-assign (ident "#expect_value_1"))
+								(e-method-eq (negated "false")
+									(lhs
+										(e-match
+											(match
+												(cond
+													(e-block
+														(s-let
+															(p-assign (ident "#expect_value_0"))
+															(e-call (constraint-fn-var 327)
+																(e-lookup-local
+																	(p-assign (ident "parse")))
+																(e-string
+																	(e-literal (string "5")))))
+														(s-reassign
+															(p-var-assign (ident "#expect_slot_0"))
+															(e-nominal-external
+																(builtin)
+																(e-tag (name "Ok")
+																	(args
+																		(e-lookup-local
+																			(p-assign (ident "#expect_value_0")))))))
+														(e-lookup-local
+															(p-assign (ident "#expect_value_0")))))
+												(branches
+													(branch
+														(patterns
+															(pattern (degenerate false)
+																(p-nominal-external (builtin)
+																	(p-applied-tag))))
+														(value
+															(e-lookup-local
+																(p-assign (ident "#ok")))))
+													(branch
+														(patterns
+															(pattern (degenerate false)
+																(p-nominal-external (builtin)
+																	(p-applied-tag))))
+														(value
+															(e-expect-err (snippet "parse("5")?")
+																(e-list
+																	(elems
+																		(e-call (constraint-fn-var 345)
+																			(e-lookup-associated-resolved (source "Str.inspect") (builtin))
+																			(e-lookup-local
+																				(p-var-assign (ident "#expect_slot_0"))))
+																		(e-call (constraint-fn-var 349)
+																			(e-lookup-associated-resolved (source "Str.inspect") (builtin))
+																			(e-lookup-local
+																				(p-assign (ident "#err")))))))))))))
+									(rhs
+										(e-num (value "5")))))
+							(s-reassign
+								(p-var-assign (ident "#expect_slot_1"))
+								(e-nominal-external
+									(builtin)
+									(e-tag (name "Ok")
+										(args
+											(e-lookup-local
+												(p-assign (ident "#expect_value_1")))))))
+							(e-lookup-local
+								(p-assign (ident "#expect_value_1"))))
+						(e-nominal-external
+							(builtin)
+							(e-tag (name "True")))))
+				(if-else
+					(e-expect-err (snippet "expect parse("5")? == 5")
+						(e-list
+							(elems
+								(e-call (constraint-fn-var 363)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
-										(p-assign (ident "#ok")))))
-							(branch
-								(patterns
-									(pattern (degenerate false)
-										(p-nominal-external (builtin)
-											(p-applied-tag))))
-								(value
-									(e-expect-err (snippet "parse("5")?")
-										(e-lookup-local
-											(p-assign (ident "#err"))))))))))
-			(rhs
-				(e-num (value "5"))))))
+										(p-var-assign (ident "#expect_slot_0"))))
+								(e-call (constraint-fn-var 367)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
+									(e-lookup-local
+										(p-var-assign (ident "#expect_slot_1"))))))))))))
 ~~~
 # TYPES
 ~~~clojure
