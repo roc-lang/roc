@@ -4014,6 +4014,22 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             break :blk report;
         },
+        .effectful_expect_not_top_level => |data| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+
+            var report = try Report.init(allocator, "Effectful Expect Not At Top Level", "", .runtime_error, .source);
+            try report.headline.addReflowingText("An ");
+            try report.headline.addAnnotated("expect!", .inline_code);
+            try report.headline.addReflowingText(" can only be written at the top level of a module. Only ");
+            try report.headline.addAnnotated("roc test", .inline_code);
+            try report.headline.addReflowingText(" runs it, so it cannot be part of a function body. Use a plain ");
+            try report.headline.addAnnotated("expect", .inline_code);
+            try report.headline.addReflowingText(" here instead.");
+
+            try self.addSourceRegionTo(&report.document, region_info, .error_highlight, filename);
+
+            break :blk report;
+        },
         .infinite_loop_never_exits => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 

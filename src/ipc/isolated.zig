@@ -1,0 +1,379 @@
+//! Shared-memory protocol between a compiler command and the isolated-effects
+//! processes it starts (design.md "Isolated Effects").
+//!
+//! The parent publishes one program image and a `Control` block followed by
+//! `slot_count` slots. Each child process is started for exactly one slot,
+//! named by its coordination file. Before starting a child the parent resets
+//! the slot and writes the ordinal of the entrypoint to run; the child
+//! records what running it observed. The parent reads the slot once the child
+//! has exited, so a slot is never read and written at the same time.
+
+const std = @import("std");
+
+/// Magic number identifying an isolated-effects control block ("ROCI" little-endian).
+pub const MAGIC: u32 = 0x4943_4F52;
+
+/// Version of the control block and slot layout.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// Bytes each slot holds for recorded events.
+pub const default_event_capacity: u32 = 256 * 1024;
+
+/// Where a child process finds its slot. The parent writes these in the
+/// child's coordination file.
+pub const Assignment = struct {
+    /// Offset of the `Control` block from the start of the shared mapping.
+    control_offset: usize,
+    /// The slot this process records into.
+    slot: u32,
+};
+
+/// Fixed block that precedes the slots.
+pub const Control = extern struct {
+    magic: u32 = MAGIC,
+    format_version: u32 = FORMAT_VERSION,
+    slot_count: u32,
+    /// Bytes of event storage that follow each `Slot` header.
+    event_capacity: u32,
+    /// Offset of the program image from the start of the shared mapping.
+    image_offset: u64,
+    /// End of the program image, as an offset from the start of the mapping.
+    image_end: u64,
+};
+
+/// How far the child got in running its entrypoint.
+pub const State = enum(u32) {
+    /// The parent assigned the entrypoint; the child has not reached
+    /// `roc_isolated_run`.
+    assigned = 0,
+    /// The child entered the entrypoint.
+    running = 1,
+    /// The entrypoint returned and `result` holds its `Bool`.
+    returned = 2,
+    /// The Roc program crashed; the last `crashed` event holds the message.
+    crashed = 3,
+    /// The runner could not load or enter the program; the last `crashed`
+    /// event says why.
+    runner_failed = 4,
+};
+
+/// What one recorded event is.
+pub const EventKind = enum(u8) {
+    dbg = 0,
+    expect_failed = 1,
+    crashed = 2,
+};
+
+/// Source byte range of a `?` expression in the module the expect is in.
+pub const ExpectErrRegion = struct {
+    start: u32,
+    end: u32,
+};
+
+/// Header of one slot. `event_capacity` bytes of event records follow it.
+pub const Slot = extern struct {
+    /// The entrypoint ordinal the parent assigned.
+    ordinal: u32,
+    state: u32,
+    /// The entrypoint's `Bool` result, once `state` is `returned`.
+    result: u32,
+    /// Bytes of event records written so far.
+    events_len: u32,
+    /// Nonzero when an event did not fit and was dropped.
+    events_truncated: u32,
+    /// Nonzero once `expect_err_start` and `expect_err_end` are set.
+    has_expect_err_region: u32,
+    /// Source byte range of the `?` whose `Err` failed the expect.
+    expect_err_start: u32,
+    expect_err_end: u32,
+    /// Nonzero once the Roc code reached code that checking rejected.
+    checked_error_reached: u32,
+
+    /// Prepare the slot for a child that runs `ordinal`. An unfinished event
+    /// record is recognized by its zero bytes, so the records of the slot's
+    /// previous child are cleared.
+    pub fn assign(self: *Slot, capacity: u32, ordinal: u32) void {
+        const used = @min(self.events_len, capacity);
+        @memset(self.eventBytes(capacity)[0..used], 0);
+        self.* = .{
+            .ordinal = ordinal,
+            .state = @backingInt(State.assigned),
+            .result = 0,
+            .events_len = 0,
+            .events_truncated = 0,
+            .has_expect_err_region = 0,
+            .expect_err_start = 0,
+            .expect_err_end = 0,
+            .checked_error_reached = 0,
+        };
+    }
+
+    /// Record that the crash that follows is at code checking rejected.
+    pub fn recordCheckedError(self: *Slot) void {
+        @atomicStore(u32, &self.checked_error_reached, 1, .release);
+    }
+
+    pub fn reachedCheckedError(self: *const Slot) bool {
+        return @atomicLoad(u32, &self.checked_error_reached, .acquire) != 0;
+    }
+
+    /// Record the source range of the `?` whose `Err` is about to fail the
+    /// expect. The crash that follows carries the message.
+    pub fn recordExpectErrRegion(self: *Slot, start: u32, end: u32) void {
+        self.expect_err_start = start;
+        self.expect_err_end = end;
+        @atomicStore(u32, &self.has_expect_err_region, 1, .release);
+    }
+
+    pub fn expectErrRegion(self: *const Slot) ?ExpectErrRegion {
+        if (@atomicLoad(u32, &self.has_expect_err_region, .acquire) == 0) return null;
+        return .{ .start = self.expect_err_start, .end = self.expect_err_end };
+    }
+
+    pub fn setState(self: *Slot, state: State) void {
+        @atomicStore(u32, &self.state, @backingInt(state), .release);
+    }
+
+    /// Move a running slot to `state`, its final one. Returns false when
+    /// another thread of the child finished it first, and leaves that
+    /// thread's state in place.
+    pub fn finishRunning(self: *Slot, state: State) bool {
+        return @cmpxchgStrong(u32, &self.state, @backingInt(State.running), @backingInt(state), .acq_rel, .acquire) == null;
+    }
+
+    pub fn getState(self: *const Slot) ?State {
+        return std.enums.fromInt(State, @atomicLoad(u32, &self.state, .acquire));
+    }
+
+    fn eventBytes(self: *Slot, capacity: u32) []u8 {
+        const base: [*]u8 = @ptrCast(self);
+        return base[@sizeOf(Slot)..][0..capacity];
+    }
+
+    /// Append one event record. Safe to call from several threads of the
+    /// child at once. An event that does not fit is dropped and the slot
+    /// marked truncated, except that a crash record is cut to the space
+    /// that is left. The last `crashReserve` bytes take crash records only,
+    /// so no number of other events keeps a crash from being reported.
+    pub fn record(self: *Slot, capacity: u32, kind: EventKind, payload: []const u8) void {
+        const limit: usize = switch (kind) {
+            .crashed => capacity,
+            .dbg, .expect_failed => capacity - crashReserve(capacity),
+        };
+        var start = @atomicLoad(u32, &self.events_len, .acquire);
+        var stored: []const u8 = payload;
+        while (true) {
+            const available = limit -| @as(usize, start);
+            stored = payload;
+            if (available < event_header_len or stored.len > available - event_header_len) {
+                @atomicStore(u32, &self.events_truncated, 1, .release);
+                if (kind != .crashed or available < event_header_len) return;
+                stored = payload[0 .. available - event_header_len];
+            }
+            const end: u32 = @intCast(start + event_header_len + stored.len);
+            start = @cmpxchgWeak(u32, &self.events_len, start, end, .acq_rel, .acquire) orelse break;
+        }
+        const bytes = self.eventBytes(capacity)[start..][0 .. event_header_len + stored.len];
+        // The kind is written last: a record whose kind byte is still the
+        // reserved value was claimed by a thread that never finished it.
+        std.mem.writeInt(u32, bytes[1..5], @intCast(stored.len), .little);
+        @memcpy(bytes[event_header_len..], stored);
+        @atomicStore(u8, &bytes[0], @backingInt(kind) + 1, .release);
+    }
+
+    /// Iterate the complete event records of a slot whose child has exited.
+    pub fn events(self: *Slot, capacity: u32) EventIterator {
+        const len = @min(@atomicLoad(u32, &self.events_len, .acquire), capacity);
+        return .{ .bytes = self.eventBytes(capacity)[0..len] };
+    }
+};
+
+const event_header_len = 5;
+
+/// How much of an event buffer only crash records may use.
+fn crashReserve(capacity: u32) u32 {
+    return @min(capacity / 4, 16 * 1024);
+}
+
+/// One recorded event, borrowing the slot's bytes.
+pub const Event = struct {
+    kind: EventKind,
+    payload: []const u8,
+};
+
+/// Reads a slot's event records in the order they were claimed.
+pub const EventIterator = struct {
+    bytes: []const u8,
+    offset: usize = 0,
+
+    pub fn next(self: *EventIterator) ?Event {
+        while (self.offset + event_header_len <= self.bytes.len) {
+            const record_bytes = self.bytes[self.offset..];
+            const payload_len: usize = std.mem.readInt(u32, record_bytes[1..5], .little);
+            if (payload_len > record_bytes.len - event_header_len) return null;
+            // A zero kind byte marks a record its writer never finished,
+            // because the process died first. Its length may not have been
+            // written either, so nothing after it can be located.
+            if (record_bytes[0] == 0) return null;
+            self.offset += event_header_len + payload_len;
+            const kind = std.enums.fromInt(EventKind, record_bytes[0] - 1) orelse continue;
+            return .{ .kind = kind, .payload = record_bytes[event_header_len..][0..payload_len] };
+        }
+        return null;
+    }
+};
+
+/// Bytes one slot occupies, header included.
+pub fn slotSize(event_capacity: u32) usize {
+    return std.mem.alignForward(usize, @sizeOf(Slot) + @as(usize, event_capacity), @alignOf(Slot));
+}
+
+/// Bytes the control block and all its slots occupy.
+pub fn regionSize(slot_count: u32, event_capacity: u32) usize {
+    return controlSize() + @as(usize, slot_count) * slotSize(event_capacity);
+}
+
+fn controlSize() usize {
+    return std.mem.alignForward(usize, @sizeOf(Control), @alignOf(Slot));
+}
+
+/// The slot at `index` of the control block at `control`.
+pub fn slotAt(control: *Control, index: u32) *Slot {
+    std.debug.assert(index < control.slot_count);
+    const base: [*]u8 = @ptrCast(control);
+    return @ptrCast(@alignCast(base + controlSize() + @as(usize, index) * slotSize(control.event_capacity)));
+}
+
+/// The control block at `offset` of a mapping, when the mapping holds a
+/// complete one there.
+pub fn controlAt(mapping: []align(1) u8, offset: usize) ?*Control {
+    if (offset > mapping.len or mapping.len - offset < @sizeOf(Control)) return null;
+    if (!std.mem.isAligned(@intFromPtr(mapping.ptr) + offset, @alignOf(Control))) return null;
+    const control: *Control = @ptrCast(@alignCast(mapping.ptr + offset));
+    if (control.magic != MAGIC or control.format_version != FORMAT_VERSION) return null;
+    const region = std.math.mul(usize, control.slot_count, slotSize(control.event_capacity)) catch return null;
+    if (region > mapping.len - offset - controlSize()) return null;
+    if (control.image_offset > control.image_end or control.image_end > mapping.len) return null;
+    return control;
+}
+
+test "slot records events and reads them back in order" {
+    const capacity = 128;
+    var storage: [regionSize(2, capacity)]u8 align(@alignOf(Control)) = undefined;
+    @memset(&storage, 0);
+    const control: *Control = @ptrCast(&storage);
+    control.* = .{ .slot_count = 2, .event_capacity = capacity, .image_offset = 0, .image_end = 0 };
+    try std.testing.expect(controlAt(&storage, 0) == control);
+
+    const slot = slotAt(control, 1);
+    slot.assign(capacity, 7);
+    try std.testing.expectEqual(State.assigned, slot.getState().?);
+    slot.record(capacity, .dbg, "one");
+    slot.record(capacity, .expect_failed, "");
+    slot.record(capacity, .crashed, "three");
+
+    var iterator = slot.events(capacity);
+    const first = iterator.next().?;
+    try std.testing.expectEqual(EventKind.dbg, first.kind);
+    try std.testing.expectEqualStrings("one", first.payload);
+    try std.testing.expectEqual(EventKind.expect_failed, iterator.next().?.kind);
+    try std.testing.expectEqualStrings("three", iterator.next().?.payload);
+    try std.testing.expect(iterator.next() == null);
+    try std.testing.expectEqual(@as(u32, 0), slot.events_truncated);
+    // The other slot is untouched.
+    try std.testing.expectEqual(@as(u32, 0), slotAt(control, 0).events_len);
+}
+
+test "an event that does not fit is dropped and marks the slot truncated" {
+    const capacity = 16;
+    var storage: [regionSize(1, capacity)]u8 align(@alignOf(Control)) = undefined;
+    @memset(&storage, 0);
+    const control: *Control = @ptrCast(&storage);
+    control.* = .{ .slot_count = 1, .event_capacity = capacity, .image_offset = 0, .image_end = 0 };
+    const slot = slotAt(control, 0);
+    slot.assign(capacity, 0);
+    slot.record(capacity, .dbg, "fits");
+    slot.record(capacity, .dbg, "this one is too long to fit");
+    var iterator = slot.events(capacity);
+    try std.testing.expectEqualStrings("fits", iterator.next().?.payload);
+    try std.testing.expect(iterator.next() == null);
+    try std.testing.expectEqual(@as(u32, 1), slot.events_truncated);
+}
+
+test "a crash is recorded after other events have filled their share" {
+    const capacity = 64;
+    var storage: [regionSize(1, capacity)]u8 align(@alignOf(Control)) = undefined;
+    @memset(&storage, 0);
+    const control: *Control = @ptrCast(&storage);
+    control.* = .{ .slot_count = 1, .event_capacity = capacity, .image_offset = 0, .image_end = 0 };
+    const slot = slotAt(control, 0);
+    slot.assign(capacity, 0);
+    var dbg_count: usize = 0;
+    while (slot.events_truncated == 0) : (dbg_count += 1) slot.record(capacity, .dbg, "0123456789");
+    // A crash message longer than what is left is cut, not dropped.
+    slot.record(capacity, .crashed, "a crash message that is longer than the reserve");
+
+    var iterator = slot.events(capacity);
+    var seen: usize = 0;
+    var crash: ?[]const u8 = null;
+    while (iterator.next()) |event| switch (event.kind) {
+        .dbg => seen += 1,
+        .crashed => crash = event.payload,
+        .expect_failed => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(dbg_count - 1, seen);
+    try std.testing.expect(crash.?.len != 0);
+    try std.testing.expect(std.mem.startsWith(u8, "a crash message that is longer than the reserve", crash.?));
+}
+
+test "a reused slot shows nothing of its previous child" {
+    const capacity = 64;
+    var storage: [regionSize(1, capacity)]u8 align(@alignOf(Control)) = undefined;
+    @memset(&storage, 0);
+    const control: *Control = @ptrCast(&storage);
+    control.* = .{ .slot_count = 1, .event_capacity = capacity, .image_offset = 0, .image_end = 0 };
+    const slot = slotAt(control, 0);
+    slot.assign(capacity, 0);
+    slot.record(capacity, .dbg, "from the first child");
+    slot.recordCheckedError();
+    slot.setState(.crashed);
+
+    slot.assign(capacity, 1);
+    try std.testing.expectEqual(State.assigned, slot.getState().?);
+    try std.testing.expect(!slot.reachedCheckedError());
+    // A record the second child claimed and never finished reads as
+    // unfinished, not as the first child's bytes.
+    slot.events_len = 12;
+    var iterator = slot.events(capacity);
+    try std.testing.expect(iterator.next() == null);
+}
+
+test "nothing is read past a record its writer never finished" {
+    const capacity = 64;
+    var storage: [regionSize(1, capacity)]u8 align(@alignOf(Control)) = undefined;
+    @memset(&storage, 0);
+    const control: *Control = @ptrCast(&storage);
+    control.* = .{ .slot_count = 1, .event_capacity = capacity, .image_offset = 0, .image_end = 0 };
+    const slot = slotAt(control, 0);
+    slot.assign(capacity, 0);
+    slot.record(capacity, .dbg, "one");
+    const unfinished_start = slot.events_len;
+    slot.record(capacity, .dbg, "two");
+    slot.record(capacity, .dbg, "three");
+    slot.eventBytes(capacity)[unfinished_start] = 0;
+
+    var iterator = slot.events(capacity);
+    try std.testing.expectEqualStrings("one", iterator.next().?.payload);
+    try std.testing.expect(iterator.next() == null);
+}
+
+test "a control block that overruns its mapping is rejected" {
+    var storage: [regionSize(1, 16)]u8 align(@alignOf(Control)) = undefined;
+    @memset(&storage, 0);
+    const control: *Control = @ptrCast(&storage);
+    control.* = .{ .slot_count = 2, .event_capacity = 16, .image_offset = 0, .image_end = 0 };
+    try std.testing.expect(controlAt(&storage, 0) == null);
+    control.slot_count = 1;
+    try std.testing.expect(controlAt(&storage, 0) != null);
+    try std.testing.expect(controlAt(&storage, storage.len) == null);
+}

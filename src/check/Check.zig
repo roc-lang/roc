@@ -16545,8 +16545,12 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
 
         switch (stmt) {
             .s_expect => |expr_stmt| {
-                // Check the body expression
-                _ = try self.checkExpectBody(expr_stmt.body, &env, &Expected.none(), stmt_region);
+                // Check the body expression. An `expect!` body may run
+                // effects, so it has no effect slot to report them through.
+                switch (expr_stmt.kind) {
+                    .pure => _ = try self.checkExpectBody(expr_stmt.body, &env, &Expected.none(), stmt_region),
+                    .effectful => _ = try self.checkExpr(expr_stmt.body, &env, &expectBodyExpected(&Expected.none())),
+                }
                 const body_var: Var = ModuleEnv.varFrom(expr_stmt.body);
 
                 // Expects must be bool expressions

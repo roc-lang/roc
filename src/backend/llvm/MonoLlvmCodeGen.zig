@@ -932,6 +932,18 @@ pub const MonoLlvmCodeGen = struct {
     /// wrappers under the provides symbols (dispatching into the prelinked
     /// interpreter), the hosted dispatch table built from the platform's
     /// hosted-section symbols, and optionally the embedded LIR image.
+    /// What starts the process a platform shim is linked into.
+    pub const ShimProcessStart = enum {
+        /// The platform's host.
+        host,
+        /// The default platform's dev run: the shim defines the process
+        /// entry and runs the app through the machine-code shim.
+        default_run,
+        /// The default platform's startup object, in an isolated-effects
+        /// link: the shim defines the start symbol that object calls.
+        default_isolated,
+    };
+
     pub fn generateInterpreterShimModule(
         self: *MonoLlvmCodeGen,
         module_name: []const u8,
@@ -939,7 +951,7 @@ pub const MonoLlvmCodeGen = struct {
         hosted_symbols: []const []const u8,
         package_symbols: []const []const u8,
         image: ?[]const u8,
-        default_run_start: bool,
+        process_start: ShimProcessStart,
     ) Error!GenerateResult {
         self.reset();
 
@@ -1046,14 +1058,42 @@ pub const MonoLlvmCodeGen = struct {
             );
         }
 
-        if (default_run_start) {
-            try self.emitDefaultRunStartModuleAsm(&builder);
+        switch (process_start) {
+            .host => {},
+            .default_run => try self.emitDefaultRunStartModuleAsm(&builder),
+            .default_isolated => try self.emitDefaultIsolatedStart(&builder),
         }
 
         return .{
             .bitcode = try self.serializeBuilderToBitcode(&builder),
             .allocator = self.allocator,
         };
+    }
+
+    /// Define the default platform's start symbol for an isolated-effects
+    /// link: the default platform's startup object calls it once the process
+    /// is set up, and it runs the entrypoint the process was started for
+    /// (design.md "Isolated Effects"). It reads none of the arguments the
+    /// startup object passes, so it declares none.
+    fn emitDefaultIsolatedStart(self: *MonoLlvmCodeGen, builder: *LlvmBuilder) Error!void {
+        // `roc_isolated_run` reports whether the Roc code ran to its end.
+        // The startup object has nothing to do differently either way.
+        const run_ty = builder.fnType(.i8, &.{}, .normal) catch return error.OutOfMemory;
+        const run = try self.declareExternSymbol(shim_symbols.roc_isolated_run, run_ty);
+        const start_ty = builder.fnType(.i32, &.{}, .normal) catch return error.OutOfMemory;
+        const start = builder.addFunction(
+            start_ty,
+            builder.strtabString(shim_symbols.roc_default_start_main) catch return error.OutOfMemory,
+            .default,
+        ) catch return error.OutOfMemory;
+
+        var wip = LlvmBuilder.WipFunction.init(builder, .{ .function = start, .strip = true }) catch return error.OutOfMemory;
+        defer wip.deinit();
+        const entry = wip.block(0, "entry") catch return error.OutOfMemory;
+        wip.cursor = .{ .block = entry };
+        _ = wip.call(.normal, .ccc, .none, run_ty, run.toValue(builder), &.{}, "") catch return error.OutOfMemory;
+        _ = wip.ret((builder.intConst(.i32, 0) catch return error.OutOfMemory).toValue()) catch return error.OutOfMemory;
+        wip.finish() catch return error.OutOfMemory;
     }
 
     fn emitDefaultRunStartModuleAsm(self: *MonoLlvmCodeGen, builder: *LlvmBuilder) Error!void {
