@@ -140,6 +140,12 @@ pub const ProductFields = struct {
         return GuardedList.at(self.store.getU32Span(self.shape.?.slots), index);
     }
 
+    /// The first slot of the field at `position`, as `at` numbers fields.
+    pub fn slotBaseAt(self: ProductFields, position: u32) u32 {
+        if (self.shape == null) return self.layouts.ownershipSlotBaseAt(self.layout_idx, position);
+        return GuardedList.at(self.store.getU32Span(self.shape.?.slots), position);
+    }
+
     pub fn slotCount(self: ProductFields) u32 {
         if (self.shape == null) return self.layouts.ownershipSlotCount(self.layout_idx);
         return GuardedList.at(self.store.getU32Span(self.shape.?.slots), self.len());
@@ -151,7 +157,7 @@ pub const ProductFields = struct {
             const field = self.at(@intCast(i));
             const physical = self.layouts.getLayout(field.layout);
             if (!self.layouts.layoutContainsRefcounted(physical)) continue;
-            const first = self.slotBase(field.index);
+            const first = self.slotBaseAt(@intCast(i));
             if (physical.tag == .struct_) {
                 try self.layouts.appendRcSlots(gpa, field.layout, first, out);
             } else try out.append(gpa, .{ .slot = first, .layout = field.layout });
