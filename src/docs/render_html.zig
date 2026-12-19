@@ -178,6 +178,25 @@ pub const BrokenLink = struct {
     resolved_anchor: []const u8,
 };
 
+/// A Markdown link whose URL has a scheme the generated docs never link to
+/// (anything other than `http`, `https` and `mailto`, such as `javascript:`),
+/// so it was rendered as its label alone.
+pub const DisallowedLink = struct {
+    /// Filesystem path of the `.roc` or `.md` file the link is written in.
+    /// Empty when the source isn't tracked (e.g. in unit tests that build a
+    /// `PackageDocs` in memory).
+    source_path: []const u8,
+    /// Module whose doc comment contains the link. Empty for a link in a
+    /// language reference article.
+    source_module: []const u8,
+    /// 1-based source line number of the line the link starts on. Zero when
+    /// the source line couldn't be determined.
+    source_line: u32,
+    /// The link's URL. Owned by the caller-provided allocator (see
+    /// `renderPackageDocs`).
+    url: []const u8,
+};
+
 /// Context for rendering, shared across all pages.
 const RenderContext = struct {
     package_docs: *const DocModel.PackageDocs,
@@ -220,6 +239,11 @@ const RenderContext = struct {
     /// `broken_links_gpa`; the caller owns and must free them.
     broken_links: ?*std.ArrayListUnmanaged(BrokenLink) = null,
     broken_links_gpa: ?Allocator = null,
+    /// When non-null, links with a disallowed URL scheme are appended here
+    /// as they are encountered, with their URLs allocated with
+    /// `disallowed_links_gpa`; the caller owns and must free them.
+    disallowed_links: ?*std.ArrayListUnmanaged(DisallowedLink) = null,
+    disallowed_links_gpa: ?Allocator = null,
     /// Source path of the module currently being rendered, if known.
     /// Mutated as we move between modules, so it lives behind a pointer
     /// to keep `*const RenderContext` callers able to update it.
@@ -233,6 +257,11 @@ const RenderContext = struct {
     /// When set, a "Language Reference" section is added to the sidebar and the
     /// articles are rendered as additional pages under `langref/`.
     langref: ?*const render_markdown.LangRef = null,
+    /// Sidebar and search fragments shared by every page with the same
+    /// relative path prefix. Set only while writing a package's pages, after
+    /// `single_module_at_root` is final; renders without it build the
+    /// fragments directly.
+    chrome: ?*ChromeCache = null,
 
     pub const ActiveDoc = struct {
         /// Full doc-comment string currently being walked.
@@ -346,6 +375,37 @@ const RenderContext = struct {
             .label = label_dup,
             .resolved_anchor = anchor_dup,
         });
+    }
+
+    /// The sink the Markdown renderer reports a doc comment's disallowed
+    /// links to, or null when they are not being collected.
+    fn docCommentLinkSink(self: *const RenderContext) ?render_markdown.DisallowedLinks {
+        if (self.disallowed_links == null) return null;
+        return .{ .ctx = self, .report = reportDocCommentLink };
+    }
+
+    /// Records a disallowed link in the active doc comment. `line` counts
+    /// lines from the doc comment's first.
+    fn reportDocCommentLink(erased_ctx: *const anyopaque, url: []const u8, line: u32) Allocator.Error!void {
+        const self: *const RenderContext = @ptrCast(@alignCast(erased_ctx));
+        const start_line = self.active_doc.start_line;
+        try self.recordDisallowedLink(.{
+            .source_path = self.current_source_path.*,
+            .source_module = self.current_module orelse "",
+            .source_line = if (start_line == 0) 0 else start_line + line,
+            .url = url,
+        });
+    }
+
+    /// Appends `link` to the collected disallowed links, with its own copy
+    /// of the URL.
+    fn recordDisallowedLink(self: *const RenderContext, link: DisallowedLink) Allocator.Error!void {
+        const list = self.disallowed_links orelse unreachable; // the sink exists only while collecting
+        const gpa = self.disallowed_links_gpa orelse unreachable; // set together with the list
+        var owned = link;
+        owned.url = try gpa.dupe(u8, link.url);
+        errdefer gpa.free(owned.url);
+        try list.append(gpa, owned);
     }
 
     /// Replace `current_module` and `current_module_entries`, then rebuild the
@@ -515,13 +575,17 @@ fn entryNameHasModulePrefix(module_name: []const u8, entry_name: []const u8) boo
 /// When `broken_links_out` is non-null, every `[Name]` shorthand reference
 /// that resolves to a non-existent anchor is appended to it. The entries
 /// (including their `label` and `resolved_anchor` strings) are allocated
-/// with `gpa` and become the caller's responsibility.
+/// with `gpa` and become the caller's responsibility. Likewise, when
+/// `disallowed_links_out` is non-null, every Markdown link rendered as its
+/// label alone because its URL scheme is disallowed is appended to it, each
+/// with its `url` allocated with `gpa`.
 pub fn renderPackageDocs(
     gpa: Allocator,
     io: std.Io,
     package_docs: *const DocModel.PackageDocs,
     output_dir_path: []const u8,
     broken_links_out: ?*std.ArrayListUnmanaged(BrokenLink),
+    disallowed_links_out: ?*std.ArrayListUnmanaged(DisallowedLink),
     langref: ?*const render_markdown.LangRef,
 ) RenderError!void {
     // Ensure the output directory exists
@@ -534,14 +598,21 @@ pub fn renderPackageDocs(
     defer ctx.deinit(gpa);
     ctx.broken_links = broken_links_out;
     ctx.broken_links_gpa = if (broken_links_out != null) gpa else null;
+    ctx.disallowed_links = disallowed_links_out;
+    ctx.disallowed_links_gpa = if (disallowed_links_out != null) gpa else null;
     ctx.langref = langref;
+    // A single module's page is the package's root page.
+    ctx.single_module_at_root = package_docs.modules.len == 1;
+
+    var chrome = ChromeCache.init(gpa);
+    defer chrome.deinit();
+    ctx.chrome = &chrome;
 
     // Write static assets
     try writeStaticAssets(io, output_dir);
 
     if (package_docs.modules.len == 1) {
         // Single module: write module content directly to root index.html
-        ctx.single_module_at_root = true;
         const mod = &package_docs.modules[0];
         try ctx.enterModule(gpa, mod);
         try writeModulePageToDir(&ctx, gpa, io, output_dir, mod, "");
@@ -597,6 +668,23 @@ fn writeLangRefPages(
     }
 }
 
+/// Records the disallowed links of one language reference article.
+const ArticleLinks = struct {
+    ctx: *const RenderContext,
+    article: *const render_markdown.Article,
+
+    /// `line` counts lines from the start of the article's Markdown.
+    fn report(erased: *const anyopaque, url: []const u8, line: u32) Allocator.Error!void {
+        const self: *const ArticleLinks = @ptrCast(@alignCast(erased));
+        try self.ctx.recordDisallowedLink(.{
+            .source_path = self.article.source_path,
+            .source_module = "",
+            .source_line = line + 1,
+            .url = url,
+        });
+    }
+};
+
 fn writeLangRefArticlePage(
     ctx: *const RenderContext,
     gpa: Allocator,
@@ -630,7 +718,12 @@ fn writeLangRefArticlePage(
     try renderSidebar(w, ctx, gpa, base);
 
     try writeMainOpen(w, ctx, gpa, base);
-    try render_markdown.renderArticleBody(w, gpa, langref.articles, article, langref_base);
+    const article_links = ArticleLinks{ .ctx = ctx, .article = article };
+    const link_sink: ?render_markdown.DisallowedLinks = if (ctx.disallowed_links != null)
+        .{ .ctx = &article_links, .report = ArticleLinks.report }
+    else
+        null;
+    try render_markdown.renderArticleBody(w, gpa, langref.articles, article, langref_base, link_sink);
     try writeFooter(w);
     try w.writeAll("    </main>\n");
     try writeBodyClose(w);
@@ -1384,25 +1477,16 @@ fn renderSidebarEntries(
 /// Render one module's sidebar entry with sibling navigation and disclosure
 /// controls. The anchor navigates to the module page, while the native
 /// `details`/`summary` toggles the member list without JavaScript.
-fn renderSidebarModuleEntry(w: Writer, ctx: *const RenderContext, gpa: Allocator, base: []const u8, mod: DocModel.ModuleDocs) (Allocator.Error || error{WriteFailed})!void {
+fn renderSidebarModuleEntry(w: Writer, ctx: *const RenderContext, gpa: Allocator, base: []const u8, module_idx: usize) (Allocator.Error || error{WriteFailed})!void {
+    const mod = ctx.package_docs.modules[module_idx];
     const is_active = if (ctx.current_module) |cur|
         std.mem.eql(u8, cur, mod.name)
     else
         false;
 
-    // Build the href prefix for entries inside this module so that clicking a
-    // sidebar entry from another module's page navigates to the correct module
-    // page (not just changes the fragment on the current page).
     var module_link_prefix = std.ArrayList(u8).empty;
     defer module_link_prefix.deinit(gpa);
-    if (ctx.single_module_at_root) {
-        if (base.len != 0) try module_link_prefix.appendSlice(gpa, base);
-    } else {
-        try module_link_prefix.appendSlice(gpa, base);
-        // module names contain only identifier characters, no escaping needed for href
-        try module_link_prefix.appendSlice(gpa, mod.name);
-        try module_link_prefix.append(gpa, '/');
-    }
+    try appendModuleLinkPrefix(gpa, &module_link_prefix, ctx, base, mod.name);
 
     try w.writeAll("                <li class=\"sidebar-entry\">\n");
     try w.writeAll("                    <a class=\"sidebar-module-link");
@@ -1427,11 +1511,92 @@ fn renderSidebarModuleEntry(w: Writer, ctx: *const RenderContext, gpa: Allocator
 
     // Sub-entries - grouped hierarchically
     try w.writeAll("                        <ul class=\"sidebar-sub-entries\">\n");
-    try renderSidebarEntries(w, gpa, mod.name, module_link_prefix.items, mod.entries, mod.builtin_derived, 0);
+    if (ctx.chrome) |chrome| {
+        const fragments = try chrome.forBase(ctx, gpa, base);
+        try w.writeAll(fragments.sidebar_entries[module_idx]);
+    } else {
+        try renderSidebarEntries(w, gpa, mod.name, module_link_prefix.items, mod.entries, mod.builtin_derived, 0);
+    }
     try w.writeAll("                        </ul>\n");
     try w.writeAll("                    </details>\n");
     try w.writeAll("                </li>\n");
 }
+
+/// Append the href prefix for entries inside module `module_name`, so that
+/// clicking a sidebar entry from another module's page navigates to the
+/// correct module page (not just changes the fragment on the current page).
+fn appendModuleLinkPrefix(
+    gpa: Allocator,
+    prefix: *std.ArrayList(u8),
+    ctx: *const RenderContext,
+    base: []const u8,
+    module_name: []const u8,
+) Allocator.Error!void {
+    try prefix.appendSlice(gpa, base);
+    if (!ctx.single_module_at_root) {
+        // module names contain only identifier characters, no escaping needed for href
+        try prefix.appendSlice(gpa, module_name);
+        try prefix.append(gpa, '/');
+    }
+}
+
+/// The sidebar's per-module entry lists and the search type-ahead rows,
+/// rendered once per relative path prefix. Both depend only on the package,
+/// the prefix and `single_module_at_root`; the current page changes only the
+/// markers around them. A site uses at most three prefixes, so pages copy
+/// these fragments instead of rebuilding entry trees and signatures.
+const ChromeCache = struct {
+    arena: collections.SingleThreadArena,
+    prefixes: std.ArrayListUnmanaged(Fragments) = .empty,
+
+    const Fragments = struct {
+        base: []const u8,
+        search_rows: []const u8,
+        /// Indexed like `PackageDocs.modules`.
+        sidebar_entries: []const []const u8,
+    };
+
+    fn init(gpa: Allocator) ChromeCache {
+        return .{ .arena = collections.SingleThreadArena.init(gpa) };
+    }
+
+    fn deinit(self: *ChromeCache) void {
+        self.arena.deinit();
+    }
+
+    fn forBase(self: *ChromeCache, ctx: *const RenderContext, gpa: Allocator, base: []const u8) (Allocator.Error || error{WriteFailed})!Fragments {
+        for (self.prefixes.items) |fragments| {
+            if (std.mem.eql(u8, fragments.base, base)) return fragments;
+        }
+        const arena = self.arena.allocator();
+        const modules = ctx.package_docs.modules;
+
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+
+        try renderSearchRows(&out.writer, ctx, gpa, base);
+        const search_rows = try arena.dupe(u8, out.written());
+
+        const sidebar_entries = try arena.alloc([]const u8, modules.len);
+        var link_prefix = std.ArrayList(u8).empty;
+        defer link_prefix.deinit(gpa);
+        for (modules, sidebar_entries) |mod, *entries| {
+            out.clearRetainingCapacity();
+            link_prefix.clearRetainingCapacity();
+            try appendModuleLinkPrefix(gpa, &link_prefix, ctx, base, mod.name);
+            try renderSidebarEntries(&out.writer, gpa, mod.name, link_prefix.items, mod.entries, mod.builtin_derived, 0);
+            entries.* = try arena.dupe(u8, out.written());
+        }
+
+        const fragments: Fragments = .{
+            .base = try arena.dupe(u8, base),
+            .search_rows = search_rows,
+            .sidebar_entries = sidebar_entries,
+        };
+        try self.prefixes.append(arena, fragments);
+        return fragments;
+    }
+};
 
 fn renderSidebar(w: Writer, ctx: *const RenderContext, gpa: Allocator, base: []const u8) (Allocator.Error || error{WriteFailed})!void {
     try w.writeAll("    <nav id=\"sidebar-nav\">\n");
@@ -1495,7 +1660,7 @@ fn renderSidebar(w: Writer, ctx: *const RenderContext, gpa: Allocator, base: []c
     // push the Language Reference section down. Everything else renders as a
     // top-level module entry.
     var rendered_builtin_group = false;
-    for (ctx.package_docs.modules) |mod| {
+    for (ctx.package_docs.modules, 0..) |mod, module_idx| {
         if (mod.builtin_derived and !rendered_builtin_group) {
             rendered_builtin_group = true;
             try w.writeAll("                <li class=\"sidebar-entry\">\n");
@@ -1505,14 +1670,14 @@ fn renderSidebar(w: Writer, ctx: *const RenderContext, gpa: Allocator, base: []c
             try w.writeAll("                    <details open>\n");
             try w.writeAll("                        <summary class=\"sidebar-module-summary\" aria-label=\"Builtin Types entries\"><span class=\"entry-toggle\" aria-hidden=\"true\"></span></summary>\n");
             try w.writeAll("                        <ul class=\"sidebar-sub-entries\">\n");
-            for (ctx.package_docs.modules) |inner| {
-                if (inner.builtin_derived) try renderSidebarModuleEntry(w, ctx, gpa, base, inner);
+            for (ctx.package_docs.modules, 0..) |inner, inner_idx| {
+                if (inner.builtin_derived) try renderSidebarModuleEntry(w, ctx, gpa, base, inner_idx);
             }
             try w.writeAll("                        </ul>\n");
             try w.writeAll("                    </details>\n");
             try w.writeAll("                </li>\n");
         } else if (!mod.builtin_derived) {
-            try renderSidebarModuleEntry(w, ctx, gpa, base, mod);
+            try renderSidebarModuleEntry(w, ctx, gpa, base, module_idx);
         }
     }
 
@@ -1571,6 +1736,15 @@ fn renderLangRefSidebar(
 }
 
 fn renderSearchEntries(w: Writer, ctx: *const RenderContext, gpa: Allocator, base: []const u8) (Allocator.Error || error{WriteFailed})!void {
+    if (ctx.chrome) |chrome| {
+        const fragments = try chrome.forBase(ctx, gpa, base);
+        try w.writeAll(fragments.search_rows);
+    } else {
+        try renderSearchRows(w, ctx, gpa, base);
+    }
+}
+
+fn renderSearchRows(w: Writer, ctx: *const RenderContext, gpa: Allocator, base: []const u8) (Allocator.Error || error{WriteFailed})!void {
     for (ctx.package_docs.modules) |mod| {
         // A type module's own type is displayed at the page top, outside the entry tree.
         if (mod.kind == .type_module) {
@@ -1627,7 +1801,8 @@ fn writeSearchIndex(ctx: *const RenderContext, gpa: Allocator, io: std.Io, dir: 
                 try w.writeAll("/");
             }
             try w.writeAll("\">");
-            try render_markdown.renderArticleBody(w, gpa, lr.articles, article, "");
+            // The article's own page reports its disallowed links.
+            try render_markdown.renderArticleBody(w, gpa, lr.articles, article, "", null);
             try w.writeAll("</article>\n");
         }
     }
@@ -1807,7 +1982,7 @@ fn renderDocComment(
     try render_markdown.renderDocComment(w, gpa, doc, doc_comment_indent, .{
         .ctx = ctx,
         .render = renderShorthandRef,
-    }, heading_ids, heading_id_prefix);
+    }, heading_ids, heading_id_prefix, ctx.docCommentLinkSink());
 }
 
 /// Indent written before each block element of a rendered doc comment.
@@ -2820,7 +2995,7 @@ test "writeDocRefHref reports broken shorthand refs" {
         broken_links.deinit(gpa);
     }
 
-    try renderPackageDocs(gpa, std.testing.io, &package_docs, tmp_path, &broken_links, null);
+    try renderPackageDocs(gpa, std.testing.io, &package_docs, tmp_path, &broken_links, null, null);
 
     // Exactly the `[div_by]` ref should be flagged. It sits on the third
     // line of the doc, which started at source line 41 → expected line 43.
@@ -2831,6 +3006,72 @@ test "writeDocRefHref reports broken shorthand refs" {
     try testing.expectEqual(@as(u32, 43), bl.source_line);
     try testing.expectEqualStrings("div_by", bl.label);
     try testing.expectEqualStrings("Builtin.div_by", bl.resolved_anchor);
+}
+
+test "renderPackageDocs collects each link with a disallowed URL scheme once, with its source line" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    const entries = try gpa.alloc(DocModel.DocEntry, 1);
+    entries[0] = .{
+        .name = try gpa.dupe(u8, "run"),
+        .kind = .value,
+        .type_signature = null,
+        .doc_comment = try gpa.dupe(u8, "Runs it.\n\nSee [the docs](javascript:alert(1)).\n"),
+        .children = try gpa.alloc(DocModel.DocEntry, 0),
+        .doc_comment_start_line = 10,
+    };
+    const modules = try gpa.alloc(DocModel.ModuleDocs, 1);
+    defer gpa.free(modules);
+    modules[0] = .{
+        .name = try gpa.dupe(u8, "Thing"),
+        .package_name = try gpa.dupe(u8, "thing"),
+        .kind = .type_module,
+        .module_doc = try gpa.dupe(u8, "A [safe](https://roc-lang.org) link and a [bad](vbscript:x) one.\n"),
+        .module_doc_start_line = 1,
+        .entries = entries,
+        .source_path = try gpa.dupe(u8, "/fake/Thing.roc"),
+    };
+    defer modules[0].deinit(gpa);
+    var package_docs = DocModel.PackageDocs{ .name = "thing", .modules = modules };
+    try package_docs.resolveDocRefs(gpa);
+
+    var articles = [_]render_markdown.Article{.{
+        .slug = "intro",
+        .title = "Intro",
+        .source_path = "docs/langref/intro.md",
+        .markdown = "# Intro\n\nRead [this](data:text/html,x).\n",
+        .is_index = false,
+    }};
+    const langref = render_markdown.LangRef{ .articles = &articles, .gpa = gpa };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(tmp_path);
+
+    var disallowed: std.ArrayListUnmanaged(DisallowedLink) = .empty;
+    defer {
+        for (disallowed.items) |link| gpa.free(link.url);
+        disallowed.deinit(gpa);
+    }
+    try renderPackageDocs(gpa, std.testing.io, &package_docs, tmp_path, null, &disallowed, &langref);
+
+    try testing.expectEqual(@as(usize, 3), disallowed.items.len);
+    const module_link = disallowed.items[0];
+    try testing.expectEqualStrings("Thing", module_link.source_module);
+    try testing.expectEqualStrings("/fake/Thing.roc", module_link.source_path);
+    try testing.expectEqual(@as(u32, 1), module_link.source_line);
+    try testing.expectEqualStrings("vbscript:x", module_link.url);
+    const entry_link = disallowed.items[1];
+    try testing.expectEqualStrings("Thing", entry_link.source_module);
+    try testing.expectEqual(@as(u32, 12), entry_link.source_line);
+    try testing.expectEqualStrings("javascript:alert(1)", entry_link.url);
+    const article_link = disallowed.items[2];
+    try testing.expectEqualStrings("", article_link.source_module);
+    try testing.expectEqualStrings("docs/langref/intro.md", article_link.source_path);
+    try testing.expectEqual(@as(u32, 3), article_link.source_line);
+    try testing.expectEqualStrings("data:text/html,x", article_link.url);
 }
 
 test "doc shorthand refs in package docs resolve builtins and nested type-module anchors" {
@@ -2914,7 +3155,7 @@ test "doc shorthand refs in package docs resolve builtins and nested type-module
         broken_links.deinit(gpa);
     }
 
-    try renderPackageDocs(gpa, std.testing.io, &package_docs, tmp_path, &broken_links, null);
+    try renderPackageDocs(gpa, std.testing.io, &package_docs, tmp_path, &broken_links, null, null);
 
     if (broken_links.items.len != 0) {
         for (broken_links.items) |bl| {
