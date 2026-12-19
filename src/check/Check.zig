@@ -15885,9 +15885,9 @@ fn mkNumeralContent(self: *Self) Allocator.Error!Content {
     const trace = tracy.trace(@src());
     defer trace.end();
 
-    // The application carries only identity; Numeral's backing (the Literal
-    // record) lives in the declaration table, and custom from_numeral
-    // implementations read it through Numeral's accessor methods.
+    // The application carries only identity; Numeral's backing record lives in
+    // the declaration table, and custom from_numeral implementations read it
+    // through Numeral's accessor methods.
     return try self.mkBuiltinNominalContent(self.cir.idents.builtin_numeral, &.{}, self.sourceDeclForBuiltinNominal(.numeral));
 }
 

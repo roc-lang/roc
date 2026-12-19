@@ -5831,18 +5831,14 @@ pub const Builder = struct {
     }
 
     /// The `Numeral` value `from_numeral` receives for `literal`, at the
-    /// argument type `ty`: `Literal({ is_negative, digits_before_pt,
-    /// digits_after_pt, digits_after_pt_count })`.
+    /// argument type `ty`: the nominal record `{ is_negative,
+    /// digits_before_pt, digits_after_pt, digits_after_pt_count }`.
     pub fn numeralArgument(self: *Builder, literal: NumeralLiteral, ty: TypeId) Allocator.Error!LocalId {
         const store = &self.program.store;
-        const backing = try self.structuralType(ty);
-        const name = try store.internName("Literal");
-        const variant = try self.closedVariant(backing, name);
-        if (variant.payloads.len != 1) invariant("the Numeral Literal tag does not carry one record");
-        const record_ty = try self.structuralType(variant.payloads[0]);
+        const record_ty = try self.structuralType(ty);
         const fields = switch (store.get(record_ty)) {
             .record => |record| try self.allocator.dupe(types.Field, store.fieldSpan(record.fields)),
-            .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => invariant("the Numeral Literal payload is not a record"),
+            .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => invariant("the Numeral backing is not a record"),
         };
         defer self.allocator.free(fields);
         const env = self.view.view.module_env;
@@ -5861,8 +5857,7 @@ pub const Builder = struct {
             else
                 invariant("the Numeral record has an unexpected field");
         }
-        const record = try self.buildStruct(record_ty, values);
-        return try self.buildTag(backing, name, &.{record});
+        return try self.buildStruct(record_ty, values);
     }
 
     /// A `List(U8)` (at `ty`) of `bytes`.

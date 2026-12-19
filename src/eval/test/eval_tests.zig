@@ -2366,6 +2366,59 @@ const core_tests = [_]TestCase{
         .expected = .{ .inspect_str = "(False, [3], [14], 2)" },
     },
     .{
+        .name = "inspect: custom from_numeral receives negative sign and base-256 digits",
+        .source_kind = .module,
+        .source =
+        \\Big := [
+        \\    Value({ is_negative: Bool, before: List(U8), after: List(U8), count: U64 }),
+        \\].{
+        \\    from_numeral : Numeral -> Try(Big, [InvalidNumeral(Str)])
+        \\    from_numeral = |numeral| Ok(Value({
+        \\        is_negative: numeral.is_negative(),
+        \\        before: numeral.digits_before_pt(),
+        \\        after: numeral.digits_after_pt(),
+        \\        count: numeral.digits_after_pt_count(),
+        \\    }))
+        \\}
+        \\
+        \\main = {
+        \\    value : Big
+        \\    value = -356.5170
+        \\
+        \\    match value {
+        \\        Value(parts) => (parts.is_negative, parts.before, parts.after, parts.count)
+        \\    }
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(True, [1, 100], [20, 50], 4)" },
+    },
+    .{
+        .name = "inspect: custom from_numeral delegating to Dec.from_numeral keeps sign and leading fractional zeros",
+        .source_kind = .module,
+        .source =
+        \\Wrapped := [Wrapped(Dec)].{
+        \\    from_numeral : Numeral -> Try(Wrapped, [InvalidNumeral(Str)])
+        \\    from_numeral = |numeral| match Dec.from_numeral(numeral) {
+        \\        Ok(dec) => Ok(Wrapped(dec))
+        \\        Err(err) => Err(err)
+        \\    }
+        \\}
+        \\
+        \\unwrap : Wrapped -> Dec
+        \\unwrap = |Wrapped(dec)| dec
+        \\
+        \\main = {
+        \\    whole : Wrapped
+        \\    whole = -356.0517
+        \\    small : Wrapped
+        \\    small = -0.05
+        \\
+        \\    (unwrap(whole), unwrap(small))
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(-356.0517, -0.05)" },
+    },
+    .{
         .name = "inspect: custom from_numeral preserves exact huge fractional digits",
         .source_kind = .module,
         .source =
