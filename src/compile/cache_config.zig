@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const CoreCtx = @import("ctx").CoreCtx;
 
 const Allocator = std.mem.Allocator;
@@ -454,7 +454,8 @@ pub const Constants = struct {
     /// evaluates its receiver.
     /// 216: each module records the capture slots of its top-level expects'
     /// final expressions.
-    pub const CACHE_VERSION = 216;
+    /// 217: generated codec calls record their explicit dict key route.
+    pub const CACHE_VERSION = 217;
 };
 
 /// Configuration for the Roc cache system.
@@ -666,7 +667,7 @@ pub fn getCacheDirName() []const u8 {
 /// caches and delete them, so the prefix also preserves concurrent-version use.
 /// The directory spelling does not change semantic compatibility or cache keys.
 pub fn getCompilerVersionDir(allocator: Allocator) Allocator.Error![]u8 {
-    return std.fmt.allocPrint(allocator, "compat-{s}", .{build_options.compiler_compatibility_id});
+    return std.fmt.allocPrint(allocator, "compat-{s}", .{compiler_identity.compiler_compatibility_id});
 }
 
 /// An environment variable's value, or null when it is unset or empty. An

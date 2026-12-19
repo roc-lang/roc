@@ -63,6 +63,9 @@ pub const Job = struct {
     kind: JobKind = .single,
     args: []const []const u8 = &.{},
     skip_reason: ?[]const u8 = null,
+    /// When non-null, `--minici-fast` skips this job with this reason. Used for
+    /// cross-target, wasm, ReleaseSafe, and heavy full-CI-only jobs.
+    fast_skip_reason: ?[]const u8 = null,
     placement: Placement = .every_host,
     /// Compile steps this job is expected to build itself instead of reusing
     /// them from `build-ci`, each named exactly as `zig build --summary all`
@@ -231,6 +234,10 @@ const ParsedArgs = struct {
     build_args: []const []const u8,
     selection: Selection,
     skip_build: bool,
+    /// Host-only local verification loop (`--minici-fast`): skips `build-ci`,
+    /// builds `roc` and test hosts with `-Dhost-only=true` (without
+    /// `-Dembed-builtin-unit=true`), and skips cross-target/heavy jobs.
+    fast: bool = false,
     /// The runner image `build-ci` ran on, as `--minici-build-runner-image`
     /// states it (CI reads it from `minici-build-runner-image` in the build
     /// artifact). Null when the build ran here or nothing recorded its image.
@@ -306,7 +313,7 @@ const jobs = [_]Job{
     .{ .name = "run-check-cli-global-stdio", .placement = .source },
     .{ .name = "run-check-test-wiring" },
     .{ .name = "run-check-builtin-format", .placement = .primary_host },
-    .{ .name = "run-check-glue-abi" },
+    .{ .name = "run-check-glue-abi", .fast_skip_reason = "skipped by --minici-fast (requires cross-target ABI locks and wasm32)\n" },
     // These three scripts verify properties of emitted code with Linux-only
     // tools and exit at once on any other host, so other hosts skip them
     // rather than pay a `zig build` start-up each for nothing.
@@ -314,26 +321,30 @@ const jobs = [_]Job{
         .name = "run-check-simd-codegen",
         .placement = .primary_host,
         .skip_reason = if (host_is_linux_x86_64) null else "needs a Linux x86-64 host (see ci/check_simd_codegen.sh)\n",
+        .fast_skip_reason = "skipped by --minici-fast (cross-target codegen check)\n",
     },
     .{
         .name = "run-check-baseline-codegen",
         .placement = .primary_host,
         .skip_reason = if (host_is_linux_x86_64) null else "needs a Linux x86-64 host (see ci/check_baseline_codegen.sh)\n",
+        .fast_skip_reason = "skipped by --minici-fast (cross-target codegen check)\n",
     },
     // Builds the fixture for named targets, so the counts it pins are the same
     // from every host. Its x64musl count disassembles with the host's
     // objdump, which on an AArch64 Linux host is binutils built for AArch64
     // alone.
-    .{ .name = "run-check-match-extension-codegen", .placement = .primary_host },
+    .{ .name = "run-check-match-extension-codegen", .placement = .primary_host, .fast_skip_reason = "skipped by --minici-fast (cross-target codegen check)\n" },
     .{
         .name = "run-check-str-eq-same-allocation",
         .placement = .primary_host,
         .skip_reason = if (builtin.os.tag == .linux) null else "needs Valgrind on a Linux host (see ci/check_str_eq_same_allocation.sh)\n",
+        .fast_skip_reason = "skipped by --minici-fast (Valgrind codegen check)\n",
     },
     .{
         .name = "run-check-record-consumer-copies",
         .placement = .primary_host,
         .skip_reason = if (builtin.os.tag == .linux) null else "needs gdb on a Linux host (see ci/check_record_consumer_copies.sh)\n",
+        .fast_skip_reason = "skipped by --minici-fast (gdb codegen check)\n",
     },
     .{ .name = "run-check-snapshots" },
     // Builds its own ReleaseSafe shim: the archive it checks is the one a
@@ -342,6 +353,7 @@ const jobs = [_]Job{
         .name = "run-check-machine-code-shim-archive",
         .placement = .primary_host,
         .build_args = &.{"-Doptimize=ReleaseSafe"},
+        .fast_skip_reason = "skipped by --minici-fast (ReleaseSafe cross-target shim check)\n",
     },
     .{ .name = "run-check-test-asset-coverage", .placement = .source },
 } ++ module_test_jobs ++ zig_test_suite_jobs ++ [_]Job{
@@ -352,6 +364,7 @@ const jobs = [_]Job{
         .name = "run-test-builtins-tsan",
         .placement = .primary_host,
         .skip_reason = if (builtin.os.tag == .linux or builtin.os.tag == .macos) null else "Zig has no ThreadSanitizer runtime for this host\n",
+        .fast_skip_reason = "skipped by --minici-fast (TSan rebuild)\n",
     },
     .{
         .name = "run-test-eval",
@@ -368,31 +381,31 @@ const jobs = [_]Job{
     // exact-bit float contract on every host without it.
     .{ .name = "run-test-eval-llvm-float-bits", .kind = .harness },
     // The modules these load are WebAssembly, so one host is enough.
-    .{ .name = "run-test-repl-wasm", .placement = .primary_host },
-    .{ .name = "run-test-echo-wasm", .placement = .primary_host },
+    .{ .name = "run-test-repl-wasm", .placement = .primary_host, .fast_skip_reason = "skipped by --minici-fast (requires wasm32)\n" },
+    .{ .name = "run-test-echo-wasm", .placement = .primary_host, .fast_skip_reason = "skipped by --minici-fast (requires wasm32)\n" },
     // The native echo driver reads the host filesystem for every path outside
     // its virtual tree, so it runs on every host.
     .{ .name = "run-test-echo-native" },
     // www.roc-lang.org refuses an echo.wasm over Cloudflare's 25 MiB asset
     // limit; this catches growth before the website's nightly bump does.
-    .{ .name = "run-check-echo-wasm-size", .placement = .primary_host },
+    .{ .name = "run-check-echo-wasm-size", .placement = .primary_host, .fast_skip_reason = "skipped by --minici-fast (requires wasm32)\n" },
     .{ .name = "run-test-eval-host-effects", .kind = .harness },
-    .{ .name = "run-test-playground", .kind = .harness },
+    .{ .name = "run-test-playground", .kind = .harness, .fast_skip_reason = "skipped by --minici-fast (requires wasm32)\n" },
     .{ .name = "run-test-cli", .kind = .harness },
     .{ .name = "run-test-cli-platforms-boxy", .kind = .harness },
     .{ .name = "run-test-serialization-sizes" },
-    .{ .name = "run-test-builtin-bake-reproducible" },
+    .{ .name = "run-test-builtin-bake-reproducible", .fast_skip_reason = "skipped by --minici-fast (runs 3x full builtin bakes)\n" },
     // Builds its own ReleaseSafe verifier: the table is built by a Debug
     // tool, so an optimized verifier is what checks that the compiler emits
     // the same unit however it was built.
-    .{ .name = "run-test-builtin-unit", .build_args = &.{"-Doptimize=ReleaseSafe"} },
-    .{ .name = "run-test-downstream-package" },
-    .{ .name = "run-test-wasm-static-lib" },
+    .{ .name = "run-test-builtin-unit", .build_args = &.{"-Doptimize=ReleaseSafe"}, .fast_skip_reason = "skipped by --minici-fast (ReleaseSafe verifier)\n" },
+    .{ .name = "run-test-downstream-package", .fast_skip_reason = "skipped by --minici-fast (external downstream package build)\n" },
+    .{ .name = "run-test-wasm-static-lib", .fast_skip_reason = "skipped by --minici-fast (requires wasm32)\n" },
     .{ .name = "run-test-dylib" },
-    .{ .name = "run-test-archive" },
-    .{ .name = "run-coverage-parser" },
+    .{ .name = "run-test-archive", .fast_skip_reason = "skipped by --minici-fast (builds wasm32 archives)\n" },
+    .{ .name = "run-coverage-parser", .fast_skip_reason = "skipped by --minici-fast (kcov coverage check)\n" },
     // Last, so that the `*-strategy` shards select it alone (see `shards`).
-    .{ .name = strategy_differential_job, .kind = .harness },
+    .{ .name = strategy_differential_job, .kind = .harness, .fast_skip_reason = "skipped by --minici-fast (full cross-strategy differential)\n" },
 };
 
 fn printUsageError(comptime message: []const u8, arg: []const u8) void {
@@ -411,6 +424,8 @@ fn printSelectionUsage() void {
         \\  --minici-shard <name> execute one CI shard (see `shards` in src/build/minici.zig)
         \\  --minici-lane <lane>  execute every job one lane runs (source, primary, secondary, or all)
         \\  --minici-skip-build   assume `build-ci` already ran and run selected jobs only
+        \\  --minici-fast         local host-only loop: skip `build-ci`, pass `-Dhost-only=true`
+        \\                        (without `-Dembed-builtin-unit=true`), and skip cross-target/heavy jobs
         \\  --minici-build-runner-image <image>
         \\                        the runner image `build-ci` ran on (needs --minici-skip-build); the
         \\                        cache-reuse canary is not enforced on a different image
@@ -578,6 +593,7 @@ fn parseMiniArgs(allocator: std.mem.Allocator, args: []const []const u8) !Parsed
     errdefer build_args.deinit(allocator);
     var selection = Selection{};
     var skip_build = false;
+    var fast = false;
     var build_runner_image: ?[]const u8 = null;
     var shard: ?Shard = null;
     var lane: ?Lane = null;
@@ -588,6 +604,8 @@ fn parseMiniArgs(allocator: std.mem.Allocator, args: []const []const u8) !Parsed
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--minici-skip-build")) {
             skip_build = true;
+        } else if (std.mem.eql(u8, arg, "--minici-fast")) {
+            fast = true;
         } else if (try optionValue(args, &i, "--minici-build-runner-image")) |value| {
             if (build_runner_image != null) {
                 printSelectionConflict("conflicting option `{s}`; use --minici-build-runner-image once", arg);
@@ -620,6 +638,18 @@ fn parseMiniArgs(allocator: std.mem.Allocator, args: []const []const u8) !Parsed
         }
     }
 
+    if (fast and shard != null) {
+        std.debug.print("MiniCI argument error: `--minici-fast` cannot be combined with `--minici-shard` (shards define CI full-build runs)\n", .{});
+        printSelectionUsage();
+        return error.InvalidMiniCiArgument;
+    }
+
+    if (fast and build_runner_image != null) {
+        std.debug.print("MiniCI argument error: `--minici-fast` skips `build-ci` and cannot be combined with `--minici-build-runner-image`\n", .{});
+        printSelectionUsage();
+        return error.InvalidMiniCiArgument;
+    }
+
     if (build_runner_image != null and !skip_build) {
         std.debug.print("MiniCI argument error: `--minici-build-runner-image` describes the job that ran `build-ci`, so it needs `--minici-skip-build`\n", .{});
         printSelectionUsage();
@@ -631,6 +661,7 @@ fn parseMiniArgs(allocator: std.mem.Allocator, args: []const []const u8) !Parsed
         .build_args = try build_args.toOwnedSlice(allocator),
         .selection = if (shard) |chosen| chosen.selection else selection,
         .skip_build = skip_build,
+        .fast = fast,
         .build_runner_image = build_runner_image,
         .shard = shard,
         .lane = if (shard) |chosen| chosen.lane else lane,
@@ -979,6 +1010,7 @@ const CacheReuseFailure = union(enum) {
 /// expected to be there just the same. Only a lane that needs no `build-ci`
 /// has phases that build their own tools.
 fn buildCiPrecedesPhases(parsed_args: ParsedArgs) bool {
+    if (parsed_args.fast) return false;
     const lane = parsed_args.lane orelse return true;
     return lane.needsBuildCi();
 }
@@ -1829,10 +1861,15 @@ pub fn configurationArgs(allocator: std.mem.Allocator, build_args: []const []con
     return std.mem.concat(allocator, []const u8, &.{ &.{ "--color", "off" }, &minici_build_args, build_args });
 }
 
+fn fastConfigurationArgs(allocator: std.mem.Allocator, build_args: []const []const u8) ![]const []const u8 {
+    return std.mem.concat(allocator, []const u8, &.{ &.{ "--color", "off", "-Dhost-only=true" }, build_args });
+}
+
 fn buildCommand(
     allocator: std.mem.Allocator,
     zig_exe: []const u8,
     build_args: []const []const u8,
+    fast: bool,
     step: []const u8,
     max_jobs: ?usize,
     stats_path: ?[]const u8,
@@ -1847,7 +1884,7 @@ fn buildCommand(
     if (max_jobs) |jobs_count| {
         try argv.append(allocator, try std.fmt.allocPrint(allocator, "-j{d}", .{jobs_count}));
     }
-    try argv.appendSlice(allocator, try configurationArgs(allocator, build_args));
+    try argv.appendSlice(allocator, if (fast) try fastConfigurationArgs(allocator, build_args) else try configurationArgs(allocator, build_args));
     if (stats_path != null or run_args.len != 0) {
         try argv.append(allocator, "--");
     }
@@ -2680,14 +2717,15 @@ fn verifyWorkflows(allocator: std.mem.Allocator, io: std.Io) !void {
     if (failed) std.process.exit(1);
 }
 
-/// Why a run with this selection and lane does not run `jobs[job_index]`, or
-/// null when it runs it.
-fn jobSkipReason(allocator: std.mem.Allocator, job_index: usize, selected_jobs: ResolvedSelection, lane: ?Lane) !?[]const u8 {
+/// Why a run with this selection, lane, and fast-mode flag does not run
+/// `jobs[job_index]`, or null when it runs it.
+fn jobSkipReason(allocator: std.mem.Allocator, job_index: usize, selected_jobs: ResolvedSelection, lane: ?Lane, fast: bool) !?[]const u8 {
     const job = jobs[job_index];
     if (!selected_jobs.includes(job_index)) return "excluded by MiniCI selection\n";
     if (lane) |l| if (!l.runs(job.placement)) {
         return try std.fmt.allocPrint(allocator, "not run in the {s} lane ({s} job)\n", .{ @tagName(l), @tagName(job.placement) });
     };
+    if (fast) if (job.fast_skip_reason) |reason| return reason;
     return job.skip_reason;
 }
 
@@ -2696,7 +2734,7 @@ pub fn shardJobs(allocator: std.mem.Allocator, shard: Shard) ![]const Job {
     const selected_jobs = try resolveSelection(shard.selection);
     var list = std.ArrayList(Job).empty;
     for (jobs, 0..) |job, job_index| {
-        if (try jobSkipReason(allocator, job_index, selected_jobs, shard.lane) == null) try list.append(allocator, job);
+        if (try jobSkipReason(allocator, job_index, selected_jobs, shard.lane, false) == null) try list.append(allocator, job);
     }
     return list.toOwnedSlice(allocator);
 }
@@ -2750,6 +2788,9 @@ pub fn main(init: std.process.Init) !void {
     const run_started_ns = nowNs(io);
     const run_started_unix_ms = unixMs(io);
     const total_phases = jobs.len + 1;
+    if (parsed_args.fast) {
+        std.debug.print("MiniCI mode: fast (host-only, no build-ci, no embedded builtin unit)\n", .{});
+    }
     if (parsed_args.shard) |shard| {
         std.debug.print("MiniCI shard: `{s}` ({s} lane)\n", .{ shard.name, @tagName(shard.lane) });
     } else if (lane) |chosen| {
@@ -2762,12 +2803,14 @@ pub fn main(init: std.process.Init) !void {
         });
     }
 
-    const build_argv = try buildCommand(allocator, zig_exe, build_args, "build-ci", build_jobs, null, &.{});
+    const build_argv = try buildCommand(allocator, zig_exe, build_args, parsed_args.fast, "build-ci", build_jobs, null, &.{});
     const build_log = logs_dir ++ "/build-ci.txt";
     const build_progress = Progress{ .current = 1, .total = total_phases };
     printBuildStart(build_progress);
     var build_result = if (parsed_args.skip_build)
         try skipCommand(io, build_argv, build_log, "skipped by --minici-skip-build\n", run_started_ns)
+    else if (parsed_args.fast)
+        try skipCommand(io, build_argv, build_log, "skipped by --minici-fast (host-only local loop)\n", run_started_ns)
     else if (lane != null and !lane.?.needsBuildCi())
         try skipCommand(io, build_argv, build_log, "skipped: the source lane runs only source checks, which build their own tools\n", run_started_ns)
     else
@@ -2799,10 +2842,10 @@ pub fn main(init: std.process.Init) !void {
         else
             null;
         const job_build_args = try std.mem.concat(allocator, []const u8, &.{ build_args, job.build_args });
-        const argv = try buildCommand(allocator, zig_exe, job_build_args, job.name, runPhaseJobs(init.environ_map), stats_path, job.args);
+        const argv = try buildCommand(allocator, zig_exe, job_build_args, parsed_args.fast, job.name, runPhaseJobs(init.environ_map), stats_path, job.args);
         const progress = Progress{ .current = job_index + 2, .total = total_phases };
         printRunStart(progress, job.name);
-        const skip_reason = try jobSkipReason(allocator, job_index, selected_jobs, lane);
+        const skip_reason = try jobSkipReason(allocator, job_index, selected_jobs, lane, parsed_args.fast);
         var result = if (skip_reason) |reason|
             try skipCommand(io, argv, log_path, reason, run_started_ns)
         else
@@ -2876,6 +2919,32 @@ test "configurationArgs puts the shared options before a job's own" {
     try std.testing.expectEqualStrings("off", args[1]);
     try std.testing.expectEqualStrings(minici_build_args[0], args[2]);
     try std.testing.expectEqualStrings("-Doptimize=ReleaseSafe", args[args.len - 1]);
+}
+
+test "minici-fast skips build-ci, passes -Dhost-only=true, and skips cross/heavy jobs" {
+    const parsed = try parseMiniArgs(std.testing.allocator, &.{ "minici", "zig", "--minici-fast", "--minici-only", "run-test-cli" });
+    defer std.testing.allocator.free(parsed.build_args);
+    try std.testing.expect(parsed.fast);
+    try std.testing.expect(!buildCiPrecedesPhases(parsed));
+
+    const fast_args = try fastConfigurationArgs(std.testing.allocator, &.{"-Ddebug-gpa-traces"});
+    defer std.testing.allocator.free(fast_args);
+    try std.testing.expectEqual(@as(usize, 4), fast_args.len);
+    try std.testing.expectEqualStrings("--color", fast_args[0]);
+    try std.testing.expectEqualStrings("off", fast_args[1]);
+    try std.testing.expectEqualStrings("-Dhost-only=true", fast_args[2]);
+    try std.testing.expectEqualStrings("-Ddebug-gpa-traces", fast_args[3]);
+
+    const all = try resolveSelection(.{});
+    const cli_idx = jobIndexByName("run-test-cli") orelse return error.MissingCliJob;
+    const wasm_idx = jobIndexByName("run-test-repl-wasm") orelse return error.MissingWasmJob;
+    try std.testing.expect((try jobSkipReason(std.testing.allocator, cli_idx, all, null, true)) == null);
+    try std.testing.expect((try jobSkipReason(std.testing.allocator, wasm_idx, all, null, true)) != null);
+
+    try std.testing.expectError(
+        error.InvalidMiniCiArgument,
+        parseMiniArgs(std.testing.allocator, &.{ "minici", "zig", "--minici-fast", "--minici-shard", "source" }),
+    );
 }
 
 test "writeProgressPrefix aligns current phase to total width" {

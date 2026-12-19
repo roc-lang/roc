@@ -17,7 +17,7 @@
 //! Determinism"), so the build makes the table with a Debug build of the
 //! tool for the build machine, whatever the compiler's own target and
 //! optimize mode, and the table records the sources' identity
-//! (`build_options.compiler_artifact_hash`). A target without a dev backend
+//! (`compiler_identity.compiler_artifact_hash`). A target without a dev backend
 //! gets an empty table.
 //!
 //! Usage:
@@ -37,7 +37,7 @@
 
 const std = @import("std");
 const backend = @import("backend");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const compile = @import("compile");
 const eval = @import("eval");
 const lowering_policy = @import("lowering_policy");
@@ -63,7 +63,7 @@ pub fn main(init: std.process.Init) MainError!void {
     if (args.len != 3) return error.ExpectedArguments;
     const target = try parseTarget(args[2]);
     const table = if (backend.dev.isa.isaOfOrNull(target) == null)
-        try embedded_units.encode(gpa, build_options.compiler_artifact_hash, &.{}, &.{})
+        try embedded_units.encode(gpa, compiler_identity.compiler_artifact_hash, &.{}, &.{})
     else
         try builtinUnitTable(gpa, io, target);
     defer gpa.free(table);
@@ -161,7 +161,7 @@ fn builtinUnitTable(gpa: std.mem.Allocator, io: std.Io, target: RocTarget) MainE
     units[0] = .{ .input = input, .entry = result.bytes };
     if (result.pieces_bytes) |bytes| units[1] = .{ .input = input, .pieces = true, .entry = bytes };
     const count: usize = if (result.pieces_bytes != null) 2 else 1;
-    return try embedded_units.encode(gpa, build_options.compiler_artifact_hash, &.{try builtin_unit.module()}, units[0..count]);
+    return try embedded_units.encode(gpa, compiler_identity.compiler_artifact_hash, &.{try builtin_unit.module()}, units[0..count]);
 }
 
 /// Build the Builtin's unit for `target` through the run-time path into a
