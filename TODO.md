@@ -26,7 +26,7 @@
 
 ## Current State
 
-- **Already landed & removed from this list:** `T-capture-entry`, `T-segv` (core + hardening), `T-errstop` (both fixes + tests), `T-maptry` (upstream PR #13914 + oracle fix), `T-lebytes`, `T-unique` (`d178147ab6`..`12fd9983b8`, reviewed & integrated), `T-codec-dicthash-size` (`dbba7f65a6`), `T-roc-debug` (draft PR #14028, merged into `builtin-oracles` at `857b34265b`), `T-simdstore` (`1b6412c7e4`, reviewed & integrated), `T-intrange-boxy` (`1a6944963f`, reviewed & integrated), `T-dispatch` (`4b100c9169`, reviewed & integrated), `T-polyconst` (`6ca200a02a`, `9c5699b930`, `aaf58353a7`, reviewed & integrated), `T-rowjoin` (`68ef2f223e`, reviewed & integrated), `T-delayed` (`86289d25b3`, reviewed & integrated), `T-http-header-u64` (`562ff540ca`, reviewed & integrated), and `T-codec (Task 2 / Bug D)` (`88dabf3e8e`, reviewed & integrated).
+- **Already landed & removed from this list:** `T-capture-entry`, `T-segv` (core + hardening), `T-errstop` (both fixes + tests), `T-maptry` (upstream PR #13914 + oracle fix), `T-lebytes`, `T-unique` (`d178147ab6`..`12fd9983b8`, reviewed & integrated), `T-codec-dicthash-size` (`dbba7f65a6`), `T-roc-debug` (draft PR #14028, merged into `builtin-oracles` at `857b34265b`), `T-simdstore` (`1b6412c7e4`, reviewed & integrated), `T-intrange-boxy` (`1a6944963f`, reviewed & integrated), `T-dispatch` (`4b100c9169`, reviewed & integrated), `T-polyconst` (`6ca200a02a`, `9c5699b930`, `aaf58353a7`, reviewed & integrated), `T-rowjoin` (`68ef2f223e`, reviewed & integrated), `T-delayed` (`86289d25b3`, reviewed & integrated), `T-http-header-u64` (`562ff540ca`, reviewed & integrated), `T-codec (Task 2 / Bug D)` (`88dabf3e8e`, reviewed & integrated), and `T-arc-setbuild-field-death` (`b855e6478f`, reviewed & integrated).
 - **Stale worktrees:** 42 stale worktrees (37 `roc-oracles*` + 5 root-partition snap worktrees) already pruned. Active worktrees:
   - `/home/lbw/Documents/Github/roc-oracles` (`builtin-oracles` @ `857b34265b`+tracking)
   - `/home/lbw/Documents/Github/roc-oracles-fix-polyconst` (`fix/fix-polyconst` @ `b8c4682849`)
@@ -37,7 +37,7 @@
 
 - **Wave 1 (ALL 6 tracks landed):** `T-simdstore`, `T-intrange-boxy`, `T-dispatch`, `T-polyconst`, `T-rowjoin`, `T-delayed`.
 - **Wave 2 (in progress):** `T-codec` Task 1 (`T-codec` Task 2 / Bug D landed).
-- **Wave 2B (sweep-discovered fixes & suite upgrades—HOLD Wave 3 until done):** `T-arc-field-take` (`#13722`), `T-arc-setbuild-field-death`, `T-arc-setreserve-uniqueness`, `T-suite-upgrades` (`T-http-header-u64` landed).
+- **Wave 2B (sweep-discovered fixes & suite upgrades—HOLD Wave 3 until done):** `T-arc-field-take` (`#13722`), `T-arc-setreserve-uniqueness`, `T-suite-upgrades` (`T-http-header-u64`, `T-arc-setbuild-field-death` landed).
 - **Wave 3 (HELD—only after ALL Wave 2 & 2B tasks above are removed):** `listHoTry` mutation sweep → full Debug smoke → file/update remaining upstream GitHub issues from `ORACLES_ISSUES_LOG.md` → delete `TODO.md` & `ORACLES_ISSUES_LOG.md` → final `ReleaseFast` smoke + single full `zig build minici`.
 
 ---
@@ -65,11 +65,6 @@ Reference-only worktree `/home/lbw/Documents/Github/roc-oracles-fix-codec` (`b1c
 - Affects `dictInsertAlias`, `dictInsertOverwriteRefcounted`, `dictOps`, `dictRefcountAlias` under plain Debug `--smoke` (`--opt=speed`).
 - Root cause site: `src/lir/arc.zig:3679-3697` calls `takeResidualField` (`src/lir/arc.zig:9049-9055`) when `complete_take_root == null` even if `take_root` is absent from `segment.owned`.
 - Add regression test outside `test/builtin-oracles/` proven to fail pre-fix and pass post-fix, fix cleanly per `design.md`, verify all 4 `dict*` smoke targets + `run-test-zig-module-lir -Dhost-only` + `run-test-eval -Dhost-only` + lints, get independent review, integrate, remove worktree, and update `ORACLES_ISSUES_LOG.md` (linking upstream `#13722`).
-
-### T-arc-setbuild-field-death: ARC misses field-death release of dead unique `list` after `Set.from_list(list)` while sibling `keeper` stays live
-- Affects `elemsSetBuild` (`Set.from_list from a spare capacity: Leaked`, 5 live vs 4, `deallocs: 0`; distinct from `#14025`).
-- Repro site: `test/builtin-oracles/targets/elems/setBuild.roc:157-177` (fuzz repros saved in `/home/lbw/Documents/Github/roc-oracles-sweep/.zig-cache/fuzz-sweep-reports/run_t8/*/explore/failures/`).
-- Diagnose ARC field-death / `Set.from_list` interaction (`src/lir/arc.zig` / `arc_dismantle.zig`), add minimal regression test outside `test/builtin-oracles/` proven to fail pre-fix and pass post-fix, fix cleanly per `design.md`, verify `elemsSetBuild` smoke + `run-test-zig-module-lir -Dhost-only` + `run-test-eval -Dhost-only` + lints, get independent review, integrate, remove worktree, and log in `ORACLES_ISSUES_LOG.md`.
 
 ### T-arc-setreserve-uniqueness: ARC loses uniqueness on `prepared.entries` entering `Set.reserve`, shrinking capacity
 - Affects `setCollisions` (`Set.reserve capacity: TooSmall`; distinct from `#13719`).

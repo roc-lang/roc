@@ -124,6 +124,13 @@
 - **Fix commit(s):** `88dabf3e8e` (`src/check/checked_artifact.zig`: `DeferredCodecCallableCall` in `linkForwardedCodecCalls`, `codec_derivations_linking`, fixpoint `.forwarded` propagation, `renamedVar` in `beginEvidenceNode`, `.through_alias` support; `src/postcheck/monotype/lower.zig`: `ForwardedCodecVector`, `checkedEvidenceRefIndex`, `generatedCodecTargetEvidenceSource`, cross-module `active_codec_contract`; `src/postcheck/boxy/{codec,body,lower}.zig`: `dict_slots`, `correlateCheckedRoots`/`nestedDerivationEnv`, `appendSubjectLeaves`, `nodeParamInfo`, `dictionaryOfRef`; `design.md` `"Structural Serialization Methods"`)
 - **Notes / Decisions:** Confirmed Bug C (`Tree(k)`, mutual, recursive) is separate from Bug D (`Tree(U64)` and concrete mutual codecs pass under `--specialize=no`, whereas generic `Tree(k)` fails due to Task 1 contract calls / `validateDerivedCodecVariable` skipping `nominal_backing_depth > 0`).
 
+### T-arc-setbuild-field-death: `arc_dismantle` kept whole containers across `merge_lender`s, preventing dead sibling field release
+- **Status:** Integrated on `builtin-oracles` (reviewed, needs GH issue)
+- **Discovery source:** Builtin correctness oracle suite (PR #13883), `elemsSetBuild` (`Set.from_list` spare capacity leak, distinct from `#14025`)
+- **Root cause:** `arc_solve.collectMergeLenders` walked every borrowed merged borrow (`join_param` and `borrow_many`) up to its root anchors and marked both the field read and the owning container in `Solution.merge_lender`, and `arc_dismantle.compute` called `analysis.keepWhole(local)` on every `merge_lender`. That disqualified the entire owning record from dismantling when another field flowed into a borrowed `join` loop parameter (e.g. `for k in hidden` after `Set.from_list(list)`), preventing early field-death release of the dead `list` field.
+- **Regression test(s):** `b855e6478f` (`src/lir/arc.zig`: 4 new `"RC field death: ..."` tests for borrowed join params / `borrow_many` / nested struct views + updated `"RC join param borrowing a field of an owned struct releases only the unread field early"`; `test/fx/record_field_release.roc` `for_loop_sibling!` + `src/cli/test/fx_test_specs.zig`; verified pre-fix failure on `ff836d560a` and `elemsSetBuild` crash replay `crash-de74ffd7db9cc16a7914596d9d3c449297268389`, and post-fix pass)
+- **Fix commit(s):** `b855e6478f` (`src/lir/arc_solve.zig`: `Solution.mergeSourcesOf` immediate lenders; `src/lir/arc_dismantle.zig`: thread `mergeSourcesOf` into `borrow_child_edges` / `lent_results` / `collectBorrowForest` visited set, replace `keepWhole` with `no_hold` / disqualifying only borrowed `merge_lender`s so owned containers remain free to dismantle)
+
 ### Smaller `builtin-oracles` compiler/doc commits to verify against `origin/main` before filing
 - `0530adfaa4`: Exempt only maybe-initialized join parameters from read-based release
 - `585c1e3fea`: Treat checked float arithmetic as a compiler invariant in every backend
@@ -144,5 +151,5 @@
 - [x] **T-codec (Task 2 / Bug D)**: Generic `Dict(k, Str)` parsing under `--specialize=no` (`.structural` vs `.constraint` evidence, `88dabf3e8e`)
 - [ ] **T-arc-field-take** (`#13722`): `post-check arc` panic `ARC field take reached an absent aggregate resource` on `dictInsertAlias`, `dictInsertOverwriteRefcounted`, `dictOps`, `dictRefcountAlias` (commented: https://github.com/roc-lang/roc/issues/13722#issuecomment-7860433976—post follow-up comment with fix SHA when landed)
 - [x] **T-http-header-u64**: `Encoding.HttpHeaderEncoding.parse_u64` calls unguarded `u64_from_str`, accepting Roc literal syntax (`2_7`) in RFC 9110 headers (`heHttpHeader`, `562ff540ca`)
-- [ ] **T-arc-setbuild-field-death**: ARC misses field-death release of dead unique `list` after `Set.from_list(list)` while sibling `keeper` stays live (`elemsSetBuild`)
+- [x] **T-arc-setbuild-field-death**: ARC misses field-death release of dead unique `list` after `Set.from_list(list)` while sibling `keeper` stays live (`elemsSetBuild`, `b855e6478f`)
 - [ ] **T-arc-setreserve-uniqueness**: ARC loses uniqueness on `prepared.entries` entering `Set.reserve`, shrinking capacity (`setCollisions`)
