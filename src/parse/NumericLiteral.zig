@@ -1115,6 +1115,9 @@ fn withoutUnderscores(allocator: std.mem.Allocator, text: []const u8) std.mem.Al
 /// and return how many were appended.
 fn intDigitsToBase256(scratch: std.mem.Allocator, out: DigitOut, digits: []const u8, radix: u8) (Allocator.Error || error{InvalidNumeral})!usize {
     if (radix == 10) {
+        if (std.mem.findScalar(u8, digits, digit_separator) == null) {
+            return decimalDigitsToBase256(scratch, out, digits);
+        }
         const cleaned = try withoutUnderscores(scratch, digits);
         defer scratch.free(cleaned);
         return decimalDigitsToBase256(scratch, out, trimLeadingZeros(cleaned));
@@ -1165,6 +1168,11 @@ fn decimalDigitsToBase256(scratch: std.mem.Allocator, out: DigitOut, digits: []c
     if (digits.len == 0) return 0;
     for (digits) |byte| {
         if (byte < '0' or byte > '9') return error.InvalidNumeral;
+    }
+
+    if (digits.len <= decimal_leaf_digit_count) {
+        var limbs: [decimal_leaf_limb_capacity]BigLimb = undefined;
+        return appendLimbsBe(out, limbs[0..decimalLeafLimbs(&limbs, digits)]);
     }
 
     var powers = DecimalSplitPowers{ .allocator = scratch };
@@ -1253,13 +1261,27 @@ fn decimalDigitsValue(result: *BigInt, digits: []const u8, powers: *DecimalSplit
 }
 
 fn decimalLeafValue(result: *BigInt, digits: []const u8) Allocator.Error!void {
-    const max_limbs = digits.len / decimal_chunk_digit_count + 1;
-    try result.ensureCapacity(max_limbs);
-    const limbs = result.limbs;
+    try result.ensureCapacity(decimal_leaf_limb_capacity);
+    const len = decimalLeafLimbs(result.limbs[0..decimal_leaf_limb_capacity], digits);
+    if (len == 0) {
+        try result.set(0);
+    } else {
+        result.setMetadata(true, len);
+    }
+}
+
+/// The most limbs a run of `decimal_leaf_digit_count` digits needs.
+const decimal_leaf_limb_capacity = decimal_leaf_digit_count / decimal_chunk_digit_count + 1;
+
+/// Write the value of at most `decimal_leaf_digit_count` decimal `digits` to
+/// `limbs`, least significant first, one limb-sized chunk of digits at a time,
+/// and return how many limbs it takes.
+fn decimalLeafLimbs(limbs: *[decimal_leaf_limb_capacity]BigLimb, digits: []const u8) usize {
+    std.debug.assert(digits.len <= decimal_leaf_digit_count);
     var len: usize = 0;
 
     var index: usize = 0;
-    var chunk_len: usize = ((digits.len - 1) % decimal_chunk_digit_count) + 1;
+    var chunk_len: usize = ((digits.len -% 1) % decimal_chunk_digit_count) + 1;
     while (index < digits.len) {
         var carry: BigLimb = 0;
         for (digits[index..][0..chunk_len]) |byte| carry = carry * 10 + (byte - '0');
@@ -1277,12 +1299,7 @@ fn decimalLeafValue(result: *BigInt, digits: []const u8) Allocator.Error!void {
         index += chunk_len;
         chunk_len = decimal_chunk_digit_count;
     }
-
-    if (len == 0) {
-        try result.set(0);
-    } else {
-        result.setMetadata(true, len);
-    }
+    return len;
 }
 
 /// Append the bytes of the little-endian `limbs_le` most significant first,
