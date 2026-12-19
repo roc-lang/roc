@@ -12475,6 +12475,7 @@ const Builder = struct {
         var ctx = try BodyContext.init(self.allocator, self, view, owner_template, graph, &body_draft);
         defer ctx.deinit();
         const node = try ctx.instNode(checked_ty);
+        try self.materializePendingCodecViews(&body_draft, graph);
         try graph.freezeRelations();
         return try graph.sealNode(node);
     }
@@ -12939,13 +12940,17 @@ const Builder = struct {
             null;
         const backing_node = if (representation) |kind| switch (kind) {
             .field => try ctx.instNominalDeclarationBackingNode(source, arg_nodes),
-            .fields => try ctx.generatedFieldNamesBackingNode(arg_nodes[0], try ctx.instCodecFieldNameNode(source.view, arg_nodes)),
+            .fields => try ctx.generatedFieldNamesBackingNode(
+                (try graph.codecShapeRecordFields(arg_nodes[0], .open)).?.len,
+                try ctx.instCodecFieldNameNode(source.view, arg_nodes),
+            ),
             .parse_tag_union_spec => try ctx.generatedParseTagUnionSpecBackingNode(
-                (try graph.codecShapeTagRow(arg_nodes[0])).?,
+                (try graph.codecShapeTagRow(arg_nodes[0], .open)).?,
                 arg_nodes,
                 .{ .declaration = source.view },
             ),
         } else try ctx.instNominalDeclarationBackingNode(source, arg_nodes);
+        try self.materializePendingCodecViews(&body_draft, graph);
         try graph.freezeRelations();
         // The arguments are already finished types of this store, so the
         // backing refers to them rather than to sealed copies.
@@ -15031,10 +15036,11 @@ const Builder = struct {
         return scope;
     }
 
-    /// Give each codec type whose shape became a closed record after it was
-    /// instantiated its generated representation, as instantiation gives one
-    /// whose shape already was (design.md "Codec Representations"): the
-    /// representation is built from the shape and joins the type's class.
+    /// Give each codec type whose shape became a decided or freeze-closing
+    /// record (`FieldNames`, `FieldName`) or tag union (`ParseTagUnionSpec`)
+    /// after it was instantiated its generated representation, as instantiation
+    /// gives one whose shape already was (design.md "Codec Representations"):
+    /// the representation is built from the shape and joins the type's class.
     fn materializePendingCodecViews(self: *Builder, body_draft: *BodyDraftStore, graph: *InstGraph) Allocator.Error!void {
         var index: usize = 0;
         while (index < body_draft.pending_codec_views.items.len) : (index += 1) {
@@ -15047,17 +15053,19 @@ const Builder = struct {
             const backing = named.backing.get() orelse Common.invariant("a codec type had no backing");
             // A producer's representation already joined the class.
             if (backing.authority == .generated_private) continue;
-            // A spec shape still unresolved here finalizes to the closed empty
-            // tag union, whose representation has no payload parsers.
+            // A shape still open here only through a row extension or a
+            // defaulting variable closes at freezeRelations (`at_freeze`).
             const spec_tags: ?[]const InstTag = switch (pending.kind) {
                 .field, .fields => null,
-                .parse_tag_union_spec => try graph.codecShapeTagRow(named.args[0]) orelse
-                    if (graph.finalizesAsClosedEmptyTagUnion(named.args[0])) @as([]const InstTag, &.{}) else null,
+                .parse_tag_union_spec => try graph.codecShapeTagRow(named.args[0], .at_freeze),
             };
-            switch (pending.kind) {
-                .field, .fields => if (try graph.codecShapeRecordFields(named.args[0]) == null) continue,
-                .parse_tag_union_spec => if (spec_tags == null) continue,
-            }
+            const field_count: usize = switch (pending.kind) {
+                .field, .fields => (try graph.codecShapeRecordFields(named.args[0], .at_freeze) orelse continue).len,
+                .parse_tag_union_spec => blk: {
+                    if (spec_tags == null) continue;
+                    break :blk 0;
+                },
+            };
             var ctx = try BodyContext.init(self.allocator, self, pending.builtin_view, .{
                 .proc_base = undefined, // type-only context; building a representation reads no owner template
                 .template = undefined, // type-only context; building a representation reads no owner template
@@ -15066,7 +15074,7 @@ const Builder = struct {
             const args = try graph.arena().dupe(NodeId, named.args);
             const generated_backing = switch (pending.kind) {
                 .field => backing.node,
-                .fields => try ctx.generatedFieldNamesBackingNode(args[0], try ctx.instCodecFieldNameNode(pending.builtin_view, args)),
+                .fields => try ctx.generatedFieldNamesBackingNode(field_count, try ctx.instCodecFieldNameNode(pending.builtin_view, args)),
                 .parse_tag_union_spec => try ctx.generatedParseTagUnionSpecBackingNode(spec_tags.?, args, .{ .declaration = pending.builtin_view }),
             };
             const generated = try ctx.cloneGraphNamedWithGeneratedBacking(pending.node, args, generated_backing);
@@ -15962,6 +15970,7 @@ const Builder = struct {
         const live = try ctx.substitutionFromSealed(subst);
         try ctx.seedSubstitution(templateSchemaIn(view, template), live);
         const root = try ctx.instNode(template.checked_fn_root);
+        try self.materializePendingCodecViews(&body_draft, graph);
         try graph.freezeRelations();
         const finished = try self.allocator.alloc(Type.TypeId, subst.len);
         defer self.allocator.free(finished);
@@ -19961,8 +19970,9 @@ comptime {
     std.debug.assert(@sizeOf(StoredCaptureWitness) == 12);
 }
 
-/// A codec type instantiated while its shape was not yet a closed record: its
-/// node, which codec type it is, and the module declaring it.
+/// A codec type instantiated while its shape was not yet a decided record
+/// (`FieldNames`, `FieldName`) or tag union (`ParseTagUnionSpec`): its node,
+/// which codec type it is, and the module declaring it.
 const PendingCodecView = struct {
     node: NodeId,
     kind: CodecRepresentationKind,
@@ -20022,9 +20032,9 @@ const BodyDraftStore = struct {
     prepared_field_defaults: std.ArrayList(DraftPreparedFieldDefault),
     local_proc_contexts: std.ArrayList(LocalProcContext),
     deferred_inspects: std.ArrayList(DraftDeferredInspect),
-    /// Codec types instantiated before their shape was a closed record. Each
-    /// whose shape is one by relation freeze takes its generated
-    /// representation then (design.md "Codec Representations").
+    /// Codec types instantiated before their shape was a decided record or tag
+    /// union. Each whose shape closes to one by relation freeze takes its
+    /// generated representation then (design.md "Codec Representations").
     pending_codec_views: std.ArrayList(PendingCodecView),
     prepared_inspect_methods: std.ArrayList(DraftPreparedInspectMethod),
     structural_eq_method_calls: std.ArrayList(DraftStructuralEqMethodCall),
@@ -29960,13 +29970,11 @@ const BodyContext = struct {
         };
     }
 
-    /// The generated backing of `FieldNames(shape)` over the closed record
-    /// `shape_node`, whose items are `field_handle`, the representation of
-    /// `FieldName(shape)`: one item per field of the shape, then the shortest
-    /// and longest renamed name lengths.
-    fn generatedFieldNamesBackingNode(self: *BodyContext, shape_node: NodeId, field_handle: NodeId) Allocator.Error!NodeId {
-        const field_count = ((try self.graph.codecShapeRecordFields(shape_node)) orelse
-            Common.invariant("a FieldNames representation's shape was not a closed record")).len;
+    /// The generated backing of `FieldNames(shape)` over a closed record with
+    /// `field_count` fields, whose items are `field_handle`, the
+    /// representation of `FieldName(shape)`: one item per field of the shape,
+    /// then the shortest and longest renamed name lengths.
+    fn generatedFieldNamesBackingNode(self: *BodyContext, field_count: usize, field_handle: NodeId) Allocator.Error!NodeId {
         const item_fields = try self.graph.arena().alloc(InstField, field_count);
         for (item_fields, 0..) |*field, index| {
             field.* = .{
@@ -30741,7 +30749,7 @@ const BodyContext = struct {
                                 .parse_tag_union_spec => {
                                     task.backing = .{
                                         .node = try self.generatedParseTagUnionSpecBackingNode(
-                                            (try self.graph.codecShapeTagRow(task.args[0])).?,
+                                            (try self.graph.codecShapeTagRow(task.args[0], .open)).?,
                                             task.args,
                                             .{ .declaration = source.view },
                                         ),
@@ -30762,7 +30770,10 @@ const BodyContext = struct {
                 task.backing = if (task.representation) |kind| .{
                     .node = switch (kind) {
                         .field => input.?.get(.node),
-                        .fields => try self.generatedFieldNamesBackingNode(task.args[0], input.?.get(.node)),
+                        .fields => try self.generatedFieldNamesBackingNode(
+                            (try self.graph.codecShapeRecordFields(task.args[0], .open)).?.len,
+                            input.?.get(.node),
+                        ),
                         .parse_tag_union_spec => unreachable, // the args cursor builds a spec's backing itself
                     },
                     .use = use,
@@ -41994,10 +42005,9 @@ const BodyContext = struct {
     /// (`.map(Encoding.FieldName.name)`), whose wrapper procedure is then
     /// specialized like any other: the body a checked call generates in
     /// place, over the specialization's parameters. The specialization's
-    /// request is the callable request, so the body defers exactly as a
-    /// call's does, and a `ParseTagUnionSpec.parse` body generates its
-    /// payload parsers under the codec contract the specialization inherits
-    /// from the use that requested it.
+    /// request is the callable request, so the body defers as a call's does;
+    /// `ParseTagUnionSpec.parse` reads its payload parsers from the spec
+    /// value, so it lowers the same with or without a codec contract.
     fn lowerCallsiteIntrinsicWrapperAtNode(
         self: *BodyContext,
         intrinsic: checked.IntrinsicId,
@@ -64374,7 +64384,9 @@ const BodyContext = struct {
             field_handle_backing,
         );
 
-        const fields_backing = try self.generatedFieldNamesBackingNode(shape_node, field_handle);
+        const field_count = ((try self.graph.codecShapeRecordFields(shape_node, .open)) orelse
+            Common.invariant("a derived parser's record subject was not a closed record")).len;
+        const fields_backing = try self.generatedFieldNamesBackingNode(field_count, field_handle);
         const fields_node = try self.cloneGraphNamedWithGeneratedBacking(
             target.args[1],
             &.{shape_node},
@@ -64460,7 +64472,7 @@ const BodyContext = struct {
             target.args[1],
             &spec_args,
             try self.generatedParseTagUnionSpecBackingNode(
-                (try self.graph.codecShapeTagRow(target_result.value)) orelse
+                (try self.graph.codecShapeTagRow(target_result.value, .open)) orelse
                     Common.invariant("a derived parser's tag-union subject was not a closed tag union"),
                 &spec_args,
                 .{ .template = target.ret },
@@ -74599,8 +74611,8 @@ fn codecRepresentationKind(nominal: *const checked.CheckedNominalType) ?CodecRep
 /// `ParseTagUnionSpec` (design.md "Codec Representations").
 fn codecRepresentationDecided(graph: *InstGraph, kind: CodecRepresentationKind, shape: NodeId) Allocator.Error!bool {
     return switch (kind) {
-        .field, .fields => try graph.codecShapeRecordFields(shape) != null,
-        .parse_tag_union_spec => try graph.codecShapeTagRow(shape) != null,
+        .field, .fields => try graph.codecShapeRecordFields(shape, .open) != null,
+        .parse_tag_union_spec => try graph.codecShapeTagRow(shape, .open) != null,
     };
 }
 

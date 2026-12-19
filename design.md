@@ -12354,10 +12354,13 @@ Monotype builds the representation wherever it makes such a type:
   (`Builder.lowerNominalBackingType`): a compile-time root's type, a sealed
   request, a stored constant's type;
 - instantiating a checked type into a graph (`stepInstNominal`);
-- relation freeze, for a type whose shape was decided only after it was
-  instantiated (`Builder.materializePendingCodecViews`). A
-  `ParseTagUnionSpec` shape still unresolved there finalizes to the empty tag
-  union, so it is decided too.
+- relation freeze (`Builder.materializePendingCodecViews`, run before every
+  `InstGraph.freezeRelations` across body drafts, context-free roots, nominal
+  backings, and demand-shaped template roots), for a type whose shape was
+  decided after it was instantiated or closes at freeze (`.at_freeze`: open
+  record or tag rows whose extension closes to empty, unresolved
+  `FieldNames`/`FieldName` shapes with an empty-record default, and unresolved
+  `ParseTagUnionSpec` shapes finalizing to the empty tag union).
 
 Every specialization that meets a value of such a type therefore names the
 same Monotype, however the value got there: a function value carried in a

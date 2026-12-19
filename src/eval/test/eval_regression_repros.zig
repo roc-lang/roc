@@ -32,7 +32,11 @@ pub const tests = regression_cases ++
     underEachStrategy(field_names_wrappers_in_constant_never_called) ++
     underEachStrategy(format_carries_parse_tag_union_spec_parse) ++
     underEachStrategy(parse_tag_union_spec_parse_in_constant_read_in_format_method) ++
-    underEachStrategy(parse_tag_union_spec_parse_stored_and_never_called);
+    underEachStrategy(parse_tag_union_spec_parse_stored_and_never_called) ++
+    underEachStrategy(open_row_field_names_function_value) ++
+    underEachStrategy(open_row_parse_tag_union_spec_function_value) ++
+    underEachStrategy(root_returning_parse_tag_union_spec_parse_list) ++
+    underEachStrategy(root_returning_open_row_field_names_list);
 
 /// `case` lowered with specialization, then without (`--specialize=no`).
 /// The wasm evaluator runs a module without the Boxy runtime object that a
@@ -3528,4 +3532,74 @@ const parse_tag_union_spec_parse_stored_and_never_called: TestCase = .{
     \\}
     ,
     .expected = .{ .inspect_str = "2" },
+};
+
+// An open-row codec shape (`{ foo_bar : Str, ..r }` or `[One, ..r]`) whose row
+// extension finalizes to empty at relation freeze must receive its generated
+// representation before `freezeRelations`, agreeing with callees instantiated
+// at the sealed empty row.
+const open_row_field_names_function_value: TestCase = .{
+    .name = "open-row FieldNames function value stored and rebound across closure",
+    .source_kind = .module,
+    .source =
+    \\f : Encoding.FieldName.FieldNames({ foo_bar : Str, ..r }) -> U64
+    \\f = |fields| Encoding.FieldName.FieldNames.shortest_name(fields)
+    \\
+    \\main = match [f].first() {
+    \\    Ok(cb) => {
+    \\        g = |_| cb
+    \\        _ = g({})
+    \\        "ok"
+    \\    }
+    \\    Err(_) => "err"
+    \\}
+    ,
+    .expected = .{ .inspect_str = "\"ok\"" },
+};
+
+const open_row_parse_tag_union_spec_function_value: TestCase = .{
+    .name = "open-row ParseTagUnionSpec function value stored and rebound across closure",
+    .source_kind = .module,
+    .source =
+    \\Format := [Default]
+    \\State := [S]
+    \\
+    \\f : Encoding.ParseTagUnionSpec([One, ..r], Format, State, [Err]), Format, State -> U64
+    \\f = |_, _, _| 0
+    \\
+    \\main = match [f].first() {
+    \\    Ok(cb) => {
+    \\        g = |_| cb
+    \\        _ = g({})
+    \\        "ok"
+    \\    }
+    \\    Err(_) => "err"
+    \\}
+    ,
+    .expected = .{ .inspect_str = "\"ok\"" },
+};
+
+// A root procedure's context-free signature (`lowerContextFreeSpecializationType`)
+// can hold a codec type whose shape closes at freeze (`ParseTagUnionSpec(a, ...)`
+// or `FieldNames({ foo_bar : Str, ..r })`) and must materialize pending codec
+// views before `freezeRelations` to match its body.
+const root_returning_parse_tag_union_spec_parse_list: TestCase = .{
+    .name = "root returning list of ParseTagUnionSpec.parse",
+    .source_kind = .module,
+    .source =
+    \\main = [Encoding.ParseTagUnionSpec.parse]
+    ,
+    .expected = .{ .inspect_str = "[<function>]" },
+};
+
+const root_returning_open_row_field_names_list: TestCase = .{
+    .name = "root returning list of open-row FieldNames function",
+    .source_kind = .module,
+    .source =
+    \\f : Encoding.FieldName.FieldNames({ foo_bar : Str, ..r }) -> U64
+    \\f = |fields| Encoding.FieldName.FieldNames.shortest_name(fields)
+    \\
+    \\main = [f]
+    ,
+    .expected = .{ .inspect_str = "[<function>]" },
 };
