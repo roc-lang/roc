@@ -10,7 +10,7 @@ const harness = @import("lower_to_lir_harness.zig");
 /// The harness puts the app body after a 7-line header.
 const header_lines = 7;
 
-test "issue 13140: boxy workers lowered from source are located at their bodies" {
+test "issue 13140: boxy workers lowered from source are located at their definitions" {
     try harness.expectLirInspectionWithOptions(
         \\square : U64 -> U64
         \\square = |n| n * n
@@ -30,20 +30,20 @@ test "issue 13140: boxy workers lowered from source are located at their bodies"
             for (store.getProcSpecs(), 0..) |_, index| {
                 const id: lir.LIR.LirProcSpecId = @fromBackingInt(@intCast(index));
                 const loc = store.procLoc(id);
-                // The closure's body `y + n`.
-                if (loc.line == 9 + header_lines and loc.column == 21) lambda_located = true;
+                // The closure `|y| y + n`.
+                if (loc.line == 9 + header_lines and loc.column == 17) lambda_located = true;
                 const name = store.procDebugName(id) orelse continue;
                 if (std.mem.eql(u8, name, "square") or std.mem.endsWith(u8, name, ".square")) square = id;
             }
             try std.testing.expect(lambda_located);
 
-            // A template worker is located at its body `n * n`, in the file
-            // its statements' locations name.
+            // A template worker is located at its lambda `|n| n * n`, in the
+            // file its statements' locations name.
             const proc_id = square orelse return error.TestUnexpectedResult;
             const proc_loc = store.procLoc(proc_id);
             try std.testing.expect(proc_loc.hasLocation());
             try std.testing.expectEqual(@as(u32, 2 + header_lines), proc_loc.line);
-            try std.testing.expectEqual(@as(u32, 14), proc_loc.column);
+            try std.testing.expectEqual(@as(u32, 10), proc_loc.column);
 
             var pending: std.ArrayList(lir.LIR.CFStmtId) = .empty;
             defer pending.deinit(std.testing.allocator);
