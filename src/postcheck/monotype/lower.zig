@@ -24739,16 +24739,13 @@ const BodyContext = struct {
     /// field's key and is the one place that selects a field continuation
     /// from a runtime index;
     /// `reenter_join` takes the cursor, `done` and `remaining` and is the one
-    /// place that re-enters the loop with every payload slot; `missing_join`
-    /// takes the renamed name of a missing required field and is the one
-    /// call site of the format's `missing_field`.
+    /// place that re-enters the loop with every payload slot.
     const ParseRecordContinuations = struct {
         error_join: DraftExprId,
         entry_end_join: DraftExprId,
         skip_join: DraftExprId,
         reenter_join: DraftExprId,
         dispatch_join: DraftExprId,
-        missing_join: DraftExprId,
         group_joins: []const DraftExprId,
         field_groups: []const u32,
 
@@ -44967,8 +44964,14 @@ const BodyContext = struct {
         const dispatch_join = try self.reserveGeneratedJoinPoint(ret_ty);
         const dispatch_index_local = try self.addLocal(self.builder.symbols.fresh(), u64_ty);
         const dispatch_state_local = try self.addLocal(self.builder.symbols.fresh(), state_ty);
-        const missing_join = try self.reserveGeneratedJoinPoint(ret_ty);
-        const missing_name_local = try self.addLocal(self.builder.symbols.fresh(), str_ty);
+        // A missing required field jumps with its renamed name to one
+        // continuation, the parser's only call site of the format's
+        // `missing_field`; a record with no required field has none, and its
+        // format need not provide `missing_field`.
+        const has_required_field = for (record_fields) |field| {
+            if (!try self.parserFieldCanBeMissing(shape_ty, field)) break true;
+        } else false;
+        const missing_join: ?DraftExprId = if (has_required_field) try self.reserveGeneratedJoinPoint(ret_ty) else null;
         const field_groups = try self.allocator.alloc(u32, record_fields.len);
         defer self.allocator.free(field_groups);
         var group_types = std.ArrayList(Type.TypeId).empty;
@@ -44994,7 +44997,6 @@ const BodyContext = struct {
             .skip_join = skip_join,
             .reenter_join = reenter_join,
             .dispatch_join = dispatch_join,
-            .missing_join = missing_join,
             .group_joins = group_joins,
             .field_groups = field_groups,
         };
@@ -45095,22 +45097,25 @@ const BodyContext = struct {
         );
         loop_body = dispatch_join;
 
-        const missing_name = try self.localExpr(missing_name_local, str_ty);
-        const missing_body = try self.jumpToGeneratedJoin(
-            error_join,
-            &.{try self.missingRequiredFieldError(encoding_expr, missing_name, ret_info.err_ty)},
-            &.{},
-            &.{},
-            ret_ty,
-        );
-        try self.completeGeneratedJoinPoint(
-            missing_join,
-            &.{.{ .local = missing_name_local, .ty = str_ty }},
-            &.{},
-            missing_body,
-            loop_body,
-        );
-        loop_body = missing_join;
+        if (missing_join) |join| {
+            const missing_name_local = try self.addLocal(self.builder.symbols.fresh(), str_ty);
+            const missing_name = try self.localExpr(missing_name_local, str_ty);
+            const missing_body = try self.jumpToGeneratedJoin(
+                error_join,
+                &.{try self.missingRequiredFieldError(encoding_expr, missing_name, ret_info.err_ty)},
+                &.{},
+                &.{},
+                ret_ty,
+            );
+            try self.completeGeneratedJoinPoint(
+                join,
+                &.{.{ .local = missing_name_local, .ty = str_ty }},
+                &.{},
+                missing_body,
+                loop_body,
+            );
+            loop_body = join;
+        }
 
         var group_index = group_joins.len;
         while (group_index > 0) {
@@ -45850,7 +45855,7 @@ const BodyContext = struct {
         record_slots: ParseRecordSlots,
         rest_expr: DraftExprId,
         renamed_field_locals: []const DraftLocalId,
-        missing_join: DraftExprId,
+        missing_join: ?DraftExprId,
     ) Allocator.Error!DraftExprId {
         return try self.finishGeneratedRecordSlots(
             record_slots,
@@ -47711,7 +47716,7 @@ const BodyContext = struct {
         ret_ty: Type.TypeId,
         rest_expr: DraftExprId,
         renamed_field_locals: []const DraftLocalId,
-        missing_join: DraftExprId,
+        missing_join: ?DraftExprId,
     ) Allocator.Error!DraftExprId {
         const record_fields = try GuardedList.dupe(self.allocator, Type.Field, switch (shapeContent(self.typeStore(), record_ty)) {
             .record => |span| self.typeStore().fieldSpan(span),
@@ -47743,9 +47748,6 @@ const BodyContext = struct {
         while (field_index > 0) {
             field_index -= 1;
             const maybe_default = self.parserFieldDefaultFor(record_ty, record_fields[field_index].name);
-            const field_can_be_missing = (try self.missingTryInfo(record_fields[field_index].ty)) != null or
-                self.optionalFieldSlot(record_fields[field_index].ty) != null or
-                maybe_default != null;
             body = if (maybe_default) |default|
                 try self.finishDefaultedRecordFieldFromPresencePayload(
                     body,
@@ -47756,7 +47758,7 @@ const BodyContext = struct {
                     field_locals[field_index],
                     default,
                 )
-            else if (field_can_be_missing)
+            else if (try self.parserFieldCanBeMissing(record_ty, record_fields[field_index]))
                 try self.finishOptionalRecordFieldFromPresencePayload(
                     body,
                     ret_ty,
@@ -47782,13 +47784,10 @@ const BodyContext = struct {
         while (field_index > 0) {
             field_index -= 1;
             const field = record_fields[field_index];
-            const field_can_be_missing = (try self.missingTryInfo(field.ty)) != null or
-                self.optionalFieldSlot(field.ty) != null or
-                self.parserFieldDefaultFor(record_ty, field.name) != null;
-            if (field_can_be_missing) continue;
+            if (try self.parserFieldCanBeMissing(record_ty, field)) continue;
 
             const missing_body = try self.jumpToGeneratedJoin(
-                missing_join,
+                missing_join orelse Common.invariant("record parser with a required field had no missing-field continuation"),
                 &.{try self.localExpr(renamed_field_locals[field_index], try self.primitiveType(.str))},
                 &.{},
                 &.{},
@@ -53621,6 +53620,15 @@ const BodyContext = struct {
         const previous = self.evidence;
         self.evidence = rootEvidence(self.owner_template, &.{});
         return previous;
+    }
+
+    /// Whether a derived parser accepts input that omits `field` of
+    /// `record_ty`: the field is a missing-able `Try`, an optional `?:` field,
+    /// or carries a `??` default.
+    fn parserFieldCanBeMissing(self: *BodyContext, record_ty: Type.TypeId, field: Type.Field) Allocator.Error!bool {
+        return (try self.missingTryInfo(field.ty)) != null or
+            self.optionalFieldSlot(field.ty) != null or
+            self.parserFieldDefaultFor(record_ty, field.name) != null;
     }
 
     /// The explicit `??` identity carried by a field in `record_ty`.
