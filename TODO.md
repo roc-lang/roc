@@ -26,7 +26,7 @@
 
 ## Current State
 
-- **Already landed & removed from this list:** `T-capture-entry`, `T-segv` (core + hardening), `T-errstop` (both fixes + tests), `T-maptry` (upstream PR #13914 + oracle fix), `T-lebytes`, `T-unique` (`d178147ab6`..`12fd9983b8`, reviewed & integrated), `T-codec-dicthash-size` (`dbba7f65a6`), `T-roc-debug` (draft PR #14028, merged into `builtin-oracles` at `857b34265b`), `T-simdstore` (`1b6412c7e4`, reviewed & integrated), and `T-intrange-boxy` (`1a6944963f`, reviewed & integrated).
+- **Already landed & removed from this list:** `T-capture-entry`, `T-segv` (core + hardening), `T-errstop` (both fixes + tests), `T-maptry` (upstream PR #13914 + oracle fix), `T-lebytes`, `T-unique` (`d178147ab6`..`12fd9983b8`, reviewed & integrated), `T-codec-dicthash-size` (`dbba7f65a6`), `T-roc-debug` (draft PR #14028, merged into `builtin-oracles` at `857b34265b`), `T-simdstore` (`1b6412c7e4`, reviewed & integrated), `T-intrange-boxy` (`1a6944963f`, reviewed & integrated), and `T-dispatch` (`4b100c9169`, reviewed & integrated).
 - **Stale worktrees:** 42 stale worktrees (37 `roc-oracles*` + 5 root-partition snap worktrees) already pruned. Active worktrees:
   - `/home/lbw/Documents/Github/roc-oracles` (`builtin-oracles` @ `857b34265b`+tracking)
   - `/home/lbw/Documents/Github/roc-oracles-fix-polyconst` (`fix/fix-polyconst` @ `b8c4682849`)
@@ -35,7 +35,7 @@
 
 ## Execution Waves
 
-- **Wave 1 (6 parallel tracks from `builtin-oracles`):** `T-polyconst` (priority—unblocks Wave 2), `T-dispatch`, `T-delayed`, `T-rowjoin` (`T-simdstore`, `T-intrange-boxy` landed).
+- **Wave 1 (6 parallel tracks from `builtin-oracles`):** `T-polyconst` (priority—unblocks Wave 2), `T-delayed`, `T-rowjoin` (`T-simdstore`, `T-intrange-boxy`, `T-dispatch` landed).
 - **Wave 2 (after `T-polyconst`):** `T-codec` Task 1 (design-first) + Task 2 (Bug D).
 - **Wave 3 (final gate—after ALL tasks above are removed):** `listHoTry` mutation sweep → full Debug smoke → file clean upstream GitHub issues from `ORACLES_ISSUES_LOG.md` → delete `TODO.md` & `ORACLES_ISSUES_LOG.md` → final `ReleaseFast` smoke + single full `zig build minici`.
 
@@ -58,18 +58,6 @@ Next steps (use fast debug loop):
 4. Run oracle smoke: `heFieldNames`, `heCodecDispatch`, `elemsTryCodec`, `elemsSetCodec`.
 5. Decide whether the remaining `freezeRelations` sites (const roots, template instantiation) also need `materializePendingCodecViews`.
 6. Get independent review, integrate onto `builtin-oracles`, remove worktree `/home/lbw/Documents/Github/roc-oracles-fix-polyconst`, log SHAs in `ORACLES_ISSUES_LOG.md`, and remove this section.
-
-### T-dispatch: Unresolved `parser_for` dispatch passes `roc check` (coded, needs final verification & re-review)
-
-Worktree `/home/lbw/Documents/Github/roc-oracles-fix-dispatch`, branch `fix/fix-dispatch` @ `2855e2b15b` (based on `0a9d94d48e`).
-- Decision (rule (a), already recorded in PR #13883): a lambda parameter never excuses an unresolved body-required `where` contract.
-- Fix in `src/check/Check.zig`: `lambda_param_pinnable` pins value dispatches only; `receiverIsInstantiatedArgument` replaces `instantiationArgumentsCanPin` (including `!use_is_called`).
-
-Next steps (use fast debug loop):
-1. Rebase onto Wave 0 `builtin-oracles` and squash `f6058cac33` + `2855e2b15b` into one root-cause commit.
-2. Run `zig build roc-debug -Dhost-only`, `zig build run-test-zig-module-check -Dhost-only`, `zig build run-snapshot-tool -Dhost-only`, filtered `zig build run-test-cli -Dhost-only`, and `zig build run-test-eval -Dhost-only`.
-3. Verify the reviewer's corpus (`c02, c03, c09–c13, c17, c18, c24–c26, c29, c32, c33, c35, c43, c44`, confirming `c13` is rejected) and confirm new tests fail pre-fix.
-4. Send for re-review, integrate onto `builtin-oracles`, remove worktree `/home/lbw/Documents/Github/roc-oracles-fix-dispatch`, log SHAs in `ORACLES_ISSUES_LOG.md`, and remove this section.
 
 ### T-delayed: `lambda_solve` "delayed image was expanded … after the group finished"
 

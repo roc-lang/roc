@@ -79,6 +79,14 @@
 - **Fix commit(s):** `1a6944963f` (`src/lir/known_tag_jump.zig`, `src/eval/inspected.zig`, `src/eval/test/parallel_runner.zig`, `src/eval/test/eval_iter_alloc_tests.zig`, `design.md` `"Known-tag jump threading"`)
 - **Notes / Decisions:** Under `--opt=speed` (`.lss`), integer range iterators are zero-alloc / zero-dealloc (`IntModel.none!`). Under `--opt=dev` / `--opt=interpreter` (`.boxy`), a uniquely owned integer range iterator walked to completion allocates O(1) closures (`<= 2` for `walk`/`for`, `<= 3` for `Iter.fold` because `Iter.fold` borrows via `Iter.iter`), whereas `intRange.roc`'s `IntModel.none!` (`allocs == 0, deallocs == 0`) is strictly an `.lss` contract because `observe!` constructs and shares `iter` outside and captures it in `|| walk(iter, cap)`. Also observed an unrelated pre-existing `.boxy` issue in `IntModel.pick` (`arc_dismantle` hoisting `ref.field` before `erased_capture_load_borrowed` + `dyn.table_entry` defines the descriptor).
 
+### T-dispatch: Lambda parameters erroneously pinned body-required `where` contracts (`Json.parse`, `Json.to_str`, `Iter.sum`)
+- **Status:** Integrated on `builtin-oracles` (reviewed, needs GH issue)
+- **Discovery source:** Builtin correctness oracle suite / static dispatch callback audit (`Json.parse(text).map_ok(|l| l.drop_last(1))`, reviewer corpus `c02..c44` including `c13`, `c32`, `c33`)
+- **Root cause:** `finishAmbiguityPinnableSets` (`src/check/Check.zig`) added all checked lambda parameters into `pinnable_vars` for every ambiguity candidate. Because body-required `where` contracts (`parser_for`, `encoder_for`, `default`/`plus`) dispatch on the type alone and a lambda's caller can pass values leaving the receiver open (`[]`, `Err`, function values), lambda parameters never pin them. In addition, `instantiationArgumentsCanPin` checked transitive reachability, `recordCalleeUseConsumer` missed callees forwarded through `e_block`/`e_if`/`e_match`, and `judgeAmbiguityCandidate`'s generalized-rank argument-position escape ran before excluding `lambda_param_pinnable`.
+- **Regression test(s):** `4b100c9169` (`src/check/test/lambda_param_pinning_frontier_test.zig`: 28 unit cases including `c13`, `c32`, `c33`, `held_if`, `held_block`, `held_match`, `held_eta`, `apply`, `List.map`, `wrap`/`go2`; `test/echo/missing_method_parser_outside_callback.roc` + 4 runner entries in `src/cli/test/parallel_cli_runner.zig`; `test/snapshots/static_dispatch_unresolved_through_callback.md`; verified pre-fix `missing_method_parser_outside_callback.roc` passed `roc check` erroneously and crashed at runtime with `"dispatch on a value that can never exist"`)
+- **Fix commit(s):** `4b100c9169` (`src/check/Check.zig`: separate `lambda_param_pinnable` for value dispatches only, replace `instantiationArgumentsCanPin` with `receiverIsInstantiatedArgument` excluding `lambda_param_pinnable` and `!use_is_called`, walk value-producing result positions in `recordCalleeUseConsumer`; `design.md`: `"Generalized rank is not evidence..."`)
+- **Notes / Decisions:** Decision (rule (a), already recorded in PR #13883): a lambda parameter never excuses an unresolved body-required `where` contract.
+
 ### Smaller `builtin-oracles` compiler/doc commits to verify against `origin/main` before filing
 - `0530adfaa4`: Exempt only maybe-initialized join parameters from read-based release
 - `585c1e3fea`: Treat checked float arithmetic as a compiler invariant in every backend
@@ -90,7 +98,7 @@
 ## Pending Tasks (append entry here as each Wave 1–2 fix lands)
 
 - [ ] **T-polyconst**: Closed codec types (`FieldNames`, `FieldName`, `ParseTagUnionSpec`) runtime representation
-- [ ] **T-dispatch**: Lambda parameter pinning body-required `where` contract
+- [x] **T-dispatch**: Lambda parameter pinning body-required `where` contract (`4b100c9169`)
 - [x] **T-simdstore**: ARC certifier `LocalSummary` missing `variant_discriminants` at join bodies (`1b6412c7e4`)
 - [ ] **T-delayed**: `lambda_solve`: delayed image expanded after generalized group finished
 - [ ] **T-rowjoin**: `solved_lir_lower`: row join value and destination representation mismatch
