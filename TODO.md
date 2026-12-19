@@ -26,7 +26,7 @@
 
 ## Current State
 
-- **Already landed & removed from this list:** `T-capture-entry`, `T-segv` (core + hardening), `T-errstop` (both fixes + tests), `T-maptry` (upstream PR #13914 + oracle fix), `T-lebytes`, `T-unique` (`d178147ab6`..`12fd9983b8`, reviewed & integrated), `T-codec-dicthash-size` (`dbba7f65a6`), `T-roc-debug` (draft PR #14028, merged into `builtin-oracles` at `857b34265b`), and `T-simdstore` (`1b6412c7e4`, reviewed & integrated).
+- **Already landed & removed from this list:** `T-capture-entry`, `T-segv` (core + hardening), `T-errstop` (both fixes + tests), `T-maptry` (upstream PR #13914 + oracle fix), `T-lebytes`, `T-unique` (`d178147ab6`..`12fd9983b8`, reviewed & integrated), `T-codec-dicthash-size` (`dbba7f65a6`), `T-roc-debug` (draft PR #14028, merged into `builtin-oracles` at `857b34265b`), `T-simdstore` (`1b6412c7e4`, reviewed & integrated), and `T-intrange-boxy` (`1a6944963f`, reviewed & integrated).
 - **Stale worktrees:** 42 stale worktrees (37 `roc-oracles*` + 5 root-partition snap worktrees) already pruned. Active worktrees:
   - `/home/lbw/Documents/Github/roc-oracles` (`builtin-oracles` @ `857b34265b`+tracking)
   - `/home/lbw/Documents/Github/roc-oracles-fix-polyconst` (`fix/fix-polyconst` @ `b8c4682849`)
@@ -35,7 +35,7 @@
 
 ## Execution Waves
 
-- **Wave 1 (6 parallel tracks from `builtin-oracles`):** `T-polyconst` (priority—unblocks Wave 2), `T-dispatch`, `T-delayed`, `T-rowjoin`, `T-intrange-boxy` (`T-simdstore` landed).
+- **Wave 1 (6 parallel tracks from `builtin-oracles`):** `T-polyconst` (priority—unblocks Wave 2), `T-dispatch`, `T-delayed`, `T-rowjoin` (`T-simdstore`, `T-intrange-boxy` landed).
 - **Wave 2 (after `T-polyconst`):** `T-codec` Task 1 (design-first) + Task 2 (Bug D).
 - **Wave 3 (final gate—after ALL tasks above are removed):** `listHoTry` mutation sweep → full Debug smoke → file clean upstream GitHub issues from `ORACLES_ISSUES_LOG.md` → delete `TODO.md` & `ORACLES_ISSUES_LOG.md` → final `ReleaseFast` smoke + single full `zig build minici`.
 
@@ -98,16 +98,6 @@ Next steps:
 3. Fix the stage that failed to record or relate the edge (do not weaken the assert).
 4. Verify `elemsIterPipeline` smoke + `run-test-zig-module-postcheck -Dhost-only` + `run-test-eval -Dhost-only`.
 5. Get independent review, integrate, remove temporary worktree, log SHAs in `ORACLES_ISSUES_LOG.md`, and remove this section.
-
-### T-intrange-boxy: `.boxy` `Iter` steps allocate per item
-
-Create fresh worktree from Wave 0 `builtin-oracles`. Under `--opt=dev` / `--opt=interpreter`, `intRange` reports per-item allocations even for a uniquely owned `(0.U8).to(n)` walked inside the measured region (`design.md` promises constant step closures for a uniquely owned chain; leading suspect is `Iter.next = |iterator| (iterator.step)()` borrowing `iterator` so `reuse_closure` never fires).
-
-Next steps:
-1. Run allocation slope probe (`n=3` vs `n=10`) for manual `Iter.next` loop and `Iter.fold` over `to`, `until`, `range_exclusive_to(n).iter()`.
-2. Inspect `ROC_LIR_DUMP` on the step lambda and `Iter.next` (`reuse_closure` + reuse variant targeting).
-3. Fix any compiler/builtin defect, add `allocations_at_most` cases to `src/eval/test/eval_iter_alloc_tests.zig`, and settle the `.boxy` allocation contract for `intRange` (record in PR Decisions).
-4. Get independent review, integrate, remove temporary worktree, log SHAs in `ORACLES_ISSUES_LOG.md`, and remove this section.
 
 ---
 

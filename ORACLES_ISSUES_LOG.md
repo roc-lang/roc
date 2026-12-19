@@ -71,6 +71,14 @@
 - **Regression test(s):** `1b6412c7e4` (`src/lir/arc_certify.zig`: `"certify reused discriminant across join prunes infeasible variant arm"`, `"certify reused discriminant drops association when overwritten on another jump"`, `"certify reused discriminant tracks container across alias partition refinement"`, `"certify reused discriminant across nested join frame exit"`, verified fails pre-fix at `9083ce92f1`, passes post-fix)
 - **Fix commit(s):** `1b6412c7e4` (carry `variant_discriminants` in `Summary`/`JoinGroup`, `summaryDigest`, intersection meet across same/refined partitions, `stateFromSummary` restoration, and `buildArrivalFrame`/`mergeFrameRecord` frame preservation gated by region scalar writes + `design.md` `"Debug Borrow Certifier"` update)
 
+### T-intrange-boxy: `KnownTagJump` fails to thread flag loops through short-circuit header joins (`.boxy` `Iter` O(N) allocations)
+- **Status:** Integrated on `builtin-oracles` (reviewed, needs GH issue)
+- **Discovery source:** Builtin correctness oracle suite (PR #13883), `intRange` (`--opt=dev` / `--opt=interpreter`)
+- **Root cause:** In `walk`'s `while $going and $n < limit { match Iter.next($rest) { ... Done => { $going = Bool.False } } }`, the short-circuit `and` introduces an intermediate join `j2 params=[cond]` whose remainder writes `cond` directly via payload-free `assign_tag` and jumps back to `j2`. `KnownTagJump.candidateAt` (`src/lir/known_tag_jump.zig`) stopped at the outer switch arm when `exitObserves` rejected `j2`, did not handle payload-free `assign_tag` or directly written join parameters (only `set_local`), and cleared outer `env` bindings across forwarding joins. Failing to thread `Done` to the loop exit kept `$rest` live on the `Done` back-edge, causing ARC to `incref $rest` before `Iter.next($rest)` so `step` closure refcount became 2 and `reuse_closure` could not repack in place.
+- **Regression test(s):** `1a6944963f` (`src/lir/known_tag_jump.zig`: `"known tag jump threads a flag loop through a short-circuit header join"`, `"known tag jump rejects an unmatched set_local alongside a directly written parameter"`, `"known tag jump lets a later direct assign_tag overwrite an earlier set_local"`; `src/eval/test/eval_iter_alloc_tests.zig`: 6 `.boxy` `allocations_at_most` cases for `U8.to`, `U8.until`, and `U8.range_exclusive_to.iter()` across flag-loop `walk` and `Iter.fold`; verified fails pre-fix, passes post-fix on interpreter, dev, and wasm)
+- **Fix commit(s):** `1a6944963f` (`src/lir/known_tag_jump.zig`, `src/eval/inspected.zig`, `src/eval/test/parallel_runner.zig`, `src/eval/test/eval_iter_alloc_tests.zig`, `design.md` `"Known-tag jump threading"`)
+- **Notes / Decisions:** Under `--opt=speed` (`.lss`), integer range iterators are zero-alloc / zero-dealloc (`IntModel.none!`). Under `--opt=dev` / `--opt=interpreter` (`.boxy`), a uniquely owned integer range iterator walked to completion allocates O(1) closures (`<= 2` for `walk`/`for`, `<= 3` for `Iter.fold` because `Iter.fold` borrows via `Iter.iter`), whereas `intRange.roc`'s `IntModel.none!` (`allocs == 0, deallocs == 0`) is strictly an `.lss` contract because `observe!` constructs and shares `iter` outside and captures it in `|| walk(iter, cap)`. Also observed an unrelated pre-existing `.boxy` issue in `IntModel.pick` (`arc_dismantle` hoisting `ref.field` before `erased_capture_load_borrowed` + `dyn.table_entry` defines the descriptor).
+
 ### Smaller `builtin-oracles` compiler/doc commits to verify against `origin/main` before filing
 - `0530adfaa4`: Exempt only maybe-initialized join parameters from read-based release
 - `585c1e3fea`: Treat checked float arithmetic as a compiler invariant in every backend
@@ -86,6 +94,6 @@
 - [x] **T-simdstore**: ARC certifier `LocalSummary` missing `variant_discriminants` at join bodies (`1b6412c7e4`)
 - [ ] **T-delayed**: `lambda_solve`: delayed image expanded after generalized group finished
 - [ ] **T-rowjoin**: `solved_lir_lower`: row join value and destination representation mismatch
-- [ ] **T-intrange-boxy**: `.boxy` `Iter` steps allocating per item (`U8.to` / `Iter.next` reuse)
+- [x] **T-intrange-boxy**: `.boxy` `Iter` steps allocating per item (`U8.to` / `KnownTagJump` threading, `1a6944963f`)
 - [ ] **T-codec (Task 1)**: Monotype codec contracts addressed by checked cursor instead of sealed type
 - [ ] **T-codec (Task 2 / Bug D)**: Generic `Dict(k, Str)` parsing under `--specialize=no` (`.structural` vs `.constraint` evidence)
