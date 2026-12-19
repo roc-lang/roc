@@ -1,0 +1,46 @@
+# A record field read again after an earlier read of the same field reads the
+# value that earlier read bound. When the earlier read moves the field out of
+# a dying record, every later read must still see the field's original value,
+# whether the earlier read's binding was mutated, handed back by a failed
+# checked update, or never used. The lists come from the argument list so no
+# stage can fold them away.
+Pair : { items : List(U64), extra : List(U64) }
+
+make : U64 -> Pair
+make = |n| { items: [1, 2, 3 + n], extra: [n] }
+
+# The first read is consumed by an update that keeps nothing for the caller,
+# so the second read must not observe the update.
+set_then_reread : Pair -> { updated : List(U64), original : List(U64) }
+set_then_reread = |pair| {
+    p = pair.items
+    updated = match List.set(p, 0, 99) {
+        Ok(list) => list
+        Err(_) => []
+    }
+    { updated, original: pair.items }
+}
+
+# The shape from the issue: the in-bounds path updates the first read, and
+# the failed update and the out-of-bounds path read the field again.
+set_or_reread : Pair, U64 -> List(U64)
+set_or_reread = |pair, i| {
+    p = pair.items
+    if i < List.len(p) {
+        match List.set(p, i, 7) {
+            Ok(updated) => updated
+            Err(_) => pair.items
+        }
+    } else {
+        pair.items
+    }
+}
+
+main! = |args| {
+    n = List.len(args)
+    both = set_then_reread(make(n))
+    in_bounds = set_or_reread(make(n), 1)
+    out_of_bounds = set_or_reread(make(n), 10)
+    echo!("${Str.inspect(both.updated)} ${Str.inspect(both.original)} ${Str.inspect(in_bounds)} ${Str.inspect(out_of_bounds)}\n")
+    Ok({})
+}

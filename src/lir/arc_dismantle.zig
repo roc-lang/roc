@@ -4180,6 +4180,8 @@ pub fn compute(
     // the reads that turned out not to hold the take their rereads assumed.
     var reread_rep = std.ArrayList(OptionalU32).empty;
     defer reread_rep.deinit(gpa);
+    var is_reread_rep = std.ArrayList(bool).empty;
+    defer is_reread_rep.deinit(gpa);
     var declined_reps = std.AutoHashMapUnmanaged(u32, void).empty;
     defer declined_reps.deinit(gpa);
     // Committed rereads, keyed by the reread's statement, materialized as
@@ -4762,6 +4764,11 @@ pub fn compute(
                             if (representative) |index| reread_rep.items[read_index] = .some(@intCast(index));
                         }
                     }
+                    is_reread_rep.clearRetainingCapacity();
+                    try is_reread_rep.appendNTimes(gpa, false, candidate.reads.items.len);
+                    for (reread_rep.items) |reread| {
+                        if (reread.get()) |index| is_reread_rep.items[index] = true;
+                    }
                     // A view whose value reaches a consuming operand is solved as the
                     // take of its whole range, and while it is, it holds its slots:
                     // reads through it are its own, solved once it is committed. A
@@ -4808,6 +4815,10 @@ pub fn compute(
                         // continuation. This is a total syntactic/metadata boundary:
                         // unsupported continuations simply keep the ordinary schedule.
                         if (!consuming or operand_read_counts[@backingInt(read.target)] != 1) continue;
+                        // A representative's rereads read its binding, so a
+                        // checked call must hand a unit it restores back to
+                        // that binding, not to this container's field.
+                        if (is_reread_rep.items[read_index]) continue;
                         const call_stmt_index = direct_call_stmt_by_arg[@backingInt(read.target)].get() orelse continue;
                         const position = direct_call_position_by_arg.get(@backingInt(read.target));
                         const call_stmt_id: LIR.CFStmtId = @fromBackingInt(call_stmt_index);
