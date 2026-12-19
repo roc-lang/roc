@@ -314,14 +314,6 @@ comptime {
     @export(&shimEntrypointFromImage, .{ .name = shim_symbols.roc_entrypoint_from_image });
 }
 
-/// Keep the shim's own stack probe, which code generation calls after source
-/// reachability is settled, bound inside the shim (see
-/// `addShimPrivateRuntime` in build.zig). The interpreter ships only for
-/// 64-bit targets, which need no other private libcall.
-inline fn retainPrivateRuntime() void {
-    stack_probe.retain();
-}
-
 fn shimGetOps() callconv(.c) *anyopaque {
     return shim_host_abi.getOpsOpaque();
 }
@@ -332,7 +324,9 @@ fn shimEntrypoint(
     ret_ptr: ?*anyopaque,
     arg_ptr: ?*anyopaque,
 ) callconv(.c) void {
-    retainPrivateRuntime();
+    // Keeps the shim's own stack probe, which code generation calls after
+    // source reachability is settled, bound inside the shim.
+    stack_probe.retain();
     evaluateEntrypoint(entry_idx, ops, ret_ptr, arg_ptr);
 }
 
@@ -344,7 +338,9 @@ fn shimEntrypointFromImage(
     image_base: ?*anyopaque,
     image_len: usize,
 ) callconv(.c) void {
-    retainPrivateRuntime();
+    // Keeps the shim's own stack probe, which code generation calls after
+    // source reachability is settled, bound inside the shim.
+    stack_probe.retain();
     const base = image_base orelse {
         ops.crash("LIR shim received no embedded LIR image");
     };
