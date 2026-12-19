@@ -1,7 +1,7 @@
 //! Regression tests for issue #10865.
 
 const std = @import("std");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const collections = @import("collections");
 const eval = @import("eval");
 const reporting = @import("reporting");
@@ -76,7 +76,7 @@ fn expectTypeHeaderResult(source: []const u8, expected_title: ?[]const u8) Issue
         1,
         roc_target.RocTarget.detectNative(),
         &builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, io),
         .lss,

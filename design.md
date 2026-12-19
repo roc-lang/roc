@@ -21230,9 +21230,9 @@ a Debug tool on the build machine builds the entry an optimized compiler
 for any target would. So a cross-compiled compiler embeds its unit like any
 other, and the tool's compilation is a Debug one. A cache key does fold in
 the running compiler's own build
-(`build_options.compiler_compatibility_hash`), which is why the table
+(`compiler_identity.compiler_compatibility_hash`), which is why the table
 records key inputs and not keys. The table records the tool's source
-identity (`build_options.compiler_artifact_hash`), and the compiler asserts
+identity (`compiler_identity.compiler_artifact_hash`), and the compiler asserts
 it equals its own. Any change to the compiler's sources, the Builtin, or the
 cache formats reruns the tool through the build graph, and an unchanged
 build reuses its table. The compiler's compilation waits for the table, so
