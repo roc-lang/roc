@@ -360,6 +360,36 @@ All communication uses JSON messages. Each message must have a `type` field.
 }
 ```
 
+#### 13. GET_COMPLETIONS
+**State**: LOADED
+**Purpose**: Get local definitions and parameters visible at the cursor, using
+the LSP's scope map and completion builder without evaluating the program
+
+The request's `offset` is a zero-based UTF-8 byte offset into the loaded source,
+including end of file. Browser editors using UTF-16 offsets must encode the
+source prefix first:
+
+```javascript
+const offset = new TextEncoder().encode(source.slice(0, cursorOffset)).length;
+await sendMessage({ type: "GET_COMPLETIONS", offset });
+```
+
+The successful response contains `status: "SUCCESS"` and a `completions` object
+with the LSP completion-list fields `isIncomplete` and `items`. Items have
+`label`, `kind`, `detail`, `documentation`, `sortText` and `insertText` fields.
+Unavailable optional fields are `null`. The editor filters labels against the
+word being typed and supplies its replacement range.
+
+Queries use the current loaded source, including recovered code with errors,
+not an earlier successful check. `RESET` discards that module. A query before
+loading source or during a REPL session returns `INVALID_STATE`. Missing,
+negative, out-of-range or split-code-point offsets return `INVALID_MESSAGE`.
+Source rejected before type checking returns `ERROR`.
+
+This query covers scoped local completions, not module members, receiver
+methods or imported packages. Responses contain at most 512 items and set
+`isIncomplete` when truncated.
+
 ## Response Status Codes
 
 - `SUCCESS`: Operation completed successfully
