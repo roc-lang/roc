@@ -12544,17 +12544,21 @@ consumes it, and a list in it is copied each iteration. The rewrite is exact:
   structs, and writes of the target join's parameters ending in its jump, and
   every statement in the run has exactly one structural predecessor;
 - each join it passes through has ordinary parameters only, and its body
-  consists of local aliases, discriminant reads, field reads, literals,
-  descriptor-free struct builds,
+  consists of local aliases, discriminant reads, field reads, payload-free
+  tags, literals, descriptor-free struct builds,
   `bool_not` of a known two-variant tag (which selects the other variant; `!`
   is `Bool.not`, which is the `bool_not` low-level, so `while !$done` tests
-  this), join declarations, and writes of the next join's parameters before
-  its jump, until one body reaches a switch whose condition is a known discriminant of
-  a tag built on the edge (directly or through a tag bound once), and whose
-  selected arm is a bare jump to a parameterless join or code that runs in
-  place (which the rewrite moves into the body of a fresh parameterless join
-  declared around that switch, so the switch and the edge both jump to it;
-  `while !$done` exits through such an arm). A literal with the
+  this), join declarations, and writes of the next join's parameters (either
+  via `set_local` or directly into the parameter local) before its jump, until
+  one body reaches a switch whose condition is a known discriminant of a tag
+  built on the edge (directly or through a tag bound once), and whose selected
+  arm is either a valid exit—a bare jump to a parameterless join or code that
+  runs in place (which the rewrite moves into the body of a fresh parameterless
+  join declared around that switch, so the switch and the edge both jump to it;
+  `while !$done` exits through such an arm)—or, when that shallower exit still
+  observes changed/skipped values, a linear segment continuing through another
+  forwarding join (as in a short-circuit `while $going and ...` condition) to a
+  deeper valid exit. A literal with the
   `bool` layout is such a tag, with its value as the discriminant: lowering
   writes a payload-free two-variant union as that byte, which is how a
   compile-time-known `Bool.True` reaches the edge;

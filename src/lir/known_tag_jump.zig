@@ -94,8 +94,9 @@ fn runProcWithStats(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Alloca
     // tag whose other definition the rewrite deleted; that only rejects an
     // edge. A rewrite can also make an edge the round already rejected
     // threadable, so rounds repeat, each analyzing afresh, until one rewrites
-    // nothing. Each rewrite deletes at least one join-parameter write, so the
-    // rounds end.
+    // nothing. Each rewrite replaces a jump to a parameterized join with a
+    // jump to a parameterless join, so the number of jumps targeting
+    // parameterized joins strictly decreases and the rounds end.
     var arena = collections.SingleThreadArena.init(allocator);
     defer arena.deinit();
     // What one jump's check allocates, given back before the next jump.
@@ -208,12 +209,18 @@ const Analysis = struct {
         // The values the edge passes to its target join's parameters.
         var env = Env.init(self.scratch);
         var pending = Env.init(self.scratch);
+        var written = Env.init(self.scratch);
         for (chain[0 .. chain.len - 1]) |stmt_id| {
             const stmt = self.store.getCFStmt(stmt_id);
             if (stmt == .set_local) {
                 try pending.put(stmt.set_local.target, self.resolve(&env, stmt.set_local.value));
+                _ = written.remove(stmt.set_local.target);
             } else {
-                try env.put(edgeTarget(stmt).?, try self.edgeValue(&env, stmt));
+                const target_local = edgeTarget(stmt).?;
+                const value = try self.edgeValue(&env, stmt);
+                try env.put(target_local, value);
+                try written.put(target_local, value);
+                _ = pending.remove(target_local);
             }
         }
 
@@ -230,16 +237,18 @@ const Analysis = struct {
             const join = self.store.getCFStmtImmediate(join_stmt).join;
             if (!plainJoin(self.store, join)) return null;
             const params = self.store.getLocalSpan(join.params);
-            if (params.len == 0 or pending.count() != params.len) return null;
-            env.clearRetainingCapacity();
             for (0..params.len) |index| {
                 const param = GuardedList.at(params, index);
-                const value = pending.get(param) orelse return null;
+                const value = if (pending.fetchRemove(param)) |removed|
+                    removed.value
+                else
+                    written.get(param) orelse return null;
                 try env.put(param, value);
                 const unchanged = value == .local and value.local == param;
                 if (!unchanged) try changed.put(param, {});
             }
-            pending.clearRetainingCapacity();
+            if (pending.count() != 0) return null;
+            written.clearRetainingCapacity();
 
             var cursor = join.body;
             const step: union(enum) { forward: LIR.JoinPointId, exit: Exit } = while (true) {
@@ -259,32 +268,51 @@ const Analysis = struct {
                         .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return null,
                     };
                     try env.put(assign.target, value);
+                    try written.put(assign.target, value);
+                    _ = pending.remove(assign.target);
+                    try skipped.put(assign.target, {});
+                    cursor = assign.next;
+                } else if (stmt.* == .assign_tag and stmt.assign_tag.payload == null) {
+                    const assign = stmt.assign_tag;
+                    const value: Value = .{ .tag = assign.discriminant };
+                    try env.put(assign.target, value);
+                    try written.put(assign.target, value);
+                    _ = pending.remove(assign.target);
                     try skipped.put(assign.target, {});
                     cursor = assign.next;
                 } else if (stmt.* == .assign_literal) {
-                    try env.put(stmt.assign_literal.target, if (boolLiteralDiscriminant(self.store, stmt.assign_literal.value)) |discriminant|
+                    const value: Value = if (boolLiteralDiscriminant(self.store, stmt.assign_literal.value)) |discriminant|
                         .{ .tag = discriminant }
                     else
-                        .opaque_value);
+                        .opaque_value;
+                    try env.put(stmt.assign_literal.target, value);
+                    try written.put(stmt.assign_literal.target, value);
+                    _ = pending.remove(stmt.assign_literal.target);
                     try skipped.put(stmt.assign_literal.target, {});
                     cursor = stmt.assign_literal.next;
                 } else if (stmt.* == .assign_low_level and stmt.assign_low_level.op == .bool_not) {
                     const assign = stmt.assign_low_level;
                     const args = self.store.getLocalSpan(assign.args);
                     if (args.len != 1) return null;
-                    try env.put(assign.target, switch (self.resolve(&env, GuardedList.at(args, 0))) {
+                    const value: Value = switch (self.resolve(&env, GuardedList.at(args, 0))) {
                         .tag => |discriminant| switch (discriminant) {
                             0 => .{ .tag = 1 },
                             1 => .{ .tag = 0 },
                             else => return null,
                         },
                         .discriminant, .fields, .local, .opaque_value => .opaque_value,
-                    });
+                    };
+                    try env.put(assign.target, value);
+                    try written.put(assign.target, value);
+                    _ = pending.remove(assign.target);
                     try skipped.put(assign.target, {});
                     cursor = assign.next;
                 } else if (stmt.* == .assign_struct) {
                     const assign = stmt.assign_struct;
-                    try env.put(assign.target, .{ .fields = try self.resolveSpan(&env, assign.fields) });
+                    const value: Value = .{ .fields = try self.resolveSpan(&env, assign.fields) };
+                    try env.put(assign.target, value);
+                    try written.put(assign.target, value);
+                    _ = pending.remove(assign.target);
                     try skipped.put(assign.target, {});
                     cursor = assign.next;
                 } else if (stmt.* == .join) {
@@ -293,6 +321,7 @@ const Analysis = struct {
                     const set = stmt.set_local;
                     if (set.mode != .initialize_join_param) return null;
                     try pending.put(set.target, self.resolve(&env, set.value));
+                    _ = written.remove(set.target);
                     cursor = set.next;
                 } else if (stmt.* == .jump) {
                     break .{ .forward = stmt.jump.target };
@@ -304,9 +333,19 @@ const Analysis = struct {
                     };
                     const arm = self.selectedArm(stmt.switch_stmt, discriminant);
                     const arm_stmt = self.store.getCFStmtImmediate(arm);
-                    if (arm_stmt.* == .jump) break .{ .exit = .{ .join = arm_stmt.jump.target } };
-                    if (self.shared.contains(arm)) return null;
-                    break .{ .exit = .{ .arm = .{ .switch_stmt = cursor, .arm = arm } } };
+                    const here_exit: ?Exit = if (arm_stmt.* == .jump)
+                        .{ .join = arm_stmt.jump.target }
+                    else if (!self.shared.contains(arm))
+                        .{ .arm = .{ .switch_stmt = cursor, .arm = arm } }
+                    else
+                        null;
+                    if (here_exit) |candidate_exit| {
+                        if (try self.isValidExit(first_target, chain[0], candidate_exit, &changed, &skipped)) {
+                            break .{ .exit = candidate_exit };
+                        }
+                    }
+                    written.clearRetainingCapacity();
+                    cursor = arm;
                 } else {
                     return null;
                 }
@@ -317,21 +356,32 @@ const Analysis = struct {
             }
         };
 
+        return .{ .chain = chain, .exit = exit };
+    }
+
+    fn isValidExit(
+        self: *Analysis,
+        first_target: LIR.JoinPointId,
+        edge_start: CFStmtId,
+        exit: Exit,
+        changed: *const collections.DenseMap(LocalId, void),
+        skipped: *const collections.DenseMap(LocalId, void),
+    ) ResourceError!bool {
         switch (exit) {
             .join => |exit_id| {
-                if (exit_id == first_target) return null;
-                const exit_stmt = self.joins.get(exit_id) orelse return null;
+                if (exit_id == first_target) return false;
+                const exit_stmt = self.joins.get(exit_id) orelse return false;
                 const exit_join = self.store.getCFStmtImmediate(exit_stmt).join;
-                if (!plainJoin(self.store, exit_join) or exit_join.params.len != 0) return null;
-                if (try self.reachableOutside(chain[0], exit_stmt)) return null;
-                if (try self.exitObserves(exit_join.body, &changed, &skipped)) return null;
+                if (!plainJoin(self.store, exit_join) or exit_join.params.len != 0) return false;
+                if (try self.reachableOutside(edge_start, exit_stmt)) return false;
+                if (try self.exitObserves(exit_join.body, changed, skipped)) return false;
             },
             .arm => |arm| {
-                if (try self.reachableOutside(chain[0], arm.switch_stmt)) return null;
-                if (try self.exitObserves(arm.arm, &changed, &skipped)) return null;
+                if (try self.reachableOutside(edge_start, arm.switch_stmt)) return false;
+                if (try self.exitObserves(arm.arm, changed, skipped)) return false;
             },
         }
-        return .{ .chain = chain, .exit = exit };
+        return true;
     }
 
     /// The maximal linear run of edge statements ending at `jump_id`. Every
@@ -1203,4 +1253,319 @@ test "known tag jump scratch stays proportional to the procedure while it reject
     // up to the arenas' doubling growth; keeping every rejected edge's
     // scratch until the round ends needs about sixty-four times as much.
     try testing.expect(large <= 16 * small);
+}
+
+test "known tag jump threads a flag loop through a short-circuit header join" {
+    // Models `while $going and $steps < 10 { match ... { Done => $going = False, ... } }`
+    // where short-circuit `and` introduces `cond_join` in the header whose
+    // `default` arm directly assigns `cond = tag v0 d0; jump cond_join`.
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var joins = body_clone.JoinParamIndex.init(testing.allocator);
+    defer joins.deinit();
+
+    const addLocal = struct {
+        fn add(s: *LirStore, layout_idx: @import("layout").Idx) Allocator.Error!LocalId {
+            return try s.addLocal(.{ .layout_idx = layout_idx });
+        }
+    }.add;
+
+    const after = joins.freshJoinPoint();
+    const header = joins.freshJoinPoint();
+    const cond_join = joins.freshJoinPoint();
+    const merge = joins.freshJoinPoint();
+
+    const going = try addLocal(&store, .bool);
+    const state = try addLocal(&store, .u64);
+    const steps = try addLocal(&store, .u64);
+    const cond = try addLocal(&store, .bool);
+
+    const after_going = try addLocal(&store, .bool);
+    const after_state = try addLocal(&store, .u64);
+    const after_steps = try addLocal(&store, .u64);
+
+    const merge_going = try addLocal(&store, .bool);
+    const merge_state = try addLocal(&store, .u64);
+    const merge_steps = try addLocal(&store, .u64);
+
+    // Loop exit (`after` body reads only `after_steps`).
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = after_steps } }, .test_fixture);
+
+    // Merge body forwards back to `header`.
+    var forward = try store.addCFStmt(.{ .jump = .{ .target = header } }, .test_fixture);
+    for ([_]LocalId{ steps, state, going }, [_]LocalId{ merge_steps, merge_state, merge_going }) |h_param, m_param| {
+        const copy = try addLocal(&store, store.getLocal(m_param).layout_idx);
+        forward = try store.addCFStmt(.{ .set_local = .{ .target = h_param, .value = copy, .mode = .initialize_join_param, .next = forward } }, .test_fixture);
+        forward = try store.addCFStmt(.{ .assign_ref = .{ .target = copy, .op = .local(m_param), .next = forward } }, .test_fixture);
+    }
+
+    // `Done` arm: `$going = False` (`tag v0 d0`), `$state` and `$steps` unchanged.
+    const false_tag = try addLocal(&store, .bool);
+    const same_state = try addLocal(&store, .u64);
+    const same_steps = try addLocal(&store, .u64);
+    var done_arm = try store.addCFStmt(.{ .jump = .{ .target = merge } }, .test_fixture);
+    done_arm = try store.addCFStmt(.{ .set_local = .{ .target = merge_steps, .value = same_steps, .mode = .initialize_join_param, .next = done_arm } }, .test_fixture);
+    done_arm = try store.addCFStmt(.{ .set_local = .{ .target = merge_state, .value = same_state, .mode = .initialize_join_param, .next = done_arm } }, .test_fixture);
+    done_arm = try store.addCFStmt(.{ .set_local = .{ .target = merge_going, .value = false_tag, .mode = .initialize_join_param, .next = done_arm } }, .test_fixture);
+    done_arm = try store.addCFStmt(.{ .assign_ref = .{ .target = same_steps, .op = .local(steps), .next = done_arm } }, .test_fixture);
+    done_arm = try store.addCFStmt(.{ .assign_ref = .{ .target = same_state, .op = .local(state), .next = done_arm } }, .test_fixture);
+    done_arm = try store.addCFStmt(.{ .assign_tag = .{ .target = false_tag, .variant_index = 0, .discriminant = 0, .payload = null, .next = done_arm } }, .test_fixture);
+
+    // `Next` arm: `$going` unchanged, `$state` & `$steps` replaced.
+    const same_going = try addLocal(&store, .bool);
+    const next_state = try addLocal(&store, .u64);
+    const next_steps = try addLocal(&store, .u64);
+    var next_arm = try store.addCFStmt(.{ .jump = .{ .target = merge } }, .test_fixture);
+    next_arm = try store.addCFStmt(.{ .set_local = .{ .target = merge_steps, .value = next_steps, .mode = .initialize_join_param, .next = next_arm } }, .test_fixture);
+    next_arm = try store.addCFStmt(.{ .set_local = .{ .target = merge_state, .value = next_state, .mode = .initialize_join_param, .next = next_arm } }, .test_fixture);
+    next_arm = try store.addCFStmt(.{ .set_local = .{ .target = merge_going, .value = same_going, .mode = .initialize_join_param, .next = next_arm } }, .test_fixture);
+    next_arm = try store.addCFStmt(.{ .assign_literal = .{ .target = next_steps, .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } }, .next = next_arm } }, .test_fixture);
+    next_arm = try store.addCFStmt(.{ .assign_literal = .{ .target = next_state, .value = .{ .i64_literal = .{ .value = 2, .layout_idx = .u64 } }, .next = next_arm } }, .test_fixture);
+    next_arm = try store.addCFStmt(.{ .assign_ref = .{ .target = same_going, .op = .local(going), .next = next_arm } }, .test_fixture);
+
+    const step_switch = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = state,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = done_arm }}),
+        .default_branch = next_arm,
+    } }, .test_fixture);
+    const merge_join = try store.addCFStmt(.{ .join = .{
+        .id = merge,
+        .params = try store.addLocalSpan(&.{ merge_going, merge_state, merge_steps }),
+        .body = forward,
+        .remainder = step_switch,
+    } }, .test_fixture);
+
+    // `cond_join` body: `switch cond { case 1: merge_join, default: set after_*; jump after }`.
+    var exit_arm = try store.addCFStmt(.{ .jump = .{ .target = after } }, .test_fixture);
+    for ([_]LocalId{ after_steps, after_state, after_going }, [_]LocalId{ steps, state, going }) |param, value| {
+        exit_arm = try store.addCFStmt(.{ .set_local = .{ .target = param, .value = value, .mode = .initialize_join_param, .next = exit_arm } }, .test_fixture);
+    }
+    const cond_body = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = cond,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = merge_join }}),
+        .default_branch = exit_arm,
+    } }, .test_fixture);
+
+    // `cond_join` remainder: `switch going { case 1: lt; set cond := lt; jump cond_join, default: cond = tag v0 d0; jump cond_join }`.
+    const limit = try addLocal(&store, .u64);
+    const lt_result = try addLocal(&store, .bool);
+    const cond_true_arm = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = lt_result,
+        .op = .num_is_lt,
+        .rc_effect = try store.addRcEffect(LIR.LowLevel.num_is_lt.rcEffect()),
+        .args = try store.addLocalSpan(&.{ steps, limit }),
+        .next = try store.addCFStmt(.{ .set_local = .{
+            .target = cond,
+            .value = lt_result,
+            .mode = .initialize_join_param,
+            .next = try store.addCFStmt(.{ .jump = .{ .target = cond_join } }, .test_fixture),
+        } }, .test_fixture),
+    } }, .test_fixture);
+    const cond_false_arm = try store.addCFStmt(.{ .assign_tag = .{
+        .target = cond,
+        .variant_index = 0,
+        .discriminant = 0,
+        .payload = null,
+        .next = try store.addCFStmt(.{ .jump = .{ .target = cond_join } }, .test_fixture),
+    } }, .test_fixture);
+    const cond_remainder = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = going,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = cond_true_arm }}),
+        .default_branch = cond_false_arm,
+    } }, .test_fixture);
+
+    const cond_join_stmt = try store.addCFStmt(.{ .join = .{
+        .id = cond_join,
+        .params = try store.addLocalSpan(&.{cond}),
+        .body = cond_body,
+        .remainder = cond_remainder,
+    } }, .test_fixture);
+
+    // `header` entry.
+    const init_going = try addLocal(&store, .bool);
+    const init_state = try addLocal(&store, .u64);
+    const init_steps = try addLocal(&store, .u64);
+    var entry = try store.addCFStmt(.{ .jump = .{ .target = header } }, .test_fixture);
+    entry = try store.addCFStmt(.{ .set_local = .{ .target = steps, .value = init_steps, .mode = .initialize_join_param, .next = entry } }, .test_fixture);
+    entry = try store.addCFStmt(.{ .set_local = .{ .target = state, .value = init_state, .mode = .initialize_join_param, .next = entry } }, .test_fixture);
+    entry = try store.addCFStmt(.{ .set_local = .{ .target = going, .value = init_going, .mode = .initialize_join_param, .next = entry } }, .test_fixture);
+    entry = try store.addCFStmt(.{ .assign_literal = .{ .target = limit, .value = .{ .i64_literal = .{ .value = 10, .layout_idx = .u64 } }, .next = entry } }, .test_fixture);
+    entry = try store.addCFStmt(.{ .assign_literal = .{ .target = init_steps, .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } }, .next = entry } }, .test_fixture);
+    entry = try store.addCFStmt(.{ .assign_literal = .{ .target = init_state, .value = .{ .i64_literal = .{ .value = 5, .layout_idx = .u64 } }, .next = entry } }, .test_fixture);
+    entry = try store.addCFStmt(.{ .assign_tag = .{ .target = init_going, .variant_index = 1, .discriminant = 1, .payload = null, .next = entry } }, .test_fixture);
+
+    const header_join = try store.addCFStmt(.{ .join = .{
+        .id = header,
+        .params = try store.addLocalSpan(&.{ going, state, steps }),
+        .body = cond_join_stmt,
+        .remainder = entry,
+    } }, .test_fixture);
+    const after_join = try store.addCFStmt(.{ .join = .{
+        .id = after,
+        .params = try store.addLocalSpan(&.{ after_going, after_state, after_steps }),
+        .body = ret,
+        .remainder = header_join,
+    } }, .test_fixture);
+
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(0),
+        .args = .empty(),
+        .body = .some(after_join),
+        .ret_layout = .u64,
+    }, .none);
+
+    var fixture: FlagLoop = .{
+        .store = store,
+        .proc = proc,
+        .done_arm = done_arm,
+        .exit = after,
+        .merge = merge,
+        .first_fresh_join = joins.next_join_point,
+    };
+    try fixture.run();
+    const edge = fixture.doneEdge();
+    try testing.expectEqual(@as(LIR.JoinPointId, @fromBackingInt(@intCast(fixture.first_fresh_join))), edge.target);
+    try testing.expect(!edge.writes_params);
+}
+
+test "known tag jump rejects an unmatched set_local alongside a directly written parameter" {
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var joins = body_clone.JoinParamIndex.init(testing.allocator);
+    defer joins.deinit();
+
+    const addLocal = struct {
+        fn add(s: *LirStore, layout_idx: @import("layout").Idx) Allocator.Error!LocalId {
+            return try s.addLocal(.{ .layout_idx = layout_idx });
+        }
+    }.add;
+
+    const exit = joins.freshJoinPoint();
+    const merge = joins.freshJoinPoint();
+    const unused = try addLocal(&store, .bool);
+    const param = try addLocal(&store, .bool);
+    const result = try addLocal(&store, .u64);
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+
+    // `merge` takes `[param]`; `merge.body` switches on `param` and exits on `0`.
+    const exit_jump = try store.addCFStmt(.{ .jump = .{ .target = exit } }, .test_fixture);
+    const stay = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    const merge_body = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = param,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = exit_jump }}),
+        .default_branch = stay,
+    } }, .test_fixture);
+
+    // Edge writes `unused` via `set_local` (not in `merge.params`) and `param` directly via `assign_tag`.
+    const src_val = try addLocal(&store, .bool);
+    var edge = try store.addCFStmt(.{ .jump = .{ .target = merge } }, .test_fixture);
+    edge = try store.addCFStmt(.{ .assign_tag = .{ .target = param, .variant_index = 0, .discriminant = 0, .payload = null, .next = edge } }, .test_fixture);
+    edge = try store.addCFStmt(.{ .set_local = .{ .target = unused, .value = src_val, .mode = .initialize_join_param, .next = edge } }, .test_fixture);
+    edge = try store.addCFStmt(.{ .assign_tag = .{ .target = src_val, .variant_index = 1, .discriminant = 1, .payload = null, .next = edge } }, .test_fixture);
+
+    const merge_join = try store.addCFStmt(.{ .join = .{
+        .id = merge,
+        .params = try store.addLocalSpan(&.{param}),
+        .body = merge_body,
+        .remainder = edge,
+    } }, .test_fixture);
+    const exit_join = try store.addCFStmt(.{ .join = .{
+        .id = exit,
+        .params = .empty(),
+        .body = ret,
+        .remainder = merge_join,
+    } }, .test_fixture);
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(0),
+        .args = .empty(),
+        .body = .some(exit_join),
+        .ret_layout = .u64,
+    }, .none);
+
+    var fixture: FlagLoop = .{
+        .store = store,
+        .proc = proc,
+        .done_arm = edge,
+        .exit = exit,
+        .merge = merge,
+        .first_fresh_join = joins.next_join_point,
+    };
+    try fixture.run();
+    const after = fixture.doneEdge();
+    try testing.expectEqual(fixture.merge, after.target);
+    try testing.expect(after.writes_params);
+}
+
+test "known tag jump lets a later direct assign_tag overwrite an earlier set_local" {
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var joins = body_clone.JoinParamIndex.init(testing.allocator);
+    defer joins.deinit();
+
+    const addLocal = struct {
+        fn add(s: *LirStore, layout_idx: @import("layout").Idx) Allocator.Error!LocalId {
+            return try s.addLocal(.{ .layout_idx = layout_idx });
+        }
+    }.add;
+
+    const exit_false = joins.freshJoinPoint();
+    const exit_true = joins.freshJoinPoint();
+    const merge = joins.freshJoinPoint();
+    const param = try addLocal(&store, .bool);
+    const ret_val_false = try addLocal(&store, .u64);
+    const ret_val_true = try addLocal(&store, .u64);
+
+    const merge_body = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = param,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = try store.addCFStmt(.{ .jump = .{ .target = exit_false } }, .test_fixture) }}),
+        .default_branch = try store.addCFStmt(.{ .jump = .{ .target = exit_true } }, .test_fixture),
+    } }, .test_fixture);
+
+    // Edge first sets `param := True (1)` via `set_local`, then overwrites `param = False (0)` via `assign_tag`.
+    const true_val = try addLocal(&store, .bool);
+    var edge = try store.addCFStmt(.{ .jump = .{ .target = merge } }, .test_fixture);
+    edge = try store.addCFStmt(.{ .assign_tag = .{ .target = param, .variant_index = 0, .discriminant = 0, .payload = null, .next = edge } }, .test_fixture);
+    edge = try store.addCFStmt(.{ .set_local = .{ .target = param, .value = true_val, .mode = .initialize_join_param, .next = edge } }, .test_fixture);
+    edge = try store.addCFStmt(.{ .assign_tag = .{ .target = true_val, .variant_index = 1, .discriminant = 1, .payload = null, .next = edge } }, .test_fixture);
+
+    const merge_join = try store.addCFStmt(.{ .join = .{
+        .id = merge,
+        .params = try store.addLocalSpan(&.{param}),
+        .body = merge_body,
+        .remainder = edge,
+    } }, .test_fixture);
+    const exit_true_join = try store.addCFStmt(.{ .join = .{
+        .id = exit_true,
+        .params = .empty(),
+        .body = try store.addCFStmt(.{ .ret = .{ .value = ret_val_true } }, .test_fixture),
+        .remainder = merge_join,
+    } }, .test_fixture);
+    const exit_false_join = try store.addCFStmt(.{ .join = .{
+        .id = exit_false,
+        .params = .empty(),
+        .body = try store.addCFStmt(.{ .ret = .{ .value = ret_val_false } }, .test_fixture),
+        .remainder = exit_true_join,
+    } }, .test_fixture);
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(0),
+        .args = .empty(),
+        .body = .some(exit_false_join),
+        .ret_layout = .u64,
+    }, .none);
+
+    var fixture: FlagLoop = .{
+        .store = store,
+        .proc = proc,
+        .done_arm = edge,
+        .exit = exit_false,
+        .merge = merge,
+        .first_fresh_join = joins.next_join_point,
+    };
+    try fixture.run();
+    const after = fixture.doneEdge();
+    try testing.expectEqual(exit_false, after.target);
+    try testing.expect(!after.writes_params);
 }

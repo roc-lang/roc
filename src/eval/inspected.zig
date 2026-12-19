@@ -844,6 +844,20 @@ pub fn compileProgram(
     imports: []const ModuleSource,
     options: LowerToLirOptions,
 ) Error!CompiledProgram {
+    return compileProgramWithWasm(allocator, io, source_kind, source, imports, options, .lower);
+}
+
+/// Like `compileProgram`, but optionally skips lowering the 32-bit wasm target
+/// when the caller will not run the wasm backend.
+pub fn compileProgramWithWasm(
+    allocator: Allocator,
+    io: std.Io,
+    source_kind: SourceKind,
+    source: []const u8,
+    imports: []const ModuleSource,
+    options: LowerToLirOptions,
+    wasm: WasmLowering,
+) Error!CompiledProgram {
     var resources = try parseProgram(allocator, source_kind, source, imports, .{ .io = io, .strategy = options.specialization_strategy });
     errdefer cleanupParseAndCanonical(allocator, resources);
 
@@ -853,11 +867,13 @@ pub fn compileProgram(
         owned.deinit(allocator);
     }
 
-    const wasm_lowered = try lowerParsedProgramToLirWithOptions(allocator, io, &resources, .u32, options);
-    errdefer {
-        var owned = wasm_lowered;
+    const wasm_lowered: ?LoweredProgram = if (wasm == .lower) blk: {
+        break :blk try lowerParsedProgramToLirWithOptions(allocator, io, &resources, .u32, options);
+    } else null;
+    errdefer if (wasm_lowered) |w| {
+        var owned = w;
         owned.deinit(allocator);
-    }
+    };
 
     return .{
         .resources = resources,
