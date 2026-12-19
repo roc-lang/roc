@@ -1825,6 +1825,43 @@ const reserve_of_shared_empty_stdout =
     "numbers [] 0 [] 3 [7]\n" ++
     "strs [] 0 [] 3 [\"a heap string that outlives the reserves\"]\n";
 
+/// Slices read after their list's last use, each still showing the items it
+/// was cut from after the list is set, swapped, reserved and sliced again.
+const arc_owned_slice_of_live_list_stdout =
+    "set Ok(24) [100, 101, 102, 103]\n" ++
+    "swap Ok(24) [100, 101, 102, 103]\n" ++
+    "reserve 24 [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123]\n" ++
+    "head [\"heap string number 0 padded out long\", \"heap string number 1 padded out long\"]\n" ++
+    "tail [\"heap string number 22 padded out long\", \"heap string number 23 padded out long\"]\n";
+
+/// Parts split from strings, the bytes of one, the rest of one after its
+/// prefix and a pattern's capture, from a string and from a record's field,
+/// each still showing the text it was cut from after the string is
+/// uppercased or grown.
+const arc_parts_of_live_str_stdout =
+    "split_first WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "Ok({ after: \" word1 lower case, word2 lower case, \", before: \"word0 lower case\" })\n" ++
+    "split_on WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[\"word0 lower case\", \" word1 lower case\", \" word2 lower case\", \" \"]\n" ++
+    "to_utf8 WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[119, 111, 114, 100, 48]\n" ++
+    "concat 132\n" ++
+    "Ok({ after: \" word1 lower case, word2 lower case, \", before: \"word0 lower case\" })\n" ++
+    "drop_prefix WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[\"lower case, word1 lower case, word2 lower case, \"]\n" ++
+    "field drop_prefix WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[\"lower case, word1 lower case, word2 lower case, \"]\n" ++
+    "field to_utf8 WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[119, 111, 114, 100, 48]\n" ++
+    "capture WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[\"lower case, word1 lower case, word2 lower case, \"]\n" ++
+    "field split_first WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "Ok({ after: \" word1 lower case, word2 lower case, \", before: \"word0 lower case\" })\n" ++
+    "callee to_utf8 WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[119, 111, 114, 100, 48]\n" ++
+    "callee split_first WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "Ok({ after: \" word1 lower case, word2 lower case, \", before: \"word0 lower case\" })\n";
+
 const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "Str.from_utf8 reports the first ill-formed sequence at every position (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/utf8_errors_at_every_position.roc", .stdout_exact = "ok 18702\n" } } },
     .{ .id = 0, .suite = .echo, .name = "Str.from_utf8 reports the first ill-formed sequence at every position (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/utf8_errors_at_every_position.roc", .stdout_exact = "ok 18702\n" } } },
@@ -1906,6 +1943,16 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "issue 12810: keep_if over a match on a Try with several Ok constructors (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/arc_keep_if_try_match.roc", .stdout_exact = "1" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12810: keep_if over a match on a Try with several Ok constructors (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/arc_keep_if_try_match.roc", .stdout_exact = "1" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12810: keep_if over a match on a Try with several Ok constructors (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/arc_keep_if_try_match.roc", .stdout_exact = "1" } } },
+    .{ .id = 0, .suite = .echo, .name = "a slice read after its list's last use keeps its items when the list is then changed in place (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/arc_owned_slice_of_live_list.roc", .stdout_exact = arc_owned_slice_of_live_list_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a slice read after its list's last use keeps its items when the list is then changed in place (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/arc_owned_slice_of_live_list.roc", .stdout_exact = arc_owned_slice_of_live_list_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a slice read after its list's last use keeps its items when the list is then changed in place (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/arc_owned_slice_of_live_list.roc", .stdout_exact = arc_owned_slice_of_live_list_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a slice read after its list's last use keeps its items when the list is then changed in place (size, --specialize=yes)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size", "--specialize=yes" }, .roc_file = "test/echo/arc_owned_slice_of_live_list.roc", .stdout_exact = arc_owned_slice_of_live_list_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a slice read after its list's last use keeps its items when the list is then changed in place (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/arc_owned_slice_of_live_list.roc", .stdout_exact = arc_owned_slice_of_live_list_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "parts split from a string keep their text when the string is then changed in place (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/arc_parts_of_live_str.roc", .stdout_exact = arc_parts_of_live_str_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "parts split from a string keep their text when the string is then changed in place (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/arc_parts_of_live_str.roc", .stdout_exact = arc_parts_of_live_str_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "parts split from a string keep their text when the string is then changed in place (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/arc_parts_of_live_str.roc", .stdout_exact = arc_parts_of_live_str_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "parts split from a string keep their text when the string is then changed in place (size, --specialize=yes)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size", "--specialize=yes" }, .roc_file = "test/echo/arc_parts_of_live_str.roc", .stdout_exact = arc_parts_of_live_str_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "parts split from a string keep their text when the string is then changed in place (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/arc_parts_of_live_str.roc", .stdout_exact = arc_parts_of_live_str_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "a table of string literal patterns selects the arm of the matching literal (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/str_literal_match_table.roc", .stdout_exact = "0 1a 1b - 2a 2b - 3a 3b 3c - - 4a 4b - 5a 5b 5c - 6a 6b - 7a 7b 7c - 8a 8b - - 9a 9b 9c - - 10 11 12 13 14 15a 15b - 16a 16b - 17a 17b 17c 17d - - 30a 30b 30c 30d - - - slices agreeA al:to al: - B b bang:beta - G bang:gamma D bang: empty - yes no no no no" } } },
     .{ .id = 0, .suite = .echo, .name = "a table of string literal patterns selects the arm of the matching literal (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/str_literal_match_table.roc", .stdout_exact = "0 1a 1b - 2a 2b - 3a 3b 3c - - 4a 4b - 5a 5b 5c - 6a 6b - 7a 7b 7c - 8a 8b - - 9a 9b 9c - - 10 11 12 13 14 15a 15b - 16a 16b - 17a 17b 17c 17d - - 30a 30b 30c 30d - - - slices agreeA al:to al: - B b bang:beta - G bang:gamma D bang: empty - yes no no no no" } } },
     .{ .id = 0, .suite = .echo, .name = "a table of string literal patterns selects the arm of the matching literal (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/str_literal_match_table.roc", .stdout_exact = "0 1a 1b - 2a 2b - 3a 3b 3c - - 4a 4b - 5a 5b 5c - 6a 6b - 7a 7b 7c - 8a 8b - - 9a 9b 9c - - 10 11 12 13 14 15a 15b - 16a 16b - 17a 17b 17c 17d - - 30a 30b 30c 30d - - - slices agreeA al:to al: - B b bang:beta - G bang:gamma D bang: empty - yes no no no no" } } },
