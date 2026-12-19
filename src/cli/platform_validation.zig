@@ -71,7 +71,7 @@ pub fn validateAllTargetFilesExist(
         return .{
             .missing_files_directory = .{
                 .platform_path = platform_dir_path,
-                .files_dir = config.inputs_dir orelse "targets",
+                .files_dir = config.inputsDir(),
             },
         };
     };
@@ -81,7 +81,7 @@ pub fn validateAllTargetFilesExist(
         return .{
             .missing_files_directory = .{
                 .platform_path = platform_dir_path,
-                .files_dir = config.inputs_dir orelse "targets",
+                .files_dir = config.inputsDir(),
             },
         };
     };

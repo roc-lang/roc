@@ -420,7 +420,7 @@ pub const TargetLinkSpec = struct {
     items: []const LinkItem,
     wasm: ?WasmTargetConfig = null,
 
-    fn hasDeclaredTargetFiles(self: TargetLinkSpec) bool {
+    pub fn hasDeclaredTargetFiles(self: TargetLinkSpec) bool {
         for (self.items) |item| {
             switch (item) {
                 .file_path => return true,
@@ -459,6 +459,30 @@ pub const OutputKind = enum {
         return null;
     }
 };
+
+/// Join relative paths from a platform header's `targets` section onto
+/// `base_dir`, spelled the way this host's filesystem expects: each component
+/// is joined with the native separator, and empty and `.` components are
+/// dropped. Headers separate components with `/` on every host. A Windows
+/// verbatim path (`\\?\C:\...`) takes every character literally, so a `/`
+/// or a `.` component left in it would name a file that does not exist.
+pub fn joinHeaderPaths(allocator: Allocator, base_dir: []const u8, header_paths: []const []const u8) Allocator.Error![]u8 {
+    const separators = if (builtin.os.tag == .windows) "/\\" else "/";
+    var joined = std.ArrayList(u8).empty;
+    errdefer joined.deinit(allocator);
+    try joined.appendSlice(allocator, base_dir);
+    for (header_paths) |header_path| {
+        var components = std.mem.tokenizeAny(u8, header_path, separators);
+        while (components.next()) |component| {
+            if (std.mem.eql(u8, component, ".")) continue;
+            if (joined.items.len > 0 and !std.fs.path.isSep(joined.items[joined.items.len - 1])) {
+                try joined.append(allocator, std.fs.path.sep);
+            }
+            try joined.appendSlice(allocator, component);
+        }
+    }
+    return joined.toOwnedSlice(allocator);
+}
 
 /// Complete targets configuration from a platform header.
 pub const TargetsConfig = struct {
@@ -501,6 +525,13 @@ pub const TargetsConfig = struct {
         try resolveLinkTypeCheckedConstants(allocator, checked_module, @constCast(self.targets), diagnostic);
     }
 
+    /// The inputs directory as the header spells it, or `targets` when the
+    /// header leaves it out. Join it onto a platform directory with
+    /// `joinHeaderPaths`.
+    pub fn inputsDir(self: TargetsConfig) []const u8 {
+        return self.inputs_dir orelse "targets";
+    }
+
     pub fn validateDeclaredTargetFilesExist(
         self: TargetsConfig,
         allocator: Allocator,
@@ -520,8 +551,8 @@ pub const TargetsConfig = struct {
 
         if (!spec.hasDeclaredTargetFiles()) return .{ .issues = try issues.toOwnedSlice(allocator) };
 
-        const inputs_dir = self.inputs_dir orelse "targets";
-        const inputs_dir_path = try std.fs.path.join(allocator, &.{ platform_dir, inputs_dir });
+        const inputs_dir = self.inputsDir();
+        const inputs_dir_path = try joinHeaderPaths(allocator, platform_dir, &.{inputs_dir});
         var inputs_dir_path_owned = true;
         defer if (inputs_dir_path_owned) allocator.free(inputs_dir_path);
 
@@ -540,7 +571,7 @@ pub const TargetsConfig = struct {
         for (spec.items) |item| {
             switch (item) {
                 .file_path => |path| {
-                    const full_path = try std.fs.path.join(allocator, &.{ platform_dir, inputs_dir, target_name, path });
+                    const full_path = try joinHeaderPaths(allocator, platform_dir, &.{ inputs_dir, target_name, path });
                     var full_path_owned = true;
                     defer if (full_path_owned) allocator.free(full_path);
 
