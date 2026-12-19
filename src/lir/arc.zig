@@ -7919,6 +7919,19 @@ const Inserter = struct {
         if (self.rawLivenessBitOf(local)) |bit| try reads.set(self.source_liveness.allocator, bit);
         if (self.groupBitOf(local)) |bit| try reads.set(self.source_liveness.allocator, bit);
         if (self.valueUseBitOf(local)) |bit| try reads.set(self.source_liveness.allocator, bit);
+        // A borrowed join parameter is rebound by every jump into its join,
+        // and that write ends its own read-before-rebind bit, but it kills no
+        // anchor's liveness (design.md "Borrows Beyond One Lender"): a use of
+        // it in the body is a read of its leader's value too, so a query of
+        // the leader's group that excludes another member, such as an owned
+        // value taking the leader's unit on the way into the join, still
+        // sees it.
+        if (self.solution.isJoinParam(local) and self.solution.isBorrowed(local)) {
+            const leader = self.solution.leaderOf(local);
+            if (leader != local) {
+                if (self.rawLivenessBitOf(leader)) |raw| try reads.set(self.source_liveness.allocator, raw);
+            }
+        }
         // A use of a borrow with several anchors is a read of each extra
         // anchor's value and of its group (design.md "Borrows Beyond One
         // Lender"), so a query of the anchor that excludes another member
