@@ -67,6 +67,8 @@ const boxy_runtime = @import("boxy_runtime");
 const BoxyListOp = boxy_runtime.compiled.ListOp;
 const BoxyListOpRequest = boxy_runtime.compiled.ListOpRequest;
 const coff = @import("object/coff.zig");
+const eh_frame = @import("object/eh_frame.zig");
+const FrameBuilder = @import("FrameBuilder.zig");
 
 const StaticStringData = @import("StaticStringData.zig");
 
@@ -536,6 +538,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         vector_local_by_reg: std.enums.EnumArray(FloatReg, ?u32),
         vector_local_mask: u32,
 
+        /// Which scalar locals of the procedure being emitted live in
+        /// callee-saved registers, and the stack plan's facts that bound
+        /// their lifetimes.
+        residency: Residency,
+
         /// Current proc argument span, used only for debug invariant reporting.
         current_proc_args: ?LocalSpan = null,
 
@@ -574,6 +581,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         /// Generated callable ranges with Windows unwind metadata.
         unwind_functions: std.ArrayListUnmanaged(coff.FunctionInfo),
+        /// The frame marks of every recorded function, each function's run
+        /// (`coff.FunctionInfo.marks_start`) with offsets from its start.
+        unwind_marks: std.ArrayListUnmanaged(eh_frame.FrameMark),
+        /// Frame marks of the functions still being generated, at offsets
+        /// into the code buffer; each function takes its own run when it is
+        /// recorded (`commitFrameMarks`). Functions compiled partway through
+        /// another's body finish first, so the runs nest.
+        frame_marks: FrameBuilder.FrameMarks,
 
         /// Worklist of RC helpers awaiting compilation. RC helpers are compiled
         /// iteratively from this worklist (never via recursion): a helper body
@@ -981,6 +996,112 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             last: collections.OptionalU32 = .none,
         };
 
+        /// Register residency of scalar locals: within a straight-line run of
+        /// statements, an immutable single-definition integer, pointer, Dec or
+        /// 128-bit integer local stays in callee-saved registers (or, bound to
+        /// a literal, as that immediate) from its definition to its last read,
+        /// instead of round-tripping through its stack slot. Its planned stack
+        /// slot stays its home: residents are written there only when
+        /// something needs the home (a statement that ends its block, a
+        /// branch environment capture, a consumer that needs the value in
+        /// memory, or register pressure). Callee-saved registers survive
+        /// calls, so calls never spill residents. The stack plan's exact live
+        /// ranges bound every lifetime; nothing here estimates one.
+        const Residency = struct {
+            /// Each planned statement's stack plan node, taken over from the
+            /// plan's indexes once the plan is solved.
+            node_of_stmt: collections.DenseMap(CFStmtId, u32),
+            /// Each stack plan node's facts, by node index.
+            node_facts: std.ArrayList(StmtFacts) = .empty,
+            /// Planning scratch: whether another value aliases each value.
+            aliased: std.ArrayList(bool) = .empty,
+            /// Each eligible local's live ranges as a span of `ranges`, by
+            /// local key.
+            eligible: collections.DenseMap(u32, RangeSpan),
+            ranges: std.ArrayList(StackPlan.Range) = .empty,
+            /// The locals now resident. Callee-saved registers bound how many
+            /// a procedure holds at once, so a list is exact and small.
+            residents: std.ArrayList(Resident) = .empty,
+            /// Whether the statement being emitted may make locals resident.
+            adopting: bool = false,
+            /// Whether the statement being emitted ends its block, so its
+            /// residents are dropped once it has been emitted.
+            ends_block: bool = false,
+            /// The stack plan position of the statement being emitted.
+            position: u32 = 0,
+            /// The statement being emitted has branched or looped internally,
+            /// so a write emitted from here on runs on only some of its paths.
+            branched: bool = false,
+
+            const StmtFacts = struct {
+                position: u32,
+                /// Control leaves the statement other than by falling into
+                /// a statement that only it reaches.
+                ends_block: bool,
+            };
+
+            const RangeSpan = struct { start: u32, len: u32 };
+
+            const Value = union(enum) {
+                reg: GeneralReg,
+                pair: struct { low: GeneralReg, high: GeneralReg },
+                imm64: i64,
+                imm128: Immediate128,
+                /// Written home and released partway through the statement
+                /// that read it, to free registers for a temporary: its home
+                /// slot holds it for the rest of that statement, after which
+                /// it is no longer resident.
+                home: ResidentWidth,
+            };
+
+            const Resident = struct {
+                key: u32,
+                value: Value,
+                /// The stack plan position just past the last read in the
+                /// live range that the definition starts.
+                end: u32,
+                /// That live range is the local's only one, so nothing
+                /// reads the local at or after `end`.
+                only_range: bool,
+                /// The home slot already holds the value.
+                stored: bool,
+                /// A location naming it was handed out while emitting the
+                /// current statement, so reclaiming its registers for a
+                /// temporary leaves it readable at home until the statement
+                /// ends.
+                read_in_stmt: bool,
+            };
+
+            fn init(allocator: Allocator) Residency {
+                return .{ .node_of_stmt = .init(allocator), .eligible = .init(allocator) };
+            }
+
+            fn deinit(r: *Residency, allocator: Allocator) void {
+                r.node_of_stmt.deinit();
+                r.node_facts.deinit(allocator);
+                r.aliased.deinit(allocator);
+                r.eligible.deinit();
+                r.ranges.deinit(allocator);
+                r.residents.deinit(allocator);
+            }
+
+            fn clearRetainingCapacity(r: *Residency) void {
+                r.node_of_stmt.clearRetainingCapacity();
+                r.node_facts.clearRetainingCapacity();
+                r.eligible.clearRetainingCapacity();
+                r.ranges.clearRetainingCapacity();
+                r.residents.clearRetainingCapacity();
+                r.adopting = false;
+                r.ends_block = false;
+                r.position = 0;
+            }
+
+            fn find(r: *const Residency, key: u32) ?usize {
+                for (r.residents.items, 0..) |resident, i| if (resident.key == key) return i;
+                return null;
+            }
+        };
+
         /// The tables one procedure's compilation binds. `compileProcSpec`
         /// exchanges the generator's tables with `spare_proc_scope` for the
         /// procedure's duration, so the caller's survive it unchanged and
@@ -993,9 +1114,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             join_point_jumps: collections.DenseMap(u32, JumpChain),
             join_jump_records: std.ArrayList(JumpRecord) = .empty,
             join_point_params: collections.DenseMap(u32, LocalSpan),
+            residency: Residency,
 
             fn init(allocator: Allocator) ProcScope {
                 return .{
+                    .residency = .init(allocator),
                     .local_locations = .init(allocator),
                     .stack_alloca_slots = .init(allocator),
                     .stmt_locations = .init(allocator),
@@ -1012,9 +1135,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 scope.join_point_jumps.deinit();
                 scope.join_jump_records.deinit(allocator);
                 scope.join_point_params.deinit();
+                scope.residency.deinit(allocator);
             }
 
             fn clearRetainingCapacity(scope: *ProcScope) void {
+                scope.residency.clearRetainingCapacity();
                 scope.local_locations.clearRetainingCapacity();
                 scope.stack_alloca_slots.clearRetainingCapacity();
                 scope.local_location_undo.clearRetainingCapacity();
@@ -1104,6 +1229,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             /// A first-class 128-bit integer vector in the architecture's
             /// shared floating-point/vector register file.
             vector_reg: VectorLocation,
+            /// A scalar local that `Residency` holds in callee-saved registers
+            /// for its straight-line live range, by its local key. Consumers
+            /// copy its registers (`ensureInGeneralReg`, `getI128Parts`) or ask
+            /// for its home slot (`residentHome`); they never free or write
+            /// its registers.
+            resident: u32,
             /// Value is on the stack at given offset from frame pointer.
             /// `layout_idx` preserves the semantic interpretation for narrow integer loads.
             stack: struct {
@@ -1245,6 +1376,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .local_location_undo = .empty,
                 .vector_local_by_reg = .initFill(null),
                 .vector_local_mask = 0,
+                .residency = Residency.init(allocator),
                 .stmt_locations = collections.DenseMap(u32, usize).init(allocator),
                 .precomputed_overflow_results = collections.DenseMap(u32, void).init(allocator),
                 .line_entries = .empty,
@@ -1255,6 +1387,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .compiled_rc_helper_log = .empty,
                 .shifted_rc_helpers = .empty,
                 .unwind_functions = .empty,
+                .unwind_marks = .empty,
+                .frame_marks = .{},
                 .rc_helper_worklist = std.ArrayList(RcHelperVariant).empty,
                 .rc_helper_scheduled = std.AutoHashMap(u64, void).init(allocator),
                 .pending_rc_addrs = std.ArrayList(PendingRcRef).empty,
@@ -1322,6 +1456,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 self.allocator.destroy(self.stack_plan_indexes.?);
             }
             self.local_location_undo.deinit(self.allocator);
+            self.residency.deinit(self.allocator);
             self.stmt_locations.deinit();
             self.precomputed_overflow_results.deinit();
             self.line_entries.deinit(self.allocator);
@@ -1334,6 +1469,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             for (self.owned_symbol_names.items) |name| self.allocator.free(name);
             self.owned_symbol_names.deinit(self.allocator);
             self.unwind_functions.deinit(self.allocator);
+            self.unwind_marks.deinit(self.allocator);
+            self.frame_marks.deinit(self.allocator);
             self.rc_helper_worklist.deinit(self.allocator);
             self.rc_helper_scheduled.deinit();
             self.pending_rc_addrs.deinit(self.allocator);
@@ -1395,6 +1532,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             for (self.owned_symbol_names.items) |name| self.allocator.free(name);
             self.owned_symbol_names.clearRetainingCapacity();
             self.unwind_functions.clearRetainingCapacity();
+            self.unwind_marks.clearRetainingCapacity();
+            self.frame_marks.list.clearRetainingCapacity();
             self.rc_helper_worklist.clearRetainingCapacity();
             self.rc_helper_scheduled.clearRetainingCapacity();
             self.pending_rc_addrs.clearRetainingCapacity();
@@ -1434,26 +1573,27 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         /// The fields `resetFragmentLane` returns to their initial state.
         const fragment_lane_reset_fields = [_][]const u8{
-            "codegen",                      "static_data_symbols",       "literal_symbols",            "builtin_symbols",
-            "hosted_symbols",               "local_locations",           "stack_alloca_slots",         "local_location_undo",
-            "vector_local_by_reg",          "vector_local_mask",         "current_proc_args",          "stmt_locations",
-            "line_entries",                 "failure_sites",             "last_call_return_offset",    "proc_registry",
-            "compiled_rc_helpers",          "compiled_rc_helper_log",    "shifted_rc_helpers",         "unwind_functions",
-            "rc_helper_worklist",           "rc_helper_scheduled",       "pending_rc_addrs",           "pending_rc_calls",
-            "compiling_rc_helpers",         "pending_calls",             "pending_proc_addrs",         "code_regions",
-            "code_refs",                    "spliced_helper_offsets",    "spliced_proc_starts",        "assembled_proc_sources",
-            "join_point_jumps",             "join_jump_records",         "join_point_params",          "spare_proc_scope",
-            "in_proc_scope",                "internal_call_patches",     "internal_addr_patches",      "early_return_patches",
-            "tail_exit_patches",            "stmt_states",               "cf_patches",                 "interchangeable_layouts",
-            "interchange_seen",             "interchange_pending",       "prologue_scratch",           "abi_arena",
-            "current_proc_arg_pop",         "caller_drives_slot",        "current_dyn_result",         "proc_has_dyn_region",
-            "carry_slot",                   "pending_cell_slot",         "early_return_result_slot",   "early_return_ret_layout",
-            "current_proc_name",            "current_proc_frame_locals", "current_stmt_id",            "pending_overflow_result_target",
-            "precomputed_overflow_results", "ret_ptr_slot",              "uses_caller_stack_arg_base", "message_pool",
-            "rc_queue_slot",                "message_pool_index",        "message_pool_runs",          "pending_message_addrs",
-            "message_pool_placed_len",      "image_finished",            "fragment_mode",              "fragment_source_mode",
-            "fragment_context",             "assembled_symbolic_refs",   "owned_symbol_names",         "scratch_arg_locs",
-            "scratch_arg_infos",            "scratch_pass_by_ptr",       "scratch_param_num_regs",
+            "codegen",                   "static_data_symbols",        "literal_symbols",                "builtin_symbols",
+            "hosted_symbols",            "local_locations",            "stack_alloca_slots",             "local_location_undo",
+            "vector_local_by_reg",       "vector_local_mask",          "residency",                      "current_proc_args",
+            "stmt_locations",            "line_entries",               "failure_sites",                  "last_call_return_offset",
+            "proc_registry",             "compiled_rc_helpers",        "compiled_rc_helper_log",         "shifted_rc_helpers",
+            "unwind_functions",          "unwind_marks",               "frame_marks",                    "rc_helper_worklist",
+            "rc_helper_scheduled",       "pending_rc_addrs",           "pending_rc_calls",               "compiling_rc_helpers",
+            "pending_calls",             "pending_proc_addrs",         "code_regions",                   "code_refs",
+            "spliced_helper_offsets",    "spliced_proc_starts",        "assembled_proc_sources",         "join_point_jumps",
+            "join_jump_records",         "join_point_params",          "spare_proc_scope",               "in_proc_scope",
+            "internal_call_patches",     "internal_addr_patches",      "early_return_patches",           "tail_exit_patches",
+            "stmt_states",               "cf_patches",                 "interchangeable_layouts",        "interchange_seen",
+            "interchange_pending",       "prologue_scratch",           "abi_arena",                      "current_proc_arg_pop",
+            "caller_drives_slot",        "current_dyn_result",         "proc_has_dyn_region",            "carry_slot",
+            "pending_cell_slot",         "early_return_result_slot",   "early_return_ret_layout",        "current_proc_name",
+            "current_proc_frame_locals", "current_stmt_id",            "pending_overflow_result_target", "precomputed_overflow_results",
+            "ret_ptr_slot",              "uses_caller_stack_arg_base", "message_pool",                   "rc_queue_slot",
+            "message_pool_index",        "message_pool_runs",          "pending_message_addrs",          "message_pool_placed_len",
+            "image_finished",            "fragment_mode",              "fragment_source_mode",           "fragment_context",
+            "assembled_symbolic_refs",   "owned_symbol_names",         "scratch_arg_locs",               "scratch_arg_infos",
+            "scratch_pass_by_ptr",       "scratch_param_num_regs",
         };
 
         comptime {
@@ -1493,6 +1633,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.stack_alloca_slots.clearRetainingCapacity();
             self.vector_local_by_reg = .initFill(null);
             self.vector_local_mask = 0;
+            self.residency.clearRetainingCapacity();
             self.current_proc_args = null;
             self.last_call_return_offset = 0;
             self.shifted_rc_helpers.clearRetainingCapacity();
@@ -1536,6 +1677,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             std.mem.swap(@TypeOf(self.join_point_jumps), &self.join_point_jumps, &spare.join_point_jumps);
             std.mem.swap(@TypeOf(self.join_jump_records), &self.join_jump_records, &spare.join_jump_records);
             std.mem.swap(@TypeOf(self.join_point_params), &self.join_point_params, &spare.join_point_params);
+            std.mem.swap(Residency, &self.residency, &spare.residency);
         }
 
         /// Give the procedure about to be compiled empty tables, keeping the
@@ -1569,6 +1711,53 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return prologue_size;
         }
 
+        /// A function's run of `unwind_marks`.
+        const MarkRun = struct { start: u32 = 0, len: u32 = 0 };
+
+        /// Move the frame marks of the function just generated from
+        /// `frame_marks` to `unwind_marks`, as offsets from the function's
+        /// start, and return their run. The body's marks, from index
+        /// `marks_before` up to `prologue_marks_start`, were recorded where
+        /// the body was before its `prologue_size`-byte prologue went in
+        /// front of it at `body_start`; the prologue's marks, from
+        /// `prologue_marks_start` on, where the prologue was emitted, at
+        /// `prologue_origin`.
+        fn commitFrameMarks(
+            self: *Self,
+            marks_before: usize,
+            prologue_marks_start: usize,
+            body_start: usize,
+            prologue_origin: usize,
+            prologue_size: usize,
+        ) Allocator.Error!MarkRun {
+            const pending = self.frame_marks.list.items;
+            const run: MarkRun = .{ .start = @intCast(self.unwind_marks.items.len), .len = @intCast(pending.len - marks_before) };
+            try self.unwind_marks.ensureUnusedCapacity(self.allocator, run.len);
+            for (pending[prologue_marks_start..]) |mark| {
+                std.debug.assert(mark.offset >= prologue_origin and mark.offset <= prologue_origin + prologue_size);
+                self.unwind_marks.appendAssumeCapacity(.{ .offset = @intCast(mark.offset - prologue_origin), .state = mark.state });
+            }
+            for (pending[marks_before..prologue_marks_start]) |mark| {
+                std.debug.assert(mark.offset >= body_start);
+                self.unwind_marks.appendAssumeCapacity(.{ .offset = @intCast(mark.offset - body_start + prologue_size), .state = mark.state });
+            }
+            self.frame_marks.list.shrinkRetainingCapacity(marks_before);
+            return run;
+        }
+
+        /// Append the frame marks an assembled region's frame carries, whose
+        /// offsets already count from the function's start.
+        fn appendAssembledMarks(self: *Self, marks: []const eh_frame.FrameMark) Allocator.Error!MarkRun {
+            const run: MarkRun = .{ .start = @intCast(self.unwind_marks.items.len), .len = @intCast(marks.len) };
+            try self.unwind_marks.appendSlice(self.allocator, marks);
+            return run;
+        }
+
+        /// The recorded functions' frame marks.
+        pub fn getUnwindMarks(self: *const Self) []const eh_frame.FrameMark {
+            return self.unwind_marks.items;
+        }
+
         fn recordUnwindFunction(
             self: *Self,
             start_offset: usize,
@@ -1579,9 +1768,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             callee_saved_mask: u32,
             epilogue_offset: u32,
             uses_frame_pointer: bool,
+            marks: MarkRun,
         ) Allocator.Error!void {
             if (start_offset == end_offset) return;
             try self.unwind_functions.append(self.allocator, .{
+                .marks_start = marks.start,
+                .marks_len = marks.len,
                 .start_offset = @intCast(start_offset),
                 .end_offset = @intCast(end_offset),
                 .prologue_size = prologue_size,
@@ -1622,6 +1814,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             // Branch environments must not depend on a volatile physical
             // vector register containing the value produced along one path.
             try self.spillAllVectorLocals();
+            try self.retireAllResidents();
             return .{
                 .undo_mark = self.local_location_undo.items.len,
                 .free_float = self.codegen.free_float,
@@ -1643,6 +1836,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
             self.clearVectorLocalResidency();
             self.codegen.free_float = snapshot.free_float;
+            // Each branch ends its block, which retires its residents.
+            std.debug.assert(self.residency.residents.items.len == 0);
         }
 
         fn clearFunctionControlFlowState(self: *Self) void {
@@ -1685,6 +1880,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             // Track where the body starts (prologue will be prepended before this)
             const body_start = self.codegen.currentOffset();
             const relocs_before = self.codegen.relocations.items.len;
+            const marks_before = self.frame_marks.list.items.len;
 
             // Reserve argument registers so they don't get allocated for temporaries
             // X0/RDI = result pointer
@@ -1730,6 +1926,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .x86_64 => @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE),
                 };
                 var builder = CodeGen.DeferredFrameBuilder.init();
+                builder.setMarks(&self.frame_marks, self.allocator);
                 builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                 builder.setStackSize(actual_locals);
                 try builder.emitEpilogue(&self.codegen.emit);
@@ -1741,18 +1938,20 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             // move it in front.
             const prologue_start = body_start;
             const prologue_at = self.codegen.currentOffset();
+            const prologue_marks_start = self.frame_marks.list.items.len;
             var root_stack_alloc: u32 = 0;
             var root_frame_size: u32 = 0;
             switch (isa) {
                 .x86_64 => {
                     const actual_locals_x86: u32 = @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE);
-                    try self.codegen.emitPrologueWithAlloc(actual_locals_x86);
+                    try self.codegen.emitPrologueWithAllocAndStackProbe(actual_locals_x86, false, &self.frame_marks);
                     root_stack_alloc = actual_locals_x86;
                     root_frame_size = actual_locals_x86;
                 },
                 .aarch64 => {
                     const actual_locals: u32 = @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE);
                     var frame_builder = CodeGen.DeferredFrameBuilder.init();
+                    frame_builder.setMarks(&self.frame_marks, self.allocator);
                     frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                     frame_builder.setStackSize(actual_locals);
                     _ = try frame_builder.emitPrologue(&self.codegen.emit);
@@ -1793,6 +1992,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 self.codegen.callee_saved_used,
                 @intCast(final_epilogue - prologue_start),
                 true,
+                try self.commitFrameMarks(marks_before, prologue_marks_start, body_start, prologue_at, prologue_size),
             );
             try self.maybeDrainRcHelpers();
             try self.finishImage();
@@ -1895,6 +2095,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .general_reg,
                 .float_reg,
                 .vector_reg,
+                .resident,
                 .stack_i128,
                 .stack_str,
                 .immediate_i64,
@@ -1931,6 +2132,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     } };
                 },
                 .vector_reg,
+                .resident,
                 .stack,
                 .stack_i128,
                 .stack_str,
@@ -1977,6 +2179,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         .general_reg,
                         .float_reg,
                         .vector_reg,
+                        .resident,
                         .stack_i128,
                         .stack_str,
                         .immediate_f32,
@@ -2157,6 +2360,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         .general_reg,
                         .float_reg,
                         .vector_reg,
+                        .resident,
                         .stack_i128,
                         .stack_str,
                         .immediate_f32,
@@ -2209,6 +2413,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             self.codegen.freeGeneral(reg);
                         },
                         .stack => |s| try self.codegen.emitLoadStack(widths.wide64_width, addr_reg, s.offset),
+                        .resident => try self.moveToReg(index_loc, addr_reg),
                         .float_reg,
                         .vector_reg,
                         .stack_i128,
@@ -2326,6 +2531,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             const off = s.offset;
                             try self.codegen.emitLoadStack(widths.wide64_width, index_reg, off);
                         },
+                        .resident => try self.moveToReg(index_loc, index_reg),
                         .float_reg,
                         .vector_reg,
                         .stack_i128,
@@ -2961,14 +3167,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             // test src_reg, src_reg (sets SF if high bit is 1)
                             try self.codegen.emit.testRegReg(.w64, src_reg, src_reg);
                             // JS .large
-                            const large_patch = try self.codegen.emitCondJump(.sign);
+                            const large_patch = try self.emitCondJump(.sign);
 
                             // Small path: value fits in i64
                             if (is_f32)
                                 try self.codegen.emit.cvtsi2ssRegReg(.w64, freg, src_reg)
                             else
                                 try self.codegen.emit.cvtsi2sdRegReg(.w64, freg, src_reg);
-                            const done_patch = try self.codegen.emitJump();
+                            const done_patch = try self.emitJump();
 
                             // .large:
                             try self.codegen.patchJump(large_patch, self.codegen.currentOffset());
@@ -5006,6 +5212,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .general_reg,
                 .float_reg,
                 .vector_reg,
+                .resident,
                 .stack_i128,
                 .stack_str,
                 .list_stack,
@@ -5131,6 +5338,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 },
                 .general_reg,
                 .float_reg,
+                .resident,
                 .stack_i128,
                 .stack_str,
                 .list_stack,
@@ -5330,6 +5538,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             switch (loc) {
                 .stack_i128 => |offset| try self.codegen.emitLoadStackV128(result, offset),
                 .stack => |stack_loc| try self.codegen.emitLoadStackV128(result, stack_loc.offset),
+                .resident => |key| try self.codegen.emitLoadStackV128(result, stableLocationStackOffset(try self.residentHome(key))),
                 .immediate_i128 => |imm| {
                     const value = imm.get();
                     self.codegen.freeFloat(result);
@@ -5679,7 +5888,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
             try self.codegen.emitMoveV128(result, rhs.reg);
             var done_patches: [16]usize = undefined;
-            const default_done = try self.codegen.emitJump();
+            const default_done = try self.emitJump();
             for (0..16) |shift| {
                 try self.codegen.patchJump(case_patches[shift], self.codegen.currentOffset());
                 if (shift == 0) {
@@ -5698,7 +5907,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try self.codegen.emit.simdThreeReg(0x6E000000 | (@as(u32, @intCast(shift)) << 11), result, lhs.reg, rhs.reg);
                     },
                 }
-                done_patches[shift] = try self.codegen.emitJump();
+                done_patches[shift] = try self.emitJump();
             }
             const done = self.codegen.currentOffset();
             try self.codegen.patchJump(default_done, done);
@@ -6549,7 +6758,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitCmpImm(widths.word_width, count, 0);
             const zero_count_patch = try self.emitJumpIfEqual();
             try self.emitCmpImm(widths.word_width, count, kind.laneBits());
-            const out_of_range_patch = try self.codegen.emitCondJump(condCode(.above_or_equal));
+            const out_of_range_patch = try self.emitCondJump(condCode(.above_or_equal));
 
             const wide_kind: builtins.simd.Kind = if (kind == .i16x8) .i32x4 else .i64x2;
             try self.emitSimdWiden(result, vector.reg, kind, false, protected);
@@ -6617,7 +6826,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 },
             }
             self.codegen.freeFloat(high);
-            const normal_done = try self.codegen.emitJump();
+            const normal_done = try self.emitJump();
 
             try self.codegen.patchJump(out_of_range_patch, self.codegen.currentOffset());
             switch (isa) {
@@ -6628,7 +6837,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try self.codegen.emit.simdThreeReg(0x6E201C00, result, result, result);
                 },
             }
-            const range_done = try self.codegen.emitJump();
+            const range_done = try self.emitJump();
 
             try self.codegen.patchJump(zero_count_patch, self.codegen.currentOffset());
             try self.codegen.emitMoveV128(result, vector.reg);
@@ -6804,7 +7013,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitLoadImm(widths.wide64_width, product_high, 0);
             try self.emitLoadImm(widths.word_width, count, 64);
 
-            const loop = self.codegen.currentOffset();
+            const loop = try self.loopHead();
             try self.emitShiftImm(.shr, widths.wide64_width, scratch, product_low, 63);
             try self.emitShiftImm(.shl, widths.wide64_width, product_high, product_high, 1);
             try self.codegen.emitOr(widths.wide64_width, product_high, product_high, scratch);
@@ -8264,6 +8473,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// Generate code for a local lookup.
         fn generateLookup(self: *Self, local: LocalId) Allocator.Error!ValueLocation {
             const layout_idx = self.localLayout(local);
+            if (self.residency.find(localKey(local))) |index| return self.residentLocation(index);
             if (self.local_locations.get(localKey(local))) |loc| {
                 if (loc == .list_stack) {} else if (loc == .stack) {}
                 return loc;
@@ -8291,6 +8501,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn bindLocal(self: *Self, local: LocalId, value_loc: ValueLocation) Allocator.Error!void {
             const key = localKey(local);
             const local_layout = self.localLayout(local);
+            std.debug.assert(self.residency.find(key) == null);
+            if (try self.adoptResident(local, value_loc)) return;
             if (self.local_locations.get(key)) |stable_loc| {
                 try self.storeValueIntoStableLocation(stable_loc, value_loc, local_layout);
                 return;
@@ -8344,7 +8556,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
             try self.emitLoadImm(widths.scalar_width, infinity_reg, @bitCast(infinity_bits));
             try self.emitCmpReg(widths.scalar_width, masked_reg, infinity_reg);
-            const not_nan_patch = try self.codegen.emitCondJump(condCode(.below_or_equal));
+            const not_nan_patch = try self.emitCondJump(condCode(.below_or_equal));
             try self.emitLoadImm(widths.scalar_width, bits_reg, @bitCast(normalized_nan_bits));
             try self.codegen.patchJump(not_nan_patch, self.codegen.currentOffset());
         }
@@ -8377,6 +8589,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         }
                     },
                     .stack => |source| try self.codegen.emitLoadStackV128(destination.reg, source.offset),
+                    .resident,
                     .general_reg,
                     .float_reg,
                     .stack_i128,
@@ -8411,6 +8624,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .list_stack => |list_loc| try self.copyBytesToStackOffset(list_loc.struct_offset, normalized, roc_list_size),
                 .general_reg,
                 .float_reg,
+                .resident,
                 .immediate_i64,
                 .immediate_f32,
                 .immediate_f64,
@@ -8490,6 +8704,21 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try self.codegen.emitLoadStack(widths.wide64_width, temp_reg, stack_loc.offset + 8);
                     try self.codegen.emitStoreStack(widths.wide64_width, dest_offset + 8, temp_reg);
                 },
+                .resident => |key| switch (self.residentValue(key)) {
+                    .pair => |pair| {
+                        try self.codegen.emitStoreStack(widths.wide64_width, dest_offset, pair.low);
+                        try self.codegen.emitStoreStack(widths.wide64_width, dest_offset + 8, pair.high);
+                    },
+                    // The `.general_reg` case allocates before it reads its
+                    // register, so it gets a copy.
+                    .reg => {
+                        const reg = try self.ensureInGeneralReg(loc);
+                        defer self.codegen.freeGeneral(reg);
+                        try self.storeWideScalarToStackOffset(dest_offset, .{ .general_reg = reg }, signedness);
+                    },
+                    .imm64, .imm128 => residentImmediateLocation(),
+                    .home => try self.storeWideScalarToStackOffset(dest_offset, self.residentHomeLocation(key), signedness),
+                },
                 .float_reg,
                 .vector_reg,
                 .stack_str,
@@ -8525,6 +8754,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .general_reg,
                 .float_reg,
                 .vector_reg,
+                .resident,
                 .immediate_i64,
                 .immediate_f32,
                 .immediate_f64,
@@ -8689,6 +8919,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 plan.values.items[i].size = std.mem.alignForward(u32, size, alignment);
             }
             try plan.assignSlots();
+            try self.planResidency(&plan, indexes, work.items);
             const offsets = try self.allocator.alloc(i32, plan.slots.items.len);
             defer self.allocator.free(offsets);
             for (plan.slots.items, offsets) |slot, *offset| offset.* = self.codegen.allocStackSlot(slot.size);
@@ -8706,6 +8937,107 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 const rep = plan.representative(@intCast(i));
                 if (rep != i) try self.setLocalLocation(localKey(v.local), self.local_locations.get(localKey(plan.values.items[rep].local)).?);
             }
+        }
+
+        /// Record the stack plan's facts that `Residency` needs while the
+        /// procedure is emitted: each statement's position and whether it ends
+        /// its block, and the live ranges of each local that may be resident.
+        fn planResidency(self: *Self, plan: *StackPlan, indexes: *StackPlan.Indexes, planned: []const CFStmtId) Allocator.Error!void {
+            const r = &self.residency;
+            std.debug.assert(r.residents.items.len == 0);
+            r.clearRetainingCapacity();
+            try r.node_facts.resize(self.allocator, plan.nodes.items.len);
+            for (planned) |id| {
+                const node_index = indexes.nodeOf(id).?;
+                const node = plan.nodes.items[node_index];
+                const stmt = self.store.getCFStmt(id);
+                // A frame call replaces the frame and never reaches its
+                // `next`. Any other statement continues its block only when
+                // its one successor is its own `next`, which codegen emits
+                // immediately after it, and nothing else reaches that
+                // successor.
+                const frame_call = stmt == .assign_call and self.store.stmtRowOrDefault(stmt.assign_call.extra).frame_call != .ordinary;
+                const continues = !frame_call and node.succ_count == 1 and if (fallthroughStmt(stmt)) |next| blk: {
+                    const succ = plan.edges.items[node.succ.get().?].to;
+                    break :blk indexes.nodeOf(next) == succ and plan.nodes.items[succ].pred_count == 1;
+                } else false;
+                r.node_facts.items[node_index] = .{ .position = node.position, .ends_block = !continues };
+            }
+            // The indexes are cleared after planning, so take over their
+            // statement map and hand them this (empty) one to refill.
+            std.mem.swap(collections.DenseMap(CFStmtId, u32), &r.node_of_stmt, &indexes.node_of_stmt);
+            // A value that another value aliases shares its storage, and the
+            // alias reads that storage directly.
+            try r.aliased.resize(self.allocator, plan.values.items.len);
+            const aliased = r.aliased.items;
+            @memset(aliased, false);
+            for (0..plan.values.items.len) |i| {
+                const rep = plan.representative(@intCast(i));
+                if (rep != i) aliased[rep] = true;
+            }
+            for (plan.values.items, 0..) |v, i| {
+                if (aliased[i] or plan.representative(@intCast(i)) != i) continue;
+                if (v.definitions != 1 or v.mutable or v.range_len == 0) continue;
+                if (self.localDyn(v.local) != null) continue;
+                if (residentWidth(self.runtimeRepresentationLayoutIdx(self.localLayout(v.local))) == null) continue;
+                const start: u32 = @intCast(r.ranges.items.len);
+                try r.ranges.appendSlice(self.allocator, plan.ranges.items[v.range_start..][0..v.range_len]);
+                try r.eligible.put(localKey(v.local), .{ .start = start, .len = v.range_len });
+            }
+        }
+
+        /// The statement codegen emits straight after `stmt` on the same
+        /// path, or null when `stmt` branches, jumps, or ends the procedure.
+        fn fallthroughStmt(stmt: lir.CFStmt) ?CFStmtId {
+            return switch (stmt) {
+                inline .init_uninitialized,
+                .assign_ref,
+                .assign_literal,
+                .assign_call,
+                .assign_call_erased,
+                .assign_packed_erased_fn,
+                .assign_low_level,
+                .assign_list,
+                .assign_struct,
+                .assign_tag,
+                .store_struct,
+                .store_tag,
+                .set_local,
+                .debug,
+                .expect,
+                .dyn,
+                .incref,
+                .decref,
+                .decref_if_initialized,
+                .free,
+                => |s| s.next,
+                .expect_err,
+                .runtime_error,
+                .comptime_exhaustiveness_failed,
+                .switch_stmt,
+                .switch_initialized_payload,
+                .str_match,
+                .str_match_set,
+                .join,
+                .jump,
+                .ret,
+                .crash,
+                => null,
+            };
+        }
+
+        const ResidentWidth = enum { word, pair };
+
+        /// How many registers a local of this runtime layout occupies while
+        /// resident, or null if it is never resident. Narrower integers and
+        /// booleans are excluded because their consumers rely on the
+        /// extension a sized stack load performs.
+        fn residentWidth(rep: layout.Idx) ?ResidentWidth {
+            return switch (rep) {
+                .u64, .i64, .opaque_ptr => .word,
+                .u128, .i128, .dec => .pair,
+                .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .f32, .f64, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => null,
+            };
         }
 
         fn generateRefOp(self: *Self, op: lir.RefOp, target_layout: layout.Idx) Allocator.Error!ValueLocation {
@@ -8890,7 +9222,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 return .{ .general_reg = overflow_reg };
                             }
                             try self.emitCmpImm(widths.word_width, overflow_reg, 0);
-                            try self.emitCrashOnCond(condCode(.not_equal), checkedOverflowMessage(entry.op));
+                            try self.emitCrashOnCond(condCode(.not_equal), checkedOverflowMessage(entry.op, operand_layout));
                             self.codegen.freeGeneral(overflow_reg);
                         }
                     } else if (checked_op) |tag| try self.emitCheckedIntAddSubOverflow(tag, result_reg, operand_layout, is_unsigned);
@@ -8914,7 +9246,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 return .{ .general_reg = overflow_reg };
                             }
                             try self.emitCmpImm(widths.word_width, overflow_reg, 0);
-                            try self.emitCrashOnCond(condCode(.not_equal), checkedOverflowMessage(entry.op));
+                            try self.emitCrashOnCond(condCode(.not_equal), checkedOverflowMessage(entry.op, operand_layout));
                             self.codegen.freeGeneral(overflow_reg);
                         }
                     } else if (checked_op) |tag| try self.emitCheckedIntAddSubOverflow(tag, result_reg, operand_layout, is_unsigned);
@@ -8994,9 +9326,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         }
 
                         try self.emitCmpImm(widths.scalar_width, sign_check_reg, 0);
-                        const same_sign_patch = try self.codegen.emitCondJump(condCode(.greater_or_equal));
+                        const same_sign_patch = try self.emitCondJump(condCode(.greater_or_equal));
                         try self.codegen.emitAdd(widths.scalar_width, result_reg, result_reg, divisor_reg);
-                        const done_patch = try self.codegen.emitJump();
+                        const done_patch = try self.emitJump();
 
                         const skip_adjust_offset = self.codegen.currentOffset();
                         try self.codegen.patchJump(same_sign_patch, skip_adjust_offset);
@@ -9154,7 +9486,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             operand_layout: layout.Idx,
             is_unsigned: bool,
         ) Allocator.Error!void {
-            const message = checkedOverflowMessage(op);
+            const message = checkedOverflowMessage(op, operand_layout);
 
             switch (operand_layout) {
                 .u8, .u16, .u32, .i8, .i16, .i32 => try self.emitNarrowIntRangeCheck(result_reg, operand_layout, message),
@@ -9205,8 +9537,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         }
 
         fn emitCrashOnCond(self: *Self, cond: Condition, message: []const u8) Allocator.Error!void {
-            const crash_patch = try self.codegen.emitCondJump(cond);
-            const done_patch = try self.codegen.emitJump();
+            const crash_patch = try self.emitCondJump(cond);
+            const done_patch = try self.emitJump();
             try self.codegen.patchJump(crash_patch, self.codegen.currentOffset());
             try self.emitRocCrash(message);
             try self.emitTrap();
@@ -9224,7 +9556,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitCmpRegImm64(widths.scalar_width, lhs_reg, lowest);
             const lhs_not_lowest = try self.emitJumpIfNotEqual();
             try self.emitCmpRegImm64(widths.scalar_width, rhs_reg, -1);
-            try self.emitCrashOnCond(condCode(.equal), checkedOverflowMessage(op));
+            try self.emitCrashOnCond(condCode(.equal), checkedOverflowMessage(op, operand_layout));
             try self.codegen.patchJump(lhs_not_lowest, self.codegen.currentOffset());
         }
 
@@ -9241,7 +9573,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitCmpRegImm64(widths.scalar_width, rhs_reg, -1);
             const rhs_not_neg_one = try self.emitJumpIfNotEqual();
             try self.emitLoadImm(widths.scalar_width, result_reg, 0);
-            const done_patch = try self.codegen.emitJump();
+            const done_patch = try self.emitJump();
             const normal_offset = self.codegen.currentOffset();
             try self.codegen.patchJump(lhs_not_lowest, normal_offset);
             try self.codegen.patchJump(rhs_not_neg_one, normal_offset);
@@ -9257,7 +9589,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             operand_layout: layout.Idx,
             is_unsigned: bool,
         ) Allocator.Error!void {
-            const message = checkedOverflowMessage(op);
+            const message = checkedOverflowMessage(op, operand_layout);
             switch (operand_layout) {
                 .u8,
                 .u16,
@@ -9331,7 +9663,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             op: lir.LowLevel,
             operand_layout: layout.Idx,
         ) Allocator.Error!void {
-            const message = checkedOverflowMessage(op);
+            const message = checkedOverflowMessage(op, operand_layout);
 
             switch (operand_layout) {
                 .u128 => try self.emitCrashOnCond(unsignedAddSubOverflowCond(op), message),
@@ -9392,8 +9724,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             };
         }
 
-        fn checkedOverflowMessage(op: lir.LowLevel) []const u8 {
-            return CheckedArithmetic.overflowMessage(op) orelse base.invariant("LIR/codegen invariant violated: {t} has no overflow message", .{op});
+        fn checkedOverflowMessage(op: lir.LowLevel, operand_layout: layout.Idx) []const u8 {
+            return CheckedArithmetic.overflowMessageForLayout(op, operand_layout) orelse base.invariant("LIR/codegen invariant violated: {t} has no overflow message for layout {d}", .{ op, @backingInt(operand_layout) });
         }
 
         fn checkedZeroDenominatorMessage(op: lir.LowLevel, operand_layout: layout.Idx) []const u8 {
@@ -9481,7 +9813,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 return .{ .general_reg = overflow_reg };
                             }
                             try self.emitCmpImm(widths.word_width, overflow_reg, 0);
-                            try self.emitCrashOnCond(condCode(.not_equal), checkedOverflowMessage(entry.op));
+                            try self.emitCrashOnCond(condCode(.not_equal), checkedOverflowMessage(entry.op, operand_layout));
                             self.codegen.freeGeneral(overflow_reg);
                         }
                     } else if (checked_op) |tag| try self.emitCheckedI128AddSubOverflow(tag, operand_layout);
@@ -9499,7 +9831,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             return .{ .general_reg = overflow_reg };
                         }
                         try self.emitCmpImm(widths.word_width, overflow_reg, 0);
-                        try self.emitCrashOnCond(condCode(.not_equal), checkedOverflowMessage(entry.op));
+                        try self.emitCrashOnCond(condCode(.not_equal), checkedOverflowMessage(entry.op, operand_layout));
                         self.codegen.freeGeneral(overflow_reg);
                     } else if (checked_op) |_| {
                         base.invariant("LIR/codegen invariant violated: i128 multiply reached unhandled checked op {t}", .{op});
@@ -10345,7 +10677,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitCmpRegImm64(widths.wide64_width, rhs_parts.low, -1);
             const rhs_low_not_neg_one = try self.emitJumpIfNotEqual();
             try self.emitCmpRegImm64(widths.wide64_width, rhs_parts.high, -1);
-            try self.emitCrashOnCond(condCode(.equal), checkedOverflowMessage(op));
+            try self.emitCrashOnCond(condCode(.equal), checkedOverflowMessage(op, operand_layout));
 
             const normal_offset = self.codegen.currentOffset();
             try self.codegen.patchJump(lhs_low_not_zero, normal_offset);
@@ -10374,7 +10706,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
             try self.emitLoadImm(widths.wide64_width, result_low, 0);
             try self.emitLoadImm(widths.wide64_width, result_high, 0);
-            const done_patch = try self.codegen.emitJump();
+            const done_patch = try self.emitJump();
 
             const normal_offset = self.codegen.currentOffset();
             try self.codegen.patchJump(lhs_low_not_zero, normal_offset);
@@ -10855,6 +11187,21 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .stack_i128 => |offset| {
                     try self.codegen.emitLoadStack(widths.wide64_width, low_reg, offset);
                     try self.codegen.emitLoadStack(widths.wide64_width, high_reg, offset + 8);
+                },
+                .resident => |key| switch (self.residentValue(key)) {
+                    .pair => |pair| {
+                        try self.emitMovRegReg(widths.wide64_width, low_reg, pair.low);
+                        try self.emitMovRegReg(widths.wide64_width, high_reg, pair.high);
+                    },
+                    .reg => |reg| {
+                        try self.emitMovRegReg(widths.wide64_width, low_reg, reg);
+                        try self.emitSignExtendHighReg(high_reg, low_reg, signedness);
+                    },
+                    .imm64, .imm128 => residentImmediateLocation(),
+                    .home => {
+                        self.freeGenerals(.{ low_reg, high_reg });
+                        return self.getI128Parts(self.residentHomeLocation(key), signedness);
+                    },
                 },
                 .immediate_i64 => |val| {
                     // Sign-extend to 128 bits
@@ -11622,6 +11969,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 },
                 .float_reg,
                 .vector_reg,
+                .resident,
                 .immediate_f32,
                 .immediate_f64,
                 .immediate_i128,
@@ -12763,11 +13111,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 switch (isa) {
                     .aarch64 => {
                         try self.codegen.emit.cmpRegImm12(.w64, len_reg, 0);
-                        break :blk try self.codegen.emitCondJump(.mi);
+                        break :blk try self.emitCondJump(.mi);
                     },
                     .x86_64 => {
                         try self.codegen.emit.testRegReg(.w64, len_reg, len_reg);
-                        break :blk try self.codegen.emitCondJump(.sign);
+                        break :blk try self.emitCondJump(.sign);
                     },
                 }
             };
@@ -13150,7 +13498,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             payload_reg,
                             count_slot,
                         );
-                        try done_patches.append(self.allocator, try self.codegen.emitJump());
+                        try done_patches.append(self.allocator, try self.emitJump());
                         try self.codegen.patchJump(skip_patch, self.codegen.currentOffset());
                     }
 
@@ -13195,7 +13543,16 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
 
             const helper_region_start = self.codegen.currentOffset();
+            // The statement being emitted jumps over the helper's body, so
+            // the jump does not split its paths.
             const skip_jump = try self.codegen.emitJump();
+
+            // The helper is a separate function: the enclosing statement's
+            // residents are not its own to write home or evict.
+            var helper_residency: Residency = .init(self.allocator);
+            defer helper_residency.deinit(self.allocator);
+            std.mem.swap(Residency, &self.residency, &helper_residency);
+            errdefer std.mem.swap(Residency, &self.residency, &helper_residency);
 
             const saved_stack_offset = self.codegen.stack_offset;
             const saved_callee_saved_used = self.codegen.callee_saved_used;
@@ -13225,6 +13582,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
             const body_start = self.codegen.currentOffset();
             const relocs_before = self.codegen.relocations.items.len;
+
+            const marks_before = self.frame_marks.list.items.len;
             try self.recordCompiledRcHelper(cache_key, body_start);
 
             errdefer {
@@ -13279,6 +13638,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .x86_64 => @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE),
                 };
                 var builder = CodeGen.DeferredFrameBuilder.init();
+                builder.setMarks(&self.frame_marks, self.allocator);
                 builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                 builder.setStackSize(actual_locals);
                 try builder.emitEpilogue(&self.codegen.emit);
@@ -13291,17 +13651,19 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             // move it in front.
             const final_offset = body_start;
             const prologue_at = self.codegen.currentOffset();
+            const prologue_marks_start = self.frame_marks.list.items.len;
             const helper_stack_alloc: u32 = switch (isa) {
                 .x86_64 => @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE),
                 .aarch64 => @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE),
             };
             const helper_frame_size: u32 = switch (isa) {
                 .x86_64 => blk: {
-                    try self.codegen.emitPrologueWithAlloc(helper_stack_alloc);
+                    try self.codegen.emitPrologueWithAllocAndStackProbe(helper_stack_alloc, false, &self.frame_marks);
                     break :blk helper_stack_alloc;
                 },
                 .aarch64 => blk: {
                     var frame_builder = CodeGen.DeferredFrameBuilder.init();
+                    frame_builder.setMarks(&self.frame_marks, self.allocator);
                     frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                     frame_builder.setStackSize(helper_stack_alloc);
                     _ = try frame_builder.emitPrologue(&self.codegen.emit);
@@ -13338,6 +13700,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 helper_callee_saved_mask,
                 helper_epilogue_offset,
                 true,
+                try self.commitFrameMarks(marks_before, prologue_marks_start, body_start, prologue_at, prologue_size),
             );
 
             self.codegen.stack_offset = saved_stack_offset;
@@ -13347,6 +13710,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.codegen.free_float = saved_free_float;
             self.ret_ptr_slot = saved_ret_ptr_slot;
             self.uses_caller_stack_arg_base = saved_uses_caller_stack_arg_base;
+            std.mem.swap(Residency, &self.residency, &helper_residency);
 
             try self.codegen.patchJump(skip_jump, self.codegen.currentOffset());
             try self.code_regions.append(self.allocator, .{
@@ -13431,6 +13795,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     }
                     const shifted = val >> @intCast(field_offset * 8);
                     break :blk ValueLocation{ .immediate_i64 = shifted };
+                },
+                .resident => |key| blk: {
+                    const field_base = stableLocationStackOffset(try self.residentHome(key)) + @as(i32, @intCast(field_offset));
+                    break :blk self.fieldLocationFromLayout(field_base, field_size, actual_field_layout_idx);
                 },
                 .float_reg,
                 .vector_reg,
@@ -13522,6 +13890,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .general_reg,
                     .float_reg,
                     .vector_reg,
+                    .resident,
                     .immediate_i64,
                     .immediate_f32,
                     .immediate_f64,
@@ -13604,6 +13973,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .general_reg,
                     .float_reg,
                     .vector_reg,
+                    .resident,
                     .immediate_i64,
                     .immediate_f32,
                     .immediate_f64,
@@ -14189,11 +14559,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             if (size != 0) {
                 const offset = try self.ensureOnStack(value_loc, size);
                 const to, const temp = try self.allocTempGenerals(2);
-                try self.emitLoad(widths.word_width, to, frame_ptr, self.localSlot(target_local));
+                try self.emitLoad(widths.word_width, to, frame_ptr, try self.localSlot(target_local));
                 try self.copyChunked(temp, frame_ptr, offset, to, 0, size);
                 self.freeGenerals(.{ temp, to });
             }
-            try self.emitDriveInto(drive, .{ .dynamic = self.localSlot(target_local) });
+            try self.emitDriveInto(drive, .{ .dynamic = try self.localSlot(target_local) });
         }
 
         /// Replace this procedure's frame with a call to `call.proc`, whose
@@ -14235,7 +14605,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 const param_ref = GuardedList.at(param_refs, i);
                 const expected_layout = self.localLayout(param_ref);
                 if (self.localDyn(param_ref) != null) {
-                    const address = if (call.frame_call == .relocate) moved[i] else self.localSlot(arg_ref);
+                    const address = if (call.frame_call == .relocate) moved[i] else try self.localSlot(arg_ref);
                     try self.scratch_arg_infos.append(.{ .loc = self.stackLocationForLayout(expected_layout, address), .layout_idx = expected_layout, .num_regs = 1 });
                     continue;
                 }
@@ -14399,7 +14769,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try self.codegen.emit.pcRelAddrSequence(tail_call_target_reg, .IP0, 0, 0, false);
                         try self.pending_proc_addrs.append(self.allocator, .{ .instr_offset = anchor, .target_proc = call.proc });
                     }
-                    try self.tail_exit_patches.append(self.allocator, try self.codegen.emitJump());
+                    try self.tail_exit_patches.append(self.allocator, try self.emitJump());
                 },
                 .x86_64 => {
                     // Restore the callee-saved registers through the shared
@@ -14416,6 +14786,16 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         // before the block moves over them.
                         try self.codegen.emit.movRegMem(.w64, .R10, .RBP, 8);
                         try self.codegen.emit.movRegMem(.w64, .RAX, .RBP, 0);
+                        // From here the caller's frame pointer is in rax
+                        // (DWARF 0) and the return address in r10 (DWARF 10);
+                        // the shared exit restored the callee-saved registers.
+                        try self.frame_marks.note(self.allocator, self.codegen.currentOffset(), .{
+                            .cfa_base = .fp,
+                            .cfa_offset = 16,
+                            .fp = .{ .reg = 0 },
+                            .ra = .{ .reg = 10 },
+                            .callee_saved = false,
+                        });
                         var remaining = callee_pop;
                         while (remaining > 0) {
                             remaining -= 8;
@@ -14426,12 +14806,16 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try self.codegen.emit.movMemReg(.w64, .RSP, 0, .R10);
                         try self.codegen.emit.movRegReg(.w64, .RBP, .RAX);
                     }
+                    // The frame is gone: the stack is as the callee's entry
+                    // expects it, the return address on top.
+                    try self.frame_marks.note(self.allocator, self.codegen.currentOffset(), FrameBuilder.unframedState(.x86_64, 8));
                     if (proc.code_start.get()) |code_start| {
                         try self.emitInternalCodeAddress(.{ .proc = proc.id }, code_start, tail_call_target_reg);
                     } else {
                         try self.emitPendingProcAddress(call.proc, tail_call_target_reg);
                     }
                     try self.codegen.emit.jmpReg(tail_call_target_reg);
+                    try self.frame_marks.note(self.allocator, self.codegen.currentOffset(), FrameBuilder.framedState(.x86_64, 0));
                 },
             }
         }
@@ -14447,7 +14831,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 if (self.localDyn(GuardedList.at(param_refs, i)) == null) continue;
                 const arg_ref = GuardedList.at(arg_refs, i);
                 if (self.localDyn(arg_ref)) |dyn| {
-                    try self.emitLoad(widths.word_width, desc_reg, frame_ptr, self.localSlot(dyn.desc));
+                    try self.emitLoad(widths.word_width, desc_reg, frame_ptr, try self.localSlot(dyn.desc));
                     try self.emitLoad(.w32, size, desc_reg, desc_size_offset);
                 } else {
                     try self.emitLoadImm(widths.word_width, size, self.getLayoutSize(self.localLayout(arg_ref)));
@@ -14485,7 +14869,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try self.emitDescCopy(dyn.desc, .{ .dynamic = moved[i] }, arg_ref);
                 } else {
                     const arg_size = self.getLayoutSize(self.localLayout(arg_ref));
-                    if (arg_size != 0) try self.copyChunked(offset, frame_ptr, self.localSlot(arg_ref), address, 0, arg_size);
+                    if (arg_size != 0) try self.copyChunked(offset, frame_ptr, try self.localSlot(arg_ref), address, 0, arg_size);
                     self.freeGenerals(.{ offset, address });
                 }
             }
@@ -15261,9 +15645,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         ///
         /// RETURNS: The patch location (where the displacement bytes are) for later patching.
         fn emitJumpIfNotEqual(self: *Self) Allocator.Error!usize {
+            try self.beforeInternalControlFlow();
             switch (isa) {
                 .aarch64 => {
-                    return self.codegen.emitCondJump(.ne);
+                    return self.emitCondJump(.ne);
                 },
                 .x86_64 => {
                     // JNE (jump if not equal) with placeholder offset
@@ -15280,7 +15665,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn emitJumpIfEqual(self: *Self) Allocator.Error!usize {
             switch (isa) {
                 .aarch64 => {
-                    return self.codegen.emitCondJump(.eq);
+                    return self.emitCondJump(.eq);
                 },
                 .x86_64 => {
                     // JE (jump if equal) with placeholder offset
@@ -15464,6 +15849,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try self.emitMovRegReg(widths.scalar_width, target_reg, src_reg);
                     }
                 },
+                .resident => |key| switch (self.residentValue(key)) {
+                    .reg => |src_reg| try self.emitMovRegReg(widths.scalar_width, target_reg, src_reg),
+                    // Only the low word, as for `.stack_i128`.
+                    .pair => |pair| try self.emitMovRegReg(widths.scalar_width, target_reg, pair.low),
+                    .imm64, .imm128 => residentImmediateLocation(),
+                    .home => try self.moveToReg(self.residentHomeLocation(key), target_reg),
+                },
                 .immediate_i64 => |val| {
                     try self.emitLoadImm(widths.scalar_width, target_reg, val);
                 },
@@ -15537,6 +15929,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .general_reg,
                 .float_reg,
                 .vector_reg,
+                .resident,
                 .immediate_i64,
                 .immediate_f32,
                 .immediate_f64,
@@ -15563,7 +15956,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         }
 
         /// Determine whether an argument must use the 128-bit ABI (two registers).
-        fn argNeedsI128Abi(_: *Self, arg_loc: ValueLocation, arg_layout: ?layout.Idx) bool {
+        fn argNeedsI128Abi(self: *Self, arg_loc: ValueLocation, arg_layout: ?layout.Idx) bool {
             if (arg_layout) |al| {
                 return al == .dec or al == .i128 or al == .u128;
             }
@@ -15571,6 +15964,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return switch (arg_loc) {
                 .stack_i128 => true,
                 .immediate_i128 => |imm| immediateI128NeedsWideAbi(imm.get()),
+                .resident => |key| switch (self.residentValue(key)) {
+                    .pair => true,
+                    .reg => false,
+                    .home => |width| width == .pair,
+                    .imm64, .imm128 => residentImmediateLocation(),
+                },
                 .general_reg,
                 .float_reg,
                 .vector_reg,
@@ -15676,6 +16075,15 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 },
                 .general_reg => |reg| {
                     try self.emitStore(widths.word_width, stack_ptr, stack_offset, reg);
+                },
+                .resident => |key| switch (self.residentValue(key)) {
+                    .reg => |reg| try self.emitStore(widths.word_width, stack_ptr, stack_offset, reg),
+                    .pair => |pair| {
+                        try self.emitStore(widths.wide64_width, stack_ptr, stack_offset, pair.low);
+                        if (num_regs > 1) try self.emitStore(widths.wide64_width, stack_ptr, stack_offset + 8, pair.high);
+                    },
+                    .imm64, .imm128 => residentImmediateLocation(),
+                    .home => try self.spillArgToStack(self.residentHomeLocation(key), arg_layout, stack_offset, num_regs),
                 },
                 .float_reg, .vector_reg, .immediate_f32, .immediate_f64, .noreturn => {
                     if (arg_layout == .f32) {
@@ -16016,7 +16424,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// Semantic values are materialized to `local_locations`; exhausting this pool
         /// therefore indicates an internal lifetime bug rather than source-level pressure.
         fn allocTempGeneral(self: *Self) Allocator.Error!GeneralReg {
-            return self.codegen.allocGeneral() orelse base.invariant(
+            if (self.codegen.allocGeneral()) |reg| return reg;
+            if (try self.evictResident()) return self.codegen.allocGeneral().?;
+            base.invariant(
                 "LirCodeGen invariant violated: bounded instruction selection exhausted the general-register pool",
                 .{},
             );
@@ -16095,6 +16505,383 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn isPersistentVectorReg(self: *const Self, reg: FloatReg) bool {
             return (self.vector_local_mask & floatRegMask(reg)) != 0;
+        }
+
+        /// Emit an unconditional jump to be patched later.
+        fn emitJump(self: *Self) Allocator.Error!usize {
+            try self.beforeInternalControlFlow();
+            return self.codegen.emitJump();
+        }
+
+        /// Emit a conditional jump to be patched later.
+        fn emitCondJump(self: *Self, cond: anytype) Allocator.Error!usize {
+            try self.beforeInternalControlFlow();
+            return self.codegen.emitCondJump(cond);
+        }
+
+        /// The offset of a loop head that a later jump returns to.
+        fn loopHead(self: *Self) Allocator.Error!usize {
+            try self.beforeInternalControlFlow();
+            return self.codegen.currentOffset();
+        }
+
+        /// Write home every resident held in registers before the statement
+        /// being emitted first branches or loops. Every later point of the
+        /// statement then finds each of them at home on every path, so an
+        /// eviction there frees registers without a write that only some
+        /// paths would run. Writes only registers, so flags a pending
+        /// conditional jump tests survive.
+        fn beforeInternalControlFlow(self: *Self) Allocator.Error!void {
+            const r = &self.residency;
+            if (r.branched) return;
+            r.branched = true;
+            for (r.residents.items, 0..) |resident, index| switch (resident.value) {
+                .reg, .pair => try self.storeResidentAt(index),
+                .imm64, .imm128, .home => {},
+            };
+        }
+
+        /// Take a callee-saved register for a resident local, if one is free.
+        /// Temporaries take caller-saved registers first, so residents use
+        /// registers instruction selection rarely needs.
+        fn allocResidentReg(self: *Self) ?GeneralReg {
+            // A frame-replacing call addresses the caller's stack arguments
+            // through this register, so no resident takes it.
+            const available = self.codegen.callee_saved_available & ~generalRegBit(caller_stack_arg_base_reg);
+            if (available == 0) return null;
+            const bit: u5 = @intCast(@ctz(available));
+            self.codegen.callee_saved_available &= ~(@as(u32, 1) << bit);
+            self.codegen.callee_saved_used |= @as(@TypeOf(self.codegen.callee_saved_used), 1) << @intCast(bit);
+            return @fromBackingInt(@intCast(bit));
+        }
+
+        fn isCalleeSavedGeneral(reg: GeneralReg) bool {
+            return (CodeGen.CALLEE_SAVED_GENERAL_MASK & generalRegBit(reg)) != 0;
+        }
+
+        /// Set up residency for the statement about to be emitted: drop the
+        /// residents whose live range ended before it, and if it ends its
+        /// block, write home every resident that may be read after it. A
+        /// resident whose last read is this statement stays in its registers
+        /// through it; if a branch environment capture releases it partway,
+        /// that capture writes it home.
+        fn beginStmtResidency(self: *Self, stmt_id: CFStmtId) Allocator.Error!void {
+            const r = &self.residency;
+            const node_index = r.node_of_stmt.get(stmt_id) orelse base.invariant(
+                "LirCodeGen invariant violated: statement {d} was emitted without a stack plan position",
+                .{@backingInt(stmt_id)},
+            );
+            const facts = r.node_facts.items[node_index];
+            r.position = facts.position;
+            var i: usize = 0;
+            while (i < r.residents.items.len) {
+                if (r.residents.items[i].end <= facts.position) {
+                    self.dropResidentAt(i);
+                } else {
+                    r.residents.items[i].read_in_stmt = false;
+                    i += 1;
+                }
+            }
+            r.ends_block = facts.ends_block;
+            r.adopting = !facts.ends_block;
+            r.branched = false;
+            if (facts.ends_block) {
+                var index: usize = 0;
+                while (index < r.residents.items.len) {
+                    const resident = r.residents.items[index];
+                    const dead_after = resident.only_range and resident.end <= facts.position + 1;
+                    if (dead_after or resident.stored) {
+                        index += 1;
+                    } else {
+                        // Writing an immediate may take a temporary, whose
+                        // eviction reorders the residents.
+                        try self.storeResidentAt(index);
+                        index = 0;
+                    }
+                }
+            }
+        }
+
+        /// A statement that ends its block leaves no residents behind.
+        fn endStmtResidency(self: *Self) void {
+            if (self.residency.ends_block) {
+                self.dropAllResidents();
+            } else {
+                var i: usize = 0;
+                while (i < self.residency.residents.items.len) {
+                    if (self.residency.residents.items[i].value == .home) self.dropResidentAt(i) else i += 1;
+                }
+            }
+            self.residency.ends_block = false;
+            self.residency.adopting = false;
+            self.residency.branched = false;
+        }
+
+        /// Keep `value_loc`, the value of `local`'s only definition, resident
+        /// if `local` may be and it can be held without a store. Returns
+        /// whether it did.
+        fn adoptResident(self: *Self, local: LocalId, value_loc: ValueLocation) Allocator.Error!bool {
+            const r = &self.residency;
+            if (!r.adopting) return false;
+            const key = localKey(local);
+            const span = r.eligible.get(key) orelse return false;
+            std.debug.assert(r.find(key) == null);
+            const end = for (r.ranges.items[span.start..][0..span.len]) |range| {
+                if (range.start <= r.position and r.position < range.end) break range.end;
+            } else return false;
+            const local_layout = self.localLayout(local);
+            const width = residentWidth(self.runtimeRepresentationLayoutIdx(local_layout)).?;
+            const home_offset = stableLocationStackOffset(self.local_locations.get(key) orelse base.invariant(
+                "LirCodeGen invariant violated: resident-eligible local key {d} has no home slot",
+                .{key},
+            ));
+            // A value produced straight into the home slot needs no store.
+            var stored = false;
+            const value: Residency.Value = switch (self.coerceImmediateToLayout(value_loc, local_layout)) {
+                .immediate_i64 => |imm| switch (width) {
+                    .word => .{ .imm64 = imm },
+                    .pair => .{ .imm128 = .of(imm) },
+                },
+                .immediate_i128 => |imm| switch (width) {
+                    .word => return false,
+                    .pair => .{ .imm128 = imm },
+                },
+                .general_reg => |reg| switch (width) {
+                    .word => blk: {
+                        if (isCalleeSavedGeneral(reg) and reg != caller_stack_arg_base_reg) break :blk .{ .reg = reg };
+                        const home = self.allocResidentReg() orelse return false;
+                        try self.emitMovRegReg(widths.wide64_width, home, reg);
+                        self.codegen.freeGeneral(reg);
+                        break :blk .{ .reg = home };
+                    },
+                    .pair => return false,
+                },
+                .stack => |stack_loc| switch (width) {
+                    .word => blk: {
+                        if (stack_loc.size != .qword) return false;
+                        const home = self.allocResidentReg() orelse return false;
+                        try self.codegen.emitLoadStack(widths.wide64_width, home, stack_loc.offset);
+                        stored = stack_loc.offset == home_offset;
+                        break :blk .{ .reg = home };
+                    },
+                    .pair => return false,
+                },
+                .stack_i128 => |offset| switch (width) {
+                    .word => return false,
+                    .pair => blk: {
+                        const low = self.allocResidentReg() orelse return false;
+                        const high = self.allocResidentReg() orelse {
+                            self.codegen.freeGeneral(low);
+                            return false;
+                        };
+                        try self.codegen.emitLoadStack(widths.wide64_width, low, offset);
+                        try self.codegen.emitLoadStack(widths.wide64_width, high, offset + 8);
+                        stored = offset == home_offset;
+                        break :blk .{ .pair = .{ .low = low, .high = high } };
+                    },
+                },
+                .resident => |source_key| blk: {
+                    const source = r.residents.items[r.find(source_key).?].value;
+                    switch (source) {
+                        .imm64, .imm128 => residentImmediateLocation(),
+                        .home => return self.adoptResident(local, self.residentHomeLocation(source_key)),
+                        .reg => |src| {
+                            if (width != .word) return false;
+                            const home = self.allocResidentReg() orelse return false;
+                            try self.emitMovRegReg(widths.wide64_width, home, src);
+                            break :blk .{ .reg = home };
+                        },
+                        .pair => |src| {
+                            if (width != .pair) return false;
+                            const low = self.allocResidentReg() orelse return false;
+                            const high = self.allocResidentReg() orelse {
+                                self.codegen.freeGeneral(low);
+                                return false;
+                            };
+                            try self.emitMovRegReg(widths.wide64_width, low, src.low);
+                            try self.emitMovRegReg(widths.wide64_width, high, src.high);
+                            break :blk .{ .pair = .{ .low = low, .high = high } };
+                        },
+                    }
+                },
+                .float_reg, .vector_reg, .stack_str, .list_stack, .immediate_f32, .immediate_f64, .noreturn => return false,
+            };
+            try r.residents.append(self.allocator, .{
+                .key = key,
+                .value = value,
+                .end = end,
+                .only_range = span.len == 1,
+                .stored = stored,
+                .read_in_stmt = false,
+            });
+            return true;
+        }
+
+        /// The location a lookup of a resident local gives.
+        fn residentLocation(self: *Self, index: usize) ValueLocation {
+            const resident = &self.residency.residents.items[index];
+            resident.read_in_stmt = true;
+            return switch (resident.value) {
+                .reg, .pair => .{ .resident = resident.key },
+                .imm64 => |imm| .{ .immediate_i64 = imm },
+                .imm128 => |imm| .{ .immediate_i128 = imm },
+                .home => self.local_locations.get(resident.key).?,
+            };
+        }
+
+        /// A lookup gives an immediate resident as its immediate, so no
+        /// `resident` location names one.
+        fn residentImmediateLocation() noreturn {
+            base.invariant("LirCodeGen invariant violated: a resident location names an immediate", .{});
+        }
+
+        fn residentValue(self: *const Self, key: u32) Residency.Value {
+            const index = self.residency.find(key) orelse base.invariant(
+                "LirCodeGen invariant violated: resident location for local key {d} outlived its residency",
+                .{key},
+            );
+            return self.residency.residents.items[index].value;
+        }
+
+        /// Write the resident at `index` to its home slot unless it is there.
+        fn storeResidentAt(self: *Self, index: usize) Allocator.Error!void {
+            const resident = self.residency.residents.items[index];
+            if (resident.stored) return;
+            try self.writeResidentHome(resident);
+            // Writing an immediate may take a temporary, whose eviction
+            // reorders the residents; it never evicts an immediate.
+            const now = self.residency.find(resident.key).?;
+            self.residency.residents.items[now].stored = true;
+        }
+
+        /// The home slot of the resident at `index`, written first if it does
+        /// not hold the value yet. Once the statement being emitted has
+        /// branched, the write runs on only some of its paths, so it serves
+        /// only the reads that follow it there and the resident is not marked
+        /// as stored.
+        fn residentHomeAt(self: *Self, index: usize) Allocator.Error!ValueLocation {
+            const resident = self.residency.residents.items[index];
+            if (self.residency.branched) {
+                try self.writeResidentHome(resident);
+            } else {
+                try self.storeResidentAt(index);
+            }
+            return self.local_locations.get(resident.key).?;
+        }
+
+        /// Write `resident` to its home slot unless it is there.
+        fn writeResidentHome(self: *Self, resident: Residency.Resident) Allocator.Error!void {
+            if (resident.stored) return;
+            const home = self.local_locations.get(resident.key) orelse base.invariant(
+                "LirCodeGen invariant violated: resident local key {d} has no home slot",
+                .{resident.key},
+            );
+            const offset = stableLocationStackOffset(home);
+            switch (resident.value) {
+                .reg => |reg| try self.codegen.emitStoreStack(widths.wide64_width, offset, reg),
+                .pair => |pair| {
+                    try self.codegen.emitStoreStack(widths.wide64_width, offset, pair.low);
+                    try self.codegen.emitStoreStack(widths.wide64_width, offset + 8, pair.high);
+                },
+                .imm64 => |imm| try self.copyBytesToStackOffset(offset, .{ .immediate_i64 = imm }, 8),
+                .imm128 => |imm| try self.copyBytesToStackOffset(offset, .{ .immediate_i128 = imm }, 16),
+                .home => base.invariant("LirCodeGen invariant violated: resident local key {d} was released before being written home", .{resident.key}),
+            }
+        }
+
+        fn storeAllResidents(self: *Self) Allocator.Error!void {
+            var index: usize = 0;
+            while (index < self.residency.residents.items.len) {
+                if (self.residency.residents.items[index].stored) {
+                    index += 1;
+                } else {
+                    // Writing an immediate may take a temporary, whose
+                    // eviction reorders the residents.
+                    try self.storeResidentAt(index);
+                    index = 0;
+                }
+            }
+        }
+
+        /// Release the resident at `index` without writing it home.
+        fn dropResidentAt(self: *Self, index: usize) void {
+            const resident = self.residency.residents.swapRemove(index);
+            switch (resident.value) {
+                .reg => |reg| self.codegen.freeGeneral(reg),
+                .pair => |pair| self.freeGenerals(.{ pair.low, pair.high }),
+                .imm64, .imm128, .home => {},
+            }
+        }
+
+        fn dropAllResidents(self: *Self) void {
+            while (self.residency.residents.items.len > 0) self.dropResidentAt(self.residency.residents.items.len - 1);
+        }
+
+        /// Write every resident home and release it: a branch environment, a
+        /// merge, or a jump must find every value in its home slot.
+        fn retireAllResidents(self: *Self) Allocator.Error!void {
+            try self.storeAllResidents();
+            self.dropAllResidents();
+        }
+
+        /// The home slot of a resident local, written first if it does not
+        /// hold the value yet. The local stays resident.
+        fn residentHome(self: *Self, key: u32) Allocator.Error!ValueLocation {
+            const index = self.residency.find(key) orelse base.invariant(
+                "LirCodeGen invariant violated: resident location for local key {d} outlived its residency",
+                .{key},
+            );
+            return self.residentHomeAt(index);
+        }
+
+        /// Free registers held by a resident local by writing it home.
+        /// One the statement being emitted has not read is released; failing
+        /// that, one it has read stays readable at home until the statement
+        /// ends. Every consumer of a `resident` location reads its registers
+        /// only after its last temporary allocation, so this never takes a
+        /// register out from under a read. Once the statement has branched,
+        /// only a resident already at home on every path is chosen, so no
+        /// path reads a home that only another path wrote. Returns whether
+        /// it freed any.
+        fn evictResident(self: *Self) Allocator.Error!bool {
+            const branched = self.residency.branched;
+            for (self.residency.residents.items, 0..) |resident, i| {
+                if (resident.read_in_stmt or (branched and !resident.stored)) continue;
+                switch (resident.value) {
+                    .reg, .pair => {},
+                    .imm64, .imm128, .home => continue,
+                }
+                try self.storeResidentAt(i);
+                self.dropResidentAt(i);
+                return true;
+            }
+            for (self.residency.residents.items, 0..) |resident, i| {
+                if (branched and !resident.stored) continue;
+                switch (resident.value) {
+                    .reg, .pair => {},
+                    .imm64, .imm128, .home => continue,
+                }
+                try self.storeResidentAt(i);
+                const width: ResidentWidth = switch (resident.value) {
+                    .reg => |reg| blk: {
+                        self.codegen.freeGeneral(reg);
+                        break :blk .word;
+                    },
+                    .pair => |pair| blk: {
+                        self.freeGenerals(.{ pair.low, pair.high });
+                        break :blk .pair;
+                    },
+                    .imm64, .imm128, .home => continue,
+                };
+                self.residency.residents.items[i].value = .{ .home = width };
+                return true;
+            }
+            return false;
+        }
+
+        /// The home slot of a resident local that has been written there.
+        fn residentHomeLocation(self: *const Self, key: u32) ValueLocation {
+            return self.local_locations.get(key).?;
         }
 
         /// Spill every persistent vector local at a control-flow or call ABI
@@ -16247,6 +17034,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     self.codegen.freeGeneral(reg);
                     break :blk slot;
                 },
+                .resident => blk: {
+                    const slot = self.codegen.allocStackSlot(@intCast(size));
+                    try self.copyBytesToStackOffset(slot, loc, size);
+                    break :blk slot;
+                },
                 .vector_reg => |vector| blk: {
                     if (builtin.mode == .debug and size != 16) {
                         base.invariant(
@@ -16297,6 +17089,21 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn ensureInGeneralReg(self: *Self, loc: ValueLocation) Allocator.Error!GeneralReg {
             switch (loc) {
                 .general_reg => |reg| return reg,
+                .resident => |key| {
+                    // The caller owns the register it gets, so it gets a copy.
+                    const reg = try self.allocTempGeneral();
+                    switch (self.residentValue(key)) {
+                        .reg => |src| try self.emitMovRegReg(widths.wide64_width, reg, src),
+                        // Only the low 64 bits, as for `.stack_i128`.
+                        .pair => |pair| try self.emitMovRegReg(widths.wide64_width, reg, pair.low),
+                        .imm64, .imm128 => residentImmediateLocation(),
+                        .home => {
+                            self.codegen.freeGeneral(reg);
+                            return self.ensureInGeneralReg(self.residentHomeLocation(key));
+                        },
+                    }
+                    return reg;
+                },
                 .immediate_i64 => |val| {
                     const reg = try self.allocTempGeneral();
                     try self.emitLoadImm(widths.scalar_width, reg, val);
@@ -16403,7 +17210,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try self.codegen.emitLoadStack(.w32, reg, s.offset);
                     return reg;
                 },
-                .noreturn, .vector_reg, .stack_i128, .stack_str, .list_stack, .immediate_i128 => unexpectedLocation("materializeF32BitsInGeneralReg", loc),
+                .noreturn, .vector_reg, .resident, .stack_i128, .stack_str, .list_stack, .immediate_i128 => unexpectedLocation("materializeF32BitsInGeneralReg", loc),
             }
         }
 
@@ -16420,6 +17227,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .general_reg,
                     .float_reg,
                     .vector_reg,
+                    .resident,
                     .stack,
                     .stack_i128,
                     .stack_str,
@@ -16436,6 +17244,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .general_reg,
                     .float_reg,
                     .vector_reg,
+                    .resident,
                     .stack,
                     .stack_i128,
                     .stack_str,
@@ -16451,6 +17260,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .general_reg,
                     .float_reg,
                     .vector_reg,
+                    .resident,
                     .stack,
                     .stack_i128,
                     .stack_str,
@@ -16462,6 +17272,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .i8, .i16, .i32, .i64, .u8, .u16, .u32, .u64 => switch (loc) {
                     .immediate_i128 => |imm| .{ .immediate_i64 = @truncate(imm.get()) },
                     .general_reg,
+                    .resident,
                     .float_reg,
                     .vector_reg,
                     .stack,
@@ -16477,6 +17288,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .i128, .u128, .dec => switch (loc) {
                     .immediate_i64 => |v| .{ .immediate_i128 = .of(v) },
                     .general_reg,
+                    .resident,
                     .float_reg,
                     .vector_reg,
                     .stack,
@@ -16508,7 +17320,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn coerceImmediateForStackCopy(self: *Self, loc: ValueLocation, size: u32) Allocator.Error!ValueLocation {
             return switch (loc) {
-                .general_reg, .float_reg, .vector_reg => loc,
+                .general_reg, .float_reg, .vector_reg, .resident => loc,
                 .immediate_f32, .immediate_f64 => blk: {
                     const width: FloatWidth = switch (size) {
                         4 => .f32,
@@ -16628,7 +17440,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     else
                         .{ .immediate_f64 = @as(f64, @floatFromInt(val)) };
                 },
-                .general_reg, .vector_reg, .immediate_i128, .stack_i128, .stack_str, .list_stack => {
+                .general_reg, .vector_reg, .resident, .immediate_i128, .stack_i128, .stack_str, .list_stack => {
                     unexpectedLocation("ensureInFloatReg", loc);
                 },
                 .noreturn => unexpectedLocation("ensureInFloatReg", loc),
@@ -16671,6 +17483,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         .immediate_f32 => base.invariant("LIR/codegen invariant violated: storing F32 immediate as F64", .{}),
                         .general_reg,
                         .vector_reg,
+                        .resident,
                         .stack,
                         .stack_i128,
                         .stack_str,
@@ -16714,6 +17527,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         },
                         .general_reg,
                         .vector_reg,
+                        .resident,
                         .stack_i128,
                         .stack_str,
                         .list_stack,
@@ -16760,6 +17574,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         .general_reg,
                         .float_reg,
                         .vector_reg,
+                        .resident,
                         .stack_i128,
                         .list_stack,
                         .immediate_i64,
@@ -16845,6 +17660,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .general_reg,
                 .float_reg,
                 .vector_reg,
+                .resident,
                 .stack_i128,
                 .stack_str,
                 .immediate_i64,
@@ -16947,6 +17763,21 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     }
                     self.codegen.freeGeneral(sign_reg);
                 },
+                .resident => |key| switch (self.residentValue(key)) {
+                    .pair => |pair| {
+                        try self.emitStoreToPtr(widths.wide64_width, pair.low, ptr_reg, 0);
+                        try self.emitStoreToPtr(widths.wide64_width, pair.high, ptr_reg, 8);
+                    },
+                    // The `.general_reg` case allocates before it reads its
+                    // register, so it gets a copy.
+                    .reg => {
+                        const reg = try self.ensureInGeneralReg(loc);
+                        defer self.codegen.freeGeneral(reg);
+                        try self.storeI128ToMem(ptr_reg, .{ .general_reg = reg });
+                    },
+                    .imm64, .imm128 => unexpectedLocation("storeI128ToMem", loc),
+                    .home => try self.storeI128ToMem(ptr_reg, self.residentHomeLocation(key)),
+                },
                 .float_reg, .vector_reg, .list_stack, .immediate_f32, .immediate_f64, .noreturn => {
                     unexpectedLocation("storeI128ToMem", loc);
                 },
@@ -17044,6 +17875,22 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try self.copyChunked(temp_reg, frame_ptr, info.struct_offset, frame_ptr, dest_offset, size);
                     return;
                 },
+                .resident => |key| {
+                    switch (self.residentValue(key)) {
+                        .reg => |reg| {
+                            if (size != 8) base.invariant("LIR/codegen invariant violated: resident word copied into a {d}-byte slot", .{size});
+                            try self.codegen.emitStoreStack(widths.wide64_width, dest_offset, reg);
+                        },
+                        .pair => |pair| {
+                            if (size != 16) base.invariant("LIR/codegen invariant violated: resident pair copied into a {d}-byte slot", .{size});
+                            try self.codegen.emitStoreStack(widths.wide64_width, dest_offset, pair.low);
+                            try self.codegen.emitStoreStack(widths.wide64_width, dest_offset + 8, pair.high);
+                        },
+                        .imm64, .imm128 => residentImmediateLocation(),
+                        .home => try self.copyBytesToStackOffset(dest_offset, self.residentHomeLocation(key), size),
+                    }
+                    return;
+                },
                 .general_reg, .float_reg, .vector_reg, .immediate_f32, .immediate_f64, .noreturn => {},
             }
 
@@ -17091,6 +17938,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try self.codegen.emitStoreStackV128(dest_offset, vector.reg);
                     if (!self.isPersistentVectorReg(vector.reg)) self.codegen.freeFloat(vector.reg);
                 },
+                .resident,
                 .stack,
                 .stack_i128,
                 .stack_str,
@@ -17273,7 +18121,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .x86_64 => {
                     if (dst != a) try self.codegen.emit.movRegReg(width, dst, a);
                     try self.codegen.emit.subRegReg(width, dst, b);
-                    const patch_loc = try self.codegen.emitCondJump(.above_or_equal);
+                    const patch_loc = try self.emitCondJump(.above_or_equal);
                     try self.codegen.emit.xorRegReg(width, dst, dst);
                     try self.codegen.patchJump(patch_loc, self.codegen.currentOffset());
                 },
@@ -17455,7 +18303,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitLoadImm(widths.word_width, dst, dst_offset);
             try self.codegen.emitAdd(widths.word_width, dst, dst, dst_base);
             try self.emitLoadImm(widths.word_width, count, size / target_ptr_size);
-            const loop = self.codegen.currentOffset();
+            const loop = try self.loopHead();
             try self.emitLoad(widths.word_width, temp_reg, src, 0);
             try self.emitStore(widths.word_width, dst, 0, temp_reg);
             try self.emitAddImm(widths.word_width, src, src, target_ptr_size);
@@ -17495,7 +18343,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 try self.emitLoadImm(widths.word_width, dst, offset);
                 try self.codegen.emitAdd(widths.word_width, dst, dst, base_reg);
                 try self.emitLoadImm(widths.word_width, count, size / target_ptr_size);
-                const loop = self.codegen.currentOffset();
+                const loop = try self.loopHead();
                 try self.emitStore(widths.word_width, dst, 0, value);
                 try self.emitAddImm(widths.word_width, dst, dst, target_ptr_size);
                 try self.emitSubImm(widths.word_width, count, count, 1);
@@ -17679,7 +18527,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         }
 
         /// The frame offset of a stack-resident local's stable slot.
-        fn localSlot(self: *Self, local: LocalId) i32 {
+        fn localSlot(self: *Self, local: LocalId) Allocator.Error!i32 {
+            // Consumers that address a local's slot read it from memory.
+            if (self.residency.find(localKey(local))) |index| _ = try self.residentHomeAt(index);
             const loc = self.local_locations.get(localKey(local)) orelse base.invariant(
                 "LIR/codegen invariant violated: local {d} has no location",
                 .{@backingInt(local)},
@@ -17706,7 +18556,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         /// Pass the word an `opaque_ptr` local holds.
         fn addWordArg(self: *Self, builder: *Builder, local: LocalId) Allocator.Error!void {
-            try builder.addMemArg(frame_ptr, self.localSlot(local));
+            try builder.addMemArg(frame_ptr, try self.localSlot(local));
         }
 
         /// Pass an index operand: its value, or the `u32` local holding it,
@@ -17721,16 +18571,16 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// Pass the address of a local's bytes: a dynamic local's address, or
         /// a closed local's slot.
         fn addBytesArg(self: *Self, builder: *Builder, local: LocalId) Allocator.Error!void {
-            if (self.localDyn(local) != null) return builder.addMemArg(frame_ptr, self.localSlot(local));
+            if (self.localDyn(local) != null) return builder.addMemArg(frame_ptr, try self.localSlot(local));
             if (self.closedIsZeroSized(local)) return builder.addLeaArg(frame_ptr, 0);
-            try builder.addLeaArg(frame_ptr, self.localSlot(local));
+            try builder.addLeaArg(frame_ptr, try self.localSlot(local));
         }
 
         /// Load the address of a local's bytes into `dst`.
         fn emitBytesAddress(self: *Self, local: LocalId, dst: GeneralReg) Allocator.Error!void {
-            if (self.localDyn(local) != null) return self.emitLoad(widths.word_width, dst, frame_ptr, self.localSlot(local));
+            if (self.localDyn(local) != null) return self.emitLoad(widths.word_width, dst, frame_ptr, try self.localSlot(local));
             if (self.closedIsZeroSized(local)) return self.emitLeaStack(dst, 0);
-            try self.emitLeaStack(dst, self.localSlot(local));
+            try self.emitLeaStack(dst, try self.localSlot(local));
         }
 
         const LocalArrayKind = enum {
@@ -17750,7 +18600,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             for (0..locals.len) |i| {
                 const local = GuardedList.at(locals, i);
                 switch (kind) {
-                    .words => try self.emitLoad(widths.word_width, reg, frame_ptr, self.localSlot(local)),
+                    .words => try self.emitLoad(widths.word_width, reg, frame_ptr, try self.localSlot(local)),
                     .bytes => try self.emitBytesAddress(local, reg),
                 }
                 try self.emitStore(widths.word_width, frame_ptr, array + @as(i32, @intCast(i * target_ptr_size)), reg);
@@ -17770,7 +18620,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn dynTarget(self: *Self, dst_local: LocalId) Allocator.Error!DynTarget {
             if (self.localDyn(dst_local)) |dyn| {
                 if (dyn.storage == .view) base.invariant("LIR/codegen invariant violated: a statement wrote the bytes of view local {d}", .{@backingInt(dst_local)});
-                return .{ .dynamic = self.localSlot(dst_local) };
+                return .{ .dynamic = try self.localSlot(dst_local) };
             }
             const size = self.getLayoutSize(self.localLayout(dst_local));
             if (size == 0) return .zero_sized;
@@ -17834,7 +18684,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn bindComponentAddressIn(self: *Self, dst_local: LocalId, address: GeneralReg) Allocator.Error!void {
             if (self.localDyn(dst_local)) |dyn| {
                 if (dyn.storage == .view) {
-                    try self.emitStore(widths.word_width, frame_ptr, self.localSlot(dst_local), address);
+                    try self.emitStore(widths.word_width, frame_ptr, try self.localSlot(dst_local), address);
                     return;
                 }
                 // Save the component address before setting up the
@@ -17868,12 +18718,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// nominal, which shares its backing's layout (`compiled.backing`).
         /// `kind` is scratch.
         fn emitDescBacking(self: *Self, desc: GeneralReg, kind: GeneralReg) Allocator.Error!void {
-            const loop = self.codegen.currentOffset();
+            const loop = try self.loopHead();
             try self.emitLoadW8(kind, desc, desc_kind_offset);
             try self.emitCmpImm(widths.word_width, kind, @backingInt(boxy_runtime.Kind.nominal));
-            const exit = try self.codegen.emitCondJump(condCode(.not_equal));
+            const exit = try self.emitCondJump(condCode(.not_equal));
             try self.emitLoad(widths.word_width, desc, desc, desc_child_offset);
-            try self.codegen.patchJump(try self.codegen.emitJump(), loop);
+            try self.codegen.patchJump(try self.emitJump(), loop);
             try self.codegen.patchJump(exit, self.codegen.currentOffset());
         }
 
@@ -17887,49 +18737,49 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn emitSizedCopy(self: *Self, size: GeneralReg, src: GeneralReg, dst: GeneralReg, scratch: GeneralReg, other: *std.ArrayList(usize), done: *std.ArrayList(usize)) Allocator.Error!void {
             const value = size;
             try self.emitCmpImm(widths.word_width, size, 8);
-            const to_8 = try self.codegen.emitCondJump(condCode(.equal));
-            const to_16 = try self.codegen.emitCondJump(condCode(.above));
+            const to_8 = try self.emitCondJump(condCode(.equal));
+            const to_16 = try self.emitCondJump(condCode(.above));
             try self.emitCmpImm(widths.word_width, size, 4);
-            const to_4 = try self.codegen.emitCondJump(condCode(.equal));
-            try other.append(self.allocator, try self.codegen.emitCondJump(condCode(.above)));
+            const to_4 = try self.emitCondJump(condCode(.equal));
+            try other.append(self.allocator, try self.emitCondJump(condCode(.above)));
             try self.emitCmpImm(widths.word_width, size, 2);
-            const to_2 = try self.codegen.emitCondJump(condCode(.equal));
-            try other.append(self.allocator, try self.codegen.emitCondJump(condCode(.above)));
+            const to_2 = try self.emitCondJump(condCode(.equal));
+            try other.append(self.allocator, try self.emitCondJump(condCode(.above)));
             try self.emitCmpImm(widths.word_width, size, 0);
-            try done.append(self.allocator, try self.codegen.emitCondJump(condCode(.equal)));
+            try done.append(self.allocator, try self.emitCondJump(condCode(.equal)));
             try self.emitLoadW8(value, src, 0);
             try self.emitStoreW8(dst, 0, value);
-            try done.append(self.allocator, try self.codegen.emitJump());
+            try done.append(self.allocator, try self.emitJump());
             try self.codegen.patchJump(to_2, self.codegen.currentOffset());
             try self.emitLoadW16(value, src, 0);
             try self.emitStoreW16(dst, 0, value);
-            try done.append(self.allocator, try self.codegen.emitJump());
+            try done.append(self.allocator, try self.emitJump());
             try self.codegen.patchJump(to_4, self.codegen.currentOffset());
             try self.emitLoad(.w32, value, src, 0);
             try self.emitStore(.w32, dst, 0, value);
-            try done.append(self.allocator, try self.codegen.emitJump());
+            try done.append(self.allocator, try self.emitJump());
             try self.codegen.patchJump(to_8, self.codegen.currentOffset());
             try self.emitLoad(widths.wide64_width, value, src, 0);
             try self.emitStore(widths.wide64_width, dst, 0, value);
-            try done.append(self.allocator, try self.codegen.emitJump());
+            try done.append(self.allocator, try self.emitJump());
             try self.codegen.patchJump(to_16, self.codegen.currentOffset());
             try self.emitCmpImm(widths.word_width, size, 16);
-            const to_24 = try self.codegen.emitCondJump(condCode(.not_equal));
+            const to_24 = try self.emitCondJump(condCode(.not_equal));
             try self.emitLoad(widths.wide64_width, value, src, 0);
             try self.emitLoad(widths.wide64_width, scratch, src, 8);
             try self.emitStore(widths.wide64_width, dst, 0, value);
             try self.emitStore(widths.wide64_width, dst, 8, scratch);
-            try done.append(self.allocator, try self.codegen.emitJump());
+            try done.append(self.allocator, try self.emitJump());
             try self.codegen.patchJump(to_24, self.codegen.currentOffset());
             try self.emitCmpImm(widths.word_width, size, 24);
-            try other.append(self.allocator, try self.codegen.emitCondJump(condCode(.not_equal)));
+            try other.append(self.allocator, try self.emitCondJump(condCode(.not_equal)));
             try self.emitLoad(widths.wide64_width, value, src, 0);
             try self.emitLoad(widths.wide64_width, scratch, src, 8);
             try self.emitLoad(widths.wide64_width, src, src, 16);
             try self.emitStore(widths.wide64_width, dst, 0, value);
             try self.emitStore(widths.wide64_width, dst, 8, scratch);
             try self.emitStore(widths.wide64_width, dst, 16, src);
-            try done.append(self.allocator, try self.codegen.emitJump());
+            try done.append(self.allocator, try self.emitJump());
         }
 
         /// Copy a value's bytes from `src` into `dst` through `desc`
@@ -17944,7 +18794,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             {
                 const size, const from, const to, const scratch = try self.allocTempGenerals(4);
                 defer self.freeGenerals(.{ scratch, to, from, size });
-                try self.emitLoad(widths.word_width, size, frame_ptr, self.localSlot(desc));
+                try self.emitLoad(widths.word_width, size, frame_ptr, try self.localSlot(desc));
                 try self.emitLoad(.w32, size, size, desc_size_offset);
                 try self.emitBytesAddress(src, from);
                 try self.emitTargetAddress(dst, to);
@@ -17971,24 +18821,24 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             {
                 const size, const index = try self.allocTempGenerals(2);
                 defer self.freeGenerals(.{ index, size });
-                try self.emitLoad(widths.word_width, size, frame_ptr, self.localSlot(item.elem_desc));
+                try self.emitLoad(widths.word_width, size, frame_ptr, try self.localSlot(item.elem_desc));
                 try self.emitLoad(.w32, size, size, desc_size_offset);
                 try self.emitCmpImm(widths.word_width, size, 0);
-                zero_sized = try self.codegen.emitCondJump(condCode(.equal));
+                zero_sized = try self.emitCondJump(condCode(.equal));
                 try self.emitBytesAddress(item.list, address);
                 try self.emitLoad(widths.word_width, address, address, list_bytes_offset);
-                try self.emitLoad(widths.wide64_width, index, frame_ptr, self.localSlot(item.index));
+                try self.emitLoad(widths.wide64_width, index, frame_ptr, try self.localSlot(item.index));
                 try self.codegen.emitMul(widths.word_width, index, index, size);
                 try self.codegen.emitAdd(widths.word_width, address, address, index);
             }
-            const done = try self.codegen.emitJump();
+            const done = try self.emitJump();
             try self.codegen.patchJump(zero_sized, self.codegen.currentOffset());
             {
                 var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
                 defer builder.deinit();
                 try self.addWordArg(&builder, item.elem_desc);
                 try self.addBytesArg(&builder, item.list);
-                try builder.addMemArgWide64(frame_ptr, self.localSlot(item.index));
+                try builder.addMemArgWide64(frame_ptr, try self.localSlot(item.index));
                 try self.callBoxyRuntime(&builder, "roc_desc_list_item_addr");
                 try self.emitMovRegReg(widths.word_width, address, ret_reg_0);
             }
@@ -18012,14 +18862,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             {
                 const size, const from, const to, const scratch = try self.allocTempGenerals(4);
                 defer self.freeGenerals(.{ scratch, to, from, size });
-                try self.emitLoad(widths.word_width, size, frame_ptr, self.localSlot(elem_desc));
+                try self.emitLoad(widths.word_width, size, frame_ptr, try self.localSlot(elem_desc));
                 try self.emitLoad(.w32, size, size, desc_size_offset);
                 try self.emitCmpImm(widths.word_width, size, 0);
-                try done.append(self.allocator, try self.codegen.emitCondJump(condCode(.equal)));
+                try done.append(self.allocator, try self.emitCondJump(condCode(.equal)));
                 try self.emitBytesAddress(list, from);
                 try self.emitLoad(widths.word_width, from, from, list_bytes_offset);
                 try self.emitCmpImm(widths.word_width, from, 0);
-                try done.append(self.allocator, try self.codegen.emitCondJump(condCode(.equal)));
+                try done.append(self.allocator, try self.emitCondJump(condCode(.equal)));
                 try self.emitBytesAddress(index, to);
                 try self.emitLoad(widths.wide64_width, to, to, 0);
                 try self.codegen.emitMul(widths.word_width, to, to, size);
@@ -18062,10 +18912,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             {
                 const size, const from, const to, const scratch = try self.allocTempGenerals(4);
                 defer self.freeGenerals(.{ scratch, to, from, size });
-                try self.emitLoad(widths.word_width, size, frame_ptr, self.localSlot(elem_desc));
+                try self.emitLoad(widths.word_width, size, frame_ptr, try self.localSlot(elem_desc));
                 try self.emitLoad(.w32, size, size, desc_size_offset);
                 try self.emitCmpImm(widths.word_width, size, 0);
-                zero_sized = try self.codegen.emitCondJump(condCode(.equal));
+                zero_sized = try self.emitCondJump(condCode(.equal));
                 try self.emitBytesAddress(list, to);
                 if (index) |index_local| {
                     try self.emitBytesAddress(index_local, from);
@@ -18096,7 +18946,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitLoad(widths.word_width, bytes, from, list_bytes_offset);
             try self.emitLoad(widths.word_width, len, from, list_len_offset);
             try self.emitLoad(widths.word_width, from, from, list_capacity_offset);
-            const written = try self.codegen.emitJump();
+            const written = try self.emitJump();
             try self.codegen.patchJump(zero_sized, self.codegen.currentOffset());
             try self.emitBytesAddress(list, from);
             try self.emitLoad(widths.word_width, bytes, from, list_bytes_offset);
@@ -18132,7 +18982,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             {
                 const entry, const temp, const scale = try self.allocTempGenerals(3);
                 defer self.freeGenerals(.{ scale, temp, entry });
-                try self.emitLoad(widths.word_width, entry, frame_ptr, self.localSlot(desc));
+                try self.emitLoad(widths.word_width, entry, frame_ptr, try self.localSlot(desc));
                 try self.emitDescBacking(entry, temp);
                 try self.emitLoad(widths.word_width, entry, entry, desc_entries_offset);
                 // The semantic index's entry names the field's memory slot.
@@ -18147,12 +18997,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 try self.emitLoad(widths.word_width, temp, entry, field_desc_offset);
                 try self.emitLoadW8(temp, temp, desc_kind_offset);
                 try self.emitCmpImm(widths.word_width, temp, @backingInt(boxy_runtime.Kind.recursive_box));
-                boxed = try self.codegen.emitCondJump(condCode(.equal));
+                boxed = try self.emitCondJump(condCode(.equal));
                 try self.emitLoad(.w32, temp, entry, field_offset_offset);
                 try self.emitBytesAddress(base_local, address);
                 try self.codegen.emitAdd(widths.word_width, address, address, temp);
             }
-            const done = try self.codegen.emitJump();
+            const done = try self.emitJump();
             try self.codegen.patchJump(boxed, self.codegen.currentOffset());
             {
                 var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
@@ -18179,25 +19029,25 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             {
                 const desc, const at = try self.allocTempGenerals(2);
                 defer self.freeGenerals(.{ at, desc });
-                try self.emitLoad(widths.word_width, desc, frame_ptr, self.localSlot(tag.desc));
+                try self.emitLoad(widths.word_width, desc, frame_ptr, try self.localSlot(tag.desc));
                 try self.emitDescBacking(desc, at);
                 try self.emitBytesAddress(tag.base, at);
                 try self.emitLoad(.w32, value, desc, desc_discriminant_offset_offset);
                 try self.codegen.emitAdd(widths.word_width, at, at, value);
                 try self.emitLoad(.w32, desc, desc, desc_discriminant_size_offset);
                 try self.emitCmpImm(widths.word_width, desc, 2);
-                const wide = try self.codegen.emitCondJump(condCode(.above));
-                const two = try self.codegen.emitCondJump(condCode(.equal));
+                const wide = try self.emitCondJump(condCode(.above));
+                const two = try self.emitCondJump(condCode(.equal));
                 try self.emitCmpImm(widths.word_width, desc, 1);
-                const one = try self.codegen.emitCondJump(condCode(.equal));
+                const one = try self.emitCondJump(condCode(.equal));
                 try self.codegen.emitLoadImm(value, 0);
-                try done.append(self.allocator, try self.codegen.emitJump());
+                try done.append(self.allocator, try self.emitJump());
                 try self.codegen.patchJump(one, self.codegen.currentOffset());
                 try self.emitLoadW8(value, at, 0);
-                try done.append(self.allocator, try self.codegen.emitJump());
+                try done.append(self.allocator, try self.emitJump());
                 try self.codegen.patchJump(two, self.codegen.currentOffset());
                 try self.emitLoadW16(value, at, 0);
-                try done.append(self.allocator, try self.codegen.emitJump());
+                try done.append(self.allocator, try self.emitJump());
                 try self.codegen.patchJump(wide, self.codegen.currentOffset());
                 try self.emitLoad(.w32, value, at, 0);
             }
@@ -18223,12 +19073,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.spillAllVectorLocals();
             const flags, const mask = try self.allocTempGenerals(2);
             defer self.freeGenerals(.{ mask, flags });
-            try self.emitLoad(widths.word_width, flags, frame_ptr, self.localSlot(desc));
+            try self.emitLoad(widths.word_width, flags, frame_ptr, try self.localSlot(desc));
             try self.emitLoadW8(flags, flags, desc_flags_offset);
             try self.emitLoadImm(widths.word_width, mask, desc_contains_refcounted_mask);
             try self.codegen.emitAnd(widths.word_width, flags, flags, mask);
             try self.emitCmpImm(widths.word_width, flags, 0);
-            return self.codegen.emitCondJump(condCode(.equal));
+            return self.emitCondJump(condCode(.equal));
         }
 
         fn generateDynIncref(self: *Self, local: LocalId, count: u32) Allocator.Error!void {
@@ -18281,7 +19131,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// procedure built them there.
         fn generateDynResultReturn(self: *Self, result: LocalId, value: LocalId) Allocator.Error!void {
             if (result == value) return;
-            try self.emitDescCopy(self.localDyn(result).?.desc, .{ .dynamic = self.localSlot(result) }, value);
+            try self.emitDescCopy(self.localDyn(result).?.desc, .{ .dynamic = try self.localSlot(result) }, value);
         }
 
         /// Give every dynamic local and every descriptor of one its own slot
@@ -18331,26 +19181,26 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     // word, then the header, any hot-reload header, and the
                     // capture record.
                     const prefix = builtins.erased_callable.payload_alignment;
-                    try self.emitLoad(widths.word_width, desc_reg, frame_ptr, self.localSlot(dyn.desc));
+                    try self.emitLoad(widths.word_width, desc_reg, frame_ptr, try self.localSlot(dyn.desc));
                     try self.emitAddImm(widths.word_width, total, total, prefix - 1);
                     try self.emitLoadImm(widths.word_width, field, -@as(i64, prefix));
                     try self.codegen.emitAnd(widths.word_width, total, total, field);
                     try self.emitAddImm(widths.word_width, total, total, prefix);
-                    try self.emitStore(widths.word_width, frame_ptr, self.localSlot(local), total);
+                    try self.emitStore(widths.word_width, frame_ptr, try self.localSlot(local), total);
                     try self.emitAddImm(widths.word_width, total, total, @intCast(builtins.erased_callable.captureOffset(target_ptr_size) + self.erased_capture_prefix));
                     try self.emitLoad(.w32, field, desc_reg, desc_size_offset);
                     try self.codegen.emitAdd(widths.word_width, total, total, field);
                     continue;
                 }
                 if (dyn.storage != .frame) continue;
-                try self.emitLoad(widths.word_width, desc_reg, frame_ptr, self.localSlot(dyn.desc));
+                try self.emitLoad(widths.word_width, desc_reg, frame_ptr, try self.localSlot(dyn.desc));
                 // total = alignForward(total, alignment); the local's offset.
                 try self.emitLoad(.w32, field, desc_reg, desc_alignment_offset);
                 try self.codegen.emitAdd(widths.word_width, total, total, field);
                 try self.emitSubImm(widths.word_width, total, total, 1);
                 try self.codegen.emitNeg(widths.word_width, field, field);
                 try self.codegen.emitAnd(widths.word_width, total, total, field);
-                try self.emitStore(widths.word_width, frame_ptr, self.localSlot(local), total);
+                try self.emitStore(widths.word_width, frame_ptr, try self.localSlot(local), total);
                 try self.emitLoad(.w32, field, desc_reg, desc_size_offset);
                 try self.codegen.emitAdd(widths.word_width, total, total, field);
             }
@@ -18360,14 +19210,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
             // Lower the stack pointer by `total`, touching each page it crosses.
             const page: i32 = @intCast(lir.LIR.stack_probe_page_size);
-            const loop = self.codegen.currentOffset();
+            const loop = try self.loopHead();
             try self.emitCmpImm(widths.word_width, total, page);
-            const tail = try self.codegen.emitCondJump(condCode(.below));
+            const tail = try self.emitCondJump(condCode(.below));
             try self.emitSubStackPtr(@intCast(page));
             try self.emitLoad(widths.word_width, field, stack_ptr, 0);
             try self.emitLoadImm(widths.word_width, field, page);
             try self.codegen.emitSub(widths.word_width, total, total, field);
-            const back = try self.codegen.emitJump();
+            const back = try self.emitJump();
             try self.codegen.patchJump(back, loop);
             try self.codegen.patchJump(tail, self.codegen.currentOffset());
             switch (isa) {
@@ -18382,9 +19232,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 const local = GuardedList.at(locals, i);
                 const dyn = self.localDyn(local) orelse continue;
                 if (dyn.storage != .frame and dyn.storage != .frame_callable) continue;
-                try self.emitLoad(widths.word_width, field, frame_ptr, self.localSlot(local));
+                try self.emitLoad(widths.word_width, field, frame_ptr, try self.localSlot(local));
                 try self.codegen.emitAdd(widths.word_width, field, field, total);
-                try self.emitStore(widths.word_width, frame_ptr, self.localSlot(local), field);
+                try self.emitStore(widths.word_width, frame_ptr, try self.localSlot(local), field);
             }
             self.freeGenerals(.{ field, desc_reg, total });
             self.proc_has_dyn_region = true;
@@ -18417,7 +19267,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .frame_alloc => unreachable, // handled above
                 .table_entry => |entry| {
                     const reg = try self.allocTempGeneral();
-                    try self.emitLoad(widths.word_width, reg, frame_ptr, self.localSlot(entry.table));
+                    try self.emitLoad(widths.word_width, reg, frame_ptr, try self.localSlot(entry.table));
                     try self.emitLoad(widths.word_width, reg, reg, @intCast(LIR.tableEntryOffset(entry.index, target_ptr_size)));
                     const slot = self.codegen.allocStackSlot(8);
                     try self.emitStore(widths.word_width, frame_ptr, slot, reg);
@@ -18563,7 +19413,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     // The address word becomes the view's address, or a
                     // closed target loads the bytes there.
                     const reg = try self.allocTempGeneral();
-                    try self.emitLoad(widths.word_width, reg, frame_ptr, self.localSlot(v.address));
+                    try self.emitLoad(widths.word_width, reg, frame_ptr, try self.localSlot(v.address));
                     try self.emitMovRegReg(widths.word_width, ret_reg_0, reg);
                     self.codegen.freeGeneral(reg);
                     try self.bindComponentAddress(dst_local);
@@ -18576,7 +19426,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try self.emitProcAddressToSlot(c.proc, fn_slot);
                     try builder.addMemArg(frame_ptr, fn_slot);
                     try self.addBytesArg(&builder, c.capture);
-                    try builder.addMemArg(frame_ptr, self.localSlot(frame));
+                    try builder.addMemArg(frame_ptr, try self.localSlot(frame));
                     if (self.hotReloadEnabled()) {
                         const drop_slot = self.codegen.allocStackSlot(8);
                         const copy_slot = self.codegen.allocStackSlot(8);
@@ -18658,7 +19508,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         if (c.args) |args| {
                             const size_reg = try self.allocTempGeneral();
                             if (self.localDyn(args)) |dyn| {
-                                try self.emitLoad(widths.word_width, size_reg, frame_ptr, self.localSlot(dyn.desc));
+                                try self.emitLoad(widths.word_width, size_reg, frame_ptr, try self.localSlot(dyn.desc));
                                 try self.emitLoad(.w32, size_reg, size_reg, desc_size_offset);
                             } else {
                                 try self.emitLoadImm(widths.word_width, size_reg, self.getLayoutSize(self.localLayout(args)));
@@ -18777,15 +19627,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 "LIR/codegen invariant violated: low-level {s} has no element-descriptor form",
                 .{@tagName(assign.op)},
             );
-            if (list_op == .map_can_reuse and !extra.interchangeable.get(self.layout_store.targetUsize())) {
-                // The in-place branch is statically dead on this width.
-                const slot = self.codegen.allocStackSlot(8);
-                const reg = try self.allocTempGeneral();
-                try self.emitLoadImm(widths.scalar_width, reg, 0);
-                try self.emitStore(widths.scalar_width, frame_ptr, slot, reg);
-                self.codegen.freeGeneral(reg);
-                return self.bindAssignedLocal(dst_local, self.stackLocationForLayout(self.localLayout(dst_local), slot));
-            }
             if (list_op == .get_unsafe or list_op == .map_extract_unsafe) {
                 return self.emitDynListGetUnsafe(dst_local, elem_desc, GuardedList.at(all_args, 0), GuardedList.at(all_args, 1));
             }
@@ -18804,7 +19645,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitStore(.w32, frame_ptr, req + runtimeFieldOffset(Request, .op), reg);
             try self.emitLoadImm(widths.word_width, reg, @intCast(extra.unique_args & 3));
             try self.emitStore(.w32, frame_ptr, req + runtimeFieldOffset(Request, .unique_args), reg);
-            try self.emitLoad(widths.word_width, reg, frame_ptr, self.localSlot(elem_desc));
+            try self.emitLoad(widths.word_width, reg, frame_ptr, try self.localSlot(elem_desc));
             try self.emitStore(widths.word_width, frame_ptr, req + runtimeFieldOffset(Request, .elem), reg);
             try self.emitLoadImm(widths.word_width, reg, 0);
             inline for (.{ .out_value, .ret_desc, .list, .list2, .element }) |field| {
@@ -18844,7 +19685,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 const record_idx = record_layout.getStruct().idx;
                 const len_offset: i32 = @intCast(self.layout_store.getStructFieldOffsetByOriginalIndex(record_idx, 0));
                 const start_offset: i32 = @intCast(self.layout_store.getStructFieldOffsetByOriginalIndex(record_idx, 1));
-                const base_slot = self.localSlot(record);
+                const base_slot = try self.localSlot(record);
                 try self.emitLoad(widths.wide64_width, reg, frame_ptr, base_slot + start_offset);
                 try self.emitStore(widths.wide64_width, frame_ptr, req + runtimeFieldOffset(Request, .n), reg);
                 try self.emitLoad(widths.wide64_width, reg, frame_ptr, base_slot + len_offset);
@@ -18861,9 +19702,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             };
             try self.emitTargetAddress(dst, reg);
             try self.emitStore(widths.word_width, frame_ptr, req + runtimeFieldOffset(Request, .out), reg);
+            if (list_op == .map_can_reuse) {
+                try self.emitLoad(widths.word_width, reg, frame_ptr, try self.localSlot(GuardedList.at(all_args, 1)));
+                try self.emitStore(widths.word_width, frame_ptr, req + runtimeFieldOffset(Request, .ret_desc), reg);
+            }
             if (list_op == .replace_unsafe) {
                 if (dynamic_target) {
-                    try self.emitLoad(widths.word_width, reg, frame_ptr, self.localSlot(self.localDyn(dst_local).?.desc));
+                    try self.emitLoad(widths.word_width, reg, frame_ptr, try self.localSlot(self.localDyn(dst_local).?.desc));
                     try self.emitStore(widths.word_width, frame_ptr, req + runtimeFieldOffset(Request, .ret_desc), reg);
                 } else {
                     const record_layout = self.layout_store.getLayout(self.localLayout(dst_local));
@@ -18889,7 +19734,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 // A list result of a dynamic target: move the list's words into
                 // its storage.
                 const to, const temp = try self.allocTempGenerals(2);
-                try self.emitLoad(widths.word_width, to, frame_ptr, self.localSlot(dst_local));
+                try self.emitLoad(widths.word_width, to, frame_ptr, try self.localSlot(dst_local));
                 try self.copyChunked(temp, frame_ptr, dst.closed, to, 0, roc_list_size);
                 self.freeGenerals(.{ temp, to });
                 return;
@@ -19006,6 +19851,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     self.codegen.freeGeneral(tmp);
                     break :blk slot;
                 },
+                .resident => |key| stableLocationStackOffset(try self.residentHome(key)),
                 .float_reg, .vector_reg, .immediate_f32, .immediate_f64, .immediate_i128, .noreturn => unexpectedLocation("ensureValueOnStackForRc", value_loc),
             };
         }
@@ -19377,6 +20223,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const body_start = self.codegen.currentOffset();
             const relocs_before = self.codegen.relocations.items.len;
 
+            const marks_before = self.frame_marks.list.items.len;
+
             // Keep this proc unresolved while generating its body. Recursive self-calls
             // then use the same pending-call path as any other forward proc call, and
             // get patched once the final prologue start is known.
@@ -19490,6 +20338,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .x86_64 => @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE),
                 };
                 var builder = CodeGen.DeferredFrameBuilder.init();
+                builder.setMarks(&self.frame_marks, self.allocator);
                 builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                 builder.setStackSize(actual_locals);
                 builder.setStackProbeRequired(stack_probe_required);
@@ -19507,6 +20356,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .x86_64 => @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE),
                 };
                 var builder = CodeGen.DeferredFrameBuilder.init();
+                builder.setMarks(&self.frame_marks, self.allocator);
                 builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                 builder.setStackSize(actual_locals);
                 switch (isa) {
@@ -19529,17 +20379,19 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 // move it in front.
                 const prologue_start = body_start;
                 const prologue_at = self.codegen.currentOffset();
+                const prologue_marks_start = self.frame_marks.list.items.len;
                 const actual_locals: u32 = switch (isa) {
                     .x86_64 => @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE),
                     .aarch64 => @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE),
                 };
                 const frame_size: u32 = switch (isa) {
                     .x86_64 => blk: {
-                        try self.codegen.emitPrologueWithAllocAndStackProbe(actual_locals, stack_probe_required);
+                        try self.codegen.emitPrologueWithAllocAndStackProbe(actual_locals, stack_probe_required, &self.frame_marks);
                         break :blk actual_locals;
                     },
                     .aarch64 => blk: {
                         var frame_builder = CodeGen.DeferredFrameBuilder.init();
+                        frame_builder.setMarks(&self.frame_marks, self.allocator);
                         frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                         frame_builder.setStackSize(actual_locals);
                         frame_builder.setStackProbeRequired(stack_probe_required);
@@ -19627,6 +20479,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     self.codegen.callee_saved_used,
                     @intCast(final_epilogue - prologue_start),
                     true,
+                    try self.commitFrameMarks(marks_before, prologue_marks_start, body_start, prologue_at, prologue_size),
                 );
             }
 
@@ -19976,6 +20829,20 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try self.emitStore(widths.wide64_width, frame_ptr, slot + 8, scratch_reg);
                         break :blk slot;
                     },
+                    .resident => |key| blk: {
+                        const slot = self.codegen.allocStackSlot(@intCast(size));
+                        const bytes: u32 = switch (self.residentValue(key)) {
+                            .reg => 8,
+                            .pair => 16,
+                            .home => |width| switch (width) {
+                                .word => 8,
+                                .pair => 16,
+                            },
+                            .imm64, .imm128 => residentImmediateLocation(),
+                        };
+                        try self.copyBytesToStackOffset(slot, info.loc, bytes);
+                        break :blk slot;
+                    },
                     .general_reg,
                     .float_reg,
                     .vector_reg,
@@ -20021,6 +20888,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     },
                     .general_reg,
                     .vector_reg,
+                    .resident,
                     .stack_i128,
                     .stack_str,
                     .list_stack,
@@ -20055,6 +20923,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     },
                     .float_reg,
                     .vector_reg,
+                    .resident,
                     .stack_i128,
                     .stack_str,
                     .list_stack,
@@ -20114,6 +20983,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 },
                 .general_reg,
                 .vector_reg,
+                .resident,
                 .immediate_i64,
                 .immediate_f32,
                 .immediate_f64,
@@ -20126,6 +20996,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             switch (info.loc) {
                 .general_reg => |reg| {
                     try self.emitStore(widths.word_width, frame_ptr, slot, reg);
+                },
+                .resident => |key| switch (self.residentValue(key)) {
+                    .reg => |reg| try self.emitStore(widths.word_width, frame_ptr, slot, reg),
+                    .home => {
+                        try self.codegen.emitLoadStack(widths.word_width, scratch_reg, stableLocationStackOffset(self.residentHomeLocation(key)));
+                        try self.emitStore(widths.word_width, frame_ptr, slot, scratch_reg);
+                    },
+                    .pair, .imm64, .imm128 => unexpectedLocation("freezeCallArg", info.loc),
                 },
                 .immediate_i64 => |val| {
                     try self.emitLoadImm(widths.scalar_width, scratch_reg, val);
@@ -20715,6 +21593,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         .general_reg,
                         .float_reg,
                         .vector_reg,
+                        .resident,
                         .stack_i128,
                         .immediate_i64,
                         .immediate_f32,
@@ -20740,6 +21619,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 .general_reg,
                                 .float_reg,
                                 .vector_reg,
+                                .resident,
                                 .stack_i128,
                                 .immediate_i64,
                                 .immediate_f32,
@@ -20775,6 +21655,19 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                     .immediate_i64 => |val| {
                                         try self.emitLoadImm(widths.wide64_width, ret_reg_0, @bitCast(val));
                                         try self.emitLoadImm(widths.wide64_width, ret_reg_1, if (val < 0) @as(i64, -1) else 0);
+                                    },
+                                    .resident => |key| switch (self.residentValue(key)) {
+                                        .pair => |pair| {
+                                            try self.emitMovRegReg(widths.wide64_width, ret_reg_0, pair.low);
+                                            try self.emitMovRegReg(widths.wide64_width, ret_reg_1, pair.high);
+                                        },
+                                        .home => |width| {
+                                            if (width != .pair) unexpectedLocation("i128 return", loc);
+                                            const home_offset = stableLocationStackOffset(self.residentHomeLocation(key));
+                                            try self.codegen.emitLoadStack(widths.wide64_width, ret_reg_0, home_offset);
+                                            try self.codegen.emitLoadStack(widths.wide64_width, ret_reg_1, home_offset + 8);
+                                        },
+                                        .reg, .imm64, .imm128 => unexpectedLocation("i128 return", loc),
                                     },
                                     .general_reg,
                                     .float_reg,
@@ -20852,6 +21745,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                     },
                                     .general_reg,
                                     .vector_reg,
+                                    .resident,
                                     .stack_i128,
                                     .stack_str,
                                     .list_stack,
@@ -20887,6 +21781,19 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                         try self.emitLoadImm(widths.wide64_width, ret_reg_0, @bitCast(val));
                                         try self.emitLoadImm(widths.wide64_width, ret_reg_1, if (val < 0) @as(i64, -1) else 0);
                                     },
+                                    .resident => |key| switch (self.residentValue(key)) {
+                                        .pair => |pair| {
+                                            try self.emitMovRegReg(widths.wide64_width, ret_reg_0, pair.low);
+                                            try self.emitMovRegReg(widths.wide64_width, ret_reg_1, pair.high);
+                                        },
+                                        .home => |width| {
+                                            if (width != .pair) unexpectedLocation("i128 return", loc);
+                                            const home_offset = stableLocationStackOffset(self.residentHomeLocation(key));
+                                            try self.codegen.emitLoadStack(widths.wide64_width, ret_reg_0, home_offset);
+                                            try self.codegen.emitLoadStack(widths.wide64_width, ret_reg_1, home_offset + 8);
+                                        },
+                                        .reg, .imm64, .imm128 => unexpectedLocation("i128 return", loc),
+                                    },
                                     .general_reg,
                                     .float_reg,
                                     .vector_reg,
@@ -20919,6 +21826,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 .general_reg,
                                 .float_reg,
                                 .vector_reg,
+                                .resident,
                                 .stack_str,
                                 .list_stack,
                                 .immediate_i64,
@@ -20948,6 +21856,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             .general_reg,
                             .float_reg,
                             .vector_reg,
+                            .resident,
                             .list_stack,
                             .immediate_i64,
                             .immediate_f32,
@@ -20995,6 +21904,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     if (reg != ret_reg) {
                         try self.codegen.emit.movRegReg(widths.word_width, ret_reg, reg);
                     }
+                },
+                .resident => |key| switch (self.residentValue(key)) {
+                    .reg => |reg| try self.codegen.emit.movRegReg(widths.word_width, ret_reg, reg),
+                    .home => try self.moveOneRegToReturn(self.residentHomeLocation(key)),
+                    .pair, .imm64, .imm128 => unexpectedLocation("moveOneRegToReturn", loc),
                 },
                 .stack => |s| {
                     try self.emitSizedLoadStack(ret_reg, s.offset, s.size);
@@ -21080,6 +21994,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 },
                 .float_reg,
                 .vector_reg,
+                .resident,
                 .immediate_f32,
                 .immediate_f64,
                 .immediate_i128,
@@ -21112,6 +22027,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .general_reg,
                 .float_reg,
                 .vector_reg,
+                .resident,
                 .immediate_i64,
                 .immediate_f32,
                 .immediate_f64,
@@ -21272,7 +22188,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     }
                     const stmt_key = @backingInt(stmt_id);
                     if (self.stmt_locations.get(stmt_key)) |stmt_location| {
-                        const patch = try self.codegen.emitJump();
+                        // Every predecessor of a shared statement ends its
+                        // block, so nothing is resident here.
+                        std.debug.assert(self.residency.residents.items.len == 0);
+                        const patch = try self.emitJump();
                         try self.codegen.patchJump(patch, stmt_location);
                         continue;
                     }
@@ -21290,6 +22209,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     }
 
                     self.current_stmt_id = stmt_id;
+                    try self.beginStmtResidency(stmt_id);
+                    defer self.endStmtResidency();
 
                     const stmt = self.store.getCFStmt(stmt_id);
                     switch (stmt) {
@@ -21519,6 +22440,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 .general_reg,
                                 .float_reg,
                                 .vector_reg,
+                                .resident,
                                 .stack,
                                 .stack_i128,
                                 .list_stack,
@@ -21569,6 +22491,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 .general_reg,
                                 .float_reg,
                                 .vector_reg,
+                                .resident,
                                 .stack,
                                 .stack_i128,
                                 .list_stack,
@@ -21634,7 +22557,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 try self.spillAllVectorLocals();
                                 try self.generateDynResultReturn(result, r.value);
                                 try self.emitFreeCarry();
-                                const patch = try self.codegen.emitJump();
+                                const patch = try self.emitJump();
                                 try self.early_return_patches.append(self.allocator, patch);
                                 continue;
                             }
@@ -21664,7 +22587,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 try self.emitFreeCarry();
                                 try self.moveToReturnRegisterWithLayout(preserved_return_loc, ret_layout);
                             }
-                            const patch = try self.codegen.emitJump();
+                            const patch = try self.emitJump();
                             try self.early_return_patches.append(self.allocator, patch);
                         },
 
@@ -21807,7 +22730,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 .rc = dec.rc,
                                 .atomicity = dec.atomicity,
                             });
-                            const done_patch = try self.codegen.emitJump();
+                            const done_patch = try self.emitJump();
                             const successor_offset = self.codegen.currentOffset();
                             try self.codegen.patchJump(skip_patch, successor_offset);
                             try self.codegen.patchJump(done_patch, successor_offset);
@@ -21836,6 +22759,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                         .general_reg,
                                         .float_reg,
                                         .vector_reg,
+                                        .resident,
                                         .stack,
                                         .stack_i128,
                                         .list_stack,
@@ -21863,7 +22787,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
                 .join_body => |c| {
                     self.current_stmt_id = c.owner;
-                    const skip_join_body_patch = try self.codegen.emitJump();
+                    const skip_join_body_patch = try self.emitJump();
                     const join_location = self.codegen.currentOffset();
                     try work.append(wa, .{ .join_patch = .{
                         .owner = c.owner,
@@ -21902,7 +22826,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .switch_branch_after => |c| {
                     const state = &self.stmt_states.items[c.state].switch_n;
                     self.current_stmt_id = state.owner;
-                    const end_patch = try self.codegen.emitJump();
+                    const end_patch = try self.emitJump();
                     try self.cf_patches.append(self.allocator, end_patch);
                     try self.codegen.patchJump(c.skip_patch, self.codegen.currentOffset());
                     state.index += 1;
@@ -21936,7 +22860,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .switch1_after_branch => |state_index| {
                     const state = &self.stmt_states.items[state_index].switch1;
                     self.current_stmt_id = state.owner;
-                    state.end_patch = try self.codegen.emitJump();
+                    state.end_patch = try self.emitJump();
                     try self.codegen.patchJump(state.else_patch, self.codegen.currentOffset());
                     self.restoreStmtEnv(&state.switch_env);
                     try work.append(wa, .{ .switch1_end = state_index });
@@ -21954,7 +22878,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .str_match_after_match => |state_index| {
                     const state = &self.stmt_states.items[state_index].str_match;
                     self.current_stmt_id = state.owner;
-                    state.end_patch = try self.codegen.emitJump();
+                    state.end_patch = try self.emitJump();
                     const miss_offset = self.codegen.currentOffset();
                     for (self.cf_patches.items[state.miss_patches..]) |patch| {
                         try self.codegen.patchJump(patch, miss_offset);
@@ -21992,7 +22916,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .str_match_set_after_arm => |state_index| {
                     const state = &self.stmt_states.items[state_index].str_match_set;
                     self.current_stmt_id = state.owner;
-                    const end_patch = try self.codegen.emitJump();
+                    const end_patch = try self.emitJump();
                     const next_arm_offset = self.codegen.currentOffset();
                     const miss_patches = state.end_patches + state.index;
                     for (self.cf_patches.items[miss_patches..]) |patch| {
@@ -22066,6 +22990,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .general_reg,
                 .float_reg,
                 .vector_reg,
+                .resident,
                 .stack,
                 .stack_i128,
                 .list_stack,
@@ -22170,7 +23095,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try self.emitMovRegReg(widths.word_width, cursor_reg, ret_reg_0);
                     for (live, 0..) |reg, i| try self.emitLoad(widths.word_width, reg, frame_ptr, spill + @as(i32, @intCast(i * target_ptr_size)));
                     try self.emitCmpReg(widths.word_width, cursor_reg, source.len);
-                    try miss_patches.append(self.allocator, try self.codegen.emitCondJump(condCode(.equal)));
+                    try miss_patches.append(self.allocator, try self.emitCondJump(condCode(.equal)));
                 } else try self.emitFindDelimiter(source.bytes, source.len, cursor_reg, delimiter, miss_patches);
 
                 if (capture_offsets[step_i]) |capture_offset| {
@@ -22185,7 +23110,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             switch (str_match.end) {
                 .exact => {
                     try self.emitCmpReg(widths.word_width, cursor_reg, source.len);
-                    try miss_patches.append(self.allocator, try self.codegen.emitCondJump(condCode(.not_equal)));
+                    try miss_patches.append(self.allocator, try self.emitCondJump(condCode(.not_equal)));
                 },
                 .tail => {},
             }
@@ -22214,7 +23139,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitLoadImm(widths.word_width, tmp_reg, str_small_bit);
             try self.codegen.emitAnd(widths.word_width, tmp_reg, tmp_reg, len_reg);
             try self.emitCmpImm(widths.word_width, tmp_reg, 0);
-            const small_patch = try self.codegen.emitCondJump(condCode(.not_equal));
+            const small_patch = try self.emitCondJump(condCode(.not_equal));
 
             try self.emitLoad(widths.word_width, bytes_reg, frame_ptr, source_offset + str_bytes_offset);
             try self.emitLoadImm(widths.word_width, source_is_small_reg, 0);
@@ -22222,16 +23147,16 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitLoadImm(widths.word_width, tmp_reg, seamless_slice_tag);
             try self.codegen.emitAnd(widths.word_width, tmp_reg, tmp_reg, source_alloc_reg);
             try self.emitCmpImm(widths.word_width, tmp_reg, 0);
-            const already_slice_patch = try self.codegen.emitCondJump(condCode(.not_equal));
+            const already_slice_patch = try self.emitCondJump(condCode(.not_equal));
             try self.emitMovRegReg(widths.word_width, source_alloc_reg, bytes_reg);
             try self.emitLoadImm(widths.word_width, tmp_reg, seamless_slice_tag);
             try self.codegen.emitOr(widths.word_width, source_alloc_reg, source_alloc_reg, tmp_reg);
-            const alloc_done_patch = try self.codegen.emitJump();
+            const alloc_done_patch = try self.emitJump();
             const already_slice_offset = self.codegen.currentOffset();
             try self.codegen.patchJump(already_slice_patch, already_slice_offset);
             const alloc_done_offset = self.codegen.currentOffset();
             try self.codegen.patchJump(alloc_done_patch, alloc_done_offset);
-            const shape_done_patch = try self.codegen.emitJump();
+            const shape_done_patch = try self.emitJump();
 
             const small_offset = self.codegen.currentOffset();
             try self.codegen.patchJump(small_patch, small_offset);
@@ -22261,12 +23186,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
             try self.emitLoadImm(widths.word_width, needed_reg, @bitCast(@as(u64, @intCast(needed))));
             try self.emitCmpReg(widths.word_width, len_reg, needed_reg);
-            try miss_patches.append(self.allocator, try self.codegen.emitCondJump(condCode(.below)));
+            try miss_patches.append(self.allocator, try self.emitCondJump(condCode(.below)));
 
             try self.emitMovRegReg(widths.word_width, limit_reg, len_reg);
             try self.codegen.emitSub(widths.word_width, limit_reg, limit_reg, needed_reg);
             try self.emitCmpReg(widths.word_width, cursor_reg, limit_reg);
-            try miss_patches.append(self.allocator, try self.codegen.emitCondJump(condCode(.above)));
+            try miss_patches.append(self.allocator, try self.emitCondJump(condCode(.above)));
         }
 
         fn emitFindDelimiter(
@@ -22289,15 +23214,15 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
                 try self.emitLoadImm(widths.word_width, needed_reg, @bitCast(@as(u64, @intCast(delimiter.len))));
                 try self.emitCmpReg(widths.word_width, len_reg, needed_reg);
-                try miss_patches.append(self.allocator, try self.codegen.emitCondJump(condCode(.below)));
+                try miss_patches.append(self.allocator, try self.emitCondJump(condCode(.below)));
 
                 try self.emitMovRegReg(widths.word_width, limit_reg, len_reg);
                 try self.codegen.emitSub(widths.word_width, limit_reg, limit_reg, needed_reg);
             }
 
-            const loop_start = self.codegen.currentOffset();
+            const loop_start = try self.loopHead();
             try self.emitCmpReg(widths.word_width, cursor_reg, limit_reg);
-            try miss_patches.append(self.allocator, try self.codegen.emitCondJump(condCode(.above)));
+            try miss_patches.append(self.allocator, try self.emitCondJump(condCode(.above)));
 
             try self.emitMovRegReg(widths.word_width, candidate_reg, bytes_reg);
             try self.codegen.emitAdd(widths.word_width, candidate_reg, candidate_reg, cursor_reg);
@@ -22308,20 +23233,20 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
                 try self.emitLoadW8(loaded_reg, candidate_reg, 0);
                 try self.emitCmpImm(widths.word_width, loaded_reg, delimiter[0]);
-                break :blk try self.codegen.emitCondJump(condCode(.not_equal));
+                break :blk try self.emitCondJump(condCode(.not_equal));
             };
 
             var partial_mismatches: std.ArrayList(usize) = .empty;
             defer partial_mismatches.deinit(self.allocator);
             if (delimiter.len > 1) try self.emitCompareLiteralAtPtr(candidate_reg, delimiter, &partial_mismatches);
 
-            const found_patch = try self.codegen.emitJump();
+            const found_patch = try self.emitJump();
 
             const retry_offset = self.codegen.currentOffset();
             try self.codegen.patchJump(retry_patch, retry_offset);
             for (partial_mismatches.items) |patch| try self.codegen.patchJump(patch, retry_offset);
             try self.emitAddUsizeImm(cursor_reg, cursor_reg, 1);
-            const back_patch = try self.codegen.emitJump();
+            const back_patch = try self.emitJump();
             try self.codegen.patchJump(back_patch, loop_start);
 
             const found_offset = self.codegen.currentOffset();
@@ -22368,7 +23293,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 }
                 try self.emitLoadImm(widths.word_width, expected_reg, @bitCast(expected));
                 try self.emitCmpReg(widths.word_width, loaded_reg, expected_reg);
-                try mismatch_patches.append(self.allocator, try self.codegen.emitCondJump(condCode(.not_equal)));
+                try mismatch_patches.append(self.allocator, try self.emitCondJump(condCode(.not_equal)));
 
                 offset += chunk_len;
             }
@@ -22390,10 +23315,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.codegen.emitSub(widths.word_width, capture_len_reg, capture_len_reg, start_reg);
 
             try self.emitCmpImm(widths.word_width, source_is_small_reg, 0);
-            const heap_patch = try self.codegen.emitCondJump(condCode(.equal));
+            const heap_patch = try self.emitCondJump(condCode(.equal));
 
             try self.emitStoreSmallStrCapture(dest_offset, source_bytes_reg, start_reg, capture_len_reg);
-            const done_patch = try self.codegen.emitJump();
+            const done_patch = try self.emitJump();
 
             const heap_offset = self.codegen.currentOffset();
             try self.codegen.patchJump(heap_patch, heap_offset);
@@ -22423,15 +23348,15 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitLeaStack(dst_cur_reg, dest_offset);
             try self.emitMovRegReg(widths.word_width, remaining_reg, capture_len_reg);
 
-            const loop_start = self.codegen.currentOffset();
+            const loop_start = try self.loopHead();
             try self.emitCmpImm(widths.word_width, remaining_reg, 0);
-            const done_patch = try self.codegen.emitCondJump(condCode(.equal));
+            const done_patch = try self.emitCondJump(condCode(.equal));
             try self.emitLoadW8(byte_reg, src_cur_reg, 0);
             try self.emitStoreW8(dst_cur_reg, 0, byte_reg);
             try self.emitAddUsizeImm(src_cur_reg, src_cur_reg, 1);
             try self.emitAddUsizeImm(dst_cur_reg, dst_cur_reg, 1);
             try self.emitSubImm(widths.word_width, remaining_reg, remaining_reg, 1);
-            const back_patch = try self.codegen.emitJump();
+            const back_patch = try self.emitJump();
             try self.codegen.patchJump(back_patch, loop_start);
 
             const done_offset = self.codegen.currentOffset();
@@ -22894,6 +23819,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             var frame_size: u32 = 0;
             var callee_saved_mask: u32 = 0;
             var epilogue_offset: u32 = 0;
+            var marks: MarkRun = .{};
 
             // Incoming C-ABI pieces that arrive on the caller's stack. On
             // x86_64 they are copied in the body ([rbp + fixed offset]); on
@@ -22922,6 +23848,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const body_start = self.codegen.currentOffset();
                     const relocs_before = self.codegen.relocations.items.len;
 
+                    const marks_before = self.frame_marks.list.items.len;
+
                     if (self.generation_mode.internalEntrypoints()) {
                         // The compiler and the shim call the wrapper with the
                         // (ret_ptr, args_ptr) convention.
@@ -22939,6 +23867,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const actual_locals: u32 = @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE);
                     {
                         var builder = CodeGen.DeferredFrameBuilder.init();
+                        builder.setMarks(&self.frame_marks, self.allocator);
                         builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                         builder.setStackSize(actual_locals);
                         try builder.emitEpilogue(&self.codegen.emit);
@@ -22951,8 +23880,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     self.codegen.emit.buf.shrinkRetainingCapacity(body_start);
 
                     const prologue_start = self.codegen.currentOffset();
+                    const prologue_marks_start = self.frame_marks.list.items.len;
                     {
                         var frame_builder = CodeGen.DeferredFrameBuilder.init();
+                        frame_builder.setMarks(&self.frame_marks, self.allocator);
                         frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                         frame_builder.setStackSize(actual_locals);
                         _ = try frame_builder.emitPrologue(&self.codegen.emit);
@@ -22961,6 +23892,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try self.emitEntryIncomingStackCopies(incoming_stack_copies.items, @intCast(frame_size));
                     const prologue_size_val = self.codegen.currentOffset() - prologue_start;
                     prologue_size = @intCast(prologue_size_val);
+                    marks = try self.commitFrameMarks(marks_before, prologue_marks_start, body_start, prologue_start, prologue_size_val);
                     stack_alloc = actual_locals;
                     callee_saved_mask = self.codegen.callee_saved_used;
 
@@ -23005,6 +23937,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const body_start = self.codegen.currentOffset();
                     const relocs_before = self.codegen.relocations.items.len;
 
+                    const marks_before = self.frame_marks.list.items.len;
+
                     if (self.generation_mode.internalEntrypoints()) {
                         // The compiler and the shim call the wrapper with the
                         // (ret_ptr, args_ptr) convention.
@@ -23027,6 +23961,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const actual_locals_x86: u32 = @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE);
                     {
                         var builder = CodeGen.DeferredFrameBuilder.init();
+                        builder.setMarks(&self.frame_marks, self.allocator);
                         builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                         builder.setStackSize(actual_locals_x86);
                         try builder.emitEpilogue(&self.codegen.emit);
@@ -23037,10 +23972,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     // move it in front.
                     const prologue_start_x86 = body_start;
                     const prologue_at = self.codegen.currentOffset();
-                    try self.codegen.emitPrologueWithAlloc(actual_locals_x86);
+                    const prologue_marks_start = self.frame_marks.list.items.len;
+                    try self.codegen.emitPrologueWithAllocAndStackProbe(actual_locals_x86, false, &self.frame_marks);
                     const prologue_size_x86 = try self.placeDeferredPrologue(body_start, prologue_at);
 
                     prologue_size = @intCast(prologue_size_x86);
+                    marks = try self.commitFrameMarks(marks_before, prologue_marks_start, body_start, prologue_at, prologue_size_x86);
                     stack_alloc = actual_locals_x86;
                     frame_size = actual_locals_x86;
                     callee_saved_mask = self.codegen.callee_saved_used;
@@ -23081,6 +24018,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 callee_saved_mask,
                 epilogue_offset,
                 true,
+                marks,
             );
             try self.code_regions.append(self.allocator, .{
                 .start = func_start,
@@ -23626,9 +24564,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// Emit a jump placeholder (will be patched later).
         /// Returns the patch location for use with patchJump.
         fn emitJumpPlaceholder(self: *Self) Allocator.Error!usize {
+            try self.beforeInternalControlFlow();
             switch (isa) {
                 .aarch64 => {
-                    return try self.codegen.emitJump();
+                    return try self.emitJump();
                 },
                 .x86_64 => {
                     const patch_loc = self.codegen.currentOffset() + 1; // after E9 opcode
@@ -23802,6 +24741,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     frame_info.callee_saved_mask,
                     frame_info.epilogue_offset,
                     frame_info.uses_frame_pointer,
+                    try self.appendAssembledMarks(frame_info.marks),
                 );
             }
             try self.code_regions.append(self.allocator, .{ .start = start, .end = end, .entry = entry, .kind = kind });
@@ -24288,7 +25228,7 @@ test "issue 13186: x64mac inline expect site survives unit image construction" {
         &symbols,
         codegen.codegen.relocations.items,
         &.{},
-        &.{},
+        .{},
         null,
         false,
     );
@@ -24323,10 +25263,10 @@ test "x86_64 expect sites are zero-extended 32-bit fields in every object format
 
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
-        const image = try writer.indexedImageObject(arena.allocator(), target, code, .{}, 0, &symbols, codegen.codegen.relocations.items, &.{}, &.{}, null, false);
+        const image = try writer.indexedImageObject(arena.allocator(), target, code, .{}, 0, &symbols, codegen.codegen.relocations.items, &.{}, .{}, null, false);
         var encoded: std.ArrayList(u8) = .empty;
         defer encoded.deinit(allocator);
-        try writer.generateIndexedObjectFileWithDebug(allocator, target, code, .{}, 0, &symbols, codegen.codegen.relocations.items, &.{}, &.{}, null, &encoded);
+        try writer.generateIndexedObjectFileWithDebug(allocator, target, code, .{}, 0, &symbols, codegen.codegen.relocations.items, &.{}, .{}, null, &encoded);
         try std.testing.expectEqual(@as(usize, 2), image.relocs.len);
         for (image.relocs, [_]u64{ 1, 7 }, [_]i64{ 0, std.math.maxInt(u32) }) |reloc, offset, addend| {
             try std.testing.expectEqual(UnitImage.RelocKind.abs32, reloc.kind);
@@ -25101,6 +26041,7 @@ fn stackOffsetOfTestLocation(loc: anytype) error{TestUnexpectedResult}!i32 {
         .general_reg,
         .float_reg,
         .vector_reg,
+        .resident,
         .immediate_i64,
         .immediate_f32,
         .immediate_f64,
@@ -27039,4 +27980,43 @@ test "dev stores an I8 result as its own byte" {
         const expected: u8 = @bitCast(@as(i8, @intCast(value)));
         try std.testing.expectEqual(expected, try runRootU8(&store, &test_state.layout_store, proc, .i8));
     }
+}
+
+/// Count the AArch64 load/store instructions in the procedure `proc`, given a
+/// code generator that has compiled it. Every AArch64 load/store encoding has
+/// bit 27 set and bit 25 clear.
+fn aarch64ProcLoadStoreCount(cg: anytype, proc: lir.LIR.LirProcSpecId) usize {
+    const registered = cg.proc_registry.get(@backingInt(proc)).?;
+    const start: usize = registered.code_start.get().?;
+    const code = cg.codegen.getCode()[start..registered.code_end];
+    std.debug.assert(code.len % 4 == 0);
+    var count: usize = 0;
+    var offset: usize = 0;
+    while (offset < code.len) : (offset += 4) {
+        const insn = std.mem.readInt(u32, code[offset..][0..4], .little);
+        if (insn & 0x0A00_0000 == 0x0800_0000) count += 1;
+    }
+    return count;
+}
+
+fn deadTempChainAArch64LoadStoreCount(temp_count: u32) Allocator.Error!usize {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var state = try TestLayoutState.init(allocator);
+    defer state.deinit();
+    const proc = try addDeadTempChainProc(&store, allocator, temp_count, 3);
+    var cg = try LirCodeGen(abiOf(.arm64linux)).init(allocator, &store, &state.layout_store, .{}, .default);
+    defer cg.deinit();
+    try cg.compileAllProcSpecs(store.getProcSpecs());
+    return aarch64ProcLoadStoreCount(&cg, proc);
+}
+
+// A branch-free chain of U64 additions keeps each intermediate total in a
+// register from its definition to its last use, so lengthening the chain adds
+// no loads or stores. Each added link must cost only register arithmetic.
+test "dev keeps a straight-line chain of integer additions in registers" {
+    const short_count = try deadTempChainAArch64LoadStoreCount(8);
+    const long_count = try deadTempChainAArch64LoadStoreCount(16);
+    try std.testing.expectEqual(short_count, long_count);
 }

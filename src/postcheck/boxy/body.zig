@@ -1376,12 +1376,14 @@ pub const Builder = struct {
         };
     }
 
-    /// Locate the worker's procedure at the expression its body lowers, as
-    /// the specialized lowering locates a procedure at its body. Debug info
-    /// scopes the body's statements to this location's file; glue workers,
-    /// with no source body, stay unlocated.
-    fn locateProc(self: *Builder, body: ExprId) void {
-        const loc = self.program.sourceLoc(self.module, self.bodies().exprRegion(body));
+    /// Locate the worker's procedure where its function is defined: the
+    /// lambda it was written as, or the expression a worker that is not a
+    /// lambda evaluates, as the specialized lowering locates a procedure
+    /// (`Mono.Def.decl_loc`). Debug info names this as the procedure's
+    /// declaration and scopes the body's statements to its file; glue
+    /// workers, with no source definition, stay unlocated.
+    fn locateProc(self: *Builder, definition: ExprId) void {
+        const loc = self.program.sourceLoc(self.module, self.bodies().exprRegion(definition));
         self.store.setProcLoc(self.currentWorker().proc, loc);
     }
 
@@ -2402,7 +2404,7 @@ pub const Builder = struct {
                     .lambda => {
                         const lambda = self.bodies().exprDataOf(root_expr, .lambda);
                         if (lambda.args.len != params.len) invariant("a template's lambda arity differs from its signature");
-                        self.locateProc(lambda.body);
+                        self.locateProc(root_expr);
                         for (lambda.args, params, worker.params) |pattern, param, param_ty| try self.bindPattern(pattern, param, param_ty);
                         try self.tasks.append(self.allocator, .ret);
                         // The body's value is built at the function's result
@@ -2657,7 +2659,7 @@ pub const Builder = struct {
             .lambda => self.bodies().exprDataOf(lambda_expr, .lambda),
             .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a lambda worker's expression is not a lambda"),
         };
-        self.locateProc(lambda.body);
+        self.locateProc(lambda_expr);
         if (worker.direct) return try self.lowerDirectLambdaBody(lambda);
         self.entry_hole = try self.newHole();
         const entry = self.entry_hole;
@@ -3035,30 +3037,30 @@ pub const Builder = struct {
         }
     }
 
-    /// Read a dynamic capture record at `capture_ptr`: its descriptor word,
-    /// the descriptor and dictionary words (which the captured values'
-    /// descriptors compose from), then views of the captured values. Returns
-    /// the capture values in the closed record's order: values, descriptors,
-    /// dictionaries.
-    /// The argument record of a generalized local procedure: its own
-    /// scope's descriptors and dictionaries, which vary per call, then its
-    /// explicit arguments. The leading words are read through a descriptor
-    /// of just those words; the whole record's descriptor composes from them.
     /// The argument record of a procedure whose calls pass its type table
     /// (`Program.perCall`): the table, which this reads first, then the
     /// explicit arguments.
     pub fn ownScopeArgs(self: *Builder, worker: lower.Worker) Allocator.Error!LocalId {
-        // The record is read through its own descriptor, which the table
-        // determines; the table is read through the descriptor of just the
-        // leading word first.
-        const desc_hole = try self.closedLocal(.opaque_ptr);
-        const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = desc_hole, .storage = .param } });
+        // The table is read through the descriptor of just the leading word.
+        // With no explicit arguments that is the whole record's descriptor,
+        // defined before the record is addressed. Otherwise the record's
+        // descriptor composes from the table, so it is defined right after
+        // the table is read, in the entry chain. Every use of the record that
+        // reads that descriptor still comes later: the body reads each
+        // explicit argument out of the record (`argsRecordField`), so the
+        // record's release follows those reads.
         const prefix_desc = try self.argsDesc(1, &.{});
+        const desc = if (worker.params.len == 0) prefix_desc else try self.closedLocal(.opaque_ptr);
+        const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = desc, .storage = .param } });
         const table = try self.closedLocal(.opaque_ptr);
         try self.emitEntry(.{ .dyn = .{ .target = table, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = record, .desc = prefix_desc, .field_index = .{ .immediate = 0 } } }), .next = undefined } });
         try self.beginTable(table);
-        const full_desc = try self.argsDesc(1, try self.descWords(worker.params));
-        try self.emitEntry(.{ .assign_ref = .{ .target = desc_hole, .op = LIR.RefOp.local(full_desc), .next = undefined } });
+        if (worker.params.len != 0) {
+            const full_desc = try self.argsDesc(1, try self.descWords(worker.params));
+            try self.emitEntry(.{ .assign_ref = .{ .target = desc, .op = LIR.RefOp.local(full_desc), .next = undefined } });
+        }
+        // Computed before taking the record's pointer: materializing field
+        // descriptors adds locals, which can move the local store.
         const product = try self.productShapeFields(1, worker.params, &.{}, &.{});
         self.store.getLocalPtr(record).product = product;
         return record;
@@ -3976,12 +3978,12 @@ pub const Builder = struct {
                 const expr = self.bodies().expr(fail.expr);
                 const rendered = try self.closedLocal(.str);
                 try self.emitDyn(rendered, .{ .inspect = .{ .value = value, .desc = try self.opDescOf(fail.value, .inspect), .names = try self.namesOf(fail.value) } });
-                const prefix_text = try std.fmt.allocPrint(self.allocator, "The `?` operator in `{s}` evaluated an `Err` inside an `expect`. The value was: Err(", .{self.bodies().text(expr.data.expect_err.snippet)});
+                const prefix_text = try base.expect_err_message.prefix(self.allocator, self.bodies().text(expr.data.expect_err.snippet));
                 defer self.allocator.free(prefix_text);
                 const with_value = try self.closedLocal(.str);
                 try self.emitLowLevel(with_value, .str_append, &.{ try self.strLiteral(prefix_text), rendered });
                 const message = try self.closedLocal(.str);
-                try self.emitLowLevel(message, .str_append, &.{ with_value, try self.strLiteral(")") });
+                try self.emitLowLevel(message, .str_append, &.{ with_value, try self.strLiteral(base.expect_err_message.suffix) });
                 try self.emitTerminal(.{ .expect_err = .{ .message = message, .region = expr.source_region } });
                 try self.pushValue(try self.localOf(try self.exprType(fail.expr), .frame));
             },
@@ -4709,10 +4711,9 @@ pub const Builder = struct {
         if (conversion_root) |root| return try self.restoreConversionRoot(root, at, .numeral, plan);
         if (plan) |plan_id| return try self.lowerPlannedLiteral(at.node(), .numeral, plan_id, try self.literalType(at));
         const ty = try self.literalType(at);
-        // A numeral at a non-builtin type with no conversion plan is one
-        // whose conversion checking rejected and reported: the checked
-        // module records no plan for it, and reaching it is a checked error.
-        if (self.program.store.get(ty) != .primitive) return try self.rejectedLiteralValue(ty);
+        // Checking retires every numeral whose conversion it rejected, so a
+        // numeral with no conversion plan is at a builtin number type.
+        if (self.program.store.get(ty) != .primitive) invariant("a numeral with no conversion plan is not at a builtin type");
         try self.pushValue(try self.builtinNumeral(literal, ty));
     }
 
@@ -4727,7 +4728,9 @@ pub const Builder = struct {
             .primitive => |primitive| primitive == .str,
             .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => false,
         };
-        if (!is_str) return try self.rejectedLiteralValue(ty);
+        // Checking retires every quote whose conversion it rejected, so a
+        // quote with no conversion plan is at `Str`.
+        if (!is_str) invariant("a quote with no conversion plan is not at Str");
         try self.pushValue(try self.textLiteral(literal));
     }
 
@@ -4746,14 +4749,6 @@ pub const Builder = struct {
         defer bytes.deinit(self.allocator);
         try self.bodies().appendText(self.allocator, text, &bytes);
         return try self.strLiteral(bytes.items);
-    }
-
-    /// A literal whose conversion checking rejected: the crash a
-    /// specialized program reaches there.
-    fn rejectedLiteralValue(self: *Builder, ty: TypeId) Allocator.Error!void {
-        const literal = try self.store.insertString("runtime error");
-        try self.emitTerminal(.{ .crash = .{ .msg = .{ .literal = literal }, .checked_error = true } });
-        try self.pushValue(try self.localOf(ty, .frame));
     }
 
     /// A literal whose conversion plan has no stored root value: converted
@@ -7616,20 +7611,13 @@ pub const Builder = struct {
                     .list => |elem| elem,
                     .primitive, .empty_record, .record, .tuple, .tag_union, .box, .nominal, .function, .variable => invariant("a stored list restored at a non-List type"),
                 };
-                switch (list.items) {
-                    .nodes => |nodes| {
-                        try self.push(.{ .remember_static_part = key });
-                        try self.push(.{ .finish_static_list = .{ .ty = raw_ty, .count = @intCast(nodes.len), .capacity = list.capacity } });
-                        try self.tasks.ensureUnusedCapacity(self.allocator, nodes.len);
-                        var index = nodes.len;
-                        while (index > 0) {
-                            index -= 1;
-                            self.tasks.appendAssumeCapacity(.{ .restore_part = .{ .source = source, .node = nodes[index], .ty = elem } });
-                        }
-                    },
-                    // An empty list of an open type (a part of a capture of
-                    // a polymorphic function) is frozen from its node.
-                    .empty => try self.pushStoredDataPart(source, node, raw_ty),
+                try self.push(.{ .remember_static_part = key });
+                try self.push(.{ .finish_static_list = .{ .ty = raw_ty, .count = @intCast(list.items.len), .capacity = list.capacity } });
+                try self.tasks.ensureUnusedCapacity(self.allocator, list.items.len);
+                var index = list.items.len;
+                while (index > 0) {
+                    index -= 1;
+                    self.tasks.appendAssumeCapacity(.{ .restore_part = .{ .source = source, .node = list.items[index], .ty = elem } });
                 }
             },
         }
@@ -10063,9 +10051,10 @@ pub const Builder = struct {
         const answer: u8 = switch (op) {
             .list_map_can_reuse => blk: {
                 if (arg_types.len != 2) invariant("list_map_can_reuse takes a list and a type-only output list");
-                const decision = try self.listMapInterchangeable(arg_types[0], arg_types[1]);
-                if (decision.open) return null;
-                break :blk if (!decision.widths.get(.u32) and !decision.widths.get(.u64)) 0 else return null;
+                break :blk switch (try self.listMapReuse(arg_types[0], arg_types[1])) {
+                    .never => 0,
+                    .layouts, .descriptors => return null,
+                };
             },
             // Its answer is computed where it runs.
             .list_item_size_at_most => return null,
@@ -10091,13 +10080,18 @@ pub const Builder = struct {
 
     /// Per pointer width, whether a `List.map` from a list of type
     /// `input_list` to its returned list, of type `output_list`, may reuse
-    /// its input's allocation: never when the optimization is disabled or an
-    /// element type is open (`open`: no committed layout to compare where
-    /// this body is lowered), otherwise when the element layouts are
-    /// interchangeable on that width.
-    fn listMapInterchangeable(self: *Builder, input_list: TypeId, output_list: TypeId) Allocator.Error!struct { widths: layout.WidthValues(bool), output_elem: ?layout.Idx, open: bool = false } {
-        const none = layout.WidthValues(bool).both(false, false);
-        if (!self.program.list_in_place_map) return .{ .widths = none, .output_elem = null };
+    /// its input's allocation: never when the optimization is disabled,
+    /// otherwise when the element layouts are interchangeable on that width.
+    /// An open element type has no committed layout to compare where this
+    /// body is lowered, so the descriptors of both decide where it runs.
+    const ListMapReuse = union(enum) {
+        never,
+        layouts: struct { widths: layout.WidthValues(bool), output_elem: layout.Idx },
+        descriptors: struct { input_elem: TypeId, output_elem: TypeId },
+    };
+
+    fn listMapReuse(self: *Builder, input_list: TypeId, output_list: TypeId) Allocator.Error!ListMapReuse {
+        if (!self.program.list_in_place_map) return .never;
         const store = &self.program.store;
         const in_elem = switch (store.get(try self.structuralType(input_list))) {
             .list => |elem| elem,
@@ -10107,38 +10101,44 @@ pub const Builder = struct {
             .list => |elem| elem,
             .primitive, .empty_record, .record, .tuple, .tag_union, .box, .nominal, .function, .variable => invariant("list_map_can_reuse's output list operand is not a List"),
         };
-        if (!try self.closed(in_elem) or !try self.closed(out_elem)) return .{ .widths = none, .output_elem = null, .open = true };
+        if (!try self.closed(in_elem) or !try self.closed(out_elem)) return .{ .descriptors = .{ .input_elem = in_elem, .output_elem = out_elem } };
         const layouts = &self.program.result.layouts;
         const in_idx = layouts.runtimeRepresentationLayoutIdx(try self.program.layouts.layoutOf(in_elem));
         const out_idx = layouts.runtimeRepresentationLayoutIdx(try self.program.layouts.layoutOf(out_elem));
-        return .{ .widths = layout.WidthValues(bool).both(
+        const widths = layout.WidthValues(bool).both(
             layouts.listItemsInterchangeableAt(in_idx, out_idx, .u32),
             layouts.listItemsInterchangeableAt(in_idx, out_idx, .u64),
-        ), .output_elem = out_idx };
+        );
+        if (!widths.get(.u32) and !widths.get(.u64)) return .never;
+        return .{ .layouts = .{ .widths = widths, .output_elem = out_idx } };
     }
 
     /// Whether `List.map` may reuse its input's allocation: the input and
-    /// output element layouts must be interchangeable in one allocation (the
-    /// same rule `.lss` applies), per pointer width, before the runtime
-    /// uniqueness check decides. Elements of open types have no committed
-    /// layout to compare, so their lists are never reused.
+    /// output elements must be interchangeable in one allocation (the same
+    /// rule `.lss` applies) before the runtime uniqueness check decides.
     pub fn listMapCanReuse(self: *Builder, args: []const LocalId, input_list: TypeId, output_list: TypeId, result_ty: TypeId) Allocator.Error!LocalId {
         if (args.len != 1) invariant("list_map_can_reuse takes one runtime operand, the list");
         const target = try self.localOf(result_ty, .frame);
-        const decision = try self.listMapInterchangeable(input_list, output_list);
-        if (!decision.widths.get(.u32) and !decision.widths.get(.u64)) {
-            try self.emitLinear(.{ .assign_literal = .{ .target = target, .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u8 } }, .next = undefined } });
-            return target;
-        }
+        const extra: LIR.LowLevelExtra, const operands = switch (try self.listMapReuse(input_list, output_list)) {
+            .never => {
+                try self.emitLinear(.{ .assign_literal = .{ .target = target, .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u8 } }, .next = undefined } });
+                return target;
+            },
+            .layouts => |layouts| .{
+                .{ .interchangeable = layouts.widths, .map_output_elem = .some(layouts.output_elem) },
+                try self.store.addLocalSpan(args),
+            },
+            .descriptors => |elems| .{
+                .{ .dyn_elem_desc = true },
+                try self.store.addLocalSpan(&.{ args[0], try self.descOf(elems.output_elem), try self.descOf(elems.input_elem) }),
+            },
+        };
         try self.emitLinear(.{ .assign_low_level = .{
             .target = target,
             .op = .list_map_can_reuse,
             .rc_effect = try self.store.addRcEffect(LIR.LowLevel.list_map_can_reuse.rcEffect()),
-            .extra = try self.store.addStmtRow(LIR.LowLevelExtra, .{
-                .interchangeable = decision.widths,
-                .map_output_elem = .some(decision.output_elem.?),
-            }),
-            .args = try self.store.addLocalSpan(args),
+            .extra = try self.store.addStmtRow(LIR.LowLevelExtra, extra),
+            .args = operands,
             .next = undefined,
         } });
         return target;
