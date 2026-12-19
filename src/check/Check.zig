@@ -21229,7 +21229,7 @@ fn judgeAmbiguityCandidate(
         !self.lambda_param_pinnable.contains(resolved_var) and
         resolved_rank == .generalized and
         candidate.source == .instantiation and
-        self.receiverIsInstantiatedArgument(candidate.instantiation_expr.get(), resolved_var))
+        try self.receiverIsInstantiatedArgument(candidate.instantiation_expr.get(), resolved_var))
     {
         return;
     }
@@ -21285,17 +21285,104 @@ fn isFinalCodecInstanceCopy(self: *Self, resolved_var: Var) bool {
     return false;
 }
 
-/// Whether `resolved_var` is itself one of the argument types of the function
-/// the instantiation at `instantiation_expr` produced.
+fn unwrapAliasResolvedVar(self: *Self, var_: Var) @TypeOf(self.types.resolveVar(var_)) {
+    var guard = types_mod.debug.IterationGuard.init("unwrapAliasResolvedVar");
+    var resolved = self.types.resolveVar(var_);
+    while (resolved.desc.content == .alias) {
+        guard.tick();
+        resolved = self.types.resolveVar(self.types.getAliasBackingVar(resolved.desc.content.alias));
+    }
+    return resolved;
+}
+
+/// Collect variables structurally reachable inside `root` (descending through
+/// `.alias` layers and compound `.structure` shapes, without expanding
+/// constraints attached to intermediate `.flex`/`.rigid` variables).
+fn collectTypeStructureVars(self: *Self, root: Var, out: anytype) std.mem.Allocator.Error!void {
+    const pending = &self.reachable_pending;
+    pending.clearRetainingCapacity();
+    try pending.append(self.gpa, root);
+    while (pending.pop()) |var_| {
+        const resolved = self.types.resolveVar(var_);
+        if (out.contains(resolved.var_)) continue;
+        try out.insert(resolved.var_);
+
+        switch (resolved.desc.content) {
+            .err, .field_presence, .flex, .rigid => {},
+            .alias => |alias| try pending.append(self.gpa, self.types.getAliasBackingVar(alias)),
+            .structure => |flat| switch (flat) {
+                .tuple => |tuple| try pending.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
+                .nominal_type => |nominal| try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
+                .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                    try pending.appendSlice(self.gpa, self.types.sliceVars(func.args));
+                    try pending.append(self.gpa, func.ret);
+                },
+                .record => |record| {
+                    const fields = self.types.getRecordFieldsSlice(record.fields);
+                    for (fields.items(.presence)) |presence| {
+                        try pending.append(self.gpa, presence.typeVar());
+                        if (presence.presenceVar()) |presence_var| try pending.append(self.gpa, presence_var);
+                    }
+                    try pending.append(self.gpa, record.ext);
+                },
+                .tag_union => |tag_union| {
+                    const tags = self.types.getTagsSlice(tag_union.tags);
+                    for (tags.items(.args)) |tag_args| try pending.appendSlice(self.gpa, self.types.sliceVars(tag_args));
+                    try pending.append(self.gpa, tag_union.ext);
+                },
+                .empty_record, .empty_tag_union => {},
+            },
+        }
+    }
+}
+
+/// Whether `resolved_var` is one of the argument types of the function the
+/// instantiation at `instantiation_expr` produced, or is reached from a bare
+/// constrained variable argument (peeling transparent aliases) solely through
+/// `where`-clause contract signatures (`b -> Iter(item)` -> `item.iter`).
+/// Components inside structured arguments (`List(elem)`) and non-`where`
+/// constraints are never entered.
 fn receiverIsInstantiatedArgument(
     self: *Self,
     instantiation_expr: ?CIR.Expr.Idx,
     resolved_var: Var,
-) bool {
+) std.mem.Allocator.Error!bool {
     const expr_idx = instantiation_expr orelse return false;
     const func = self.functionTypeFromVar(ModuleEnv.varFrom(expr_idx)) orelse return false;
+
+    var visited = self.reach_marks.acquire();
+    defer self.reach_marks.release(&visited);
+    var reached = self.reach_sets.acquire();
+    defer self.reach_sets.release(&reached);
+    var queue = std.ArrayListUnmanaged(Var).empty;
+    defer queue.deinit(self.gpa);
+
     for (self.types.sliceVars(func.args)) |arg| {
-        if (self.types.resolveVar(arg).var_ == resolved_var) return true;
+        const arg_resolved = self.unwrapAliasResolvedVar(arg);
+        if (arg_resolved.var_ == resolved_var) return true;
+        if (contentConstraintRange(arg_resolved.desc.content) == null) continue;
+        if (!try visited.testAndInsert(arg_resolved.var_)) {
+            try queue.append(self.gpa, arg_resolved.var_);
+        }
+    }
+
+    while (queue.pop()) |current| {
+        const current_resolved = self.types.resolveVar(current);
+        const constraint_range = contentConstraintRange(current_resolved.desc.content) orelse continue;
+        for (self.types.sliceStaticDispatchConstraints(constraint_range)) |constraint| {
+            if (constraint.origin != .where_clause) continue;
+            reached.clearRetainingCapacity();
+            try self.collectTypeStructureVars(constraint.fn_var, &reached);
+            var iter = reached.constKeyIterator();
+            while (iter.next()) |reached_var| {
+                const candidate = self.unwrapAliasResolvedVar(reached_var);
+                if (candidate.var_ == resolved_var) return true;
+                if (contentConstraintRange(candidate.desc.content) == null) continue;
+                if (!try visited.testAndInsert(candidate.var_)) {
+                    try queue.append(self.gpa, candidate.var_);
+                }
+            }
+        }
     }
     return false;
 }

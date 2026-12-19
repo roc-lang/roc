@@ -25714,7 +25714,9 @@ nothing calls (`ignore(|v| Json.to_str(v))`).
 
 A generalized constrained function instantiation is an explicit pinning
 frontier only for a receiver that is itself one of the instantiated function's
-argument types, only when every receiver constraint is a copied `where`
+argument types (or reached through chained `where`-clause contract signatures
+from a bare variable argument, such as `b -> List(a) where [b.iter : b -> Iter(item), item.iter : item -> Iter(a)]`),
+only when every receiver constraint is a copied `where`
 contract, only for a use that is not itself a call's callee (including a
 callee forwarded through a block, conditional, or match), and only when no
 lambda parameter in the judged definition reaches the receiver. A later call

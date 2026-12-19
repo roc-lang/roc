@@ -304,3 +304,28 @@ test "a lambda parameter pins a value dispatch derived outside the lambda" {
         \\same = combine(Baz, Baz, |a, b| a + b) == Baz
     );
 }
+
+test "uncalled generalized helper with chained where constraints through a transparent alias stays accepted" {
+    try expectAccepted(
+        \\Wrap(a) : a
+        \\
+        \\step : Wrap(b) -> List(a) where [b.next : b -> c, c.emit : c -> a]
+        \\step = |x| [x.next().emit()]
+        \\
+        \\ignore = |_| 0
+        \\held = |_| ignore(step)
+    );
+}
+
+test "uncalled generalized helper whose chained where constraint sits inside a structured arg is rejected" {
+    try expectMissingMethodAmongWarnings(
+        \\step : List(b) -> List(a) where [b.next : b -> c, c.emit : c -> a]
+        \\step = |xs| match xs {
+        \\    [x, ..] => [x.next().emit()]
+        \\    [] => []
+        \\}
+        \\
+        \\ignore = |_| 0
+        \\held = |_| ignore(step)
+    );
+}
