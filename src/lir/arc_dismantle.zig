@@ -868,17 +868,6 @@ const Analysis = struct {
         self.disqualify(local);
     }
 
-    /// A local whose value nothing may dismantle, though no statement uses
-    /// it whole: the container it stands for, or its view, keeps every slot.
-    fn keepWhole(self: *Analysis, local: LIR.LocalId) Error!void {
-        try self.touchUnion(local);
-        if (self.isView(local)) {
-            self.viewCandidateOf(local).disqualified = true;
-            return;
-        }
-        self.disqualify(local);
-    }
-
     /// The container a view local stands for once its view holds its slots.
     fn viewCandidateOf(self: *Analysis, local: LIR.LocalId) *Candidate {
         return self.view_candidates.getPtr(self.view_head.get(@backingInt(local))) orelse
@@ -1104,6 +1093,8 @@ const Analysis = struct {
             } else {
                 try self.noteMention(stmt, source);
             }
+        } else if (!through_view and self.solution.mergeSourcesOf(source).len != 0) {
+            try self.noteMention(stmt, source);
         }
         const root = self.resolveRoot(source);
         const representative_index = self.projected_container[target_index].get() orelse target_index;
@@ -2765,7 +2756,12 @@ fn classifyStatement(
                     // The tag word is disjoint from every stored unit, so
                     // reading it is no use of a tag union. A view's tag word
                     // is in the representation its definition copied.
-                    if (!analysis.isView(stmt.op.source)) analysis.disqualify(stmt.op.source);
+                    if (!analysis.isView(stmt.op.source)) {
+                        if (analysis.solution.mergeSourcesOf(stmt.op.source).len != 0) {
+                            try analysis.noteMention(current, stmt.op.source);
+                        }
+                        analysis.disqualify(stmt.op.source);
+                    }
                     try analysis.noteDef(stmt.target, current);
                 },
                 .tag_payload, .tag_payload_struct => {
@@ -3288,18 +3284,21 @@ fn collectBorrowForest(
     forest.clearRetainingCapacity();
     borrow_stack.clearRetainingCapacity();
     try borrow_stack.append(gpa, root);
+    forest_mark[root] = true;
     var borrow_steps: usize = 0;
     while (borrow_stack.pop()) |borrower| {
         borrow_steps += 1;
         if (borrow_steps > store.localCount()) dismantleInvariant("ARC dismantle borrow forest contained a cycle");
         try forest.append(gpa, borrower);
-        forest_mark[borrower] = true;
         var child = borrow_child_heads[borrower];
         while (child.get()) |child_index| {
             const child_edge = borrow_child_edges[child_index];
-            const lender = if (analysis.materialized_lenders.count() == 0) null else analysis.materialized_lenders.get(child_edge.local);
-            if (if (lender) |parent| parent == borrower else !analysis.read_through_view[child_edge.local]) {
-                try borrow_stack.append(gpa, child_edge.local);
+            if (!forest_mark[child_edge.local]) {
+                const lender = if (analysis.materialized_lenders.count() == 0) null else analysis.materialized_lenders.get(child_edge.local);
+                if (if (lender) |parent| parent == borrower else !analysis.read_through_view[child_edge.local]) {
+                    forest_mark[child_edge.local] = true;
+                    try borrow_stack.append(gpa, child_edge.local);
+                }
             }
             child = child_edge.next;
         }
@@ -3332,11 +3331,11 @@ fn forestHasOperandSite(
 /// Whether a member of the marked borrow forest is returned. In an owned
 /// emission of a procedure whose borrowed return its parameter lends, that
 /// return owns its value, so it consumes the field the forest reads.
-fn forestReturns(store: *const LirStore, analysis: *const Analysis, forest: []const u32, forest_mark: []const bool) bool {
+fn forestReturns(store: *const LirStore, solution: *const arc_solve.Solution, analysis: *const Analysis, forest: []const u32, forest_mark: []const bool, root: u32) bool {
     for (forest) |borrower| {
         for (analysis.mentions.group(borrower)) |mention| {
             const stmt = store.getCFStmtImmediate(@fromBackingInt(mention));
-            if (stmt.* == .ret and forest_mark[@backingInt(stmt.ret.value)]) return true;
+            if (stmt.* == .ret and forest_mark[@backingInt(stmt.ret.value)] and carriesReadValue(analysis, solution, stmt.ret.value, root)) return true;
         }
     }
     return false;
@@ -4038,12 +4037,64 @@ pub fn compute(
         }
     }
 
+    // Record merged borrows (`join_param` and `borrow_many`) whose immediate
+    // lender shares a candidate container's or tag-union root's whole unit, so
+    // every mention of the merged borrow observes all fields of that container.
+    // Merged borrows whose immediate lender is a field read or view instead
+    // connect into that read's borrow forest below and observe only its slots.
+    var merge_iter = solution.merge_sources.iterator();
+    while (merge_iter.next()) |entry| {
+        const merged: LIR.LocalId = @fromBackingInt(entry.key_ptr.*);
+        const range = entry.value_ptr.*;
+        for (solution.merge_source_items[range.start..][0..range.len]) |source| {
+            const root = solution.unitLocalOf(source);
+            const root_index = @backingInt(root);
+            if (analysis.unionRootOf(root)) |union_index| {
+                if (union_index == root_index) {
+                    const union_entry = try analysis.unionEntryOf(union_index);
+                    try union_entry.lent_results.append(analysis.gpa, merged);
+                }
+            }
+            if (analysis.state[root_index] == .candidate) {
+                if (analysis.candidates.getPtr(root_index)) |candidate| {
+                    try candidate.lent_results.append(analysis.gpa, merged);
+                }
+            }
+        }
+    }
+
     // A borrowed join parameter or several-lender call result anchors on
-    // the solved lenders it reads through; a take from any of them would
-    // move a unit the merged borrow still reads. They stay whole.
+    // the solved lenders it reads through; it cannot follow a held binding
+    // that splits into its own liveness group (`adoptHeldBindings`), and a
+    // borrowed projection reading through such a lender cannot materialize as
+    // an alias of a representative that holds a unit. Keep those borrowed
+    // bindings un-held while leaving owned containers free to dismantle and
+    // release dead fields.
+    const no_hold = try gpa.alloc(bool, store.localCount());
+    defer gpa.free(no_hold);
+    @memset(no_hold, false);
     var merge_lenders = solution.merge_lender.iterator(.{});
     while (merge_lenders.next()) |local_index| {
-        try analysis.keepWhole(@fromBackingInt(@intCast(local_index)));
+        const local: LIR.LocalId = @fromBackingInt(@intCast(local_index));
+        if (!solution.isBorrowed(local)) continue;
+        no_hold[local_index] = true;
+        try analysis.touchUnion(local);
+        if (analysis.isView(local)) {
+            analysis.viewCandidateOf(local).disqualified = true;
+        } else if (analysis.state[local_index] != .transparent_alias and analysis.view_root.items[local_index] == .none) {
+            analysis.disqualify(local);
+        }
+        if (analysis.projected_container[local_index].get()) |rep| {
+            if (rep != local_index) {
+                no_hold[rep] = true;
+                const rep_local: LIR.LocalId = @fromBackingInt(rep);
+                if (analysis.isView(rep_local)) {
+                    analysis.viewCandidateOf(rep_local).disqualified = true;
+                } else {
+                    analysis.disqualify(rep_local);
+                }
+            }
+        }
     }
 
     analysis.mentions = try analysis.mention_builder.buildReversed(gpa);
@@ -4145,10 +4196,18 @@ pub fn compute(
     const borrow_child_heads = try denseIndexColumn(gpa, store.localCount());
     defer gpa.free(borrow_child_heads);
     for (0..store.localCount()) |index| {
-        const source = solution.borrowSourceOf(@fromBackingInt(@intCast(@as(u32, @intCast(index))))) orelse continue;
-        const source_index = @backingInt(source);
-        try borrow_child_edges.append(gpa, .{ .local = @intCast(index), .next = borrow_child_heads[source_index] });
-        borrow_child_heads[source_index] = .some(@intCast(borrow_child_edges.items.len - 1));
+        const local: LIR.LocalId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+        if (solution.borrowSourceOf(local)) |source| {
+            const source_index = @backingInt(source);
+            try borrow_child_edges.append(gpa, .{ .local = @intCast(index), .next = borrow_child_heads[source_index] });
+            borrow_child_heads[source_index] = .some(@intCast(borrow_child_edges.items.len - 1));
+        } else {
+            for (solution.mergeSourcesOf(local)) |source| {
+                const source_index = @backingInt(source);
+                try borrow_child_edges.append(gpa, .{ .local = @intCast(index), .next = borrow_child_heads[source_index] });
+                borrow_child_heads[source_index] = .some(@intCast(borrow_child_edges.items.len - 1));
+            }
+        }
     }
     var borrow_stack = std.ArrayList(u32).empty;
     defer borrow_stack.deinit(gpa);
@@ -4695,12 +4754,12 @@ pub fn compute(
                     // An owned emission of a procedure whose parameter
                     // lends its borrowed return owns that return, so a
                     // field the return carries leaves the parameter there.
-                    if (container_owned_only and solution.isBorrowed(read.target) and solution.sigOf(@fromBackingInt(@intCast(owner))).ret_mode == .borrowed) {
+                    if (!no_hold[@backingInt(read.target)] and container_owned_only and solution.isBorrowed(read.target) and solution.sigOf(@fromBackingInt(@intCast(owner))).ret_mode == .borrowed) {
                         try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, @backingInt(read.target));
-                        demanded = forestReturns(store, &analysis, forest.items, forest_mark);
+                        demanded = forestReturns(store, solution, &analysis, forest.items, forest_mark, @backingInt(read.target));
                         for (forest.items) |borrower| forest_mark[borrower] = false;
                     }
-                    if (!demanded and read.view and solution.isBorrowed(read.target)) {
+                    if (!no_hold[@backingInt(read.target)] and !demanded and read.view and solution.isBorrowed(read.target)) {
                         try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, @backingInt(read.target));
                         demanded = forestHasOperandSite(store, solution, @fromBackingInt(@intCast(owner)), &analysis, operand_benefits, rc_local, forest.items, forest_mark, @backingInt(read.target));
                         for (forest.items) |borrower| forest_mark[borrower] = false;
@@ -4709,7 +4768,7 @@ pub fn compute(
                     // is held so that view's reads can take its fields. A
                     // container whose takes are owned-only gives the view no
                     // unit in every emission, so it stays a borrowed view.
-                    if (!demanded and read.view and solution.isBorrowed(read.target) and !container_owned_only) {
+                    if (!no_hold[@backingInt(read.target)] and !demanded and read.view and solution.isBorrowed(read.target) and !container_owned_only) {
                         demanded = analysis.heldUnionPayload(@backingInt(read.target)) != null;
                     }
                     try view_demand.append(gpa, demanded);
@@ -5169,6 +5228,7 @@ pub fn compute(
                 // every emission of its proc.
                 const projection_root = analysis.projected_root[@backingInt(local)].get();
                 const projected = projection_root != null and union_root == null;
+                if (projected and no_hold[@backingInt(local)]) continue;
                 const activation_root: LIR.LocalId = if (projected) @fromBackingInt(projection_root.?) else local;
                 // A view holds its slots exactly in the emissions its own take
                 // applies to.

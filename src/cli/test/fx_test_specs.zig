@@ -79,7 +79,7 @@ pub const join_param_release_test = TestSpec{
 /// places the read at its use, for a number.
 pub const record_field_release_test = TestSpec{
     .roc_file = "test/fx/record_field_release.roc",
-    .io_spec = "1>first 1: released|1>second 1: released|1>captured 1: released|1>tag 50",
+    .io_spec = "1>first 1: released|1>second 1: released|1>captured 1: released|1>tag 50|1>for_loop first 4: released|1>for_loop second 1: released",
     .description = "Regression test: a record's field is released right after its last read, not at the record's last read",
 };
 

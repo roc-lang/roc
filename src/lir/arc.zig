@@ -13065,7 +13065,7 @@ test "RC loop join param bound from a parameter and consumed in its body leaves 
     try testing.expectEqual(@as(usize, 1), f.countRc(text, .incref) + f.countRc(chosen, .incref));
 }
 
-test "RC join param borrowing a field of an owned struct leaves the struct whole" {
+test "RC join param borrowing a field of an owned struct releases only the unread field early" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const text = try f.local(.str);
@@ -13102,12 +13102,13 @@ test "RC join param borrowing a field of an owned struct leaves the struct whole
 
     _ = try f.addProc(&.{text}, start, .i64);
     try f.run();
-    // The joined string borrows the pair's field on one path and the
-    // parameter on the other. Writing the field into the join takes nothing
-    // from the pair, which stays whole and is released once after the read.
+    // The joined string borrows `pair.1` on one path and the parameter on the
+    // other. `pair.0` is never read and dies at `make_pair`, while `pair.1`
+    // stays alive through `chosen` until after `read(chosen)`.
     try f.expectRc(chosen, 0, 0, 0);
     try f.expectRc(field, 0, 0, 0);
-    try f.expectRc(pair, 0, 1, 0);
+    try f.expectRc(pair, 0, 0, 0);
+    try testing.expectEqual(@as(usize, 2), f.countAllRc());
 }
 
 test "RC join param whose source is bound inside its own join stays owned" {
@@ -23800,5 +23801,234 @@ test "TCE loop over own record param, pass-through only" {
     const loop = try f.store.addCFStmt(.{ .join = .{ .id = loop_id, .params = try f.span(&.{p}), .body = body, .remainder = enter } }, .test_fixture);
     const proc = try f.addProc(&.{p}, loop, .i64);
     f.store.getProcSpecPtr(proc).stable_signature = true; // owned param, as under --opt=dev
+    try f.run();
+}
+
+test "RC field death: a record whose first field flows into a borrowed join parameter releases a dead sibling field early" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const three_lists = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = f.list_i64 },
+        .{ .index = 2, .layout = f.list_i64 },
+    });
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const c = try f.local(f.list_i64);
+    const rec = try f.local(three_lists);
+    const fa = try f.local(f.list_i64);
+    const ja = try f.local(f.list_i64);
+    const i = try f.local(.i64);
+    const next_i = try f.local(.i64);
+    const xb = try f.local(f.list_i64);
+    const xc = try f.local(f.list_i64);
+    const out = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    // rec = {a, b, c}; fa = rec.0; join L(ja := fa, i := 1) {
+    //   switch i {
+    //     1 => xb = rec.1; expect xb; xc = rec.2; expect xc; ret out
+    //     _ => expect ja; next_i = 0; i := next_i; jump L
+    //   }
+    // }
+    const ret = try f.ret(out);
+    const out_assign = try f.assignI64(out, 1, ret);
+    const use_xc = try f.expectStmt(xc, out_assign);
+    const read_xc = try f.assignRefField(xc, rec, 2, use_xc);
+    const use_xb = try f.expectStmt(xb, read_xc);
+    const exit_arm = try f.assignRefField(xb, rec, 1, use_xb);
+    const back = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const rebind = try f.setLocal(i, next_i, .initialize_join_param, back);
+    const i_zero = try f.assignI64(next_i, 0, rebind);
+    const loop_arm = try f.expectStmt(ja, i_zero);
+    const dispatch = try f.switchStmt(i, exit_arm, loop_arm, null);
+    const init_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_i = try f.setLocal(i, next_i, .initialize_join_param, init_jump);
+    const i_init = try f.assignI64(next_i, 1, init_i);
+    const init_ja = try f.setLocal(ja, fa, .initialize_join_param, i_init);
+    const read_fa = try f.assignRefField(fa, rec, 0, init_ja);
+    const join = try f.store.addCFStmt(.{ .join = .{ .id = join_id, .params = try f.span(&.{ ja, i }), .body = dispatch, .remainder = read_fa } }, .test_fixture);
+    const build = try f.assignStruct(rec, &.{ a, b, c }, join);
+    const c_assign = try f.assignList(c, &.{}, build);
+    const b_assign = try f.assignList(b, &.{}, c_assign);
+    const start = try f.assignList(a, &.{}, b_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+
+    var join_cursor = f.procBody();
+    while (f.store.getCFStmtImmediate(join_cursor).* != .join) {
+        join_cursor = body_clone.linearNextOrNull(f.store.getCFStmtImmediate(join_cursor).*) orelse unreachable; // fixture places join on linear spine
+    }
+    const exit_entry = f.walkToSwitch(f.store.getCFStmtImmediate(join_cursor).join.body).branches;
+    const exit_branch = GuardedList.at(f.store.getCFSwitchBranches(exit_entry), 0).body;
+    const order = try releaseAndReadOrder(&f, exit_branch, rec, 2);
+    try testing.expect(order.release < order.read);
+}
+
+test "RC field death: a borrowed join parameter keeps its record field alive until its last use" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const three_lists = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = f.list_i64 },
+        .{ .index = 2, .layout = f.list_i64 },
+    });
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const c = try f.local(f.list_i64);
+    const rec = try f.local(three_lists);
+    const fa = try f.local(f.list_i64);
+    const ja = try f.local(f.list_i64);
+    const i = try f.local(.i64);
+    const next_i = try f.local(.i64);
+    const xb = try f.local(f.list_i64);
+    const out = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    // rec = {a, b, c}; fa = rec.0; join L(ja := fa, i := 1) {
+    //   switch i {
+    //     1 => expect ja; xb = rec.1; expect xb; ret out
+    //     _ => expect ja; next_i = 0; i := next_i; jump L
+    //   }
+    // }
+    const ret = try f.ret(out);
+    const out_assign = try f.assignI64(out, 1, ret);
+    const use_xb = try f.expectStmt(xb, out_assign);
+    const read_xb = try f.assignRefField(xb, rec, 1, use_xb);
+    const exit_arm = try f.expectStmt(ja, read_xb);
+    const back = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const rebind = try f.setLocal(i, next_i, .initialize_join_param, back);
+    const i_zero = try f.assignI64(next_i, 0, rebind);
+    const loop_arm = try f.expectStmt(ja, i_zero);
+    const dispatch = try f.switchStmt(i, exit_arm, loop_arm, null);
+    const init_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_i = try f.setLocal(i, next_i, .initialize_join_param, init_jump);
+    const i_init = try f.assignI64(next_i, 1, init_i);
+    const init_ja = try f.setLocal(ja, fa, .initialize_join_param, i_init);
+    const read_fa = try f.assignRefField(fa, rec, 0, init_ja);
+    const join = try f.store.addCFStmt(.{ .join = .{ .id = join_id, .params = try f.span(&.{ ja, i }), .body = dispatch, .remainder = read_fa } }, .test_fixture);
+    const build = try f.assignStruct(rec, &.{ a, b, c }, join);
+    const c_assign = try f.assignList(c, &.{}, build);
+    const b_assign = try f.assignList(b, &.{}, c_assign);
+    const start = try f.assignList(a, &.{}, b_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+
+    var join_cursor = f.procBody();
+    while (f.store.getCFStmtImmediate(join_cursor).* != .join) {
+        join_cursor = body_clone.linearNextOrNull(f.store.getCFStmtImmediate(join_cursor).*) orelse unreachable; // fixture places join on linear spine
+    }
+    const exit_entry = f.walkToSwitch(f.store.getCFStmtImmediate(join_cursor).join.body).branches;
+    const exit_branch = GuardedList.at(f.store.getCFSwitchBranches(exit_entry), 0).body;
+    const order = try releaseAndReadOrder(&f, exit_branch, rec, 1);
+    try testing.expect(order.release < order.read);
+}
+
+test "RC field death: a borrow_many call result borrowing a record field allows sibling field death" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // pick(x, y, c): returns x or y borrowed (borrow_many).
+    const p0 = try f.local(f.list_i64);
+    const p1 = try f.local(f.list_i64);
+    const c = try f.local(.i64);
+    const p0_ret = try f.ret(p0);
+    const p1_ret = try f.ret(p1);
+    const pick_body = try f.switchStmt(c, p0_ret, p1_ret, null);
+    const pick = try f.addProc(&.{ p0, p1, c }, pick_body, f.list_i64);
+
+    const three_lists = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = f.list_i64 },
+        .{ .index = 2, .layout = f.list_i64 },
+    });
+    const other = try f.local(f.list_i64);
+    const cond = try f.local(.i64);
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const k = try f.local(f.list_i64);
+    const rec = try f.local(three_lists);
+    const fa = try f.local(f.list_i64);
+    const picked = try f.local(f.list_i64);
+    const xb = try f.local(f.list_i64);
+    const xk = try f.local(f.list_i64);
+    const out = try f.local(.i64);
+
+    // fa = rec.0; picked = pick(fa, other, cond); xb = rec.1; expect xb; expect picked; xk = rec.2; expect xk; ret out
+    const ret = try f.ret(out);
+    const out_assign = try f.assignI64(out, 1, ret);
+    const use_xk = try f.expectStmt(xk, out_assign);
+    const read_xk = try f.assignRefField(xk, rec, 2, use_xk);
+    const use_picked = try f.expectStmt(picked, read_xk);
+    const use_xb = try f.expectStmt(xb, use_picked);
+    const read_xb = try f.assignRefField(xb, rec, 1, use_xb);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = picked,
+        .proc = pick,
+        .args = try f.span(&.{ fa, other, cond }),
+        .next = read_xb,
+    } }, .test_fixture);
+    const read_fa = try f.assignRefField(fa, rec, 0, call);
+    const build = try f.assignStruct(rec, &.{ a, b, k }, read_fa);
+    const k_assign = try f.assignList(k, &.{}, build);
+    const b_assign = try f.assignList(b, &.{}, k_assign);
+    const start = try f.assignList(a, &.{}, b_assign);
+    const caller = try f.addProc(&.{ other, cond }, start, .i64);
+    try f.run();
+
+    // `rec.1` dies right after `use_xb` (before `read_xk`), while `rec.0` stays
+    // alive through `use_picked`.
+    const caller_body = f.store.getProcSpecImmediate(caller).body.get().?;
+    const order = try releaseAndReadOrder(&f, caller_body, rec, 2);
+    try testing.expect(order.release < order.read);
+}
+
+test "RC field death: a borrowed join parameter reading a nested struct view keeps the view un-held" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    const outer = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.pair_list },
+        .{ .index = 1, .layout = f.list_i64 },
+        .{ .index = 2, .layout = f.list_i64 },
+    });
+    const other = try f.local(f.pair_list);
+    const cond = try f.local(.i64);
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const inner = try f.local(f.pair_list);
+    const c = try f.local(f.list_i64);
+    const d = try f.local(f.list_i64);
+    const rec = try f.local(outer);
+    const v = try f.local(f.pair_list);
+    const jv = try f.local(f.pair_list);
+    const vf = try f.local(f.list_i64);
+    const xc = try f.local(f.list_i64);
+    const xd = try f.local(f.list_i64);
+    const out = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    const ret = try f.ret(out);
+    const out_assign = try f.assignI64(out, 1, ret);
+    const use_xd = try f.expectStmt(xd, out_assign);
+    const read_xd = try f.assignRefField(xd, rec, 2, use_xd);
+    const use_xc = try f.expectStmt(xc, read_xd);
+    const read_xc = try f.assignRefField(xc, rec, 1, use_xc);
+    const use_vf = try f.expectStmt(vf, read_xc);
+    const jbody = try f.assignRefField(vf, jv, 0, use_vf);
+    const jump_v = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_jv = try f.setLocal(jv, v, .initialize_join_param, jump_v);
+    const jump_other = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_other = try f.setLocal(jv, other, .initialize_join_param, jump_other);
+    const dispatch = try f.switchStmt(cond, init_jv, init_other, null);
+    const read_v = try f.assignRefField(v, rec, 0, dispatch);
+    const join = try f.store.addCFStmt(.{ .join = .{ .id = join_id, .params = try f.span(&.{jv}), .body = jbody, .remainder = read_v } }, .test_fixture);
+    const build = try f.assignStruct(rec, &.{ inner, c, d }, join);
+    const d_assign = try f.assignList(d, &.{}, build);
+    const c_assign = try f.assignList(c, &.{}, d_assign);
+    const build_inner = try f.assignStruct(inner, &.{ a, b }, c_assign);
+    const b_assign = try f.assignList(b, &.{}, build_inner);
+    const start = try f.assignList(a, &.{}, b_assign);
+    _ = try f.addProc(&.{ other, cond }, start, .i64);
     try f.run();
 }

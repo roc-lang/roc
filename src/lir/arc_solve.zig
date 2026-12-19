@@ -221,6 +221,11 @@ pub const Solution = struct {
     /// lender chains down to the anchors. Take solving leaves such a local's
     /// value whole, so the merged borrow's anchors stay the solved ones.
     merge_lender: std.bit_set.DynamicBitSetUnmanaged = .{},
+    /// Immediate lenders of borrowed merged borrows (`join_param` and
+    /// `borrow_many`), as ranges of `merge_source_items`; absent for every
+    /// other local.
+    merge_sources: std.AutoHashMapUnmanaged(u32, SourceRange) = .empty,
+    merge_source_items: []LIR.LocalId = &.{},
     /// Solved ownership signature per proc.
     sigs: []arc_sig.RcSig,
     /// Flat complete outcome rows referenced by `RcSig.outcomes`.
@@ -319,6 +324,8 @@ pub const Solution = struct {
         self.extra_anchors.deinit(self.allocator);
         self.allocator.free(self.extra_anchor_items);
         self.merge_lender.deinit(self.allocator);
+        self.merge_sources.deinit(self.allocator);
+        self.allocator.free(self.merge_source_items);
         self.allocator.free(self.sigs);
         self.allocator.free(self.outcomes);
         self.allocator.free(self.ret_conditions);
@@ -540,6 +547,11 @@ pub const Solution = struct {
         if (index >= self.borrow_source.len) return null;
         const source = self.borrow_source[index].get() orelse return null;
         return @fromBackingInt(source);
+    }
+
+    pub fn mergeSourcesOf(self: *const Solution, local: LIR.LocalId) []const LIR.LocalId {
+        const range = self.merge_sources.get(@backingInt(local)) orelse return &.{};
+        return self.merge_source_items[range.start..][0..range.len];
     }
 
     /// Adopts the reads dismantle materialized as local aliases of their
@@ -1562,6 +1574,37 @@ pub fn solveWithOptions(
         var merge_iter = binding.merge_lender.iterator(.{});
         while (merge_iter.next()) |arc_index| merge_lender.set(domain.localAt(@intCast(arc_index)));
 
+        var merge_sources: std.AutoHashMapUnmanaged(u32, SourceRange) = .empty;
+        errdefer merge_sources.deinit(allocator);
+        var merge_source_items_list = std.ArrayList(LIR.LocalId).empty;
+        errdefer merge_source_items_list.deinit(allocator);
+        {
+            var raw_sources = std.ArrayList(u32).empty;
+            defer raw_sources.deinit(allocator);
+            var merges = binding.borrowed.iterator(.{});
+            while (merges.next()) |index| {
+                const arc_index: u32 = @intCast(index);
+                if (representation_aliases.isSet(arc_index)) continue;
+                if (paramIsBorrowed(&solver, arc_index)) continue;
+                if (!solver.join_param.isSet(arc_index) and solver.defs[arc_index] != .borrow_many) continue;
+                raw_sources.clearRetainingCapacity();
+                _ = try appendBorrowSources(&solver, arc_index, &raw_sources);
+                if (raw_sources.items.len == 0) continue;
+                std.mem.sort(u32, raw_sources.items, {}, std.sort.asc(u32));
+                const start: u32 = @intCast(merge_source_items_list.items.len);
+                var prev: ?u32 = null;
+                for (raw_sources.items) |src| {
+                    if (prev != null and prev.? == src) continue;
+                    prev = src;
+                    try merge_source_items_list.append(allocator, @fromBackingInt(domain.localAt(src)));
+                }
+                const len: u32 = @intCast(merge_source_items_list.items.len - start);
+                try merge_sources.put(allocator, domain.localAt(arc_index), .{ .start = start, .len = len });
+            }
+        }
+        const merge_source_items = try merge_source_items_list.toOwnedSlice(allocator);
+        errdefer allocator.free(merge_source_items);
+
         const available_outcome_spans = try allocator.alloc(arc_sig.OutcomeSpan, proc_count);
         errdefer allocator.free(available_outcome_spans);
         const restitution_params_by_stmt = try allocator.alloc(arc_sig.ParamMask, store.cfStmtCount());
@@ -1579,6 +1622,8 @@ pub fn solveWithOptions(
             .extra_anchors = extra_anchors,
             .extra_anchor_items = extra_anchor_items,
             .merge_lender = merge_lender,
+            .merge_sources = merge_sources,
+            .merge_source_items = merge_source_items,
             .sigs = solver.sigs,
             .outcomes = &.{},
             .available_outcome_spans = available_outcome_spans,
