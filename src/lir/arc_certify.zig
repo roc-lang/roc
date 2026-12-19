@@ -6835,6 +6835,27 @@ const Certifier = struct {
             info.discriminant_only = self.layouts.getLayout(self.store.getLocal(target).layout_idx).tag == .tag_union;
             return;
         }
+        if (take_kind == .none and tag_discriminant == null and projection.kind == .field and
+            self.layouts.getLayout(self.store.getLocal(source).layout_idx).tag == .struct_ and
+            self.isListRepresentation(target))
+        {
+            const repr_value = try self.requireAggregateRepresentation(state, source);
+            if (!self.isRc(target)) return;
+            if (repr_value == no_value) {
+                _ = try self.bindBorrowedFromImplicitLive(state, target);
+                return;
+            }
+            if ((try self.valueIsLive(state, repr_value)) and (try self.isFieldUntaken(state, repr_value, target, projection, shell))) {
+                const value = try self.bindFresh(state, target, 0, &.{repr_value});
+                const info = &self.values.items[value];
+                info.payload_source = repr_value;
+                info.payload_projection = projection;
+                info.payload_taken = false;
+            } else {
+                _ = try self.bindFresh(state, target, 0, &.{});
+            }
+            return;
+        }
         const source_value = try self.requireLive(state, source);
         if (tag_discriminant) |discriminant| {
             if (source_value != no_value and self.isRc(source)) {
@@ -6916,6 +6937,24 @@ const Certifier = struct {
         projection: arc_dismantle.Projection,
         shell: anytype,
     ) CertifyError!void {
+        if (try self.isFieldUntaken(state, read_container, target, projection, shell)) return;
+        self.diag.context_local = source;
+        self.diag.context_proc = self.current_proc;
+        self.diag.context_stmt = self.current_stmt;
+        return self.fail(
+            "refcounted read into local {d} through local {d} after the field's stored unit was taken",
+            .{ @backingInt(target), @backingInt(source) },
+        );
+    }
+
+    fn isFieldUntaken(
+        self: *Certifier,
+        state: *State,
+        read_container: ValueId,
+        target: LIR.LocalId,
+        projection: arc_dismantle.Projection,
+        shell: anytype,
+    ) CertifyError!bool {
         try self.settleNegativeClaims(state);
         var container = read_container;
         const read_fields = arc_dismantle.ProductFields.of(self.store, self.layouts, self.values.items[container].origin);
@@ -6931,7 +6970,7 @@ const Certifier = struct {
             container = view.parent;
         }
         const claims = state.claimsOf(container);
-        if (claims.isEmpty()) return;
+        if (claims.isEmpty()) return true;
         const container_origin = self.values.items[container].origin;
         const container_layout = self.layouts.getLayout(self.store.getLocal(container_origin).layout_idx);
         // A field stays readable while one of the container's units still
@@ -6968,17 +7007,11 @@ const Certifier = struct {
             .ptr,
             => false,
         };
-        if (!taken) return;
+        if (!taken) return true;
         if (state.balanceOf(container) == 1 and state.conditionalConditionOf(container) == null and
             self.values.items[container].payload_source != no_value and
-            try self.parentUnit(state, container, try self.valueWalkScratch(), null, .observe)) return;
-        self.diag.context_local = source;
-        self.diag.context_proc = self.current_proc;
-        self.diag.context_stmt = self.current_stmt;
-        return self.fail(
-            "refcounted read into local {d} through local {d} after the field's stored unit was taken",
-            .{ @backingInt(target), @backingInt(source) },
-        );
+            try self.parentUnit(state, container, try self.valueWalkScratch(), null, .observe)) return true;
+        return false;
     }
 
     fn validateResidualShellFields(

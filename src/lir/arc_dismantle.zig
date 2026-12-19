@@ -1086,6 +1086,7 @@ const Analysis = struct {
     /// Records a field read of `source`, and returns whether it defined a
     /// view, whose definition is then already recorded.
     fn noteFieldRead(self: *Analysis, stmt: LIR.CFStmtId, source: LIR.LocalId, field_idx: u32, target: LIR.LocalId) Error!bool {
+        if (self.solution.isRepresentationListField(target)) return false;
         const target_index = @backingInt(target);
         const through_view = self.isView(source);
         const through: OptionalU32 = if (through_view) .some(self.view_head.get(@backingInt(source))) else .none;
@@ -1226,7 +1227,7 @@ const Analysis = struct {
         // both.
         const explicit_projected_alias = self.projected_container[target_index].get() == @backingInt(root);
         const transparent = self.solution.isBorrowed(target) and
-            (explicit_projected_alias or self.solution.leaderOf(target) == root or self.solution.unitLocalOf(target) == root) and
+            (explicit_projected_alias or self.solution.isRepresentationAlias(target) or self.solution.leaderOf(target) == root or self.solution.unitLocalOf(target) == root) and
             ((try self.entryOf(root)) != null);
         if (transparent) {
             // The alias target itself can never be a container.
@@ -1235,6 +1236,8 @@ const Analysis = struct {
             }
             self.state[target_index] = .transparent_alias;
             self.alias_root.set(target_index, @backingInt(root));
+        } else if (self.solution.isRepresentationAlias(target)) {
+            self.disqualify(target);
         } else {
             // An owned same-value binding is a path-local whole use. It can
             // move an intact container on this edge, while takes on mutually
@@ -3388,6 +3391,7 @@ fn projectionEdgeOf(
     // this arrival. A cell with different definitions starts a new root;
     // the projection on this edge can still transfer its unit at this read.
     if (solution.multiple_definitions.isSet(@backingInt(assign.target))) return null;
+    if (solution.isRepresentationListField(assign.target)) return null;
     const source: LIR.LocalId, const is_projection: bool = switch (assign.op.kind) {
         .local => blk: {
             if (!solution.isBorrowed(assign.target)) return null;
@@ -3428,6 +3432,7 @@ fn placeLinkOf(
     stmt_index: u32,
     assign: anytype,
 ) ?PlaceLink {
+    if (solution.isRepresentationListField(assign.target)) return null;
     const source: LIR.LocalId, const kind: PlaceEdgeKind = switch (assign.op.kind) {
         .local => blk: {
             if (!solution.isBorrowed(assign.target)) return null;

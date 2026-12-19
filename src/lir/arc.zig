@@ -7953,7 +7953,7 @@ const Inserter = struct {
     /// only the raw bit through `noteReadBeforeRebindLocal`: they must not
     /// extend group or call-result liveness.
     fn noteLivenessUseLocal(self: *const Inserter, reads: *Row, local: LIR.LocalId) ResourceError!void {
-        if (self.solution.isRepresentationAlias(local)) return;
+        if (self.solution.isRepresentationAlias(local) or self.solution.isRepresentationListField(local)) return;
         if (self.rawLivenessBitOf(local)) |bit| try reads.set(self.source_liveness.allocator, bit);
         if (self.groupBitOf(local)) |bit| try reads.set(self.source_liveness.allocator, bit);
         if (self.valueUseBitOf(local)) |bit| try reads.set(self.source_liveness.allocator, bit);
@@ -8126,7 +8126,10 @@ const Inserter = struct {
             const reads = &graph.nodes.items[node_index].reads;
             switch (current) {
                 .assign_ref => |assign| {
-                    if (!self.solution.isRepresentationAlias(assign.target) and !arc_solve.readsOnlyInlineRepresentation(self.store, self.layouts, assign.op, assign.target)) {
+                    if (!self.solution.isRepresentationAlias(assign.target) and
+                        !self.solution.isRepresentationListField(assign.target) and
+                        !arc_solve.readsOnlyInlineRepresentation(self.store, self.layouts, assign.op, assign.target))
+                    {
                         try self.noteLivenessUseRefOp(reads, assign.op);
                     }
                 },
@@ -24613,4 +24616,238 @@ test "RC field take: projected candidate read from owned canonicalized local sto
         _ = try buildProjectedFromOwnedCanonicalizedTest(&f, leaf_layout, mid_layout, outer_layout);
         try f.run();
     }
+}
+
+test "RC list representation field read after reserve does not block field take or parameter benefit" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    const data_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = f.list_i64 },
+        .{ .index = 2, .layout = .u64 },
+    });
+    const set_layout = try f.layouts.putTagUnion(&.{data_layout});
+
+    // ensure(data, desired):
+    //   if desired <= data.2: ret data
+    //   else:
+    //     entries = data.1         (consumed by list_reserve)
+    //     entries_copy = data.1    (only used by list_len via alias)
+    //     len = list_len(alias)
+    //     new_entries = list_reserve(entries, desired - len)
+    //     ret struct(data.0, new_entries, desired)
+    // Reading entries_copy after entries for list_len only needs data's inline
+    // representation, so entries must still take data.1 and give ensure an
+    // owned-only parameter benefit that propagates through Set.reserve.
+    const d_param = try f.local(data_layout);
+    const d_desired = try f.local(.u64);
+    const d_max = try f.local(.u64);
+    const d_cond = try f.local(.bool);
+    const d_ret_same = try f.local(data_layout);
+    const d_entries = try f.local(f.list_i64);
+    const d_entries_repr = try f.local(f.list_i64);
+    const d_entries_alias = try f.local(f.list_i64);
+    const d_len = try f.local(.u64);
+    const d_delta = try f.local(.u64);
+    const d_reserved = try f.local(f.list_i64);
+    const d_buckets = try f.local(f.list_i64);
+    const d_out = try f.local(data_layout);
+
+    const d_ret_new = try f.ret(d_out);
+    const d_make_out = try f.assignStruct(d_out, &.{ d_buckets, d_reserved, d_desired }, d_ret_new);
+    const d_read_buckets = try f.assignRefField(d_buckets, d_param, 0, d_make_out);
+    const d_reserve = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = d_reserved,
+        .op = .list_reserve,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_reserve.rcEffect()),
+        .args = try f.span(&.{ d_entries, d_delta }),
+        .next = d_read_buckets,
+    } }, .test_fixture);
+    const d_sub = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = d_delta,
+        .op = .num_int_sub_wrap,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.num_int_sub_wrap.rcEffect()),
+        .args = try f.span(&.{ d_desired, d_len }),
+        .next = d_reserve,
+    } }, .test_fixture);
+    const d_ll_len = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = d_len,
+        .op = .list_len,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+        .args = try f.span(&.{d_entries_alias}),
+        .next = d_sub,
+    } }, .test_fixture);
+    const d_alias_repr = try f.assignRefLocal(d_entries_alias, d_entries_repr, d_ll_len);
+    const d_read_repr = try f.assignRefField(d_entries_repr, d_param, 1, d_alias_repr);
+    const d_read_entries = try f.assignRefField(d_entries, d_param, 1, d_read_repr);
+    const d_branch_same = try f.assignRefLocal(d_ret_same, d_param, try f.ret(d_ret_same));
+    const d_switch = try f.switchStmt(d_cond, d_branch_same, d_read_entries, null);
+    const d_cmp = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = d_cond,
+        .op = .num_is_lte,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.num_is_lte.rcEffect()),
+        .args = try f.span(&.{ d_desired, d_max }),
+        .next = d_switch,
+    } }, .test_fixture);
+    const d_body = try f.assignRefField(d_max, d_param, 2, d_cmp);
+    const ensure_proc = try f.addProc(&.{ d_param, d_desired }, d_body, data_layout);
+
+    // reserve(set, desired):
+    //   data = tag_payload_struct set v0
+    //   prepared = ensure(data, desired)
+    //   ret tag(v0, prepared)
+    const r_set = try f.local(set_layout);
+    const r_desired = try f.local(.u64);
+    const r_data = try f.local(data_layout);
+    const r_prepared = try f.local(data_layout);
+    const r_out = try f.local(set_layout);
+    const r_ret = try f.ret(r_out);
+    const r_tag = try f.assignTag(r_out, 0, r_prepared, r_ret);
+    const r_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = r_prepared,
+        .proc = ensure_proc,
+        .args = try f.span(&.{ r_data, r_desired }),
+        .next = r_tag,
+    } }, .test_fixture);
+    const r_body = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = r_data,
+        .op = .tagPayloadStruct(r_set, 0, 0),
+        .next = r_call,
+    } }, .test_fixture);
+    const reserve_proc = try f.addProc(&.{ r_set, r_desired }, r_body, set_layout);
+
+    // caller(flag, extra):
+    //   build a dying set via a conditional join (so it is not statically born-unique),
+    //   then call reserve(set, extra).
+    const c_flag = try f.local(.bool);
+    const c_extra = try f.local(.u64);
+    const c_b1 = try f.local(f.list_i64);
+    const c_e1 = try f.local(f.list_i64);
+    const c_b2 = try f.local(f.list_i64);
+    const c_e2 = try f.local(f.list_i64);
+    const c_d1 = try f.local(data_layout);
+    const c_d2 = try f.local(data_layout);
+    const c_s1 = try f.local(set_layout);
+    const c_s2 = try f.local(set_layout);
+    const c_set = try f.local(set_layout);
+    const c_res = try f.local(set_layout);
+    const c_cap = try f.local(.u64);
+    const c_join_id = f.freshJoinPointId();
+
+    const c_ret = try f.ret(c_res);
+    const c_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = c_res,
+        .proc = reserve_proc,
+        .args = try f.span(&.{ c_set, c_extra }),
+        .next = c_ret,
+    } }, .test_fixture);
+    const c_jump1 = try f.store.addCFStmt(.{ .jump = .{ .target = c_join_id } }, .test_fixture);
+    const c_set1 = try f.setLocal(c_set, c_s1, .initialize_join_param, c_jump1);
+    const c_tag1 = try f.assignTag(c_s1, 0, c_d1, c_set1);
+    const c_str1 = try f.assignStruct(c_d1, &.{ c_b1, c_e1, c_cap }, c_tag1);
+    const c_eb1 = try f.assignList(c_e1, &.{}, c_str1);
+    const c_bb1 = try f.assignList(c_b1, &.{}, c_eb1);
+
+    const c_jump2 = try f.store.addCFStmt(.{ .jump = .{ .target = c_join_id } }, .test_fixture);
+    const c_set2 = try f.setLocal(c_set, c_s2, .initialize_join_param, c_jump2);
+    const c_tag2 = try f.assignTag(c_s2, 0, c_d2, c_set2);
+    const c_str2 = try f.assignStruct(c_d2, &.{ c_b2, c_e2, c_cap }, c_tag2);
+    const c_eb2 = try f.assignList(c_e2, &.{}, c_str2);
+    const c_bb2 = try f.assignList(c_b2, &.{}, c_eb2);
+
+    const c_sw = try f.switchStmt(c_flag, c_bb1, c_bb2, null);
+    const c_join = try f.store.addCFStmt(.{ .join = .{
+        .id = c_join_id,
+        .params = try f.span(&.{c_set}),
+        .body = c_call,
+        .remainder = c_sw,
+    } }, .test_fixture);
+    const c_body = try f.store.addCFStmt(.{ .assign_literal = .{
+        .target = c_cap,
+        .value = .{ .i64_literal = .{ .value = 16, .layout_idx = .u64 } },
+        .next = c_join,
+    } }, .test_fixture);
+    const caller_proc = try f.addProc(&.{ c_flag, c_extra }, c_body, set_layout);
+
+    try f.run();
+
+    // Caller must select an owned specialization of `reserve` (moving `c_set`
+    // without retaining/releasing it after the call), and that specialization's
+    // `ensure` callee must never retain `entries`!
+    try testing.expectEqual(@as(usize, 0), f.countRc(c_set, .decref));
+    const caller_call = try f.directCallTo(caller_proc, c_res);
+    try testing.expect(caller_call.proc != reserve_proc);
+
+    const owned_reserve_body = f.store.getProcSpecImmediate(caller_call.proc).body.get().?;
+    const ensure_call = f.walkToDirectCall(owned_reserve_body);
+    try testing.expect(ensure_call.proc != ensure_proc);
+
+    var work = std.ArrayList(LIR.CFStmtId).empty;
+    defer work.deinit(testing.allocator);
+    var seen = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(testing.allocator, f.store.cfStmtCount());
+    defer seen.deinit(testing.allocator);
+    try work.append(testing.allocator, f.store.getProcSpecImmediate(ensure_call.proc).body.get().?);
+    var owned_ensure_increfs: usize = 0;
+    while (work.pop()) |cursor| {
+        if (seen.isSet(@backingInt(cursor))) continue;
+        seen.set(@backingInt(cursor));
+        if (f.store.getCFStmt(cursor) == .incref) owned_ensure_increfs += 1;
+        try body_clone.appendSuccessors(&f.store, &work, cursor, testing.allocator);
+    }
+    try testing.expectEqual(@as(usize, 0), owned_ensure_increfs);
+}
+
+test "RC representation-only list field read after list_reserve does not retain or extend struct lifetime" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    const pair_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = f.list_i64 },
+    });
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const rec = try f.local(pair_layout);
+    const xs = try f.local(f.list_i64);
+    const xs_repr = try f.local(f.list_i64);
+    const xs_alias = try f.local(f.list_i64);
+    const n = try f.local(.u64);
+    const cap = try f.local(.u64);
+    const reserved = try f.local(f.list_i64);
+    const out = try f.local(pair_layout);
+    const ys = try f.local(f.list_i64);
+
+    const ret = try f.ret(out);
+    const make_out = try f.assignStruct(out, &.{ reserved, ys }, ret);
+    const read_ys = try f.assignRefField(ys, rec, 1, make_out);
+    const ll_len = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = n,
+        .op = .list_len,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+        .args = try f.span(&.{xs_alias}),
+        .next = read_ys,
+    } }, .test_fixture);
+    const alias_repr = try f.assignRefLocal(xs_alias, xs_repr, ll_len);
+    const read_repr = try f.assignRefField(xs_repr, rec, 0, alias_repr);
+    const reserve = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = reserved,
+        .op = .list_reserve,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_reserve.rcEffect()),
+        .args = try f.span(&.{ xs, cap }),
+        .next = read_repr,
+    } }, .test_fixture);
+    const read_xs = try f.assignRefField(xs, rec, 0, reserve);
+    const make_rec = try f.assignStruct(rec, &.{ a, b }, read_xs);
+    const make_cap = try f.store.addCFStmt(.{ .assign_literal = .{
+        .target = cap,
+        .value = .{ .i64_literal = .{ .value = 8, .layout_idx = .u64 } },
+        .next = make_rec,
+    } }, .test_fixture);
+    const make_b = try f.assignList(b, &.{}, make_cap);
+    const make_a = try f.assignList(a, &.{}, make_b);
+    _ = try f.addProc(&.{}, make_a, pair_layout);
+
+    try f.run();
+    try testing.expectEqual(@as(usize, 0), f.countRc(xs, .incref));
 }

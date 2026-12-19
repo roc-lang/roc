@@ -29050,21 +29050,29 @@ their saved values.
 A field read that yields no refcounted data, out of a concrete struct, is the
 same kind of read: it copies bytes of the struct's saved representation. It
 records no allocation demand and does not extend the liveness of the struct's
-units, nor of the place the struct borrows from. A pure alias of a concrete
-struct whose every use is such a read is a representation alias, exactly as a
-list descriptor alias is, and it carries its source's residual shell. So
+units, nor of the place the struct borrows from. A field read out of a concrete
+struct yielding a closed list whose every use reads only its saved list
+descriptor representation (including through pure representation aliases) is
+likewise a representation-only read: it records no field read or allocation
+demand, copies only the struct's saved inline bytes, and cannot later be
+retained or read through its buffer. A pure alias of a concrete struct whose
+every use is such a read is a representation alias, exactly as a list
+descriptor alias is, and it carries its source's residual shell. So
 `props = state.props` followed by a call consuming `state` and a later read of
 `props.wide` hands `state` to the call without a retain, and the callee updates
-its lists in place. A read of a refcounted field still needs the unit live. A
-dynamic product's field reads stay ordinary reads, because releasing the
-product reads its descriptor local.
+its lists in place. A read of any other refcounted field, or of a list field
+with any allocation-dependent use, still needs the unit live. A dynamic
+product's field reads stay ordinary reads, because releasing the product reads
+its descriptor local.
 
-The certifier independently permits metadata reads and descriptor copies from
-bound list representations after their units move or die. It preserves their
-original allocation identity: any later payload read, retain, or ownership
-transfer must still prove that allocation live. This rule neither rewrites
-statement order nor adds eager scalar snapshots, and no backend selects RC
-behavior from it.
+The certifier independently permits metadata reads, descriptor copies, and
+representation-only closed-list field reads out of concrete structs from bound
+representations after their units move or die. For a still-live untaken field it
+preserves the field's original allocation identity; once the struct's unit or
+that field's stored unit has left, the list field binding holds only an unbacked
+representation so any later payload read, retain, or ownership transfer fails
+certification. This rule neither rewrites statement order nor adds eager scalar
+snapshots, and no backend selects RC behavior from it.
 
 The interpreter's debug shape validator follows the same representation boundary.
 Pure list copies (`local`, `list_reinterpret`, and `nominal` reference operations)
