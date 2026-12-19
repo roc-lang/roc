@@ -37,8 +37,8 @@
 
 - **Wave 1 (ALL 6 tracks landed):** `T-simdstore`, `T-intrange-boxy`, `T-dispatch`, `T-polyconst`, `T-rowjoin`, `T-delayed`.
 - **Wave 2 (in progress):** `T-codec` Task 1 (design-first) + Task 2 (Bug D).
-- **Wave 2B (sweep-discovered fixes & suite upgrades — HOLD Wave 3 until done):** `T-arc-field-take` (`#13722`), `T-arc-setbuild-field-death`, `T-arc-setreserve-uniqueness`, `T-suite-upgrades` (`T-http-header-u64` landed).
-- **Wave 3 (HELD — only after ALL Wave 2 & 2B tasks above are removed):** `listHoTry` mutation sweep → full Debug smoke → file/update remaining upstream GitHub issues from `ORACLES_ISSUES_LOG.md` → delete `TODO.md` & `ORACLES_ISSUES_LOG.md` → final `ReleaseFast` smoke + single full `zig build minici`.
+- **Wave 2B (sweep-discovered fixes & suite upgrades—HOLD Wave 3 until done):** `T-arc-field-take` (`#13722`), `T-arc-setbuild-field-death`, `T-arc-setreserve-uniqueness`, `T-suite-upgrades` (`T-http-header-u64` landed).
+- **Wave 3 (HELD—only after ALL Wave 2 & 2B tasks above are removed):** `listHoTry` mutation sweep → full Debug smoke → file/update remaining upstream GitHub issues from `ORACLES_ISSUES_LOG.md` → delete `TODO.md` & `ORACLES_ISSUES_LOG.md` → final `ReleaseFast` smoke + single full `zig build minici`.
 
 ---
 
