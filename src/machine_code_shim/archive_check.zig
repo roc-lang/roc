@@ -84,7 +84,8 @@ const darwin_imports = [_][]const u8{
     // libunwind's registration of a run image's call frame information.
                    "__register_frame",       "__deregister_frame",
     // Leaving a crashed isolated-effects entrypoint (`sljmp`).
-    "_setjmp",               "_longjmp",
+       "_setjmp",
+    "_longjmp",
 };
 const windows_imports = c_imports ++ .{
     // Kernel32/ntdll APIs used by the mapping and minimal std.Io implementations.

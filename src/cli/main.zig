@@ -2353,7 +2353,6 @@ fn updateHashBool(hasher: *base.Sha256, value: bool) void {
 /// The host executable a shared-memory run launches: the platform's host
 /// linked with the shim library and a generated platform shim, cached by
 /// the checked host interface and the link inputs.
-
 fn fileContentsDigest(ctx: *CliCtx, path: []const u8) CliError![32]u8 {
     const file = std.Io.Dir.cwd().openFile(ctx.io.std_io, path, .{}) catch |err| {
         return ctx.fail(.{ .file_read_failed = .{
