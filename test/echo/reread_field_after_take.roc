@@ -36,11 +36,27 @@ set_or_reread = |pair, i| {
     }
 }
 
+# The record is used whole after the first read, so that read cannot take the
+# field, and the later read reads the record again.
+set_after_whole_use : Pair -> { updated : List(U64), whole : Pair, again : List(U64) }
+set_after_whole_use = |pair| {
+    p = pair.items
+    whole = pair
+    again = pair.items
+    updated = match List.set(p, 0, 42) {
+        Ok(list) => list
+        Err(_) => []
+    }
+    { updated, whole, again }
+}
+
 main! = |args| {
     n = List.len(args)
     both = set_then_reread(make(n))
     in_bounds = set_or_reread(make(n), 1)
     out_of_bounds = set_or_reread(make(n), 10)
+    declined = set_after_whole_use(make(n))
     echo!("${Str.inspect(both.updated)} ${Str.inspect(both.original)} ${Str.inspect(in_bounds)} ${Str.inspect(out_of_bounds)}\n")
+    echo!("${Str.inspect(declined.updated)} ${Str.inspect(declined.whole.items)} ${Str.inspect(declined.again)}\n")
     Ok({})
 }

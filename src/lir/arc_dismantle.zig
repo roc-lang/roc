@@ -2398,6 +2398,31 @@ const JoinBodies = struct {
     }
 };
 
+/// A statement's place in its component's dominator tree: it dominates the
+/// statements whose `enter` lies in `[enter, leave)`.
+const DominatorInterval = struct {
+    component: u32,
+    enter: u32,
+    leave: u32,
+};
+
+/// A read that may be solved as an alias of an earlier read of the same
+/// slots, with its place in the dominator tree.
+const RereadSite = struct {
+    read_index: u32,
+    interval: DominatorInterval,
+};
+
+/// Whether two rereadable reads may name one value: the same slots of the
+/// same container, bound to the same layout, in one dominator tree.
+fn sameRereadGroup(store: *const LirStore, reads: []const Read, a: RereadSite, b: RereadSite) bool {
+    const left = reads[a.read_index];
+    const right = reads[b.read_index];
+    return left.slots.first == right.slots.first and left.slots.count == right.slots.count and
+        store.getLocal(left.target).layout_idx == store.getLocal(right.target).layout_idx and
+        a.interval.component == b.interval.component;
+}
+
 /// Statement dominance from a synthetic entry for every procedure body, solved
 /// separately for each component of procedures that reach a common statement,
 /// on its first query. The graph is the control-flow graph: a join's body is
@@ -2465,6 +2490,22 @@ const ComponentDominance = struct {
             slot.value_ptr.* = try self.solve(gpa, component);
         }
         return slot.value_ptr.dominatesNode(self.denseOf(dominator), self.denseOf(target));
+    }
+
+    /// The statement's component and its interval in that component's
+    /// dominator tree, absent when no procedure body reaches it. A statement
+    /// dominates exactly the statements of its component whose entry lies
+    /// in its interval.
+    fn interval(self: *ComponentDominance, gpa: Allocator, stmt: LIR.CFStmtId) Error!?DominatorInterval {
+        const component = self.root(self.stmt_first_proc[@backingInt(stmt)].get().?);
+        const slot = try self.solved.getOrPut(gpa, component);
+        if (!slot.found_existing) {
+            errdefer _ = self.solved.remove(component);
+            slot.value_ptr.* = try self.solve(gpa, component);
+        }
+        const node = self.denseOf(stmt);
+        const enter = slot.value_ptr.enter[node].get() orelse return null;
+        return .{ .component = component, .enter = enter, .leave = slot.value_ptr.leave.get(node) };
     }
 
     /// Whether a path from `from` to `to` runs through one of `writes`
@@ -4182,6 +4223,12 @@ pub fn compute(
     defer reread_rep.deinit(gpa);
     var is_reread_rep = std.ArrayList(bool).empty;
     defer is_reread_rep.deinit(gpa);
+    // The container's rereadable reads ordered by slots, layout and dominator
+    // tree preorder, so one stack walk finds every read's representative.
+    var reread_sites = std.ArrayList(RereadSite).empty;
+    defer reread_sites.deinit(gpa);
+    var reread_stack = std.ArrayList(RereadSite).empty;
+    defer reread_stack.deinit(gpa);
     var declined_reps = std.AutoHashMapUnmanaged(u32, void).empty;
     defer declined_reps.deinit(gpa);
     // Committed rereads, keyed by the reread's statement, materialized as
@@ -4702,6 +4749,28 @@ pub fn compute(
                 }
                 declined_takes.clearRetainingCapacity();
                 declined_reps.clearRetainingCapacity();
+                reread_sites.clearRetainingCapacity();
+                if (!entry.view and union_root == null) {
+                    for (candidate.reads.items, read_masks.items, view_demand.items, 0..) |read, bit, demanded, read_index| {
+                        if (!rereadCandidate(store, layouts, solution, read, bit, demanded, false)) continue;
+                        const interval = (try dominance.interval(gpa, read.stmt)) orelse continue;
+                        try reread_sites.append(gpa, .{ .read_index = @intCast(read_index), .interval = interval });
+                    }
+                    const Order = struct {
+                        fn lessThan(context: struct { store: *const LirStore, reads: []const Read }, a: RereadSite, b: RereadSite) bool {
+                            const left = context.reads[a.read_index];
+                            const right = context.reads[b.read_index];
+                            if (left.slots.first != right.slots.first) return left.slots.first < right.slots.first;
+                            if (left.slots.count != right.slots.count) return left.slots.count < right.slots.count;
+                            const left_layout = @backingInt(context.store.getLocal(left.target).layout_idx);
+                            const right_layout = @backingInt(context.store.getLocal(right.target).layout_idx);
+                            if (left_layout != right_layout) return left_layout < right_layout;
+                            if (a.interval.component != b.interval.component) return a.interval.component < b.interval.component;
+                            return a.interval.enter < b.interval.enter;
+                        }
+                    };
+                    std.sort.pdq(RereadSite, reread_sites.items, .{ .store = store, .reads = candidate.reads.items }, Order.lessThan);
+                }
                 // An owned call position or owned same-value binding that
                 // receives the container whole while it is read again
                 // afterwards leaves the container holding a unit of every
@@ -4742,26 +4811,32 @@ pub fn compute(
                     // as reads of the container.
                     reread_rep.clearRetainingCapacity();
                     try reread_rep.appendNTimes(gpa, .none, candidate.reads.items.len);
-                    if (!entry.view and union_root == null) {
+                    if (reread_sites.items.len != 0) {
                         rebind_memo.reset();
                         const root_writes = writes.group(candidate_index);
-                        for (candidate.reads.items, read_masks.items, view_demand.items, 0..) |read, bit, demanded, read_index| {
-                            if (!rereadCandidate(store, layouts, solution, read, bit, demanded, false)) continue;
-                            var representative: ?usize = null;
-                            for (candidate.reads.items, read_masks.items, view_demand.items, 0..) |other, other_bit, other_demanded, other_index| {
-                                if (other_index == read_index or other_bit != bit) continue;
-                                if (other.slots.first != read.slots.first or other.slots.count != read.slots.count) continue;
-                                if (declined_reps.contains(@intCast(other_index))) continue;
-                                if (!rereadCandidate(store, layouts, solution, other, other_bit, other_demanded, true)) continue;
-                                if (store.getLocal(other.target).layout_idx != store.getLocal(read.target).layout_idx) continue;
-                                if (!try dominance.dominates(gpa, other.stmt, read.stmt)) continue;
-                                if (try dominance.rebindOnPath(gpa, &rebind_memo, other.stmt, read.stmt, root_writes, &dense_writes)) continue;
-                                if (representative) |current| {
-                                    if (!try dominance.dominates(gpa, other.stmt, candidate.reads.items[current].stmt)) continue;
-                                }
-                                representative = other_index;
+                        reread_stack.clearRetainingCapacity();
+                        // In preorder, the reads still on the stack are
+                        // exactly the earlier reads of the group dominating
+                        // this one, outermost first.
+                        for (reread_sites.items, 0..) |site, site_index| {
+                            if (site_index == 0 or !sameRereadGroup(store, candidate.reads.items, reread_sites.items[site_index - 1], site)) {
+                                reread_stack.clearRetainingCapacity();
                             }
-                            if (representative) |index| reread_rep.items[read_index] = .some(@intCast(index));
+                            while (reread_stack.items.len != 0) {
+                                const top = reread_stack.items[reread_stack.items.len - 1].interval;
+                                if (top.enter <= site.interval.enter and site.interval.enter < top.leave) break;
+                                _ = reread_stack.pop();
+                            }
+                            const read = candidate.reads.items[site.read_index];
+                            for (reread_stack.items) |outer| {
+                                if (declined_reps.contains(outer.read_index)) continue;
+                                const other = candidate.reads.items[outer.read_index];
+                                if (!rereadCandidate(store, layouts, solution, other, read_masks.items[outer.read_index], view_demand.items[outer.read_index], true)) continue;
+                                if (try dominance.rebindOnPath(gpa, &rebind_memo, other.stmt, read.stmt, root_writes, &dense_writes)) continue;
+                                reread_rep.items[site.read_index] = .some(outer.read_index);
+                                break;
+                            }
+                            try reread_stack.append(gpa, site);
                         }
                     }
                     is_reread_rep.clearRetainingCapacity();
