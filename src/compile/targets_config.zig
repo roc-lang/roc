@@ -262,6 +262,7 @@ pub const InvalidTargetPathDiagnostic = struct {
 /// accepted spelling; both name the same field.
 pub const TargetConfigField = enum {
     inputs,
+    isolated_inputs,
     output,
     exports,
     import_memory,
@@ -273,6 +274,7 @@ pub const TargetConfigField = enum {
     pub fn fromName(name: []const u8) ?TargetConfigField {
         const spellings = [_]struct { []const u8, TargetConfigField }{
             .{ "inputs", .inputs },
+            .{ "isolated_inputs", .isolated_inputs },
             .{ "output", .output },
             .{ "exports", .exports },
             .{ "import_memory", .import_memory },
@@ -294,7 +296,7 @@ pub const TargetConfigField = enum {
     /// wasm target.
     pub fn wasmOnly(self: TargetConfigField) bool {
         return switch (self) {
-            .inputs, .output => false,
+            .inputs, .isolated_inputs, .output => false,
             .exports, .import_memory, .minimum_memory, .maximum_memory, .initial_stack_size, .global_base => true,
         };
     }
@@ -358,7 +360,7 @@ pub const InvalidTargetEntryDiagnostic = struct {
         errdefer report.deinit();
         switch (self.problem) {
             .unknown_field => try report.document.addReflowingTextWithBackticks(
-                "A target's fields are `inputs` and `output`, and on WebAssembly targets also `exports`, `import_memory`, `minimum_memory`, `maximum_memory`, `initial_stack_size`, and `global_base`.",
+                "A target's fields are `inputs`, `isolated_inputs`, and `output`, and on WebAssembly targets also `exports`, `import_memory`, `minimum_memory`, `maximum_memory`, `initial_stack_size`, and `global_base`.",
             ),
             .unknown_input => try report.document.addReflowingTextWithBackticks(
                 "Each input is a file path string, `app` for the compiled application, or `win_gui`.",
@@ -393,10 +395,60 @@ pub const InvalidTargetEntryDiagnostic = struct {
     }
 };
 
+/// Why the `isolated` record of a targets section was rejected.
+pub const IsolatedSubstitutionProblem = enum {
+    expected_file_name,
+    duplicate_file,
+    replaces_no_input,
+    replaced_by_itself,
+};
+
+/// An entry of a targets section's `isolated` record that `fromAST` rejected.
+pub const InvalidIsolatedSubstitutionDiagnostic = struct {
+    problem: IsolatedSubstitutionProblem,
+    /// The replaced input file as written, borrowed from the AST's source.
+    file_name: []const u8,
+    /// Source region of `file_name`.
+    region: base.Region,
+
+    /// Build a report that points at the rejected entry in the platform
+    /// source. `env` must be the environment the AST was parsed from, with
+    /// its line starts calculated.
+    pub fn toReport(
+        self: InvalidIsolatedSubstitutionDiagnostic,
+        allocator: Allocator,
+        env: *const base.CommonEnv,
+        filename: []const u8,
+    ) Allocator.Error!reporting.Report {
+        const headline = switch (self.problem) {
+            .expected_file_name => try std.fmt.allocPrint(allocator, "The `isolated` entry for `{s}` must name its replacement file as a string.", .{self.file_name}),
+            .duplicate_file => try std.fmt.allocPrint(allocator, "The `isolated` record replaces `{s}` more than once.", .{self.file_name}),
+            .replaces_no_input => try std.fmt.allocPrint(allocator, "The `isolated` record replaces `{s}`, but no target lists that file in its `inputs`.", .{self.file_name}),
+            .replaced_by_itself => try std.fmt.allocPrint(allocator, "The `isolated` record replaces `{s}` with itself.", .{self.file_name}),
+        };
+        defer allocator.free(headline);
+
+        var report = try reporting.Report.init(allocator, "Invalid Isolated Inputs", headline, .runtime_error, .source);
+        errdefer report.deinit();
+        try report.document.addReflowingTextWithBackticks(
+            "A `targets` section's `isolated` record says how a target's link inputs differ when `roc test` and `roc repl` run effects without the platform's ordinary entrypoint: each entry names one of the files in a target's `inputs` and the file that replaces it. A target supports isolated effects when an entry replaces one of its inputs, or when it lists its own `isolated_inputs`.",
+        );
+        const region_info = base.RegionInfo.position(env.source, env.line_starts.items(), self.region.start.offset, self.region.end.offset) catch {
+            return report;
+        };
+        try report.document.addLineBreak();
+        try report.document.addLineBreak();
+        const owned_filename = try report.addOwnedString(filename);
+        try report.addSourceContext(region_info, owned_filename, env.source, env.line_starts.items());
+        return report;
+    }
+};
+
 /// What `fromAST` rejected in a platform header's targets section.
 pub const TargetsConfigDiagnostic = union(enum) {
     path: InvalidTargetPathDiagnostic,
     entry: InvalidTargetEntryDiagnostic,
+    isolated: InvalidIsolatedSubstitutionDiagnostic,
 
     pub fn toReport(
         self: TargetsConfigDiagnostic,
@@ -407,6 +459,7 @@ pub const TargetsConfigDiagnostic = union(enum) {
         return switch (self) {
             .path => |diagnostic| diagnostic.toReport(allocator, env, filename),
             .entry => |diagnostic| diagnostic.toReport(allocator, env, filename),
+            .isolated => |diagnostic| diagnostic.toReport(allocator, env, filename),
         };
     }
 };
@@ -417,7 +470,23 @@ pub const TargetLinkSpec = struct {
     target: RocTarget,
     output: OutputKind,
     items: []const LinkItem,
+    /// The inputs of the target's isolated-effects link, which is always an
+    /// executable that `roc test` and `roc repl` run effects in: the target's
+    /// own `isolated_inputs`, or else `items` with the section's `isolated`
+    /// replacements applied. Null when the target has neither, and so does
+    /// not support isolated effects.
+    isolated_items: ?[]const LinkItem = null,
     wasm: ?WasmTargetConfig = null,
+
+    /// The spec of the target's isolated-effects link, or null when the
+    /// target does not support isolated effects.
+    pub fn isolated(self: TargetLinkSpec) ?TargetLinkSpec {
+        return .{
+            .target = self.target,
+            .output = .exe,
+            .items = self.isolated_items orelse return null,
+        };
+    }
 
     fn hasDeclaredTargetFiles(self: TargetLinkSpec) bool {
         for (self.items) |item| {
@@ -430,13 +499,18 @@ pub const TargetLinkSpec = struct {
     }
 };
 
-fn freeLinkSpec(allocator: Allocator, spec: TargetLinkSpec) void {
-    if (spec.wasm) |wasm| wasm.deinit(allocator);
-    for (spec.items) |item| switch (item) {
+fn freeLinkItems(allocator: Allocator, items: []const LinkItem) void {
+    for (items) |item| switch (item) {
         .file_path => |fp| allocator.free(fp),
         .app, .win_gui => {},
     };
-    allocator.free(spec.items);
+    allocator.free(items);
+}
+
+fn freeLinkSpec(allocator: Allocator, spec: TargetLinkSpec) void {
+    if (spec.wasm) |wasm| wasm.deinit(allocator);
+    freeLinkItems(allocator, spec.items);
+    if (spec.isolated_items) |items| freeLinkItems(allocator, items);
 }
 
 /// Kind of artifact a target entry produces.
@@ -507,15 +581,25 @@ pub const TargetsConfig = struct {
         platform_dir: []const u8,
         target: RocTarget,
     ) Allocator.Error!TargetFileValidation {
+        const spec = self.getLinkSpec(target) orelse return .{ .issues = &.{} };
+        return self.validateLinkSpecFilesExist(allocator, filesystem, platform_dir, spec);
+    }
+
+    /// Check that every file `spec` declares exists under this section's
+    /// inputs directory. `spec` is one of this section's link specs, or the
+    /// isolated-effects spec of one (`TargetLinkSpec.isolated`).
+    pub fn validateLinkSpecFilesExist(
+        self: TargetsConfig,
+        allocator: Allocator,
+        filesystem: CoreCtx,
+        platform_dir: []const u8,
+        spec: TargetLinkSpec,
+    ) Allocator.Error!TargetFileValidation {
         var issues = std.ArrayList(TargetFileValidationIssue).empty;
         errdefer {
             for (issues.items) |issue| issue.deinit(allocator);
             issues.deinit(allocator);
         }
-
-        const spec = self.getLinkSpec(target) orelse {
-            return .{ .issues = try issues.toOwnedSlice(allocator) };
-        };
 
         if (!spec.hasDeclaredTargetFiles()) return .{ .issues = try issues.toOwnedSlice(allocator) };
 
@@ -730,6 +814,8 @@ pub const TargetsConfig = struct {
     const ParsedTargetConfig = struct {
         output: OutputKind,
         wasm: ?WasmTargetConfig,
+        /// The target's own `isolated_inputs`, when it lists them.
+        isolated_items: ?[]const LinkItem,
     };
 
     /// Parse one target entry's config record. Every field must be a known
@@ -751,6 +837,8 @@ pub const TargetsConfig = struct {
         var output: OutputKind = .exe;
         var wasm = WasmTargetConfig{};
         errdefer wasm.deinit(allocator);
+        var isolated_items: ?[]const LinkItem = null;
+        errdefer if (isolated_items) |items| freeLinkItems(allocator, items);
         var seen: std.EnumSet(TargetConfigField) = .empty;
 
         for (entries) |entry_idx| {
@@ -786,6 +874,19 @@ pub const TargetsConfig = struct {
                     if (value != .files) return reject(diagnostic, .expected_input_files, target, name, name_region);
                     try appendTargetFiles(allocator, store, ast, target, value.files, link_items, diagnostic);
                 },
+                .isolated_inputs => {
+                    if (value != .files) return reject(diagnostic, .expected_input_files, target, name, name_region);
+                    var items = std.array_list.Managed(LinkItem).init(allocator);
+                    errdefer {
+                        for (items.items) |item| switch (item) {
+                            .file_path => |fp| allocator.free(fp),
+                            .app, .win_gui => {},
+                        };
+                        items.deinit();
+                    }
+                    try appendTargetFiles(allocator, store, ast, target, value.files, &items, diagnostic);
+                    isolated_items = try items.toOwnedSlice();
+                },
                 .output => {
                     if (value != .tag_literal) return reject(diagnostic, .expected_output_kind, target, name, name_region);
                     output = OutputKind.fromTagName(ast.resolve(value.tag_literal)) orelse
@@ -812,7 +913,7 @@ pub const TargetsConfig = struct {
         var has_wasm_config = false;
         var fields = seen.iterator();
         while (fields.next()) |field| has_wasm_config = has_wasm_config or field.wasmOnly();
-        return .{ .output = output, .wasm = if (has_wasm_config) wasm else null };
+        return .{ .output = output, .wasm = if (has_wasm_config) wasm else null, .isolated_items = isolated_items };
     }
 
     /// Store an unsigned wasm setting written as a literal that fits in `T`,
@@ -863,11 +964,19 @@ pub const TargetsConfig = struct {
             specs.deinit();
         }
 
+        // The section's `isolated` record, in source order.
+        var substitutions = std.array_list.Managed(IsolatedSubstitution).init(allocator);
+        defer substitutions.deinit();
+
         for (entry_indices) |entry_idx| {
             const entry = store.getTargetEntry(entry_idx);
 
             // Parse target name from token
             const target_name = ast.resolve(entry.target);
+            if (std.mem.eql(u8, target_name, parse.AST.TargetsSection.isolated_entry_name)) {
+                try appendIsolatedSubstitutions(store, ast, entry.config, &substitutions, diagnostic);
+                continue;
+            }
             const target = RocTarget.fromString(target_name) orelse continue; // Skip unknown targets
 
             var link_items = std.array_list.Managed(LinkItem).init(allocator);
@@ -881,16 +990,122 @@ pub const TargetsConfig = struct {
 
             const parsed = try parseTargetConfig(allocator, store, ast, target, entry.config, &link_items, diagnostic);
             errdefer if (parsed.wasm) |wasm| wasm.deinit(allocator);
+            errdefer if (parsed.isolated_items) |items| freeLinkItems(allocator, items);
 
             try specs.append(.{
                 .target = target,
                 .output = parsed.output,
                 .items = try link_items.toOwnedSlice(),
+                .isolated_items = parsed.isolated_items,
                 .wasm = parsed.wasm,
             });
         }
 
+        try applyIsolatedSubstitutions(allocator, specs.items, substitutions.items, diagnostic);
         return try specs.toOwnedSlice();
+    }
+
+    /// One entry of a targets section's `isolated` record. Both names are
+    /// borrowed from the AST's source.
+    const IsolatedSubstitution = struct {
+        from: []const u8,
+        to: []const u8,
+        /// Source region of `from`.
+        region: base.Region,
+    };
+
+    /// Read the entries of a targets section's `isolated` record.
+    fn appendIsolatedSubstitutions(
+        store: *const parse.NodeStore,
+        ast: anytype,
+        config_idx: parse.AST.TargetConfig.Idx,
+        substitutions: *std.array_list.Managed(IsolatedSubstitution),
+        diagnostic: *TargetsConfigDiagnostic,
+    ) (Allocator.Error || error{InvalidTargetConfig})!void {
+        const config = store.getTargetConfig(config_idx);
+        for (store.targetConfigEntrySlice(config.entries)) |entry_idx| {
+            const entry = store.getTargetConfigEntry(entry_idx);
+            const value = store.getTargetConfigValue(entry.value);
+            // The parser has already reported a malformed value.
+            if (value == .malformed) continue;
+            const from = ast.resolve(entry.name);
+            const region = ast.tokens.resolve(entry.name);
+            const reject = struct {
+                fn at(diag: *TargetsConfigDiagnostic, problem: IsolatedSubstitutionProblem, file_name: []const u8, at_region: base.Region) error{InvalidTargetConfig} {
+                    diag.* = .{ .isolated = .{ .problem = problem, .file_name = file_name, .region = at_region } };
+                    return error.InvalidTargetConfig;
+                }
+            }.at;
+            const to_tok = switch (value) {
+                .string_literal => |maybe_tok| maybe_tok orelse return reject(diagnostic, .expected_file_name, from, region),
+                .int_literal, .tag_literal, .ident, .list, .files, .malformed => return reject(diagnostic, .expected_file_name, from, region),
+            };
+            try checkTargetPath(ast, entry.name, .input_file, diagnostic);
+            try checkTargetPath(ast, to_tok, .input_file, diagnostic);
+            const to = ast.resolve(to_tok);
+            if (std.mem.eql(u8, from, to)) return reject(diagnostic, .replaced_by_itself, from, region);
+            for (substitutions.items) |earlier| {
+                if (std.mem.eql(u8, earlier.from, from)) return reject(diagnostic, .duplicate_file, from, region);
+            }
+            try substitutions.append(.{ .from = from, .to = to, .region = region });
+        }
+    }
+
+    /// Give every target without `isolated_inputs` of its own the isolated
+    /// inputs the section's `isolated` record describes for it: its inputs
+    /// with each replaced file exchanged for its replacement, when the record
+    /// replaces at least one of them. Every entry of the record must replace
+    /// an input of at least one such target, so a misspelled file name is
+    /// reported instead of leaving a target without isolated effects.
+    fn applyIsolatedSubstitutions(
+        allocator: Allocator,
+        specs: []TargetLinkSpec,
+        substitutions: []const IsolatedSubstitution,
+        diagnostic: *TargetsConfigDiagnostic,
+    ) (Allocator.Error || error{InvalidTargetConfig})!void {
+        if (substitutions.len == 0) return;
+        const used = try allocator.alloc(bool, substitutions.len);
+        defer allocator.free(used);
+        @memset(used, false);
+
+        for (specs) |*spec| {
+            if (spec.isolated_items != null) continue;
+            var replaces_any = false;
+            for (spec.items) |item| switch (item) {
+                .file_path => |path| for (substitutions, used) |substitution, *was_used| {
+                    if (!std.mem.eql(u8, substitution.from, path)) continue;
+                    was_used.* = true;
+                    replaces_any = true;
+                },
+                .app, .win_gui => {},
+            };
+            if (!replaces_any) continue;
+
+            var items = try std.array_list.Managed(LinkItem).initCapacity(allocator, spec.items.len);
+            errdefer {
+                for (items.items) |item| switch (item) {
+                    .file_path => |fp| allocator.free(fp),
+                    .app, .win_gui => {},
+                };
+                items.deinit();
+            }
+            for (spec.items) |item| switch (item) {
+                .file_path => |path| {
+                    const replacement = for (substitutions) |substitution| {
+                        if (std.mem.eql(u8, substitution.from, path)) break substitution.to;
+                    } else path;
+                    items.appendAssumeCapacity(.{ .file_path = try allocator.dupe(u8, replacement) });
+                },
+                .app, .win_gui => items.appendAssumeCapacity(item),
+            };
+            spec.isolated_items = try items.toOwnedSlice();
+        }
+
+        for (substitutions, used) |substitution, was_used| {
+            if (was_used) continue;
+            diagnostic.* = .{ .isolated = .{ .problem = .replaces_no_input, .file_name = substitution.from, .region = substitution.region } };
+            return error.InvalidTargetConfig;
+        }
     }
 
     /// Free target specs allocated by parseTargetSpecs.

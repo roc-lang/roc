@@ -3924,9 +3924,13 @@ const Formatter = struct {
     }
 
     fn formatTargetConfigEntry(fmt: *Formatter, entry: AST.TargetConfigEntry) (Allocator.Error || error{WriteFailed})!void {
+        // An entry of the `isolated` record is named by a string.
+        const string_name = fmt.ast.tokens.tokenTag(entry.name) == .StringPart;
+        if (string_name) try fmt.push('"');
         try fmt.pushTokenText(entry.name);
+        if (string_name) try fmt.push('"');
         if (fmt.targetConfigEntryIsPunned(entry)) return;
-        try fmt.commentBoundary(entry.name + 1, false);
+        try fmt.commentBoundary(if (string_name) entry.name + 2 else entry.name + 1, false);
         try fmt.push(':');
         try fmt.commentBoundary(fmt.nodeRegion(@backingInt(entry.value)).start, true);
         try fmt.formatTargetConfigValue(entry.value);

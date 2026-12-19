@@ -2274,8 +2274,14 @@ pub const ExposedItem = union(enum) {
 /// A targets section in a platform header
 pub const TargetsSection = struct {
     inputs_dir: ?Token.Idx, // "inputs_dir:" directive string literal
-    entries: TargetEntry.Span, // per-target entries
+    /// Per-target entries, and the section's `isolated` entry if it has one.
+    entries: TargetEntry.Span,
     region: TokenizedRegion,
+
+    /// The name of the entry that is not a target: its record maps each
+    /// input file an isolated-effects link replaces to the file replacing
+    /// it. The entries of that record are named by string content tokens.
+    pub const isolated_entry_name = "isolated";
 
     pub const Idx = enum(u32) { _ };
 };
