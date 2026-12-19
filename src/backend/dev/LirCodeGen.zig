@@ -11648,7 +11648,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 return;
             }
 
-            const lowest = signedLowestI64(operand_layout) orelse return;
+            const lowest = signedLowestI64(operand_layout) orelse unreachable; // CheckedArithmetic.checkedOp yields num_negate_checked and num_abs_checked only for signed integers and Dec; I128 and Dec took the branch above
             const src_reg = try self.ensureInGeneralReg(loc);
             try self.emitCmpRegImm64(widths.scalar_width, src_reg, lowest);
             try self.emitCrashOnCond(condCode(.equal), message);

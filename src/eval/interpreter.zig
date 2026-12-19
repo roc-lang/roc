@@ -2534,16 +2534,18 @@ pub const Interpreter = struct {
                     }
                     const target_layout = self.store.getLocal(assign.target).layout_idx;
                     const value = try self.evalAssignRef(frame, assign.op, target_layout);
+                    const extra = self.store.stmtRowOrDefault(assign.extra);
                     try self.setLocalCheckedWithResidualShell(
                         frame,
                         current,
                         assign.target,
                         value,
                         false,
-                        self.store.stmtRowOrDefault(assign.extra).residual_shell_absent_fields,
+                        extra.residual_shell_absent_fields,
                         switch (assign.op.kind) {
                             .local, .list_reinterpret, .nominal => .descriptor,
-                            .field, .tag_payload, .tag_payload_struct, .discriminant => .items,
+                            .field => if (extra.representation_list_field) .descriptor else .items,
+                            .tag_payload, .tag_payload_struct, .discriminant => .items,
                         },
                     );
                     current = assign.next;
@@ -5620,9 +5622,13 @@ pub const Interpreter = struct {
                 break :blk val;
             },
             .list_owned_unique => blk: {
-                const rl = self.listValue(list_elems, args[0]);
                 const val = try self.alloc(ll.ret_layout);
-                val.write(u64, builtins.list.listOwnedUnique(rl, &self.roc_ops));
+                if ((ll.unique_args & 1) != 0) {
+                    val.write(u64, 1);
+                } else {
+                    const rl = self.listValue(list_elems, args[0]);
+                    val.write(u64, builtins.list.listOwnedUnique(rl, &self.roc_ops));
+                }
                 break :blk val;
             },
             .list_get_unsafe => blk: {
@@ -7116,10 +7122,18 @@ pub const Interpreter = struct {
                 .w128,
                 => |w| val.write(SInt(w), try self.intBinOp(SInt(w), a.read(SInt(w)), b.read(SInt(w)), op, checked_op)),
             },
-            .float => |width| switch (width) {
-                inline .w32,
-                .w64,
-                => |w| val.write(Float(w), floatBinOp(Float(w), a.read(Float(w)), b.read(Float(w)), op)),
+            .float => |width| {
+                // CheckedArithmetic.checkedOp never yields a checked op for F32/F64: float
+                // arithmetic follows IEEE 754 and cannot overflow or trap.
+                if (checked_op) |checked| return self.invariantFailedError(
+                    "LIR/interpreter invariant violated: checked op {s} used float layout {d}",
+                    .{ @tagName(checked), @backingInt(arg_layout) },
+                );
+                switch (width) {
+                    inline .w32,
+                    .w64,
+                    => |w| val.write(Float(w), floatBinOp(Float(w), a.read(Float(w)), b.read(Float(w)), op)),
+                }
             },
             .dec => val.write(i128, try self.decBinOp(a.read(i128), b.read(i128), op, checked_op)),
         }
