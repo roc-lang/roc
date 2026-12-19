@@ -109,6 +109,13 @@
 - **Regression test(s):** `86289d25b3` (`src/postcheck/lambda_solved/solve.zig`: `"pre-allocated box holding a delayed image erases when its group finishes before sealing"`, verified crashes pre-fix at `9083ce92f1` and passes post-fix alongside all 4 oracle targets)
 - **Fix commit(s):** `86289d25b3` (`src/postcheck/lambda_solved/type.zig`: track every `TypeVarId` written with `.box` in `Store.boxes` on `Store.add`/`Store.set`; `src/postcheck/lambda_solved/solve.zig`: scan `boxes.items[group_erasure_box_start..]` in `finishBindingGroup` and `[0..]` in `finishSolve`; `design.md` `"Erased Callable Requirements"`)
 
+### T-http-header-u64: `HttpHeaderEncoding.parse_u64` accepted Roc literal syntax in RFC 9110 header integers
+- **Status:** Integrated on `builtin-oracles` (reviewed, needs GH issue)
+- **Discovery source:** Builtin correctness oracle suite (PR #13883), `heHttpHeader` (`"COnTENt-LEnGTH:2_7"` -> `WrongError`)
+- **Root cause:** `Encoding.HttpHeaderEncoding.parse_u64` (`src/build/roc/Builtin.roc:2205-2217`) called `u64_from_str` without validating RFC 9110 `1*DIGIT` (`[0-9]+`), accepting Roc integer literal syntax (`2_7`, `+1`, `-0`, `0x1`, `0b1`, `0o1`, `1e2`, etc.).
+- **Regression test(s):** `562ff540ca` (`src/eval/test/eval_low_level_tests.zig`: `"low_level - HttpHeader U64 decoding accepts only ASCII decimal digits"`; `src/cli/test/http_header_decoder_platform_test.zig` invalid `Request-Count` checks; verified pre-fix failure on both `eval_low_level_tests` and `heHttpHeader` replay `crash-ec6f0048b780e56966f93475ef3410afd6b255a4`, and post-fix pass across interpreter, dev, wasm, and `--opt=speed`)
+- **Fix commit(s):** `562ff540ca` (`src/build/roc/Builtin.roc`: added zero-alloc `http_header_is_digits` guard in `HttpHeaderEncoding.parse_u64`)
+
 ### Smaller `builtin-oracles` compiler/doc commits to verify against `origin/main` before filing
 - `0530adfaa4`: Exempt only maybe-initialized join parameters from read-based release
 - `585c1e3fea`: Treat checked float arithmetic as a compiler invariant in every backend
@@ -128,6 +135,6 @@
 - [ ] **T-codec (Task 1)**: Monotype codec contracts addressed by checked cursor instead of sealed type
 - [ ] **T-codec (Task 2 / Bug D)**: Generic `Dict(k, Str)` parsing under `--specialize=no` (`.structural` vs `.constraint` evidence)
 - [ ] **T-arc-field-take** (`#13722`): `post-check arc` panic `ARC field take reached an absent aggregate resource` on `dictInsertAlias`, `dictInsertOverwriteRefcounted`, `dictOps`, `dictRefcountAlias` (commented: https://github.com/roc-lang/roc/issues/13722#issuecomment-7860433976 — post follow-up comment with fix SHA when landed)
-- [ ] **T-http-header-u64**: `Encoding.HttpHeaderEncoding.parse_u64` calls unguarded `u64_from_str`, accepting Roc literal syntax (`2_7`) in RFC 9110 headers (`heHttpHeader`)
+- [x] **T-http-header-u64**: `Encoding.HttpHeaderEncoding.parse_u64` calls unguarded `u64_from_str`, accepting Roc literal syntax (`2_7`) in RFC 9110 headers (`heHttpHeader`, `562ff540ca`)
 - [ ] **T-arc-setbuild-field-death**: ARC misses field-death release of dead unique `list` after `Set.from_list(list)` while sibling `keeper` stays live (`elemsSetBuild`)
 - [ ] **T-arc-setreserve-uniqueness**: ARC loses uniqueness on `prepared.entries` entering `Set.reserve`, shrinking capacity (`setCollisions`)
