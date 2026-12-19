@@ -1474,6 +1474,22 @@ const issue_11578_expected_stdout =
     \\
 ;
 
+/// Functions that call themselves in tail position with a constant for one
+/// parameter on one path, taken or not: what the caller passed is still
+/// retained where the loop stores a copy of it and released where the
+/// constant replaces it.
+const arc_loop_parameter_given_a_constant_stdout =
+    "record field WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[\"word0 lower case, word1 lower case, word2 lower case, \"]\n" ++
+    "string WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "[\"word0 lower case, word1 lower case, word2 lower case, \"]\n" ++
+    "list [999, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]\n" ++
+    "[[10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]]\n" ++
+    "constant taken A CONSTANT TOO LONG TO BE HELD IN PLACE\n" ++
+    "[\"word0 lower case, word1 lower case, word2 lower case, \", \"WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \", \"a constant too long to be held in place\"]\n" ++
+    "constant list taken [1, 2, 3, 4, 7]\n" ++
+    "[[10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21], [999, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21], [1, 2, 3, 4]]\n";
+
 /// Each line holds the list a copy-on-write op was given, which another
 /// reference still holds, and then the op's result written by a `set`.
 const no_op_copy_on_write_stdout =
@@ -1982,6 +1998,11 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "issue 12187: appending after a counted loop stays within the checked slack (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_12187_append_after_counted_loop.roc", .stdout_exact = "[1.0][0.0, 1.0][0.0, 0.0, 0.0, 1.0]" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13515: an append before an endless inner loop stays within the list's capacity (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_13515_append_before_endless_inner_loop.roc", .app_args = &.{"xxxxx"}, .exit = .{ .code = 1 }, .stdout_exact = "6[(5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5), (5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5), (5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5), (5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5), (5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5)]", .contains = &.{.{ .stream = .stderr, .text = "Integer addition overflowed" }} } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13515: an append before an endless inner loop stays within the list's capacity (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/issue_13515_append_before_endless_inner_loop.roc", .app_args = &.{"xxxxx"}, .exit = .{ .code = 1 }, .stdout_exact = "6[(5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5), (5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5), (5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5), (5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5), (5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5)]", .contains = &.{.{ .stream = .stderr, .text = "Integer addition overflowed" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "a loop parameter given a constant on one path keeps its reference counts (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/arc_loop_parameter_given_a_constant.roc", .stdout_exact = arc_loop_parameter_given_a_constant_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a loop parameter given a constant on one path keeps its reference counts (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/arc_loop_parameter_given_a_constant.roc", .stdout_exact = arc_loop_parameter_given_a_constant_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a loop parameter given a constant on one path keeps its reference counts (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/arc_loop_parameter_given_a_constant.roc", .stdout_exact = arc_loop_parameter_given_a_constant_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a loop parameter given a constant on one path keeps its reference counts (size, --specialize=yes)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size", "--specialize=yes" }, .roc_file = "test/echo/arc_loop_parameter_given_a_constant.roc", .stdout_exact = arc_loop_parameter_given_a_constant_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a loop parameter given a constant on one path keeps its reference counts (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/arc_loop_parameter_given_a_constant.roc", .stdout_exact = arc_loop_parameter_given_a_constant_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12739: methods bound to imported functions are used by Str.inspect and == and run when called (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/echo/issue_12739_imported_function_method.roc", .stdout_exact = "custom False custom\n", .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12739: methods bound to imported functions are used by Str.inspect and == and run when called (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/issue_12739_imported_function_method.roc", .stdout_exact = "custom False custom\n", .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12739: methods bound to imported functions are used by Str.inspect and == and run when called (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_12739_imported_function_method.roc", .stdout_exact = "custom False custom\n", .not_contains = &no_panic_or_invariant_needles } } },

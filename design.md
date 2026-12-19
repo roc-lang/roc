@@ -28984,7 +28984,12 @@ branches.
   before, with a unit that no runtime count ever observes.
   `immortal_locals` still elides the RC statements an owned literal
   receives; this rule only stops ARC from creating them for values nothing
-  consumes.
+  consumes. That elision drops a statement only on a local every write
+  gives image data. A procedure's parameter is written by each caller with
+  whatever it passes, a write no statement in the body shows, so a
+  parameter never qualifies: when a self tail call becomes a loop and one
+  of its jumps gives a parameter a literal, the retains and releases of
+  what the caller passed stay.
 - **Single-unit aggregates.** `assign_struct` and `assign_tag` build by-value
   aggregates: committed layouts give `struct_` and `tag_union` values no
   reference count of their own (every recursive occurrence sits behind a
