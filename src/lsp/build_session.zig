@@ -23,7 +23,7 @@ const Allocator = std.mem.Allocator;
 /// Encapsulates URI conversion, BuildEnv setup, building, and module lookup.
 pub const BuildSession = struct {
     /// Errors that can occur while starting a build session.
-    pub const InitError = Allocator.Error || std.Io.Dir.RealPathFileAllocError;
+    pub const InitError = uri_util.UriToPathError || std.Io.Dir.RealPathFileAllocError;
 
     allocator: Allocator,
     /// Borrowed pointer to the BuildEnv for this build. Ownership stays with the
