@@ -171,6 +171,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13674_test.zig"));
     std.testing.refAllDecls(@import("test/monotype_sharing_growth_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13010_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13879_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13529_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13412_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13438_test.zig"));

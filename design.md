@@ -11555,23 +11555,28 @@ remain ordinary input according to that format's rules. If the target record
 actually contains a long renamed field name, the long input field remains
 matchable through the same `Encoding.FieldName.FieldNames` iteration APIs.
 
-For small fields, generated record dispatch compares the packed small string
-representation directly. Roc zeroes unused SSO bytes, so equality can use
-fixed-width word comparisons without masking tail bytes. On 64-bit targets, the
-generated dispatcher groups fields into 1-8, 9-16, and 17-23 byte size classes;
-on 32-bit targets, the groups are scaled to that target's smaller SSO capacity.
-The group selection can be implemented with a branchless or near-branchless
-table lookup instead of a source-level length switch.
+Every field event resolves to one field index, and one shared dispatch
+continuation selects the field's continuation from that index; an index past
+the last field means the record has no such field. A `Field` event carries its
+index in the opaque `Encoding.FieldName` handle. A `TryField` event whose
+renamed names the parser's plan knows statically becomes one Monotype `match`
+on the key with a string-literal arm per field name, yielding the field's
+index, so the backend decides all names together (LLVM lowers such a run of
+string-literal arms to a length switch and byte-chunk switches; see "Pattern
+Lowering"). A `TryFieldCaseless` event with statically known names selects a
+group by the key's length; within a group the compiler picks the most
+discriminating eight-byte lane of the field set, probes it with an ASCII-
+caseless word comparison, and only on a probe hit verifies the remaining lanes.
+Names known only at runtime are compared in field order against the renamed
+names, which are bound once before the loop.
 
-Within each size class, the compiler chooses the most discriminating word lane
-for the concrete field set. For example, if several fields share the same first
-eight bytes, the generated code can use the second or third word as the first
-comparison instead. The hot miss path compares one machine word per candidate in
-that class. Only after a discriminator hit does the code verify the full SSO key
-with one, two, or three word comparisons and dispatch to the matched field's
-already-constructed value parser. Collision-heavy classes may use another
-discriminating lane or a generated perfect hash over the packed SSO words before
-final verification.
+Fields whose values have the same type share one group continuation, which
+calls that type's value parser and matches its `Try` once and then stores the
+value into the slot of the field named by its index argument. A record of `N`
+`U64` fields therefore has one `U64` parser call, not `N`. The loop re-enters
+through one re-entry continuation that carries every payload slot, and a
+missing required field jumps with its renamed name to one missing-field
+continuation, the only call site of the format's `missing_field`.
 
 This keeps the performance center on the common case: no heap allocation, no
 runtime field map, no interpretation of a record plan, and no byte-by-byte
@@ -11615,8 +11620,9 @@ The compiler representation of a generated record parser is a linear typed
 control-flow plan, not a tree that copies a field parser into every event route.
 Monotype commits that plan as one loop plus explicit shared continuations:
 
-- `Field`, `TryField`, and `TryFieldCaseless` dispatch to the same per-field
-  continuation, so each concrete field parser call exists exactly once;
+- `Field`, `TryField`, and `TryFieldCaseless` resolve to a field index that
+  one dispatch continuation sends to the field's type-group continuation, so
+  each value type's parser call exists exactly once;
 - every successfully parsed or skipped entry transfers to one shared
   after-field continuation before re-entering the loop; and
 - fallible operations inside the initialized record loop transfer their error
@@ -11640,7 +11646,7 @@ them after Monotype generation. LIR jumps update only the parameters named by
 the edge.
 For a matched field, payload replacement precedes setting its presence bit, so
 ARC observes the old bit while retiring an overwritten payload. The shared
-entry and error continuations carry an explicit zero-ABI `retained` ownership
+entry, re-entry and error continuations carry an explicit zero-ABI `retained` ownership
 environment. A retained loop payload keeps the initialization condition from
 its producer-authored `uninitialized_payload` loop initializer; direct LIR
 lowering indexes those conditions once by local id and records them on the
@@ -11658,7 +11664,7 @@ map, callback table, boxing, or parser allocation.
 
 Compiler consumers must preserve that bound as well: generated jumps name
 sparse loop updates, loop-parameter lookup is a dense local-id index, and the
-two shared ownership environments are each recorded once. A consumer must not
+shared ownership environments are each recorded once. A consumer must not
 expand either an unchanged loop state or a retained environment at every
 field/error edge. At runtime the plan remains shape-specialized direct code:
 field recognition goes straight to the concrete parser, successful updates

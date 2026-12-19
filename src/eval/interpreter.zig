@@ -5270,29 +5270,6 @@ pub const Interpreter = struct {
                 val.write(u8, if (result) 1 else 0);
                 break :blk val;
             },
-            .str_is_eq_static_small => blk: {
-                const result = builtins.str.strEqualStaticSmall(
-                    valueToRocStr(args[0]),
-                    args[1].read(u64),
-                    args[2].read(u64),
-                    args[3].read(u64),
-                    args[4].read(u64),
-                );
-                const val = try self.alloc(ll.ret_layout);
-                val.write(u8, if (result) 1 else 0);
-                break :blk val;
-            },
-            .str_static_small_word_eq => blk: {
-                const result = builtins.str.strStaticSmallWordEq(
-                    valueToRocStr(args[0]),
-                    args[1].read(u64),
-                    args[2].read(u64),
-                    args[3].read(u64),
-                );
-                const val = try self.alloc(ll.ret_layout);
-                val.write(u8, if (result) 1 else 0);
-                break :blk val;
-            },
             .str_static_small_word_caseless_eq => blk: {
                 const result = builtins.str.strStaticSmallWordCaselessEq(
                     valueToRocStr(args[0]),
