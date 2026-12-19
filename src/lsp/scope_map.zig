@@ -299,6 +299,9 @@ pub const ScopeMap = struct {
 
         switch (pattern) {
             inline .assign, .var_assign => |p| {
+                // A name beginning with `#` is one canonicalization made up;
+                // no source can refer to it.
+                if (std.mem.startsWith(u8, module_env.getIdent(p.ident), "#")) return;
                 try self.bindings.append(self.allocator, .{
                     .ident = p.ident,
                     .pattern_idx = pattern_idx,

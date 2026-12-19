@@ -607,35 +607,17 @@ pub const FnDef = union(enum) {
 /// so equal strings share it and no string is a view into a longer one.
 pub const ConstStr = ConstBlobDataId;
 
-/// A list's items: its child nodes, or none. A list holding no function is
-/// part of an image, so a list stored as nodes holds a function.
-pub const ConstListItems = union(enum) {
-    nodes: []const ConstNodeId,
-    empty,
-
-    /// The number of items.
-    pub fn len(self: ConstListItems) u64 {
-        return switch (self) {
-            .nodes => |items| items.len,
-            .empty => 0,
-        };
-    }
-};
-
-/// A list: its items and the capacity it was evaluated with.
+/// A list: its items and the capacity it was evaluated with. A list
+/// holding no function is part of an image, so a list stored as nodes
+/// holds a function, or is empty.
 pub const ConstList = struct {
-    items: ConstListItems,
+    items: []const ConstNodeId,
     /// How many items the list had room for when its evaluation finished,
     /// never fewer than it holds. Capacity is part of the value: the
     /// descriptor a runtime program reads records it, and the copy that
     /// first gives the program storage of its own keeps it, so a list
     /// built by `List.with_capacity` at compile time still reserves once.
     capacity: u64,
-
-    /// A list holding `items` with no spare capacity.
-    pub fn exact(items: ConstListItems) ConstList {
-        return .{ .items = items, .capacity = items.len() };
-    }
 };
 
 /// Identifier for a stored image (`ConstStore.image`).
@@ -780,10 +762,7 @@ const StoredValue = union(enum) {
     pending,
     image: ConstImageId,
     list: struct {
-        items: union(enum) {
-            nodes: ConstRange,
-            empty,
-        },
+        items: ConstRange,
         capacity: u64,
     },
     box: ConstNodeId,
@@ -1725,12 +1704,9 @@ pub const ConstStore = struct {
             .fn_value => |f| .{ .fn_value = f },
             .boxy_fn => |function| .{ .boxy_fn = .{ .recipe = function.recipe, .captures = try self.appendNodes(function.captures) } },
             .list => |list| blk: {
-                if (list.capacity < list.items.len()) constStoreInvariant("list capacity is below its length");
+                if (list.capacity < list.items.len) constStoreInvariant("list capacity is below its length");
                 break :blk .{ .list = .{
-                    .items = switch (list.items) {
-                        .nodes => |items| .{ .nodes = try self.appendNodes(items) },
-                        .empty => .empty,
-                    },
+                    .items = try self.appendNodes(list.items),
                     .capacity = list.capacity,
                 } };
             },
@@ -1967,10 +1943,7 @@ pub const ConstStore = struct {
             .fn_value => |f| .{ .fn_value = f },
             .boxy_fn => |function| .{ .boxy_fn = .{ .recipe = function.recipe, .captures = self.nodeSlice(function.captures) } },
             .list => |list| .{ .list = .{
-                .items = switch (list.items) {
-                    .nodes => |r| .{ .nodes = self.nodeSlice(r) },
-                    .empty => .empty,
-                },
+                .items = self.nodeSlice(list.items),
                 .capacity = list.capacity,
             } },
             .tuple => |r| .{ .tuple = self.nodeSlice(r) },
@@ -2090,14 +2063,8 @@ pub const ConstStore = struct {
                 .list => |list| {
                     const right_list = right.list;
                     if (list.capacity != right_list.capacity) return false;
-                    if (std.meta.activeTag(list.items) != std.meta.activeTag(right_list.items)) return false;
-                    switch (list.items) {
-                        .nodes => |items| {
-                            if (items.len != right_list.items.nodes.len) return false;
-                            for (items, right_list.items.nodes) |l, r| try pending.append(scratch, .{ .left = l, .right = r });
-                        },
-                        .empty => {},
-                    }
+                    if (list.items.len != right_list.items.len) return false;
+                    for (list.items, right_list.items) |l, r| try pending.append(scratch, .{ .left = l, .right = r });
                 },
                 inline .tuple, .record => |items, tag| {
                     const right_items = @field(right, @tagName(tag));
@@ -2175,13 +2142,10 @@ pub const ConstStore = struct {
                     hasher.update(&context.moduleDigest(nominal.named_type.module));
                     try pending.append(scratch, nominal.backing);
                 },
-                .list => |list| switch (list.items) {
-                    .nodes => |items| {
-                        hasher.update(std.mem.asBytes(&list.capacity));
-                        hasher.update(std.mem.asBytes(&@as(u32, @intCast(items.len))));
-                        try pending.appendSlice(scratch, items);
-                    },
-                    .empty => hasher.update(std.mem.asBytes(&list.capacity)),
+                .list => |list| {
+                    hasher.update(std.mem.asBytes(&list.capacity));
+                    hasher.update(std.mem.asBytes(&@as(u32, @intCast(list.items.len))));
+                    try pending.appendSlice(scratch, list.items);
                 },
                 inline .tuple, .record => |items| {
                     hasher.update(std.mem.asBytes(&@as(u32, @intCast(items.len))));
@@ -2323,11 +2287,8 @@ pub const ConstStore = struct {
                     .fn_value => |fn_id| try pending.append(self.allocator, .{ .fn_value = .{ .id = fn_id, .delayed_depth = node.delayed_depth } }),
                     .box => |child| try pending.append(self.allocator, .{ .value = .{ .id = child, .delayed_depth = node.delayed_depth } }),
                     .nominal => |nominal| try pending.append(self.allocator, .{ .value = .{ .id = nominal.backing, .delayed_depth = node.delayed_depth } }),
-                    .list => |list| switch (list.items) {
-                        .nodes => |children| for (children) |child| {
-                            try pending.append(self.allocator, .{ .value = .{ .id = child, .delayed_depth = node.delayed_depth } });
-                        },
-                        .empty => {},
+                    .list => |list| for (list.items) |child| {
+                        try pending.append(self.allocator, .{ .value = .{ .id = child, .delayed_depth = node.delayed_depth } });
                     },
                     .boxy_fn => |function| {
                         _ = self.strBytes(function.recipe);
@@ -2438,13 +2399,13 @@ test "ConstStore: build, serialize/relocate, and read back values, fns, strings"
     defer store.deinit();
 
     // Leaves + a list + a tag (exercises node_pool + tag_name_pool).
-    const a = try store.append(.{ .list = .{ .items = .empty, .capacity = 7 } });
-    const b = try store.append(.{ .list = .{ .items = .empty, .capacity = 3 } });
+    const a = try store.append(.{ .list = .{ .items = &.{}, .capacity = 7 } });
+    const b = try store.append(.{ .list = .{ .items = &.{}, .capacity = 3 } });
     // The store copies inputs into its pools and never frees them, so this test
     // owns and frees the slices it hands to `append`/`appendFn`.
     const list_items = try gpa.dupe(ConstNodeId, &.{ a, b });
     defer gpa.free(list_items);
-    const list = try store.append(.{ .list = .{ .items = .{ .nodes = list_items }, .capacity = 8 } });
+    const list = try store.append(.{ .list = .{ .items = list_items, .capacity = 8 } });
     const tag_payloads = try gpa.dupe(ConstNodeId, &.{a});
     defer gpa.free(tag_payloads);
     const tag_name = try gpa.dupe(u8, "Ok");
@@ -2455,7 +2416,7 @@ test "ConstStore: build, serialize/relocate, and read back values, fns, strings"
     try std.testing.expectEqual(sd, try store.addBlobData("hello world"));
     const hello = try store.addBlobData("hello");
     const str = try store.append(.{ .crash = hello });
-    const empty_list = try store.append(.{ .list = .{ .items = .empty, .capacity = 4096 } });
+    const empty_list = try store.append(.{ .list = .{ .items = &.{}, .capacity = 4096 } });
     // A function value with a capture (exercises capture_pool).
     const capture_ty = try store.type_store.append(.{ .primitive = .u64 });
     const private_backing_ty = try store.type_store.append(.{ .record = .{} });
@@ -2552,7 +2513,7 @@ test "ConstStore: build, serialize/relocate, and read back values, fns, strings"
     try std.testing.expectEqual(@as(u64, 7), loaded.get(a).list.capacity);
     try std.testing.expectEqual(@as(u64, 3), loaded.get(b).list.capacity);
     // List range resolves to the same node ids
-    try std.testing.expectEqualSlices(ConstNodeId, &.{ a, b }, loaded.get(list).list.items.nodes);
+    try std.testing.expectEqualSlices(ConstNodeId, &.{ a, b }, loaded.get(list).list.items);
     try std.testing.expectEqual(@as(u64, 8), loaded.get(list).list.capacity);
     // Tag name + payloads
     const loaded_tag = loaded.get(tag).tag;
@@ -2561,7 +2522,7 @@ test "ConstStore: build, serialize/relocate, and read back values, fns, strings"
     // String backing
     try std.testing.expectEqualStrings("hello", loaded.strBytes(loaded.get(str).crash));
     try std.testing.expectEqualStrings("hello world", loaded.blobData(sd));
-    try std.testing.expect(loaded.get(empty_list).list.items == .empty);
+    try std.testing.expectEqual(@as(usize, 0), loaded.get(empty_list).list.items.len);
     try std.testing.expectEqual(@as(u64, 4096), loaded.get(empty_list).list.capacity);
     // Function captures
     const loaded_fn = loaded.getFn(fn_id);
@@ -2877,7 +2838,7 @@ test "ConstStore.appendFn: no leak or double-free under allocation failure" {
         fn run(allocator: Allocator) Allocator.Error!void {
             var store = ConstStore.init(allocator);
             defer store.deinit();
-            const a = try store.append(.{ .list = .{ .items = .empty, .capacity = 7 } });
+            const a = try store.append(.{ .list = .{ .items = &.{}, .capacity = 7 } });
             const capture_ty = try store.type_store.append(.{ .primitive = .u64 });
             const caps = try allocator.dupe(ConstCapture, &.{
                 .{ .id = CaptureId.fromBinder(@fromBackingInt(@intCast(1))), .kind = .lexical, .ty = capture_ty, .value = a },
@@ -2908,7 +2869,7 @@ test "ConstStore.append reports allocation failure while storing a value" {
         fn run(allocator: Allocator) Allocator.Error!void {
             var store = ConstStore.init(allocator);
             defer store.deinit();
-            const items = try store.append(.{ .list = .{ .items = .empty, .capacity = 0 } });
+            const items = try store.append(.{ .list = .{ .items = &.{}, .capacity = 0 } });
             const payload = try store.append(.{ .box = items });
             _ = try store.append(.{ .tag = .{ .tag_name = "Ok", .payloads = &.{payload} } });
         }
@@ -2930,7 +2891,7 @@ test "ConstStore.hashGraph: walks in the caller's scratch, not the store's alloc
     const gpa = std.testing.allocator;
     var store = ConstStore.init(gpa);
     defer store.deinit();
-    const a = try store.append(.{ .list = .{ .items = .empty, .capacity = 7 } });
+    const a = try store.append(.{ .list = .{ .items = &.{}, .capacity = 7 } });
     const b = try store.append(.{ .box = a });
     const payloads = [_]ConstNodeId{ a, b };
     const tag = try store.append(.{ .tag = .{ .tag_name = "Pair", .payloads = &payloads } });

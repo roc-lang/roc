@@ -1217,6 +1217,38 @@ test "list reads, writes, and sets through a descriptor copy each item size exac
     }
 }
 
+test "a list map reuses a unique list only between interchangeable item descriptors" {
+    var env = Env.init();
+    defer env.deinit();
+    const ops = env.ops();
+    const unsigned = desc_mod.scalarDesc(.u64);
+    const half = desc_mod.scalarDesc(.u32);
+    const pair = env.descs.tuple(&.{ half, half });
+    const str = desc_mod.strDesc();
+    const three_words = env.descs.tuple(&.{ desc_mod.scalarDesc(.opaque_ptr), desc_mod.scalarDesc(.opaque_ptr), desc_mod.scalarDesc(.opaque_ptr) });
+    for ([_]struct { in: *const TypeDesc, out: *const TypeDesc, reuse: bool }{
+        .{ .in = unsigned, .out = unsigned, .reuse = true },
+        .{ .in = unsigned, .out = desc_mod.scalarDesc(.f64), .reuse = true },
+        // Alignments no larger than a pointer allocate alike.
+        .{ .in = unsigned, .out = pair, .reuse = @sizeOf(usize) == 8 },
+        .{ .in = unsigned, .out = half, .reuse = false },
+        .{ .in = half, .out = unsigned, .reuse = false },
+        // The same size, but only one has refcounted items.
+        .{ .in = three_words, .out = str, .reuse = false },
+        .{ .in = desc_mod.zstDesc(), .out = desc_mod.zstDesc(), .reuse = false },
+    }) |case| {
+        const list = if (case.in.size == 0) RocList.zeroSized(3, 3) else patternList(case.in, 3, 0x10, ops);
+        defer list.decref(case.in.alignment, case.in.size, false, null, &builtins.list.rcNone, ops);
+        for ([_]bool{ false, true }) |shared| {
+            if (shared) list.incref(1, false, ops);
+            defer if (shared) list.decref(case.in.alignment, case.in.size, false, null, &builtins.list.rcNone, ops);
+            var out: u8 = 0xa5;
+            compiled.listOp(&.{ .op = .map_can_reuse, .unique_args = 0, .elem = case.in, .out = @ptrCast(&out), .out_value = null, .ret_desc = case.out, .list = &list, .list2 = null, .element = null, .n = .{ 0, 0, 0 } }, ops);
+            try testing.expectEqual(@intFromBool(case.reuse and !shared), out);
+        }
+    }
+}
+
 test "an unsafe read of a zero-sized item or an empty list writes nothing" {
     var env = Env.init();
     defer env.deinit();

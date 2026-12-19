@@ -936,8 +936,8 @@ pub fn composeModule(
     };
     @memcpy(mapped[sections.data_header_offset..][0..sections.data_header.len], sections.data_header);
     @memcpy(mapped[sections.names_offset..][0..sections.names.len], sections.names);
-    output.unmap(mapped);
     unmapped = true;
+    try output.finish(mapped);
     timing.finalize_ns = elapsed(std_io, finalize_started);
     timing.images_placed = program.order.len;
     timing.functions = plan.functionCount();
