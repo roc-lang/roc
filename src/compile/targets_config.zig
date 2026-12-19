@@ -420,6 +420,7 @@ pub const TargetLinkSpec = struct {
     items: []const LinkItem,
     wasm: ?WasmTargetConfig = null,
 
+    /// Whether this target links any input file from the inputs directory.
     pub fn hasDeclaredTargetFiles(self: TargetLinkSpec) bool {
         for (self.items) |item| {
             switch (item) {
