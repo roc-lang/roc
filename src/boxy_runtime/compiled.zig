@@ -473,8 +473,9 @@ pub const ListOpRequest = extern struct {
     /// `replace_unsafe` only: its value field, when its result record has a
     /// static layout.
     out_value: ?[*]u8,
-    /// `replace_unsafe` only: the descriptor of its result record when that
-    /// record is dynamic; `out` is then the record's bytes.
+    /// For `replace_unsafe`, the descriptor of its result record when that
+    /// record is dynamic; `out` is then the record's bytes. For
+    /// `map_can_reuse`, the output list's element descriptor.
     ret_desc: ?*const TypeDesc,
     list: ?*const RocList,
     /// `concat`'s second list, `append_sublist`'s source.
@@ -558,14 +559,12 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
             const count = req.n[1];
             writeList(req.out, if (e.width == 0)
                 a.zeroSizedKeeping(RocList.checkedZeroSizedLen(@as(u64, a.len()) +| count, ops))
-            else if (count == 0)
-                a
             else
                 list.listAppendRangeWithin(a, req.n[0], count, e.alignment, e.width, e.rc, e.context, e.inc, e.context, e.dec, m0, ops));
         },
         .copy_range_within => {
             const count = req.n[2];
-            writeList(req.out, if (e.width == 0 or count == 0)
+            writeList(req.out, if (e.width == 0)
                 a
             else
                 list.listCopyRangeWithin(a, req.n[0], req.n[1], count, e.alignment, e.width, e.rc, e.context, e.inc, e.context, e.dec, ops));
@@ -594,7 +593,7 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
             a
         else
             list.listSwap(a, e.alignment, e.width, req.n[0], req.n[1], e.rc, e.context, e.inc, e.context, e.dec, m0, &walk.elemCopy, ops)),
-        .map_can_reuse => req.out[0] = @intFromBool(list.listMapCanReuse(a, ops)),
+        .map_can_reuse => req.out[0] = @intFromBool(req.elem.listItemsInterchangeable(req.ret_desc.?) and list.listMapCanReuse(a, ops)),
         .item_size_at_most => req.out[0] = @intFromBool(e.width <= req.n[0]),
         .map_cast_unsafe => writeList(req.out, a),
         .map_write_unsafe => {
@@ -650,7 +649,7 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
                 value_out = req.out_value.?;
             }
             writeList(list_out, if (m0 == .InPlace)
-                list.listReplaceInPlace(a, req.n[0], req.element, e.width, value_out, &walk.elemCopy)
+                list.listReplaceInPlace(a, req.n[0], req.element, e.width, value_out, &walk.elemCopy, ops)
             else
                 list.listReplace(a, e.alignment, req.n[0], req.element, e.width, e.rc, e.context, e.inc, e.context, e.dec, value_out, &walk.elemCopy, ops));
         },

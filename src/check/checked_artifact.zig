@@ -17792,19 +17792,23 @@ const EvidencePass = struct {
         if (self.module_index.nodeKind(site_key) != .expr) return;
         const source_node = site_key;
 
-        if (self.value_use_by_node.get(source_node)) |record_idx| {
-            // A use of a name a destructuring scheme alias binds
-            // instantiates the name's scheme; the declaration's lookup is
-            // instantiated there through those variables (design.md
-            // "Polymorphic Constants").
-            switch (rec.ref) {
-                .pattern_binder, .local_value => |binding| if (self.module_index.destructuredAliasDecl(binding.binder) != null) {
+        // A use of a name a destructuring scheme alias binds instantiates
+        // the name's scheme; the declaration's lookup is instantiated there
+        // through those variables (design.md "Polymorphic Constants"). A
+        // name whose type has no variable instantiates no scheme, and its
+        // use still instantiates the lookup, with no variable to fix.
+        switch (rec.ref) {
+            .pattern_binder, .local_value => |binding| if (self.module_index.destructuredAliasDecl(binding.binder) != null) {
+                const formals: artifact_serialize.Span = if (self.value_use_by_node.get(source_node)) |record_idx| blk: {
                     const record = self.module.moduleEnvConst().scheme_uses.items()[record_idx];
-                    const formals = try self.appendSiteSubstitution(@fromBackingInt(@intCast(record.scheme_root)), &.{}, &.{});
-                    try self.destructured_uses.append(self.allocator, .{ .key = site_key, .formals_start = formals.start, .formals_len = formals.len });
-                },
-                .local_param, .local_mutable_version, .local_proc, .selected_hoisted_const, .top_level_const, .imported_const, .top_level_proc, .imported_proc, .hosted_proc, .platform_required_declaration, .platform_required_checked_error, .platform_required_const, .platform_required_proc, .promoted_top_level_proc => {},
-            }
+                    break :blk try self.appendSiteSubstitution(@fromBackingInt(@intCast(record.scheme_root)), &.{}, &.{});
+                } else .{};
+                try self.destructured_uses.append(self.allocator, .{ .key = site_key, .formals_start = formals.start, .formals_len = formals.len });
+            },
+            .local_param, .local_mutable_version, .local_proc, .selected_hoisted_const, .top_level_const, .imported_const, .top_level_proc, .imported_proc, .hosted_proc, .platform_required_declaration, .platform_required_checked_error, .platform_required_const, .platform_required_proc, .promoted_top_level_proc => {},
+        }
+
+        if (self.value_use_by_node.get(source_node)) |record_idx| {
             const procedure_value = switch (rec.ref) {
                 .top_level_proc,
                 .imported_proc,
@@ -22926,17 +22930,32 @@ fn publishLiteralArgumentRoots(
     const template_count = templates.templates.items().len;
     const scopes = templates.dispatch_scopes.items();
 
-    // A scheme of this module: a template's own (`scope == null`) or a
-    // generalized local scope's. A scope inside a defaulted field
+    // Where an edge or a literal sits: the template whose body holds it and
+    // its innermost generalized local scope (`scope == null` at the
+    // template's root). The schemes around it quantify the variables its
+    // instantiations leave open. A scope inside a defaulted field
     // expression has no template.
     const ScopeKey = struct { template: ?u32, scope: ?u32 };
-    const ScopeOwnerColumn = collections.OptionalIndexColumn(canonical.CheckedProcedureTemplateId);
+    // A scheme whose literal requirements are collected: a template's own,
+    // or a generalized local scope's. A scope's requirements are one list
+    // whichever template's body reaches it: a hoisted root's entry wrapper
+    // reaches the scopes of the template it was hoisted from, and lowering
+    // reads the scope's one `literal_requirements` in both.
+    const SchemeKey = union(enum) {
+        template: u32,
+        scope: u32,
+
+        fn of(key: ScopeKey) @This() {
+            if (key.scope) |scope| return .{ .scope = scope };
+            return .{ .template = key.template orelse checkedArtifactInvariant("a scheme key names neither a template nor a scope", .{}) };
+        }
+    };
     const ObligationKey = struct { site: LiteralSite, ty: [32]u8 };
     const ScopeState = struct {
         list: std.ArrayListUnmanaged(LiteralRequirement) = .empty,
         index: std.AutoHashMapUnmanaged(ObligationKey, u32) = .empty,
     };
-    var scope_states = std.AutoHashMapUnmanaged(ScopeKey, ScopeState).empty;
+    var scope_states = std.AutoHashMapUnmanaged(SchemeKey, ScopeState).empty;
     var identity_orderer = CheckedIdentityOrderer.init(allocator, names, store);
     defer identity_orderer.deinit();
     defer {
@@ -22948,23 +22967,6 @@ fn publishLiteralArgumentRoots(
         scope_states.deinit(allocator);
     }
 
-    // The template whose body owns each generalized local scope.
-    var scope_owners = try ScopeOwnerColumn.initFilled(allocator, scopes.len);
-    defer scope_owners.deinit(allocator);
-    for (template_iterator_refs.scope_site_spans, 0..) |span, template_index| {
-        for (template_iterator_refs.scope_sites[span.start..][0..span.len]) |site| {
-            var current: ?DispatchScopeId = site.scope;
-            while (current) |id| {
-                scope_owners.set(@backingInt(id), @fromBackingInt(@as(u32, @intCast(template_index))));
-                current = scopes[@backingInt(id)].parent.get();
-            }
-        }
-    }
-    const rawScopeOwner = struct {
-        fn get(owners: *const ScopeOwnerColumn, scope: usize) ?u32 {
-            return if (owners.get(scope)) |template| @backingInt(template) else null;
-        }
-    }.get;
     const scopeKeyOf = struct {
         fn get(template: ?u32, scope: DispatchScope) ScopeKey {
             return switch (scope) {
@@ -22999,7 +23001,7 @@ fn publishLiteralArgumentRoots(
                 .direct_closed, .checked_error, .@"unreachable", .structural => continue,
                 .direct_pending => checkedArtifactInvariant("a literal conversion plan was left pending at literal argument publication", .{}),
             }
-            const key = scopeKeyOf(@intCast(template_index), template_iterator_refs.plan_scopes[start + i]);
+            const key = SchemeKey.of(scopeKeyOf(@intCast(template_index), template_iterator_refs.plan_scopes[start + i]));
             const entry = try scope_states.getOrPut(allocator, key);
             if (!entry.found_existing) entry.value_ptr.* = .{};
             const site: LiteralSite = .{ .module = owner_artifact, .node = plan.node, .kind = kind };
@@ -23037,9 +23039,22 @@ fn publishLiteralArgumentRoots(
         const body = root.hoisted_body orelse continue;
         if (body == .valueless_binding) try valueless_bindings.put(allocator, body.valueless_binding, {});
     }
+    // The entry wrappers of valueless bindings' constant roots, in template
+    // order. Such a root is never requested, so its wrapper's body is never
+    // lowered: the right-hand side's one evaluation is its valueless-binding
+    // root, whose wrapper holds the right-hand side's edges at that root's
+    // closed instance. The constant's wrapper quantifies the right-hand
+    // side's variables, so holding the same edges would forward their
+    // literal arguments to a scheme no caller instantiates.
+    var valueless_wrappers = std.ArrayListUnmanaged(u32).empty;
+    defer valueless_wrappers.deinit(allocator);
     for (roots.roots.items()) |root| {
         switch (root.kind) {
-            .constant => if (root.pattern.get()) |pattern| if (valueless_bindings.contains(pattern)) continue,
+            .constant => if (root.pattern.get()) |pattern| if (valueless_bindings.contains(pattern)) {
+                const wrapper = wrappers.lookupByRoot(root.id) orelse checkedArtifactInvariant("a valueless binding's constant root has no entry wrapper", .{});
+                if (wrapper.template.artifact.eql(owner_artifact)) try valueless_wrappers.append(allocator, @backingInt(wrapper.template.template));
+                continue;
+            },
             .callable_binding => if (callableEvalTemplateIsAlias(callable_eval_templates, root.id)) continue,
             // A hoisted constant is a local value binding, which is weak
             // (design.md "Value Bindings Generalize By Expression"): every
@@ -23072,7 +23087,7 @@ fn publishLiteralArgumentRoots(
             .function => |function| function.ret,
             .pending, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .empty_record, .tag_union, .empty_tag_union, .field_kind => checkedArtifactInvariant("a constant's entry wrapper type is not a function", .{}),
         };
-        const key: ScopeKey = .{ .template = template_index, .scope = null };
+        const key: SchemeKey = .{ .template = template_index };
         const entry = try scope_states.getOrPut(allocator, key);
         if (!entry.found_existing) entry.value_ptr.* = .{};
         const site: LiteralSite = .{ .module = owner_artifact, .node = @backingInt(root.id), .kind = .constant_instance };
@@ -23534,7 +23549,7 @@ fn publishLiteralArgumentRoots(
             };
             const lookup_ref = self.resolved_value_refs.lookupIdByExpr(lookup) orelse return null;
             const inner = try self.useInstantiation(self.resolved_value_refs.get(lookup_ref)) orelse return null;
-            const actuals = self.plans.siteSubstitution(record.expr) orelse return null;
+            const actuals = self.plans.siteSubstitution(record.expr) orelse &.{};
             if (actuals.len != formals.len) checkedArtifactInvariant("a destructured use's substitution differs from its name's scheme", .{});
             var substitution = CheckedTypeSubstitution.init(self.allocator, formals, actuals);
             defer substitution.deinit();
@@ -23617,11 +23632,17 @@ fn publishLiteralArgumentRoots(
     // wrapper (the callee's literal requirements are its literal arguments), and it
     // has no generalized-local scope.
     const sealed_template_count = template_iterator_refs.scope_site_spans.len;
+    std.sort.pdq(u32, valueless_wrappers.items, {}, std.sort.asc(u32));
+    var next_valueless: usize = 0;
     for (templates.templates.items(), 0..) |template, template_index| {
         const t: u32 = @intCast(template_index);
         const sealed = template_index < sealed_template_count;
         if (!sealed and template.body != .entry_wrapper) {
             checkedArtifactInvariant("template {d} of {d} ({s}) was published after the dispatch scopes were sealed over {d} templates and is not a literal conversion root's entry wrapper", .{ template_index, templates.templates.items().len, @tagName(template.body), sealed_template_count });
+        }
+        if (next_valueless < valueless_wrappers.items.len and valueless_wrappers.items[next_valueless] == t) {
+            next_valueless += 1;
+            continue;
         }
         const plan_start = template.static_dispatch_plans.start;
         for (plans.template_refs.items()[plan_start..][0..template.static_dispatch_plans.len], 0..) |plan_id, i| {
@@ -23749,18 +23770,18 @@ fn publishLiteralArgumentRoots(
     // module's schemes) and its quantified variables, in the scheme's
     // module.
     const Callee = struct {
-        key: ?ScopeKey,
+        key: ?SchemeKey,
         obligations: []const LiteralRequirement,
         vars: []const CheckedTypeId,
         artifact: ?CheckedModuleDigest,
     };
     const resolveCallee = struct {
-        fn get(ref: CalleeRef, owner: canonical.ArtifactRef, templates_: *const CheckedProcedureTemplateTable, owners: *const ScopeOwnerColumn, states: *std.AutoHashMapUnmanaged(ScopeKey, ScopeState), views: CheckedImportViews) ?Callee {
+        fn get(ref: CalleeRef, owner: canonical.ArtifactRef, templates_: *const CheckedProcedureTemplateTable, states: *std.AutoHashMapUnmanaged(SchemeKey, ScopeState), views: CheckedImportViews) ?Callee {
             switch (ref) {
                 .template => |tref| {
                     if (tref.artifact.eql(owner)) {
                         const template = templates_.templates.items()[@backingInt(tref.template)];
-                        const key: ScopeKey = .{ .template = @backingInt(tref.template), .scope = null };
+                        const key: SchemeKey = .{ .template = @backingInt(tref.template) };
                         return .{
                             .key = key,
                             .obligations = if (states.getPtr(key)) |state| state.list.items else &.{},
@@ -23780,7 +23801,7 @@ fn publishLiteralArgumentRoots(
                 },
                 .scope => |id| {
                     const scope = templates_.dispatch_scopes.items()[@backingInt(id)];
-                    const key: ScopeKey = .{ .template = rawScopeOwner(owners, @backingInt(id)), .scope = @backingInt(id) };
+                    const key: SchemeKey = .{ .scope = @backingInt(id) };
                     return .{
                         .key = key,
                         .obligations = if (states.getPtr(key)) |state| state.list.items else &.{},
@@ -23792,7 +23813,7 @@ fn publishLiteralArgumentRoots(
         }
     }.get;
     const liveObligations = struct {
-        fn get(callee: Callee, states: *std.AutoHashMapUnmanaged(ScopeKey, ScopeState)) []const LiteralRequirement {
+        fn get(callee: Callee, states: *std.AutoHashMapUnmanaged(SchemeKey, ScopeState)) []const LiteralRequirement {
             const key = callee.key orelse return callee.obligations;
             return if (states.getPtr(key)) |state| state.list.items else &.{};
         }
@@ -23801,16 +23822,16 @@ fn publishLiteralArgumentRoots(
     defer formals.deinit(allocator);
     // The edges instantiating each of this module's scopes, so an edge is
     // revisited only when its callee's literal requirements grow.
-    var callers = std.AutoHashMapUnmanaged(ScopeKey, std.ArrayListUnmanaged(u32)).empty;
+    var callers = std.AutoHashMapUnmanaged(SchemeKey, std.ArrayListUnmanaged(u32)).empty;
     defer {
         var it = callers.valueIterator();
         while (it.next()) |list| list.deinit(allocator);
         callers.deinit(allocator);
     }
     for (edges.items, 0..) |edge, edge_index| {
-        const key: ScopeKey = switch (edge.callee) {
-            .template => |tref| if (tref.artifact.eql(owner_artifact)) .{ .template = @backingInt(tref.template), .scope = null } else continue,
-            .scope => |id| .{ .template = rawScopeOwner(&scope_owners, @backingInt(id)), .scope = @backingInt(id) },
+        const key: SchemeKey = switch (edge.callee) {
+            .template => |tref| if (tref.artifact.eql(owner_artifact)) .{ .template = @backingInt(tref.template) } else continue,
+            .scope => |id| .{ .scope = @backingInt(id) },
         };
         const entry = try callers.getOrPut(allocator, key);
         if (!entry.found_existing) entry.value_ptr.* = .empty;
@@ -23849,7 +23870,7 @@ fn publishLiteralArgumentRoots(
         {
             const edge = edges.items[edge_index];
             const args = &edge_args.items[edge_index];
-            const callee = resolveCallee(edge.callee, owner_artifact, templates, &scope_owners, &scope_states, import_views) orelse continue;
+            const callee = resolveCallee(edge.callee, owner_artifact, templates, &scope_states, import_views) orelse continue;
             if (args.items.len >= callee.obligations.len) continue;
             if (edge.subst.len != 0 and edge.subst.len != callee.vars.len) checkedArtifactInvariant("an edge's substitution differs from its callee's scheme", .{});
             // A use with no recorded instantiation of a scheme with
@@ -23937,7 +23958,7 @@ fn publishLiteralArgumentRoots(
                     }
                     try args.append(allocator, .{ .root = slot.value_ptr.* });
                 } else {
-                    const scope_key = edge.scope orelse checkedArtifactInvariant("a defaulted field expression instantiates a literal obligation at an open type", .{});
+                    const scope_key = SchemeKey.of(edge.scope orelse checkedArtifactInvariant("a defaulted field expression instantiates a literal obligation at an open type", .{}));
                     const state = try scope_states.getOrPut(allocator, scope_key);
                     if (!state.found_existing) state.value_ptr.* = .{};
                     const slot = try state.value_ptr.index.getOrPut(allocator, key);
@@ -23968,12 +23989,12 @@ fn publishLiteralArgumentRoots(
         errdefer pool.deinit(allocator);
         for (templates.templates.items(), 0..) |*template, template_index| {
             const start: u32 = @intCast(pool.items.len);
-            if (scope_states.getPtr(.{ .template = @intCast(template_index), .scope = null })) |state| try pool.appendSlice(allocator, state.list.items);
+            if (scope_states.getPtr(.{ .template = @intCast(template_index) })) |state| try pool.appendSlice(allocator, state.list.items);
             template.literal_requirements = .{ .start = start, .len = @intCast(pool.items.len - start) };
         }
         for (templates.dispatch_scopes.items(), 0..) |*scope, scope_index| {
             const start: u32 = @intCast(pool.items.len);
-            if (scope_states.getPtr(.{ .template = rawScopeOwner(&scope_owners, scope_index), .scope = @intCast(scope_index) })) |state| try pool.appendSlice(allocator, state.list.items);
+            if (scope_states.getPtr(.{ .scope = @intCast(scope_index) })) |state| try pool.appendSlice(allocator, state.list.items);
             scope.literal_requirements = .{ .start = start, .len = @intCast(pool.items.len - start) };
         }
         templates.literal_requirements_pool.deinit(allocator);
@@ -24003,7 +24024,7 @@ fn publishLiteralArgumentRoots(
             }
             for (templates.dispatch_scopes.items(), 0..) |*scope, scope_index| {
                 for (templates.scopeLiteralRequirements(scope), 0..) |obligation, index| {
-                    std.debug.print("literal-args: scope {d} (template {?d}) obligation {d}: literal expr {d} ({s}) edge {s}, callee obligation {d}\n", .{ scope_index, rawScopeOwner(&scope_owners, scope_index), index, obligation.site.node, @tagName(obligation.site.kind), @tagName(obligation.edge), obligation.callee_requirement });
+                    std.debug.print("literal-args: scope {d} obligation {d}: literal expr {d} ({s}) edge {s}, callee obligation {d}\n", .{ scope_index, index, obligation.site.node, @tagName(obligation.site.kind), @tagName(obligation.edge), obligation.callee_requirement });
                 }
             }
         }
@@ -32012,6 +32033,19 @@ fn collectPublicApiDependencies(
     }
     for (exported_const_templates.templates.items()) |template| {
         try closure_dependencies.appendClosure(exported_const_templates.rowClosure(template));
+    }
+
+    // An importer lowers this module's generic workers' bodies at its own
+    // types (Boxy fills their type tables from the needs their unit exports),
+    // and those bodies can name a type whose module neither the signatures
+    // nor the values the bodies reference reach: a local annotated with
+    // another module's nominal type, or a binder whose type is fixed by a
+    // call checking rejected. The origin rows name the owner of every module
+    // identity this module's sealed types hold, so every such type's module
+    // is a dependency.
+    for (checked_types.sealed_origins.items()) |origin| {
+        if (origin.has_owner == 0) continue;
+        try appendPublicApiClosureDependencyKey(allocator, artifact_key, builtin_artifact, &keys, origin.owner);
     }
 
     const artifacts = try keys.toOwnedSlice(allocator);
@@ -40710,8 +40744,8 @@ test "CheckedModuleArtifact.Serialized: round-trip preserves POD identity and su
     // an empty default container, which still serializes/relocates correctly.
     var const_store_src = ConstStore.init(gpa);
     defer const_store_src.deinit();
-    const c0 = try const_store_src.append(.{ .list = .{ .items = .empty, .capacity = 7 } });
-    const c1 = try const_store_src.append(.{ .list = .{ .items = .empty, .capacity = 3 } });
+    const c0 = try const_store_src.append(.{ .list = .{ .items = &.{}, .capacity = 7 } });
+    const c1 = try const_store_src.append(.{ .list = .{ .items = &.{}, .capacity = 3 } });
 
     var checked_types_src = CheckedTypeStore{};
     defer checked_types_src.deinit(gpa);
@@ -41048,8 +41082,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x38, 0x37, 0x0A, 0xD9, 0xC6, 0x26, 0x1E, 0x5F, 0x97, 0x1C, 0x2D, 0xB5, 0xDC, 0xBB, 0xF6, 0x19,
-        0xC5, 0xE1, 0x4F, 0x03, 0xBA, 0x4A, 0x03, 0x28, 0x1F, 0x34, 0xAB, 0xB5, 0x72, 0x1D, 0xEF, 0x90,
+        0x9C, 0xF3, 0x55, 0xE8, 0x73, 0xA7, 0x78, 0xD7, 0x56, 0x61, 0x9D, 0x02, 0x53, 0x61, 0x78, 0x23,
+        0xDC, 0xAB, 0x27, 0x2F, 0xD2, 0x3A, 0xD9, 0x69, 0x91, 0x3B, 0x5C, 0xDE, 0x66, 0xE9, 0x22, 0x93,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }

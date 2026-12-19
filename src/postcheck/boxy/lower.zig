@@ -5300,10 +5300,7 @@ fn seedStoredValueWorkers(program: *Program, view: *const types.ModuleView, out:
         switch (store.get(node)) {
             .pending, .image, .crash, .checked_error => {},
             .fn_value => invariant("a Boxy stored value holds an LSS function"),
-            .list => |list| switch (list.items) {
-                .nodes => |items| try pending.appendSlice(program.allocator, items),
-                .empty => {},
-            },
+            .list => |list| try pending.appendSlice(program.allocator, list.items),
             .box => |inner| try pending.append(program.allocator, inner),
             .tuple, .record => |items| try pending.appendSlice(program.allocator, items),
             .tag => |tag| try pending.appendSlice(program.allocator, tag.payloads),
