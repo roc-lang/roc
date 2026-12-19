@@ -45110,7 +45110,7 @@ const BodyContext = struct {
             try self.completeGeneratedJoinPoint(
                 join,
                 &.{.{ .local = missing_name_local, .ty = str_ty }},
-                &.{},
+                parser_retained,
                 missing_body,
                 loop_body,
             );
