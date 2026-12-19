@@ -1825,6 +1825,23 @@ const reserve_of_shared_empty_stdout =
     "numbers [] 0 [] 3 [7]\n" ++
     "strs [] 0 [] 3 [\"a heap string that outlives the reserves\"]\n";
 
+/// A string pattern's captures, passed on, returned and stored while the
+/// matched string is released in the same arm, read in a loop the arm runs,
+/// and bound by either of two alternatives, each still showing the text it
+/// was cut from, for strings on the heap and for ones stored in place.
+const str_capture_outlives_matched_str_stdout =
+    "shout [\"WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \", \"0 lower case, word1 lower case, word2 lower case, \"]\n" ++
+    "grow [\"word0 lower case, word1 lower case, word2 lower case, !\", \"0 lower case, word1 lower case, word2 lower case, \"]\n" ++
+    "strip , word and then number 1, word and then number 2, \n" ++
+    "after 0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
+    "sides 72 WORD|NUMBER 0, WORD AND THEN NUMBER 1, WORD AND THEN NUMBER 2, \n" ++
+    "count 7\n" ++
+    "short strip 1ab2\n" ++
+    "short spell [\"AB0AB1AB2\", \"0ab1ab2\", \"AB1AB2\", \"1ab2\"]\n" ++
+    "loop 147 18\n" ++
+    "loop text ab1ab2ab1ab2| lower case,  lower case, \n" ++
+    "either 7 50 999 True True\n";
+
 const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "Str.from_utf8 reports the first ill-formed sequence at every position (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/utf8_errors_at_every_position.roc", .stdout_exact = "ok 18702\n" } } },
     .{ .id = 0, .suite = .echo, .name = "Str.from_utf8 reports the first ill-formed sequence at every position (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/utf8_errors_at_every_position.roc", .stdout_exact = "ok 18702\n" } } },
@@ -1854,6 +1871,11 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "a copy-on-write list op given no-op arguments leaves a shared list unchanged (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/no_op_copy_on_write_keeps_shared_list.roc", .stdout_exact = no_op_copy_on_write_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "a copy-on-write list op given no-op arguments leaves a shared list unchanged (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/no_op_copy_on_write_keeps_shared_list.roc", .stdout_exact = no_op_copy_on_write_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "a copy-on-write list op given no-op arguments leaves a shared list unchanged (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/no_op_copy_on_write_keeps_shared_list.roc", .stdout_exact = no_op_copy_on_write_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a string pattern capture keeps its text after the matched string is released (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/str_capture_outlives_matched_str.roc", .stdout_exact = str_capture_outlives_matched_str_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a string pattern capture keeps its text after the matched string is released (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/str_capture_outlives_matched_str.roc", .stdout_exact = str_capture_outlives_matched_str_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a string pattern capture keeps its text after the matched string is released (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/str_capture_outlives_matched_str.roc", .stdout_exact = str_capture_outlives_matched_str_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a string pattern capture keeps its text after the matched string is released (size, --specialize=yes)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size", "--specialize=yes" }, .roc_file = "test/echo/str_capture_outlives_matched_str.roc", .stdout_exact = str_capture_outlives_matched_str_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a string pattern capture keeps its text after the matched string is released (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/str_capture_outlives_matched_str.roc", .stdout_exact = str_capture_outlives_matched_str_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "a reserve of a shared empty list with capacity copies it into exactly the requested room (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/reserve_of_shared_empty_list_with_capacity.roc", .stdout_exact = reserve_of_shared_empty_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "a reserve of a shared empty list with capacity copies it into exactly the requested room (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/reserve_of_shared_empty_list_with_capacity.roc", .stdout_exact = reserve_of_shared_empty_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "a reserve of a shared empty list with capacity copies it into exactly the requested room (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/reserve_of_shared_empty_list_with_capacity.roc", .stdout_exact = reserve_of_shared_empty_stdout } } },
