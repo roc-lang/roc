@@ -214,8 +214,8 @@ pub const ExportInterface = struct {
 
 /// Why a link's encoding names a template (`Program.noteLinkTemplate`):
 /// to find the templates the unit's object records, or in an encoding the
-/// unit publishes for other units to read.
-pub const LinkTemplateUse = enum { collected, published };
+/// unit exports for other units to read.
+pub const LinkTemplateUse = enum { collected, exported };
 
 /// The export interfaces of every object a unit imports, by worker identity.
 /// Units lowered in parallel read and record interfaces concurrently, so
@@ -1666,11 +1666,11 @@ pub const Program = struct {
     /// unit's object are exactly the templates its encodings name. Another
     /// module's template is located by that module's object, whose own
     /// encodings recorded it; debug builds assert it did when this unit
-    /// publishes the encoding (`.published`).
+    /// exports the encoding (`.exported`).
     pub fn noteLinkTemplate(self: *Program, module_index: ModuleIndex, template: checked_names.CheckedProcedureTemplateId, identity: LIR.ProcIdentity, use: LinkTemplateUse) Allocator.Error!void {
         const unit = self.moduleUnit() orelse invariant("a link's encoding of a template was written outside a module unit");
         if (!self.ownsModule(module_index)) {
-            if (std.debug.runtime_safety and use == .published) {
+            if (std.debug.runtime_safety and use == .exported) {
                 const interface = unit.imports.get(identity) orelse
                     invariant("a link's encoding names a template of an imported module whose object records nothing of it");
                 if (interface.template.get() != @backingInt(template)) invariant("a link's encoding names a template of an imported module whose record locates another template");
@@ -5309,7 +5309,7 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
             // An importer fills the worker's tables from its needs.
             if (worker.needs) |needs| {
                 const result_allocator = program.result.store.allocator;
-                const bytes = try StoredFn.encodeNeeds(result_allocator, program, needs, .published);
+                const bytes = try StoredFn.encodeNeeds(result_allocator, program, needs, .exported);
                 errdefer result_allocator.free(bytes);
                 try program.result.boxy_table_needs.put(result_allocator, program.result.store.getProcSpecImmediate(worker.proc).identity, bytes);
             }

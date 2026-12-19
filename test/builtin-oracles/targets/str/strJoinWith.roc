@@ -71,7 +71,7 @@ model = |items, separator| {
 head_element : List(U8)
 head_element = "a hidden head element on the heap".to_utf8()
 
-Built : { list : List(Str), list_holder : List(Str), helds : List(StrKit.Held), freed : U64 }
+Built : { list : List(Str), list_holder : List(Str), holders : List(StrKit.Held), freed : U64 }
 
 ## Elements in their shapes, inside a list in its shape. `freed` counts the
 ## allocations that consuming the list must release. The hidden head is
@@ -84,14 +84,14 @@ build = |items, shapes, kind, salt| {
 	if kind == ListSlice or kind == SharedListSlice {
 		$strs = $strs.append(StrKit.fresh(head_element.concat(salt)))
 	}
-	var $helds = []
+	var $holders = []
 	var $freed = 0
 	var $i = 0
 	for item in items {
 		element = element_kind(shapes, $i)
 		{ value, held } = StrKit.shape(item, element)
 		$strs = $strs.append(value)
-		$helds = $helds.append(held)
+		$holders = $holders.append(held)
 		if owned_allocation(element, item.len()) {
 			$freed = $freed + 1
 		}
@@ -99,10 +99,10 @@ build = |items, shapes, kind, salt| {
 	}
 	strs = $strs
 	match kind {
-		Unique | Spare => { list: strs, list_holder: [], helds: $helds, freed: $freed + 1 }
-		SharedList => { list: strs, list_holder: strs, helds: $helds, freed: 0 }
-		ListSlice => { list: strs.drop_first(1), list_holder: [], helds: $helds, freed: if (items.is_empty()) 1 else $freed + 2 }
-		SharedListSlice => { list: strs.drop_first(1), list_holder: strs, helds: $helds, freed: 0 }
+		Unique | Spare => { list: strs, list_holder: [], holders: $holders, freed: $freed + 1 }
+		SharedList => { list: strs, list_holder: strs, holders: $holders, freed: 0 }
+		ListSlice => { list: strs.drop_first(1), list_holder: [], holders: $holders, freed: if (items.is_empty()) 1 else $freed + 2 }
+		SharedListSlice => { list: strs.drop_first(1), list_holder: strs, holders: $holders, freed: 0 }
 	}
 }
 
@@ -140,19 +140,19 @@ test! = |input| {
 	n = expected.len()
 	StrKit.boundary!(n)
 	Star.mark!(list_name(kind))
-	{ list, list_holder, helds, freed } = build(items, input.shapes, kind, input.separator)
+	{ list, list_holder, holders, freed } = build(items, input.shapes, kind, input.separator)
 	holder_snapshot = list_holder.map(StrKit.bytes_of)
 	separator = StrKit.fresh(input.separator)
 	result_allocs = if (n >= 24) 1 else 0
 	{ value: result, stats } = Star.measure!("join_with", || join(list, separator))
 	actual = StrKit.bytes_of(result)
-	intact = helds.all(StrKit.holder_intact) and list_holder.map(StrKit.bytes_of) == holder_snapshot
+	intact = holders.all(StrKit.holder_intact) and list_holder.map(StrKit.bytes_of) == holder_snapshot
 	outcome = judge(expected, actual, intact, stats, result_allocs, freed)
 	if outcome != Correct {
 		crash "join_with(${Str.inspect(items)}, ${Str.inspect(input.separator)}) on ${list_name(kind)}: ${Str.inspect(outcome)}, got ${Str.inspect(actual)}, released ${freed.to_str()}, stats ${Str.inspect(stats)}"
 	}
 	grown = result.concat("!")
-	if StrKit.bytes_of(grown) != expected.append('!') or !helds.all(StrKit.holder_intact) {
+	if StrKit.bytes_of(grown) != expected.append('!') or !holders.all(StrKit.holder_intact) {
 		crash "growing the joined string changed it or an element"
 	}
 	# The separator is borrowed: it is still alive, and still the same.
@@ -171,7 +171,7 @@ test! = |input| {
 	if freed >= 2 and kind != Unique {
 		Star.mark!("releases owned elements")
 	}
-	if items.len() >= 2 and helds.any(|held| !held.holder_bytes.is_empty()) {
+	if items.len() >= 2 and holders.any(|held| !held.holder_bytes.is_empty()) {
 		Star.mark!("shared elements")
 	}
 	if count >= 2 and !input.separator.is_empty() {

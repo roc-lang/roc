@@ -1085,7 +1085,7 @@ pub fn encodeMetadata(retained: *Retained, result: *LirProgram.Result, compiled:
     program.result = result.*;
     defer result.* = program.result;
     const allocator = program.allocator;
-    var encoder = Encoder{ .allocator = allocator, .program = program, .link_names = true, .link_templates = .published };
+    var encoder = Encoder{ .allocator = allocator, .program = program, .link_names = true, .link_templates = .exported };
     defer encoder.deinit();
     // Encoding copies these graph roots and edges into its owned result.
     var scratch = std.heap.ArenaAllocator.init(allocator);
@@ -1243,7 +1243,7 @@ const Encoder = struct {
     /// they do until its lowering finishes: a template's identity is then
     /// read from its procedure rather than hashed again.
     proc_identities: bool = false,
-    /// For a link's encoding that a unit publishes (a needs list in an
+    /// For a link's encoding that a unit exports (a needs list in an
     /// export record, its function metadata) or encodes to find the
     /// templates its object records (`recordExportedLinkTemplates`): every
     /// template it names is noted as it is written
@@ -2377,7 +2377,7 @@ pub fn recordExportedLinkTemplates(program: *Program) Allocator.Error!void {
 
 /// What an encoded needs list is for: an export record another unit reads,
 /// or a comparison of two lists within one lowering.
-pub const NeedsUse = enum { published, compared };
+pub const NeedsUse = enum { exported, compared };
 
 /// A worker's needs list (`tables.Needs`) as bytes another unit reads, in
 /// the encoding of a stored function's recipe: its types and workers named
@@ -2385,7 +2385,7 @@ pub const NeedsUse = enum { published, compared };
 /// snapshot that can change while the native object stays reusable. Caller frees.
 pub fn encodeNeeds(allocator: Allocator, program: *Program, needs: Tables.Needs, use: NeedsUse) Allocator.Error![]const u8 {
     var encoder = Encoder{ .allocator = allocator, .program = program, .link_names = true, .proc_identities = true, .link_templates = switch (use) {
-        .published => .published,
+        .exported => .exported,
         .compared => null,
     } };
     defer encoder.deinit();

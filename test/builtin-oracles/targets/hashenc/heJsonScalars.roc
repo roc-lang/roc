@@ -382,7 +382,7 @@ test! = |input| {
 	}
 	check!("Bool value", judge_text(b_text, enc_bool.value))
 	check!("Bool key", judge_text(key_doc(b_text), Json.to_str(Dict.from_list([(b, 0.U8)]))))
-	for (spelling, accepted) in [("true", Ok(True)), ("false", Ok(False)), ("True", Err({})), ("1", Err({})), (" true", Err({})), ("tru\\u0065", Ok(True)), ("", Err({}))] {
+	for (spelling, accepted) in [("true", Ok(True)), ("false", Ok(False)), ("True", Err({})), ("1", Err({})), (" true", Err({})), ("tr\\u0075e", Ok(True)), ("", Err({}))] {
 		parsed : Try(Dict(Bool, U8), _)
 		parsed = Json.parse("{\"${spelling}\":0}")
 		match (accepted, parsed.map_ok(|m| m.keys().first() ?? crash "bool key")) {

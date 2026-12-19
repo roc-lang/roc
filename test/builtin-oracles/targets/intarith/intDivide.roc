@@ -22,7 +22,7 @@ Input : { a : IntModel.Pick, b : IntModel.Pick }
 ## A checked quotient, reduced to one shape for both signednesses.
 Checked(t) : [Value(t), DivByZero, Overflow]
 
-Quots(t) : {
+Quotients(t) : {
 	div_by : Try(t, [NotCalled]),
 	div_try : Checked(t),
 	div_trunc_by : Try(t, [NotCalled]),
@@ -34,7 +34,7 @@ Quots(t) : {
 	is_multiple_of : Bool,
 }
 
-judge : IntModel.Width(t, u, m), m, m, Quots(t) -> List(Str)
+judge : IntModel.Width(t, u, m), m, m, Quotients(t) -> List(Str)
 	where [t.is_eq : t, t -> Bool]
 judge = |w, am, bm, got| {
 	model = w.model

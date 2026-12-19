@@ -71,19 +71,19 @@ check_interpolation! : List(List(U8)), List(List(U8)), List(U8) => List(U8)
 check_interpolation! = |segment_bytes, value_bytes, shapes| {
 	expected = model(segment_bytes, value_bytes)
 	var $segments = []
-	var $helds = []
+	var $holders = []
 	var $i = 0
 	for bytes in segment_bytes {
 		{ value, held } = StrKit.shape(bytes, shape_at(shapes, $i))
 		$segments = $segments.append(value)
-		$helds = $helds.append(held)
+		$holders = $holders.append(held)
 		$i = $i + 1
 	}
 	var $values = []
 	for bytes in value_bytes {
 		{ value, held } = StrKit.shape(bytes, shape_at(shapes, $i))
 		$values = $values.append(value)
-		$helds = $helds.append(held)
+		$holders = $holders.append(held)
 		$i = $i + 1
 	}
 	segments = $segments
@@ -96,7 +96,7 @@ check_interpolation! = |segment_bytes, value_bytes, shapes| {
 	iter = values.iter()
 	{ value: result, stats } = Star.measure!("assemble", || assemble(iter))
 	actual = StrKit.bytes_of(result)
-	if verdict(expected, actual) != Same or !$helds.all(StrKit.holder_intact) {
+	if verdict(expected, actual) != Same or !$holders.all(StrKit.holder_intact) {
 		crash "interpolating ${Str.inspect(value_bytes)} into ${Str.inspect(segment_bytes)} gave ${Str.inspect(actual)}"
 	}
 	StrKit.check_budget("from_interpolation", { calls: 1, bytes: 24 * segment_bytes.len() + 64, live: 1 }, made.stats)
