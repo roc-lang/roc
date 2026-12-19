@@ -78,6 +78,7 @@ const Value = lir_value.Value;
 const LayoutHelper = lir_value.LayoutHelper;
 const RocDec = builtins.dec.RocDec;
 const dev_wrappers = builtins.dev_wrappers;
+const i128h = builtins.compiler_rt_128;
 
 // Builtin types for direct dispatch
 const RocStr = builtins.str.RocStr;
@@ -1944,11 +1945,11 @@ pub const Interpreter = struct {
         } else {
             if (stmt_id) |id| {
                 self.invariantFailed(
-                    "LIR/interpreter invariant violated: proc {d} stmt {d}={any} assigned local {d} layout {d} invalid value shape at path {any}: {s}",
+                    "LIR/interpreter invariant violated: proc {d} stmt {d} ({s}) assigned local {d} layout {d} invalid value shape at path {any}: {s}",
                     .{
                         @backingInt(proc_id),
                         @backingInt(id),
-                        self.store.getCFStmt(id),
+                        @tagName(self.store.getCFStmt(id)),
                         @backingInt(local_id),
                         @backingInt(layout_idx),
                         path,
@@ -7567,10 +7568,54 @@ pub const Interpreter = struct {
         const ret_size = self.helper.sizeOf(ret_layout);
         const sv = arg.read(Src);
         if (ret_size == 4)
-            val.write(f32, @floatFromInt(sv))
+            val.write(f32, intToF32(Src, sv))
         else
-            val.write(f64, @floatFromInt(sv));
+            val.write(f64, intToF64(Src, sv));
         return val;
+    }
+
+    // 128-bit conversions and division go through the builtins' 64-bit
+    // implementations: the shim that runs this interpreter is linked beside
+    // platform code and carries no compiler-rt (see `build.zig`'s
+    // `addInterpreterShimLib`).
+    fn intToF32(comptime Src: type, sv: Src) f32 {
+        return switch (Src) {
+            i128 => i128h.i128_to_f32(sv),
+            u128 => i128h.u128_to_f32(sv),
+            else => @floatFromInt(sv),
+        };
+    }
+
+    fn intToF64(comptime Src: type, sv: Src) f64 {
+        return switch (Src) {
+            i128 => i128h.i128_to_f64(sv),
+            u128 => i128h.u128_to_f64(sv),
+            else => @floatFromInt(sv),
+        };
+    }
+
+    fn intDivTrunc(comptime T: type, av: T, bv: T) T {
+        return switch (T) {
+            i128 => i128h.divTrunc_i128(av, bv),
+            u128 => i128h.divTrunc_u128(av, bv),
+            else => @divTrunc(av, bv),
+        };
+    }
+
+    fn intRem(comptime T: type, av: T, bv: T) T {
+        return switch (T) {
+            i128 => i128h.rem_i128(av, bv),
+            u128 => i128h.rem_u128(av, bv),
+            else => @rem(av, bv),
+        };
+    }
+
+    fn intMod(comptime T: type, av: T, bv: T) T {
+        return switch (T) {
+            i128 => i128h.mod_i128(av, bv),
+            u128 => i128h.rem_u128(av, bv),
+            else => @mod(av, bv),
+        };
     }
 
     fn intToDec(self: *LirInterpreter, comptime Src: type, arg: Value, ret_layout: layout_mod.Idx) Error!Value {
@@ -7756,9 +7801,8 @@ pub const Interpreter = struct {
 
     fn numToStr(self: *LirInterpreter, comptime T: type, arg: Value, _: layout_mod.Idx) Error!Value {
         comptime std.debug.assert(@typeInfo(T) == .int and @bitSizeOf(T) <= 128);
-        var buffer: [40]u8 = undefined;
-        const formatted = std.fmt.bufPrint(&buffer, "{d}", .{arg.read(T)}) catch unreachable; // an integer of at most 128 bits has at most 39 digits and a sign
-        return try self.makeRocStr(formatted);
+        var buffer: [i128h.int_string_capacity(T)]u8 = undefined;
+        return try self.makeRocStr(i128h.int_to_str(T, &buffer, arg.read(T)));
     }
 
     // ── List operation helpers ──
@@ -7821,9 +7865,9 @@ pub const Interpreter = struct {
             .div, .div_trunc => if (bv != 0) (if (signedMinDivOverflow(T, av, bv)) blk: {
                 if (checked_op) |op_tag| return self.checkedOverflow(op_tag);
                 break :blk av;
-            } else @divTrunc(av, bv)) else 0,
-            .rem => if (bv != 0) (if (signedMinDivOverflow(T, av, bv)) 0 else @rem(av, bv)) else 0,
-            .mod => if (bv != 0) (if (signedMinDivOverflow(T, av, bv)) 0 else @mod(av, bv)) else 0,
+            } else intDivTrunc(T, av, bv)) else 0,
+            .rem => if (bv != 0) (if (signedMinDivOverflow(T, av, bv)) 0 else intRem(T, av, bv)) else 0,
+            .mod => if (bv != 0) (if (signedMinDivOverflow(T, av, bv)) 0 else intMod(T, av, bv)) else 0,
         };
     }
 

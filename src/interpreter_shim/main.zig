@@ -16,6 +16,7 @@ const GuardedList = lir.LirStore.GuardedList;
 const TargetUsize = @import("base").target.TargetUsize;
 const shim_host_abi = @import("shim_host_abi");
 const shim_io = @import("shim_io");
+const stack_probe = @import("shim_stack_probe");
 
 /// Route std.debug.print / std.debug.panic through the minimal shim_io vtable so
 /// the shim archive does not pull in `std.Io.Threaded`.
@@ -313,6 +314,14 @@ comptime {
     @export(&shimEntrypointFromImage, .{ .name = shim_symbols.roc_entrypoint_from_image });
 }
 
+/// Keep the shim's own stack probe, which code generation calls after source
+/// reachability is settled, bound inside the shim (see
+/// `addShimPrivateRuntime` in build.zig). The interpreter ships only for
+/// 64-bit targets, which need no other private libcall.
+inline fn retainPrivateRuntime() void {
+    stack_probe.retain();
+}
+
 fn shimGetOps() callconv(.c) *anyopaque {
     return shim_host_abi.getOpsOpaque();
 }
@@ -323,6 +332,7 @@ fn shimEntrypoint(
     ret_ptr: ?*anyopaque,
     arg_ptr: ?*anyopaque,
 ) callconv(.c) void {
+    retainPrivateRuntime();
     evaluateEntrypoint(entry_idx, ops, ret_ptr, arg_ptr);
 }
 
@@ -334,6 +344,7 @@ fn shimEntrypointFromImage(
     image_base: ?*anyopaque,
     image_len: usize,
 ) callconv(.c) void {
+    retainPrivateRuntime();
     const base = image_base orelse {
         ops.crash("LIR shim received no embedded LIR image");
     };

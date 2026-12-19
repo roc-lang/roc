@@ -2351,7 +2351,7 @@ pub fn build(b: *std.Build) void {
     const run_test_dylib_step = b.step("run-test-dylib", "Build a Roc shared library and run it through the loader test");
     const build_test_archive_step = b.step("build-test-archive", "Build the Roc static archive consumer and the archive checks");
     const run_test_archive_step = b.step("run-test-archive", "Build a Roc static archive, link a consumer against it, and run it");
-    const run_check_machine_code_shim_archive_step = b.step("run-check-machine-code-shim-archive", "Check that the machine-code shim keeps compiler-private support local");
+    const run_check_machine_code_shim_archive_step = b.step("run-check-machine-code-shim-archive", "Check that the machine-code and interpreter shims keep compiler-private support local");
     const build_coverage_tools_step = b.step("build-coverage-tools", "Build parser coverage tools");
     const run_coverage_parser_step = b.step("run-coverage-parser", "Run parser tests with kcov code coverage");
     const run_minici_step = b.step("minici", "Run a subset of CI build and test steps");
@@ -6352,6 +6352,98 @@ fn addEvalWasmRuntimeModules(
     return .{ .builtins = builtins_module };
 }
 
+/// Whether a shim for `target` carries the private libcall runtime
+/// (src/machine_code_shim/compiler_rt.zig) for the 64-bit arithmetic its
+/// 32-bit code generation calls.
+fn shimNeedsPrivateCompilerRt(target: ResolvedTarget) bool {
+    return target.result.os.tag == .linux and
+        (target.result.cpu.arch == .x86 or target.result.cpu.arch.isArm());
+}
+
+/// Give a shim archive its compiler-private support: the stack probe and, on
+/// the targets `shimNeedsPrivateCompilerRt` names, the libcall runtime, both
+/// bound locally inside the shim. A shim never bundles the complete
+/// compiler-rt object: its broad set of weak definitions can participate in
+/// platform symbol resolution, and COFF rejects duplicate definitions of
+/// memcpy and the integer/float libcalls outright.
+fn addShimPrivateRuntime(b: *std.Build, shim_lib: *Step.Compile, target: ResolvedTarget) void {
+    shim_lib.root_module.addImport("shim_stack_probe", b.createModule(.{
+        .root_source_file = b.path("src/shim_stack_probe.zig"),
+    }));
+    if (shimNeedsPrivateCompilerRt(target)) {
+        // Reuse the toolchain's arithmetic and AAPCS implementations without
+        // importing its public compiler-rt root (which exports every helper).
+        const private_rt = b.addWriteFiles();
+        const root = private_rt.addCopyFile(b.path("src/machine_code_shim/compiler_rt.zig"), "compiler_rt.zig");
+        for ([_][]const u8{
+            "int.zig",             "udivmod.zig",             "arm.zig",
+            "udivmodsi4_test.zig", "udivmoddi4_test.zig",     "udivmodti4_test.zig",
+            "divti3_test.zig",     "modti3_test.zig",         "float_from_int.zig",
+            "int_from_float.zig",  "float_from_int_test.zig", "int_from_float_test.zig",
+            "comparef.zig",        "comparesf2_test.zig",     "comparedf2_test.zig",
+            "extendf.zig",         "extendf_test.zig",        "truncf.zig",
+            "truncf_test.zig",
+        }) |file| {
+            _ = private_rt.addCopyFile(std.Build.LazyPath.zig_lib.path(b, b.pathJoin(&.{ "compiler_rt", file })), b.pathJoin(&.{ "compiler_rt", file }));
+        }
+        shim_lib.root_module.addImport("private_compiler_rt", b.createModule(.{
+            .root_source_file = root,
+            .target = target,
+            .optimize = .fast,
+        }));
+    }
+    shim_lib.bundle_compiler_rt = false;
+}
+
+/// The LIR interpreter shim archive `roc` embeds for `target`.
+fn addInterpreterShimLib(
+    b: *std.Build,
+    roc_modules: modules.RocModules,
+    target: ResolvedTarget,
+    optimize: OptimizeMode,
+    shim_host_abi_module: *std.Build.Module,
+    compiled_builtins_module: *std.Build.Module,
+    write_compiled_builtins: *Step.WriteFile,
+) *Step.Compile {
+    // Fully static and without libc, like the machine-code shim: it reaches
+    // the platform only through the symbols `archive_check.zig` permits.
+    const interpreter_shim_lib = b.addLibrary(.{
+        .name = "roc_interpreter_shim",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/interpreter_shim/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = program_object_strip,
+            .omit_frame_pointer = program_object_omit_frame_pointer,
+            .unwind_tables = programObjectUnwindTables(target),
+            .pic = true, // Enable Position Independent Code for PIE compatibility
+        }),
+        .linkage = .static,
+    });
+    configureProgramObject(interpreter_shim_lib, target);
+    // Keep compiler-only modules out of this runtime archive. In particular,
+    // bundle links libc through zstd even when its source is never imported.
+    interpreter_shim_lib.root_module.addImport("base", roc_modules.base);
+    interpreter_shim_lib.root_module.addImport("builtins", roc_modules.builtins);
+    interpreter_shim_lib.root_module.addImport("eval", roc_modules.eval);
+    interpreter_shim_lib.root_module.addImport("ipc", roc_modules.ipc);
+    interpreter_shim_lib.root_module.addImport("layout", roc_modules.layout);
+    interpreter_shim_lib.root_module.addImport("lir", roc_modules.lir);
+    if (target.result.os.tag == .linux) interpreter_shim_lib.root_module.link_libc = false;
+    interpreter_shim_lib.root_module.addImport("vendor_parse_float", roc_modules.vendor_parse_float);
+    interpreter_shim_lib.root_module.addImport("vendor_ryu", roc_modules.vendor_ryu);
+    interpreter_shim_lib.root_module.addImport("shim_io", b.createModule(.{
+        .root_source_file = b.path("src/shim_io.zig"),
+    }));
+    interpreter_shim_lib.root_module.addImport("shim_host_abi", shim_host_abi_module);
+    // Add compiled builtins module for loading builtin types
+    interpreter_shim_lib.root_module.addImport("compiled_builtins", compiled_builtins_module);
+    interpreter_shim_lib.step.dependOn(&write_compiled_builtins.step);
+    addShimPrivateRuntime(b, interpreter_shim_lib, target);
+
+    return interpreter_shim_lib;
+}
+
 /// The run shim uses builtin function addresses directly. It must not link the
 /// exported builtins payload used by compiled object output: those exports would
 /// expose compiler internals to the platform linker.
@@ -6408,35 +6500,7 @@ fn addMachineCodeShimLib(
     machine_code_shim_lib.root_module.addImport("shim_host_abi", shim_host_abi_module);
     machine_code_shim_lib.root_module.addImport("compiled_builtins", compiled_builtins_module);
     machine_code_shim_lib.step.dependOn(&write_compiled_builtins.step);
-    if (target.result.os.tag == .linux and
-        (target.result.cpu.arch == .x86 or target.result.cpu.arch.isArm()))
-    {
-        // Reuse the toolchain's arithmetic and AAPCS implementations without
-        // importing its public compiler-rt root (which exports every helper).
-        const private_rt = b.addWriteFiles();
-        const root = private_rt.addCopyFile(b.path("src/machine_code_shim/compiler_rt.zig"), "compiler_rt.zig");
-        for ([_][]const u8{
-            "int.zig",             "udivmod.zig",             "arm.zig",
-            "udivmodsi4_test.zig", "udivmoddi4_test.zig",     "udivmodti4_test.zig",
-            "divti3_test.zig",     "modti3_test.zig",         "float_from_int.zig",
-            "int_from_float.zig",  "float_from_int_test.zig", "int_from_float_test.zig",
-            "comparef.zig",        "comparesf2_test.zig",     "comparedf2_test.zig",
-            "extendf.zig",         "extendf_test.zig",        "truncf.zig",
-            "truncf_test.zig",
-        }) |file| {
-            _ = private_rt.addCopyFile(std.Build.LazyPath.zig_lib.path(b, b.pathJoin(&.{ "compiler_rt", file })), b.pathJoin(&.{ "compiler_rt", file }));
-        }
-        machine_code_shim_lib.root_module.addImport("private_compiler_rt", b.createModule(.{
-            .root_source_file = root,
-            .target = target,
-            .optimize = .fast,
-        }));
-    }
-    // The shim defines its compiler-private stack probe internally. Do not
-    // bundle the complete compiler-rt object: its broad set of weak definitions
-    // can participate in platform symbol resolution, and COFF rejects duplicate
-    // definitions of memcpy and the integer/float libcalls outright.
-    machine_code_shim_lib.bundle_compiler_rt = false;
+    addShimPrivateRuntime(b, machine_code_shim_lib, target);
     // Linux IO uses direct syscalls. Do not pull Zig's libc-dependent IO
     // implementation into the archive. Codegen's C memory/math libcalls are
     // declared separately by the archive's target ABI contract.
@@ -7014,44 +7078,22 @@ fn addMainExe(
     shim_host_abi_module.addImport("builtins", roc_modules.builtins);
     shim_host_abi_module.addImport("roc_args", roc_modules.roc_args);
 
-    // Create LIR interpreter shim static library at build time - fully static without libc
-    //
-    // NOTE we do NOT link libC here to avoid dynamic dependency on libC
-    const interpreter_shim_lib = b.addLibrary(.{
-        .name = "roc_interpreter_shim",
+    // Build-time only: validate the exact shim archives that will be installed
+    // and embedded. This executable is never linked into Roc or a user's program.
+    const archive_checker = b.addExecutable(.{
+        .name = "shim_archive_check",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/interpreter_shim/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = program_object_strip,
-            .omit_frame_pointer = program_object_omit_frame_pointer,
-            .unwind_tables = programObjectUnwindTables(target),
-            .pic = true, // Enable Position Independent Code for PIE compatibility
+            .root_source_file = b.path("src/machine_code_shim/archive_check.zig"),
+            .target = hostToolTarget(b, .debug),
+            .optimize = .debug,
         }),
-        .linkage = .static,
     });
-    configureProgramObject(interpreter_shim_lib, target);
-    // Keep compiler-only modules out of this runtime archive. In particular,
-    // bundle links libc through zstd even when its source is never imported.
-    interpreter_shim_lib.root_module.addImport("base", roc_modules.base);
-    interpreter_shim_lib.root_module.addImport("builtins", roc_modules.builtins);
-    interpreter_shim_lib.root_module.addImport("eval", roc_modules.eval);
-    interpreter_shim_lib.root_module.addImport("ipc", roc_modules.ipc);
-    interpreter_shim_lib.root_module.addImport("layout", roc_modules.layout);
-    interpreter_shim_lib.root_module.addImport("lir", roc_modules.lir);
-    if (target.result.os.tag == .linux) interpreter_shim_lib.root_module.link_libc = false;
-    interpreter_shim_lib.root_module.addImport("vendor_parse_float", roc_modules.vendor_parse_float);
-    interpreter_shim_lib.root_module.addImport("vendor_ryu", roc_modules.vendor_ryu);
-    interpreter_shim_lib.root_module.addImport("shim_io", b.createModule(.{
-        .root_source_file = b.path("src/shim_io.zig"),
-    }));
-    interpreter_shim_lib.root_module.addImport("shim_host_abi", shim_host_abi_module);
-    // Add compiled builtins module for loading builtin types
-    interpreter_shim_lib.root_module.addImport("compiled_builtins", compiled_builtins_module);
-    interpreter_shim_lib.step.dependOn(&write_compiled_builtins.step);
-    // Include the pre-built builtins object
-    interpreter_shim_lib.root_module.addObjectFile(builtins_obj.getEmittedBin());
-    interpreter_shim_lib.bundle_compiler_rt = true;
+    archive_checker.root_module.addAnonymousImport("shim_symbols", .{
+        .root_source_file = b.path("src/builtins/shim_symbols.zig"),
+    });
+    configureBackend(archive_checker, b.graph.host);
+
+    const interpreter_shim_lib = addInterpreterShimLib(b, roc_modules, target, optimize, shim_host_abi_module, compiled_builtins_module, write_compiled_builtins);
     // The link inputs `roc` embeds are digested once here (see
     // src/build/embedded_digests.zig), so `roc run` never rehashes them.
     //
@@ -7083,8 +7125,13 @@ fn addMainExe(
     });
     const embedded_digests_source = embedded_digests.addOutputFileArg("embedded_digests.zig");
     const interpreter_shim_filename = if (target.result.os.tag == .windows) "roc_interpreter_shim.lib" else "libroc_interpreter_shim.a";
+    const check_interpreter_archive = b.addRunArtifact(archive_checker);
+    check_interpreter_archive.addArg("interpreter");
+    check_interpreter_archive.addArg(@tagName(target.result.os.tag));
+    check_interpreter_archive.addFileArg(interpreter_shim_lib.getEmittedBin());
+    const checked_interpreter_shim = check_interpreter_archive.addOutputFileArg(interpreter_shim_filename);
     // `roc` embeds the archive, so strip its member names first.
-    const bare_interpreter_shim = bareArchiveMemberNames(b, target.result.os.tag, interpreter_shim_lib.getEmittedBin(), interpreter_shim_filename);
+    const bare_interpreter_shim = bareArchiveMemberNames(b, target.result.os.tag, checked_interpreter_shim, interpreter_shim_filename);
     embedded_digests.addArg("interpreter_shim");
     embedded_digests.addFileArg(bare_interpreter_shim);
     // Install shim library to the output directory for the primary `roc` build.
@@ -7123,6 +7170,9 @@ fn addMainExe(
         machine_code_shim_test.root_module.addImport("vendor_ryu", roc_modules.vendor_ryu);
         machine_code_shim_test.root_module.addImport("shim_io", b.createModule(.{
             .root_source_file = b.path("src/shim_io.zig"),
+        }));
+        machine_code_shim_test.root_module.addImport("shim_stack_probe", b.createModule(.{
+            .root_source_file = b.path("src/shim_stack_probe.zig"),
         }));
         machine_code_shim_test.root_module.addImport("shim_host_abi", shim_host_abi_module);
         machine_code_shim_test.root_module.addImport("compiled_builtins", compiled_builtins_module);
@@ -7167,21 +7217,8 @@ fn addMainExe(
         }
     }
 
-    // Build-time only: validate the exact archive that will be installed and
-    // embedded. This executable is never linked into Roc or a user's program.
-    const archive_checker = b.addExecutable(.{
-        .name = "machine_code_shim_archive_check",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/machine_code_shim/archive_check.zig"),
-            .target = hostToolTarget(b, .debug),
-            .optimize = .debug,
-        }),
-    });
-    archive_checker.root_module.addAnonymousImport("shim_symbols", .{
-        .root_source_file = b.path("src/builtins/shim_symbols.zig"),
-    });
-    configureBackend(archive_checker, b.graph.host);
     const check_archive = b.addRunArtifact(archive_checker);
+    check_archive.addArg("machine_code");
     check_archive.addArg(@tagName(target.result.os.tag));
     check_archive.addFileArg(machine_code_shim_lib.getEmittedBin());
     const machine_code_shim_filename = if (target.result.os.tag == .windows) "roc_machine_code_shim.lib" else "libroc_machine_code_shim.a";
@@ -7190,6 +7227,7 @@ fn addMainExe(
     if (add_machine_code_shim_test) {
         const selected_check = b.step("check-selected-machine-code-shim", "Check the selected target's shim symbol contract");
         selected_check.dependOn(&check_archive.step);
+        selected_check.dependOn(&check_interpreter_archive.step);
         if (target.result.os.tag == .linux and
             (target.result.cpu.arch == .x86 or target.result.cpu.arch.isArm()))
         {
@@ -7206,6 +7244,7 @@ fn addMainExe(
     if (add_machine_code_shim_test) {
         const checks = b.step("check-machine-code-shim-targets", "Check all shipped shim symbol contracts");
         checks.dependOn(&check_archive.step);
+        checks.dependOn(&check_interpreter_archive.step);
         const queries = [_]std.Target.Query{
             .{ .cpu_arch = .x86, .os_tag = .linux, .abi = .musl },
             .{ .cpu_arch = .arm, .os_tag = .linux, .abi = .musleabihf },
@@ -7225,8 +7264,21 @@ fn addMainExe(
             if (target.result.cpu.arch == cross_target.result.cpu.arch and
                 target.result.os.tag == cross_target.result.os.tag and
                 target.result.abi == cross_target.result.abi) continue;
+            // The interpreter shim ships for the 64-bit targets `roc` itself
+            // runs on. It computes type digests, so its target carries the CPU
+            // floor every Roc compiler target has.
+            if (cross_target.result.cpu.arch == .x86_64 or cross_target.result.cpu.arch == .aarch64) {
+                const cross_interpreter_shim = addInterpreterShimLib(b, roc_modules, withSha256Floor(b, cross_target, optimize), optimize, shim_host_abi_module, compiled_builtins_module, write_compiled_builtins);
+                const check_cross_interpreter = b.addRunArtifact(archive_checker);
+                check_cross_interpreter.addArg("interpreter");
+                check_cross_interpreter.addArg(@tagName(cross_target.result.os.tag));
+                check_cross_interpreter.addFileArg(cross_interpreter_shim.getEmittedBin());
+                _ = check_cross_interpreter.addOutputFileArg(if (cross_target.result.os.tag == .windows) "roc_interpreter_shim.lib" else "libroc_interpreter_shim.a");
+                checks.dependOn(&check_cross_interpreter.step);
+            }
             const cross_shim = addMachineCodeShimLib(b, roc_modules, cross_target, optimize, shim_host_abi_module, compiled_builtins_module, write_compiled_builtins);
             const check_cross = b.addRunArtifact(archive_checker);
+            check_cross.addArg("machine_code");
             check_cross.addArg(@tagName(cross_target.result.os.tag));
             check_cross.addFileArg(cross_shim.getEmittedBin());
             const checked_cross = check_cross.addOutputFileArg(if (cross_target.result.os.tag == .windows) "roc_machine_code_shim.lib" else "libroc_machine_code_shim.a");
@@ -7250,6 +7302,7 @@ fn addMainExe(
             fixture.root_module.addCSourceFile(.{ .file = b.path("src/machine_code_shim/test/private_symbols.c") });
             fixture.bundle_compiler_rt = false;
             const prepare_fixture = b.addRunArtifact(archive_checker);
+            prepare_fixture.addArg("machine_code");
             prepare_fixture.addArg("windows");
             prepare_fixture.addFileArg(fixture.getEmittedBin());
             const prepared_fixture = prepare_fixture.addOutputFileArg("shim.lib");
