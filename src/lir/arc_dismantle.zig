@@ -822,10 +822,14 @@ const Analysis = struct {
     }
 
     /// The container a source local stands for: itself, or its alias root.
+    /// An owned canonicalized read keeps its own unit, so only borrowed
+    /// canonicalized reads resolve through their representative.
     fn resolveRoot(self: *Analysis, local: LIR.LocalId) LIR.LocalId {
         const index = @backingInt(local);
-        if (self.projected_container[index].get()) |container| {
-            if (container != index) return @fromBackingInt(container);
+        if (self.solution.isBorrowed(local)) {
+            if (self.projected_container[index].get()) |container| {
+                if (container != index) return @fromBackingInt(container);
+            }
         }
         if (self.state[index] == .transparent_alias or self.state[index] == .view) {
             return @fromBackingInt(self.alias_root.get(index));
@@ -1026,8 +1030,10 @@ const Analysis = struct {
     /// or an explicit initialization edge of a join cell.
     fn noteDef(self: *Analysis, local: LIR.LocalId, stmt: LIR.CFStmtId) Error!void {
         const index = @backingInt(local);
-        if (self.projected_container[index].get()) |container| {
-            if (container != index) return;
+        if (self.solution.isBorrowed(local)) {
+            if (self.projected_container[index].get()) |container| {
+                if (container != index) return;
+            }
         }
         if (self.state[index] == .transparent_alias or self.state[index] == .view) {
             // A second definition of an alias re-points it; the root can no
@@ -2765,7 +2771,28 @@ fn classifyStatement(
                     try analysis.noteDef(stmt.target, current);
                 },
                 .tag_payload, .tag_payload_struct => {
-                    if (!try analysis.noteOwnedPayloadRead(current, stmt.target, stmt.op) and
+                    const target_index = @backingInt(stmt.target);
+                    const representative_index = analysis.projected_container[target_index].get() orelse target_index;
+                    if (representative_index != target_index) {
+                        const representative: LIR.LocalId = @fromBackingInt(@intCast(representative_index));
+                        try analysis.noteMention(current, stmt.op.source);
+                        if (!analysis.solution.isBorrowed(stmt.target)) {
+                            if (try analysis.entryOf(representative)) |candidate| {
+                                try candidate.whole_uses.append(analysis.gpa, current);
+                            }
+                            if (analysis.unionViewOf(stmt.op.source)) |view| {
+                                if (projectionOwnsAllRc(store, analysis.layouts, stmt.op.source, stmt.target, encodeProjection(stmt.op).?)) {
+                                    const root = analysis.resolveRoot(stmt.op.source);
+                                    if (try analysis.entryOf(root)) |root_candidate| {
+                                        try root_candidate.equivalenced_reads.append(analysis.gpa, .{
+                                            .read = .{ .stmt = current, .target = stmt.target, .slots = .{ .first = analysis.view_base[view], .count = 1 } },
+                                            .representative = representative,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    } else if (!try analysis.noteOwnedPayloadRead(current, stmt.target, stmt.op) and
                         !(stmt.op.kind == .tag_payload_struct and try analysis.notePayloadView(current, stmt.target, stmt.op)))
                     {
                         try analysis.useWhole(current, stmt.op.source);
@@ -3710,21 +3737,35 @@ const PathTakes = struct {
 /// Whether a projection representative holds a committed take. Any
 /// representative on the access path of a committed projected container
 /// does. A struct representative also does when it commits a dismantle plan
-/// of its own. A tag-union representative holds a take only through an
-/// access path: a container keyed by a tag union belongs to the union root
-/// its payload view dismantles, which is solved through that view and never
-/// in projection-representative order.
+/// of its own—either keyed directly by that struct or as the committed
+/// `payload_view` dismantling a tag-union container. A tag-union
+/// representative holds a take only through an access path: a container keyed
+/// by a tag union belongs to the union root its payload view dismantles,
+/// which is solved through that view and never in projection-representative
+/// order.
 fn representativeHoldsTake(
     store: *const LirStore,
     layouts: *const layout_mod.Store,
+    analysis: *const Analysis,
     result: *const Dismantles,
     path_takes: *const PathTakes,
     representative: LIR.LocalId,
 ) bool {
     if (path_takes.isMarked(@backingInt(representative))) return true;
     if (layouts.getLayout(store.getLocal(representative).layout_idx).tag != .struct_) return false;
-    return result.containers.contains(representative) or
-        result.owned_only_containers.contains(representative);
+    if (result.containers.contains(representative) or
+        result.owned_only_containers.contains(representative))
+    {
+        return true;
+    }
+    if (analysis.view_root.items[@backingInt(representative)].get()) |view_root| {
+        if (result.containers.get(@fromBackingInt(view_root))) |container| {
+            if (container.payload_view) |payload_view| {
+                return payload_view.view == representative;
+            }
+        }
+    }
+    return false;
 }
 
 /// The place link a reference read has once projection aliases are
@@ -3734,6 +3775,7 @@ fn representativeHoldsTake(
 fn materializedPlaceLink(
     store: *const LirStore,
     layouts: *const layout_mod.Store,
+    analysis: *const Analysis,
     solution: *const arc_solve.Solution,
     result: *const Dismantles,
     path_takes: *const PathTakes,
@@ -3746,7 +3788,7 @@ fn materializedPlaceLink(
     const representative = projected_container[target_index].get() orelse return read.link;
     if (representative == target_index or projected_stmt[target_index].get() != read.stmt) return read.link;
     const representative_local: LIR.LocalId = @fromBackingInt(representative);
-    if (!representativeHoldsTake(store, layouts, result, path_takes, representative_local)) return read.link;
+    if (!representativeHoldsTake(store, layouts, analysis, result, path_takes, representative_local)) return read.link;
     return placeLinkOf(store, layouts, solution, read.stmt, .{ .target = assign.target, .op = LIR.RefOp.local(representative_local) });
 }
 
@@ -3880,16 +3922,19 @@ pub fn compute(
             const source_index = @backingInt(edge.source);
             const target_index = @backingInt(edge.target);
             if (root_ambiguous.isSet(target_index)) continue;
-            if (root_ambiguous.isSet(source_index)) {
+            const source_unit = solution.unitLocalOf(edge.source);
+            const source_owned = !solution.isBorrowed(source_unit);
+            if (!source_owned and root_ambiguous.isSet(source_index)) {
                 root_ambiguous.set(target_index);
                 projected_root[target_index] = .none;
                 projection_changed = true;
                 continue;
             }
-            const source_unit = solution.unitLocalOf(edge.source);
-            const source_root: OptionalU32 = if (projected_root[source_index] != .none)
+            const source_root: OptionalU32 = if (source_owned)
+                (if (edge.is_projection) .some(@backingInt(source_unit)) else .none)
+            else if (projected_root[source_index] != .none)
                 projected_root[source_index]
-            else if (edge.is_projection and (!solution.isBorrowed(source_unit) or is_param[@backingInt(source_unit)] or solution.isJoinParam(source_unit)))
+            else if (edge.is_projection and (is_param[@backingInt(source_unit)] or solution.isJoinParam(source_unit)))
                 .some(@backingInt(source_unit))
             else
                 .none;
@@ -4286,12 +4331,18 @@ pub fn compute(
     var below_it = analysis.candidates.keyIterator();
     while (below_it.next()) |key| {
         const container = key.*;
-        if (projected_root[container] == .none) continue;
+        const root = projected_root[container].get() orelse continue;
         above_walk.clearRetainingCapacity();
         var cursor = path_source[container];
         const above: ?u32 = while (cursor.get()) |read| {
-            const node = projected_container[read].get() orelse read;
+            // An owned canonicalized read keeps its own unit, so only
+            // borrowed canonicalized reads resolve through their representative.
+            const node = if (solution.isBorrowed(@fromBackingInt(read)))
+                (projected_container[read].get() orelse read)
+            else
+                read;
             if (analysis.candidates.contains(node)) break node;
+            if (node == root) break null;
             if (candidate_above[node] != .unknown) break candidate_above[node].candidate();
             try above_walk.append(gpa, node);
             cursor = path_source[node];
@@ -4340,6 +4391,15 @@ pub fn compute(
                             .visiting => dismantleInvariant("ARC dismantle projection representatives formed a cycle"),
                             .ordered => {},
                         }
+                    }
+                    if (projected_container[index].get()) |rep_index| {
+                        if (rep_index != index) switch (order_marks[rep_index]) {
+                            .unvisited => if (analysis.candidates.contains(rep_index)) {
+                                try order_stack.append(gpa, rep_index);
+                            },
+                            .visiting => dismantleInvariant("ARC dismantle projection representative formed a cycle"),
+                            .ordered => {},
+                        };
                     }
                 },
                 .visiting => {
@@ -4599,7 +4659,7 @@ pub fn compute(
                     // field read of this container.
                     candidate.reads.shrinkRetainingCapacity(candidate.own_read_count);
                     for (candidate.equivalenced_reads.items) |deferred| {
-                        if (representativeHoldsTake(store, layouts, &result, &path_takes, deferred.representative)) {
+                        if (representativeHoldsTake(store, layouts, &analysis, &result, &path_takes, deferred.representative)) {
                             if (solution.isBorrowed(deferred.read.target)) {
                                 const parent = @backingInt(deferred.representative);
                                 if (solution.borrowSourceOf(deferred.read.target) == deferred.representative) continue;
@@ -4616,6 +4676,14 @@ pub fn compute(
                     }
                 }
                 if (candidate.reads.items.len == 0) continue;
+
+                // An owned canonicalized read whose representative holds a take
+                // is materialized as an owned same-value alias of that
+                // representative, not a projection of its source root.
+                const materialized_as_alias = if (projected_container[candidate_index].get()) |rep_index|
+                    rep_index != candidate_index and representativeHoldsTake(store, layouts, &analysis, &result, &path_takes, @fromBackingInt(rep_index))
+                else
+                    false;
 
                 // A payload view dismantles its tag union: the view holds no unit of
                 // its own, but an ownership-complete view of a root that dies whole,
@@ -4652,7 +4720,7 @@ pub fn compute(
                         .assign_ref => |stmt| if (entry.view or
                             union_root != null or
                             analysis.projected_root[@backingInt(local)] != .none or
-                            (stmt.op.kind == .local and !solution.isBorrowed(local))) stmt.next else continue :candidates,
+                            !solution.isBorrowed(local)) stmt.next else continue :candidates,
                         .set_local => continue :candidates,
                         .dyn => |stmt| if (solution.isBorrowed(local)) continue :candidates else stmt.next,
                         .init_uninitialized,
@@ -4745,7 +4813,7 @@ pub fn compute(
                 const container_owned_only = if (entry.view)
                     !result.take_bindings[candidate_index]
                 else
-                    union_root == null and solution.isBorrowed(if (analysis.projected_root[@backingInt(local)].get()) |root|
+                    union_root == null and solution.isBorrowed(local) and solution.isBorrowed(if (analysis.projected_root[@backingInt(local)].get()) |root|
                         @as(LIR.LocalId, @fromBackingInt(root))
                     else
                         local);
@@ -4797,7 +4865,7 @@ pub fn compute(
                 // tag-union payload views, and projected containers keep
                 // their ordinary releases.
                 const death_eligible = union_root == null and !entry.view and
-                    analysis.projected_root[@backingInt(local)] == .none and
+                    (materialized_as_alias or analysis.projected_root[@backingInt(local)] == .none) and
                     !solution.isBorrowed(local) and pieces.items.len < 64;
                 const shell_bit: u64 = if ((whole_move_sites.items.len != 0 or death_eligible) and pieces.items.len < 64) @as(u64, 1) << 63 else 0;
                 var ret_must: u64 = ~@as(u64, 0);
@@ -4979,7 +5047,7 @@ pub fn compute(
                                 alias_cursor += 1;
                                 if (deferred.representative != read.target) continue;
                                 if (!solution.isBorrowed(deferred.read.target)) continue;
-                                if (!representativeHoldsTake(store, layouts, &result, &path_takes, deferred.representative)) continue;
+                                if (!representativeHoldsTake(store, layouts, &analysis, &result, &path_takes, deferred.representative)) continue;
                                 forest_root = @backingInt(deferred.read.target);
                                 continue :forests;
                             }
@@ -5226,7 +5294,7 @@ pub fn compute(
                 // A parameter solved borrowed dismantles only in emissions whose
                 // demand vector overrides it to owned; everything else applies to
                 // every emission of its proc.
-                const projection_root = analysis.projected_root[@backingInt(local)].get();
+                const projection_root = if (materialized_as_alias) null else analysis.projected_root[@backingInt(local)].get();
                 const projected = projection_root != null and union_root == null;
                 if (projected and no_hold[@backingInt(local)]) continue;
                 const activation_root: LIR.LocalId = if (projected) @fromBackingInt(projection_root.?) else local;
@@ -5235,7 +5303,7 @@ pub fn compute(
                 const owned_only = if (entry.view)
                     !result.take_bindings[candidate_index]
                 else
-                    solution.isBorrowed(activation_root) and union_root == null;
+                    solution.isBorrowed(local) and solution.isBorrowed(activation_root) and union_root == null;
                 // A container nothing takes from dismantles for its whole
                 // moves alone only when it holds its unit in every emission:
                 // a borrowed parameter would otherwise gain an owned variant
@@ -5261,25 +5329,33 @@ pub fn compute(
                     try result.complete_takes.put(candidate.def_stmt.get().?, activation_root);
                     try undo.append(gpa, .{ .complete_take = candidate.def_stmt.get().? });
                     // Every read on the access path up to the root carries
-                    // this take. A read canonicalized to a dominating
+                    // this take. A borrowed read canonicalized to a dominating
                     // representative is that representative's alias, so the
                     // mark and the rest of the walk go through the
-                    // representative. Marks always extend to the root, so a
-                    // marked ancestor ends the walk.
+                    // representative. An owned canonicalized read keeps its
+                    // own unit, so the walk stops at that activation root.
+                    // Marks always extend to the root, so a marked ancestor
+                    // ends the walk.
                     var on_path = path_source[@backingInt(local)];
                     while (on_path.get()) |read| {
-                        const node = projected_container[read].get() orelse read;
+                        if (read == @backingInt(activation_root)) break;
+                        const node = if (solution.isBorrowed(@fromBackingInt(read)))
+                            (projected_container[read].get() orelse read)
+                        else
+                            read;
                         if (node == @backingInt(activation_root) or path_takes.isMarked(node)) break;
                         try undo.append(gpa, .{ .path_take = @fromBackingInt(node) });
                         path_takes.mark(node);
                         on_path = path_source[node];
                     }
-                    if (owned_only) {
-                        result.owned_only_binding_roots.items[@backingInt(local)] = .some(@backingInt(activation_root));
-                        try undo.append(gpa, .{ .binding_root = local });
-                    } else {
-                        result.take_bindings[@backingInt(local)] = true;
-                        try undo.append(gpa, .{ .take_binding = local });
+                    if (solution.isBorrowed(local)) {
+                        if (owned_only) {
+                            result.owned_only_binding_roots.items[@backingInt(local)] = .some(@backingInt(activation_root));
+                            try undo.append(gpa, .{ .binding_root = local });
+                        } else {
+                            result.take_bindings[@backingInt(local)] = true;
+                            try undo.append(gpa, .{ .take_binding = local });
+                        }
                     }
                 }
                 const stored_pieces = try result.arena.allocator().dupe(SlotRange, pieces.items);
@@ -5436,7 +5512,7 @@ pub fn compute(
             component_place_keys.clearRetainingCapacity();
             for (scc_place_reads) |read_index| {
                 const read = all_place_reads.items[read_index];
-                const link = materializedPlaceLink(store, layouts, solution, &result, &path_takes, projected_container, projected_stmt, read) orelse continue;
+                const link = materializedPlaceLink(store, layouts, &analysis, solution, &result, &path_takes, projected_container, projected_stmt, read) orelse continue;
                 try place_edges.add(gpa, link.source, .{
                     .source = link.source,
                     .target = link.target,
@@ -5694,7 +5770,7 @@ pub fn compute(
         const representative = maybe_representative.get() orelse continue;
         if (representative == local_index) continue;
         const representative_local: LIR.LocalId = @fromBackingInt(representative);
-        if (!representativeHoldsTake(store, layouts, &result, &path_takes, representative_local)) continue;
+        if (!representativeHoldsTake(store, layouts, &analysis, &result, &path_takes, representative_local)) continue;
         // The deferred reads of this alias were settled against this exact
         // commitment. A representative's own plan is one only a candidate
         // solved in dependency order can hold; an access-path mark is checked

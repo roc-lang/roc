@@ -30962,19 +30962,23 @@ reach the later read. Direct assignments into the cell count as writes,
 not just explicit join initializers.
 That rewrite is materialized only when the representative holds a committed
 take: it lies on the access path of a committed projected container, or it is
-a struct representative that commits a dismantle plan of its own. A tag-union
-representative holds a take only through an access path, because a container
-keyed by a tag union belongs to the union root its payload view dismantles.
+a struct representative that commits a dismantle plan of its own (either keyed
+directly by that struct or as the committed `payload_view` dismantling its
+tag-union root). A tag-union representative holds a take only through an access
+path, because a container keyed by a tag union belongs to the union root its
+payload view dismantles.
 A projected container's commit marks every read on its access path up to its
 root, following ownership-complete projections and borrowed same-value
-aliases, and marks each canonicalized read on that path through its
+aliases, and marks each borrowed canonicalized read on that path through its
+representative; an owned canonicalized read keeps its own unit, so the walk
+stops at that activation root without resolving through a dominating
 representative. Marks always extend to the root, so a walk ends at the first
 marked read, and a recursive call-graph component that retracts its plans
 retracts these marks with them. A canonicalized read is classified by that
-same commitment: under a representative holding a take it is an occurrence of
-the representative (a whole use when its target is emitted owned, a
-transparent alias when it stays borrowed), and otherwise it stays an ordinary
-field read of its root.
+same commitment: an owned canonicalized read keeps its own unit (as a whole
+use when the representative holds a take), whereas a borrowed canonicalized read
+under a representative holding a take is a transparent alias of the
+representative, and otherwise stays an ordinary field read of its root.
 A deferred read is settled by the candidate its source resolves to, which is
 the root or any candidate between the root and a projected container below it.
 Candidates are therefore solved representatives first, and each projected

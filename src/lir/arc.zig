@@ -24032,3 +24032,585 @@ test "RC field death: a borrowed join parameter reading a nested struct view kee
     _ = try f.addProc(&.{ other, cond }, start, .i64);
     try f.run();
 }
+
+test "RC field take: owned canonicalized tag_payload_struct read keeps its own unit across downstream borrow and field take" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const inner_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = .str },
+        .{ .index = 1, .layout = .str },
+        .{ .index = 2, .layout = .i64 },
+    });
+    const tag_inner = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        inner_layout,
+    });
+    const outer_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = tag_inner },
+        .{ .index = 1, .layout = .i64 },
+    });
+
+    // Helpers storing their parameters in fresh aggregates force callers to
+    // solve passed arguments as owned (`!isBorrowed`).
+    const helper_p = try f.local(inner_layout);
+    const helper_zero = try f.local(.i64);
+    const helper_pair_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = inner_layout },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const helper_out = try f.local(helper_pair_layout);
+    const helper_ret = try f.ret(helper_out);
+    const helper_build = try f.assignStruct(helper_out, &.{ helper_p, helper_zero }, helper_ret);
+    const helper_z = try f.assignI64(helper_zero, 0, helper_build);
+    const id_proc = try f.addProc(&.{helper_p}, helper_z, helper_pair_layout);
+    f.store.getProcSpecPtr(id_proc).stable_signature = true;
+
+    const helper_s = try f.local(.str);
+    const helper_s_other = try f.local(.str);
+    const helper_s_zero = try f.local(.i64);
+    const helper_s_out = try f.local(inner_layout);
+    const helper_s_ret = try f.ret(helper_s_out);
+    const helper_s_build = try f.assignStruct(helper_s_out, &.{ helper_s, helper_s_other, helper_s_zero }, helper_s_ret);
+    const helper_s_z = try f.assignI64(helper_s_zero, 0, helper_s_build);
+    const helper_s_fresh = try f.assignFreshStr(helper_s_other, helper_s_z);
+    const str_id_proc = try f.addProc(&.{helper_s}, helper_s_fresh, inner_layout);
+    f.store.getProcSpecPtr(str_id_proc).stable_signature = true;
+
+    const p = try f.local(outer_layout);
+    const c1 = try f.local(.i64);
+    const c2 = try f.local(.i64);
+    const union1 = try f.local(tag_inner);
+    const rep = try f.local(inner_layout);
+    const s1 = try f.local(.str);
+    const n1 = try f.local(.i64);
+    const out1 = try f.local(inner_layout);
+    const union2 = try f.local(tag_inner);
+    const target = try f.local(inner_layout);
+    const s2 = try f.local(.str);
+    const n2 = try f.local(.i64);
+    const out2 = try f.local(inner_layout);
+    const kept1 = try f.local(helper_pair_layout);
+    const kept2 = try f.local(helper_pair_layout);
+
+    // Branch 1: `rep` dismantles `s1` while reading field 2, so `rep` holds a take.
+    const ret1 = try f.ret(out1);
+    const call1 = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = out1,
+        .proc = str_id_proc,
+        .args = try f.span(&.{s1}),
+        .next = ret1,
+    } }, .test_fixture);
+    const read_n1 = try f.assignRefField(n1, rep, 2, call1);
+    const read_s1 = try f.assignRefField(s1, rep, 0, read_n1);
+
+    // Branch 2: multiple owned uses on arm 2b force `target` to be solved
+    // owned, while arm 2a takes `s2` (partial field take: `inner_layout` has
+    // two RC fields) while reading field 2.
+    const ret2b = try f.ret(target);
+    const call_id2 = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = kept2,
+        .proc = id_proc,
+        .args = try f.span(&.{target}),
+        .next = ret2b,
+    } }, .test_fixture);
+    const call_id1 = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = kept1,
+        .proc = id_proc,
+        .args = try f.span(&.{target}),
+        .next = call_id2,
+    } }, .test_fixture);
+
+    const ret2a = try f.ret(out2);
+    const call2a = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = out2,
+        .proc = str_id_proc,
+        .args = try f.span(&.{s2}),
+        .next = ret2a,
+    } }, .test_fixture);
+    const read_n2 = try f.assignRefField(n2, target, 2, call2a);
+    const read_s2 = try f.assignRefField(s2, target, 0, read_n2);
+    const split2 = try f.switchStmt(c2, read_s2, call_id1, null);
+
+    const read_target = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = target,
+        .op = .tagPayloadStruct(union2, 1, 1),
+        .next = split2,
+    } }, .test_fixture);
+    const read_u2 = try f.assignRefField(union2, p, 0, read_target);
+
+    const split1 = try f.switchStmt(c1, read_s1, read_u2, null);
+    const read_rep = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = rep,
+        .op = .tagPayloadStruct(union1, 1, 1),
+        .next = split1,
+    } }, .test_fixture);
+    const body = try f.assignRefField(union1, p, 0, read_rep);
+    const proc = try f.addProc(&.{ p, c1, c2 }, body, inner_layout);
+    f.store.getProcSpecPtr(proc).stable_signature = true;
+    const rc = try arc_solve.computeLocalContainsRefcounted(testing.allocator, &f.store, &f.layouts);
+    defer testing.allocator.free(rc);
+    var solution = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, rc, &.{}, true);
+    defer solution.deinit();
+    try testing.expect(!solution.isBorrowed(target));
+    try f.run();
+}
+
+test "RC field take: owned canonicalized field read keeps its own unit across downstream borrow and field take" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const inner_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = .str },
+        .{ .index = 1, .layout = .str },
+        .{ .index = 2, .layout = .i64 },
+    });
+    const outer_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = inner_layout },
+        .{ .index = 1, .layout = .i64 },
+    });
+
+    const helper_p = try f.local(inner_layout);
+    const helper_zero = try f.local(.i64);
+    const helper_out = try f.local(outer_layout);
+    const helper_ret = try f.ret(helper_out);
+    const helper_build = try f.assignStruct(helper_out, &.{ helper_p, helper_zero }, helper_ret);
+    const helper_z = try f.assignI64(helper_zero, 0, helper_build);
+    const id_proc = try f.addProc(&.{helper_p}, helper_z, outer_layout);
+    f.store.getProcSpecPtr(id_proc).stable_signature = true;
+
+    const helper_s = try f.local(.str);
+    const helper_s_other = try f.local(.str);
+    const helper_s_zero = try f.local(.i64);
+    const helper_s_out = try f.local(inner_layout);
+    const helper_s_ret = try f.ret(helper_s_out);
+    const helper_s_build = try f.assignStruct(helper_s_out, &.{ helper_s, helper_s_other, helper_s_zero }, helper_s_ret);
+    const helper_s_z = try f.assignI64(helper_s_zero, 0, helper_s_build);
+    const helper_s_fresh = try f.assignFreshStr(helper_s_other, helper_s_z);
+    const str_id_proc = try f.addProc(&.{helper_s}, helper_s_fresh, inner_layout);
+    f.store.getProcSpecPtr(str_id_proc).stable_signature = true;
+
+    const p = try f.local(outer_layout);
+    const c1 = try f.local(.i64);
+    const c2 = try f.local(.i64);
+    const rep = try f.local(inner_layout);
+    const s1 = try f.local(.str);
+    const n1 = try f.local(.i64);
+    const out1 = try f.local(inner_layout);
+    const target = try f.local(inner_layout);
+    const s2 = try f.local(.str);
+    const n2 = try f.local(.i64);
+    const out2 = try f.local(inner_layout);
+    const kept1 = try f.local(outer_layout);
+    const kept2 = try f.local(outer_layout);
+
+    const ret1 = try f.ret(out1);
+    const call1 = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = out1,
+        .proc = str_id_proc,
+        .args = try f.span(&.{s1}),
+        .next = ret1,
+    } }, .test_fixture);
+    const read_n1 = try f.assignRefField(n1, rep, 2, call1);
+    const read_s1 = try f.assignRefField(s1, rep, 0, read_n1);
+
+    const ret2b = try f.ret(target);
+    const call_id2 = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = kept2,
+        .proc = id_proc,
+        .args = try f.span(&.{target}),
+        .next = ret2b,
+    } }, .test_fixture);
+    const call_id1 = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = kept1,
+        .proc = id_proc,
+        .args = try f.span(&.{target}),
+        .next = call_id2,
+    } }, .test_fixture);
+
+    const ret2a = try f.ret(out2);
+    const call2a = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = out2,
+        .proc = str_id_proc,
+        .args = try f.span(&.{s2}),
+        .next = ret2a,
+    } }, .test_fixture);
+    const read_n2 = try f.assignRefField(n2, target, 2, call2a);
+    const read_s2 = try f.assignRefField(s2, target, 0, read_n2);
+    const split2 = try f.switchStmt(c2, read_s2, call_id1, null);
+
+    const read_target = try f.assignRefField(target, p, 0, split2);
+    const split1 = try f.switchStmt(c1, read_s1, read_target, null);
+    const body = try f.assignRefField(rep, p, 0, split1);
+    const proc = try f.addProc(&.{ p, c1, c2 }, body, inner_layout);
+    f.store.getProcSpecPtr(proc).stable_signature = true;
+    const rc = try arc_solve.computeLocalContainsRefcounted(testing.allocator, &f.store, &f.layouts);
+    defer testing.allocator.free(rc);
+    var solution = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, rc, &.{}, true);
+    defer solution.deinit();
+    try testing.expect(!solution.isBorrowed(target));
+    try f.run();
+}
+
+fn buildOwnedCanonicalizedTagPayloadTest(
+    f: *ArcTest,
+    inner_layout: layout_mod.Idx,
+    outer_layout: layout_mod.Idx,
+    tag_inner: layout_mod.Idx,
+) Allocator.Error!struct {
+    target: LIR.LocalId,
+    alias: LIR.LocalId,
+    rep: LIR.LocalId,
+    read_target: LIR.CFStmtId,
+    read_s2: LIR.CFStmtId,
+} {
+    const helper_p = try f.local(inner_layout);
+    const helper_zero = try f.local(.i64);
+    const helper_pair_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = inner_layout },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const helper_out = try f.local(helper_pair_layout);
+    const helper_ret = try f.ret(helper_out);
+    const helper_build = try f.assignStruct(helper_out, &.{ helper_p, helper_zero }, helper_ret);
+    const helper_z = try f.assignI64(helper_zero, 0, helper_build);
+    const id_proc = try f.addProc(&.{helper_p}, helper_z, helper_pair_layout);
+    f.store.getProcSpecPtr(id_proc).stable_signature = true;
+
+    const helper_s = try f.local(.str);
+    const helper_s_other = try f.local(.str);
+    const helper_s_zero = try f.local(.i64);
+    const helper_s_out = try f.local(inner_layout);
+    const helper_s_ret = try f.ret(helper_s_out);
+    const helper_s_build = try f.assignStruct(helper_s_out, &.{ helper_s, helper_s_other, helper_s_zero }, helper_s_ret);
+    const helper_s_z = try f.assignI64(helper_s_zero, 0, helper_s_build);
+    const helper_s_fresh = try f.assignFreshStr(helper_s_other, helper_s_z);
+    const str_id_proc = try f.addProc(&.{helper_s}, helper_s_fresh, inner_layout);
+    f.store.getProcSpecPtr(str_id_proc).stable_signature = true;
+
+    const p = try f.local(outer_layout);
+    const c1 = try f.local(.i64);
+    const c2 = try f.local(.i64);
+    const union1 = try f.local(tag_inner);
+    const rep = try f.local(inner_layout);
+    const s1 = try f.local(.str);
+    const n1 = try f.local(.i64);
+    const out1 = try f.local(inner_layout);
+    const union2 = try f.local(tag_inner);
+    const target = try f.local(inner_layout);
+    const alias = try f.local(inner_layout);
+    const s2 = try f.local(.str);
+    const n2 = try f.local(.i64);
+    const out2 = try f.local(inner_layout);
+    const kept1 = try f.local(helper_pair_layout);
+    const kept2 = try f.local(helper_pair_layout);
+
+    const ret1 = try f.ret(out1);
+    const call1 = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = out1,
+        .proc = str_id_proc,
+        .args = try f.span(&.{s1}),
+        .next = ret1,
+    } }, .test_fixture);
+    const read_n1 = try f.assignRefField(n1, rep, 2, call1);
+    const read_s1 = try f.assignRefField(s1, rep, 0, read_n1);
+
+    const ret2b = try f.ret(target);
+    const call_id2 = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = kept2,
+        .proc = id_proc,
+        .args = try f.span(&.{target}),
+        .next = ret2b,
+    } }, .test_fixture);
+    const call_id1 = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = kept1,
+        .proc = id_proc,
+        .args = try f.span(&.{target}),
+        .next = call_id2,
+    } }, .test_fixture);
+
+    const ret2a = try f.ret(out2);
+    const call2a = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = out2,
+        .proc = str_id_proc,
+        .args = try f.span(&.{s2}),
+        .next = ret2a,
+    } }, .test_fixture);
+    const read_n2 = try f.assignRefField(n2, alias, 2, call2a);
+    const read_s2 = try f.assignRefField(s2, alias, 0, read_n2);
+    const bind_alias = try f.assignRefLocal(alias, target, read_s2);
+    const split2 = try f.switchStmt(c2, bind_alias, call_id1, null);
+
+    const read_target = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = target,
+        .op = .tagPayloadStruct(union2, 1, 1),
+        .next = split2,
+    } }, .test_fixture);
+    const read_u2 = try f.assignRefField(union2, p, 0, read_target);
+
+    const split1 = try f.switchStmt(c1, read_s1, read_u2, null);
+    const read_rep = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = rep,
+        .op = .tagPayloadStruct(union1, 1, 1),
+        .next = split1,
+    } }, .test_fixture);
+    const body = try f.assignRefField(union1, p, 0, read_rep);
+    const proc = try f.addProc(&.{ p, c1, c2 }, body, inner_layout);
+    f.store.getProcSpecPtr(proc).stable_signature = true;
+
+    return .{
+        .target = target,
+        .alias = alias,
+        .rep = rep,
+        .read_target = read_target,
+        .read_s2 = read_s2,
+    };
+}
+
+test "RC field take: owned canonicalized tag_payload_struct does not propagate projected_root to downstream borrowed alias" {
+    {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const inner_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+            .{ .index = 0, .layout = .str },
+            .{ .index = 1, .layout = .str },
+            .{ .index = 2, .layout = .i64 },
+        });
+        const tag_inner = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+            try f.layouts.ensureZstLayout(),
+            inner_layout,
+        });
+        const outer_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+            .{ .index = 0, .layout = tag_inner },
+            .{ .index = 1, .layout = .i64 },
+        });
+        const ids = try buildOwnedCanonicalizedTagPayloadTest(&f, inner_layout, outer_layout, tag_inner);
+        const rc = try arc_solve.computeLocalContainsRefcounted(testing.allocator, &f.store, &f.layouts);
+        defer testing.allocator.free(rc);
+        var solution = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, rc, &.{}, true);
+        defer solution.deinit();
+        var dismantles = try arc_dismantle.compute(testing.allocator, &f.store, &f.layouts, rc, &solution, .{});
+        defer dismantles.deinit();
+        try testing.expect(!solution.isBorrowed(ids.target));
+        try testing.expect(solution.isBorrowed(ids.alias));
+        try testing.expectEqual(ids.rep, dismantles.projectionAliasRoot(ids.target).?);
+        try testing.expectEqual(@as(?LIR.LocalId, null), dismantles.projectionAliasRoot(ids.alias));
+        try testing.expectEqual(ids.target, dismantles.takeAt(ids.read_s2).?.root);
+        try testing.expect(dismantles.completeTakeRoot(ids.read_target) == null);
+    }
+    {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const inner_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+            .{ .index = 0, .layout = .str },
+            .{ .index = 1, .layout = .str },
+            .{ .index = 2, .layout = .i64 },
+        });
+        const tag_inner = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+            try f.layouts.ensureZstLayout(),
+            inner_layout,
+        });
+        const outer_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+            .{ .index = 0, .layout = tag_inner },
+            .{ .index = 1, .layout = .i64 },
+        });
+        _ = try buildOwnedCanonicalizedTagPayloadTest(&f, inner_layout, outer_layout, tag_inner);
+        try f.run();
+    }
+}
+
+test "RC field take: dominating borrowed tag_payload_struct of owned tag_union materializes later alias when dismantling" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const inner_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = .str },
+        .{ .index = 1, .layout = .str },
+    });
+    const tag_inner = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        inner_layout,
+    });
+
+    const p = try f.local(tag_inner);
+    const rep = try f.local(inner_layout);
+    const target = try f.local(inner_layout);
+    const s1 = try f.local(.str);
+    const s2 = try f.local(.str);
+    const out = try f.local(inner_layout);
+
+    const ret = try f.ret(out);
+    const build = try f.assignStruct(out, &.{ s1, s2 }, ret);
+    const read_s2 = try f.assignRefField(s2, target, 1, build);
+    const read_s1 = try f.assignRefField(s1, rep, 0, read_s2);
+    const read_target = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = target,
+        .op = .tagPayloadStruct(p, 1, 1),
+        .next = read_s1,
+    } }, .test_fixture);
+    const read_rep = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = rep,
+        .op = .tagPayloadStruct(p, 1, 1),
+        .next = read_target,
+    } }, .test_fixture);
+    const proc = try f.addProc(&.{p}, read_rep, inner_layout);
+    f.store.getProcSpecPtr(proc).stable_signature = true;
+
+    {
+        const rc = try arc_solve.computeLocalContainsRefcounted(testing.allocator, &f.store, &f.layouts);
+        defer testing.allocator.free(rc);
+        var solution = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, rc, &.{}, true);
+        defer solution.deinit();
+        var dismantles = try arc_dismantle.compute(testing.allocator, &f.store, &f.layouts, rc, &solution, .{});
+        defer dismantles.deinit();
+        try testing.expect(solution.isBorrowed(rep));
+        try testing.expect(solution.isBorrowed(target));
+        try testing.expectEqual(rep, dismantles.projectionAliasRoot(target).?);
+        try testing.expectEqual(rep, dismantles.takeAt(read_s2).?.root);
+    }
+    try f.run();
+}
+
+fn buildProjectedFromOwnedCanonicalizedTest(
+    f: *ArcTest,
+    leaf_layout: layout_mod.Idx,
+    mid_layout: layout_mod.Idx,
+    outer_layout: layout_mod.Idx,
+) Allocator.Error!struct {
+    mid: LIR.LocalId,
+    leaf: LIR.LocalId,
+    read_leaf: LIR.CFStmtId,
+    read_s: LIR.CFStmtId,
+} {
+    const helper_m = try f.local(mid_layout);
+    const helper_zero = try f.local(.i64);
+    const helper_pair_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = mid_layout },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const helper_out = try f.local(helper_pair_layout);
+    const helper_ret = try f.ret(helper_out);
+    const helper_build = try f.assignStruct(helper_out, &.{ helper_m, helper_zero }, helper_ret);
+    const helper_z = try f.assignI64(helper_zero, 0, helper_build);
+    const id_proc = try f.addProc(&.{helper_m}, helper_z, helper_pair_layout);
+    f.store.getProcSpecPtr(id_proc).stable_signature = true;
+
+    const inspect_m = try f.local(mid_layout);
+    const inspect_n = try f.local(.i64);
+    const inspect_ret = try f.ret(inspect_n);
+    const inspect_read = try f.assignRefField(inspect_n, inspect_m, 1, inspect_ret);
+    const inspect_proc = try f.addProc(&.{inspect_m}, inspect_read, .i64);
+    f.store.getProcSpecPtr(inspect_proc).stable_signature = true;
+
+    const wrap_s = try f.local(.str);
+    const wrap_z = try f.local(.i64);
+    const wrap_leaf = try f.local(leaf_layout);
+    const wrap_m = try f.local(mid_layout);
+    const wrap_ret = try f.ret(wrap_m);
+    const wrap_mid = try f.assignStruct(wrap_m, &.{ wrap_leaf, wrap_z }, wrap_ret);
+    const wrap_build_leaf = try f.assignStruct(wrap_leaf, &.{ wrap_s, wrap_z }, wrap_mid);
+    const wrap_zero = try f.assignI64(wrap_z, 0, wrap_build_leaf);
+    const wrap_proc = try f.addProc(&.{wrap_s}, wrap_zero, mid_layout);
+    f.store.getProcSpecPtr(wrap_proc).stable_signature = true;
+
+    const p = try f.local(outer_layout);
+    const c1 = try f.local(.i64);
+    const rep = try f.local(mid_layout);
+    const rep_tag = try f.local(.i64);
+    const mid = try f.local(mid_layout);
+    const leaf = try f.local(leaf_layout);
+    const s = try f.local(.str);
+    const leaf_n = try f.local(.i64);
+    const out = try f.local(mid_layout);
+    const kept1 = try f.local(helper_pair_layout);
+    const kept2 = try f.local(helper_pair_layout);
+
+    const ret_kept = try f.ret(mid);
+    const call_kept2 = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = kept2,
+        .proc = id_proc,
+        .args = try f.span(&.{mid}),
+        .next = ret_kept,
+    } }, .test_fixture);
+    const call_kept1 = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = kept1,
+        .proc = id_proc,
+        .args = try f.span(&.{mid}),
+        .next = call_kept2,
+    } }, .test_fixture);
+
+    const ret_out = try f.ret(out);
+    const call_wrap = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = out,
+        .proc = wrap_proc,
+        .args = try f.span(&.{s}),
+        .next = ret_out,
+    } }, .test_fixture);
+    const read_leaf_n = try f.assignRefField(leaf_n, leaf, 1, call_wrap);
+    const read_s = try f.assignRefField(s, leaf, 0, read_leaf_n);
+    const read_leaf = try f.assignRefField(leaf, mid, 0, read_s);
+    const split = try f.switchStmt(c1, read_leaf, call_kept1, null);
+    const read_mid = try f.assignRefField(mid, p, 0, split);
+    const call_inspect = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = rep_tag,
+        .proc = inspect_proc,
+        .args = try f.span(&.{rep}),
+        .next = read_mid,
+    } }, .test_fixture);
+    const read_rep = try f.assignRefField(rep, p, 0, call_inspect);
+    const proc = try f.addProc(&.{ p, c1 }, read_rep, mid_layout);
+    f.store.getProcSpecPtr(proc).stable_signature = true;
+
+    return .{
+        .mid = mid,
+        .leaf = leaf,
+        .read_leaf = read_leaf,
+        .read_s = read_s,
+    };
+}
+
+test "RC field take: projected candidate read from owned canonicalized local stops access path at owned activation root" {
+    {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const leaf_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+            .{ .index = 0, .layout = .str },
+            .{ .index = 1, .layout = .i64 },
+        });
+        const mid_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+            .{ .index = 0, .layout = leaf_layout },
+            .{ .index = 1, .layout = .i64 },
+        });
+        const outer_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+            .{ .index = 0, .layout = mid_layout },
+            .{ .index = 1, .layout = .i64 },
+        });
+        const ids = try buildProjectedFromOwnedCanonicalizedTest(&f, leaf_layout, mid_layout, outer_layout);
+        const rc = try arc_solve.computeLocalContainsRefcounted(testing.allocator, &f.store, &f.layouts);
+        defer testing.allocator.free(rc);
+        var solution = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, rc, &.{}, true);
+        defer solution.deinit();
+        var dismantles = try arc_dismantle.compute(testing.allocator, &f.store, &f.layouts, rc, &solution, .{});
+        defer dismantles.deinit();
+        try testing.expect(!solution.isBorrowed(ids.mid));
+        try testing.expect(solution.isBorrowed(ids.leaf));
+        try testing.expectEqual(@as(?LIR.LocalId, null), dismantles.projectionAliasRoot(ids.mid));
+        try testing.expectEqual(ids.mid, dismantles.completeTakeRoot(ids.read_leaf).?);
+        try testing.expectEqual(ids.leaf, dismantles.takeAt(ids.read_s).?.root);
+    }
+    {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const leaf_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+            .{ .index = 0, .layout = .str },
+            .{ .index = 1, .layout = .i64 },
+        });
+        const mid_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+            .{ .index = 0, .layout = leaf_layout },
+            .{ .index = 1, .layout = .i64 },
+        });
+        const outer_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+            .{ .index = 0, .layout = mid_layout },
+            .{ .index = 1, .layout = .i64 },
+        });
+        _ = try buildProjectedFromOwnedCanonicalizedTest(&f, leaf_layout, mid_layout, outer_layout);
+        try f.run();
+    }
+}
