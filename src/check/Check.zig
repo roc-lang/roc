@@ -23024,7 +23024,9 @@ fn generateForClauseAliasApplication(
     self: *Self,
     anno_var: Var,
     decl_var: Var,
+    anno_name: Ident.Idx,
     anno_arg_vars: []const Var,
+    anno_region: Region,
     env: *Env,
 ) std.mem.Allocator.Error!void {
     const decl_resolved = self.types.resolveVar(decl_var).desc.content;
@@ -23034,12 +23036,20 @@ fn generateForClauseAliasApplication(
             try self.markErroneous(anno_var);
             return;
         },
-        .flex, .rigid, .field_presence, .structure => {
-            std.debug.assert(false);
-            try self.markErroneous(anno_var);
-            return;
-        },
+        .flex, .rigid, .field_presence, .structure => base.invariant("check invariant violated: a for-clause alias declaration resolves to an alias or an error", .{}),
     };
+
+    const num_expected_args = self.types.sliceAliasArgs(decl_alias).len;
+    if (anno_arg_vars.len != num_expected_args) {
+        _ = try self.problems.appendProblem(.{ .type_apply_mismatch_arities = .{
+            .type_name = anno_name,
+            .region = anno_region,
+            .num_expected_args = @intCast(num_expected_args),
+            .num_actual_args = @intCast(anno_arg_vars.len),
+        } });
+        try self.markErroneous(anno_var);
+        return;
+    }
 
     try self.unifyWith(
         anno_var,
@@ -30487,7 +30497,7 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
                 if (self.isForClauseAliasStatement(local.decl_idx)) {
                     // The annotation joins a variable every reference shares.
                     self.annotation_generation_is_retainable = false;
-                    try self.generateForClauseAliasApplication(anno_var, decl_var, anno_arg_vars, env);
+                    try self.generateForClauseAliasApplication(anno_var, decl_var, a.name, anno_arg_vars, anno_region, env);
                     return anno_gen_done;
                 }
 
@@ -31569,20 +31579,21 @@ fn setBuiltinTypeContent(
     defer trace.end();
 
     switch (anno_builtin_type) {
-        // Phase 5: Use nominal types from Builtin instead of special .num content
-        .u8 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.u8), env),
-        .u16 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.u16), env),
-        .u32 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.u32), env),
-        .u64 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.u64), env),
-        .u128 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.u128), env),
-        .i8 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.i8), env),
-        .i16 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.i16), env),
-        .i32 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.i32), env),
-        .i64 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.i64), env),
-        .i128 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.i128), env),
-        .f32 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.f32), env),
-        .f64 => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.f64), env),
-        .dec => try self.unifyWith(anno_var, try self.mkNumberTypeContent(.dec), env),
+        inline .u8, .u16, .u32, .u64, .u128, .i8, .i16, .i32, .i64, .i128, .f32, .f64, .dec => |number| {
+            // Number types take no type arguments.
+            if (anno_args.len != 0) {
+                _ = try self.problems.appendProblem(.{ .type_apply_mismatch_arities = .{
+                    .type_name = anno_builtin_name,
+                    .region = anno_region,
+                    .num_expected_args = 0,
+                    .num_actual_args = @intCast(anno_args.len),
+                } });
+                try self.markErroneous(anno_var);
+                return;
+            }
+
+            try self.unifyWith(anno_var, try self.mkNumberTypeContent(@field(CIR.NumKind, @tagName(number))), env);
+        },
         .list => {
             // Then check arity
             if (anno_args.len != 1) {
@@ -62486,10 +62497,12 @@ fn finalizeLiteralDispatchResolutions(self: *Self) Allocator.Error!void {
     const plans = self.cir.store.literalDispatchPlans();
     if (plans.len == 0) return;
 
-    // Allocate only for rejected patterns. Finish sealing before retiring any
+    // Allocate only for rejected literals. Finish sealing before retiring any
     // subtree: retirement swap-removes records from the dense plan array.
     var failed_pattern_owners: std.ArrayListUnmanaged(CIR.Node.Idx) = .empty;
     defer failed_pattern_owners.deinit(self.gpa);
+    var failed_exprs: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+    defer failed_exprs.deinit(self.gpa);
 
     var visited = collections.DenseMap(Var, void).init(self.gpa);
     defer visited.deinit();
@@ -62611,8 +62624,16 @@ fn finalizeLiteralDispatchResolutions(self: *Self) Allocator.Error!void {
         if (resolution == .checked_error) {
             if (plan.patternFailureOwner(&self.cir.store)) |owner| {
                 try failed_pattern_owners.append(self.gpa, @fromBackingInt(@intCast(owner)));
+            } else if (isExprNodeTag(self.cir.store.nodes.get(@fromBackingInt(@intCast(plan.node_idx))).tag)) {
+                try failed_exprs.append(self.gpa, @fromBackingInt(@intCast(plan.node_idx)));
             }
         }
+    }
+    // A rejected literal expression is erroneous like the source of any
+    // other rejected dispatch: it becomes a runtime error, so no checked body
+    // holds a literal whose value its type cannot have.
+    for (failed_exprs.items) |expr_idx| {
+        if (!self.erroneous_value_exprs.contains(expr_idx)) try self.markErroneousValueExpr(expr_idx);
     }
     // Equivalent literals may have one owner. Sort only the failure worklist
     // so a large rejected destructure is not invalidated once per literal.
@@ -62627,7 +62648,7 @@ fn finalizeLiteralDispatchResolutions(self: *Self) Allocator.Error!void {
         previous_owner = owner;
         try self.rejectPatternFailureOwner(owner);
     }
-    if (failed_pattern_owners.items.len != 0) {
+    if (failed_pattern_owners.items.len != 0 or failed_exprs.items.len != 0) {
         try self.poisonErroneousValueExprs();
         try self.pruneSelectedHoistedRootsAfterSolving();
         try self.poisonErroneousValueUses();
