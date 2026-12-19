@@ -14579,12 +14579,14 @@ test "stored codec restore emits the same Monotype shape from Phase B" {
     // equal format errors propagate without generated row-injection branches.
     // Exact counts pin the complete sealed body, including its reservations,
     // so later changes cannot silently drop or duplicate generated operations.
+    // Checked-cursor codec lowering routes stored restore through the root
+    // `parse-shape-helper` def (+1 def, +5 exprs, +3 locals vs direct inline).
     const allocator = std.testing.allocator;
     const stats = try structuralJsonMonotypeStatsForSource(allocator, stored_parser_gate_source);
     try std.testing.expectEqual(@as(usize, 11), stats.functions);
-    try std.testing.expectEqual(@as(usize, 12), stats.definitions);
-    try std.testing.expectEqual(@as(usize, 519), stats.expressions);
-    try std.testing.expectEqual(@as(usize, 110), stats.locals);
+    try std.testing.expectEqual(@as(usize, 13), stats.definitions);
+    try std.testing.expectEqual(@as(usize, 524), stats.expressions);
+    try std.testing.expectEqual(@as(usize, 113), stats.locals);
     try std.testing.expectEqual(@as(u64, 16), stats.template_misses);
     try std.testing.expectEqual(@as(u64, 0), stats.nested_misses);
 }
@@ -14706,12 +14708,14 @@ test "stored parser restore lowers a shape with an optional field" {
     // Optional fields add presence handling but no second missing_field
     // specialization. This shares the required-record gate's method counts
     // while pinning the optional field's complete generated operations.
+    // Checked-cursor codec lowering routes stored restore through the root
+    // `parse-shape-helper` def (+1 def, +7 exprs, +4 locals vs direct inline).
     const allocator = std.testing.allocator;
     const stats = try structuralJsonMonotypeStatsForSource(allocator, stored_parser_optional_gate_source);
     try std.testing.expectEqual(@as(usize, 11), stats.functions);
-    try std.testing.expectEqual(@as(usize, 12), stats.definitions);
-    try std.testing.expectEqual(@as(usize, 657), stats.expressions);
-    try std.testing.expectEqual(@as(usize, 130), stats.locals);
+    try std.testing.expectEqual(@as(usize, 13), stats.definitions);
+    try std.testing.expectEqual(@as(usize, 664), stats.expressions);
+    try std.testing.expectEqual(@as(usize, 134), stats.locals);
     try std.testing.expectEqual(@as(u64, 16), stats.template_misses);
     try std.testing.expectEqual(@as(u64, 0), stats.nested_misses);
 }
@@ -14721,18 +14725,20 @@ test "stored encoder_for restore lowers a shape with an optional field" {
     // The container and scalar format methods must share their List.append,
     // list_append_unsafe, and list_reserve_for_append specializations;
     // an enclosing codec contract must not split those ordinary helpers.
+    // Checked-cursor codec lowering routes encoder roots through `.helper_call`
+    // (`+2` defs, `+22` exprs, `+12` locals for encoder_for_value + restore).
     const allocator = std.testing.allocator;
     const stats = try structuralJsonMonotypeStatsForSource(allocator, stored_encoder_optional_gate_source);
     // Pin specialization, not expression/local bookkeeping within a worker.
     try std.testing.expectEqual(@as(usize, 23), stats.functions);
-    try std.testing.expectEqual(@as(usize, 16), stats.definitions);
+    try std.testing.expectEqual(@as(usize, 18), stats.definitions);
     // Each of the two restored Values keeps its source static-data candidate,
     // active-binding reservation, and deferred-use reservation. These six
     // graph slots do not add helper workers; the counts above and below pin
     // sharing. A restored Value is its stored image, one static datum.
-    try std.testing.expectEqual(@as(usize, 206), stats.expressions);
+    try std.testing.expectEqual(@as(usize, 228), stats.expressions);
     try std.testing.expectEqual(@as(usize, 6), stats.static_candidates);
-    try std.testing.expectEqual(@as(usize, 71), stats.locals);
+    try std.testing.expectEqual(@as(usize, 83), stats.locals);
     try std.testing.expectEqual(@as(u64, 18), stats.template_misses);
     try std.testing.expectEqual(@as(u64, 1), stats.nested_misses);
 }
