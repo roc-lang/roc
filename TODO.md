@@ -26,24 +26,19 @@
 
 ## Current State
 
-- **Already landed & removed from this list:** `T-capture-entry`, `T-segv` (core + hardening), `T-errstop` (both fixes + tests), `T-maptry` (upstream PR #13914 + oracle fix), `T-lebytes`, `T-unique` (`d178147ab6`..`12fd9983b8`, reviewed & integrated), `T-codec-dicthash-size` (`dbba7f65a6`), `T-roc-debug` (draft PR #14028, merged into `builtin-oracles` at `857b34265b`), `T-simdstore` (`1b6412c7e4`, reviewed & integrated), `T-intrange-boxy` (`1a6944963f`, reviewed & integrated), `T-dispatch` (`4b100c9169`, reviewed & integrated), `T-polyconst` (`6ca200a02a`, `9c5699b930`, `aaf58353a7`, reviewed & integrated), `T-rowjoin` (`68ef2f223e`, reviewed & integrated), `T-delayed` (`86289d25b3`, reviewed & integrated), `T-http-header-u64` (`562ff540ca`, reviewed & integrated), `T-codec (Task 2 / Bug D)` (`88dabf3e8e`, reviewed & integrated), `T-arc-setbuild-field-death` (`b855e6478f`, reviewed & integrated), `T-codec (Task 1)` (`8f1a0d8255`, `2bfdf0c139`, reviewed & integrated), and `T-arc-field-take` (`#13722`, `67324898e1`, reviewed & integrated).
-- **Active worktrees:** `/home/lbw/Documents/Github/roc-oracles` (`builtin-oracles`) plus remaining Wave 2B task worktrees (`T-arc-setreserve-uniqueness`, `T-suite-upgrades`).
+- **Already landed & removed from this list:** `T-capture-entry`, `T-segv` (core + hardening), `T-errstop` (both fixes + tests), `T-maptry` (upstream PR #13914 + oracle fix), `T-lebytes`, `T-unique` (`d178147ab6`..`12fd9983b8`, reviewed & integrated), `T-codec-dicthash-size` (`dbba7f65a6`), `T-roc-debug` (draft PR #14028, merged into `builtin-oracles` at `857b34265b`), `T-simdstore` (`1b6412c7e4`, reviewed & integrated), `T-intrange-boxy` (`1a6944963f`, reviewed & integrated), `T-dispatch` (`4b100c9169`, reviewed & integrated), `T-polyconst` (`6ca200a02a`, `9c5699b930`, `aaf58353a7`, reviewed & integrated), `T-rowjoin` (`68ef2f223e`, reviewed & integrated), `T-delayed` (`86289d25b3`, reviewed & integrated), `T-http-header-u64` (`562ff540ca`, reviewed & integrated), `T-codec (Task 2 / Bug D)` (`88dabf3e8e`, reviewed & integrated), `T-arc-setbuild-field-death` (`b855e6478f`, reviewed & integrated), `T-codec (Task 1)` (`8f1a0d8255`, `2bfdf0c139`, reviewed & integrated), `T-arc-field-take` (`#13722`, `67324898e1`, reviewed & integrated), and `T-arc-setreserve-uniqueness` (`31fee4f62d`, reviewed & integrated).
+- **Active worktrees:** `/home/lbw/Documents/Github/roc-oracles` (`builtin-oracles`) plus `roc-oracles-suite-upgrades` (`T-suite-upgrades`).
 
 ## Execution Waves
 
 - **Wave 1 (ALL 6 tracks landed):** `T-simdstore`, `T-intrange-boxy`, `T-dispatch`, `T-polyconst`, `T-rowjoin`, `T-delayed`.
 - **Wave 2 (ALL tasks landed):** `T-codec` Task 1 + Task 2 (Bug D).
-- **Wave 2B (sweep-discovered fixes & suite upgrades—HOLD Wave 3 until done):** `T-arc-setreserve-uniqueness`, `T-suite-upgrades` (`T-http-header-u64`, `T-arc-setbuild-field-death`, `T-arc-field-take` landed).
+- **Wave 2B (remaining):** `T-suite-upgrades` (`T-http-header-u64`, `T-arc-setbuild-field-death`, `T-arc-field-take`, `T-arc-setreserve-uniqueness` all landed).
 - **Wave 3 (HELD—only after ALL Wave 2 & 2B tasks above are removed):** `listHoTry` mutation sweep → full Debug smoke → file/update remaining upstream GitHub issues from `ORACLES_ISSUES_LOG.md` → delete `TODO.md` & `ORACLES_ISSUES_LOG.md` → final `ReleaseFast` smoke + single full `zig build minici`.
 
 ---
 
 ## Wave 2B Tasks (Sweep-Discovered Compiler/Builtin Fixes & Suite Upgrades)
-
-### T-arc-setreserve-uniqueness: ARC loses uniqueness on `prepared.entries` entering `Set.reserve`, shrinking capacity
-- Affects `setCollisions` (`Set.reserve capacity: TooSmall`; distinct from `#13719`).
-- Repro site: `test/builtin-oracles/set-model/Model.roc:205-217` (`TooSmall` triggers on `!shared and after < before`, meaning `prepared.entries` entered `listReserve` with `rc >= 2` despite no live alias).
-- Diagnose ARC/uniqueness loss on `prepared.entries` entering `Set.reserve`, add minimal regression test outside `test/builtin-oracles/` proven to fail pre-fix and pass post-fix, fix cleanly per `design.md`, verify `setCollisions` smoke + `run-test-zig-module-lir -Dhost-only` + `run-test-eval -Dhost-only` + lints, get independent review, integrate, remove worktree, and log in `ORACLES_ISSUES_LOG.md`.
 
 ### T-suite-upgrades: Oracle, benchmark, budget, mutant, and `ci/builtin_oracles.py` harness upgrades
 - Execute the full audit & upgrade plan in `/home/lbw/.gemini/antigravity-cli/brain/c57c99bd-c5f9-47b7-9c61-f9fb0cf871ef/builtin_oracles_audit_and_upgrade_plan.md`:

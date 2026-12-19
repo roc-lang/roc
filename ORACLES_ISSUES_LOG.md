@@ -145,6 +145,13 @@
 - **Regression test(s):** `67324898e1` (`src/lir/arc.zig`: 5 new `try f.run()` unit tests covering owned canonicalized `.field`, `.tag_payload_struct`, `projected_root` isolation, dominating borrowed `tag_payload_struct` of owned `tag_union`, and projected candidate read from owned canonicalized local; verified pre-fix failures on `ff836d560a`/`db9a2c93fe` and post-fix pass alongside all 4 `dict*` smoke targets)
 - **Fix commit(s):** `67324898e1` (`src/lir/arc_dismantle.zig` + `design.md`)
 
+### T-arc-setreserve-uniqueness: Non-demanding `.list` field reads (`List.len(data.entries)`) blocked `Set.reserve` uniqueness
+- **Status:** Integrated on `builtin-oracles` (reviewed, needs GH issue)
+- **Discovery source:** Builtin correctness oracle suite (PR #13883), `setCollisions` (`Set.reserve capacity: TooSmall`, distinct from `#13719`)
+- **Root cause:** In `Builtin.roc` (`dict_ensure_capacity`, `List.reserve(data.entries, desired - List.len(data.entries))`), `.lss` lowered `entries = ref.field data[1]` before `List.len(data.entries)` (`entries_copy = ref.field data_alias[1]; list_len(entries_len_arg)`). Because `entries_copy` was an RC `.field` read of `.list`, `arc_solve.zig` emitted an RC `.read` on `data_alias`, forcing `data_alias` out of `representation_alias` and preventing `arc_dismantle.zig` from taking `data[1]` into `entries`. `dict_ensure_capacity` and `Builtin.Set.reserve` therefore kept `borrowed=1` (`rc == 2`), causing `listReserve` to shrink capacity.
+- **Regression test(s):** `31fee4f62d` (`src/lir/arc.zig`: `"RC list representation field read after reserve does not block field take or parameter benefit"`, `"RC representation-only list field read after list_reserve does not retain or extend struct lifetime"`; `test/echo/set_reserve_preserves_capacity.roc` + 3 `parallel_cli_runner.zig` entries; `src/eval/test/eval_set_tests.zig`: `"Set.reserve preserves excess capacity on unique colliding set"`; verified pre-fix failure on `ff836d560a` and `setCollisions` crash replay `crash-869ce582435468f1367598b842136df74f6376b3`, and post-fix pass including `ROC_VERIFY_ARC=1`)
+- **Fix commit(s):** `31fee4f62d` (`src/lir/arc_solve.zig`: `UniqueFact.field_repr` + `Solution.representation_list_field`; `src/lir/arc_dismantle.zig` + `src/lir/arc.zig`: skip `noteFieldRead`/projection/liveness/`ReadBeforeRebindGraph` for `isRepresentationListField`; `src/lir/arc_certify.zig`: `isFieldUntaken` + shell-backed/unbacked `.list`/`.list_of_zst` field binding in `bindPayloadReadWithShell`; `design.md`)
+
 ### Smaller `builtin-oracles` compiler/doc commits to verify against `origin/main` before filing
 - `0530adfaa4`: Exempt only maybe-initialized join parameters from read-based release
 - `585c1e3fea`: Treat checked float arithmetic as a compiler invariant in every backend
@@ -166,4 +173,4 @@
 - [x] **T-arc-field-take** (`#13722`): `post-check arc` panic `ARC field take reached an absent aggregate resource` on `dictInsertAlias`, `dictInsertOverwriteRefcounted`, `dictOps`, `dictRefcountAlias` (`67324898e1`; initial comment: https://github.com/roc-lang/roc/issues/13722#issuecomment-7860433976—post follow-up comment with fix SHA)
 - [x] **T-http-header-u64**: `Encoding.HttpHeaderEncoding.parse_u64` calls unguarded `u64_from_str`, accepting Roc literal syntax (`2_7`) in RFC 9110 headers (`heHttpHeader`, `562ff540ca`)
 - [x] **T-arc-setbuild-field-death**: ARC misses field-death release of dead unique `list` after `Set.from_list(list)` while sibling `keeper` stays live (`elemsSetBuild`, `b855e6478f`)
-- [ ] **T-arc-setreserve-uniqueness**: ARC loses uniqueness on `prepared.entries` entering `Set.reserve`, shrinking capacity (`setCollisions`)
+- [x] **T-arc-setreserve-uniqueness**: ARC loses uniqueness on `prepared.entries` entering `Set.reserve`, shrinking capacity (`setCollisions`, `31fee4f62d`)
