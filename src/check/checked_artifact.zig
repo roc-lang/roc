@@ -14517,6 +14517,19 @@ const EvidencePass = struct {
         }
     };
 
+    const DeferredCodecCallableCall = struct {
+        /// Index in `StaticDispatchPlanTable.generated_codec_calls`.
+        call: u32,
+        target: static_dispatch.MethodTarget,
+        evidence_var: Var,
+        renamings_start: u32,
+        renamings_len: u32,
+
+        fn orderByCall(call: u32, deferred: DeferredCodecCallableCall) std.math.Order {
+            return std.math.order(call, deferred.call);
+        }
+    };
+
     const ChainLevel = struct {
         params: []const EvidenceParam,
         by_dispatcher: DispatcherParams,
@@ -14668,6 +14681,15 @@ const EvidencePass = struct {
     /// Generated codec calls on a type variable of the definition whose
     /// dispatch selects their contract, linked by that site's chain.
     forwarded_codec_calls: std.ArrayListUnmanaged(ForwardedCodecCall) = .empty,
+    /// Generated codec derivations currently active in `linkForwardedCodecCalls`,
+    /// guarding re-entrant cycles when a callable inside a contract requires
+    /// the same contract via an evidence parameter.
+    codec_derivations_linking: collections.DenseMapUnmanaged(static_dispatch.GeneratedCodecDerivationId, void) = .empty,
+    /// Generated codec calls to concrete procedures, local procedures, or
+    /// callable bindings whose nested obligations may reference type variables
+    /// of the definition whose dispatch selects their contract, linked by that
+    /// site's chain.
+    deferred_codec_callable_calls: std.ArrayListUnmanaged(DeferredCodecCallableCall) = .empty,
 
     const EvidenceParam = dispatch_evidence.EvidenceParam;
     /// The generated-codec derivation each kind selected for one
@@ -14766,6 +14788,8 @@ const EvidencePass = struct {
         self.target_by_fn_var.deinit();
         self.generated_codec_by_source.deinit();
         self.forwarded_codec_calls.deinit(self.allocator);
+        self.codec_derivations_linking.deinit(self.allocator);
+        self.deferred_codec_callable_calls.deinit(self.allocator);
         self.where_method_use_by_fn_var.deinit();
         self.where_method_use_by_fn_root.deinit();
         self.local_value_scheme_by_var.deinit();
@@ -15039,7 +15063,7 @@ const EvidencePass = struct {
             try self.resolveIteratorPlan(@fromBackingInt(@intCast(raw)), &.{}, .commit);
         }
 
-        self.retireUnreachedForwardedCodecCalls();
+        try self.retireUnreachedForwardedCodecCalls();
         if (builtin.mode == .debug) try self.debugVerifyGeneratedCodecContracts();
 
         self.recordForwardedRequirements();
@@ -15607,25 +15631,19 @@ const EvidencePass = struct {
                 const evidence_var: Var = @fromBackingInt(@intCast(source_call.evidence_var));
                 switch (target.kind) {
                     .procedure, .local_proc, .callable_binding => {
-                        const node_id = try self.evidenceNodeForTarget(
-                            target,
-                            call.dispatcher_ty,
-                            evidence_var,
-                            .{
-                                .callable_ty = call.callable_ty,
-                                .renamings = module_env.generated_codec_renamings.items()[source_derivation.renamings_start..][0..source_derivation.renamings_len],
-                            },
-                            .derivation,
-                            .commit,
-                        );
-                        switch (self.evidence_nodes.items[@backingInt(node_id)].nested) {
-                            .resolved => {},
-                            .from_callable, .through_alias => checkedArtifactInvariant(
-                                "generated codec method evidence was not resolved at its checked call edge",
-                                .{},
-                            ),
-                        }
-                        call.resolution = .{ .callable = node_id };
+                        // A callable target inside a generated codec may have
+                        // nested obligations on a type variable of the
+                        // definition whose dispatch selects this contract
+                        // (e.g. `Dict.insert` needing `k.is_eq`/`k.to_hash`).
+                        // Defer evidence linking until `linkForwardedCodecCalls`
+                        // supplies the selecting site's chain.
+                        try self.deferred_codec_callable_calls.append(self.allocator, .{
+                            .call = derivation.calls.start + @as(u32, @intCast(call_index)),
+                            .target = target,
+                            .evidence_var = evidence_var,
+                            .renamings_start = source_derivation.renamings_start,
+                            .renamings_len = source_derivation.renamings_len,
+                        });
                     },
                     .structural => |kind| {
                         const expected_kind: static_dispatch.GeneratedCodecDerivationKind = switch (kind) {
@@ -15656,24 +15674,65 @@ const EvidencePass = struct {
         derivation_id: static_dispatch.GeneratedCodecDerivationId,
         chain: []const ChainLevel,
     ) Allocator.Error!void {
-        if (self.forwarded_codec_calls.items.len == 0) return;
+        if (self.forwarded_codec_calls.items.len == 0 and self.deferred_codec_callable_calls.items.len == 0) return;
+        const module_env = self.module.moduleEnvConst();
         var pending = std.ArrayListUnmanaged(static_dispatch.GeneratedCodecDerivationId).empty;
         defer pending.deinit(self.allocator);
-        var visited = collections.DenseMapUnmanaged(static_dispatch.GeneratedCodecDerivationId, void).empty;
-        defer visited.deinit(self.allocator);
+        var entered = std.ArrayListUnmanaged(static_dispatch.GeneratedCodecDerivationId).empty;
+        defer {
+            for (entered.items) |id| _ = self.codec_derivations_linking.remove(id);
+            entered.deinit(self.allocator);
+        }
+        if ((try self.codec_derivations_linking.getOrPut(self.allocator, derivation_id)).found_existing) return;
+        try entered.append(self.allocator, derivation_id);
         try pending.append(self.allocator, derivation_id);
-        try visited.put(self.allocator, derivation_id, {});
         var reaches_forwarded = false;
         while (pending.pop()) |id| {
             const derivation = self.plan_table.generated_codec_derivations.items()[@backingInt(id)];
             const calls = self.plan_table.generated_codec_calls.items()[derivation.calls.start..][0..derivation.calls.len];
             for (calls) |call| switch (call.resolution) {
-                .structural => |nested| if (!(try visited.getOrPut(self.allocator, nested)).found_existing) try pending.append(self.allocator, nested),
+                .structural => |nested| if (!(try self.codec_derivations_linking.getOrPut(self.allocator, nested)).found_existing) {
+                    try entered.append(self.allocator, nested);
+                    try pending.append(self.allocator, nested);
+                },
                 .forwarded => reaches_forwarded = true,
-                .pending, .checked_error, .callable => {},
+                .callable => |node_id| if (try self.evidenceNodeHasConstraint(node_id)) {
+                    reaches_forwarded = true;
+                },
+                .pending, .checked_error => {},
             };
-            // `forwarded_codec_calls` is in call order, so this contract's
-            // calls are one contiguous run of it.
+            // Both `deferred_codec_callable_calls` and `forwarded_codec_calls`
+            // are in call order, so this contract's calls are one contiguous
+            // run of each.
+            const first_deferred = std.sort.lowerBound(DeferredCodecCallableCall, self.deferred_codec_callable_calls.items, derivation.calls.start, DeferredCodecCallableCall.orderByCall);
+            for (self.deferred_codec_callable_calls.items[first_deferred..]) |deferred| {
+                if (deferred.call >= derivation.calls.start + derivation.calls.len) break;
+                const call = &self.plan_table.generated_codec_calls.items()[deferred.call];
+                if (call.resolution != .pending) continue;
+                const saved_chain = self.current_chain;
+                self.current_chain = chain;
+                defer self.current_chain = saved_chain;
+                const node_id = try self.evidenceNodeForTarget(
+                    deferred.target,
+                    call.dispatcher_ty,
+                    deferred.evidence_var,
+                    .{
+                        .callable_ty = call.callable_ty,
+                        .renamings = module_env.generated_codec_renamings.items()[deferred.renamings_start..][0..deferred.renamings_len],
+                    },
+                    .derivation,
+                    .commit,
+                );
+                switch (self.evidence_nodes.items[@backingInt(node_id)].nested) {
+                    .resolved, .through_alias => {},
+                    .from_callable => checkedArtifactInvariant(
+                        "generated codec method evidence was not resolved at its checked call edge",
+                        .{},
+                    ),
+                }
+                call.resolution = .{ .callable = node_id };
+                if (try self.evidenceNodeHasConstraint(node_id)) reaches_forwarded = true;
+            }
             const first = std.sort.lowerBound(ForwardedCodecCall, self.forwarded_codec_calls.items, derivation.calls.start, ForwardedCodecCall.orderByCall);
             for (self.forwarded_codec_calls.items[first..]) |forwarded| {
                 if (forwarded.call >= derivation.calls.start + derivation.calls.len) break;
@@ -15714,12 +15773,103 @@ const EvidencePass = struct {
         if (reaches_forwarded) self.plan_table.generated_codec_derivations.items()[@backingInt(derivation_id)].forwarded = true;
     }
 
-    /// A forwarded call no site's chain linked belongs to a contract whose
-    /// dispatch no template reaches; nothing lowers it.
-    fn retireUnreachedForwardedCodecCalls(self: *EvidencePass) void {
+    fn evidenceNodeHasConstraint(self: *EvidencePass, root: static_dispatch.EvidenceNodeId) Allocator.Error!bool {
+        var pending = std.ArrayListUnmanaged(static_dispatch.EvidenceNodeId).empty;
+        defer pending.deinit(self.allocator);
+        var visited = collections.DenseMapUnmanaged(static_dispatch.EvidenceNodeId, void).empty;
+        defer visited.deinit(self.allocator);
+        var spans = std.ArrayListUnmanaged(artifact_serialize.Span).empty;
+        defer spans.deinit(self.allocator);
+        try pending.append(self.allocator, root);
+        try visited.put(self.allocator, root, {});
+        while (pending.pop()) |node_id| {
+            const node = self.evidence_nodes.items[@backingInt(node_id)];
+            switch (node.nested) {
+                .from_callable => {},
+                .resolved, .through_alias => |span| try spans.append(self.allocator, span),
+            }
+            while (spans.pop()) |span| {
+                for (self.evidence_refs.items[span.start..][0..span.len]) |ref| {
+                    switch (ref.resolution) {
+                        .constraint => return true,
+                        .direct => |nested_node| if (!(try visited.getOrPut(self.allocator, nested_node)).found_existing) {
+                            try pending.append(self.allocator, nested_node);
+                        },
+                        .structural => |structural| if (structural.generated_codec_derivation) |nested| {
+                            if (self.plan_table.generated_codec_derivations.items()[@backingInt(nested)].forwarded) return true;
+                        },
+                        .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
+                    }
+                    if (ref.callable_contracts.len != 0) try spans.append(self.allocator, ref.callable_contracts);
+                }
+            }
+        }
+        return false;
+    }
+
+    /// A forwarded or callable codec call no site's chain linked belongs to a
+    /// contract whose dispatch no template reaches: resolve any deferred
+    /// callable calls chain-free, and retire unreached forwarded calls.
+    fn retireUnreachedForwardedCodecCalls(self: *EvidencePass) Allocator.Error!void {
+        const module_env = self.module.moduleEnvConst();
+        for (self.deferred_codec_callable_calls.items) |deferred| {
+            const call = &self.plan_table.generated_codec_calls.items()[deferred.call];
+            if (call.resolution != .pending) continue;
+            const saved_chain = self.current_chain;
+            self.current_chain = &.{};
+            defer self.current_chain = saved_chain;
+            const node_id = try self.evidenceNodeForTarget(
+                deferred.target,
+                call.dispatcher_ty,
+                deferred.evidence_var,
+                .{
+                    .callable_ty = call.callable_ty,
+                    .renamings = module_env.generated_codec_renamings.items()[deferred.renamings_start..][0..deferred.renamings_len],
+                },
+                .derivation,
+                .commit,
+            );
+            switch (self.evidence_nodes.items[@backingInt(node_id)].nested) {
+                .resolved, .through_alias => {},
+                .from_callable => checkedArtifactInvariant(
+                    "generated codec method evidence was not resolved at its checked call edge",
+                    .{},
+                ),
+            }
+            call.resolution = .{ .callable = node_id };
+        }
         for (self.forwarded_codec_calls.items) |forwarded| {
             const call = &self.plan_table.generated_codec_calls.items()[forwarded.call];
             if (call.resolution == .pending) call.resolution = .checked_error;
+        }
+        // Re-entrant codec cycles (e.g. a format method requiring the
+        // enclosing contract's encoder) may leave an outer contract's
+        // `forwarded` flag unset until the inner cycle finishes linking.
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (self.plan_table.generated_codec_derivations.items()) |*derivation| {
+                if (derivation.forwarded) continue;
+                const calls = self.plan_table.generated_codec_calls.items()[derivation.calls.start..][0..derivation.calls.len];
+                for (calls) |call| switch (call.resolution) {
+                    .forwarded => {
+                        derivation.forwarded = true;
+                        changed = true;
+                        break;
+                    },
+                    .structural => |nested| if (self.plan_table.generated_codec_derivations.items()[@backingInt(nested)].forwarded) {
+                        derivation.forwarded = true;
+                        changed = true;
+                        break;
+                    },
+                    .callable => |node_id| if (try self.evidenceNodeHasConstraint(node_id)) {
+                        derivation.forwarded = true;
+                        changed = true;
+                        break;
+                    },
+                    .pending, .checked_error => {},
+                };
+            }
         }
     }
 
@@ -15757,8 +15907,8 @@ const EvidencePass = struct {
                             ),
                         }
                         switch (node.nested) {
-                            .resolved => {},
-                            .from_callable, .through_alias => checkedArtifactInvariant(
+                            .resolved, .through_alias => {},
+                            .from_callable => checkedArtifactInvariant(
                                 "checked generated codec callable retained unresolved nested evidence",
                                 .{},
                             ),
@@ -16961,7 +17111,7 @@ const EvidencePass = struct {
             }
             frames.deinit(self.allocator);
         }
-        switch (try self.beginEvidenceNode(target, dispatcher_ty, constraint_fn_var, contract, selection)) {
+        switch (try self.beginEvidenceNode(target, dispatcher_ty, constraint_fn_var, if (contract) |named| named.callable_ty else null, if (contract) |named| named.renamings else &.{}, selection)) {
             .done => |node_id| return node_id,
             .record => |frame| try frames.append(self.allocator, frame),
         }
@@ -16978,16 +17128,30 @@ const EvidencePass = struct {
             if (frame.next < frame.params.items.len) {
                 const param = frame.params.items[frame.next];
                 frame.next += 1;
-                const context = try self.evidenceContextForRecordParam(frame.pairs, param);
+                const context = try self.evidenceContextForRecordParam(frame.pairs, frame.renamings, param);
                 switch (try self.resolveObligationStep(context.var_, context.dispatcher_ty, context.method, context.structural_kind, context.fresh_fn_var, context.literal_kind, self.current_chain, nested_policy)) {
                     .resolved => |resolution| frame.entries.appendAssumeCapacity(self.evidenceFromResolution(context, resolution orelse
                         checkedArtifactInvariant("committed evidence resolution was not total", .{}))),
-                    .node => |request| switch (try self.beginEvidenceNode(request.target, request.dispatcher_ty, request.constraint_fn_var, null, request.selection)) {
-                        .done => |node_id| frame.entries.appendAssumeCapacity(self.evidenceFromResolution(context, .{ .direct_pending = node_id })),
-                        .record => |nested| {
-                            frame.pending = context;
-                            try frames.append(self.allocator, nested);
-                        },
+                    .node => |request| {
+                        // A body-local method record instantiated via `receiverContext`
+                        // substitutes enclosing rigid context variables directly in `pairs`
+                        // without copying the enclosing `where` clause's `fn_var`, leaving
+                        // checking to discharge that requirement on the enclosing call site.
+                        const source_dispatcher = param.constraint.openRowValue() orelse param.dispatcher_var;
+                        const node_selection: MethodTargetSelection = if (request.selection == .dispatch_edge and
+                            param.constraint.origin == .where_clause and
+                            self.pairForResolved(frame.pairs, self.types.resolveVar(param.constraint.fn_var).var_) == null and
+                            self.types.resolveVar(context.var_).var_ != self.types.resolveVar(source_dispatcher).var_)
+                            .publication
+                        else
+                            request.selection;
+                        switch (try self.beginEvidenceNode(request.target, request.dispatcher_ty, request.constraint_fn_var, null, frame.renamings, node_selection)) {
+                            .done => |node_id| frame.entries.appendAssumeCapacity(self.evidenceFromResolution(context, .{ .direct_pending = node_id })),
+                            .record => |nested| {
+                                frame.pending = context;
+                                try frames.append(self.allocator, nested);
+                            },
+                        }
                     },
                 }
                 continue;
@@ -17072,15 +17236,15 @@ const EvidencePass = struct {
         target: static_dispatch.MethodTarget,
         dispatcher_ty: ?CheckedTypeId,
         constraint_fn_var: ?Var,
-        contract: ?ContractCallable,
+        contract_callable_ty: ?CheckedTypeId,
+        renamings: []const ModuleEnv.GeneratedCodecRenaming,
         selection: MethodTargetSelection,
     ) Allocator.Error!EvidenceNodeStart {
         if (target.kind == .structural) {
             checkedArtifactInvariant("structural method registry result reached the callable evidence-node graph", .{});
         }
-        const renamings: []const ModuleEnv.GeneratedCodecRenaming = if (contract) |named| named.renamings else &.{};
-        const callable_ty = if (contract) |named| named.callable_ty else if (constraint_fn_var) |fn_var|
-            self.checked_types.rootForSourceVar(self.module, fn_var) orelse
+        const callable_ty = contract_callable_ty orelse if (constraint_fn_var) |fn_var|
+            self.checked_types.rootForSourceVar(self.module, self.renamedVar(renamings, fn_var)) orelse
                 checkedArtifactInvariant("checked direct evidence callable type was not published", .{})
         else
             null;
@@ -17429,7 +17593,7 @@ const EvidencePass = struct {
         param: EvidenceParam,
         policy: UnpinnedPolicy,
     ) Allocator.Error!?static_dispatch.CheckedEvidence {
-        const context = try self.evidenceContextForRecordParam(pairs, param);
+        const context = try self.evidenceContextForRecordParam(pairs, &.{}, param);
         const resolution = (try self.resolveObligation(context.var_, context.dispatcher_ty, context.method, context.structural_kind, context.fresh_fn_var, context.literal_kind, self.current_chain, policy)) orelse return null;
         var evidence = self.evidenceFromResolution(context, resolution);
         if (param.callable_contracts.len != 0) {
@@ -17495,6 +17659,7 @@ const EvidencePass = struct {
     fn evidenceContextForRecordParam(
         self: *EvidencePass,
         pairs: []const ModuleEnv.SchemeUsePair,
+        renamings: []const ModuleEnv.GeneratedCodecRenaming,
         param: EvidenceParam,
     ) Allocator.Error!EvidenceContext {
         const dispatcher_root = self.types.resolveVar(param.dispatcher_var).var_;
@@ -17512,9 +17677,9 @@ const EvidencePass = struct {
         // "Methods On Open Rows").
         if (param.constraint.openRowValue()) |value| {
             const fresh_value = self.pairForResolved(pairs, self.types.resolveVar(value).var_) orelse value;
-            return try self.evidenceContext(param, fresh_value, fresh_fn);
+            return try self.evidenceContext(param, fresh_value, fresh_fn, renamings);
         }
-        return try self.evidenceContext(param, fresh_dispatcher, fresh_fn);
+        return try self.evidenceContext(param, fresh_dispatcher, fresh_fn, renamings);
     }
 
     /// One obligation of an instantiated scheme, ready to resolve.
@@ -17522,6 +17687,7 @@ const EvidencePass = struct {
         param: EvidenceParam,
         var_: Var,
         fresh_fn_var: ?Var,
+        renamings: []const ModuleEnv.GeneratedCodecRenaming,
         /// The kind of source literal the obligation converts, if any.
         literal_kind: ?LiteralKind,
         method: canonical.MethodNameId,
@@ -17529,16 +17695,23 @@ const EvidencePass = struct {
         dispatcher_ty: CheckedTypeId,
     };
 
-    fn evidenceContext(self: *EvidencePass, param: EvidenceParam, var_: Var, fresh_fn_var: ?Var) Allocator.Error!EvidenceContext {
+    fn evidenceContext(
+        self: *EvidencePass,
+        param: EvidenceParam,
+        var_: Var,
+        fresh_fn_var: ?Var,
+        renamings: []const ModuleEnv.GeneratedCodecRenaming,
+    ) Allocator.Error!EvidenceContext {
         const idents = self.module.identStoreConst();
         return .{
             .param = param,
             .var_ = var_,
             .fresh_fn_var = fresh_fn_var,
+            .renamings = renamings,
             .literal_kind = param.constraint.origin.literalKind(),
             .method = try self.names.internMethodIdent(idents, param.constraint.fn_name),
             .structural_kind = self.structuralKindForMethodIdent(param.constraint.fn_name),
-            .dispatcher_ty = self.checked_types.rootForSourceVar(self.module, var_) orelse
+            .dispatcher_ty = self.checked_types.rootForSourceVar(self.module, self.renamedVar(renamings, var_)) orelse
                 checkedArtifactInvariant("checked scheme evidence dispatcher type was not published", .{}),
         };
     }
@@ -17622,7 +17795,7 @@ const EvidencePass = struct {
         fresh_fn_var: ?Var,
         policy: UnpinnedPolicy,
     ) Allocator.Error!?static_dispatch.CheckedEvidence {
-        const context = try self.evidenceContext(param, var_, fresh_fn_var);
+        const context = try self.evidenceContext(param, var_, fresh_fn_var, &.{});
         const resolution = (try self.resolveObligation(var_, context.dispatcher_ty, context.method, context.structural_kind, fresh_fn_var, context.literal_kind, self.current_chain, policy)) orelse return null;
         return self.evidenceFromResolution(context, resolution);
     }
@@ -17650,7 +17823,7 @@ const EvidencePass = struct {
                 } },
                 .structural => |kind| blk: {
                     const callable_var = self.codecRelationCallable(fresh_fn_var orelse param.constraint.fn_var);
-                    const callable_ty = self.checked_types.rootForSourceVar(self.module, callable_var) orelse
+                    const callable_ty = self.checked_types.rootForSourceVar(self.module, self.renamedVar(context.renamings, callable_var)) orelse
                         checkedArtifactInvariant("checked structural evidence callable type was not published", .{});
                     break :blk .{ .structural = .{
                         .derivation = kind,

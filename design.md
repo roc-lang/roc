@@ -11038,49 +11038,68 @@ its copy. A leaf whose variable declares no such
 requirement, or one whose declared signature is not this codec's (another
 format's encoding, or `encoder_for` where parsing needs `parser_for`), is
 reported as a missing method on the receiver. Such a call is a forwarded edge
-authored by the checker: publication links it, through the evidence chain of
-the site whose dispatch selects the contract, to the enclosing definition's
-evidence parameter for that requirement (`GeneratedCodecCallResolution.forwarded`
-names an `evidence_refs` entry whose resolution is `.constraint`), and marks
-the selected contract `forwarded`. A forwarded leaf leaves the relation's
-validity independent of the variable's instantiation, so a definition-scope
-codec relation whose only quantified inputs are such variables, or variables
-of their declared signatures, is validated once in the definition and is not
-captured into the scheme for each use to validate again; an inferred
+authored by the checker: publication defers both forwarded calls on type
+variables and calls to `.procedure`, `.local_proc`, and `.callable_binding`
+targets (`DeferredCodecCallableCall`) until template schemas are published, then
+links them in `linkForwardedCodecCalls` through the evidence chain of the site
+whose dispatch selects the contract. Forwarded calls link to the enclosing
+definition's evidence parameter (`GeneratedCodecCallResolution.forwarded` names
+an `evidence_refs` entry whose resolution is `.constraint`), and callable
+targets resolve their nested obligations against that same chain, marking any
+contract that reaches a `.forwarded` entry or a nested `.constraint` inside a
+`.callable` evidence node (`evidenceNodeHasConstraint`) `forwarded`, with cyclic
+linking guarded (`codec_derivations_linking`) and `.forwarded` propagated to
+fixpoint over nested `.structural` and `.callable` edges when retiring unreached
+contracts (`retireUnreachedForwardedCodecCalls`). A forwarded leaf leaves the
+relation's validity independent of the variable's instantiation, so a
+definition-scope codec relation whose only quantified inputs are such variables,
+or variables of their declared signatures, is validated once in the definition
+and is not captured into the scheme for each use to validate again; an inferred
 quantified variable has no declared requirement and keeps the per-use
 relation. A use of the definition then costs what a use of a definition that
 dispatches on the variable directly costs: one supplied evidence entry per
 declared requirement.
 
 Lowering instantiates a forwarded contract per specialization of the enclosing
-definition. Monotype materializes the evidence of every forwarded call of the
-selected contract and of the contracts it nests where the site's structural
-evidence is materialized, against the site's own evidence chain, and carries
-it with that evidence in a fixed order (contracts in first-visit order of a
-depth-first walk over nested calls, each contract's calls in order). Equal
-contracts list their forwarded calls in the same order, so evidence equality
-and stored-function evidence compare and store that vector positionally. A
-forwarded call reads its target from the vector: a method target is the
-codec of the occurrence the call's subject is related to, and a structural
-derivation is walked as a nested contract under its own vector. The walk
-selects a forwarded call by its subject's class alone; Phase B writes and
-reads every occurrence of one type through the codec prepared for it, so a
-concrete occurrence of the type the variable takes is covered by the
-forwarded codec. Such an
-instantiation is never shared through the boundary-class cache, since it holds
-one site's evidence. A forwarded leaf whose evidence is a checked error or an
-unreachable value makes the whole structural evidence that error, so the
-dispatch that selects it crashes before it would build the codec. Boxy's
-generated codec family treats each forwarded subject as one of its type
-variables and captures one dictionary per forwarded call after its local
-procedure values: the use that builds the family's constructor supplies each
-from its own dictionary for the variable's requirement. The family's list
-operations take their item descriptor, since an item can hold such a
-variable. A compile-time constant holding such a codec's runtime stores it in
-each strategy's own form (Stored Function Values): `.boxy` stores the runtime
-worker's recipe, whose captures include the forwarded dictionaries the
-constructor captured, and `.lss` stores the generated runtime with the evidence
-of the procedure that built it, which Monotype restores it against.
+definition. Monotype materializes the evidence of every forwarded call and every
+nested `.constraint` inside `.callable` evidence nodes (including through nested
+`.structural` derivations) of the selected contract and of the contracts it
+nests into a `ForwardedCodecVector` where the site's structural evidence is
+materialized, against the site's own evidence chain, and carries it with that
+evidence in a fixed order (contracts in first-visit order of a depth-first walk
+over nested calls, each contract's calls in order, and nested `.callable`
+constraint entries in depth-first span order). Indirect reads via
+`checkedEvidenceRefIndex` inside an active codec contract remap through that
+vector (`ForwardedCodecVector.find`). Equal contracts list their forwarded calls
+in the same order, so evidence equality and stored-function evidence compare and
+store that vector positionally. A forwarded call reads its target from the
+vector: a method target is the codec of the occurrence the call's subject is
+related to, and a structural derivation is walked as a nested contract under
+its own vector. The walk selects a forwarded call by its subject's class alone;
+Phase B writes and reads every occurrence of one type through the codec prepared
+for it, so a concrete occurrence of the type the variable takes is covered by
+the forwarded codec. Such an instantiation is never shared through the
+boundary-class cache, since it holds one site's evidence. A forwarded leaf
+whose evidence is a checked error or an unreachable value makes the whole
+structural evidence that error, so the dispatch that selects it crashes before
+it would build the codec. Boxy's generated codec family expands each forwarded
+subject and `.callable` `.constraint` dispatcher through aliases and open rows to
+its variable leaves (`forwardedSubjects`), treats those subjects as type
+variables of the family, captures one dictionary per forwarded call after its
+local procedure values, and additionally collects one `DictSlot` (mapped into
+`inputLayout.dicts`) per `.constraint` ref inside its `.callable` targets and
+their nested `.structural` derivations (`collectNodeDictSlots`, reading
+`dictionaryOfRef` -> `dictInputWord` inside `.codec` workers and adapting via
+the param's callable type for both direct `.resolved` procedures and
+`.through_alias` edges): the use that builds the family's constructor supplies
+each via `dictionaryOfRef` from its own dictionary for the variable's
+requirement. The family's list operations take their item descriptor, since an
+item can hold such a variable. A compile-time constant holding such a codec's
+runtime stores it in each strategy's own form (Stored Function Values): `.boxy`
+stores the runtime worker's recipe, whose captures include the forwarded
+dictionaries the constructor captured, and `.lss` stores the generated runtime
+with the evidence of the procedure that built it, which Monotype restores it
+against.
 
 A `ParseTagUnionSpec` describes exactly one union. A payload that is itself a
 tag union is parsed with that union's own spec, never with the enclosing

@@ -39,7 +39,13 @@ pub const tests = regression_cases ++
     underEachStrategy(root_returning_open_row_field_names_list) ++
     underEachStrategy(match_closed_var_widens_into_try) ++
     underEachStrategy(match_closed_var_in_branch_widens_into_try) ++
-    underEachStrategy(match_closed_var_in_polymorphic_branch_widens_into_try);
+    underEachStrategy(match_closed_var_in_polymorphic_branch_widens_into_try) ++
+    underEachStrategy(generic_dict_parser_forwards_key_eq_and_hash) ++
+    underEachStrategy(generic_set_parser_forwards_elem_eq_and_hash) ++
+    underEachStrategy(generic_codec_forwards_dictionaries_through_nested_structural_in_callable) ++
+    underEachStrategy(generic_through_alias_and_aliased_subject_codec) ++
+    underEachStrategy(generic_nested_structural_tuple_and_tag_key_codec) ++
+    underEachStrategy(cross_module_generic_through_alias_codec);
 
 /// `case` lowered with specialization, then without (`--specialize=no`).
 /// The wasm evaluator runs a module without the Boxy runtime object that a
@@ -3673,4 +3679,983 @@ const root_returning_open_row_field_names_list: TestCase = .{
     \\main = [f]
     ,
     .expected = .{ .inspect_str = "[<function>]" },
+};
+
+const generic_dict_parser_forwards_key_eq_and_hash: TestCase = .{
+    .name = "generic Dict parser forwards key is_eq and to_hash constraint dictionaries",
+    .source_kind = .module,
+    .source =
+    \\Counted := [Default].{
+    \\    missing_field : Counted, Str -> [Bad, MissingRequiredField(Str)]
+    \\    missing_field = |_, name| MissingRequiredField(name)
+    \\
+    \\    rename_field : Counted, Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    parse_str : Counted, State -> Try({ value : Str, rest : State }, [Bad, MissingRequiredField(Str)])
+    \\    parse_str = |_, state| take_token(state)
+    \\
+    \\    parse_u64 : Counted, State -> Try({ value : U64, rest : State }, [Bad, MissingRequiredField(Str)])
+    \\    parse_u64 = |_, state| {
+    \\        parts = take_token(state)?
+    \\        match U64.from_str(parts.value) {
+    \\            Ok(value) => Ok({ value, rest: parts.rest })
+    \\            Err(_) => Err(Bad)
+    \\        }
+    \\    }
+    \\
+    \\    parse_record_start : Counted, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_record_start = |_, state| take_count(state, "R")
+    \\
+    \\    parse_record_field : Counted,
+    \\    Encoding.FieldName.FieldNames(_shape),
+    \\    State -> Try(
+    \\        [
+    \\            Field({ field : Encoding.FieldName(_shape), rest : State }),
+    \\            TryField({ name : Str, rest : State }),
+    \\            TryFieldCaseless({ name : Str, rest : State }),
+    \\            Continue(State),
+    \\            Done(State),
+    \\        ],
+    \\        [Bad, MissingRequiredField(Str)],
+    \\    )
+    \\    parse_record_field = |_, _, state| {
+    \\        parts = take_token(state)?
+    \\        Ok(TryField({ name: parts.value, rest: parts.rest }))
+    \\    }
+    \\
+    \\    parse_record_after_field : Counted, State -> Try([Continue(State), Done(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_record_after_field = |_, _| Err(Bad)
+    \\
+    \\    skip_record_field : Counted, State -> Try(State, [Bad, MissingRequiredField(Str)])
+    \\    skip_record_field = |_, state| {
+    \\        parts = take_token(state)?
+    \\        Ok(parts.rest)
+    \\    }
+    \\
+    \\    parse_dict_start : Counted, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_dict_start = |_, state| take_count(state, "D")
+    \\
+    \\    parse_dict_next : Counted, State -> Try([Entry(State), Done(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_dict_next = |_, _| Err(Bad)
+    \\
+    \\    parse_dict_after_key : Counted, State -> Try(State, [Bad, MissingRequiredField(Str)])
+    \\    parse_dict_after_key = |_, state| Ok(state)
+    \\
+    \\    parse_dict_after_entry : Counted, State -> Try([Continue(State), Done(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_dict_after_entry = |_, _| Err(Bad)
+    \\
+    \\    parse_key_start : Counted, State -> Try(State, [Bad, MissingRequiredField(Str)])
+    \\    parse_key_start = |_, state| Ok(state)
+    \\}
+    \\
+    \\State := { raw : Str }
+    \\
+    \\take_token : State -> Try({ value : Str, rest : State }, [Bad, MissingRequiredField(Str)])
+    \\take_token = |state| {
+    \\    trimmed = Str.trim_start(state.raw)
+    \\    if Str.is_empty(trimmed) {
+    \\        return Err(Bad)
+    \\    }
+    \\    match Str.split_first(trimmed, " ") {
+    \\        Ok({ before, after }) => Ok({ value: before, rest: State.{ raw: after } })
+    \\        Err(NotFound) => Ok({ value: trimmed, rest: State.{ raw: "" } })
+    \\    }
+    \\}
+    \\
+    \\take_count : State, Str -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [Bad, MissingRequiredField(Str)])
+    \\take_count = |state, marker| {
+    \\    head = take_token(state)?
+    \\    if !Str.is_eq(head.value, marker) {
+    \\        return Err(Bad)
+    \\    }
+    \\    count = take_token(head.rest)?
+    \\    match U64.from_str(count.value) {
+    \\        Ok(len) => Ok(Counted({ len, rest: count.rest }))
+    \\        Err(_) => Err(Bad)
+    \\    }
+    \\}
+    \\
+    \\CustomKey := { id : U64, tag : Str }.{
+    \\    is_eq : CustomKey, CustomKey -> Bool
+    \\    is_eq = |a, b| a.id == b.id
+    \\
+    \\    to_hash : CustomKey, Hasher -> Hasher
+    \\    to_hash = |k, hasher| k.id.to_hash(hasher)
+    \\
+    \\    parser_for : _
+    \\}
+    \\
+    \\parse : Str -> Try(a, [Bad, MissingRequiredField(Str)])
+    \\    where [
+    \\        a.parser_for : Counted -> (State -> Try({ value : a, rest : State }, [Bad, MissingRequiredField(Str)])),
+    \\    ]
+    \\parse = |raw| {
+    \\    Shape : a
+    \\    parse_shape = Shape.parser_for(Counted.Default)
+    \\    parsed = parse_shape(State.{ raw })?
+    \\    Ok(parsed.value)
+    \\}
+    \\
+    \\parse_dict : Str -> Try(Dict(k, Str), [Bad, MissingRequiredField(Str)])
+    \\    where [
+    \\        k.is_eq : k, k -> Bool,
+    \\        k.to_hash : k, Hasher -> Hasher,
+    \\        k.parser_for : Counted -> (State -> Try({ value : k, rest : State }, [Bad, MissingRequiredField(Str)])),
+    \\    ]
+    \\parse_dict = |raw| parse(raw)
+    \\
+    \\main = {
+    \\    custom : Try(Dict(CustomKey, Str), [Bad, MissingRequiredField(Str)])
+    \\    custom = parse_dict("D 2 R 2 id 1 tag alpha first R 2 id 1 tag beta second")
+    \\    rec : Try(Dict({ x : U64 }, Str), [Bad, MissingRequiredField(Str)])
+    \\    rec = parse_dict("D 1 R 1 x 7 seven")
+    \\    match (custom, rec) {
+    \\        (Ok(c), Ok(r)) => Dict.len(c) == 1 and Dict.get(c, CustomKey.{ id: 1, tag: "gamma" }) == Ok("second") and Dict.get(r, { x: 7 }) == Ok("seven")
+    \\        _ => False
+    \\    }
+    \\}
+    ,
+    .expected = .{ .inspect_str = "True" },
+};
+
+const generic_set_parser_forwards_elem_eq_and_hash: TestCase = .{
+    .name = "generic Set parser forwards elem is_eq and to_hash constraint dictionaries",
+    .source_kind = .module,
+    .source =
+    \\Counted := [Default].{
+    \\    missing_field : Counted, Str -> [Bad, MissingRequiredField(Str)]
+    \\    missing_field = |_, name| MissingRequiredField(name)
+    \\
+    \\    rename_field : Counted, Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    parse_str : Counted, State -> Try({ value : Str, rest : State }, [Bad, MissingRequiredField(Str)])
+    \\    parse_str = |_, state| take_token(state)
+    \\
+    \\    parse_u64 : Counted, State -> Try({ value : U64, rest : State }, [Bad, MissingRequiredField(Str)])
+    \\    parse_u64 = |_, state| {
+    \\        parts = take_token(state)?
+    \\        match U64.from_str(parts.value) {
+    \\            Ok(value) => Ok({ value, rest: parts.rest })
+    \\            Err(_) => Err(Bad)
+    \\        }
+    \\    }
+    \\
+    \\    parse_record_start : Counted, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_record_start = |_, state| take_count(state, "R")
+    \\
+    \\    parse_record_field : Counted,
+    \\    Encoding.FieldName.FieldNames(_shape),
+    \\    State -> Try(
+    \\        [
+    \\            Field({ field : Encoding.FieldName(_shape), rest : State }),
+    \\            TryField({ name : Str, rest : State }),
+    \\            TryFieldCaseless({ name : Str, rest : State }),
+    \\            Continue(State),
+    \\            Done(State),
+    \\        ],
+    \\        [Bad, MissingRequiredField(Str)],
+    \\    )
+    \\    parse_record_field = |_, _, state| {
+    \\        parts = take_token(state)?
+    \\        Ok(TryField({ name: parts.value, rest: parts.rest }))
+    \\    }
+    \\
+    \\    parse_record_after_field : Counted, State -> Try([Continue(State), Done(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_record_after_field = |_, _| Err(Bad)
+    \\
+    \\    skip_record_field : Counted, State -> Try(State, [Bad, MissingRequiredField(Str)])
+    \\    skip_record_field = |_, state| {
+    \\        parts = take_token(state)?
+    \\        Ok(parts.rest)
+    \\    }
+    \\
+    \\    parse_list_start : Counted, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_list_start = |_, state| take_count(state, "L")
+    \\
+    \\    parse_list_next : Counted, State -> Try([Item(State), Done(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_list_next = |_, _| Err(Bad)
+    \\
+    \\    parse_list_after_item : Counted, State -> Try([Continue(State), Done(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_list_after_item = |_, _| Err(Bad)
+    \\}
+    \\
+    \\State := { raw : Str }
+    \\
+    \\take_token : State -> Try({ value : Str, rest : State }, [Bad, MissingRequiredField(Str)])
+    \\take_token = |state| {
+    \\    trimmed = Str.trim_start(state.raw)
+    \\    if Str.is_empty(trimmed) {
+    \\        return Err(Bad)
+    \\    }
+    \\    match Str.split_first(trimmed, " ") {
+    \\        Ok({ before, after }) => Ok({ value: before, rest: State.{ raw: after } })
+    \\        Err(NotFound) => Ok({ value: trimmed, rest: State.{ raw: "" } })
+    \\    }
+    \\}
+    \\
+    \\take_count : State, Str -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [Bad, MissingRequiredField(Str)])
+    \\take_count = |state, marker| {
+    \\    head = take_token(state)?
+    \\    if !Str.is_eq(head.value, marker) {
+    \\        return Err(Bad)
+    \\    }
+    \\    count = take_token(head.rest)?
+    \\    match U64.from_str(count.value) {
+    \\        Ok(len) => Ok(Counted({ len, rest: count.rest }))
+    \\        Err(_) => Err(Bad)
+    \\    }
+    \\}
+    \\
+    \\CustomKey := { id : U64, tag : Str }.{
+    \\    is_eq : CustomKey, CustomKey -> Bool
+    \\    is_eq = |a, b| a.id == b.id
+    \\
+    \\    to_hash : CustomKey, Hasher -> Hasher
+    \\    to_hash = |k, hasher| k.id.to_hash(hasher)
+    \\
+    \\    parser_for : _
+    \\}
+    \\
+    \\parse : Str -> Try(a, [Bad, MissingRequiredField(Str)])
+    \\    where [
+    \\        a.parser_for : Counted -> (State -> Try({ value : a, rest : State }, [Bad, MissingRequiredField(Str)])),
+    \\    ]
+    \\parse = |raw| {
+    \\    Shape : a
+    \\    parse_shape = Shape.parser_for(Counted.Default)
+    \\    parsed = parse_shape(State.{ raw })?
+    \\    Ok(parsed.value)
+    \\}
+    \\
+    \\parse_set : Str -> Try(Set(k), [Bad, MissingRequiredField(Str)])
+    \\    where [
+    \\        k.is_eq : k, k -> Bool,
+    \\        k.to_hash : k, Hasher -> Hasher,
+    \\        k.parser_for : Counted -> (State -> Try({ value : k, rest : State }, [Bad, MissingRequiredField(Str)])),
+    \\    ]
+    \\parse_set = |raw| parse(raw)
+    \\
+    \\main = {
+    \\    custom : Try(Set(CustomKey), [Bad, MissingRequiredField(Str)])
+    \\    custom = parse_set("L 2 R 2 id 1 tag alpha R 2 id 1 tag beta")
+    \\    match custom {
+    \\        Ok(s) => Set.len(s) == 1 and Set.contains(s, CustomKey.{ id: 1, tag: "gamma" })
+    \\        Err(_) => False
+    \\    }
+    \\}
+    ,
+    .expected = .{ .inspect_str = "True" },
+};
+
+const generic_codec_forwards_dictionaries_through_nested_structural_in_callable: TestCase = .{
+    .name = "generic codec forwards dictionaries through nested structural derivation inside callable target",
+    .source_kind = .module,
+    .source =
+    \\Counted := [Default].{
+    \\    missing_field : Counted, Str -> [Bad, MissingRequiredField(Str)]
+    \\    missing_field = |_, name| MissingRequiredField(name)
+    \\
+    \\    rename_field : Counted, Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    parse_str : Counted, State -> Try({ value : Str, rest : State }, [Bad, MissingRequiredField(Str)])
+    \\    parse_str = |_, state| take_token(state)
+    \\
+    \\    parse_u64 : Counted, State -> Try({ value : U64, rest : State }, [Bad, MissingRequiredField(Str)])
+    \\    parse_u64 = |_, state| {
+    \\        parts = take_token(state)?
+    \\        match U64.from_str(parts.value) {
+    \\            Ok(value) => Ok({ value, rest: parts.rest })
+    \\            Err(_) => Err(Bad)
+    \\        }
+    \\    }
+    \\
+    \\    parse_record_start : Counted, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_record_start = |_, state| take_count(state, "R")
+    \\
+    \\    parse_record_field : Counted,
+    \\    Encoding.FieldName.FieldNames(_shape),
+    \\    State -> Try(
+    \\        [
+    \\            Field({ field : Encoding.FieldName(_shape), rest : State }),
+    \\            TryField({ name : Str, rest : State }),
+    \\            TryFieldCaseless({ name : Str, rest : State }),
+    \\            Continue(State),
+    \\            Done(State),
+    \\        ],
+    \\        [Bad, MissingRequiredField(Str)],
+    \\    )
+    \\    parse_record_field = |_, _, state| {
+    \\        parts = take_token(state)?
+    \\        Ok(TryField({ name: parts.value, rest: parts.rest }))
+    \\    }
+    \\
+    \\    parse_record_after_field : Counted, State -> Try([Continue(State), Done(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_record_after_field = |_, _| Err(Bad)
+    \\
+    \\    skip_record_field : Counted, State -> Try(State, [Bad, MissingRequiredField(Str)])
+    \\    skip_record_field = |_, state| {
+    \\        parts = take_token(state)?
+    \\        Ok(parts.rest)
+    \\    }
+    \\
+    \\    parse_dict_start : Counted, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_dict_start = |_, state| take_count(state, "D")
+    \\
+    \\    parse_dict_next : Counted, State -> Try([Entry(State), Done(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_dict_next = |_, _| Err(Bad)
+    \\
+    \\    parse_dict_after_key : Counted, State -> Try(State, [Bad, MissingRequiredField(Str)])
+    \\    parse_dict_after_key = |_, state| Ok(state)
+    \\
+    \\    parse_dict_after_entry : Counted, State -> Try([Continue(State), Done(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_dict_after_entry = |_, _| Err(Bad)
+    \\
+    \\    parse_key_start : Counted, State -> Try(State, [Bad, MissingRequiredField(Str)])
+    \\    parse_key_start = |_, state| Ok(state)
+    \\}
+    \\
+    \\State := { raw : Str }
+    \\
+    \\take_token : State -> Try({ value : Str, rest : State }, [Bad, MissingRequiredField(Str)])
+    \\take_token = |state| {
+    \\    trimmed = Str.trim_start(state.raw)
+    \\    if Str.is_empty(trimmed) {
+    \\        return Err(Bad)
+    \\    }
+    \\    match Str.split_first(trimmed, " ") {
+    \\        Ok({ before, after }) => Ok({ value: before, rest: State.{ raw: after } })
+    \\        Err(NotFound) => Ok({ value: trimmed, rest: State.{ raw: "" } })
+    \\    }
+    \\}
+    \\
+    \\take_count : State, Str -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [Bad, MissingRequiredField(Str)])
+    \\take_count = |state, marker| {
+    \\    head = take_token(state)?
+    \\    if !Str.is_eq(head.value, marker) {
+    \\        return Err(Bad)
+    \\    }
+    \\    count = take_token(head.rest)?
+    \\    match U64.from_str(count.value) {
+    \\        Ok(len) => Ok(Counted({ len, rest: count.rest }))
+    \\        Err(_) => Err(Bad)
+    \\    }
+    \\}
+    \\
+    \\CustomKey := { id : U64, tag : Str }.{
+    \\    is_eq : CustomKey, CustomKey -> Bool
+    \\    is_eq = |a, b| a.id == b.id
+    \\
+    \\    to_hash : CustomKey, Hasher -> Hasher
+    \\    to_hash = |k, hasher| k.id.to_hash(hasher)
+    \\
+    \\    parser_for : _
+    \\}
+    \\
+    \\Wrap(a) := [Wrap(a)].{
+    \\    parser_for : Counted -> (State -> Try({ value : Wrap(a), rest : State }, [Bad, MissingRequiredField(Str)]))
+    \\        where [
+    \\            a.parser_for : Counted -> (State -> Try({ value : a, rest : State }, [Bad, MissingRequiredField(Str)])),
+    \\        ]
+    \\    parser_for = |fmt| |state| {
+    \\        Shape : a
+    \\        parsed = Shape.parser_for(fmt)(state)?
+    \\        Ok({ value: Wrap.Wrap(parsed.value), rest: parsed.rest })
+    \\    }
+    \\}
+    \\
+    \\parse : Str -> Try(a, [Bad, MissingRequiredField(Str)])
+    \\    where [
+    \\        a.parser_for : Counted -> (State -> Try({ value : a, rest : State }, [Bad, MissingRequiredField(Str)])),
+    \\    ]
+    \\parse = |raw| {
+    \\    Shape : a
+    \\    parse_shape = Shape.parser_for(Counted.Default)
+    \\    parsed = parse_shape(State.{ raw })?
+    \\    Ok(parsed.value)
+    \\}
+    \\
+    \\parse_wrapped_dict : Str -> Try({ inner : Wrap(Dict(k, Str)) }, [Bad, MissingRequiredField(Str)])
+    \\    where [
+    \\        k.is_eq : k, k -> Bool,
+    \\        k.to_hash : k, Hasher -> Hasher,
+    \\        k.parser_for : Counted -> (State -> Try({ value : k, rest : State }, [Bad, MissingRequiredField(Str)])),
+    \\    ]
+    \\parse_wrapped_dict = |raw| parse(raw)
+    \\
+    \\main = {
+    \\    parsed : Try({ inner : Wrap(Dict(CustomKey, Str)) }, [Bad, MissingRequiredField(Str)])
+    \\    parsed = parse_wrapped_dict("R 1 inner D 2 R 2 id 1 tag alpha first R 2 id 1 tag beta second")
+    \\    match parsed {
+    \\        Ok({ inner: Wrap.Wrap(d) }) =>
+    \\            Dict.len(d) == 1 and Dict.get(d, CustomKey.{ id: 1, tag: "gamma" }) == Ok("second")
+    \\        Err(_) => False
+    \\    }
+    \\}
+    ,
+    .expected = .{ .inspect_str = "True" },
+};
+
+const generic_through_alias_and_aliased_subject_codec: TestCase = .{
+    .name = "generic codec forwards dictionaries through exact procedure alias and type-variable alias subject",
+    .source_kind = .module,
+    .source =
+    \\Counted := [Default].{
+    \\    missing_field : Counted, Str -> [Bad, MissingRequiredField(Str)]
+    \\    missing_field = |_, name| MissingRequiredField(name)
+    \\
+    \\    rename_field : Counted, Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    parse_str : Counted, State -> Try({ value : Str, rest : State }, [Bad, MissingRequiredField(Str)])
+    \\    parse_str = |_, state| take_token(state)
+    \\
+    \\    parse_u64 : Counted, State -> Try({ value : U64, rest : State }, [Bad, MissingRequiredField(Str)])
+    \\    parse_u64 = |_, state| {
+    \\        parts = take_token(state)?
+    \\        match U64.from_str(parts.value) {
+    \\            Ok(value) => Ok({ value, rest: parts.rest })
+    \\            Err(_) => Err(Bad)
+    \\        }
+    \\    }
+    \\
+    \\    parse_record_start : Counted, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_record_start = |_, state| take_count(state, "R")
+    \\
+    \\    parse_record_field : Counted,
+    \\    Encoding.FieldName.FieldNames(_shape),
+    \\    State -> Try(
+    \\        [
+    \\            Field({ field : Encoding.FieldName(_shape), rest : State }),
+    \\            TryField({ name : Str, rest : State }),
+    \\            TryFieldCaseless({ name : Str, rest : State }),
+    \\            Continue(State),
+    \\            Done(State),
+    \\        ],
+    \\        [Bad, MissingRequiredField(Str)],
+    \\    )
+    \\    parse_record_field = |_, _, state| {
+    \\        parts = take_token(state)?
+    \\        Ok(TryField({ name: parts.value, rest: parts.rest }))
+    \\    }
+    \\
+    \\    parse_record_after_field : Counted, State -> Try([Continue(State), Done(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_record_after_field = |_, _| Err(Bad)
+    \\
+    \\    skip_record_field : Counted, State -> Try(State, [Bad, MissingRequiredField(Str)])
+    \\    skip_record_field = |_, state| {
+    \\        parts = take_token(state)?
+    \\        Ok(parts.rest)
+    \\    }
+    \\
+    \\    parse_dict_start : Counted, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_dict_start = |_, state| take_count(state, "D")
+    \\
+    \\    parse_dict_next : Counted, State -> Try([Entry(State), Done(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_dict_next = |_, _| Err(Bad)
+    \\
+    \\    parse_dict_after_key : Counted, State -> Try(State, [Bad, MissingRequiredField(Str)])
+    \\    parse_dict_after_key = |_, state| Ok(state)
+    \\
+    \\    parse_dict_after_entry : Counted, State -> Try([Continue(State), Done(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_dict_after_entry = |_, _| Err(Bad)
+    \\
+    \\    parse_key_start : Counted, State -> Try(State, [Bad, MissingRequiredField(Str)])
+    \\    parse_key_start = |_, state| Ok(state)
+    \\}
+    \\
+    \\State := { raw : Str }
+    \\
+    \\take_token : State -> Try({ value : Str, rest : State }, [Bad, MissingRequiredField(Str)])
+    \\take_token = |state| {
+    \\    trimmed = Str.trim_start(state.raw)
+    \\    if Str.is_empty(trimmed) {
+    \\        return Err(Bad)
+    \\    }
+    \\    match Str.split_first(trimmed, " ") {
+    \\        Ok({ before, after }) => Ok({ value: before, rest: State.{ raw: after } })
+    \\        Err(NotFound) => Ok({ value: trimmed, rest: State.{ raw: "" } })
+    \\    }
+    \\}
+    \\
+    \\take_count : State, Str -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [Bad, MissingRequiredField(Str)])
+    \\take_count = |state, marker| {
+    \\    head = take_token(state)?
+    \\    if !Str.is_eq(head.value, marker) {
+    \\        return Err(Bad)
+    \\    }
+    \\    count = take_token(head.rest)?
+    \\    match U64.from_str(count.value) {
+    \\        Ok(len) => Ok(Counted({ len, rest: count.rest }))
+    \\        Err(_) => Err(Bad)
+    \\    }
+    \\}
+    \\
+    \\CustomKey := { id : U64, tag : Str }.{
+    \\    is_eq : CustomKey, CustomKey -> Bool
+    \\    is_eq = |a, b| a.id == b.id
+    \\
+    \\    to_hash : CustomKey, Hasher -> Hasher
+    \\    to_hash = |k, hasher| k.id.to_hash(hasher)
+    \\
+    \\    parser_for : _
+    \\}
+    \\
+    \\parse_alias_impl : Counted -> (State -> Try({ value : AliasWrap(a), rest : State }, [Bad, MissingRequiredField(Str)]))
+    \\    where [
+    \\        a.parser_for : Counted -> (State -> Try({ value : a, rest : State }, [Bad, MissingRequiredField(Str)])),
+    \\    ]
+    \\parse_alias_impl = |fmt| |state| {
+    \\    Shape : a
+    \\    parsed = Shape.parser_for(fmt)(state)?
+    \\    Ok({ value: AliasWrap.AliasWrap(parsed.value), rest: parsed.rest })
+    \\}
+    \\
+    \\parse_alias_fwd : Counted -> (State -> Try({ value : AliasWrap(a), rest : State }, [Bad, MissingRequiredField(Str)]))
+    \\    where [
+    \\        a.parser_for : Counted -> (State -> Try({ value : a, rest : State }, [Bad, MissingRequiredField(Str)])),
+    \\    ]
+    \\parse_alias_fwd = parse_alias_impl
+    \\
+    \\AliasWrap(a) := [AliasWrap(a)].{
+    \\    parser_for : Counted -> (State -> Try({ value : AliasWrap(a), rest : State }, [Bad, MissingRequiredField(Str)]))
+    \\        where [
+    \\            a.parser_for : Counted -> (State -> Try({ value : a, rest : State }, [Bad, MissingRequiredField(Str)])),
+    \\        ]
+    \\    parser_for = parse_alias_fwd
+    \\}
+    \\
+    \\parse : Str -> Try(a, [Bad, MissingRequiredField(Str)])
+    \\    where [
+    \\        a.parser_for : Counted -> (State -> Try({ value : a, rest : State }, [Bad, MissingRequiredField(Str)])),
+    \\    ]
+    \\parse = |raw| {
+    \\    Shape : a
+    \\    parse_shape = Shape.parser_for(Counted.Default)
+    \\    parsed = parse_shape(State.{ raw })?
+    \\    Ok(parsed.value)
+    \\}
+    \\
+    \\AliasKey(k) : k
+    \\
+    \\parse_aliased : Str -> Try({ box : AliasWrap(Dict(AliasKey(k), Str)) }, [Bad, MissingRequiredField(Str)])
+    \\    where [
+    \\        k.is_eq : k, k -> Bool,
+    \\        k.to_hash : k, Hasher -> Hasher,
+    \\        k.parser_for : Counted -> (State -> Try({ value : k, rest : State }, [Bad, MissingRequiredField(Str)])),
+    \\    ]
+    \\parse_aliased = |raw| parse(raw)
+    \\
+    \\main = {
+    \\    parsed : Try({ box : AliasWrap(Dict(CustomKey, Str)) }, [Bad, MissingRequiredField(Str)])
+    \\    parsed = parse_aliased("R 1 box D 2 R 2 id 1 tag alpha first R 2 id 1 tag beta second")
+    \\    match parsed {
+    \\        Ok({ box: AliasWrap.AliasWrap(d) }) =>
+    \\            Dict.len(d) == 1 and Dict.get(d, CustomKey.{ id: 1, tag: "gamma" }) == Ok("second")
+    \\        Err(_) => False
+    \\    }
+    \\}
+    ,
+    .expected = .{ .inspect_str = "True" },
+};
+
+const generic_nested_structural_tuple_and_tag_key_codec: TestCase = .{
+    .name = "generic codec forwards dictionaries through nested tuple and tag-union key inside callable target",
+    .source_kind = .module,
+    .source =
+    \\Counted := [Default].{
+    \\    missing_field : Counted, Str -> [Bad, MissingRequiredField(Str)]
+    \\    missing_field = |_, name| MissingRequiredField(name)
+    \\
+    \\    rename_field : Counted, Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    parse_str : Counted, State -> Try({ value : Str, rest : State }, [Bad, MissingRequiredField(Str)])
+    \\    parse_str = |_, state| take_token(state)
+    \\
+    \\    parse_u64 : Counted, State -> Try({ value : U64, rest : State }, [Bad, MissingRequiredField(Str)])
+    \\    parse_u64 = |_, state| {
+    \\        parts = take_token(state)?
+    \\        match U64.from_str(parts.value) {
+    \\            Ok(value) => Ok({ value, rest: parts.rest })
+    \\            Err(_) => Err(Bad)
+    \\        }
+    \\    }
+    \\
+    \\    parse_tuple_start : Counted, State, U64 -> Try(State, [Bad, MissingRequiredField(Str)])
+    \\    parse_tuple_start = |_, state, len| {
+    \\        counted = take_count(state, "T")?
+    \\        match counted {
+    \\            Counted({ len: declared, rest }) => if declared == len Ok(rest) else Err(Bad)
+    \\            Uncounted(_) => Err(Bad)
+    \\        }
+    \\    }
+    \\
+    \\    parse_tuple_next : Counted, State, U64, U64 -> Try(State, [Bad, MissingRequiredField(Str)])
+    \\    parse_tuple_next = |_, state, _, _| Ok(state)
+    \\
+    \\    parse_tuple_end : Counted, State, U64 -> Try(State, [Bad, MissingRequiredField(Str)])
+    \\    parse_tuple_end = |_, state, _| Ok(state)
+    \\
+    \\    parse_record_start : Counted, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_record_start = |_, state| take_count(state, "R")
+    \\
+    \\    parse_record_field : Counted,
+    \\    Encoding.FieldName.FieldNames(_shape),
+    \\    State -> Try(
+    \\        [
+    \\            Field({ field : Encoding.FieldName(_shape), rest : State }),
+    \\            TryField({ name : Str, rest : State }),
+    \\            TryFieldCaseless({ name : Str, rest : State }),
+    \\            Continue(State),
+    \\            Done(State),
+    \\        ],
+    \\        [Bad, MissingRequiredField(Str)],
+    \\    )
+    \\    parse_record_field = |_, _, state| {
+    \\        parts = take_token(state)?
+    \\        Ok(TryField({ name: parts.value, rest: parts.rest }))
+    \\    }
+    \\
+    \\    parse_record_after_field : Counted, State -> Try([Continue(State), Done(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_record_after_field = |_, _| Err(Bad)
+    \\
+    \\    skip_record_field : Counted, State -> Try(State, [Bad, MissingRequiredField(Str)])
+    \\    skip_record_field = |_, state| {
+    \\        parts = take_token(state)?
+    \\        Ok(parts.rest)
+    \\    }
+    \\
+    \\    parse_dict_start : Counted, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_dict_start = |_, state| take_count(state, "D")
+    \\
+    \\    parse_dict_next : Counted, State -> Try([Entry(State), Done(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_dict_next = |_, _| Err(Bad)
+    \\
+    \\    parse_dict_after_key : Counted, State -> Try(State, [Bad, MissingRequiredField(Str)])
+    \\    parse_dict_after_key = |_, state| Ok(state)
+    \\
+    \\    parse_dict_after_entry : Counted, State -> Try([Continue(State), Done(State)], [Bad, MissingRequiredField(Str)])
+    \\    parse_dict_after_entry = |_, _| Err(Bad)
+    \\
+    \\    parse_key_start : Counted, State -> Try(State, [Bad, MissingRequiredField(Str)])
+    \\    parse_key_start = |_, state| Ok(state)
+    \\
+    \\    parse_tag_union : Counted, Encoding.ParseTagUnionSpec(a, Counted, State, [Bad, MissingRequiredField(Str)]), State -> Try({ value : a, rest : State }, [Bad, MissingRequiredField(Str)])
+    \\    parse_tag_union = |format, spec, state| {
+    \\        parts = take_token(state)?
+    \\        Encoding.ParseTagUnionSpec.parse(
+    \\            spec,
+    \\            {
+    \\                tag: parts.value,
+    \\                encoding: format,
+    \\                state: parts.rest,
+    \\                start_payloads: |payload_state, _count| Ok(payload_state),
+    \\                next_payload: |payload_state, _index, _count| Ok(payload_state),
+    \\                finish_payloads: |payload_state, _count| Ok(payload_state),
+    \\                missing: Bad,
+    \\            },
+    \\        )
+    \\    }
+    \\}
+    \\
+    \\State := { raw : Str }
+    \\
+    \\take_token : State -> Try({ value : Str, rest : State }, [Bad, MissingRequiredField(Str)])
+    \\take_token = |state| {
+    \\    trimmed = Str.trim_start(state.raw)
+    \\    if Str.is_empty(trimmed) {
+    \\        return Err(Bad)
+    \\    }
+    \\    match Str.split_first(trimmed, " ") {
+    \\        Ok({ before, after }) => Ok({ value: before, rest: State.{ raw: after } })
+    \\        Err(NotFound) => Ok({ value: trimmed, rest: State.{ raw: "" } })
+    \\    }
+    \\}
+    \\
+    \\take_count : State, Str -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [Bad, MissingRequiredField(Str)])
+    \\take_count = |state, marker| {
+    \\    head = take_token(state)?
+    \\    if !Str.is_eq(head.value, marker) {
+    \\        return Err(Bad)
+    \\    }
+    \\    count = take_token(head.rest)?
+    \\    match U64.from_str(count.value) {
+    \\        Ok(len) => Ok(Counted({ len, rest: count.rest }))
+    \\        Err(_) => Err(Bad)
+    \\    }
+    \\}
+    \\
+    \\TagKey := [KeyA, KeyB].{
+    \\    is_eq : TagKey, TagKey -> Bool
+    \\    is_eq = |a, b| match (a, b) {
+    \\        (KeyA, KeyA) => True
+    \\        (KeyB, KeyB) => True
+    \\        _ => False
+    \\    }
+    \\
+    \\    to_hash : TagKey, Hasher -> Hasher
+    \\    to_hash = |k, hasher| match k {
+    \\        KeyA => 1.U64.to_hash(hasher)
+    \\        KeyB => 2.U64.to_hash(hasher)
+    \\    }
+    \\
+    \\    parser_for : _
+    \\}
+    \\
+    \\Wrap(a) := [Wrap(a)].{
+    \\    parser_for : Counted -> (State -> Try({ value : Wrap(a), rest : State }, [Bad, MissingRequiredField(Str)]))
+    \\        where [
+    \\            a.parser_for : Counted -> (State -> Try({ value : a, rest : State }, [Bad, MissingRequiredField(Str)])),
+    \\        ]
+    \\    parser_for = |fmt| |state| {
+    \\        Shape : a
+    \\        parsed = Shape.parser_for(fmt)(state)?
+    \\        Ok({ value: Wrap.Wrap(parsed.value), rest: parsed.rest })
+    \\    }
+    \\}
+    \\
+    \\parse : Str -> Try(a, [Bad, MissingRequiredField(Str)])
+    \\    where [
+    \\        a.parser_for : Counted -> (State -> Try({ value : a, rest : State }, [Bad, MissingRequiredField(Str)])),
+    \\    ]
+    \\parse = |raw| {
+    \\    Shape : a
+    \\    parse_shape = Shape.parser_for(Counted.Default)
+    \\    parsed = parse_shape(State.{ raw })?
+    \\    Ok(parsed.value)
+    \\}
+    \\
+    \\parse_wrapped_pair : Str -> Try({ inner : Wrap((k, Str)) }, [Bad, MissingRequiredField(Str)])
+    \\    where [
+    \\        k.parser_for : Counted -> (State -> Try({ value : k, rest : State }, [Bad, MissingRequiredField(Str)])),
+    \\    ]
+    \\parse_wrapped_pair = |raw| parse(raw)
+    \\
+    \\parse_wrapped_tag_dict : Str -> Try({ inner : Wrap(Dict(k, Str)) }, [Bad, MissingRequiredField(Str)])
+    \\    where [
+    \\        k.is_eq : k, k -> Bool,
+    \\        k.to_hash : k, Hasher -> Hasher,
+    \\        k.parser_for : Counted -> (State -> Try({ value : k, rest : State }, [Bad, MissingRequiredField(Str)])),
+    \\    ]
+    \\parse_wrapped_tag_dict = |raw| parse(raw)
+    \\
+    \\main = {
+    \\    pair_res : Try({ inner : Wrap((U64, Str)) }, [Bad, MissingRequiredField(Str)])
+    \\    pair_res = parse_wrapped_pair("R 1 inner T 2 42 ok")
+    \\    dict_res : Try({ inner : Wrap(Dict(TagKey, Str)) }, [Bad, MissingRequiredField(Str)])
+    \\    dict_res = parse_wrapped_tag_dict("R 1 inner D 2 KeyA first KeyB second")
+    \\    match (pair_res, dict_res) {
+    \\        (Ok({ inner: Wrap.Wrap((42, "ok")) }), Ok({ inner: Wrap.Wrap(d) })) =>
+    \\            Dict.len(d) == 2 and Dict.get(d, TagKey.KeyA) == Ok("first") and Dict.get(d, TagKey.KeyB) == Ok("second")
+    \\        _ => False
+    \\    }
+    \\}
+    ,
+    .expected = .{ .inspect_str = "True" },
+};
+
+const cross_module_generic_through_alias_codec: TestCase = .{
+    .name = "cross-module generic parser forwards dictionaries through exact procedure alias codec",
+    .source_kind = .module,
+    .imports = &.{
+        .{
+            .name = "State",
+            .source =
+            \\State := { raw : Str }.{
+            \\    take_token : State -> Try({ value : Str, rest : State }, [Bad, MissingRequiredField(Str)])
+            \\    take_token = |state| {
+            \\        trimmed = Str.trim_start(state.raw)
+            \\        if Str.is_empty(trimmed) {
+            \\            return Err(Bad)
+            \\        }
+            \\        match Str.split_first(trimmed, " ") {
+            \\            Ok({ before, after }) => Ok({ value: before, rest: State.{ raw: after } })
+            \\            Err(NotFound) => Ok({ value: trimmed, rest: State.{ raw: "" } })
+            \\        }
+            \\    }
+            \\
+            \\    take_count : State, Str -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [Bad, MissingRequiredField(Str)])
+            \\    take_count = |state, marker| {
+            \\        head = State.take_token(state)?
+            \\        if !Str.is_eq(head.value, marker) {
+            \\            return Err(Bad)
+            \\        }
+            \\        count = State.take_token(head.rest)?
+            \\        match U64.from_str(count.value) {
+            \\            Ok(len) => Ok(Counted({ len, rest: count.rest }))
+            \\            Err(_) => Err(Bad)
+            \\        }
+            \\    }
+            \\}
+            ,
+        },
+        .{
+            .name = "Counted",
+            .source =
+            \\import State
+            \\
+            \\Counted := [Default].{
+            \\    missing_field : Counted, Str -> [Bad, MissingRequiredField(Str)]
+            \\    missing_field = |_, name| MissingRequiredField(name)
+            \\
+            \\    rename_field : Counted, Str -> Str
+            \\    rename_field = |_, name| name
+            \\
+            \\    parse_str : Counted, State -> Try({ value : Str, rest : State }, [Bad, MissingRequiredField(Str)])
+            \\    parse_str = |_, state| State.take_token(state)
+            \\
+            \\    parse_record_start : Counted, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [Bad, MissingRequiredField(Str)])
+            \\    parse_record_start = |_, state| State.take_count(state, "R")
+            \\
+            \\    parse_record_field : Counted,
+            \\    Encoding.FieldName.FieldNames(_shape),
+            \\    State -> Try(
+            \\        [
+            \\            Field({ field : Encoding.FieldName(_shape), rest : State }),
+            \\            TryField({ name : Str, rest : State }),
+            \\            TryFieldCaseless({ name : Str, rest : State }),
+            \\            Continue(State),
+            \\            Done(State),
+            \\        ],
+            \\        [Bad, MissingRequiredField(Str)],
+            \\    )
+            \\    parse_record_field = |_, _, state| {
+            \\        parts = State.take_token(state)?
+            \\        Ok(TryField({ name: parts.value, rest: parts.rest }))
+            \\    }
+            \\
+            \\    parse_record_after_field : Counted, State -> Try([Continue(State), Done(State)], [Bad, MissingRequiredField(Str)])
+            \\    parse_record_after_field = |_, _| Err(Bad)
+            \\
+            \\    skip_record_field : Counted, State -> Try(State, [Bad, MissingRequiredField(Str)])
+            \\    skip_record_field = |_, state| {
+            \\        parts = State.take_token(state)?
+            \\        Ok(parts.rest)
+            \\    }
+            \\
+            \\    parse_dict_start : Counted, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [Bad, MissingRequiredField(Str)])
+            \\    parse_dict_start = |_, state| State.take_count(state, "D")
+            \\
+            \\    parse_dict_next : Counted, State -> Try([Entry(State), Done(State)], [Bad, MissingRequiredField(Str)])
+            \\    parse_dict_next = |_, _| Err(Bad)
+            \\
+            \\    parse_dict_after_key : Counted, State -> Try(State, [Bad, MissingRequiredField(Str)])
+            \\    parse_dict_after_key = |_, state| Ok(state)
+            \\
+            \\    parse_dict_after_entry : Counted, State -> Try([Continue(State), Done(State)], [Bad, MissingRequiredField(Str)])
+            \\    parse_dict_after_entry = |_, _| Err(Bad)
+            \\
+            \\    parse_key_start : Counted, State -> Try(State, [Bad, MissingRequiredField(Str)])
+            \\    parse_key_start = |_, state| Ok(state)
+            \\
+            \\    parse_tag_union : Counted, Encoding.ParseTagUnionSpec(a, Counted, State, [Bad, MissingRequiredField(Str)]), State -> Try({ value : a, rest : State }, [Bad, MissingRequiredField(Str)])
+            \\    parse_tag_union = |format, spec, state| {
+            \\        parts = State.take_token(state)?
+            \\        Encoding.ParseTagUnionSpec.parse(
+            \\            spec,
+            \\            {
+            \\                tag: parts.value,
+            \\                encoding: format,
+            \\                state: parts.rest,
+            \\                start_payloads: |payload_state, _count| Ok(payload_state),
+            \\                next_payload: |payload_state, _index, _count| Ok(payload_state),
+            \\                finish_payloads: |payload_state, _count| Ok(payload_state),
+            \\                missing: Bad,
+            \\            },
+            \\        )
+            \\    }
+            \\}
+            ,
+        },
+        .{
+            .name = "GenericParse",
+            .source =
+            \\import State
+            \\import Counted
+            \\
+            \\GenericParse := [].{
+            \\    parse : Str -> Try(a, [Bad, MissingRequiredField(Str)])
+            \\        where [
+            \\            a.parser_for : Counted -> (State -> Try({ value : a, rest : State }, [Bad, MissingRequiredField(Str)])),
+            \\        ]
+            \\    parse = |raw| {
+            \\        Shape : a
+            \\        parse_shape = Shape.parser_for(Counted.Default)
+            \\        parsed = parse_shape(State.{ raw })?
+            \\        Ok(parsed.value)
+            \\    }
+            \\}
+            ,
+        },
+    },
+    .source =
+    \\import State
+    \\import Counted
+    \\import GenericParse
+    \\
+    \\TagKey := [KeyA, KeyB].{
+    \\    is_eq : TagKey, TagKey -> Bool
+    \\    is_eq = |a, b| match (a, b) {
+    \\        (KeyA, KeyA) => True
+    \\        (KeyB, KeyB) => True
+    \\        _ => False
+    \\    }
+    \\
+    \\    to_hash : TagKey, Hasher -> Hasher
+    \\    to_hash = |k, hasher| match k {
+    \\        KeyA => 1.U64.to_hash(hasher)
+    \\        KeyB => 2.U64.to_hash(hasher)
+    \\    }
+    \\
+    \\    parser_for : _
+    \\}
+    \\
+    \\parse_alias_impl : Counted -> (State -> Try({ value : AliasWrap(a), rest : State }, [Bad, MissingRequiredField(Str)]))
+    \\    where [
+    \\        a.parser_for : Counted -> (State -> Try({ value : a, rest : State }, [Bad, MissingRequiredField(Str)])),
+    \\    ]
+    \\parse_alias_impl = |fmt| |state| {
+    \\    Shape : a
+    \\    parsed = Shape.parser_for(fmt)(state)?
+    \\    Ok({ value: AliasWrap.AliasWrap(parsed.value), rest: parsed.rest })
+    \\}
+    \\
+    \\parse_alias_fwd : Counted -> (State -> Try({ value : AliasWrap(a), rest : State }, [Bad, MissingRequiredField(Str)]))
+    \\    where [
+    \\        a.parser_for : Counted -> (State -> Try({ value : a, rest : State }, [Bad, MissingRequiredField(Str)])),
+    \\    ]
+    \\parse_alias_fwd = parse_alias_impl
+    \\
+    \\AliasWrap(a) := [AliasWrap(a)].{
+    \\    parser_for : Counted -> (State -> Try({ value : AliasWrap(a), rest : State }, [Bad, MissingRequiredField(Str)]))
+    \\        where [
+    \\            a.parser_for : Counted -> (State -> Try({ value : a, rest : State }, [Bad, MissingRequiredField(Str)])),
+    \\        ]
+    \\    parser_for = parse_alias_fwd
+    \\}
+    \\
+    \\AliasKey(k) : k
+    \\
+    \\parse_aliased : Str -> Try({ box : AliasWrap(Dict(AliasKey(k), Str)) }, [Bad, MissingRequiredField(Str)])
+    \\    where [
+    \\        k.is_eq : k, k -> Bool,
+    \\        k.to_hash : k, Hasher -> Hasher,
+    \\        k.parser_for : Counted -> (State -> Try({ value : k, rest : State }, [Bad, MissingRequiredField(Str)])),
+    \\    ]
+    \\parse_aliased = |raw| GenericParse.parse(raw)
+    \\
+    \\main = {
+    \\    parsed : Try({ box : AliasWrap(Dict(TagKey, Str)) }, [Bad, MissingRequiredField(Str)])
+    \\    parsed = parse_aliased("R 1 box D 2 KeyA first KeyB second")
+    \\    match parsed {
+    \\        Ok({ box: AliasWrap.AliasWrap(d) }) =>
+    \\            Dict.len(d) == 2 and Dict.get(d, TagKey.KeyA) == Ok("first") and Dict.get(d, TagKey.KeyB) == Ok("second")
+    \\        Err(_) => False
+    \\    }
+    \\}
+    ,
+    .expected = .{ .inspect_str = "True" },
 };

@@ -8253,6 +8253,24 @@ pub const Builder = struct {
     /// `dictionaryOf`, its method adapted to the callable type `interface`
     /// its consumer calls it at when one is known (the parameter it fills).
     pub fn dictionaryOfAt(self: *Builder, evidence: static_dispatch.CheckedEvidence, interface: ?TypeId) Allocator.Error!Word {
+        return try self.dictionaryOfRef(null, evidence, interface);
+    }
+
+    fn checkedEvidenceRefIndex(self: *const Builder, ref: *const static_dispatch.CheckedEvidence) ?u32 {
+        const all = self.view.view.static_dispatch_plans.evidence_refs.items();
+        if (all.len == 0) return null;
+        const ptr = @intFromPtr(ref);
+        const start = @intFromPtr(all.ptr);
+        const end = start + all.len * @sizeOf(static_dispatch.CheckedEvidence);
+        if (ptr < start or ptr >= end) return null;
+        const offset = ptr - start;
+        if (offset % @sizeOf(static_dispatch.CheckedEvidence) != 0) return null;
+        return @intCast(offset / @sizeOf(static_dispatch.CheckedEvidence));
+    }
+
+    /// Resolve `evidence` (with optional `ref_index` in the current view's
+    /// evidence table) to a dictionary word adapted to `interface`.
+    pub fn dictionaryOfRef(self: *Builder, ref_index: ?u32, evidence: static_dispatch.CheckedEvidence, interface: ?TypeId) Allocator.Error!Word {
         const table = self.view.view.static_dispatch_plans;
         switch (evidence.resolution) {
             // A dictionary of a scope in reach, the worker's own or one it
@@ -8267,6 +8285,18 @@ pub const Builder = struct {
             // storage takes the dictionary itself, so forwarding one, to
             // another worker or around a recursive call, builds nothing.
             .constraint => |constraint| {
+                if (self.enteredScope(constraint.index.depth) == null) {
+                    if (self.currentWorker().key == .codec) {
+                        if (ref_index) |idx| {
+                            if (Codec.codecDictSlot(self.program, self.currentWorker().key.codec, idx)) |slot| {
+                                const dictionary = try self.dictInputWord(slot.index);
+                                const expected = interface orelse return dictionary;
+                                const own = slot.fn_ty orelse return dictionary;
+                                return try self.adaptDictionary(dictionary, own, expected);
+                            }
+                        }
+                    }
+                }
                 const dictionary = try self.scopeDictionary(constraint.index);
                 const expected = interface orelse return dictionary;
                 const declared = try self.scopeInterface(constraint.index);
@@ -8410,7 +8440,7 @@ pub const Builder = struct {
             .direct, .structural, .from_scheme, .checked_error, .unreachable_value => {},
         }
         const interface = if (index < context.params.len) try self.program.converter().convert(context.module, context.params[index].callable_ty, context.env) else null;
-        return try self.dictionaryOfAt(evidence[index], interface);
+        return try self.dictionaryOfRef(self.checkedEvidenceRefIndex(&evidence[index]), evidence[index], interface);
     }
 
     /// Whether the scope `depth` frames out from the innermost entered one

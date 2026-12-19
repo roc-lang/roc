@@ -2449,6 +2449,56 @@ pub const Program = struct {
         return kept;
     }
 
+    /// Instantiate `callee`'s scheme variables at `checked_subst` and `call_fn` in `env`.
+    pub fn boundTypesIn(
+        self: *Program,
+        site_module: ModuleIndex,
+        env: types.Env,
+        callee: WorkerId,
+        checked_subst: []const checked.CheckedTypeId,
+        call_fn: ?TypeId,
+    ) Allocator.Error![]TypeId {
+        const target = self.worker(callee).*;
+        const subst = try self.keptSubstitution(callee, checked_subst);
+        const recorded = subst.len != 0;
+        const first_node = target.scheme_vars.len - target.row_nodes.len;
+        if (recorded and subst.len != first_node) invariant("a call's checked substitution differs from its target's scheme");
+        const bound = try self.allocator.alloc(TypeId, target.scheme_vars.len);
+        errdefer self.allocator.free(bound);
+        const row_vars = try self.allocator.alloc(bool, target.scheme_vars.len);
+        defer self.allocator.free(row_vars);
+        @memset(row_vars, false);
+        const captured = try self.allocator.alloc(Related, target.row_nodes.len);
+        defer self.allocator.free(captured);
+        @memset(captured, .none);
+        const related: []Related = if (call_fn) |actual| blk: {
+            const formal = try self.store.intern(.{ .function = .{ .args = target.params, .ret = target.ret, .effectful = false } });
+            break :blk try self.relateVariablesCapturing(self.allocator, &.{.{ formal, actual }}, target.scheme_vars.len, row_vars, target.row_nodes, captured);
+        } else try self.allocator.alloc(Related, 0);
+        defer self.allocator.free(related);
+        if (!recorded and related.len != 0) try self.relateThroughTargetRequirements(callee, related);
+        const site_types = self.module(site_module).types();
+        for (bound, 0..) |*slot, index| {
+            const ty = if (index < related.len) related[index].get() else null;
+            if (row_vars[index] and ty != null) {
+                slot.* = ty.?;
+                continue;
+            }
+            if (index >= first_node) {
+                slot.* = try self.store.emptyRecord();
+                continue;
+            }
+            if (recorded and site_types.payloadTag(subst[index]) != .err) {
+                slot.* = try self.converter().convert(site_module, subst[index], env);
+                continue;
+            }
+            slot.* = ty orelse try self.converter().sealedScheme(target.module, target.scheme_vars[index]);
+        }
+        try self.fillRowNodes(callee, bound, captured);
+        try self.resolveKindSlots(target.kinds, bound);
+        return bound;
+    }
+
     /// Assert that this lowering may read the constant `const_ref` of
     /// `owner`: any constant of a module it emits, and only an exposed
     /// constant of another module, whose value is the only kind another
@@ -4779,7 +4829,11 @@ pub const Program = struct {
         return switch (target.key) {
             .template => Tables.InputLayout.flat(.{ .descs = @intCast(target.scheme_vars.len), .dicts = @intCast(target.dictionary_params.len), .literals = target.literal_params }),
             .lambda => target.lambda_layout,
-            .adapter, .codec, .default => Tables.InputLayout.flat(.{ .descs = @intCast(target.scheme_vars.len) }),
+            .codec => |piece| Tables.InputLayout.flat(.{
+                .descs = @intCast(target.scheme_vars.len),
+                .dicts = Codec.pieceDictCount(self, piece),
+            }),
+            .adapter, .default => Tables.InputLayout.flat(.{ .descs = @intCast(target.scheme_vars.len) }),
             .method_entry => |entry_target| self.inputLayout(entry_target),
             .structural, .structural_map => Tables.InputLayout.flat(.{ .descs = target.structural_descs }),
             .literal_thunk, .root_slot, .root_restore, .root, .static_data, .inline_literal, .crash_dictionary, .convert, .callable_eval_entry => .{},

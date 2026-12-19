@@ -2622,13 +2622,80 @@ const ForwardedCodecVector = struct {
         }
         Common.invariant("a forwarded generated codec call had no evidence from its selecting site");
     }
+
+    fn find(self: ForwardedCodecVector, ref: u32) ?SpecEvidence {
+        for (self.refs, self.evidence) |candidate, evidence| {
+            if (candidate == ref) return evidence;
+        }
+        return null;
+    }
 };
 
-/// The `evidence_refs` entries the forwarded calls of contract `root` and of
-/// the contracts it nests name, in a fixed order: contracts in first-visit
-/// order of a depth-first walk over nested calls, and each contract's calls
-/// in order. Equal contracts list their forwarded calls in the same order,
-/// whichever module recorded them.
+fn appendCodecNodeConstraintRefs(
+    allocator: Allocator,
+    table: *const static_dispatch.StaticDispatchPlanTable,
+    root_node: static_dispatch.EvidenceNodeId,
+    refs: *std.ArrayList(u32),
+    refs_seen: *collections.DenseMap(u32, void),
+    nodes_seen: *collections.DenseMap(static_dispatch.EvidenceNodeId, void),
+    nested_codecs: *std.ArrayList(static_dispatch.GeneratedCodecDerivationId),
+    visited_codecs: *collections.DenseMap(static_dispatch.GeneratedCodecDerivationId, void),
+) Allocator.Error!void {
+    const Task = union(enum) {
+        node: static_dispatch.EvidenceNodeId,
+        span: @TypeOf(@as(static_dispatch.EvidenceNested, undefined).resolved),
+    };
+    var stack = std.ArrayList(Task).empty;
+    defer stack.deinit(allocator);
+    try stack.append(allocator, .{ .node = root_node });
+    while (stack.pop()) |task| switch (task) {
+        .node => |node_id| {
+            if ((try nodes_seen.getOrPut(node_id)).found_existing) continue;
+            const node = table.evidenceNode(node_id);
+            switch (node.nested) {
+                .from_callable => {},
+                .resolved, .through_alias => |span| try stack.append(allocator, .{ .span = span }),
+            }
+        },
+        .span => |span| {
+            const slice = table.evidence_refs.items()[span.start..][0..span.len];
+            for (slice, 0..) |ref, offset| {
+                const ref_index: u32 = span.start + @as(u32, @intCast(offset));
+                switch (ref.resolution) {
+                    .constraint => if (!(try refs_seen.getOrPut(ref_index)).found_existing) {
+                        try refs.append(allocator, ref_index);
+                    },
+                    .direct, .structural, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
+                }
+            }
+            // Push child tasks in reverse order so DFS pops them left-to-right.
+            var rev = slice.len;
+            while (rev > 0) {
+                rev -= 1;
+                const ref = slice[rev];
+                if (ref.callable_contracts.len != 0) {
+                    try stack.append(allocator, .{ .span = ref.callable_contracts });
+                }
+                switch (ref.resolution) {
+                    .direct => |nested_node| try stack.append(allocator, .{ .node = nested_node }),
+                    .structural => |structural| if (structural.generated_codec_derivation) |nested| {
+                        if (!(try visited_codecs.getOrPut(nested)).found_existing) {
+                            try nested_codecs.append(allocator, nested);
+                        }
+                    },
+                    .constraint, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
+                }
+            }
+        },
+    };
+}
+
+/// The `evidence_refs` entries the forwarded calls and nested `.callable`
+/// `.constraint` requirements of contract `root` and of the contracts it
+/// nests name, in a fixed order: contracts in first-visit order of a
+/// depth-first walk over nested calls, and each contract's calls in order.
+/// Equal contracts list their forwarded calls in the same order, whichever
+/// module recorded them.
 fn forwardedCodecRefs(
     allocator: Allocator,
     arena: Allocator,
@@ -2637,6 +2704,10 @@ fn forwardedCodecRefs(
 ) Allocator.Error![]const u32 {
     var refs = std.ArrayList(u32).empty;
     defer refs.deinit(allocator);
+    var refs_seen = collections.DenseMap(u32, void).init(allocator);
+    defer refs_seen.deinit();
+    var nodes_seen = collections.DenseMap(static_dispatch.EvidenceNodeId, void).init(allocator);
+    defer nodes_seen.deinit();
     var pending = std.ArrayList(static_dispatch.GeneratedCodecDerivationId).empty;
     defer pending.deinit(allocator);
     var visited = collections.DenseMap(static_dispatch.GeneratedCodecDerivationId, void).init(allocator);
@@ -2646,11 +2717,21 @@ fn forwardedCodecRefs(
     while (pending.pop()) |id| {
         const derivation = table.generated_codec_derivations.items()[@backingInt(id)];
         const calls = derivation.callsSlice(table);
-        for (calls) |call| switch (call.resolution) {
-            .forwarded => |ref| try refs.append(allocator, ref),
-            .callable, .structural, .pending, .checked_error => {},
-        };
         const nested_start = pending.items.len;
+        for (calls) |call| switch (call.resolution) {
+            .forwarded => |ref| if (!(try refs_seen.getOrPut(ref)).found_existing) try refs.append(allocator, ref),
+            .callable => |node_id| try appendCodecNodeConstraintRefs(
+                allocator,
+                table,
+                node_id,
+                &refs,
+                &refs_seen,
+                &nodes_seen,
+                &pending,
+                &visited,
+            ),
+            .structural, .pending, .checked_error => {},
+        };
         for (calls) |call| switch (call.resolution) {
             .structural => |nested| if (!(try visited.getOrPut(nested)).found_existing) try pending.append(allocator, nested),
             .forwarded, .callable, .pending, .checked_error => {},
@@ -57327,6 +57408,14 @@ const BodyContext = struct {
             self.draft,
         );
         defer if (site_ctx) |*ctx| ctx.deinit();
+        if (site_ctx) |*ctx| {
+            if (self.active_codec_contract) |active| {
+                if (moduleBytesEqual(site_view.key.bytes, active.view.key.bytes)) {
+                    ctx.active_codec_contract = active;
+                    ctx.evidence = self.evidence;
+                }
+            }
+        }
         const ctx: *BodyContext = if (site_ctx) |*ctx| ctx else self;
         const arena = self.builder.evidence_arena.allocator();
         const slots = try arena.alloc(SubstSlot, tys.len);
@@ -57401,16 +57490,32 @@ const BodyContext = struct {
     /// constraint callable, where that relation binds hidden scheme slots.
     /// Their nested contract is retained recursively only when it contains
     /// such a relation or a terminal checked verdict/structural contract.
+    fn checkedEvidenceRefIndex(
+        site_view: ModuleView,
+        ref: *const static_dispatch.CheckedEvidence,
+    ) ?u32 {
+        const all = site_view.static_dispatch_plans.evidence_refs.items();
+        if (all.len == 0) return null;
+        const ptr = @intFromPtr(ref);
+        const start = @intFromPtr(all.ptr);
+        const end = start + all.len * @sizeOf(static_dispatch.CheckedEvidence);
+        if (ptr < start or ptr >= end) return null;
+        const offset = ptr - start;
+        if (offset % @sizeOf(static_dispatch.CheckedEvidence) != 0) return null;
+        return @intCast(offset / @sizeOf(static_dispatch.CheckedEvidence));
+    }
+
     fn materializeCheckedEvidenceRef(
         self: *BodyContext,
         site_view: ModuleView,
         ref: static_dispatch.CheckedEvidence,
+        ref_index: ?u32,
         param: static_dispatch.EvidenceParamRecord,
         purpose: EvidenceMaterializationPurpose,
     ) Allocator.Error!SpecEvidence {
         const refs = [_]static_dispatch.CheckedEvidence{ref};
         var out: [1]SpecEvidence = undefined;
-        try self.runCheckedEvidenceRefs(site_view, .{ .refs = &refs, .params = .{ .same = param }, .out = &out, .owner = .root }, purpose);
+        try self.runCheckedEvidenceRefs(site_view, .{ .refs = &refs, .root_ref_index = ref_index, .params = .{ .same = param }, .out = &out, .owner = .root }, purpose);
         return out[0];
     }
 
@@ -57419,11 +57524,20 @@ const BodyContext = struct {
         self: *BodyContext,
         site_view: ModuleView,
         ref: static_dispatch.CheckedEvidence,
+        ref_index: ?u32,
     ) Allocator.Error!SpecEvidence {
         return switch (ref.resolution) {
             .direct => Common.invariant("direct checked evidence names a target node"),
             .constraint => |constraint| blk: {
-                const entry = self.evidence.at(constraint.index) orelse
+                const entry = if (ref_index) |idx| forwarded_entry: {
+                    if (self.active_codec_contract) |active| {
+                        if (moduleBytesEqual(active.view.key.bytes, site_view.key.bytes)) {
+                            if (active.forwarded.find(idx)) |forwarded| break :forwarded_entry forwarded;
+                        }
+                    }
+                    break :forwarded_entry self.evidence.at(constraint.index) orelse
+                        Common.invariant("checked requirement reference was absent from its lexical evidence chain");
+                } else self.evidence.at(constraint.index) orelse
                     Common.invariant("checked requirement reference was absent from its lexical evidence chain");
                 // The side-vector indexes belong to the receiving schema.
                 // The outer materializer applies its checked forwarding map.
@@ -57484,7 +57598,7 @@ const BodyContext = struct {
         const refs = try forwardedCodecRefs(self.allocator, arena, table, id);
         const forwarded = try arena.alloc(SpecEvidence, refs.len);
         for (refs, forwarded) |ref, *slot| {
-            slot.* = try self.materializeIndirectCheckedEvidenceRef(site_view, table.evidence_refs.items()[ref]);
+            slot.* = try self.materializeIndirectCheckedEvidenceRef(site_view, table.evidence_refs.items()[ref], ref);
         }
         structural.forwarded = forwarded;
         return structural;
@@ -57509,6 +57623,7 @@ const BodyContext = struct {
     /// depth.
     const CheckedRefsFrame = struct {
         refs: []const static_dispatch.CheckedEvidence,
+        root_ref_index: ?u32 = null,
         params: union(enum) {
             each: []const static_dispatch.EvidenceParamRecord,
             /// Every callable contract materializes under its owner's
@@ -57584,7 +57699,8 @@ const BodyContext = struct {
                         });
                     },
                     .constraint, .structural, .unreachable_value, .checked_error, .from_callable, .from_scheme => {
-                        const primary = try self.materializeIndirectCheckedEvidenceRef(site_view, ref);
+                        const ref_index = if (frame.owner == .root) frame.root_ref_index else checkedEvidenceRefIndex(site_view, &frame.refs[frame.next]);
+                        const primary = try self.materializeIndirectCheckedEvidenceRef(site_view, ref, ref_index);
                         _ = try self.beginCheckedEvidenceContracts(site_view, &frames, primary);
                     },
                 }
@@ -57961,14 +58077,14 @@ const BodyContext = struct {
                 entry.* = if (ref.resolution == .from_scheme)
                     .{ .from_scheme = @intCast(k) }
                 else
-                    try self.materializeCheckedEvidenceRef(site_view, ref, param, purpose);
+                    try self.materializeCheckedEvidenceRef(site_view, ref, checkedEvidenceRefIndex(site_view, &refs[k]), param, purpose);
                 continue;
             }
             if (param.slot.get().? >= subst.len) Common.invariant("requirement receiver slot was outside the request substitution");
             entry.* = switch (ref.resolution) {
                 .from_callable => .{ .from_callable = .{ .independent_callable = false } },
                 .from_scheme => Common.invariant("abstract scheme evidence named an ordinary callable parameter"),
-                .direct, .constraint, .structural, .unreachable_value, .checked_error => try self.materializeCheckedEvidenceRef(site_view, ref, param, purpose),
+                .direct, .constraint, .structural, .unreachable_value, .checked_error => try self.materializeCheckedEvidenceRef(site_view, ref, checkedEvidenceRefIndex(site_view, &refs[k]), param, purpose),
             };
             if (subst[param.slot.get().?] == .checked_error) {
                 entry.* = switch (ref.resolution) {
@@ -58454,7 +58570,14 @@ const BodyContext = struct {
     ) Allocator.Error!EdgeEvidence {
         const target_alias = recorded.alias orelse
             Common.invariant("alias-scope evidence had no alias substitution");
-        const alias_subst = try self.substitutionFromCheckedTypes(recorded.view, recorded.tys);
+        const in_active_contract = if (self.active_codec_contract) |active|
+            moduleBytesEqual(recorded.view.key.bytes, active.view.key.bytes)
+        else
+            false;
+        const alias_subst = if (moduleBytesEqual(recorded.view.key.bytes, self.view.key.bytes) or in_active_contract)
+            try self.substitutionFromCheckedTypes(recorded.view, recorded.tys)
+        else
+            try self.freshSiteSubstitutionNodes(.{ .view = recorded.view, .tys = recorded.tys, .alias = null });
         const alias_vector = try self.deriveEvidenceVector(self.aliasScopeSchema(target_alias), alias_subst, contract.view, contract.entries, purpose);
         return try self.edgeThroughAlias(target_alias, .{ .subst = alias_subst, .vector = alias_vector }, purpose);
     }
@@ -58644,6 +58767,12 @@ const BodyContext = struct {
             self.draft,
         );
         defer site_ctx.deinit();
+        if (self.active_codec_contract) |active| {
+            if (moduleBytesEqual(substitution.view.key.bytes, active.view.key.bytes)) {
+                site_ctx.active_codec_contract = active;
+                site_ctx.evidence = self.evidence;
+            }
+        }
         return try site_ctx.targetSubstitutionNodes(substitution);
     }
 
@@ -59533,13 +59662,13 @@ const BodyContext = struct {
         self: *BodyContext,
         raw_lookup: MethodLookup,
         request_fn_node: NodeId,
-        contract: EvidenceContract,
+        evidence_source: TargetEvidenceSource,
         codec_contract_anchor: CheckedCodecContractAnchor,
     ) Allocator.Error!DraftFnSlot {
         return try self.methodTargetCalleeAtNodeInner(
             raw_lookup,
             request_fn_node,
-            .{ .checked = contract },
+            evidence_source,
             .{ .anchored = codec_contract_anchor },
         );
     }
@@ -59552,9 +59681,9 @@ const BodyContext = struct {
         self: *BodyContext,
         lookup: MethodLookup,
         request_fn_node: NodeId,
-        contract: EvidenceContract,
+        evidence_source: TargetEvidenceSource,
     ) Allocator.Error!DraftFnSlot {
-        return try self.methodTargetCalleeAtNodeInner(lookup, request_fn_node, .{ .checked = contract }, .independent);
+        return try self.methodTargetCalleeAtNodeInner(lookup, request_fn_node, evidence_source, .independent);
     }
 
     fn methodTargetCalleeAtNodeInner(
@@ -59574,7 +59703,10 @@ const BodyContext = struct {
             .alias_scope => |contract| try self.aliasTargetEdge(switch (lookup.substitution orelse
                 Common.invariant("alias-scope evidence reached a target with no checked substitution")) {
                 .own_body => |own| own,
-                .carried => Common.invariant("alias-scope evidence reached a carried target substitution"),
+                .carried => |carried| switch (carried) {
+                    .checked => |checked_subst| checked_subst,
+                    .recorded => Common.invariant("alias-scope evidence reached a recorded carried target substitution"),
+                },
             }, contract, .body_lowering),
             .derive, .checked, .materialized_contract => null,
         };
@@ -63671,9 +63803,24 @@ const BodyContext = struct {
         method_role: u32,
         subject_bearing: bool,
         callable_node: NodeId,
-        contract: EvidenceContract,
+        evidence_source: TargetEvidenceSource,
         anchor: CheckedCodecContractAnchor,
     };
+
+    fn generatedCodecTargetEvidenceSource(call: InstantiatedGeneratedCodecCall) TargetEvidenceSource {
+        const node_id = switch (call.resolution) {
+            .callable => |id| id,
+            .structural => Common.invariant("structural generated codec call had no callable evidence target"),
+            .forwarded => Common.invariant("forwarded generated codec call had no checked evidence target"),
+        };
+        const plans = call.view.static_dispatch_plans;
+        const node = plans.evidenceNode(node_id);
+        return switch (node.nested) {
+            .resolved => .{ .checked = .{ .view = call.view, .entries = plans.nestedEvidence(node) } },
+            .through_alias => .{ .alias_scope = .{ .view = call.view, .entries = plans.aliasScopeEvidence(node) } },
+            .from_callable => .derive,
+        };
+    }
 
     fn requiredGeneratedCodecTarget(
         self: *BodyContext,
@@ -63703,10 +63850,7 @@ const BodyContext = struct {
             .method_role = call.checked.method_role,
             .subject_bearing = call.subject_node != null,
             .callable_node = call.callable_node,
-            .contract = .{
-                .view = call.view,
-                .entries = call.view.static_dispatch_plans.generatedCodecCallEvidence(call.checked),
-            },
+            .evidence_source = generatedCodecTargetEvidenceSource(call),
             .anchor = blk: {
                 const active = self.active_codec_contract orelse
                     Common.invariant("generated codec call had no active checker contract");
@@ -63835,10 +63979,7 @@ const BodyContext = struct {
         const callee = try self.methodTargetCalleeAtNodeForCodec(
             lookup,
             target_node,
-            .{
-                .view = checked_call.view,
-                .entries = checked_call.view.static_dispatch_plans.generatedCodecCallEvidence(checked_call.checked),
-            },
+            generatedCodecTargetEvidenceSource(checked_call),
             .{
                 .view = active.view,
                 .derivation = active.derivation,
@@ -63975,7 +64116,7 @@ const BodyContext = struct {
         shape_node: NodeId,
         exact: anytype,
     ) Allocator.Error!void {
-        const callee = try self.methodTargetCalleeAtNodeForFormat(exact.lookup, exact.callable_node, exact.contract);
+        const callee = try self.methodTargetCalleeAtNodeForFormat(exact.lookup, exact.callable_node, exact.evidence_source);
         try self.draft.prepared_codec_calls.append(self.allocator, .{
             .boundary_expr = boundary_expr,
             .kind = kind,
@@ -64400,7 +64541,7 @@ const BodyContext = struct {
             &.{ encoding_node, fields_node, state_node },
             result_node,
         );
-        const callee = try self.methodTargetCalleeAtNodeForFormat(lookup, request_node, exact.contract);
+        const callee = try self.methodTargetCalleeAtNodeForFormat(lookup, request_node, exact.evidence_source);
         try self.draft.prepared_codec_calls.append(self.allocator, .{
             .boundary_expr = boundary_expr,
             .kind = .parser,
@@ -64484,7 +64625,7 @@ const BodyContext = struct {
             &.{ encoding_node, private_spec, state_node },
             target.ret,
         );
-        const callee = try self.methodTargetCalleeAtNodeForCodec(lookup, request_node, exact.contract, exact.anchor);
+        const callee = try self.methodTargetCalleeAtNodeForCodec(lookup, request_node, exact.evidence_source, exact.anchor);
         try self.draft.prepared_codec_calls.append(self.allocator, .{
             .boundary_expr = boundary_expr,
             .kind = .parser,
