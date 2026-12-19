@@ -830,6 +830,8 @@ pub const allocation_test_lower_options: LowerToLirOptions = .{
     .inline_mode = .wrappers,
     .tag_reachability = true,
     .prove_ranges = true,
+    .specialize_arc_modes = true,
+    .prove_uniqueness = true,
 };
 
 /// Parse, canonicalize, type-check, and lower to native and wasm LIR. The
@@ -842,6 +844,20 @@ pub fn compileProgram(
     imports: []const ModuleSource,
     options: LowerToLirOptions,
 ) Error!CompiledProgram {
+    return compileProgramWithWasm(allocator, io, source_kind, source, imports, options, .lower);
+}
+
+/// Like `compileProgram`, but optionally skips lowering the 32-bit wasm target
+/// when the caller will not run the wasm backend.
+pub fn compileProgramWithWasm(
+    allocator: Allocator,
+    io: std.Io,
+    source_kind: SourceKind,
+    source: []const u8,
+    imports: []const ModuleSource,
+    options: LowerToLirOptions,
+    wasm: WasmLowering,
+) Error!CompiledProgram {
     var resources = try parseProgram(allocator, source_kind, source, imports, .{ .io = io, .strategy = options.specialization_strategy });
     errdefer cleanupParseAndCanonical(allocator, resources);
 
@@ -851,11 +867,13 @@ pub fn compileProgram(
         owned.deinit(allocator);
     }
 
-    const wasm_lowered = try lowerParsedProgramToLirWithOptions(allocator, io, &resources, .u32, options);
-    errdefer {
-        var owned = wasm_lowered;
+    const wasm_lowered: ?LoweredProgram = if (wasm == .lower) blk: {
+        break :blk try lowerParsedProgramToLirWithOptions(allocator, io, &resources, .u32, options);
+    } else null;
+    errdefer if (wasm_lowered) |w| {
+        var owned = w;
         owned.deinit(allocator);
-    }
+    };
 
     return .{
         .resources = resources,
@@ -1627,6 +1645,8 @@ pub const LowerToLirOptions = struct {
     inline_mode: lir.CheckedPipeline.InlineMode = .none,
     tag_reachability: bool = false,
     prove_ranges: bool = false,
+    specialize_arc_modes: bool = false,
+    prove_uniqueness: bool = false,
     /// Match optimized builds so every backend exercises the in-place
     /// List.map and List.update paths; the copy paths are still covered by
     /// shared-list, slice, and layout-mismatch cases.
@@ -1670,6 +1690,8 @@ fn lowerToLirTarget(target_usize: base.target.TargetUsize, options: LowerToLirOp
         .inline_expects = options.inline_expects,
         .tag_reachability = options.tag_reachability,
         .prove_ranges = options.prove_ranges,
+        .specialize_arc_modes = options.specialize_arc_modes,
+        .prove_uniqueness = options.prove_uniqueness,
     };
 }
 

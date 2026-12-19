@@ -454,7 +454,10 @@ pub const Constants = struct {
     /// evaluates its receiver.
     /// 216: each module records the capture slots of its top-level expects'
     /// final expressions.
-    pub const CACHE_VERSION = 217;
+    /// 217: generated codec calls record their explicit dict key route.
+    /// 218: each expect statement records whether it is an `expect` or an
+    /// `expect!`.
+    pub const CACHE_VERSION = 218;
 };
 
 /// Configuration for the Roc cache system.
