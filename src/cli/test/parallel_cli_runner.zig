@@ -22,6 +22,8 @@
 const std = @import("std");
 const artifact_store = @import("artifact_store");
 const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
+const RocTarget = @import("roc_target").RocTarget;
 const builtin = @import("builtin");
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
@@ -900,6 +902,340 @@ fn devDiagnosticsSkip(custom: CustomCase) ?[]const u8 {
         if (case == custom) return "requires a compiler with developer diagnostics (a Debug build, or -Ddev-diagnostics)";
     }
     return null;
+}
+
+const CustomTargetRequirement = union(enum) {
+    host_only,
+    target: RocTarget,
+    cross_targets,
+};
+
+/// Which targets a `CustomCase` requires `roc` to embed. Used under
+/// `-Dhost-only=true` (`cli_test_options.host_only`) to skip cases that
+/// cross-compile for another OS or architecture while keeping every host case.
+fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
+    return switch (custom) {
+        .default_platform_linux_disassembly,
+        .default_platform_float_libcalls_x64musl,
+        .default_platform_crash_x64musl,
+        .default_platform_stack_overflow_x64musl,
+        => .{ .target = .x64musl },
+        .default_platform_float_libcalls_x64v1musl => .{ .target = .x64v1musl },
+        .default_platform_build_x64glibc,
+        .default_platform_float_libcalls_x64glibc,
+        .build_glibc_target_non_linux_error,
+        => .{ .target = .x64glibc },
+        .default_platform_build_arm64glibc,
+        .default_platform_float_libcalls_arm64glibc,
+        => .{ .target = .arm64glibc },
+        .default_platform_float_libcalls_arm64musl,
+        .default_platform_crash_arm64musl,
+        .default_platform_stack_overflow_arm64musl,
+        => .{ .target = .arm64musl },
+        .default_platform_build_x64freebsd,
+        .default_platform_float_libcalls_x64freebsd,
+        => .{ .target = .x64freebsd },
+        .default_platform_build_x64netbsd,
+        .default_platform_float_libcalls_x64netbsd,
+        => .{ .target = .x64netbsd },
+        .default_platform_build_x64openbsd,
+        .default_platform_float_libcalls_x64openbsd,
+        => .{ .target = .x64openbsd },
+        .default_platform_crash_x64mac,
+        .default_platform_stack_overflow_x64mac,
+        => .{ .target = .x64mac },
+        .default_platform_crash_arm64mac,
+        .default_platform_stack_overflow_arm64mac,
+        => .{ .target = .arm64mac },
+        .default_platform_crash_x64win,
+        .default_platform_stack_overflow_x64win,
+        => .{ .target = .x64win },
+        .default_platform_crash_arm64win,
+        .default_platform_stack_overflow_arm64win,
+        => .{ .target = .arm64win },
+        .issue_13338_coff_host_dwarf_sections_contiguous => .{ .target = .x64mingw },
+        .issue_12569_wasm_callables,
+        .default_platform_build_wasm32,
+        .default_platform_wasm32_archive_reproducible,
+        .wasm32v1_vector_lowering,
+        .wasm32_mask_compare_nonconstant,
+        .issue_10733_wasm_boxy_dev_sealed_object,
+        .issue_12029_wasm_boxy_tail_calls,
+        .wasm_units_warm,
+        .wasm_fast_link_parity,
+        .issue_12769_wasm_many_parameters_specialized,
+        .issue_12769_wasm_many_parameters_boxy,
+        .issue_12769_wasm_parameter_limit_dev_specialized,
+        .issue_12769_wasm_parameter_limit_dev_boxy,
+        .issue_12769_wasm_parameter_limit_speed_specialized,
+        .issue_12769_wasm_parameter_limit_speed_boxy,
+        .issue_12769_wasm_host_parameter_limit_dev,
+        .issue_12769_wasm_host_parameter_limit_speed,
+        .issue_12769_wasm_object_entry_parameter_limit,
+        .issue_12741_wasm_generic_tail_calls_dev,
+        .issue_12741_wasm_generic_tail_calls_size,
+        .issue_12741_wasm_generic_tail_calls_speed,
+        .issue_13356_wasm_cross_module_tail_group_dev,
+        .issue_12848_wasm_shared_helper_emitted_once_size,
+        .issue_13028_wasm_size_small_copy_is_memory_copy,
+        .issue_13028_wasm_speed_small_copy_is_scalar,
+        .issue_13029_wasm_size_static_data_segments_merged,
+        .boxy_recursive_method_dispatch_wasm_dev,
+        .boxy_recursive_method_dispatch_wasm_size,
+        .boxy_padded_records_wasm_dev,
+        .boxy_padded_records_wasm_size,
+        .issue_10827_private_compiler_support,
+        .issue_13195_wasm_unreached_provide,
+        .issue_11134_wasm_post_llvm_pipeline,
+        => .{ .target = .wasm32 },
+        .issue_11344_shared_helper,
+        .constant_pool_keeps_reached_constants_once,
+        .llvm_objects_leave_only_roc_symbols,
+        => .cross_targets,
+        .issue_12569_specialized_callables,
+        .noop,
+        .default_app_all_syntax_checked_cache,
+        .build_all_syntax_interpreter_output_runs,
+        .pipeline_parity_diagnostics,
+        .pipeline_parity_shared_cache,
+        .source_file_identity,
+        .issue_11344_diagnostics,
+        .issue_11344_lir_image,
+        .issue_11364_interpreter_static_big_string,
+        .issue_12221_static_or_fresh_list_dev,
+        .issue_12787_restored_codecs_interpreter,
+        .issue_12787_restored_codecs_dev,
+        .issue_12787_restored_codecs_speed,
+        .issue_12787_restored_codecs_size,
+        .issue_12221_static_or_fresh_list_size,
+        .issue_12221_static_or_fresh_list_speed,
+        .cli_cache_roots_distinct,
+        .watch_inputs_reject_absolute_import,
+        .absolute_platform_path_check_build_reject,
+        .watch_completed_run_refresh_reruns,
+        .issue_13420_watch_leaves_no_zig_cache_in_cwd,
+        .hot_reload_dev_shim,
+        .hot_reload_dev_shim_boxy_unit_images,
+        .hot_reload_model_boundary,
+        .hot_reload_retired_static_str,
+        .hot_reload_retired_static_data,
+        .issue_12633_hot_reload_erased_callable_state,
+        .issue_12633_hot_reload_erased_callable_same_state,
+        .issue_12633_hot_reload_erased_callable_state_boxy,
+        .issue_12633_hot_reload_erased_callable_same_state_boxy,
+        .issue_12633_hot_reload_erased_callable_state_boxy_unit_images,
+        .issue_12633_hot_reload_erased_callable_same_state_boxy_unit_images,
+        .hot_reload_default_app,
+        .platform_requires_checker_diagnostics,
+        .generated_graph_1_1,
+        .generated_graph_5_5,
+        .generated_graph_2_100,
+        .generated_graph_200_5,
+        .issue_11133_llvm_emit_scaling,
+        .issue_13443_type_checking_rss_window,
+        .list_builtin_inlined,
+        .issue_13209_try_exit_loop_state_in_registers,
+        .native_build_thread_count_reproducible,
+        .issue_12798_cache_determinism,
+        .native_build_excerpt_round_trip,
+        .demand_ctfe_diagnostics,
+        .ctfe_static_cache_runtime,
+        .ctfe_evaluation_order,
+        .ctfe_cache_mixing,
+        .ctfe_strategy_cache,
+        .ctfe_cached_nominal_anchor,
+        .ctfe_cached_function_units,
+        .ctfe_stored_scoped_captures,
+        .ctfe_cached_needs_dependencies,
+        .literal_root_rejected_every_build,
+        .issue_11673_callable_cache,
+        .issue_12595_lambda_solved,
+        .issue_11678_recursive_callback_cache,
+        .issue_11678_dev_cache_boxy_tables,
+        .boxy_caches_nothing_after_checking,
+        .boxy_tests_reuse_primed_builtins,
+        .boxy_test_private_exports,
+        .boxy_build_and_run_cache_what_check_caches,
+        .boxy_compile_time_objects,
+        .boxy_module_object_cache,
+        .boxy_published_restitution,
+        .boxy_platform_evaluation,
+        .boxy_platform_bindings,
+        .boxy_interface_edits,
+        .frame_callee_object_reuse,
+        .boxy_reused_object_failure,
+        .issue_11710_shared_object_cache,
+        .issue_12220_shared_object_cache_literals,
+        .issue_12564_package_from_numeral_cache,
+        .issue_12809_boxed_callable_warm_check,
+        .issue_12839_warm_check_specializes_nothing,
+        .issue_12853_specialize_no_then_default_build,
+        .local_format_outer_type_var_cache,
+        .issue_12693_shared_package_cache,
+        .issue_12701_shared_package_codec_cache,
+        .issue_12747_check_then_build,
+        .issue_12747_shared_package,
+        .issue_12728_boxy_built_codecs,
+        .issue_11826_cache_ownership_variants,
+        .issue_12241_cached_constant_insert,
+        .issue_12294_cached_capturing_closures,
+        .issue_11627_static_data_names_cache,
+        .macos_output_basename_reproducible,
+        .bidi_source_security,
+        .fmt_reformats_file,
+        .fmt_does_not_change_file,
+        .fmt_stdin_formats,
+        .fmt_stdin_does_not_change,
+        .build_int_interpreter_creates_output,
+        .build_int_dev_creates_output,
+        .build_int_interpreter_output_runs,
+        .build_int_dev_output_runs,
+        .issue_10492_build_default_app_args,
+        .issue_13534_built_app_allocation_beyond_memory_dev,
+        .issue_13534_built_app_allocation_beyond_memory_speed,
+        .issue_11995_build_default_app_glibc_dev,
+        .issue_11453_nested_alias_json_encode,
+        .issue_11355_boxy_built_platform_codec_root,
+        .issue_11355_boxy_built_try_low_levels,
+        .build_default_app_interpreter_args,
+        .build_interpreter_owns_intermediates,
+        .build_windows_shared_library,
+        .boxy_test_outcomes,
+        .strategy_root_readiness,
+        .issue_12946_nested_function_constants_shared_cache,
+        .boxy_test_outcome_files,
+        .stored_root_declared_row,
+        .issue_11389_check_after_test_shared_cache,
+        .issue_12859_build_then_test_boxy,
+        .issue_12859_build_then_test_lss,
+        .issue_11495_paired_body_types,
+        .issue_11065_duplicate_module_name_across_packages,
+        .dbg_transcript_same_across_backends,
+        .optimized_transcript_deterministic_before_summary,
+        .optimized_failure_transcript_deterministic_before_summary,
+        .optimized_multi_module_compiles_once,
+        .issue_12886_boxy_iter_step_allocations,
+        .verbose_and_non_verbose_failure_format_match,
+        .build_warning,
+        .issue_9392_deterministic_no_cache,
+        .issue_10987_optimized_affine_cipher,
+        .issue_10022_deep_tail_recursion,
+        .issue_10015_url_random_test_size,
+        .docs_main_platform_url_package,
+        .docs_broken_links_reported,
+        .build_issue_9435_hosted_nominal_return,
+        .bundle_complex_package,
+        .bundle_entrypoint_subdirectory,
+        .unbundle_hash_mismatch_leaves_nothing,
+        .bundle_issue_12565_main_roc_root,
+        .bundle_file_imports,
+        .bundle_issue_11608_output_dir_cross_device,
+        .bundle_output_dir_through_symlink,
+        .bundle_file_import_symlink_escape,
+        .install_run_roundtrip,
+        .install_hash_mismatch,
+        .issue_13451_bump_hash_mismatch_cache,
+        .url_bundle_expanded_limit,
+        .install_glue_roundtrip,
+        .glue_debug,
+        .glue_debug_dev,
+        .glue_dev_without_temp_env,
+        .glue_c_header,
+        .glue_c_header_compiles,
+        .glue_zig,
+        .glue_zig_compiles,
+        .glue_zig_opaque_box,
+        .glue_zig_box_payload_alignment,
+        .glue_zig_returned_list_elements,
+        .glue_zig_payload_free_tag_union_aliases,
+        .glue_rust,
+        .glue_rust_provided_context_callable_outcome,
+        .glue_rust_box_payload_alignment,
+        .glue_rust_returned_list_elements,
+        .glue_rust_payload_free_tag_union_names,
+        .glue_one_tag_heap_payload_alias,
+        .glue_zig_bang_record_fields,
+        .glue_zig_keyword_tag_names,
+        .glue_package_nominal_api_alias,
+        .glue_nominal_canonical_field,
+        .glue_imported_nominal_field,
+        .glue_unlisted_hosted_declaration,
+        .glue_try_box_model_unknown_payload,
+        .glue_unresolved_by_value_errors,
+        .glue_unresolved_arg_by_value_errors,
+        .glue_frozen_generator,
+        .glue_record_function_field,
+        .glue_recursive_slot_box,
+        .glue_generic_callable_arg,
+        .glue_hosted_erased_generic_callback,
+        .glue_boxed_iter_stream,
+        .glue_boxed_app_type,
+        .glue_generic_nominal_shapes,
+        .glue_mutually_recursive_generics,
+        .glue_declared_name_collisions,
+        .glue_symbols_rust,
+        .glue_symbols_zig,
+        .glue_symbols_c,
+        .glue_single_tag_multi_payload,
+        .glue_zero_sized_values,
+        .glue_opaque_ownership,
+        .glue_application_only_requires,
+        .glue_rust_include,
+        .glue_keyword_names,
+        .glue_unit_image_cache,
+        .glue_non_glue_spec_errors,
+        .glue_c_tests,
+        .glue_type_name_plan_tests,
+        .glue_rust_tests,
+        .roc_test_skips_url_dependency_expects,
+        .issue_12592_inference_reuse_current_tests,
+        => .host_only,
+    };
+}
+
+fn explicitTargetArg(args: []const []const u8) ?RocTarget {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.startsWith(u8, args[i], "--target=")) {
+            return RocTarget.fromString(args[i]["--target=".len..]);
+        }
+        if (std.mem.eql(u8, args[i], "--target") and i + 1 < args.len) {
+            return RocTarget.fromString(args[i + 1]);
+        }
+    }
+    return null;
+}
+
+fn hostOnlySkipFor(spec: CliCase, host_only: bool) ?[]const u8 {
+    if (!host_only) return null;
+    const reason = "requires cross-compilation targets (skipped in -Dhost-only build)";
+    return switch (spec.body) {
+        .platform => |platform| switch (platform.test_kind) {
+            .cross_compile => |cross_target_name| if (RocTarget.fromString(cross_target_name)) |target|
+                (if (target.matchesHostOsAndArch()) null else reason)
+            else
+                null,
+            .native_run, .io_spec => null,
+        },
+        .glue_runtime => |runtime| switch (runtime.target) {
+            .native => null,
+            .wasm32 => reason,
+        },
+        .command => |command| if (explicitTargetArg(command.args)) |target|
+            (if (target.matchesHostOsAndArch()) null else reason)
+        else
+            null,
+        .custom => |custom| switch (customCaseTargetRequirement(custom)) {
+            .host_only => null,
+            .target => |target| if (target.matchesHostOsAndArch()) null else reason,
+            .cross_targets => reason,
+        },
+        .snapshot_program => null,
+    };
+}
+
+fn hostOnlySkip(spec: CliCase) ?[]const u8 {
+    return hostOnlySkipFor(spec, @import("cli_test_options").host_only);
 }
 /// How a forced-ICE report spells the module paths of test/cli/ice_context,
 /// relative to the working directory. The root module's path is the test's
@@ -1865,6 +2201,8 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc test reports anonymous recursion reached through a method call on a flex receiver (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/AnonymousRecursionThroughFlexDispatch.roc", .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "anonymous recursion" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "a generic function reaching itself at a growing type is rejected beside the polymorphic constant instances it reads (specialize=yes)", .body = .{ .command = .{ .args = &.{ "check", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/PolymorphicConstantGrowingRecursion.roc", .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "polymorphic recursion" }}, .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "a generic function reaching itself at a growing type is rejected beside the polymorphic constant instances it reads (specialize=no)", .body = .{ .command = .{ .args = &.{ "check", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/PolymorphicConstantGrowingRecursion.roc", .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "polymorphic recursion" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc check reports the type errors of a for loop over an interpolation of a string constant and a numeral (specialize=yes)", .body = .{ .command = .{ .args = &.{ "check", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/ForOverConstantAndNumeralInterpolation.roc", .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "3 errors and 0 warnings" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "compile time crash" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc check reports the type errors of a for loop over an interpolation of a string constant and a numeral (specialize=no)", .body = .{ .command = .{ .args = &.{ "check", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/ForOverConstantAndNumeralInterpolation.roc", .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "3 errors and 0 warnings" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "compile time crash" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12835: roc check reports polymorphic recursion at a growing type (specialize=yes)", .body = .{ .command = .{ .args = &.{ "check", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/PolymorphicRecursionGrowingTest.roc", .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "depth([x], n - 1)" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12835: roc check reports polymorphic recursion at a growing type (specialize=no)", .body = .{ .command = .{ .args = &.{ "check", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/PolymorphicRecursionGrowingTest.roc", .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "depth([x], n - 1)" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12835: roc test reports polymorphic recursion at a growing type (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/PolymorphicRecursionGrowingTest.roc", .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "depth([x], n - 1)" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
@@ -3228,6 +3566,12 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "local closures called only directly keep their results (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/BoxyDirectLocalClosures.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (13) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "local closures called only directly keep their results (boxy interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/BoxyDirectLocalClosures.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (13) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "local closures called only directly keep their results (boxy dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/BoxyDirectLocalClosures.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (13) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    // Let-bound closures in a generic function with a where clause, passed
+    // as function values and called through them, with no arguments or an
+    // unused one of variable type: releasing their argument records reads
+    // an initialized descriptor.
+    .{ .id = 0, .suite = .subcommands, .name = "let-bound closures in a generic function release their argument records after defining their descriptors (boxy interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/BoxyLetBoundThunkLayoutDecref.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (3) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "let-bound closures in a generic function release their argument records after defining their descriptors (boxy dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/BoxyLetBoundThunkLayoutDecref.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (3) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     // Self tail calls of generic functions that change a parameter of
     // variable type: under `--specialize=no` the loop carries the parameter in
     // its frame (design.md "Tail Return Continuations").
@@ -3400,6 +3744,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 11126: interpreter stops at a missing import", .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache", "--jobs=2" }, .roc_file = "test/cli/issue_11126_missing_module_import/app.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "file not found", .wrapped = true }}, .occurrences = &.{.{ .stream = .stderr, .text = "FileNotFound", .count = 1 }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11126: build stops at a missing import", .body = .{ .command = .{ .args = &.{ "build", "--no-cache", "--jobs=2" }, .roc_file = "test/cli/issue_11126_missing_module_import/app.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "file not found", .wrapped = true }}, .occurrences = &.{.{ .stream = .stderr, .text = "FileNotFound", .count = 1 }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11126: check reports a missing import", .body = .{ .command = .{ .args = &.{ "check", "--no-cache" }, .roc_file = "test/cli/issue_11126_missing_module_import/app.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "file not found", .wrapped = true }}, .occurrences = &.{.{ .stream = .stderr, .text = "FileNotFound", .count = 1 }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13676: check reports a missing file import paired with a polymorphic constant", .body = .{ .command = .{ .args = &.{ "check", "--no-cache" }, .roc_file = "test/cli/issue_13676_missing_file_tuple/main.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "file not found", .wrapped = true }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11126: checked errors preserve unaffected execution", .body = .{ .command = .{ .args = &.{"--no-cache"}, .roc_file = "test/cli/issue_11126_missing_module_import/checked_error.roc", .exit = .{ .code = 1 }, .stdout_exact = "entrypoint ran\n", .contains = &.{.{ .stream = .stderr, .text = "type mismatch" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     // Compile-time lowering of a default app reaches `echo!` without calling
     // it: through the body of a function whose literal a caller converts, and
@@ -6780,7 +7125,7 @@ fn runSingleTest(io: std.Io, allocator: Allocator, spec: CliCase, timeout_ms: u6
         .custom => |custom| devDiagnosticsSkip(custom),
         .platform, .command, .glue_runtime, .snapshot_program => null,
     };
-    if (skipReason(spec.skip) orelse dev_diagnostics_skip) |reason| {
+    if (skipReason(spec.skip) orelse dev_diagnostics_skip orelse hostOnlySkip(spec)) |reason| {
         var timer = harness.Timer.start() catch return .{ .status = .skip, .phase = .setup, .message = reason };
         return .{ .status = .skip, .phase = .setup, .duration_ns = timer.read(), .message = reason };
     }
@@ -17400,12 +17745,12 @@ fn writeGeneratedTypeModule(
 /// using the section's own scope as the cache manager files them.
 fn countModuleCacheFiles(io: std.Io, allocator: Allocator, cache_path: []const u8, section: []const u8) CliRunnerError!usize {
     const family: artifact_store.Family = if (std.mem.eql(u8, section, "mod")) .checked else .canonicalized;
-    const scope = try std.fs.path.join(allocator, &.{ cache_path, "compat-" ++ build_options.compiler_compatibility_id, section });
+    const scope = try std.fs.path.join(allocator, &.{ cache_path, "compat-" ++ compiler_identity.compiler_compatibility_id, section });
     defer allocator.free(scope);
     var store = try artifact_store.Store.init(allocator, io, cache_path);
     defer store.deinit();
     const path = try store.groupPath(allocator, .{
-        .namespace = artifact_store.hashBytes(build_options.compiler_compatibility_id),
+        .namespace = artifact_store.hashBytes(compiler_identity.compiler_compatibility_id),
         .family = family,
         .group = artifact_store.hashBytes(scope),
         .key = @splat(0),

@@ -15,6 +15,7 @@ const base = @import("base");
 const can = @import("can");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const reporting = @import("reporting");
 const eval = @import("eval");
 const check = @import("check");
@@ -207,7 +208,7 @@ pub const BuildEnv = struct {
     max_threads: usize,
     target: roc_target.RocTarget,
     /// Cache namespace passed to Coordinator.init; embedders may override it.
-    compiler_version: []const u8 = build_options.compiler_compatibility_id,
+    compiler_version: []const u8,
     /// Human release/nightly version used only for source header pin warnings.
     /// Inspection tools leave it null and do not acquire Git metadata inputs.
     source_pin_version: ?[]const u8 = null,
@@ -417,6 +418,7 @@ pub const BuildEnv = struct {
             .mode = mode,
             .max_threads = max_threads,
             .target = target,
+            .compiler_version = compiler_identity.compatibilityId(),
             .cwd = cwd,
             .workspace_roots = std.array_list.Managed([]const u8).init(gpa),
             .sink = OrderedSink.init(gpa),
@@ -4157,7 +4159,7 @@ test "BuildEnv collectWatchInputStates resolves file dependencies from module so
         1,
         roc_target.RocTarget.detectNative(),
         env.builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compatibilityId(),
         null,
         env.filesystem,
         .lss,

@@ -10,7 +10,7 @@
 
 const std = @import("std");
 const base = @import("base");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const collections = @import("collections");
 const builtins = @import("builtins");
 const eval = @import("eval");
@@ -160,7 +160,7 @@ fn expectReports(app_path: []const u8, expectation: ReportExpectation) TestError
         1,
         roc_target.RocTarget.detectNative(),
         &builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
         .lss,

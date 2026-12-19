@@ -83,6 +83,7 @@ var debug_threaded_io_instance: std.Io.Threaded = .init_single_threaded;
 pub const std_options_debug_threaded_io: *std.Io.Threaded = &debug_threaded_io_instance;
 
 const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const shim_symbols = @import("builtins").shim_symbols;
 const Sha256Rounds = @import("builtins").sha256.Rounds;
 const Utf8Kernel = @import("builtins").utf8.Kernel;
@@ -302,7 +303,7 @@ fn initCliBuildEnv(ctx: *CliCtx, opts: CliBuildEnvOptions) InitCliBuildEnvError!
     var build_env = try BuildEnv.init(ctx.gpa, mode, thread_count, roc_target.host_cpu.nativeTarget(), cwd, ctx.io.std_io, opts.specialization_strategy);
     errdefer build_env.deinit();
 
-    build_env.compiler_version = build_options.compiler_compatibility_id;
+    build_env.compiler_version = compiler_identity.compiler_compatibility_id;
     build_env.source_pin_version = @import("compiler_version").compiler_version;
     build_env.detailed_monotype_diagnostics = opts.timings;
     build_env.resolution_config = opts.resolution_config;
@@ -601,6 +602,30 @@ fn embeddedBoxyUnits() compile.boxy_embedded_units.Units {
     return .{ .table = table[0..linked.roc_embedded_boxy_units_len] };
 }
 
+/// Whether this compiler binary was built by `zig build roc-debug` with
+/// embedded target objects for the host OS and architecture only.
+const host_only_targets = if (builtin.is_test) false else @import("config").host_only;
+
+fn checkTargetAvailableForBuild(
+    stderr: *std.Io.Writer,
+    target: RocTarget,
+    host_only: bool,
+) error{ UnsupportedTarget, WriteFailed }!void {
+    if (!host_only or target.matchesHostOsAndArch()) return;
+    try stderr.print(
+        "Error: target `{s}` is not available: this compiler was built by `zig build roc-debug` without cross-compilation targets; use `zig build roc`.\n",
+        .{@tagName(target)},
+    );
+    return error.UnsupportedTarget;
+}
+
+fn requireTargetAvailableInBuild(
+    ctx: *CliCtx,
+    target: RocTarget,
+) error{ UnsupportedTarget, WriteFailed }!void {
+    return checkTargetAvailableForBuild(ctx.io.stderr(), target, host_only_targets);
+}
+
 /// The link inputs embedded in `roc` for one target. Cross-compilation
 /// inputs live under `targets/<name>/` in the embedded assets; a target
 /// without its own builtins uses the native ones.
@@ -729,6 +754,20 @@ const EmbeddedTargetObjects = struct {
         return objects;
     }
 
+    fn hostOnlyCross(comptime target: RocTarget, comptime default_platform: DefaultPlatform) EmbeddedTargetObjects {
+        if (comptime !host_only_targets or target.matchesHostOsAndArch()) {
+            return comptime cross(target, default_platform);
+        }
+        unreachable; // host-only compiler rejects non-host targets before reading embedded target objects
+    }
+
+    fn hostOnlyElfAlias(comptime musl_target: RocTarget, comptime default_platform: DefaultPlatform) EmbeddedTargetObjects {
+        if (comptime !host_only_targets or musl_target.matchesHostOsAndArch()) {
+            return comptime elfAlias(cross(musl_target, default_platform));
+        }
+        unreachable; // host-only compiler rejects non-host targets before reading embedded target objects
+    }
+
     /// The embedded objects for `requested`, compiled for its CPU contract
     /// (`dev_object_targets` in build.zig). A generic Linux target links its
     /// glibc twin's objects and a freestanding ELF target its musl twin's,
@@ -748,7 +787,7 @@ const EmbeddedTargetObjects = struct {
             .x64v1freebsd,
             .x64netbsd,
             .x64v1netbsd,
-            => |target| comptime cross(target, .runtime_and_compiler_rt),
+            => |target| hostOnlyCross(target, .runtime_and_compiler_rt),
             inline .x64mac,
             .x64v1mac,
             .arm64mac,
@@ -760,17 +799,17 @@ const EmbeddedTargetObjects = struct {
             .arm64v1win,
             .arm64mingw,
             .arm64v1mingw,
-            => |target| comptime cross(target, .runtime),
+            => |target| hostOnlyCross(target, .runtime),
             inline .x64openbsd,
             .x64v1openbsd,
-            => |target| comptime cross(target, .runtime_libc_stub_and_compiler_rt),
-            inline .wasm32, .wasm32v1 => |target| comptime cross(target, .none),
-            .x64linux => comptime cross(.x64glibc, .runtime_and_compiler_rt),
-            .x64v1linux => comptime cross(.x64v1glibc, .runtime_and_compiler_rt),
-            .arm64linux => comptime cross(.arm64glibc, .runtime_and_compiler_rt),
-            .arm64v1linux => comptime cross(.arm64v1glibc, .runtime_and_compiler_rt),
-            .x64elf => comptime elfAlias(cross(.x64musl, .runtime_and_compiler_rt)),
-            .x64v1elf => comptime elfAlias(cross(.x64v1musl, .runtime_and_compiler_rt)),
+            => |target| hostOnlyCross(target, .runtime_libc_stub_and_compiler_rt),
+            inline .wasm32, .wasm32v1 => |target| hostOnlyCross(target, .none),
+            .x64linux => hostOnlyCross(.x64glibc, .runtime_and_compiler_rt),
+            .x64v1linux => hostOnlyCross(.x64v1glibc, .runtime_and_compiler_rt),
+            .arm64linux => hostOnlyCross(.arm64glibc, .runtime_and_compiler_rt),
+            .arm64v1linux => hostOnlyCross(.arm64v1glibc, .runtime_and_compiler_rt),
+            .x64elf => hostOnlyElfAlias(.x64musl, .runtime_and_compiler_rt),
+            .x64v1elf => hostOnlyElfAlias(.x64v1musl, .runtime_and_compiler_rt),
             .arm32linux, .arm32musl => native,
         };
     }
@@ -788,6 +827,9 @@ const EmbeddedTargetObjects = struct {
 const WasmCompilerRtObject = struct {
     fn forTarget(target: RocTarget) []const u8 {
         if (builtin.is_test) return &[_]u8{};
+        if (comptime host_only_targets) {
+            unreachable; // host-only compiler rejects wasm targets before reading embedded wasm compiler-rt
+        }
         std.debug.assert(target == .wasm32 or target == .wasm32v1);
         if (target == .wasm32v1) return @import("embedded_assets").file("targets/wasm32v1/roc_compiler_rt.o");
         return @import("embedded_assets").file("targets/wasm32/roc_compiler_rt.o");
@@ -2444,7 +2486,7 @@ const ShimHostExeCacheInputs = struct {
 fn shimHostExeCacheDigest(inputs: ShimHostExeCacheInputs) [32]u8 {
     var hasher = base.Sha256.init(.{});
     updateHashBytes(&hasher, "roc-run-shim-host-cache-v3");
-    updateHashBytes(&hasher, build_options.compiler_compatibility_id);
+    updateHashBytes(&hasher, compiler_identity.compiler_compatibility_id);
     updateHashBytes(&hasher, @tagName(inputs.shim_kind));
     updateHashBytes(&hasher, @tagName(inputs.target));
     updateHashBool(&hasher, inputs.debug);
@@ -3429,6 +3471,8 @@ fn rocRunDefaultAppSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, staged
         );
         return error.UnsupportedTarget;
     }
+
+    try requireTargetAvailableInBuild(ctx, selected_target);
 
     if (EmbeddedTargetObjects.forTarget(selected_target).default_runtime == null) {
         return rejectRunTargetNotExecutable(ctx, selected_target);
@@ -5947,6 +5991,7 @@ fn rocInternalHotReloadDev(ctx: *CliCtx, raw_args: []const []const u8) CliMainEr
         try ctx.io.stderr().print("Error: invalid internal hot-reload target: {s}\n", .{args.target});
         return error.InvalidTarget;
     };
+    try requireTargetAvailableInBuild(ctx, selected_target);
 
     const page_size = try SharedMemoryAllocator.getSystemPageSize();
     const handle = try ipc.coordination.parseHandle(args.shm_handle);
@@ -8498,8 +8543,38 @@ test "default app output keeps the target's default extension" {
     try testing.expectEqualStrings("out/app", try buildFinalOutputPath(&ctx, explicit, explicit_base, .exe, .x64win));
 }
 
+test "host-only target guard allows host targets and rejects cross targets explicitly" {
+    const testing = std.testing;
+    var stderr_buf: [512]u8 = undefined;
+    var stderr_writer = std.Io.Writer.fixed(&stderr_buf);
+
+    // Host target is allowed under both full and host-only builds.
+    const native = RocTarget.detectNative();
+    try checkTargetAvailableForBuild(&stderr_writer, native, false);
+    try checkTargetAvailableForBuild(&stderr_writer, native, true);
+    if (native.baselineCpuTarget()) |baseline| {
+        try checkTargetAvailableForBuild(&stderr_writer, baseline, true);
+    }
+    try testing.expectEqualStrings("", stderr_writer.buffered());
+
+    // Non-host targets are allowed in full builds and rejected explicitly in host-only builds.
+    try checkTargetAvailableForBuild(&stderr_writer, .wasm32, false);
+    try testing.expectEqualStrings("", stderr_writer.buffered());
+    try testing.expectError(error.UnsupportedTarget, checkTargetAvailableForBuild(&stderr_writer, .wasm32, true));
+    try testing.expectEqualStrings(
+        "Error: target `wasm32` is not available: this compiler was built by `zig build roc-debug` without cross-compilation targets; use `zig build roc`.\n",
+        stderr_writer.buffered(),
+    );
+}
+
 fn rocBuildDefaultApp(ctx: *CliCtx, args: cli_args.BuildArgs, staged: *default_app.Staged) CliMainError!BuildResult {
     defer staged.deinit(ctx.gpa);
+
+    if (args.target) |target_str| {
+        if (RocTarget.fromString(target_str)) |requested| {
+            try requireTargetAvailableInBuild(ctx, requested);
+        }
+    }
 
     const temp_dir = createUniqueTempDir(ctx) catch |err| {
         return ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
@@ -8552,22 +8627,30 @@ fn writeDefaultWindowsRuntime(ctx: *CliCtx, platform_dir: []const u8, args: cli_
     const is_x64 = target.toCpuArch() == .x86_64;
     std.debug.assert(is_x64 or target.toCpuArch() == .aarch64);
     switch (abi) {
-        .mingw => inline for (echo_platform.mingw_runtime.files) |filename| {
-            const bytes = if (builtin.is_test) "" else if (is_x64)
-                @import("embedded_assets").file("targets/x64mingw/" ++ filename)
-            else
-                @import("embedded_assets").file("targets/arm64mingw/" ++ filename);
-            const path = try std.fs.path.join(ctx.arena, &.{ target_dir, filename });
-            try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = path, .data = bytes });
-        },
-        .msvc => inline for (echo_platform.msvc_runtime.files) |filename| {
-            const bytes = if (builtin.is_test) "" else if (is_x64)
-                @import("embedded_assets").file("targets/x64win/" ++ filename)
-            else
-                @import("embedded_assets").file("targets/arm64win/" ++ filename);
-            const path = try std.fs.path.join(ctx.arena, &.{ target_dir, filename });
-            try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = path, .data = bytes });
-        },
+        .mingw => if (comptime !host_only_targets or builtin.target.os.tag == .windows) {
+            inline for (echo_platform.mingw_runtime.files) |filename| {
+                const bytes = if (builtin.is_test) "" else if (comptime host_only_targets)
+                    @import("embedded_assets").file((if (builtin.target.cpu.arch == .x86_64) "targets/x64mingw/" else "targets/arm64mingw/") ++ filename)
+                else if (is_x64)
+                    @import("embedded_assets").file("targets/x64mingw/" ++ filename)
+                else
+                    @import("embedded_assets").file("targets/arm64mingw/" ++ filename);
+                const path = try std.fs.path.join(ctx.arena, &.{ target_dir, filename });
+                try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = path, .data = bytes });
+            }
+        } else unreachable, // host-only compiler rejects non-host Windows targets before staging runtime files
+        .msvc => if (comptime !host_only_targets or builtin.target.os.tag == .windows) {
+            inline for (echo_platform.msvc_runtime.files) |filename| {
+                const bytes = if (builtin.is_test) "" else if (comptime host_only_targets)
+                    @import("embedded_assets").file((if (builtin.target.cpu.arch == .x86_64) "targets/x64win/" else "targets/arm64win/") ++ filename)
+                else if (is_x64)
+                    @import("embedded_assets").file("targets/x64win/" ++ filename)
+                else
+                    @import("embedded_assets").file("targets/arm64win/" ++ filename);
+                const path = try std.fs.path.join(ctx.arena, &.{ target_dir, filename });
+                try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = path, .data = bytes });
+            }
+        } else unreachable, // host-only compiler rejects non-host Windows targets before staging runtime files
     }
 }
 
@@ -8651,8 +8734,14 @@ fn selectBuildPlatformTarget(
     platform_source: ?[]const u8,
     target_arg: ?[]const u8,
 ) (Allocator.Error || error{ InvalidTarget, MissingWasmExports, UnsupportedTarget, WriteFailed })!target_selection.SelectedTarget {
+    if (target_arg) |target_str| {
+        if (RocTarget.fromString(target_str)) |requested| {
+            try requireTargetAvailableInBuild(ctx, requested);
+        }
+    }
     return switch (target_selection.selectBuildTarget(targets_config, target_arg, roc_target.host_cpu.level())) {
         .selected => |selected| blk: {
+            try requireTargetAvailableInBuild(ctx, selected.target);
             try requireLinkedWasmExports(ctx, selected, platform_source);
             break :blk selected;
         },
@@ -8741,7 +8830,10 @@ fn selectRunPlatformTarget(
     target_arg: ?[]const u8,
 ) error{ InvalidTarget, UnsupportedTarget, WriteFailed }!target_selection.SelectedTarget {
     return switch (target_selection.selectRunTarget(targets_config, target_arg, roc_target.host_cpu.level())) {
-        .selected => |selected| selected,
+        .selected => |selected| blk: {
+            try requireTargetAvailableInBuild(ctx, selected.target);
+            break :blk selected;
+        },
         .invalid_target => |target_str| {
             const result = platform_validation.targets_validator.ValidationResult{
                 .invalid_target = .{ .target_str = target_str },
@@ -13807,7 +13899,7 @@ const cli_test_outcome_scope = "test outcomes";
 fn cliTestOutcomeFileKey(artifact: *const check.CheckedArtifact.CheckedModuleArtifact, strategy: base.SpecializationStrategy, opt: cli_args.OptLevel) [32]u8 {
     const inputs = test_outcome_file.Inputs{
         .artifact_key = artifact.key.bytes,
-        .compiler = build_options.compiler_compatibility_id,
+        .compiler = compiler_identity.compiler_compatibility_id,
         .target = @tagName(RocTarget.detectNative()),
         .strategy = @tagName(strategy),
         .opt = @tagName(opt),
