@@ -590,7 +590,11 @@ pub const ProductShape = struct {
 
 /// What a `dynamic` local's value is (design.md "Dynamic Values In LIR"):
 /// bytes described by the runtime descriptor in `desc`, a local defined
-/// before the dynamic local's storage is allocated or addressed.
+/// before the dynamic local's storage is allocated and before any statement
+/// reads the local through it, `incref` and `decref` included. A `param`
+/// local may be addressed earlier through an explicit descriptor operand: a
+/// per-call argument record reads its type table, which its descriptor
+/// composes from, that way.
 pub const DynLocal = struct {
     desc: LocalId,
     storage: DynStorage,

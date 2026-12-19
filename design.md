@@ -1838,6 +1838,14 @@ checker recovery. The recovery rules:
   `main = || overflows(3, 2)`, where `overflows` calls a method on its first
   argument that `Dec` lacks, the call's callee and the literal become the
   runtime error and `main` remains a function that lowers.
+- A literal expression whose conversion checking seals as rejected when it
+  finalizes literal resolutions (`finalizeLiteralDispatchResolutions`)
+  becomes a runtime error there, as a rejected literal pattern retires its
+  owner. Error recovery can leave such a literal's type pinned to a type with
+  no conversion (`v1 = ""` read as a number by a failing interpolation), and
+  no later stage may lower its text or digits at that type, so a checked body
+  holds no rejected literal and a reader of a string literal's plan asserts
+  so.
 - A relation that read a name bound from a value rejected later reports
   nothing, decided once at the settled state
   (`Check.withdrawProblemsOfVoidRelations`). The relations that read such a
@@ -2050,7 +2058,12 @@ checker recovery. The recovery rules:
   constant root has no concrete type and is never requested; nothing reads
   it. Its `dbg` and other effects therefore run exactly once, at compile
   time, in every lowering mode, and a crash with a message is reported as a
-  compile-time crash. A value whose annotation is erroneous is unannotated
+  compile-time crash. The constant root's entry wrapper holds none of the
+  right-hand side's instantiation edges (Literal Arguments): the
+  valueless-binding root's wrapper holds them at that root's closed
+  instance, so a polymorphic constant the right-hand side reads is a root
+  there, never forwarded to the constant wrapper's scheme, which no caller
+  instantiates. A value whose annotation is erroneous is unannotated
   here, because the annotation declares no type: its right-hand side is the
   runtime error and every use is erroneous at the use, so it binds nothing
   the same way, and no instance of it is ever evaluated at the annotation's
@@ -18632,6 +18645,16 @@ Other solved-graph mutations:
   mechanism: diagnostic recovery after an already-reported error. It reads the
   same explicit `CIR.Annotation.erroneous` record, so no error-free program's
   typechecking or checked-module output changes.
+- `finalizeLiteralDispatchResolutions`'s rejected literals (pattern owners
+  through `rejectPatternFailureOwner`, expressions through
+  `markErroneousValueExpr`, then `poisonErroneousValueExprs` retiring their
+  plans)—mechanism: diagnostic recovery after an already-reported error
+  (Every Rejection Is Explicit Recovery, above). A plan seals as rejected only
+  when its dispatch was rejected, its expression is already erroneous, its
+  target holds an error, or the module has reported a problem, so an
+  error-free program seals no rejected literal and its typechecking and
+  checked-module output are unchanged. A rejected literal expression is
+  replaced by a runtime error and no solved type is written for it.
 - `rejectRequirementsOfUnappliedCallees` (`markStaticDispatchFnRejected`)—
   mechanism: diagnostic recovery after an already-reported error (Every
   Rejection Is Explicit Recovery, above). It applies only to an ambiguity
@@ -20651,8 +20674,13 @@ before field-take analysis; copying bytes does not retain contents. ARC moves
 or retains each field and releases untouched fields using the existing product
 rules. No operation frees the caller's frame or the driver's argument packet.
 A hidden table is read using its prefix descriptor before the complete block's
-descriptor and product fields are established. Runtime-sized interior views
-continue to borrow and must still be packed independently for deferred calls.
+descriptor and product fields are established. With no explicit arguments the
+prefix descriptor is the complete block's descriptor and is defined before that
+read, which can be the block's last use and be followed at once by its release.
+With explicit arguments, each is read out of the block after the complete
+descriptor is defined, so the release follows that definition. Runtime-sized
+interior views continue to borrow and must still be packed independently for
+deferred calls.
 
 #### Frame Callables
 
@@ -32418,6 +32446,45 @@ aggregate the target is itself a part of) is live on entry to any of those
 definitions. A box target's bytes live in a fresh heap cell, so its operands
 are never parts.
 
+A whole-value write `set T := L` (a join parameter's initialization, such as
+the next value of a loop parameter) is coalesced the same way: `L` is carried
+in the storage of `T`'s owner, so every definition of `L` writes the owner's
+bytes and the write copies nothing. The plan admits a carried value when both
+sides have the same static, nonempty layout, are immutable memory locals
+outside deferred captures, and the value is a slot of its own that is not a
+procedure parameter, and when the two storage groups never need different
+bytes at once: no reader of the owner's bytes (the owner, a view of it, or a
+part or value already carried into it) is live on entry to a statement that
+writes the value's group, and no reader of the value's group is live on entry
+to a statement that writes the owner's, nor on entry to the procedure when
+the owner is a parameter the prologue writes. A whole copy between the two
+groups that reads and writes the same bytes once they share storage
+interferes with nothing, which is how the write itself, and a value that
+copies the owner's current bytes (a loop parameter passed along unchanged
+through an alias), become no-ops.
+
+An operand of a returned construction that the result storage holds (see
+below), whose storage owner still has a slot of its own after parts and
+carried values are placed, such as a loop parameter the loop's exit returns
+as `Ok(phase)` directly or through an alias, moves into the caller's result
+storage with the owner's whole storage group, placed so the operand's bytes
+land at its offset in the construction; neither building the result nor
+returning it copies the operand. Unlike a part, the owner may have many
+definitions and live across the whole procedure, so it is checked against the
+result storage as one region that every result local shares: the owner must
+be an immutable memory local outside deferred captures that fits inside the
+construction at that position, no reader of its group may be live on entry to
+a statement that writes overlapping result bytes (another result local's
+definition or one of its parts', a `ret` of a local the result storage does
+not hold, or a frame-replacing call), the construction itself excepted
+because it leaves its operands in place (not another definition of the same
+result local), and no reader of overlapping result
+bytes may be live on entry to a statement that writes the owner's group, nor,
+when the owner is a procedure parameter the prologue unpacks into the result
+storage, on entry to the procedure. Locals that share the result storage are
+bound before the prologue unpacks arguments, so such a parameter is unpacked
+straight into it.
+
 An ordinary indirect fast-call parameter with no body writes can use the
 caller's storage directly. Tail-group parameters keep their snapshots because
 frame-replacing calls overwrite shared argument storage. This changes neither
@@ -32426,14 +32493,15 @@ and dynamic descriptor adaptations are not inline-storage views.
 
 A procedure whose fast function returns its result through the leading result
 pointer defines a returned local directly in that storage when the local has
-the result's layout, has one definition, is no part or view of another local,
-and its definition is followed only by reference counting statements and the
-`ret` of it. That is the structural tail form a call returning its result has
-(see "Tail Return Continuations"), and the form a construction of the result
-has, so the callee writes the caller's result, the construction builds it in
-place together with its parts, and the `ret` copies nothing. The result
-pointer names caller storage no argument names, and such a local is live only
-from its definition to its return, so no other write of the storage, a
+the result's layout, is no part or view of another local, and each of its
+definitions (one per branch of an `if` or `match` whose result the procedure
+returns) is followed only by reference counting statements and the `ret` of
+it. That is the structural tail form a call returning its result has (see
+"Tail Return Continuations"), and the form a construction of the result has,
+so the callee writes the caller's result, the construction builds it in place
+together with its parts, and the `ret` copies nothing. The result pointer
+names caller storage no argument names, and such a local is live only from
+each definition to its return, so no other write of the storage, a
 frame-replacing call's or another returned local's, happens while it is
 live.
 
