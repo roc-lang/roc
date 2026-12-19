@@ -7125,11 +7125,21 @@ fn addMainExe(
     });
     const embedded_digests_source = embedded_digests.addOutputFileArg("embedded_digests.zig");
     const interpreter_shim_filename = if (target.result.os.tag == .windows) "roc_interpreter_shim.lib" else "libroc_interpreter_shim.a";
-    const check_interpreter_archive = b.addRunArtifact(archive_checker);
-    check_interpreter_archive.addArg("interpreter");
-    check_interpreter_archive.addArg(@tagName(target.result.os.tag));
-    check_interpreter_archive.addFileArg(interpreter_shim_lib.getEmittedBin());
-    const checked_interpreter_shim = check_interpreter_archive.addOutputFileArg(interpreter_shim_filename);
+    // A Tracy build links the profiler's C++ client into this archive (see
+    // `add_tracy` below), with its own globals and C++ runtime dependency.
+    // That build is for profiling and never ships, so the shipped symbol
+    // contract checks every other build's archive.
+    const check_interpreter_archive: ?*Step.Run = if (flag_enable_tracy == null) blk: {
+        const check = b.addRunArtifact(archive_checker);
+        check.addArg("interpreter");
+        check.addArg(@tagName(target.result.os.tag));
+        check.addFileArg(interpreter_shim_lib.getEmittedBin());
+        break :blk check;
+    } else null;
+    const checked_interpreter_shim = if (check_interpreter_archive) |check|
+        check.addOutputFileArg(interpreter_shim_filename)
+    else
+        interpreter_shim_lib.getEmittedBin();
     // `roc` embeds the archive, so strip its member names first.
     const bare_interpreter_shim = bareArchiveMemberNames(b, target.result.os.tag, checked_interpreter_shim, interpreter_shim_filename);
     embedded_digests.addArg("interpreter_shim");
@@ -7227,7 +7237,7 @@ fn addMainExe(
     if (add_machine_code_shim_test) {
         const selected_check = b.step("check-selected-machine-code-shim", "Check the selected target's shim symbol contract");
         selected_check.dependOn(&check_archive.step);
-        selected_check.dependOn(&check_interpreter_archive.step);
+        if (check_interpreter_archive) |check| selected_check.dependOn(&check.step);
         if (target.result.os.tag == .linux and
             (target.result.cpu.arch == .x86 or target.result.cpu.arch.isArm()))
         {
@@ -7244,7 +7254,7 @@ fn addMainExe(
     if (add_machine_code_shim_test) {
         const checks = b.step("check-machine-code-shim-targets", "Check all shipped shim symbol contracts");
         checks.dependOn(&check_archive.step);
-        checks.dependOn(&check_interpreter_archive.step);
+        if (check_interpreter_archive) |check| checks.dependOn(&check.step);
         const queries = [_]std.Target.Query{
             .{ .cpu_arch = .x86, .os_tag = .linux, .abi = .musl },
             .{ .cpu_arch = .arm, .os_tag = .linux, .abi = .musleabihf },
