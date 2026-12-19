@@ -30984,9 +30984,11 @@ convention, and the out-of-bounds path moves `p` on. A representative's
 call admits no field receipt (see Outcome-Conditioned Argument Restitution):
 its rereads read its binding, so a restored unit belongs to the binding, and
 the call's ordinary local restitution returns it there. Rereads are found by
-one walk per container over its rereadable reads sorted by slots, layout and
-dominator-tree preorder, where the reads still open on the walk's stack are
-exactly the earlier reads dominating the current one.
+one walk per container and solve round over its rereadable reads sorted by
+slots, layout and dominator-tree preorder, where the reads still open on the
+walk's stack are exactly the earlier reads dominating the current one. Only
+a group of two or more reads of one field, one of which can stand for the
+others, asks for the dominator tree at all.
 
 A read solved borrowed holds no unit, so it never consumes at the read, with
 one exception: a view whose value reaches a consuming operand is taken whole

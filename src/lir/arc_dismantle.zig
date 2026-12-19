@@ -2413,15 +2413,33 @@ const RereadSite = struct {
     interval: DominatorInterval,
 };
 
-/// Whether two rereadable reads may name one value: the same slots of the
-/// same container, bound to the same layout, in one dominator tree.
-fn sameRereadGroup(store: *const LirStore, reads: []const Read, a: RereadSite, b: RereadSite) bool {
-    const left = reads[a.read_index];
-    const right = reads[b.read_index];
-    return left.slots.first == right.slots.first and left.slots.count == right.slots.count and
-        store.getLocal(left.target).layout_idx == store.getLocal(right.target).layout_idx and
-        a.interval.component == b.interval.component;
-}
+/// Orders rereadable reads into groups that may name one value (the same
+/// slots of the same container, bound to the same layout, in one dominator
+/// tree), each in dominator-tree preorder.
+const RereadOrder = struct {
+    store: *const LirStore,
+    reads: []const Read,
+
+    fn sameGroup(self: RereadOrder, a: RereadSite, b: RereadSite) bool {
+        const left = self.reads[a.read_index];
+        const right = self.reads[b.read_index];
+        return left.slots.first == right.slots.first and left.slots.count == right.slots.count and
+            self.store.getLocal(left.target).layout_idx == self.store.getLocal(right.target).layout_idx and
+            a.interval.component == b.interval.component;
+    }
+
+    fn lessThan(self: RereadOrder, a: RereadSite, b: RereadSite) bool {
+        const left = self.reads[a.read_index];
+        const right = self.reads[b.read_index];
+        if (left.slots.first != right.slots.first) return left.slots.first < right.slots.first;
+        if (left.slots.count != right.slots.count) return left.slots.count < right.slots.count;
+        const left_layout = @backingInt(self.store.getLocal(left.target).layout_idx);
+        const right_layout = @backingInt(self.store.getLocal(right.target).layout_idx);
+        if (left_layout != right_layout) return left_layout < right_layout;
+        if (a.interval.component != b.interval.component) return a.interval.component < b.interval.component;
+        return a.interval.enter < b.interval.enter;
+    }
+};
 
 /// Statement dominance from a synthetic entry for every procedure body, solved
 /// separately for each component of procedures that reach a common statement,
@@ -2442,8 +2460,8 @@ const ComponentDominance = struct {
     /// First procedure (in procedure order) reaching each statement.
     stmt_first_proc: []const OptionalU32,
     /// Index of each statement within its solved component's graph. Only
-    /// components a projection query reaches are solved, so few statements
-    /// get one.
+    /// components a projection query or a container read twice for one field
+    /// reaches are solved, so few statements get one.
     dense: SparseIndexColumn = .{},
     /// Procedures grouped by component root, built with the first solve.
     component_offsets: []u32 = &.{},
@@ -4750,29 +4768,37 @@ pub fn compute(
                 declined_takes.clearRetainingCapacity();
                 declined_reps.clearRetainingCapacity();
                 reread_sites.clearRetainingCapacity();
+                const order: RereadOrder = .{ .store = store, .reads = candidate.reads.items };
                 if (!entry.view and union_root == null) {
                     for (candidate.reads.items, read_masks.items, view_demand.items, 0..) |read, bit, demanded, read_index| {
                         if (!rereadCandidate(store, layouts, solution, read, bit, demanded, false)) continue;
-                        const interval = (try dominance.interval(gpa, read.stmt)) orelse continue;
-                        try reread_sites.append(gpa, .{ .read_index = @intCast(read_index), .interval = interval });
+                        try reread_sites.append(gpa, .{ .read_index = @intCast(read_index), .interval = .{ .component = 0, .enter = 0, .leave = 0 } });
                     }
-                    const Order = struct {
-                        store: *const LirStore,
-                        reads: []const Read,
-
-                        fn lessThan(context: @This(), a: RereadSite, b: RereadSite) bool {
-                            const left = context.reads[a.read_index];
-                            const right = context.reads[b.read_index];
-                            if (left.slots.first != right.slots.first) return left.slots.first < right.slots.first;
-                            if (left.slots.count != right.slots.count) return left.slots.count < right.slots.count;
-                            const left_layout = @backingInt(context.store.getLocal(left.target).layout_idx);
-                            const right_layout = @backingInt(context.store.getLocal(right.target).layout_idx);
-                            if (left_layout != right_layout) return left_layout < right_layout;
-                            if (a.interval.component != b.interval.component) return a.interval.component < b.interval.component;
-                            return a.interval.enter < b.interval.enter;
+                    std.sort.pdq(RereadSite, reread_sites.items, order, RereadOrder.lessThan);
+                    // Only a group of two or more reads, one of which can stand
+                    // for the others, can hold a reread; only its reads need
+                    // their places in the dominator tree.
+                    var kept: usize = 0;
+                    var group_start: usize = 0;
+                    while (group_start < reread_sites.items.len) {
+                        var group_end = group_start + 1;
+                        while (group_end < reread_sites.items.len and order.sameGroup(reread_sites.items[group_start], reread_sites.items[group_end])) group_end += 1;
+                        var has_representative = false;
+                        for (reread_sites.items[group_start..group_end]) |site| {
+                            const index = site.read_index;
+                            has_representative = has_representative or rereadCandidate(store, layouts, solution, candidate.reads.items[index], read_masks.items[index], view_demand.items[index], true);
                         }
-                    };
-                    std.sort.pdq(RereadSite, reread_sites.items, Order{ .store = store, .reads = candidate.reads.items }, Order.lessThan);
+                        if (group_end - group_start >= 2 and has_representative) {
+                            for (reread_sites.items[group_start..group_end]) |site| {
+                                const interval = (try dominance.interval(gpa, candidate.reads.items[site.read_index].stmt)) orelse continue;
+                                reread_sites.items[kept] = .{ .read_index = site.read_index, .interval = interval };
+                                kept += 1;
+                            }
+                        }
+                        group_start = group_end;
+                    }
+                    reread_sites.shrinkRetainingCapacity(kept);
+                    std.sort.pdq(RereadSite, reread_sites.items, order, RereadOrder.lessThan);
                 }
                 // An owned call position or owned same-value binding that
                 // receives the container whole while it is read again
@@ -4822,7 +4848,7 @@ pub fn compute(
                         // exactly the earlier reads of the group dominating
                         // this one, outermost first.
                         for (reread_sites.items, 0..) |site, site_index| {
-                            if (site_index == 0 or !sameRereadGroup(store, candidate.reads.items, reread_sites.items[site_index - 1], site)) {
+                            if (site_index == 0 or !order.sameGroup(reread_sites.items[site_index - 1], site)) {
                                 reread_stack.clearRetainingCapacity();
                             }
                             while (reread_stack.items.len != 0) {

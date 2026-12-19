@@ -21,6 +21,19 @@ set_then_reread = |pair| {
     { updated, original: pair.items }
 }
 
+# The second read comes before the update of the first, which must not
+# change what the second read holds.
+reread_then_set : Pair -> { updated : List(U64), original : List(U64) }
+reread_then_set = |pair| {
+    p = pair.items
+    original = pair.items
+    updated = match List.set(p, 0, 99) {
+        Ok(list) => list
+        Err(_) => []
+    }
+    { updated, original }
+}
+
 # The shape from the issue: the in-bounds path updates the first read, and
 # the failed update and the out-of-bounds path read the field again.
 set_or_reread : Pair, U64 -> List(U64)
@@ -56,7 +69,9 @@ main! = |args| {
     in_bounds = set_or_reread(make(n), 1)
     out_of_bounds = set_or_reread(make(n), 10)
     declined = set_after_whole_use(make(n))
+    before = reread_then_set(make(n))
     echo!("${Str.inspect(both.updated)} ${Str.inspect(both.original)} ${Str.inspect(in_bounds)} ${Str.inspect(out_of_bounds)}\n")
     echo!("${Str.inspect(declined.updated)} ${Str.inspect(declined.whole.items)} ${Str.inspect(declined.again)}\n")
+    echo!("${Str.inspect(before.updated)} ${Str.inspect(before.original)}\n")
     Ok({})
 }
