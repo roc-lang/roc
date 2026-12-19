@@ -131,9 +131,9 @@ const darwin_imports = [_][]const u8{
     // The support image's system library calls are resolved by name.
     "dlsym",
     // LLVM lowers a fill with a repeating 16-byte pattern to this.
-    "memset_pattern16",
+                   "memset_pattern16",
     // libunwind's registration of a run image's call frame information.
-                   "__register_frame",       "__deregister_frame",
+          "__register_frame",      "__deregister_frame",
 };
 const windows_imports = c_imports ++ .{
     // Kernel32/ntdll APIs used by the mapping and minimal std.Io implementations.

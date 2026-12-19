@@ -7579,42 +7579,43 @@ pub const Interpreter = struct {
     // platform code and carries no compiler-rt (see `build.zig`'s
     // `addInterpreterShimLib`).
     fn intToF32(comptime Src: type, sv: Src) f32 {
-        return switch (Src) {
-            i128 => i128h.i128_to_f32(sv),
-            u128 => i128h.u128_to_f32(sv),
-            else => @floatFromInt(sv),
+        if (@bitSizeOf(Src) != 128) return @floatFromInt(sv);
+        return switch (@typeInfo(Src).int.signedness) {
+            .signed => i128h.i128_to_f32(sv),
+            .unsigned => i128h.u128_to_f32(sv),
         };
     }
 
     fn intToF64(comptime Src: type, sv: Src) f64 {
-        return switch (Src) {
-            i128 => i128h.i128_to_f64(sv),
-            u128 => i128h.u128_to_f64(sv),
-            else => @floatFromInt(sv),
+        if (@bitSizeOf(Src) != 128) return @floatFromInt(sv);
+        return switch (@typeInfo(Src).int.signedness) {
+            .signed => i128h.i128_to_f64(sv),
+            .unsigned => i128h.u128_to_f64(sv),
         };
     }
 
     fn intDivTrunc(comptime T: type, av: T, bv: T) T {
-        return switch (T) {
-            i128 => i128h.divTrunc_i128(av, bv),
-            u128 => i128h.divTrunc_u128(av, bv),
-            else => @divTrunc(av, bv),
+        if (@bitSizeOf(T) != 128) return @divTrunc(av, bv);
+        return switch (@typeInfo(T).int.signedness) {
+            .signed => i128h.divTrunc_i128(av, bv),
+            .unsigned => i128h.divTrunc_u128(av, bv),
         };
     }
 
     fn intRem(comptime T: type, av: T, bv: T) T {
-        return switch (T) {
-            i128 => i128h.rem_i128(av, bv),
-            u128 => i128h.rem_u128(av, bv),
-            else => @rem(av, bv),
+        if (@bitSizeOf(T) != 128) return @rem(av, bv);
+        return switch (@typeInfo(T).int.signedness) {
+            .signed => i128h.rem_i128(av, bv),
+            .unsigned => i128h.rem_u128(av, bv),
         };
     }
 
     fn intMod(comptime T: type, av: T, bv: T) T {
-        return switch (T) {
-            i128 => i128h.mod_i128(av, bv),
-            u128 => i128h.rem_u128(av, bv),
-            else => @mod(av, bv),
+        if (@bitSizeOf(T) != 128) return @mod(av, bv);
+        return switch (@typeInfo(T).int.signedness) {
+            .signed => i128h.mod_i128(av, bv),
+            // An unsigned modulo is its remainder.
+            .unsigned => i128h.rem_u128(av, bv),
         };
     }
 
