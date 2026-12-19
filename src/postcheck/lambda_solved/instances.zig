@@ -473,7 +473,9 @@ pub fn canonicalMembers(
 /// lowers to, counted over every spec function that stands for it.
 pub const ProcedureUse = struct {
     external_calls: usize = 0,
+    /// The external call, when there is exactly one.
     external_call_expr: ?Lifted.ExprId = null,
+    /// The function holding the external call, when there is exactly one.
     external_call_owner: ?SpecFnId = null,
     value_refs: usize = 0,
     contains_return: bool = false,
@@ -562,6 +564,10 @@ pub fn procedureUsage(
             },
         };
     }
+    for (uses) |*use| if (use.external_calls != 1) {
+        use.external_call_expr = null;
+        use.external_call_owner = null;
+    };
     for (program_lifted.rootsView()) |root| uses[@backingInt(root.fn_id)].is_root = true;
     try countPerProcedure(allocator, table, uses);
     return uses;
