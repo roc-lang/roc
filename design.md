@@ -34869,7 +34869,7 @@ target, its *isolated-effects host*:
 
 `TargetsConfig.fromAST` resolves both into `TargetLinkSpec.isolated()`, which is
 null for a target with neither. It rejects a substitution that names no input
-of any target, a file substituted twice, a file replaced by itself, and
+of any target it could apply to (one without its own `isolated_inputs`), a file substituted twice, a file replaced by itself, and
 anything that is not a file name, as "Invalid Isolated Inputs". A target
 supports isolated effects exactly when `isolated()` is non-null, and a platform
 supports them when any of its targets does
@@ -34905,10 +34905,11 @@ allocations were abandoned and a leak-checking host must not check.
    synthetic `echo!` hosted lambda of a default app carries the default
    platform's own symbol (`roc_default_echo_line`), so its hosted call resolves
    against that host with no table.
-2. The build has a platform root that supports isolated effects for the host
-   machine's target: that target's isolated link is the host.
-3. The platform supports isolated effects, but not for the host machine's
-   target: `roc test` reports `isolated_effects_unsupported` and runs no
+2. The build has a platform root with a target the host machine runs that
+   declares an isolated link: the first such target, in the order the default
+   `roc` command considers targets, is the host.
+3. The platform supports isolated effects, but on no target the host machine
+   runs: `roc test` reports `isolated_effects_unsupported` and runs no
    `expect!`.
 4. The platform supports isolated effects for no target: every `expect!` in a
    package the command tests is reported by checking as "Platform Cannot Run
@@ -34945,7 +34946,7 @@ where the process was started from, with no argument, environment variable or
 inherited descriptor number the host would have to pass through.
 
 For each root, a worker thread owning a slot resets the slot with the root's
-ordinal (`Slot.assign`), starts the slot's executable with stdin closed and
+ordinal (`Slot.assign`), starts the slot's executable with no stdin and
 stdout and stderr piped, waits for it to exit, and only then reads the slot.
 A slot is therefore never read and written at the same time and needs no
 synchronization beyond process exit.
@@ -34971,7 +34972,10 @@ including in code compiled into a platform archive, which is what lets step 3
 take effect for every caller. The host's `roc_dbg`, `roc_expect_failed` and
 `roc_crashed` are consequently not called in an isolated process on any host
 the compiler runs on; a target without a return-point implementation ends a
-crashed process through the host's `roc_crashed` after recording it.
+crashed process through the host's `roc_crashed` after recording it, as does
+a crash on a host thread other than the one that called `roc_isolated_run`,
+which has no frame of that call to return to. The slot's final state is
+decided once, by whichever of the return and the first crash comes first.
 
 A failing top-level expect body lowers to `expect_err`, whose builtin records
 the failing source region through `expectErrRegionRecorder` before crashing
@@ -35007,9 +35011,9 @@ the order processes finished in.
   under a host that did not declare an isolated link.
 - No isolated input is read by a link other than `roc test`'s isolated link.
 - The shim never guesses which root to run or where to report: both come from
-  the slot its coordination file names, and a process started any other way
-  has no isolated state, so `roc_isolated_run` crashes with a message naming
-  the misuse.
+  the slot its coordination file names. A process started any other way has
+  no such file, or one that names no slot, and `roc_isolated_run` crashes
+  instead of running anything.
 - One process runs one root. `roc_isolated_run` crashes if called twice.
 
 ## Build Outputs And The Targets Header

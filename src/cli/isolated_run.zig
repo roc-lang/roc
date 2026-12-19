@@ -7,7 +7,6 @@
 //! beside its copy of the executable.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const ipc = @import("ipc");
 
 const Allocator = std.mem.Allocator;
@@ -181,13 +180,14 @@ pub const Session = struct {
     fn runOne(self: *Session, slot_index: u32, ordinal: u32) Allocator.Error!Outcome {
         const slot = isolated.slotAt(self.control, slot_index);
         const capacity = self.control.event_capacity;
-        slot.assign(ordinal);
+        slot.assign(capacity, ordinal);
 
         const exe_path = self.exe_paths[slot_index];
         const run_result = std.process.run(self.gpa, self.io, .{ .argv = &.{exe_path} }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => |spawn_err| return .{
                 .verdict = .{ .crashed = try std.fmt.allocPrint(self.gpa, "The isolated-effects process could not be run: {s}", .{@errorName(spawn_err)}) },
+                // Zero-length allocations take no memory and cannot fail.
                 .events = try self.gpa.alloc(Event, 0),
                 .events_truncated = false,
                 .stdout = try self.gpa.alloc(u8, 0),
@@ -215,7 +215,10 @@ pub const Session = struct {
                     .payload = payload,
                 });
             },
-            .crashed => crash_message = event.payload,
+            // The first crash is the one that ended the Roc code.
+            .crashed => if (crash_message == null) {
+                crash_message = event.payload;
+            },
         };
 
         const clean_exit = switch (run_result.term) {
@@ -227,6 +230,8 @@ pub const Session = struct {
         const verdict: Verdict = switch (slot.getState() orelse .runner_failed) {
             .returned => if (clean_exit)
                 .{ .returned = slot.result != 0 }
+            else if (crash_message) |message|
+                .{ .crashed = try std.fmt.allocPrint(self.gpa, "The expect finished, but its process then {s}: {s}", .{ ending, message }) }
             else
                 .{ .crashed = try std.fmt.allocPrint(self.gpa, "The expect finished, but its process then {s}.", .{ending}) },
             .crashed => crashed: {
@@ -241,7 +246,10 @@ pub const Session = struct {
             },
             .runner_failed => .{ .crashed = try self.gpa.dupe(u8, crash_message orelse "The isolated-effects process could not load the compiled Roc program.") },
             .running => .{ .crashed = try std.fmt.allocPrint(self.gpa, "The process {s} before the expect finished.", .{ending}) },
-            .assigned => .{ .crashed = try std.fmt.allocPrint(self.gpa, "The platform's isolated-effects host {s} without calling roc_isolated_run.", .{ending}) },
+            .assigned => if (crash_message) |message|
+                .{ .crashed = try std.fmt.allocPrint(self.gpa, "The isolated-effects process {s} before running the expect: {s}", .{ ending, message }) }
+            else
+                .{ .crashed = try std.fmt.allocPrint(self.gpa, "The platform's isolated-effects host {s} without calling roc_isolated_run.", .{ending}) },
         };
         errdefer switch (verdict) {
             .returned => {},

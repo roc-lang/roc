@@ -122,7 +122,7 @@ pub fn expectErrRegionRecorder() ?ExpectErrRegionRecorder {
 
 /// Where a platform-role process sends what its Roc code reports, in place
 /// of the host's runtime symbols.
-pub const SymbolDiagnostics = struct {
+pub const SymbolDiagnostics = extern struct {
     dbg: *const fn (*RocOps, [*]const u8, usize) callconv(.c) void,
     expect_failed: *const fn (*RocOps, [*]const u8, usize) callconv(.c) void,
     crashed: *const fn (*RocOps, [*]const u8, usize) callconv(.c) void,

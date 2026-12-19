@@ -431,7 +431,7 @@ pub const InvalidIsolatedSubstitutionDiagnostic = struct {
         var report = try reporting.Report.init(allocator, "Invalid Isolated Inputs", headline, .runtime_error, .source);
         errdefer report.deinit();
         try report.document.addReflowingTextWithBackticks(
-            "A `targets` section's `isolated` record says how a target's link inputs differ when `roc test` and `roc repl` run effects without the platform's ordinary entrypoint: each entry names one of the files in a target's `inputs` and the file that replaces it. A target supports isolated effects when an entry replaces one of its inputs, or when it lists its own `isolated_inputs`.",
+            "A `targets` section's `isolated` record says how a target's link inputs differ when `roc test` runs an `expect!` without the platform's ordinary entrypoint: each entry names one of the files in a target's `inputs` and the file that replaces it. A target supports isolated effects when an entry replaces one of its inputs, or when it lists its own `isolated_inputs`.",
         );
         const region_info = base.RegionInfo.position(env.source, env.line_starts.items(), self.region.start.offset, self.region.end.offset) catch {
             return report;
@@ -471,7 +471,7 @@ pub const TargetLinkSpec = struct {
     output: OutputKind,
     items: []const LinkItem,
     /// The inputs of the target's isolated-effects link, which is always an
-    /// executable that `roc test` and `roc repl` run effects in: the target's
+    /// executable that `roc test` runs an `expect!` in: the target's
     /// own `isolated_inputs`, or else `items` with the section's `isolated`
     /// replacements applied. Null when the target has neither, and so does
     /// not support isolated effects.

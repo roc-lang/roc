@@ -89,8 +89,12 @@ pub const Slot = extern struct {
     /// Nonzero once the Roc code reached code that checking rejected.
     checked_error_reached: u32,
 
-    /// Prepare the slot for a child that runs `ordinal`.
-    pub fn assign(self: *Slot, ordinal: u32) void {
+    /// Prepare the slot for a child that runs `ordinal`. An unfinished event
+    /// record is recognized by its zero bytes, so the records of the slot's
+    /// previous child are cleared.
+    pub fn assign(self: *Slot, capacity: u32, ordinal: u32) void {
+        const used = @min(self.events_len, capacity);
+        @memset(self.eventBytes(capacity)[0..used], 0);
         self.* = .{
             .ordinal = ordinal,
             .state = @backingInt(State.assigned),
@@ -128,6 +132,13 @@ pub const Slot = extern struct {
 
     pub fn setState(self: *Slot, state: State) void {
         @atomicStore(u32, &self.state, @backingInt(state), .release);
+    }
+
+    /// Move a running slot to `state`, its final one. Returns false when
+    /// another thread of the child finished it first, and leaves that
+    /// thread's state in place.
+    pub fn finishRunning(self: *Slot, state: State) bool {
+        return @cmpxchgStrong(u32, &self.state, @backingInt(State.running), @backingInt(state), .acq_rel, .acquire) == null;
     }
 
     pub fn getState(self: *const Slot) ?State {
@@ -189,10 +200,11 @@ pub const EventIterator = struct {
             const record_bytes = self.bytes[self.offset..];
             const payload_len: usize = std.mem.readInt(u32, record_bytes[1..5], .little);
             if (payload_len > record_bytes.len - event_header_len) return null;
-            self.offset += event_header_len + payload_len;
             // A zero kind byte marks a record its writer never finished,
-            // because the process died first.
-            if (record_bytes[0] == 0) continue;
+            // because the process died first. Its length may not have been
+            // written either, so nothing after it can be located.
+            if (record_bytes[0] == 0) return null;
+            self.offset += event_header_len + payload_len;
             const kind = std.enums.fromInt(EventKind, record_bytes[0] - 1) orelse continue;
             return .{ .kind = kind, .payload = record_bytes[event_header_len..][0..payload_len] };
         }
@@ -243,7 +255,7 @@ test "slot records events and reads them back in order" {
     try std.testing.expect(controlAt(&storage, 0) == control);
 
     const slot = slotAt(control, 1);
-    slot.assign(7);
+    slot.assign(capacity, 7);
     try std.testing.expectEqual(State.assigned, slot.getState().?);
     slot.record(capacity, .dbg, "one");
     slot.record(capacity, .expect_failed, "");
@@ -268,13 +280,54 @@ test "an event that does not fit is dropped and marks the slot truncated" {
     const control: *Control = @ptrCast(&storage);
     control.* = .{ .slot_count = 1, .event_capacity = capacity, .image_offset = 0, .image_end = 0 };
     const slot = slotAt(control, 0);
-    slot.assign(0);
+    slot.assign(capacity, 0);
     slot.record(capacity, .dbg, "fits");
     slot.record(capacity, .dbg, "this one is too long to fit");
     var iterator = slot.events(capacity);
     try std.testing.expectEqualStrings("fits", iterator.next().?.payload);
     try std.testing.expect(iterator.next() == null);
     try std.testing.expectEqual(@as(u32, 1), slot.events_truncated);
+}
+
+test "a reused slot shows nothing of its previous child" {
+    const capacity = 64;
+    var storage: [regionSize(1, capacity)]u8 align(@alignOf(Control)) = undefined;
+    @memset(&storage, 0);
+    const control: *Control = @ptrCast(&storage);
+    control.* = .{ .slot_count = 1, .event_capacity = capacity, .image_offset = 0, .image_end = 0 };
+    const slot = slotAt(control, 0);
+    slot.assign(capacity, 0);
+    slot.record(capacity, .dbg, "from the first child");
+    slot.recordCheckedError();
+    slot.setState(.crashed);
+
+    slot.assign(capacity, 1);
+    try std.testing.expectEqual(State.assigned, slot.getState().?);
+    try std.testing.expect(!slot.reachedCheckedError());
+    // A record the second child claimed and never finished reads as
+    // unfinished, not as the first child's bytes.
+    slot.events_len = 12;
+    var iterator = slot.events(capacity);
+    try std.testing.expect(iterator.next() == null);
+}
+
+test "nothing is read past a record its writer never finished" {
+    const capacity = 64;
+    var storage: [regionSize(1, capacity)]u8 align(@alignOf(Control)) = undefined;
+    @memset(&storage, 0);
+    const control: *Control = @ptrCast(&storage);
+    control.* = .{ .slot_count = 1, .event_capacity = capacity, .image_offset = 0, .image_end = 0 };
+    const slot = slotAt(control, 0);
+    slot.assign(capacity, 0);
+    slot.record(capacity, .dbg, "one");
+    const unfinished_start = slot.events_len;
+    slot.record(capacity, .dbg, "two");
+    slot.record(capacity, .dbg, "three");
+    slot.eventBytes(capacity)[unfinished_start] = 0;
+
+    var iterator = slot.events(capacity);
+    try std.testing.expectEqualStrings("one", iterator.next().?.payload);
+    try std.testing.expect(iterator.next() == null);
 }
 
 test "a control block that overruns its mapping is rejected" {

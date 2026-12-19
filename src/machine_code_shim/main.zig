@@ -163,9 +163,10 @@ fn openRuntimeState(gpa: Allocator) RuntimeStateError!RuntimeState {
     defer fd_info.deinit(gpa);
     const handle = try ipc.coordination.parseHandle(fd_info.fd_str);
     var shm = try SharedMemoryAllocator.fromFd(handle, fd_info.size, fd_info.page_size);
-    errdefer shm.deinit(gpa);
-
+    // An isolated-effects process records into the mapping until it exits,
+    // including the failure to load its program, so it never unmaps it.
     if (fd_info.isolated) |assignment| return openIsolatedRuntimeState(gpa, shm, assignment);
+    errdefer shm.deinit(gpa);
 
     const header_offset = @sizeOf(SharedMemoryAllocator.Header);
     const control = hot_reload.controlFromBase(shm.base_ptr);
@@ -217,12 +218,6 @@ fn openIsolatedRuntimeState(
         .event_capacity = control.event_capacity,
     };
 
-    const image_end: usize = @intCast(control.image_end);
-    const copy_len = std.mem.alignForward(usize, image_end, shm.page_size);
-    const private = gpa.rawAlloc(copy_len, .fromByteUnits(shm.page_size), @returnAddress()) orelse return error.OutOfMemory;
-    @memcpy(private[0..image_end], mapping[0..image_end]);
-    @memset(private[image_end..copy_len], 0);
-
     // The recorders are bound while the image loads, so they must be in
     // place first.
     isolated_recorder = run;
@@ -235,7 +230,12 @@ fn openIsolatedRuntimeState(
     };
     builtins.in_process_host.redirectSymbolDiagnostics(diagnostics);
     shim_host_abi.redirectDiagnostics(diagnostics);
-    const program = loadIsolatedProgram(gpa, private[0..copy_len], control) catch |err| {
+    // A linked Boxy runtime reports through its own copy of the builtins.
+    if (resolvePackageSymbol("roc_desc_redirect_diagnostics")) |address| {
+        const redirect: *const fn (*const builtins.in_process_host.SymbolDiagnostics) callconv(.c) void = @ptrFromInt(address);
+        redirect(&diagnostics);
+    }
+    const program = loadIsolatedProgram(gpa, mapping, shm.page_size, control) catch |err| {
         const message = switch (err) {
             error.UnresolvedSymbol => last_unresolved_symbol orelse @errorName(err),
             else => @errorName(err),
@@ -253,8 +253,13 @@ fn openIsolatedRuntimeState(
     };
 }
 
-fn loadIsolatedProgram(gpa: Allocator, private: []align(1) u8, control: *const isolated.Control) RuntimeStateError!*DevProgram {
-    const view = try viewRuntimeImage(private, @intCast(control.image_offset), @intCast(control.image_end));
+fn loadIsolatedProgram(gpa: Allocator, mapping: []align(1) u8, page_size: usize, control: *const isolated.Control) RuntimeStateError!*DevProgram {
+    const image_end: usize = @intCast(control.image_end);
+    const copy_len = std.mem.alignForward(usize, image_end, page_size);
+    const private = gpa.rawAlloc(copy_len, .fromByteUnits(page_size), @returnAddress()) orelse return error.OutOfMemory;
+    @memcpy(private[0..image_end], mapping[0..image_end]);
+    @memset(private[image_end..copy_len], 0);
+    const view = try viewRuntimeImage(private[0..copy_len], @intCast(control.image_offset), image_end);
     return createDevProgram(gpa, &view, 0, hot_reload.invalid_descriptor_offset, null);
 }
 
@@ -274,6 +279,14 @@ fn isolatedExpectFailed(bytes: [*]const u8, len: usize) callconv(.c) void {
 /// `roc_isolated_run`, which then returns to the host.
 var isolated_crash_return: sljmp.JmpBuf = undefined;
 var isolated_crash_return_set = false;
+var isolated_crash_return_thread: std.Thread.Id = undefined;
+
+fn currentThreadId() std.Thread.Id {
+    // A Linux executable without libc has no thread-local storage, which is
+    // where `std.Thread` caches the id, so the kernel is asked directly.
+    if (comptime builtin.os.tag == .linux and !builtin.link_libc) return @intCast(std.os.linux.gettid());
+    return std.Thread.getCurrentId();
+}
 
 /// Record the crash for the compiler command and leave the Roc code. The
 /// compiler command reports the crash, so the host is not told about it:
@@ -283,8 +296,13 @@ var isolated_crash_return_set = false;
 fn isolatedCrashed(bytes: [*]const u8, len: usize) callconv(.c) noreturn {
     const run = isolated_recorder.?;
     run.record(.crashed, bytes, len);
-    if (run.slot.getState() == .running) run.slot.setState(.crashed);
-    if (isolated_crash_return_set) sljmp.longjmp(&isolated_crash_return, 1);
+    // A slot that already has its final state keeps it.
+    _ = run.slot.finishRunning(.crashed);
+    // Only the thread that called `roc_isolated_run` can return to it. A
+    // crash on any other thread of the host ends the process through the
+    // host.
+    if (isolated_crash_return_set and currentThreadId() == isolated_crash_return_thread)
+        sljmp.longjmp(&isolated_crash_return, 1);
     builtins.host_abi.extern_host.roc_crashed(bytes, len);
     @trap();
 }
@@ -1191,6 +1209,7 @@ fn shimIsolatedRun() callconv(.c) bool {
 
     run.slot.setState(.running);
     if (sljmp.supported) {
+        isolated_crash_return_thread = currentThreadId();
         isolated_crash_return_set = true;
         if (sljmp.setjmp(&isolated_crash_return) != 0) {
             // The entrypoint crashed, and `isolatedCrashed` recorded it.
@@ -1202,8 +1221,8 @@ fn shimIsolatedRun() callconv(.c) bool {
     executeDevEntrypoint(state.program, run.slot.ordinal, ops, &result, null);
     isolated_crash_return_set = false;
     run.slot.result = result;
-    run.slot.setState(.returned);
-    return true;
+    // A crash on another thread of the host has already decided the slot.
+    return run.slot.finishRunning(.returned);
 }
 
 fn shimGetOps() callconv(.c) *anyopaque {

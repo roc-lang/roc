@@ -18289,6 +18289,9 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     // expensive subsets without pretending their durations are extra work.
     reporter.begin("Compile + Run Tests (wall)");
     const unit_program: if (unit_image_tests_supported) ?*UnitImageTestProgram else ?*void = if (unit_test_program) |*program| program else null;
+    // The shared program also holds the `expect!` roots under `.lss`, so it
+    // can exist when no pure root needs running.
+    const pure_program: ?*lir.CheckedPipeline.LoweredProgram = if (pure_request_count == 0) null else if (shared_test_program) |*program| program else null;
     if (unit_program) |program| {
         if (comptime unit_image_tests_supported) try runUnitImageTestPlan(
             ctx,
@@ -18302,7 +18305,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
             &source_modules,
             outcome_store,
         );
-    } else if (shared_test_program) |*program| switch (test_mode) {
+    } else if (pure_program) |program| switch (test_mode) {
         .llvm_size, .llvm_speed, .dev => try runCompiledTestPlan(
             ctx,
             program,
@@ -18338,8 +18341,8 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
             }
         },
     } else {
-        // Every planned root's outcome is reused: nothing was lowered, and
-        // each module's results are its outcome file's.
+        // Every planned pure root's outcome is reused: nothing was lowered
+        // for them, and each module's results are its outcome file's.
         if (live_output) |*live| try publishReusedCliTestOutcomesLive(ctx, live, &test_plan, &source_modules);
         for (test_plan.modules) |*planned| {
             const results = try completePlannedModuleResults(ctx, outcome_store, planned, &.{}, &source_modules);
