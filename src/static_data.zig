@@ -1264,33 +1264,31 @@ const StaticInitializerMachine = struct {
                     .list => |elem| elem,
                     .pending, .layout_only, .zst, .scalar, .str, .box, .tuple, .record, .tag_union, .named, .fn_value, .erased_fn, .boxy_fn => staticDataInvariant("stored list had a non-list const plan"),
                 };
-                const value = switch (list.items) {
-                    .empty => try self.storedListValue(request.layout_idx, 0, list.capacity, null),
-                    .nodes => |items| nodes: {
-                        const descriptor = try self.storedListValue(request.layout_idx, items.len, list.capacity, null);
-                        const abi = self.layouts().builtinListAbi(request.layout_idx);
-                        if (items.len == 0 or abi.elem_size == 0) break :nodes descriptor;
-                        const elem_layout = abi.elem_layout_idx orelse staticDataInvariant("non-ZST stored list had no element layout");
-                        const allocation = try self.addAllocation(
-                            elem_layout,
-                            @as(usize, abi.elem_size) * items.len,
-                            abi.elem_alignment,
-                            abi.contains_refcounted,
-                            if (abi.contains_refcounted) items.len else null,
-                        );
-                        try descriptor.relocations.append(a, .{ .offset = 0, .target = .{ .allocation = allocation.id } });
-                        try pending.ensureUnusedCapacity(a, items.len);
-                        var index = items.len;
-                        while (index > 0) {
-                            index -= 1;
-                            pending.appendAssumeCapacity(.{
-                                .dest = allocation.payload,
-                                .offset = @intCast(index * abi.elem_size),
-                                .request = .{ .node = items[index], .plan = elem_plan, .layout_idx = elem_layout },
-                            });
-                        }
-                        break :nodes descriptor;
-                    },
+                const value = value: {
+                    const items = list.items;
+                    const descriptor = try self.storedListValue(request.layout_idx, items.len, list.capacity, null);
+                    const abi = self.layouts().builtinListAbi(request.layout_idx);
+                    if (items.len == 0 or abi.elem_size == 0) break :value descriptor;
+                    const elem_layout = abi.elem_layout_idx orelse staticDataInvariant("non-ZST stored list had no element layout");
+                    const allocation = try self.addAllocation(
+                        elem_layout,
+                        @as(usize, abi.elem_size) * items.len,
+                        abi.elem_alignment,
+                        abi.contains_refcounted,
+                        if (abi.contains_refcounted) items.len else null,
+                    );
+                    try descriptor.relocations.append(a, .{ .offset = 0, .target = .{ .allocation = allocation.id } });
+                    try pending.ensureUnusedCapacity(a, items.len);
+                    var index = items.len;
+                    while (index > 0) {
+                        index -= 1;
+                        pending.appendAssumeCapacity(.{
+                            .dest = allocation.payload,
+                            .offset = @intCast(index * abi.elem_size),
+                            .request = .{ .node = items[index], .plan = elem_plan, .layout_idx = elem_layout },
+                        });
+                    }
+                    break :value descriptor;
                 };
                 try self.copyInto(write.dest, write.offset, try self.rememberStored(key, value), size);
             },

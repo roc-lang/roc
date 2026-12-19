@@ -5165,6 +5165,9 @@ pub const Interpreter = struct {
         /// emits (`LowLevelExtra.dyn_elem_desc`). Its list arguments and
         /// results, and element results, are then the values' bytes.
         elem_desc: ?*const TypeDesc = null,
+        /// For `list_map_can_reuse` with an element descriptor: the output
+        /// list's element descriptor.
+        map_output_desc: ?*const TypeDesc = null,
         /// The descriptor of a dynamic result, for an operation whose result
         /// layout is a record the static layout store does not have.
         ret_desc: ?*const TypeDesc = null,
@@ -5864,8 +5867,11 @@ pub const Interpreter = struct {
             .list_map_prepare_reuse => args[0],
             .list_map_can_reuse => blk: {
                 const val = try self.alloc(ll.ret_layout);
-                if (!ll.interchangeable.get(self.layout_store.targetUsize())) {
-                    // The in-place branch is statically dead on this width.
+                const interchangeable = if (ll.elem_desc) |elem_desc|
+                    elem_desc.listItemsInterchangeable(ll.map_output_desc.?)
+                else
+                    ll.interchangeable.get(self.layout_store.targetUsize());
+                if (!interchangeable) {
                     val.write(u8, 0);
                     break :blk val;
                 }
@@ -8571,6 +8577,7 @@ pub const Interpreter = struct {
             .unique_args = extra.unique_args,
             .interchangeable = extra.interchangeable,
             .elem_desc = elem_desc,
+            .map_output_desc = if (assign.op == .list_map_can_reuse) try self.descAt(frame, GuardedList.at(all_args, 1)) else null,
             .ret_desc = if (target_dynamic) try self.localDesc(frame, assign.target) else null,
         });
         if (target_dynamic) return self.writeDynLocal(frame, assign.target, value.ptr);
