@@ -26,36 +26,15 @@
 
 ## Current State
 
-- **Already landed & removed from this list:** `T-capture-entry`, `T-segv` (core + hardening), `T-errstop` (both fixes + tests), `T-maptry` (upstream PR #13914 + oracle fix), `T-lebytes`, `T-unique` (`d178147ab6`..`12fd9983b8`, reviewed & integrated), `T-codec-dicthash-size` (`dbba7f65a6`), `T-roc-debug` (draft PR #14028, merged into `builtin-oracles` at `857b34265b`), `T-simdstore` (`1b6412c7e4`, reviewed & integrated), `T-intrange-boxy` (`1a6944963f`, reviewed & integrated), `T-dispatch` (`4b100c9169`, reviewed & integrated), `T-polyconst` (`6ca200a02a`, `9c5699b930`, `aaf58353a7`, reviewed & integrated), `T-rowjoin` (`68ef2f223e`, reviewed & integrated), `T-delayed` (`86289d25b3`, reviewed & integrated), `T-http-header-u64` (`562ff540ca`, reviewed & integrated), `T-codec (Task 2 / Bug D)` (`88dabf3e8e`, reviewed & integrated), and `T-arc-setbuild-field-death` (`b855e6478f`, reviewed & integrated).
-- **Stale worktrees:** 42 stale worktrees (37 `roc-oracles*` + 5 root-partition snap worktrees) already pruned. Active worktrees:
-  - `/home/lbw/Documents/Github/roc-oracles` (`builtin-oracles` @ `857b34265b`+tracking)
-  - `/home/lbw/Documents/Github/roc-oracles-fix-polyconst` (`fix/fix-polyconst` @ `b8c4682849`)
-  - `/home/lbw/Documents/Github/roc-oracles-fix-dispatch` (`fix/fix-dispatch` @ `2855e2b15b`)
-  - `/home/lbw/Documents/Github/roc-oracles-fix-codec` (`fix/fix-codec` @ `b1c879a89e`—**reference only, do not merge**)
+- **Already landed & removed from this list:** `T-capture-entry`, `T-segv` (core + hardening), `T-errstop` (both fixes + tests), `T-maptry` (upstream PR #13914 + oracle fix), `T-lebytes`, `T-unique` (`d178147ab6`..`12fd9983b8`, reviewed & integrated), `T-codec-dicthash-size` (`dbba7f65a6`), `T-roc-debug` (draft PR #14028, merged into `builtin-oracles` at `857b34265b`), `T-simdstore` (`1b6412c7e4`, reviewed & integrated), `T-intrange-boxy` (`1a6944963f`, reviewed & integrated), `T-dispatch` (`4b100c9169`, reviewed & integrated), `T-polyconst` (`6ca200a02a`, `9c5699b930`, `aaf58353a7`, reviewed & integrated), `T-rowjoin` (`68ef2f223e`, reviewed & integrated), `T-delayed` (`86289d25b3`, reviewed & integrated), `T-http-header-u64` (`562ff540ca`, reviewed & integrated), `T-codec (Task 2 / Bug D)` (`88dabf3e8e`, reviewed & integrated), `T-arc-setbuild-field-death` (`b855e6478f`, reviewed & integrated), and `T-codec (Task 1)` (`8f1a0d8255`, `2bfdf0c139`, reviewed & integrated).
+- **Active worktrees:** `/home/lbw/Documents/Github/roc-oracles` (`builtin-oracles`) plus remaining Wave 2B task worktrees (`T-arc-field-take`, `T-arc-setreserve-uniqueness`, `T-suite-upgrades`).
 
 ## Execution Waves
 
 - **Wave 1 (ALL 6 tracks landed):** `T-simdstore`, `T-intrange-boxy`, `T-dispatch`, `T-polyconst`, `T-rowjoin`, `T-delayed`.
-- **Wave 2 (in progress):** `T-codec` Task 1 (`T-codec` Task 2 / Bug D landed).
+- **Wave 2 (ALL tasks landed):** `T-codec` Task 1 + Task 2 (Bug D).
 - **Wave 2B (sweep-discovered fixes & suite upgrades—HOLD Wave 3 until done):** `T-arc-field-take` (`#13722`), `T-arc-setreserve-uniqueness`, `T-suite-upgrades` (`T-http-header-u64`, `T-arc-setbuild-field-death` landed).
 - **Wave 3 (HELD—only after ALL Wave 2 & 2B tasks above are removed):** `listHoTry` mutation sweep → full Debug smoke → file/update remaining upstream GitHub issues from `ORACLES_ISSUES_LOG.md` → delete `TODO.md` & `ORACLES_ISSUES_LOG.md` → final `ReleaseFast` smoke + single full `zig build minici`.
-
----
-
-## Wave 2 Tasks (After `T-polyconst` Lands)
-
-### T-codec: Monotype codec contracts addressed by checked cursor + Bug D
-
-Reference-only worktree `/home/lbw/Documents/Github/roc-oracles-fix-codec` (`b1c879a89e`—**do not merge**, reuse `test/cli/CodecForwardedDictKey.roc` and its 6 runner entries, then delete the worktree when done).
-
-- **Task 1 (design-first, blocked by `T-polyconst`):**
-  1. Write the design into `design.md` and get design reviewed **before coding**:
-     - Checker records each dict's key route explicitly with its generated call.
-     - Monotype Phase A and Phase B address roles, routes, and helper defs (`GeneratedParserDefAddress` / `GeneratedEncoderDefAddress`, `FrozenPreparedCodecCalls`, `EncodeTask`, parser entry points) by **checked cursor** (contract view, derivation, checked type), not sealed type (mirroring `static_dispatch_registry.zig`'s `method_role`).
-     - Debug-assert every prepared call is consumed in Phase B.
-     - Delete `checkedDictKeyIsVariable` and the shape fallback.
-  2. Implement and verify required test matrix under both strategies (`--specialize=yes` and `--specialize=no`, required to agree): `A, B, e_both, e_pair_overlap, e_nested_nominal, e_forwarded_value, C (Tree(k)), mutual, recursive, p_keyed, p_nested`, plus `elemsDictHash` smoke.
-- Integrate, remove `/home/lbw/Documents/Github/roc-oracles-fix-codec` and temporary worktrees, log SHAs in `ORACLES_ISSUES_LOG.md`, and remove this section.
 
 ---
 
