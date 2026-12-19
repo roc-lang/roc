@@ -11075,10 +11075,13 @@ in the same order, so evidence equality and stored-function evidence compare and
 store that vector positionally. A forwarded call reads its target from the
 vector: a method target is the codec of the occurrence the call's subject is
 related to, and a structural derivation is walked as a nested contract under
-its own vector. The walk selects a forwarded call by its subject's class alone;
-Phase B writes and reads every occurrence of one type through the codec prepared
-for it, so a concrete occurrence of the type the variable takes is covered by
-the forwarded codec. Such an instantiation is never shared through the
+its own vector. Both preparation and emission address every occurrence by its
+checked cursor rather than by its instantiated Monotype shape alone: only
+occurrences whose checked type matches the forwarded subject in the active
+contract read the forwarded codec, while concrete occurrences of the same
+instantiated Monotype type (such as `(Str, k)`, `(Dict(Str, U8), Dict(k, U8))`,
+or `(Wrap(Str), Wrap(k))` with `k = Str`) keep their own checked cursors and
+run their own checked calls. Such an instantiation is never shared through the
 boundary-class cache, since it holds one site's evidence. A forwarded leaf
 whose evidence is a checked error or an unreachable value makes the whole
 structural evidence that error, so the dispatch that selects it crashes before
@@ -11290,59 +11293,156 @@ spelled through two aliases of one record therefore share a role. Phase A
 deduplicates by that contract identity instead of comparing graph shapes.
 Container encoders prepare the checker's role slots directly. Two slots can
 acquire the same specialized shape without either obligation disappearing.
-Freezing installs the selected role in a content-addressed prepared-call index.
-A subject-bearing entry uses the cached full Monotype digest of Phase A's
-related shape cell as its bucket,
-while a shape-independent entry has one reusable address. Exact equality
-inside one digest bucket protects correctness from digest collisions without
-scanning unrelated calls. Two distinct checker roles for one exact Monotype
-shape must name the same prepared target, otherwise freezing reports an
-invariant violation rather than choosing one. Phase B performs no method
-lookup and its structural comparison is bounded to the normally-single-entry
-digest bucket. After relation freeze, generated bodies may consume only that
-frozen prepared-call plan. A prepared custom nominal codec takes precedence
-over structural descent into its list, tuple, or box backing in both parser
-and encoder emission, just as it does during preparation. Generated bodies do
-not repeat method lookup, synthesize another specialization request, or
-interpret the shape to recover a call absent from
-`StaticDispatchPlanTable.generated_codec_derivations`. Debug compiler builds
-audit that every producer-required call was consumed and that repeated roles
-have equal checked type graphs up to transparent aliases. A parent
-structural-call edge and its nested derivation independently snapshot one
-checker relation, so their debug audit requires equal checked root keys plus
-full graph equality under a bijective
-renaming of flex and rigid identities shared across both relation roots;
-variable sharing, constraints, defaults, and every non-variable payload remain
-exact. Conditional capabilities are
-omitted from the consumption requirement unless the specialization selects
-their generated-code path. A format procedure's specialization identity does
-not name the individual call edge that first reached it. Equivalent checked
-call edges therefore share one specialization, while the ordinary request type
-and checked evidence still distinguish genuinely different targets. The
-grounding call index remains only activation and debug metadata. A structural
-edge that resolves to a nested derivation (a derived nominal inside a derived
-shape) is selected through the same role slots as every other generated call,
-and activates that derivation's own contract inside the enclosing boundary,
-and its calls keep their own checker roles and anchors. Phase B
-emits the whole boundary through one shape-addressed plan, so the root and a
-nested contract preparing one exact shape must reach one callee. Static dispatch
-for a request type has exactly one resolution, so every contract that prepares a
-codec-anchored call at an equal request type supplies equal edges: draft
-specialization identity for such a request is its request type, checked
-evidence, lexical context, and codec kind, not the contract or derivation that
-supplied the edges. These audits and their consumption bits are absent from
-release compiler builds.
+The checker also records each `Dict`'s key route explicitly as `DictKeyRoute`
+(`none`, `scalar_key`, `unit_tag_key`, `codec_with_key_start`) on `Dict`'s
+generated codec calls whose subject is the dict (`parse_dict_start`,
+`parse_dict_next`, `parse_dict_after_key`, `parse_dict_after_entry`,
+`with_capacity`, and `insert` for derived parsers; `encode_dict` and `to_list`
+for derived encoders), and `.none` on all other calls. A `Dict(k, v)` receives
+`.scalar_key` when the checker validated its key as a scalar (`Bool`, `Str`,
+or numeric scalar rendered via `parse_key_<k>` / `encode_key_<k>` against key
+`k`), `.unit_tag_key` when it closed and validated its key as a unit tag union
+rendered as string keys (`parse_key_str` / `encode_key_str` recorded against
+`subject_ty = Str` in the active contract, plus subject-free `invalid_value`
+for parsers), and `.codec_with_key_start` whenever it validated the key through
+`parse_key_start` / `encode_key_start` plus the key type's own parser or encoder
+(including composite, nominal, and polymorphic or forwarded key variables).
+`codec_identity` hashes, digests, and compares `dict_key_route` as
+proof-relevant metadata alongside `method_role`, and `checked_artifact`
+debug-verifies that all calls on the same dict subject role agree on
+`dict_key_route` and that `.codec_with_key_start` co-occurs with
+`parse_key_start`/`encode_key_start` and—unless the key type (modulo transparent
+aliases) is `.err` or `.flex`—the key codec call. Postcheck stages (`Monotype`
+and `Boxy`) consume `dict_key_route` directly from the checked calls; probing
+`checkedDictKeyIsVariable`, keeping `forwarded_dict_keys` side tables, or
+reconstructing dict key routes from specialized or IR shapes is forbidden.
 
-A recursive nominal's contract names its own derivation from inside its
-backing. At the active contract's own anchor shape that call is the nominal's
-reference to itself rather than a nested boundary, so preparation walks the
-backing once and a recursive occurrence it reaches again is already being
-prepared. Phase B structural helper definitions for a parser or encoder are
-addressed by the exact content of their result type: each nesting level builds
-its result from its parent's, so a recursive shape reaches the helper already
-reserved for it through a distinct but equal result type and calls it. The
-structural support checks answer a type already on their current path from
-the rest of the cycle, and the precomputed-plan walks visit each type once.
+Freezing installs every Phase A call in `FrozenPreparedCodecCalls` indexed
+strictly by contract and checked role rather than by sealed `TypeId` or sealed
+shape digest (sealed-shape lookups such as `FormatCodecCallAddress`,
+`CustomCodecCallAddress`, and shape-scanning fallbacks are absent). Both Phase A
+preparation and Phase B emission address positions through a **checked codec
+cursor** `(contract_view, contract_derivation, checked_ty)`:
+
+- Within `(contract_view, contract_derivation)`, cursors compare and hash
+  `checked_ty` through the contract's `CheckedTypeStoreView` with transparent
+  `.alias` links unwrapped (preserving `.nominal` boundaries) using
+  `aliasTransparentBucketKey` and `rootAliasTransparentEql`—the exact
+  equivalence relation that assigns `method_role` in `static_dispatch_registry`.
+- `FrozenPreparedCodecCalls` indexes `.format` and nominal calls by
+  `(kind, contract_view, contract_derivation, method_role, method_name)` (with
+  subject-free gates—`skip_record_field`, `parse_null`, `encode_null`,
+  `missing_field`, `invalid_value`, `encode_key_start`, and `rename_field`—
+  carrying no `checked_subject_ty` and matching by
+  `(kind, contract_view, contract_derivation, method_name)`), indexes `.custom`
+  calls (custom nominal `parser_for`/`encoder_for` and forwarded method targets)
+  by `(kind, contract_view, contract_derivation, method_role)`, and indexes
+  nested structural derivations (`.structural` or `.forwarded(.structural)`
+  edges) in `FrozenNestedCodecTransition` entries keyed by
+  `(kind, contract_view, contract_derivation, method_role)` pointing to
+  `(target_view, target_derivation, target_derivation.shape_ty)`.
+- Phase A walks `CheckedCodecCursor` in lockstep with the specialization graph
+  for preparation, `ParserPrecomputedPlan`, `SerializationPlanInputs`, and
+  `codecFieldTypeIsSupported`, keying every `seen_types` set and cycle stack by
+  checked cursor modulo transparent aliases rather than by sealed `TypeId`. An
+  active contract recursion stack keyed by derivation and forwarded evidence
+  identity terminates nested structural activation on cycles.
+- Phase B threads `cursor: CheckedCodecCursor` through every parser entry point
+  (`lowerStructuralParser`, `lowerParseShapeHelperCall`,
+  `lowerParseTagUnionSpecValue`, and scalar/container helpers), every
+  `EncodeTask` step, and every support check. Entering a contract derivation `D`
+  at `(D.view, D, D.shape_ty)`—at root entry (`lowerStructuralParser`,
+  `lowerStructuralEncoderFor`, or `emitStoredCodecRuntimeBody`) or immediately
+  after following a `.nested_transition` into `D`—first reserves and enters
+  `D`'s generated helper definition keyed by `(D.view, D, D.shape_ty)`. Inside
+  that entry, before resolving `.custom` or `.nested_transition` on body
+  components, if `D` is declaration-backed (`D.body_shape_ty != D.shape_ty`,
+  covering nominal records, nominal tag unions, and `List`/`Tuple`/`Box`-backed
+  nominals), Phase B unwraps one nominal layer on the sealed type and steps
+  `cursor.checked_ty` from `D.shape_ty` to `D.body_shape_ty` (and a parser wraps
+  the parsed backing back in the nominal), so self-recursive occurrences such as
+  `Tree(k)` inside `D.body_shape_ty` resolve cleanly without immediately
+  re-triggering `D`'s own transition on entry. At any cursor within a body,
+  Phase B resolves `.custom` calls first (preserving custom precedence over
+  structural descent into `List`, `Tuple`, or `Box` backings), then
+  `.nested_transition` (shifting the cursor to `(target_view, target_derivation,
+  target_derivation.shape_ty)` and entering `target_derivation`), then
+  structural descent inside the active derivation. Builtin containers step
+  checked type arguments directly (`List`/`Set`/`Box` -> item, `[Null]`/`[Missing]`
+  convention `Try` -> `ok`, `Dict` -> `(key, value)` reading `dict_key_route` from
+  the frozen dict call, where `.scalar_key` calls `parse_key_<k>`/`encode_key_<k>`
+  on `k`, `.unit_tag_key` resolves `parse_key_str`/`encode_key_str` against `Str`
+  in the active contract, and `.codec_with_key_start` calls
+  `parse_key_start`/`encode_key_start` plus key cursor `k`); ordinary `Try(ok, err)`
+  uses `.custom`/`.nested_transition`; tuples index item vars; records and tag
+  unions walk `.record`/`.tag_union` and `.ext` chains peeling transparent aliases
+  to match field labels or `(tag_name, payload_index)` independent of sealed
+  sorting or row splitting.
+- Because cursors keep contract and checked-type provenance intact, distinct
+  checked obligations that instantiate to one sealed Monotype shape in the same
+  boundary—such as `(Str, k)`, `(Dict(Str, U8), Dict(k, U8))`,
+  `(Wrap(Str), Wrap(k))` with `k = Str`, or `Set(Str)` alongside `List(Str)`—
+  never overwrite or hijack each other's calls, routes, plans, or helper defs.
+  Generated bodies perform no method lookup, synthesize no specialization
+  request, and never reconstruct a call from shape.
+
+The closed codec representations (`FieldNames`, `FieldName`, and
+`ParseTagUnionSpec(S, encoding, state, err)`) and their `.at_freeze`
+compile-time materializations remain functions of their sealed type arguments
+alone. When `lowerParseTagUnionSpecValue` constructs a `ParseTagUnionSpec`
+value at a tag-union cursor, it steps that cursor into each `(tag_name,
+payload_index)` to lower that payload's parser closure and precomputed plan
+inputs, so equal sealed unions instantiated from distinct cursors share one
+opaque spec type while executing their own cursor-specific payload parsers.
+
+Debug compiler builds audit that every producer-required call and every
+nested contract transition in `FrozenPreparedCodecCalls` was consumed during
+Phase B, and that repeated roles have equal checked type graphs up to
+transparent aliases. A parent structural-call edge and its nested derivation
+independently snapshot one checker relation, so their debug audit requires equal
+checked root keys plus full graph equality under a bijective renaming of flex
+and rigid identities shared across both relation roots; variable sharing,
+constraints, defaults, and every non-variable payload remain exact. Both
+`emitDraftDeferredStructuralSerializations` and
+`emitDraftDeferredStoredCodecRestores` lower `.encoder` bodies through
+`lowerEncodeShapeToState` and `stepEncodeTagUnion`; whenever `stepEncodeTagUnion`
+skips an entire tag branch because at least one of its payloads is proven
+uninhabited (`tagHasProvenUninhabitedPayload`, e.g. `Foo(Wrap(Str), [])`), all
+prepared calls and nested transitions exclusively reachable under any payload
+cursor of that skipped tag branch are explicitly accounted for as skipped. During
+`emitDraftDeferredStructuralSerializations`, every prepared call and nested
+transition must be marked consumed (modulo that skipped-tag exception on
+`.encoder`). During `emitDraftDeferredStoredCodecRestores`, every prepared call
+and nested transition must be consumed modulo that same skipped-tag exception on
+`.encoder` and optional compile-time `rename_field` calls omitted when
+compile-time evaluation elided source field names. A format procedure's
+specialization identity does not name the individual call edge that first reached
+it: equivalent checked call edges share one specialization, while the ordinary
+request type and checked evidence distinguish genuinely different targets. Static
+dispatch for a request type has one resolution, so every contract that prepares
+a codec-anchored call at an equal request type supplies equal edges; draft
+specialization identity for such a request is its request type, checked
+evidence, lexical context, and codec kind. Release compiler builds omit all
+consumption bits and debug audits.
+
+`GeneratedParserDefAddress` and `GeneratedEncoderDefAddress` are keyed by both
+the checked cursor `(contract_view, contract_derivation, cursor_checked_ty)`
+(comparing `cursor_checked_ty` modulo transparent aliases in that derivation)
+and the sealed Monotype `(value_ty, encoding_ty, state_ty, result)`, and the
+lowered definition's `IdentitySeed.extra` hashes `(contract_view,
+contract_derivation, cursor_type_digest)` into `root_identity`—where
+`cursor_type_digest` hashes the checked type modulo transparent `.alias` peeling
+while preserving `.nominal` boundaries, matching `GeneratedParserDefAddress` and
+`GeneratedEncoderDefAddress` equivalence—so downstream specialization passes keep
+distinct cursor-specialized helpers separate. For a self-recursive nominal such
+as `Tree(k)` (or mutually recursive nominals), a recursive occurrence inside the
+backing encounters its `.nested_transition` to `(target_view, target_derivation,
+target_derivation.shape_ty)`—the exact cursor of the helper already reserved on
+entry—and emits a call to that reserved helper definition. Structural support
+checks (`codec_support_path`) and precomputed-plan walks likewise key visited
+sets and paths by checked cursor modulo transparent aliases, terminating on
+recursive cycles while keeping distinct cursors at equal sealed shapes
+independent.
 
 Backed named applications keep independent main union-find classes so each
 request retains its own representation witness. An explicit checked/request or
