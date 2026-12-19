@@ -829,40 +829,10 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
                 }
             }
 
-            // In a speed build, hot list and string builtins sit right at the
-            // inliner's default threshold once a caller grows: nudge every
-            // linked builtin with inlinehint so a large decode loop keeps its
-            // append and copy helpers inline, matching how the emitted procs
-            // are declared. A size build gives no hint: every function in the
-            // module is marked `minsize` below, and LLVM's size cost model
-            // decides each call on the callee's size alone.
-            //
-            // The hint is only a cost-model bonus, and the inliner still
-            // declines these helpers once a caller crosses its size budget --
-            // at which point a hot loop's straight-line appends degrade into
-            // out-of-line calls exactly where staying inline matters most.
-            // The unchecked leaf helpers behind that failure are pinned with
-            // alwaysinline in every mode: they are tiny and non-recursive, so
-            // inlining them is right at any caller size.
-            // The str concat wrapper is pinned for the same reason: its small-into-
-            // small path is a few word operations that only pay off in registers
-            // at the call site, and every other case is already a call to its
-            // noinline out-of-line half. The str append wrapper, which generated
-            // renderings join their pieces with, is not pinned: it is only the
-            // call to that out-of-line half, so it gets the hint like any other
-            // linked builtin, and a copy of it at a site is a call for a call.
             const inlinehint_kind = externs.LLVMGetEnumAttributeKindForName("inlinehint", "inlinehint".len);
             const inlinehint_attr = externs.LLVMCreateEnumAttribute(externs.LLVMGetModuleContext(builtins_module), inlinehint_kind, 0);
             const alwaysinline_kind = externs.LLVMGetEnumAttributeKindForName("alwaysinline", "alwaysinline".len);
             const alwaysinline_attr = externs.LLVMCreateEnumAttribute(externs.LLVMGetModuleContext(builtins_module), alwaysinline_kind, 0);
-            const pinned_inline_suffixes = [_][]const u8{
-                "roc_builtins_list_append_unsafe",
-                "roc_builtins_list_append_range_within_unsafe",
-                "roc_builtins_list_slack_unique",
-                "roc_builtins_list_replace",
-                "roc_builtins_list_owned_unique",
-                "roc_builtins_str_concat",
-            };
             var builtin_func = externs.LLVMGetFirstFunction(builtins_module);
             while (builtin_func) |fv| : (builtin_func = externs.LLVMGetNextFunction(fv)) {
                 if (externs.LLVMIsDeclaration(fv) != 0) continue;
@@ -872,17 +842,10 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
                 var name_len: usize = 0;
                 const name_ptr = externs.LLVMGetValueName2(fv, &name_len);
                 const name = name_ptr[0..name_len];
-                var pinned = false;
-                for (pinned_inline_suffixes) |suffix| {
-                    if (std.mem.endsWith(u8, name, suffix)) {
-                        pinned = true;
-                        break;
-                    }
-                }
-                if (pinned) {
-                    externs.LLVMAddAttributeAtIndex(fv, LLVMAttributeFunctionIndex, alwaysinline_attr);
-                } else if (config.optimization != .size) {
-                    externs.LLVMAddAttributeAtIndex(fv, LLVMAttributeFunctionIndex, inlinehint_attr);
+                switch (linkedBuiltinInlining(name, config.optimization)) {
+                    .always => externs.LLVMAddAttributeAtIndex(fv, LLVMAttributeFunctionIndex, alwaysinline_attr),
+                    .hint => externs.LLVMAddAttributeAtIndex(fv, LLVMAttributeFunctionIndex, inlinehint_attr),
+                    .cost_model => {},
                 }
 
                 if (!app_decls.contains(name)) {
@@ -1118,6 +1081,73 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
     if (config.objects_written) |written| written.* = bin_files_written;
     std.log.debug("Successfully compiled bitcode to object file: {s}", .{config.output_path});
     return true;
+}
+
+const LinkedBuiltinInlining = enum { always, hint, cost_model };
+
+const pinned_inline_suffixes = [_][]const u8{
+    "roc_builtins_list_append_unsafe",
+    "roc_builtins_list_append_range_within_unsafe",
+    "roc_builtins_list_slack_unique",
+    "roc_builtins_list_replace",
+    "roc_builtins_list_owned_unique",
+    "roc_builtins_str_concat",
+};
+
+const unhinted_suffixes = [_][]const u8{
+    "roc_builtins_str_from_parts",
+};
+
+/// In a speed build, hot list and string builtins sit right at the
+/// inliner's default threshold once a caller grows: nudge every
+/// linked builtin with inlinehint so a large decode loop keeps its
+/// append and copy helpers inline, matching how the emitted procs
+/// are declared. A size build gives no hint: every function in the
+/// module is marked `minsize`, and LLVM's size cost model
+/// decides each call on the callee's size alone.
+///
+/// The hint is only a cost-model bonus, and the inliner still
+/// declines these helpers once a caller crosses its size budget --
+/// at which point a hot loop's straight-line appends degrade into
+/// out-of-line calls exactly where staying inline matters most.
+/// The unchecked leaf helpers behind that failure are pinned with
+/// alwaysinline in every mode: they are tiny and non-recursive, so
+/// inlining them is right at any caller size.
+/// The str concat wrapper is pinned for the same reason: its small-into-
+/// small path is a few word operations that only pay off in registers
+/// at the call site, and every other case is already a call to its
+/// noinline out-of-line half. The str append wrapper, which generated
+/// renderings join their pieces with, is not pinned: it is only the
+/// call to that out-of-line half, so it gets the hint like any other
+/// linked builtin, and a copy of it at a site is a call for a call.
+///
+/// The interpolation builtin gets no hint: its whole body (summing
+/// the part lengths, choosing a small or heap result, and copying
+/// each part with its own small-or-heap branch) is the work, so a
+/// copy at each interpolation site saves only a call next to that
+/// allocation and those copies while repeating every branch. A
+/// function building many interpolated strings would otherwise hold
+/// one copy per string, and LLVM passes that walk the dominator
+/// chain at each instruction take time quadratic in how many there
+/// are. Without the hint, LLVM's cost model decides each site on
+/// its own.
+fn linkedBuiltinInlining(name: []const u8, optimization: OptimizationLevel) LinkedBuiltinInlining {
+    for (pinned_inline_suffixes) |suffix| {
+        if (std.mem.endsWith(u8, name, suffix)) return .always;
+    }
+    if (optimization == .size) return .cost_model;
+    for (unhinted_suffixes) |suffix| {
+        if (std.mem.endsWith(u8, name, suffix)) return .cost_model;
+    }
+    return .hint;
+}
+
+test "linked builtin inlining keeps interpolation to the cost model and hints the rest" {
+    try std.testing.expectEqual(LinkedBuiltinInlining.cost_model, linkedBuiltinInlining("dev_wrappers.roc_builtins_str_from_parts", .speed));
+    try std.testing.expectEqual(LinkedBuiltinInlining.always, linkedBuiltinInlining("dev_wrappers.roc_builtins_str_concat", .speed));
+    try std.testing.expectEqual(LinkedBuiltinInlining.always, linkedBuiltinInlining("dev_wrappers.roc_builtins_str_concat", .size));
+    try std.testing.expectEqual(LinkedBuiltinInlining.hint, linkedBuiltinInlining("dev_wrappers.roc_builtins_str_append", .speed));
+    try std.testing.expectEqual(LinkedBuiltinInlining.cost_model, linkedBuiltinInlining("dev_wrappers.roc_builtins_str_append", .size));
 }
 
 test "LLVM optimization option mapping" {
