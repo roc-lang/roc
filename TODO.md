@@ -26,7 +26,7 @@
 
 ## Current State
 
-- **Already landed & removed from this list:** `T-capture-entry`, `T-segv` (core + hardening), `T-errstop` (both fixes + tests), `T-maptry` (upstream PR #13914 + oracle fix), `T-lebytes`, `T-unique` (`d178147ab6`..`12fd9983b8`, reviewed & integrated), `T-codec-dicthash-size` (`dbba7f65a6`), `T-roc-debug` (draft PR #14028, merged into `builtin-oracles` at `857b34265b`), `T-simdstore` (`1b6412c7e4`, reviewed & integrated), `T-intrange-boxy` (`1a6944963f`, reviewed & integrated), `T-dispatch` (`4b100c9169`, reviewed & integrated), `T-polyconst` (`6ca200a02a`, `9c5699b930`, `aaf58353a7`, reviewed & integrated), `T-rowjoin` (`68ef2f223e`, reviewed & integrated), `T-delayed` (`86289d25b3`, reviewed & integrated), and `T-http-header-u64` (`562ff540ca`, reviewed & integrated).
+- **Already landed & removed from this list:** `T-capture-entry`, `T-segv` (core + hardening), `T-errstop` (both fixes + tests), `T-maptry` (upstream PR #13914 + oracle fix), `T-lebytes`, `T-unique` (`d178147ab6`..`12fd9983b8`, reviewed & integrated), `T-codec-dicthash-size` (`dbba7f65a6`), `T-roc-debug` (draft PR #14028, merged into `builtin-oracles` at `857b34265b`), `T-simdstore` (`1b6412c7e4`, reviewed & integrated), `T-intrange-boxy` (`1a6944963f`, reviewed & integrated), `T-dispatch` (`4b100c9169`, reviewed & integrated), `T-polyconst` (`6ca200a02a`, `9c5699b930`, `aaf58353a7`, reviewed & integrated), `T-rowjoin` (`68ef2f223e`, reviewed & integrated), `T-delayed` (`86289d25b3`, reviewed & integrated), `T-http-header-u64` (`562ff540ca`, reviewed & integrated), and `T-codec (Task 2 / Bug D)` (`88dabf3e8e`, reviewed & integrated).
 - **Stale worktrees:** 42 stale worktrees (37 `roc-oracles*` + 5 root-partition snap worktrees) already pruned. Active worktrees:
   - `/home/lbw/Documents/Github/roc-oracles` (`builtin-oracles` @ `857b34265b`+tracking)
   - `/home/lbw/Documents/Github/roc-oracles-fix-polyconst` (`fix/fix-polyconst` @ `b8c4682849`)
@@ -36,7 +36,7 @@
 ## Execution Waves
 
 - **Wave 1 (ALL 6 tracks landed):** `T-simdstore`, `T-intrange-boxy`, `T-dispatch`, `T-polyconst`, `T-rowjoin`, `T-delayed`.
-- **Wave 2 (in progress):** `T-codec` Task 1 (design-first) + Task 2 (Bug D).
+- **Wave 2 (in progress):** `T-codec` Task 1 (`T-codec` Task 2 / Bug D landed).
 - **Wave 2B (sweep-discovered fixes & suite upgrades—HOLD Wave 3 until done):** `T-arc-field-take` (`#13722`), `T-arc-setbuild-field-death`, `T-arc-setreserve-uniqueness`, `T-suite-upgrades` (`T-http-header-u64` landed).
 - **Wave 3 (HELD—only after ALL Wave 2 & 2B tasks above are removed):** `listHoTry` mutation sweep → full Debug smoke → file/update remaining upstream GitHub issues from `ORACLES_ISSUES_LOG.md` → delete `TODO.md` & `ORACLES_ISSUES_LOG.md` → final `ReleaseFast` smoke + single full `zig build minici`.
 
@@ -55,8 +55,6 @@ Reference-only worktree `/home/lbw/Documents/Github/roc-oracles-fix-codec` (`b1c
      - Debug-assert every prepared call is consumed in Phase B.
      - Delete `checkedDictKeyIsVariable` and the shape fallback.
   2. Implement and verify required test matrix under both strategies (`--specialize=yes` and `--specialize=no`, required to agree): `A, B, e_both, e_pair_overlap, e_nested_nominal, e_forwarded_value, C (Tree(k)), mutual, recursive, p_keyed, p_nested`, plus `elemsDictHash` smoke.
-- **Task 2 (Bug D, can run in parallel with Task 1):**
-  - Under `--specialize=no`, parsing `Dict(k, Str)` generically over `k` panics at `src/boxy_runtime/walk.zig:663` (derived `insert` call's `k.is_eq`/`k.to_hash` arrive as `.structural` evidence instead of `.constraint`; suspect `instantiateGeneratedCodecMethodTarget` in `src/check/Check.zig`). Fix checker evidence recording, add regression test, check whether Bug C (`Tree(k)`, mutual, recursive) is the same defect.
 - Integrate, remove `/home/lbw/Documents/Github/roc-oracles-fix-codec` and temporary worktrees, log SHAs in `ORACLES_ISSUES_LOG.md`, and remove this section.
 
 ---
