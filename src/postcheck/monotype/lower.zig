@@ -45914,7 +45914,6 @@ const BodyContext = struct {
         );
     }
 
-
     fn lowerSkipRecordFieldNext(
         self: *BodyContext,
         encoding_expr: DraftExprId,
