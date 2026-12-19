@@ -3144,8 +3144,7 @@ pub const BuildEnv = struct {
             for (entry.value_ptr.*.modules.items) |*mod| {
                 const artifact = mod.checkedArtifact() orelse continue;
                 const env = artifact.moduleEnv();
-                for (artifact.root_requests.requests.items()) |root| {
-                    if (root.kind != .test_expect_effectful) continue;
+                for (artifact.root_requests.effectful_expect_requests.items()) |root| {
                     const statement = switch (root.source) {
                         .statement => |statement| statement,
                         .def, .expr, .required_binding, .hoisted, .literal, .literal_argument => base.invariant(

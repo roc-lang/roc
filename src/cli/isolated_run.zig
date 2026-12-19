@@ -7,6 +7,7 @@
 //! beside its copy of the executable.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const ipc = @import("ipc");
 
 const Allocator = std.mem.Allocator;
@@ -77,10 +78,10 @@ pub const Shared = struct {
     control_offset: usize,
 };
 
-pub const PrepareError = Allocator.Error || std.Io.Dir.CopyFileError || std.Io.Dir.CreateDirPathError ||
+pub const PrepareError = Allocator.Error || std.Io.Dir.CopyFileError || std.Io.Dir.HardLinkError || std.Io.Dir.CreateDirPathError ||
     std.Io.File.OpenError || std.Io.File.Writer.Error;
 
-/// A set of slots, each with its own copy of the host executable.
+/// A set of slots, each with its own path to the host executable.
 pub const Session = struct {
     gpa: Allocator,
     io: std.Io,
@@ -89,10 +90,11 @@ pub const Session = struct {
     exe_paths: [][]u8,
 
     /// Give every slot of the control block at `shared.control_offset` its
-    /// own directory under `scratch_dir`, holding a copy of `exe_path` and
-    /// named by a coordination file. A process locates its coordination file
-    /// from its own executable's directory, which is why each slot needs its
-    /// own copy.
+    /// own directory under `scratch_dir`, holding `exe_path` under its own
+    /// name and named by a coordination file. A process locates its
+    /// coordination file from its own executable's directory, which is why
+    /// each slot needs its own path to the executable. `exe_path` must be on
+    /// the same filesystem as `scratch_dir`.
     pub fn prepare(
         gpa: Allocator,
         io: std.Io,
@@ -116,7 +118,14 @@ pub const Session = struct {
             try cwd.createDirPath(io, slot_dir);
             const path = try std.fs.path.join(gpa, &.{ slot_dir, exe_name });
             errdefer gpa.free(path);
-            try cwd.copyFile(exe_path, cwd, path, io, .{ .permissions = .executable_file });
+            // Every slot runs the same file, so a link to it is enough. Zig's
+            // `std.Io` has no hard links on Windows, where each slot gets a
+            // copy.
+            if (builtin.os.tag == .windows) {
+                try cwd.copyFile(exe_path, cwd, path, io, .{ .permissions = .executable_file });
+            } else {
+                try cwd.hardLink(exe_path, cwd, path, io, .{});
+            }
 
             const coordination_path = try std.fmt.allocPrint(gpa, "{s}.txt", .{slot_dir});
             defer gpa.free(coordination_path);

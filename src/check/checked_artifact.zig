@@ -1274,11 +1274,16 @@ pub const RootRequestTable = struct {
     /// evaluation schedule consumed by checking finalization; temporary
     /// dependency edges used to compute it are not stored.
     compile_time_requests: collections.SafeList(RootRequest) = .{},
+    /// Every top-level `expect!` request, in request order. Publication
+    /// records them as it visits each request, so a consumer that needs only
+    /// these never scans `requests` for them.
+    effectful_expect_requests: collections.SafeList(RootRequest) = .{},
 
     pub const Serialized = extern struct {
         requests: SerializedSlice(RootRequest) = .{},
         runtime_requests: SerializedSlice(RootRequest) = .{},
         compile_time_requests: SerializedSlice(RootRequest) = .{},
+        effectful_expect_requests: SerializedSlice(RootRequest) = .{},
         const Serde = artifact_serialize.SliceStoreSerde(RootRequestTable, @This());
         pub const serialize = Serde.serialize;
         pub const deserialize = Serde.deserialize;
@@ -1482,12 +1487,13 @@ pub const RootRequestTable = struct {
         const compile_time_requests = try active_schedule.toOwnedSlice(allocator);
         errdefer allocator.free(compile_time_requests);
 
-        const runtime_requests = try collectRuntimeRootRequests(allocator, all_requests);
+        const subsets = try collectRootRequestSubsets(allocator, all_requests);
 
         return .{
             .requests = .fromOwnedSlice(all_requests),
-            .runtime_requests = .fromOwnedSlice(runtime_requests),
+            .runtime_requests = .fromOwnedSlice(subsets.runtime),
             .compile_time_requests = .fromOwnedSlice(compile_time_requests),
+            .effectful_expect_requests = .fromOwnedSlice(subsets.effectful_expects),
         };
     }
 
@@ -1528,19 +1534,31 @@ fn compileTimeRootIdForSourceAndRequestKind(
     return null;
 }
 
-fn collectRuntimeRootRequests(
+const RootRequestSubsets = struct {
+    runtime: []RootRequest,
+    effectful_expects: []RootRequest,
+};
+
+/// The subsets of `requests` a `RootRequestTable` stores beside them, both
+/// in request order.
+fn collectRootRequestSubsets(
     allocator: Allocator,
     requests: []const RootRequest,
-) Allocator.Error![]RootRequest {
+) Allocator.Error!RootRequestSubsets {
     var runtime_requests = std.ArrayList(RootRequest).empty;
     errdefer runtime_requests.deinit(allocator);
+    var effectful_expects = std.ArrayList(RootRequest).empty;
+    errdefer effectful_expects.deinit(allocator);
 
     for (requests) |request| {
+        if (request.kind == .test_expect_effectful) try effectful_expects.append(allocator, request);
         if (request.abi == .compile_time or request.requires_pairing) continue;
         try runtime_requests.append(allocator, request);
     }
 
-    return try runtime_requests.toOwnedSlice(allocator);
+    const runtime = try runtime_requests.toOwnedSlice(allocator);
+    errdefer allocator.free(runtime);
+    return .{ .runtime = runtime, .effectful_expects = try effectful_expects.toOwnedSlice(allocator) };
 }
 
 const CompileTimeRequestScheduleEntry = struct {
@@ -2438,8 +2456,10 @@ fn verifyRootRequestSubsets(root_requests: RootRequestTable) void {
 
     var runtime_index: usize = 0;
     var compile_time_count: usize = 0;
+    var effectful_expect_count: usize = 0;
 
     for (root_requests.requests.items()) |request| {
+        if (request.kind == .test_expect_effectful) effectful_expect_count += 1;
         if (request.requires_pairing) continue;
         if (request.abi == .compile_time) {
             if (!request.evaluation_complete) compile_time_count += 1;
@@ -2456,6 +2476,9 @@ fn verifyRootRequestSubsets(root_requests: RootRequestTable) void {
 
     if (runtime_index != root_requests.runtime_requests.items().len) {
         base.invariant("checked artifact invariant violated: runtime root request subset has extra entries", .{});
+    }
+    if (effectful_expect_count != root_requests.effectful_expect_requests.items().len) {
+        base.invariant("checked artifact invariant violated: effectful expect root request subset does not match the requests", .{});
     }
     if (compile_time_count != root_requests.compile_time_requests.items().len) {
         base.invariant("checked artifact invariant violated: compile-time root request subset has extra entries", .{});
@@ -25505,7 +25528,9 @@ pub fn pairCheckedPlatform(
         .const_value => {},
     };
     result.root_requests.requests = .fromOwnedSlice(try roots.toOwnedSlice(session));
-    result.root_requests.runtime_requests = .fromOwnedSlice(try collectRuntimeRootRequests(session, result.root_requests.requests.items()));
+    const subsets = try collectRootRequestSubsets(session, result.root_requests.requests.items());
+    result.root_requests.runtime_requests = .fromOwnedSlice(subsets.runtime);
+    result.root_requests.effectful_expect_requests = .fromOwnedSlice(subsets.effectful_expects);
     var schedule = std.ArrayList(RootRequest).empty;
     for (result.root_requests.requests.items()) |request| {
         // A paired platform may inherit a semantically completed value but
@@ -34798,7 +34823,7 @@ pub const CheckedModuleArtifact = struct {
             // POD inline `key`/`source_hash`/`module_identity` contribute 0. Fixed at
             // compile time, independent of stored data size. Bodies are the module's
             // CIR, so no body column contributes a pointer.
-            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 241);
+            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 242);
         }
 
         /// Every field but the inline POD `key`, `source_hash`, and
@@ -41223,8 +41248,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x00, 0x67, 0x95, 0x68, 0xC7, 0x09, 0x7D, 0xF5, 0x36, 0x12, 0x94, 0xA5, 0x9B, 0x6D, 0x0E, 0x06,
-        0x63, 0x5A, 0xF3, 0xD8, 0x02, 0x7C, 0x7B, 0x1C, 0xE7, 0x1D, 0xB4, 0x5E, 0x6D, 0x0F, 0x8F, 0xC4,
+        0x74, 0xEF, 0x35, 0x17, 0x66, 0x55, 0x2F, 0xDF, 0xFE, 0xB4, 0x55, 0xFF, 0xD2, 0x95, 0x52, 0x36,
+        0xAB, 0x54, 0x7C, 0x02, 0x0C, 0x7C, 0xA7, 0xEF, 0x86, 0xA8, 0x0B, 0x4D, 0x5D, 0xDC, 0x56, 0x43,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }

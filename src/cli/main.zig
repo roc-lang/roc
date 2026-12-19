@@ -13721,12 +13721,16 @@ const CliTestPlan = struct {
     entries: []CliTestPlanEntry,
     /// Every entry's `symbol_name`, each followed by its terminator.
     symbol_names: []u8,
+    /// The `expect!` roots the selection runs, in module and source order.
+    /// They run in isolated-effects processes, apart from the entries.
+    isolated_roots: []CliIsolatedTestRoot,
 
     fn deinit(self: *CliTestPlan, allocator: Allocator) void {
         for (self.modules) |*module| module.deinit(allocator);
         allocator.free(self.modules);
         allocator.free(self.entries);
         allocator.free(self.symbol_names);
+        allocator.free(self.isolated_roots);
     }
 };
 
@@ -13877,34 +13881,6 @@ const CliIsolatedTestRoot = struct {
     root: check.CheckedArtifact.RootRequest,
 };
 
-/// Every top-level `expect!` of the modules `roc test` tests, in module and
-/// then source order.
-fn collectCliIsolatedTestRoots(
-    allocator: Allocator,
-    modules: []const BuildEnv.CompiledModuleInfo,
-) Allocator.Error![]CliIsolatedTestRoot {
-    var roots = std.ArrayList(CliIsolatedTestRoot).empty;
-    errdefer roots.deinit(allocator);
-    for (modules, 0..) |module, module_index| {
-        // The same modules whose pure expects run (`buildCliTestPlan`).
-        switch (module.package_origin) {
-            .root, .local_path_dependency => {},
-            .fetched, .compiler_owned => continue,
-        }
-        const artifact = module.semantic.checked_artifact orelse continue;
-        for (artifact.root_requests.requests.items()) |root| {
-            if (root.kind != .test_expect_effectful or root.requires_pairing) continue;
-            try roots.append(allocator, .{
-                .module = module,
-                .artifact = artifact,
-                .module_index = @intCast(module_index),
-                .root = root,
-            });
-        }
-    }
-    return try roots.toOwnedSlice(allocator);
-}
-
 fn buildCliTestPlan(
     ctx: *CliCtx,
     modules: []const BuildEnv.CompiledModuleInfo,
@@ -13914,10 +13890,12 @@ fn buildCliTestPlan(
     var planned_modules = std.ArrayList(CliTestPlanModule).empty;
     var entries = std.ArrayList(CliTestPlanEntry).empty;
     var modules_with_tests: u32 = 0;
+    var isolated_roots = std.ArrayList(CliIsolatedTestRoot).empty;
     errdefer {
         for (planned_modules.items) |*module| module.deinit(ctx.gpa);
         planned_modules.deinit(ctx.gpa);
         entries.deinit(ctx.gpa);
+        isolated_roots.deinit(ctx.gpa);
     }
 
     for (modules, 0..) |module, module_index| {
@@ -13956,7 +13934,15 @@ fn buildCliTestPlan(
         for (artifact.root_requests.requests.items()) |root| {
             if (!pureSelectionRunsRootKind(selection, root.kind)) continue;
             if (!root.requires_pairing) {
-                if (root.kind == .test_expect_effectful) runs_effectful_root = true;
+                if (root.kind == .test_expect_effectful) {
+                    runs_effectful_root = true;
+                    try isolated_roots.append(ctx.gpa, .{
+                        .module = module,
+                        .artifact = artifact,
+                        .module_index = @intCast(module_index),
+                        .root = root,
+                    });
+                }
                 continue;
             }
             try checking_results.append(ctx.gpa, .{
@@ -14024,6 +14010,7 @@ fn buildCliTestPlan(
         .modules = owned_modules,
         .entries = owned_entries,
         .symbol_names = symbol_names,
+        .isolated_roots = try isolated_roots.toOwnedSlice(ctx.gpa),
     };
 }
 
@@ -18082,11 +18069,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     // Top-level `expect!`s run after the pure expects, each in a process
     // linked with the platform's isolated-effects host. A platform that
     // cannot run them is reported before anything runs.
-    const collected_isolated_roots: []CliIsolatedTestRoot = if (args.pure.runsEffectful())
-        try collectCliIsolatedTestRoots(ctx.gpa, modules)
-    else
-        try ctx.gpa.alloc(CliIsolatedTestRoot, 0);
-    defer ctx.gpa.free(collected_isolated_roots);
+    const collected_isolated_roots: []const CliIsolatedTestRoot = test_plan.isolated_roots;
     const isolated_link: ?IsolatedTestLink = if (collected_isolated_roots.len != 0)
         requireIsolatedTestLink(ctx, &build_env) catch |err| {
             reporter.fail();
