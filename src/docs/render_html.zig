@@ -3659,7 +3659,7 @@ test "issue 13541: a shorthand ref inside a link label leaves later refs matched
         }
         broken_links.deinit(gpa);
     }
-    try renderPackageDocs(gpa, std.testing.io, &package_docs, tmp_path, &broken_links, null);
+    try renderPackageDocs(gpa, std.testing.io, &package_docs, tmp_path, &broken_links, null, null);
     try testing.expectEqual(@as(usize, 0), broken_links.items.len);
 
     const html = try tmp.dir.readFileAlloc(std.testing.io, "index.html", gpa, .limited(1024 * 1024));
