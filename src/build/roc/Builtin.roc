@@ -24608,7 +24608,8 @@ dict_ensure_capacity = |data, desired| {
 		data
 	} else {
 		metadata = dict_allocate_buckets_for_capacity(desired)
-		entries = List.reserve(data.entries, desired - List.len(data.entries))
+		entries_len = List.len(data.entries)
+		entries = List.reserve(data.entries, desired - entries_len)
 		buckets = dict_fill_buckets_from_entries(metadata.buckets, entries, metadata.shifts)
 		{ entries, buckets, max_entries_before_grow: metadata.max_entries_before_grow, shifts: metadata.shifts }
 	}
