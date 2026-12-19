@@ -118,6 +118,11 @@ fn runProcWithStats(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Alloca
     }
 }
 
+const OutlinedScope = struct {
+    parent_scope: CFStmtId,
+    arm: CFStmtId,
+};
+
 const Analysis = struct {
     store: *LirStore,
     body: CFStmtId,
@@ -132,6 +137,13 @@ const Analysis = struct {
     /// Statements with more than one structural predecessor, and those
     /// predecessors.
     shared: collections.DenseMap(CFStmtId, std.ArrayList(CFStmtId)),
+    /// Reverse-postorder index of every reachable structural statement.
+    rpo_index: collections.DenseMap(CFStmtId, u32),
+    /// Euler-tour intervals on the structural dominator tree (`rpo_index` keyed).
+    dom_tin: []u32,
+    dom_tout: []u32,
+    /// Remainder switches introduced by `outlineArm` in this round.
+    outlined_scopes: collections.DenseMap(CFStmtId, OutlinedScope),
     /// Discriminants of payload-free tags bound exactly once.
     tag_defs: collections.DenseMap(LocalId, u32),
     reads: body_clone.ReadCounts,
@@ -150,6 +162,10 @@ const Analysis = struct {
             .joins = collections.DenseMap(LIR.JoinPointId, CFStmtId).init(allocator),
             .single_pred = collections.DenseMap(CFStmtId, CFStmtId).init(allocator),
             .shared = collections.DenseMap(CFStmtId, std.ArrayList(CFStmtId)).init(allocator),
+            .rpo_index = collections.DenseMap(CFStmtId, u32).init(allocator),
+            .dom_tin = &.{},
+            .dom_tout = &.{},
+            .outlined_scopes = collections.DenseMap(CFStmtId, OutlinedScope).init(allocator),
             .tag_defs = collections.DenseMap(LocalId, u32).init(allocator),
             .reads = .{ .counts = collections.DenseMap(LocalId, u32).init(allocator) },
             .jumps = .empty,
@@ -159,8 +175,19 @@ const Analysis = struct {
         // definition of their targets.
         var tags = std.ArrayList(struct { target: LocalId, discriminant: u32 }).empty;
         var successors = std.ArrayList(CFStmtId).empty;
-        var walk = try body_clone.ReachableStmts.initWithAllocator(store, body, allocator);
-        while (try walk.next()) |stmt_id| {
+        var visited_dfs = collections.DenseMap(CFStmtId, void).init(allocator);
+        const DfsFrame = struct { stmt: CFStmtId, exit: bool };
+        var dfs_stack = std.ArrayList(DfsFrame).empty;
+        try dfs_stack.append(allocator, .{ .stmt = body, .exit = false });
+        var postorder = std.ArrayList(CFStmtId).empty;
+
+        while (dfs_stack.pop()) |frame| {
+            if (frame.exit) {
+                try postorder.append(allocator, frame.stmt);
+                continue;
+            }
+            if ((try visited_dfs.getOrPut(frame.stmt)).found_existing) continue;
+            const stmt_id = frame.stmt;
             stats.statement_visits += 1;
             const stmt = store.getCFStmtImmediate(stmt_id);
             try body_clone.addStmtReads(store, &self.reads, stmt.*);
@@ -181,6 +208,7 @@ const Analysis = struct {
                     try tags.append(allocator, .{ .target = literal.target, .discriminant = discriminant });
                 }
             }
+            try dfs_stack.append(allocator, .{ .stmt = stmt_id, .exit = true });
             successors.clearRetainingCapacity();
             try body_clone.appendSuccessors(store, &successors, stmt_id, allocator);
             for (successors.items) |successor| {
@@ -193,12 +221,102 @@ const Analysis = struct {
                 } else {
                     try self.single_pred.put(successor, stmt_id);
                 }
+                try dfs_stack.append(allocator, .{ .stmt = successor, .exit = false });
             }
         }
         for (tags.items) |tag| {
             if (defs.get(tag.target) == 1) try self.tag_defs.put(tag.target, tag.discriminant);
         }
+
+        std.mem.reverse(CFStmtId, postorder.items);
+        const rpo = postorder.items;
+        const node_count: u32 = @intCast(rpo.len);
+        std.debug.assert(node_count > 0 and rpo[0] == body);
+        try self.rpo_index.ensureTotalCapacity(node_count);
+        for (rpo, 0..) |stmt_id, idx| {
+            try self.rpo_index.put(stmt_id, @intCast(idx));
+        }
+
+        const invalid = std.math.maxInt(u32);
+        const idom = try allocator.alloc(u32, node_count);
+        @memset(idom, invalid);
+        idom[0] = 0;
+
+        if (self.shared.count() == 0) {
+            for (1..node_count) |u_usize| {
+                const pred = self.single_pred.get(rpo[u_usize]).?;
+                idom[u_usize] = self.rpo_index.get(pred).?;
+            }
+        } else {
+            var changed_idom = true;
+            while (changed_idom) {
+                changed_idom = false;
+                for (1..node_count) |u_usize| {
+                    const u: u32 = @intCast(u_usize);
+                    const stmt_id = rpo[u];
+                    var new_idom: u32 = invalid;
+                    if (self.single_pred.get(stmt_id)) |pred| {
+                        const p = self.rpo_index.get(pred).?;
+                        if (idom[p] != invalid) new_idom = p;
+                    } else if (self.shared.get(stmt_id)) |preds| {
+                        for (preds.items) |pred| {
+                            const p = self.rpo_index.get(pred).?;
+                            if (idom[p] != invalid) {
+                                new_idom = if (new_idom == invalid) p else intersectIdom(idom, new_idom, p);
+                            }
+                        }
+                    }
+                    std.debug.assert(new_idom != invalid);
+                    if (idom[u] != new_idom) {
+                        idom[u] = new_idom;
+                        changed_idom = true;
+                    }
+                }
+            }
+        }
+
+        const first_child = try allocator.alloc(u32, node_count);
+        const next_sib = try allocator.alloc(u32, node_count);
+        @memset(first_child, invalid);
+        @memset(next_sib, invalid);
+        for (1..node_count) |u_usize| {
+            const u: u32 = @intCast(u_usize);
+            const p = idom[u];
+            next_sib[u] = first_child[p];
+            first_child[p] = u;
+        }
+
+        self.dom_tin = try allocator.alloc(u32, node_count);
+        self.dom_tout = try allocator.alloc(u32, node_count);
+        const TourFrame = struct { node: u32, next_child: u32 };
+        var tour_stack = std.ArrayList(TourFrame).empty;
+        var timer: u32 = 0;
+        self.dom_tin[0] = 0;
+        try tour_stack.append(allocator, .{ .node = 0, .next_child = first_child[0] });
+        while (tour_stack.items.len > 0) {
+            const top = &tour_stack.items[tour_stack.items.len - 1];
+            const child = top.next_child;
+            if (child != invalid) {
+                top.next_child = next_sib[child];
+                timer += 1;
+                self.dom_tin[child] = timer;
+                try tour_stack.append(allocator, .{ .node = child, .next_child = first_child[child] });
+            } else {
+                self.dom_tout[top.node] = timer;
+                _ = tour_stack.pop();
+            }
+        }
         return self;
+    }
+
+    fn intersectIdom(idom: []const u32, b1: u32, b2: u32) u32 {
+        var f1 = b1;
+        var f2 = b2;
+        while (f1 != f2) {
+            while (f1 > f2) f1 = idom[f1];
+            while (f2 > f1) f2 = idom[f2];
+        }
+        return f1;
     }
 
     /// The edge ending at `jump_id`, when threading it is exact.
@@ -440,6 +558,29 @@ const Analysis = struct {
     /// the declaration `scope`. When it is not, `scope` lexically encloses
     /// every occurrence of `stmt`, so a jump there may target it.
     fn reachableOutside(self: *Analysis, stmt: CFStmtId, scope: CFStmtId) ResourceError!bool {
+        if (self.rpo_index.get(stmt)) |stmt_idx| {
+            if (self.rpo_index.get(scope)) |scope_idx| {
+                return !(self.dom_tin[scope_idx] < self.dom_tin[stmt_idx] and self.dom_tout[stmt_idx] <= self.dom_tout[scope_idx]);
+            }
+            if (self.shared.count() == 0) {
+                var cur = scope;
+                while (self.outlined_scopes.get(cur)) |outlined| {
+                    if (self.rpo_index.get(outlined.arm)) |arm_idx| {
+                        if (self.dom_tin[arm_idx] <= self.dom_tin[stmt_idx] and self.dom_tout[stmt_idx] <= self.dom_tout[arm_idx]) {
+                            return true;
+                        }
+                    }
+                    cur = outlined.parent_scope;
+                }
+                if (self.rpo_index.get(cur)) |base_idx| {
+                    return !(self.dom_tin[base_idx] < self.dom_tin[stmt_idx] and self.dom_tout[stmt_idx] <= self.dom_tout[base_idx]);
+                }
+            }
+        }
+        return self.reachableOutsideWalk(stmt, scope);
+    }
+
+    fn reachableOutsideWalk(self: *Analysis, stmt: CFStmtId, scope: CFStmtId) ResourceError!bool {
         // Search back from `stmt` through structural predecessors for the
         // procedure body, never past `scope`.
         var seen = collections.DenseMap(CFStmtId, void).init(self.scratch);
@@ -576,6 +717,7 @@ const Analysis = struct {
         try self.store.replaceCFStmt(switch_id, .{ .join = join }, origin);
         try joins.record(self.store, join);
         try self.joins.put(exit, switch_id);
+        try self.outlined_scopes.put(remainder, .{ .parent_scope = switch_id, .arm = arm });
         // The arm keeps its predecessor, now the join; the switch's other
         // successors move under the switch's copy.
         try self.single_pred.put(remainder, switch_id);
@@ -1568,4 +1710,172 @@ test "known tag jump lets a later direct assign_tag overwrite an earlier set_loc
     const after = fixture.doneEdge();
     try testing.expectEqual(exit_false, after.target);
     try testing.expect(!after.writes_params);
+}
+
+fn testNestedSwitchWork(depth: usize) ResourceError!WorkStats {
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var joins = body_clone.JoinParamIndex.init(testing.allocator);
+    defer joins.deinit();
+
+    const merge = joins.freshJoinPoint();
+    const header = joins.freshJoinPoint();
+    const param = try store.addLocal(.{ .layout_idx = .bool });
+    const h_param = try store.addLocal(.{ .layout_idx = .bool });
+    const cond = try store.addLocal(.{ .layout_idx = .u64 });
+    const flag = try store.addLocal(.{ .layout_idx = .bool });
+
+    // Build `depth` nested non-matching switches inside header; each switch
+    // forces `reachableOutside(edge_start, switch_stmt)` during `candidateAt`.
+    const true_val = try store.addLocal(.{ .layout_idx = .bool });
+    var body = try store.addCFStmt(.{ .ret = .{ .value = h_param } }, .test_fixture);
+    for (0..depth) |_| {
+        const alt = try store.addCFStmt(.{ .ret = .{ .value = h_param } }, .test_fixture);
+        body = try store.addCFStmt(.{ .switch_stmt = .{
+            .cond = cond,
+            .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = body }}),
+            .default_branch = alt,
+        } }, .test_fixture);
+    }
+    const header_switch = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = h_param,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = body }}),
+        .default_branch = try store.addCFStmt(.{ .ret = .{ .value = h_param } }, .test_fixture),
+    } }, .test_fixture);
+
+    var forward = try store.addCFStmt(.{ .jump = .{ .target = header } }, .test_fixture);
+    forward = try store.addCFStmt(.{ .set_local = .{ .target = h_param, .value = param, .mode = .initialize_join_param, .next = forward } }, .test_fixture);
+
+    var edge = try store.addCFStmt(.{ .jump = .{ .target = merge } }, .test_fixture);
+    edge = try store.addCFStmt(.{ .set_local = .{ .target = param, .value = flag, .mode = .initialize_join_param, .next = edge } }, .test_fixture);
+    edge = try store.addCFStmt(.{ .assign_tag = .{ .target = flag, .variant_index = 0, .discriminant = 0, .payload = null, .next = edge } }, .test_fixture);
+    edge = try store.addCFStmt(.{ .assign_literal = .{ .target = cond, .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } }, .next = edge } }, .test_fixture);
+
+    const merge_join = try store.addCFStmt(.{ .join = .{
+        .id = merge,
+        .params = try store.addLocalSpan(&.{param}),
+        .body = forward,
+        .remainder = edge,
+    } }, .test_fixture);
+    const header_join = try store.addCFStmt(.{ .join = .{
+        .id = header,
+        .params = try store.addLocalSpan(&.{h_param}),
+        .body = header_switch,
+        .remainder = merge_join,
+    } }, .test_fixture);
+    // Nest `depth` switches above `header_join` too so `edge_start` sits at
+    // O(depth) distance from `root` while each nested switch inside `header`
+    // queries `reachableOutside(edge_start, switch_stmt)`.
+    var outer_chain = header_join;
+    for (0..depth) |_| {
+        const outer_alt = try store.addCFStmt(.{ .ret = .{ .value = true_val } }, .test_fixture);
+        outer_chain = try store.addCFStmt(.{ .switch_stmt = .{
+            .cond = cond,
+            .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = outer_chain }}),
+            .default_branch = outer_alt,
+        } }, .test_fixture);
+    }
+    const outer_switch = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = true_val,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = outer_chain }}),
+        .default_branch = try store.addCFStmt(.{ .ret = .{ .value = true_val } }, .test_fixture),
+    } }, .test_fixture);
+    const root = try store.addCFStmt(.{ .assign_tag = .{ .target = true_val, .variant_index = 1, .discriminant = 1, .payload = null, .next = outer_switch } }, .test_fixture);
+
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(0),
+        .args = .empty(),
+        .body = .some(root),
+        .ret_layout = .bool,
+    }, .none);
+    try joins.record(&store, store.getCFStmtImmediate(merge_join).join);
+    try joins.record(&store, store.getCFStmtImmediate(header_join).join);
+
+    var stats: WorkStats = .{};
+    try runProcWithStats(&store, proc, testing.allocator, &joins, &stats);
+    return stats;
+}
+
+test "known tag jump scope dominance scales linearly across deep nested switches" {
+    const small = try testNestedSwitchWork(32);
+    const large = try testNestedSwitchWork(128);
+    try testing.expectEqual(@as(usize, 1), small.rounds);
+    try testing.expectEqual(@as(usize, 1), large.rounds);
+    // 4x the nested switch depth scales statement visits linearly rather
+    // than quadratically via repeated ancestor walks in `reachableOutside`.
+    try testing.expect(large.statement_visits <= small.statement_visits * 6);
+}
+
+test "known tag jump reachableOutside agrees with predecessor walk across outlined arms and shared CFG nodes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var joins = body_clone.JoinParamIndex.init(testing.allocator);
+    defer joins.deinit();
+
+    // Case 1: tree CFG (`shared.count() == 0`) with an outlined remainder scope.
+    {
+        const cond = try store.addLocal(.{ .layout_idx = .bool });
+        const ret_arm = try store.addCFStmt(.{ .ret = .{ .value = cond } }, .test_fixture);
+        const ret_alt = try store.addCFStmt(.{ .ret = .{ .value = cond } }, .test_fixture);
+        const extra_branch = try store.addCFStmt(.{ .ret = .{ .value = cond } }, .test_fixture);
+        const outer = try store.addCFStmt(.{ .switch_stmt = .{
+            .cond = cond,
+            .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = ret_arm }}),
+            .default_branch = ret_alt,
+        } }, .test_fixture);
+        const root_switch = try store.addCFStmt(.{ .switch_stmt = .{
+            .cond = cond,
+            .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = outer }}),
+            .default_branch = extra_branch,
+        } }, .test_fixture);
+
+        var stats: WorkStats = .{};
+        var analysis = try Analysis.init(&store, root_switch, arena.allocator(), &stats);
+        try testing.expectEqual(@as(usize, 0), analysis.shared.count());
+        _ = try analysis.outlineArm(outer, ret_arm, &joins);
+        const outlined = store.getCFStmtImmediate(outer).join.remainder;
+        for ([_]CFStmtId{ root_switch, outer, outlined, ret_arm, ret_alt, extra_branch }) |stmt| {
+            for ([_]CFStmtId{ root_switch, outer, outlined, ret_arm, ret_alt, extra_branch }) |scope| {
+                try testing.expectEqual(
+                    try analysis.reachableOutsideWalk(stmt, scope),
+                    try analysis.reachableOutside(stmt, scope),
+                );
+            }
+        }
+    }
+
+    // Case 2: shared CFG node (`shared.count() > 0`) updated by `outlineArm`.
+    {
+        const cond = try store.addLocal(.{ .layout_idx = .bool });
+        const ret_arm = try store.addCFStmt(.{ .ret = .{ .value = cond } }, .test_fixture);
+        const shared_ret = try store.addCFStmt(.{ .ret = .{ .value = cond } }, .test_fixture);
+        const outer = try store.addCFStmt(.{ .switch_stmt = .{
+            .cond = cond,
+            .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = ret_arm }}),
+            .default_branch = shared_ret,
+        } }, .test_fixture);
+        const root_switch = try store.addCFStmt(.{ .switch_stmt = .{
+            .cond = cond,
+            .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = outer }}),
+            .default_branch = shared_ret,
+        } }, .test_fixture);
+
+        var stats: WorkStats = .{};
+        var analysis = try Analysis.init(&store, root_switch, arena.allocator(), &stats);
+        try testing.expect(analysis.shared.count() > 0);
+        _ = try analysis.outlineArm(outer, ret_arm, &joins);
+        const outlined = store.getCFStmtImmediate(outer).join.remainder;
+        for ([_]CFStmtId{ root_switch, outer, outlined, ret_arm, shared_ret }) |stmt| {
+            for ([_]CFStmtId{ root_switch, outer, outlined, ret_arm, shared_ret }) |scope| {
+                try testing.expectEqual(
+                    try analysis.reachableOutsideWalk(stmt, scope),
+                    try analysis.reachableOutside(stmt, scope),
+                );
+            }
+        }
+    }
 }
