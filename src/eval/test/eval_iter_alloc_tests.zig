@@ -119,6 +119,31 @@ pub const tests = [_]TestCase{
         .source = "if Iter.fold(Iter.single(7.U64), 0.U64, |a, b| a + b) == 7 { \"ok\" } else { \"bad\" }",
         .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 0 } },
     },
+    .{
+        .name = "iter alloc: empty fold is zero-alloc",
+        .source = "if Iter.fold(Iter.empty(), 0.U64, |a, b| a + b) == 0 { \"ok\" } else { \"bad\" }",
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 0 } },
+    },
+    .{
+        .name = "iter alloc: empty concat range fold is zero-alloc",
+        .source = "if Iter.fold(Iter.concat(Iter.empty(), (0.U64..<3).iter()), 0.U64, |a, b| a + b) == 3 { \"ok\" } else { \"bad\" }",
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 0 } },
+    },
+    .{
+        .name = "iter alloc: range concat empty fold is zero-alloc",
+        .source = "if Iter.fold(Iter.concat((0.U64..<3).iter(), Iter.empty()), 0.U64, |a, b| a + b) == 3 { \"ok\" } else { \"bad\" }",
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 0 } },
+    },
+    .{
+        .name = "iter alloc: empty list cycle fold is zero-alloc",
+        .source = "if Iter.fold([].cycle(), 0.U64, |a, b| a + b) == 0 { \"ok\" } else { \"bad\" }",
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 0 } },
+    },
+    .{
+        .name = "iter alloc: list cycle take_first fold is zero-alloc",
+        .source = "if Iter.fold(Iter.take_first([1.U64, 2, 3].cycle(), 10), 0.U64, |a, b| a * 10 + b) == 1231231231 { \"ok\" } else { \"bad\" }",
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 0 } },
+    },
 
     // --- `for` loop over an adapter chain. The append step re-feeds its own
     // inner-iterator capture slot with the destructured successor `rest`, so
@@ -167,6 +192,24 @@ pub const tests = [_]TestCase{
         \\        sum = sum + x
         \\    }
         \\    if sum == 15 { "ok" } else { "bad" }
+        \\}
+        ,
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 0 } },
+    },
+    .{
+        .name = "iter alloc: list cycle for-loop with break is zero-alloc",
+        .source =
+        \\{
+        \\    var acc = 0.U64
+        \\    var count = 0.U64
+        \\    for x in [1.U64, 2, 3].cycle() {
+        \\        acc = acc * 10 + x
+        \\        count = count + 1
+        \\        if count == 10 {
+        \\            break
+        \\        }
+        \\    }
+        \\    if acc == 1231231231 { "ok" } else { "bad" }
         \\}
         ,
         .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 0 } },
@@ -255,5 +298,21 @@ pub const tests = [_]TestCase{
         \\}
         ,
         .expected = .{ .inspect_str = "15030" },
+    },
+    .{
+        .name = "iter alloc guard: list held by a live cycle iterator is not mutated in place",
+        .source_kind = .module,
+        .source =
+        \\main : I64
+        \\main = {
+        \\    xs = [1.I64, 2, 3, 4, 5]
+        \\    it = List.cycle(xs)
+        \\    doubled = List.map(xs, |n| n * 2)
+        \\    a = Iter.fold(Iter.take_first(it, 8), 0.I64, |s, n| s + n)
+        \\    b = List.fold(doubled, 0.I64, |s, n| s + n)
+        \\    a * 1000 + b
+        \\}
+        ,
+        .expected = .{ .inspect_str = "21030" },
     },
 };

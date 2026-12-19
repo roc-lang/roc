@@ -10112,6 +10112,7 @@ test "spec constr keeps a same-binder scalar distinct from a substituted aggrega
         .args = try mono.addTypedLocalSpan(&.{.{ .local = pair_local, .ty = pair_ty }}),
         .body = .{ .roc = worker_body },
         .ret = pair_ty,
+        .decl_loc = base.SourceLoc.none,
     });
 
     const lit_a = try mono.addExpr(.{ .ty = u32_ty, .data = .{ .int_lit = .{ .bytes = @bitCast(@as(u128, 3)), .kind = .u128 } } });
@@ -10126,6 +10127,7 @@ test "spec constr keeps a same-binder scalar distinct from a substituted aggrega
         .args = MonoAst.Span(MonoAst.TypedLocal).empty(),
         .body = .{ .roc = caller_body },
         .ret = pair_ty,
+        .decl_loc = base.SourceLoc.none,
     });
 
     var lifted = try postcheck.MonotypeLifted.Lift.run(allocator, mono);
@@ -16458,6 +16460,130 @@ test "issue 13560: curried lambdas solve in linear work" {
     }
 }
 
+/// A chain of `count` first-order `I64 -> I64` functions, each calling the
+/// one before it once and the first one `calls` more times, with `main`
+/// calling the last one twice. `main` is evaluated at compile time, so every
+/// function makes a constant number of calls that reach the chain.
+fn firstOrderChainSource(allocator: std.mem.Allocator, count: usize, calls: usize) std.mem.Allocator.Error![]u8 {
+    var source: std.ArrayList(u8) = .empty;
+    errdefer source.deinit(allocator);
+    for (0..count) |index| {
+        const head = try std.fmt.allocPrint(allocator, "f{d} : I64 -> I64\nf{d} = |x| ", .{ index, index });
+        defer allocator.free(head);
+        try source.appendSlice(allocator, head);
+        if (index == 0) {
+            try source.appendSlice(allocator, "x + 1");
+        } else {
+            const previous = try std.fmt.allocPrint(allocator, "f{d}(x) * 2", .{index - 1});
+            defer allocator.free(previous);
+            try source.appendSlice(allocator, previous);
+            for (0..calls) |call| {
+                const term = try std.fmt.allocPrint(allocator, " + f0(x + {d})", .{call});
+                defer allocator.free(term);
+                try source.appendSlice(allocator, term);
+            }
+        }
+        try source.appendSlice(allocator, "\n\n");
+    }
+    const main = try std.fmt.allocPrint(allocator, "main : I64\nmain = f{d}(3) + f{d}(4)\n", .{ count - 1, count - 1 });
+    defer allocator.free(main);
+    try source.appendSlice(allocator, main);
+    return try source.toOwnedSlice(allocator);
+}
+
+/// What solving a first-order program made: its types, its scheme nodes,
+/// and the instantiations references made beyond each binding group's own
+/// identity row.
+const FirstOrderSolve = struct {
+    types: usize,
+    scheme_nodes: usize,
+    reference_instantiations: usize,
+};
+
+fn firstOrderSolve(solved: *const postcheck.LambdaSolved.Ast.Program) TestError!FirstOrderSolve {
+    return .{
+        .types = solved.types.varCount(),
+        .scheme_nodes = solved.poly.scheme_nodes.items.len,
+        .reference_instantiations = solved.poly.instantiations.items.len - solved.binding_groups.count(),
+    };
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13498
+// A function with no function type in its signature or anywhere in its body,
+// that no function value names, needs no lambda-set solving (design.md
+// "First-Order Functions"): Lambda Solved leaves its body unsolved, gives it
+// no scheme, and instantiates nothing where it is called. Solving such a
+// program then makes no scheme nodes and no instantiations however many calls
+// it has, and the same number of solved types however much body each
+// function has.
+test "issue 13498: pure first-order functions bypass lambda-set solving" {
+    for ([_]usize{ 4, 16 }) |count| {
+        var sizes: [2]FirstOrderSolve = undefined;
+        for ([_]usize{ 2, 8 }, &sizes) |calls, *out| {
+            const source = try firstOrderChainSource(std.testing.allocator, count, calls);
+            defer std.testing.allocator.free(source);
+            out.* = try inspectSolved(source, FirstOrderSolve, firstOrderSolve, .none);
+            try std.testing.expectEqual(@as(usize, 0), out.scheme_nodes);
+            try std.testing.expectEqual(@as(usize, 0), out.reference_instantiations);
+        }
+        try std.testing.expectEqual(sizes[0].types, sizes[1].types);
+    }
+}
+
+// design.md "First-Order Functions": a function whose signature holds no
+// function type still has its body solved when that body builds a closure or
+// calls a higher-order function, when a function value names it, or when one
+// of its tag rows is joined into a wider row. Every other first-order
+// function, tag unions included, is left unsolved, and the program computes
+// the same values either way.
+test "issue 13498: first-order bypass keeps closures, function values and row joins" {
+    try expectOptimizedDbgEvents(
+        \\double : I64 -> I64
+        \\double = |x| x * 2
+        \\
+        \\with_closure : I64 -> I64
+        \\with_closure = |n| List.fold(List.map([n, n + 1], |v| v + n), 0, |acc, v| acc + v)
+        \\
+        \\apply : (I64 -> I64), I64 -> I64
+        \\apply = |f, x| f(x)
+        \\
+        \\Size : [Small, Big(I64)]
+        \\
+        \\classify : I64 -> Size
+        \\classify = |n| if n > 10 { Big(n) } else { Small }
+        \\
+        \\size_value : Size -> I64
+        \\size_value = |size|
+        \\    match size {
+        \\        Small => 0
+        \\        Big(n) => n
+        \\    }
+        \\
+        \\widen : I64 -> [Huge, Small, Big(I64)]
+        \\widen = |n| if n > 100 { Huge } else { classify(n) }
+        \\
+        \\widened_value : I64 -> I64
+        \\widened_value = |n|
+        \\    match widen(n) {
+        \\        Huge => 1000
+        \\        Small => 0
+        \\        Big(k) => k
+        \\    }
+        \\
+        \\main : I64
+        \\main = {
+        \\    dbg double(3)
+        \\    dbg with_closure(2)
+        \\    dbg apply(double, 5)
+        \\    dbg size_value(classify(20))
+        \\    dbg size_value(classify(1))
+        \\    dbg widened_value(500)
+        \\    dbg widened_value(50)
+        \\    0
+        \\}
+    , &.{ "6", "9", "10", "20", "0", "1000", "50" });
+}
+
 /// How the instances of a definer group classify the references its bodies
 /// make to one callee group (`Instances.referenceEnv`).
 const NamedInstances = struct {
@@ -16600,6 +16726,8 @@ test "lambda set instances: identity members read the instance of their own grou
 // Call-pattern cloning leaves every original function unreferenced: each
 // generalized group is instantiated nowhere, its identity row is its only
 // instance, and its members read its own types in the global environment.
+// The first-order `inc` and `double` are left unsolved and have no scheme
+// (design.md "First-Order Functions"), so `apply` is the generalized group.
 test "lambda set instances: a generalized group nothing instantiated reads its own types" {
     const observed = try inspectSolved(poly_functions ++
         \\main : I64
@@ -16610,8 +16738,8 @@ test "lambda set instances: a generalized group nothing instantiated reads its o
         \\}
     , IdentityReadings, identityReadings, .wrappers);
     try std.testing.expectEqual(IdentityReadings{
-        .generalized_groups = 3,
-        .uninstantiated_groups = 3,
+        .generalized_groups = 1,
+        .uninstantiated_groups = 1,
         .own_further_readings = 0,
         .other_further_readings = 0,
     }, observed);
@@ -16636,7 +16764,7 @@ test "lambda set generalization: mutually recursive capturing closures" {
         \\    dbg total
         \\    total
         \\}
-    , "122", .{ .multi_member_sets = 0, .instance_fns = 2, .instances = 6 });
+    , "122", .{ .multi_member_sets = 0, .instance_fns = 2, .instances = 4 });
 }
 
 // The definer joins the captured local's set with another closure after the
@@ -16655,7 +16783,7 @@ test "lambda set generalization: a capture stays tied to the local its definer j
         \\    dbg total
         \\    total
         \\}
-    , "34", .{ .multi_member_sets = 1, .instance_fns = 1, .instances = 10 });
+    , "34", .{ .multi_member_sets = 1, .instance_fns = 0, .instances = 2 });
 }
 
 // A closure that captures a callable escapes its definer and is called

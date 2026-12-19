@@ -446,6 +446,9 @@ pub const Tag = enum {
     /// * lhs - node index of tuple expression
     /// * main_token - the element index token (NoSpaceDotInt or DotInt)
     tuple_access,
+    /// An access with nothing after its dot: `value.`
+    /// * lhs - node index of the expression before the dot
+    incomplete_access,
     /// DESCRIPTION
     /// Example: EXAMPLE
     /// * lhs - LHS DESCRIPTION
