@@ -19832,7 +19832,7 @@ fn rocRepl(ctx: *CliCtx, repl_args: cli_args.ReplArgs) CliMainError!void {
     );
     defer session.deinit();
 
-    var program_runner: ReplProgramRunner = .{ .ctx = ctx, .mode = mode, .source_dir = "." };
+    var program_runner: ReplProgramRunner = .{ .ctx = ctx, .mode = mode, .opt = repl_args.opt, .source_dir = "." };
     session.program_runner = .{ .context = &program_runner, .run = ReplProgramRunner.run };
 
     // The session's root module: the file named on the command line, or
@@ -19955,6 +19955,8 @@ fn rocRepl(ctx: *CliCtx, repl_args: cli_args.ReplArgs) CliMainError!void {
 const ReplProgramRunner = struct {
     ctx: *CliCtx,
     mode: ReplMode,
+    /// What runs the inputs that perform no effects.
+    opt: cli_args.OptLevel,
     /// The directory the session's programs resolve sibling imports and
     /// relative package paths from.
     source_dir: []const u8,
@@ -20022,6 +20024,7 @@ const ReplProgramRunner = struct {
 
         try rocTest(ctx, .{
             .path = path,
+            .opt = self.opt,
             .pure = switch (program.kind) {
                 .definitions, .pure => .only,
                 .effectful => .excluded,

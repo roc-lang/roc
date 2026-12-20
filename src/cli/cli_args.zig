@@ -2229,12 +2229,17 @@ test "roc repl" {
     {
         const result = try parse(gpa, testing.io, &[_][]const u8{"repl"});
         defer result.deinit(gpa);
-        try testing.expectEqual(.repl, std.meta.activeTag(result));
+        try testing.expectEqual(@as(?[]const u8, null), result.repl.path);
     }
     {
         const result = try parse(gpa, testing.io, &[_][]const u8{ "repl", "foo.roc" });
         defer result.deinit(gpa);
-        try testing.expectEqualStrings("foo.roc", result.problem.unexpected_argument.arg);
+        try testing.expectEqualStrings("foo.roc", result.repl.path.?);
+    }
+    {
+        const result = try parse(gpa, testing.io, &[_][]const u8{ "repl", "foo.roc", "bar.roc" });
+        defer result.deinit(gpa);
+        try testing.expectEqualStrings("bar.roc", result.problem.unexpected_argument.arg);
     }
     {
         const result = try parse(gpa, testing.io, &[_][]const u8{ "repl", "-h" });
@@ -3498,7 +3503,10 @@ test "golden help: roc repl --help" {
     try expectHelp(&.{ "repl", "--help" },
         \\Launch the interactive Read Eval Print Loop (REPL)
         \\
-        \\Usage: roc repl [OPTIONS]
+        \\Usage: roc repl [OPTIONS] [ROC_FILE]
+        \\
+        \\Arguments:
+        \\  [ROC_FILE] The .roc file to load as the session's root module [default: main.roc if it exists]
         \\
         \\Options:
         \\      --opt=<opt>            Execution mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
