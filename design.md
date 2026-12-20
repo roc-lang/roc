@@ -1362,8 +1362,10 @@ unconditional coverage. A record rest binds the remainder rather than testing
 a field.
 Optional fields require no witness. Functions, recovery types, and
 field-presence terms are inhabited leaves. A nominal type has no leaf rule of
-its own: every nominal, builtin or not, is answered by its declared backing
-under its arguments, and an alias is always followed to its backing. No
+its own except a non-exhaustive one (Non-Exhaustive Nominal Tag Unions), which
+is an inhabited leaf: every other nominal, builtin or not, is answered by its
+declared backing under its arguments, and an alias is always followed to its
+backing. No
 inhabitedness query identifies a builtin type by name, origin, or declaring
 statement, so a user type or alias named `U8` is an ordinary type. The types
 the compiler implements therefore declare a backing that states whether they
@@ -5535,6 +5537,85 @@ to output a nominal result; an implicit constructor needs a real expected
 nominal relation. Unknown tags, wrong arity, opacity violations, payload
 mismatches, and inverse rewrapping retain the constructor's ordinary diagnostics.
 Every consumer of a sparse child type must preserve this representation authority.
+
+## Non-Exhaustive Nominal Tag Unions
+
+A nominal declaration whose backing is a tag union may end its tag list with
+`..` (`Origin := [ListMap, IterMap, ..]`). That declares the type
+_non-exhaustive_: its author may add tags in a later version, and adding one
+breaks no code that matches on it. The `..` is a flag on the declaration and
+nothing else. Canonicalization records it as `s_nominal_decl.is_non_exhaustive`
+and canonicalizes the backing as the closed union of the listed tags; the
+checker copies it into `NominalDecl.Flags.non_exhaustive` when it registers
+the declaration, and the flag travels with the declaration everywhere a
+declaration goes (import copying, the checked-module cache, builtins). Types,
+unification, construction, layouts, derived behavior, and every post-check
+stage are exactly those of the same declaration without the `..`: the type has
+no row variable and is not open in the row sense. Only exhaustiveness analysis,
+the reports it produces, docs, and `roc bump` read the flag.
+
+The rules:
+
+- The flag applies to the `..` that ends the declaration's own top-level
+  backing union, through parentheses (`Foo := ([A, ..])`), for transparent
+  (`:=`) and opaque (`::`) declarations, at module top level, in associated
+  blocks, and in blocks alike. A `..` anywhere else in a type declaration—in an
+  alias (`Foo : [A, ..]`), or in a union nested in a payload or record
+  field—is still rejected with `open_ext_not_allowed_in_type_decl`. Structural
+  `..` in annotations means what it always has. Opaque declarations get the
+  flag because their own module matches on their tags; outside it, nothing can
+  match on them at all.
+- Exhaustiveness analysis gives a non-exhaustive nominal's constructor family
+  the listed tags plus one open alternative standing for every unlisted tag
+  (`exhaustive.nonExhaustiveBackingUnion`), with no inference tail behind it,
+  so nothing ever closes it. Every match therefore needs a branch that covers
+  that alternative—a catch-all at that position—everywhere, the defining
+  module included, and that branch is never redundant. A scrutinee that is a
+  tag construction never excuses it: the constructed-tags rule omits only an
+  inference tail's open alternative, never this one.
+- A destructure, lambda parameter, or `for` pattern on the type is refutable
+  even when it names every listed tag, and is otherwise treated as every
+  refutable destructure is, including empirical validation of a top-level
+  destructure by compile-time evaluation.
+- A match that misses the unlisted tags is reported even when a compile-time
+  root evaluated it without reaching a missing case, or a failed root never
+  reached it, or no evaluation runs at all
+  (`PendingStaticExhaustiveness.missesUnlistedTags`, read by
+  `finishPendingExhaustiveness`, `discardPendingStaticExhaustiveness`, and
+  `flushPendingStaticExhaustiveness`): those tags are missing because the type
+  may gain them, which no value decides. A miss that evaluation does reach is
+  reported once, empirically, as for any other match. Whether a match misses
+  them does not depend on how many missing patterns the report lists: past
+  `max_listed_missing`, the walk keeps going until it finds such a row or
+  checks every matrix, when a value of the scrutinee can hold a
+  non-exhaustive type (`CheckResult.unlisted_tags_type`).
+- For exhaustiveness and redundancy the type is always potentially inhabited,
+  whatever its listed tags' payloads are, since a later version may add a tag
+  with a value. So `Never := [..]` makes `Try(Str, Never)` need an `Err`
+  branch and that branch is never unmatchable. Monotype's own uninhabitedness
+  proof is unchanged and still reads the declared tags.
+- The non-exhaustive report names the type and explains the `..`
+  (`unlisted_tags_type` on the match and destructure problems, carried through
+  the deferred evaluation diagnostics).
+
+`roc bump` records the flag of a transparent declaration in the package API,
+so adding or removing its `..` is a major change; an opaque declaration's flag
+is invisible to consumers and not recorded. Adding a tag to a non-exhaustive
+declaration is major, as for any nominal type: unification is unchanged, so a
+consumer function whose match infers exactly the declared tags as a closed
+structural row (with no default branch) accepts values of the type until it
+gains a tag. Docs render the backing with its `..`.
+The rejected and accepted sides are pinned in
+`src/check/test/exhaustiveness_test.zig` (local, imported, opaque, block-local,
+nested, destructures, parameters, `for`, constructed scrutinees, and the
+unaffected exhaustive and structural cases),
+`src/canonicalize/test/type_decl_stmt_test.zig` (which forms keep the
+diagnostic), `src/bump/test/diff_test.zig`, the snapshots
+`test/snapshots/nominal_non_exhaustive.md`,
+`test/snapshots/reporting/reporting_match_non_exhaustive_nominal.md`, and
+`test/snapshots/docs_non_exhaustive_nominal.md`, and the CLI specs on
+`test/cli/NonExhaustiveNominalCompileTime.roc`,
+`test/cli/NonExhaustiveNominalRuntime.roc`, and `test/bump/*exhaustive*`.
 
 ## Module Completion Boundary
 

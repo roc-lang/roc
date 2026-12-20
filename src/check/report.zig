@@ -6955,6 +6955,25 @@ pub const ReportBuilder = struct {
         }
     }
 
+    /// Explain that a missing pattern stands for the tags a non-exhaustive
+    /// nominal type does not list, when one does.
+    fn appendUnlistedTagsExplanation(self: *Self, report: *Report, type_name: problem_mod.ExtraStringIdx, site: enum { match, destructure }) Allocator.Error!void {
+        if (type_name.count == 0) return;
+        const name = try report.addOwnedString(self.problems.getExtraString(type_name));
+        try report.document.addLineBreak();
+        try D.renderSlice(&.{
+            D.bytes(name).withAnnotation(.type_variable),
+            D.bytes("is declared non-exhaustive: its tag list ends with"),
+            D.bytes("..").withAnnotation(.inline_code),
+            D.bytes(", so it may gain more tags later.").withNoPrecedingSpace(),
+            D.bytes(switch (site) {
+                .match => "A match on it needs a branch that handles tags it does not list yet, even when every tag it lists today has a branch.",
+                .destructure => "A pattern on it cannot cover every value, even when it names every tag the type lists today.",
+            }),
+        }, self, report);
+        try report.document.addLineBreak();
+    }
+
     fn buildNonExhaustiveMatchReport(self: *Self, data: NonExhaustiveMatch) Allocator.Error!Report {
         var report = try Report.init(self.gpa, "Non Exhaustive Match", "This match expression doesn't cover all possible cases.", .runtime_error, .source);
         errdefer report.deinit();
@@ -6973,6 +6992,7 @@ pub const ReportBuilder = struct {
         try report.document.addLineBreaks(2);
 
         try self.appendMissingPatterns(&report, data.missing_patterns, data.unlisted_missing);
+        try self.appendUnlistedTagsExplanation(&report, data.unlisted_tags_type, .match);
 
         try report.document.addLineBreak();
         try D.renderSlice(&.{
@@ -7007,6 +7027,7 @@ pub const ReportBuilder = struct {
         try report.document.addLineBreaks(2);
 
         try self.appendMissingPatterns(&report, data.missing_patterns, data.unlisted_missing);
+        try self.appendUnlistedTagsExplanation(&report, data.unlisted_tags_type, .destructure);
 
         if (data.empirical) {
             try report.document.addLineBreak();
