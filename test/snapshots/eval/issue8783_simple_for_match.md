@@ -212,7 +212,7 @@ NO CHANGE
 								(pattern (degenerate false)
 									(p-applied-tag)))
 							(value
-								(e-dispatch-call (method "plus") (constraint-fn-var 364)
+								(e-dispatch-call (method "plus") (constraint-fn-var 362)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "acc"))))
@@ -223,7 +223,7 @@ NO CHANGE
 								(pattern (degenerate false)
 									(p-applied-tag)))
 							(value
-								(e-dispatch-call (method "plus") (constraint-fn-var 364)
+								(e-dispatch-call (method "plus") (constraint-fn-var 362)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "acc"))))
@@ -236,7 +236,7 @@ NO CHANGE
 				(ty-lookup (name "I64") (builtin)))))
 	(d-let
 		(p-assign (ident "count"))
-		(e-call (constraint-fn-var 380)
+		(e-call (constraint-fn-var 378)
 			(e-lookup-external
 				(builtin))
 			(e-lookup-local
@@ -313,11 +313,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect count == 1")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 408)
+								(e-call (constraint-fn-var 406)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 412)
+								(e-call (constraint-fn-var 410)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

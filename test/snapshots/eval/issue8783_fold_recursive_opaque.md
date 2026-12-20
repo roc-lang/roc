@@ -172,7 +172,7 @@ NO CHANGE
 						(p-assign (ident "acc"))))
 				(s-let
 					(p-assign (ident "#interp_1"))
-					(e-call (constraint-fn-var 359)
+					(e-call (constraint-fn-var 357)
 						(e-lookup-local
 							(p-assign (ident "process")))
 						(e-lookup-local
@@ -215,7 +215,7 @@ NO CHANGE
 											(p-assign (ident "tag"))))
 									(s-let
 										(p-assign (ident "#interp_3"))
-										(e-call (constraint-fn-var 375)
+										(e-call (constraint-fn-var 373)
 											(e-lookup-external
 												(builtin))
 											(e-lookup-local
@@ -261,7 +261,7 @@ NO CHANGE
 			(ty-lookup (name "Elem") (local))))
 	(d-let
 		(p-assign (ident "result"))
-		(e-call (constraint-fn-var 394)
+		(e-call (constraint-fn-var 392)
 			(e-lookup-local
 				(p-assign (ident "process")))
 			(e-lookup-local
@@ -336,11 +336,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect result == "div: hello"")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 422)
+								(e-call (constraint-fn-var 420)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 426)
+								(e-call (constraint-fn-var 424)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

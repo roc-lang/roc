@@ -475,11 +475,11 @@ expect {
 					(ty-rigid-var (name "a")))
 				(s-let
 					(p-assign (ident "parse_"))
-					(e-type-dispatch-call (method "parser_for") (type-dispatch-stmt 150) (constraint-fn-var 563)
+					(e-type-dispatch-call (method "parser_for") (type-dispatch-stmt 150) (constraint-fn-var 561)
 						(args
 							(e-nominal (nominal "Parser")
 								(e-empty_record)))))
-				(e-call (constraint-fn-var 575)
+				(e-call (constraint-fn-var 573)
 					(e-lookup-local
 						(p-assign (ident "parse_")))
 					(e-nominal (nominal "parser_for_derived_list_error_union_issue_11246.Parser.State")
@@ -594,7 +594,7 @@ expect {
 																		(e-block
 																			(s-let
 																				(p-assign (ident "#expect_value_1"))
-																				(e-call (constraint-fn-var 598)
+																				(e-call (constraint-fn-var 596)
 																					(e-lookup-local
 																						(p-assign (ident "parser_for_derived_list_error_union_issue_11246.Rvn.parse")))
 																					(e-empty_list)))
@@ -626,15 +626,15 @@ expect {
 																				(e-expect-err (snippet "Rvn.parse([])?")
 																					(e-list
 																						(elems
-																							(e-call (constraint-fn-var 617)
+																							(e-call (constraint-fn-var 615)
 																								(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 																								(e-lookup-local
 																									(p-var-assign (ident "#expect_slot_0"))))
-																							(e-call (constraint-fn-var 620)
+																							(e-call (constraint-fn-var 618)
 																								(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 																								(e-lookup-local
 																									(p-var-assign (ident "#expect_slot_1"))))
-																							(e-call (constraint-fn-var 624)
+																							(e-call (constraint-fn-var 622)
 																								(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 																								(e-lookup-local
 																									(p-assign (ident "#err")))))))))))))
@@ -671,19 +671,19 @@ expect {
 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 653)
+								(e-call (constraint-fn-var 651)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 656)
+								(e-call (constraint-fn-var 654)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 659)
+								(e-call (constraint-fn-var 657)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2"))))
-								(e-call (constraint-fn-var 663)
+								(e-call (constraint-fn-var 661)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_3"))))))))))))

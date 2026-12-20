@@ -106,7 +106,7 @@ NO CHANGE
 			(e-match
 				(match
 					(cond
-						(e-call (constraint-fn-var 295)
+						(e-call (constraint-fn-var 293)
 							(e-lookup-external
 								(builtin))
 							(e-lookup-local
@@ -140,10 +140,10 @@ NO CHANGE
 				(p-assign (ident "_args")))
 			(e-block
 				(s-expr
-					(e-call (constraint-fn-var 352)
+					(e-call (constraint-fn-var 350)
 						(e-lookup-local
 							(p-assign (ident "echo!")))
-						(e-call (constraint-fn-var 351)
+						(e-call (constraint-fn-var 349)
 							(e-lookup-local
 								(p-assign (ident "describe")))
 							(e-string

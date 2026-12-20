@@ -117,7 +117,7 @@ NO CHANGE
 				(e-block
 					(s-reassign
 						(p-var-assign (ident "counter_"))
-						(e-dispatch-call (method "plus") (constraint-fn-var 307)
+						(e-dispatch-call (method "plus") (constraint-fn-var 305)
 							(receiver
 								(e-lookup-local
 									(p-var-assign (ident "counter_"))))
@@ -186,11 +186,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect count == 3")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 339)
+								(e-call (constraint-fn-var 337)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 343)
+								(e-call (constraint-fn-var 341)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

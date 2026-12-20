@@ -152,7 +152,7 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "k")))
-			(e-call (constraint-fn-var 327)
+			(e-call (constraint-fn-var 325)
 				(e-lookup-local
 					(p-assign (ident "k")))
 				(e-string
@@ -170,7 +170,7 @@ NO CHANGE
 			(args
 				(p-assign (ident "x"))
 				(p-assign (ident "f")))
-			(e-call (constraint-fn-var 332)
+			(e-call (constraint-fn-var 330)
 				(e-lookup-local
 					(p-assign (ident "call_with")))
 				(e-closure
@@ -180,7 +180,7 @@ NO CHANGE
 					(e-lambda
 						(args
 							(p-underscore))
-						(e-call (constraint-fn-var 331)
+						(e-call (constraint-fn-var 329)
 							(e-lookup-local
 								(p-assign (ident "f")))
 							(e-lookup-local
@@ -219,15 +219,15 @@ NO CHANGE
 					(e-expect-err (snippet "expect apply("a", go!) == "a"")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 372)
+								(e-call (constraint-fn-var 370)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 375)
+								(e-call (constraint-fn-var 373)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 379)
+								(e-call (constraint-fn-var 377)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2"))))))))))))

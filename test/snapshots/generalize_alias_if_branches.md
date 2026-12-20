@@ -85,11 +85,11 @@ main = (picked(1), picked("a"))
 		(p-assign (ident "main"))
 		(e-tuple
 			(elems
-				(e-call (constraint-fn-var 240)
+				(e-call (constraint-fn-var 238)
 					(e-lookup-local
 						(p-assign (ident "picked")))
 					(e-num (value "1")))
-				(e-call (constraint-fn-var 243)
+				(e-call (constraint-fn-var 241)
 					(e-lookup-local
 						(p-assign (ident "picked")))
 					(e-string

@@ -95,7 +95,7 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "n")))
-			(e-dispatch-call (method "plus") (constraint-fn-var 253)
+			(e-dispatch-call (method "plus") (constraint-fn-var 251)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "n"))))

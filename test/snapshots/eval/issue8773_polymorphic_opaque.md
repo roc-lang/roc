@@ -191,7 +191,7 @@ NO CHANGE
 		(e-match
 			(match
 				(cond
-					(e-call (constraint-fn-var 361)
+					(e-call (constraint-fn-var 359)
 						(e-lookup-external
 							(builtin))
 						(e-lookup-local
@@ -202,7 +202,7 @@ NO CHANGE
 							(pattern (degenerate false)
 								(p-applied-tag)))
 						(value
-							(e-call (constraint-fn-var 366)
+							(e-call (constraint-fn-var 364)
 								(e-lookup-local
 									(p-assign (ident "get_text")))
 								(e-lookup-local
@@ -284,11 +284,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect result == "hello"")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 397)
+								(e-call (constraint-fn-var 395)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 401)
+								(e-call (constraint-fn-var 399)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

@@ -132,7 +132,7 @@ expect {
 				(e-if
 					(if-branches
 						(if-branch
-							(e-dispatch-call (method "is_lt") (constraint-fn-var 321)
+							(e-dispatch-call (method "is_lt") (constraint-fn-var 319)
 								(receiver
 									(e-lookup-local
 										(p-assign (ident "x"))))
@@ -186,7 +186,7 @@ expect {
 											(e-match
 												(match
 													(cond
-														(e-call (constraint-fn-var 336)
+														(e-call (constraint-fn-var 334)
 															(e-lookup-local
 																(p-assign (ident "f")))
 															(e-lookup-local
@@ -215,7 +215,7 @@ expect {
 																					(p-assign (ident "#err")))))))))))))
 										(e-tag (name "Ok")
 											(args
-												(e-dispatch-call (method "times") (constraint-fn-var 348)
+												(e-dispatch-call (method "times") (constraint-fn-var 346)
 													(receiver
 														(e-lookup-local
 															(p-assign (ident "value"))))
@@ -229,7 +229,7 @@ expect {
 											(e-block
 												(s-let
 													(p-assign (ident "#expect_value_0"))
-													(e-call (constraint-fn-var 358)
+													(e-call (constraint-fn-var 356)
 														(e-lookup-local
 															(p-assign (ident "double")))
 														(e-num (value "3"))))
@@ -270,11 +270,11 @@ expect {
 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 399)
+								(e-call (constraint-fn-var 397)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 403)
+								(e-call (constraint-fn-var 401)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))))))))))

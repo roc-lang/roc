@@ -62,7 +62,7 @@ main = {
 			(s-dbg
 				(e-lookup-local
 					(p-assign (ident "x"))))
-			(e-dispatch-call (method "plus") (constraint-fn-var 220)
+			(e-dispatch-call (method "plus") (constraint-fn-var 218)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "x"))))

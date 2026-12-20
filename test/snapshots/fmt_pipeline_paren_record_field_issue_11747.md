@@ -121,7 +121,7 @@ expect {
 											(e-lambda
 												(args
 													(p-assign (ident "x")))
-												(e-dispatch-call (method "plus") (constraint-fn-var 308)
+												(e-dispatch-call (method "plus") (constraint-fn-var 306)
 													(receiver
 														(e-lookup-local
 															(p-assign (ident "x"))))
@@ -132,7 +132,7 @@ expect {
 												(args
 													(p-assign (ident "x"))
 													(p-assign (ident "y")))
-												(e-dispatch-call (method "plus") (constraint-fn-var 317)
+												(e-dispatch-call (method "plus") (constraint-fn-var 315)
 													(receiver
 														(e-lookup-local
 															(p-assign (ident "x"))))
@@ -141,7 +141,7 @@ expect {
 															(p-assign (ident "y"))))))))))
 							(s-let
 								(p-assign (ident "result1"))
-								(e-call (constraint-fn-var 323)
+								(e-call (constraint-fn-var 321)
 									(e-field-access
 										(receiver
 											(e-lookup-local
@@ -151,7 +151,7 @@ expect {
 									(e-num (value "2"))))
 							(s-let
 								(p-assign (ident "result2"))
-								(e-call (constraint-fn-var 325)
+								(e-call (constraint-fn-var 323)
 									(e-field-access
 										(receiver
 											(e-lookup-local
@@ -218,15 +218,15 @@ expect {
 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 350)
+								(e-call (constraint-fn-var 348)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 353)
+								(e-call (constraint-fn-var 351)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 357)
+								(e-call (constraint-fn-var 355)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2"))))))))))))

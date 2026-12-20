@@ -166,7 +166,7 @@ main! = |_| {}
 					(e-block
 						(s-reassign
 							(p-var-assign (ident "$s"))
-							(e-dispatch-call (method "plus") (constraint-fn-var 338)
+							(e-dispatch-call (method "plus") (constraint-fn-var 336)
 								(receiver
 									(e-lookup-local
 										(p-var-assign (ident "$s"))))
@@ -201,10 +201,10 @@ main! = |_| {}
 						(ty-rigid-var-lookup (ty-rigid-var (name "b"))))))))
 	(d-let
 		(p-assign (ident "total"))
-		(e-call (constraint-fn-var 385)
+		(e-call (constraint-fn-var 383)
 			(e-lookup-local
 				(p-assign (ident "sum")))
-			(e-dispatch-call (method "range_inclusive_to") (constraint-fn-var 359)
+			(e-dispatch-call (method "range_inclusive_to") (constraint-fn-var 357)
 				(receiver
 					(e-num (value "1")))
 				(args
