@@ -35850,6 +35850,16 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                     // recovery rather than reaching host layout construction.
                     self.cir.store.markAnnotationErroneous(annotation_idx);
                 }
+                if (try self.hostedTypeVariableWithoutSource(annotation_var)) |variable| {
+                    const variable_content = self.types.resolveVar(variable).desc.content;
+                    _ = try self.problems.appendProblem(.{ .hosted_type_variable_without_source = .{
+                        .region = self.cir.store.getAnnotationRegion(annotation_idx),
+                        .variable = if (variable_content == .rigid) variable_content.rigid.name else null,
+                    } });
+                    // The host has no value to return at the caller's chosen
+                    // type, so uses follow annotation-error recovery.
+                    self.cir.store.markAnnotationErroneous(annotation_idx);
+                }
                 try self.checkHostBoundaryType(annotation_var, self.cir.store.getAnnotationRegion(annotation_idx));
                 // The expr will be unified with the expected type below
                 // expr_var is a flex var by default, so no action is need here
@@ -60807,6 +60817,19 @@ fn hostedWalkVisit(
         },
     }
     return false;
+}
+
+/// A type variable of a hosted signature that the host hands to Roc without
+/// ever receiving a value of it from Roc (see `hosted_sources.zig`).
+fn hostedTypeVariableWithoutSource(self: *Self, var_: Var) std.mem.Allocator.Error!?Var {
+    const Context = struct {
+        check: *Self,
+
+        pub fn hasBacking(ctx: @This(), nominal: types_mod.NominalType) bool {
+            return ctx.check.nominalDeclBackingTemplate(nominal) != null;
+        }
+    };
+    return try @import("hosted_sources.zig").findUnsourcedVariable(self.gpa, self.types, var_, Context{ .check = self });
 }
 
 const HostBoundaryRule = enum {

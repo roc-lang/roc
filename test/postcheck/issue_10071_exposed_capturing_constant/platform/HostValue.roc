@@ -5,7 +5,9 @@ HostValue := [HostValue(U64)].{
         eq : Box((HostValue, HostValue -> Bool)),
     }
 
-    get_with_capability! : HostValue, CapabilityHandle => Box(a)
+    TypedCapabilityHandle(a) := [TypedCapabilityHandle(CapabilityHandle)]
+
+    get_with_capability! : HostValue, TypedCapabilityHandle(a) => Box(a)
     store_with_capability! : Box(a), CapabilityHandle => HostValue
-    take_with_capability! : HostValue, CapabilityHandle => Box(a)
+    take_with_capability! : HostValue, TypedCapabilityHandle(a) => Box(a)
 }

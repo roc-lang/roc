@@ -89,6 +89,7 @@ const HostedUnboxedFunction = problem_mod.HostedUnboxedFunction;
 const PolymorphicRecursion = problem_mod.PolymorphicRecursion;
 const HostedFunctionNotEffectful = problem_mod.HostedFunctionNotEffectful;
 const HostedTypeVariableNotBoxed = problem_mod.HostedTypeVariableNotBoxed;
+const HostedTypeVariableWithoutSource = problem_mod.HostedTypeVariableWithoutSource;
 const HostBoundaryOpenRow = problem_mod.HostBoundaryOpenRow;
 const HostBoundaryOptionalField = problem_mod.HostBoundaryOptionalField;
 const AnnotationOnlyValue = problem_mod.AnnotationOnlyValue;
@@ -1157,6 +1158,9 @@ pub const ReportBuilder = struct {
             },
             .hosted_type_variable_not_boxed => |data| {
                 return self.buildHostedTypeVariableNotBoxedReport(data);
+            },
+            .hosted_type_variable_without_source => |data| {
+                return self.buildHostedTypeVariableWithoutSourceReport(data);
             },
             .host_boundary_open_row => |data| {
                 return self.buildHostBoundaryOpenRowReport(data);
@@ -5707,6 +5711,24 @@ pub const ReportBuilder = struct {
             D.bytes("Box").withAnnotation(.inline_code),
             D.bytes("so the host only ever sees that pointer."),
         });
+    }
+
+    fn buildHostedTypeVariableWithoutSourceReport(self: *Self, data: HostedTypeVariableWithoutSource) Allocator.Error!Report {
+        const explanation = [_]D{
+            D.bytes("This hosted function's type says the host gives Roc a value whose type mentions that variable, either in its result or as an argument to a function the host calls, but none of its arguments gives the host a value whose type mentions it. Every caller chooses the variable's type, and the host cannot know which type was chosen, so it has no value of that type to give. Take an argument whose type fixes the variable, like a"),
+            D.bytes("Box(a)").withAnnotation(.inline_code),
+            D.bytes("or a typed handle such as"),
+            D.bytes("Capability(a)").withAnnotation(.inline_code),
+            D.bytes("."),
+        };
+        if (data.variable) |variable| {
+            return self.buildHighlightedRegionReport("Hosted Type Variable Has No Source", "The host has no way to obtain a value of this type variable's type.", .runtime_error, data.region, &([_]D{
+                D.bytes("The type variable"),
+                D.ident(variable).withAnnotation(.inline_code),
+                D.bytes("has no source."),
+            } ++ explanation));
+        }
+        return self.buildHighlightedRegionReport("Hosted Type Variable Has No Source", "The host has no way to obtain a value of this type variable's type.", .runtime_error, data.region, &explanation);
     }
 
     fn buildPolymorphicProvidedFunctionReport(self: *Self, data: problem_mod.PolymorphicProvidedFunction) Allocator.Error!Report {

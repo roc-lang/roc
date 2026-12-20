@@ -36270,6 +36270,44 @@ variable of a hosted declaration may appear only inside a `Box`, either directly
 or as the argument of a nominal whose backing uses it only inside a `Box`, and
 any other occurrence is reported at the declaration.
 
+Each caller chooses the instantiation, and the host never learns which type it
+chose, so the host can hand Roc a value whose type mentions a variable only if
+Roc handed the host a value whose type mentions that variable at the same
+call. Without that, `take! : Str => Box(a)` lets one caller read the same
+pointer as `Box(Str)` and another as `Box(U64)`. Checking therefore gives
+every occurrence of a declaration variable a direction: a value at that
+position flows either from Roc to the host or from the host to Roc. The
+declaration's arguments flow to the host and its result flows to Roc, and every
+function type reverses the direction of its own arguments: a callback's
+argument flows to Roc (the host supplies it when it calls the callback), a
+callback's result flows to the host, and a returned function's argument flows
+to the host. A variable with an occurrence flowing to Roc and none flowing to
+the host has no source, and the declaration is a checking error
+(`hosted_type_variable_without_source`) reported at its annotation, which is
+marked erroneous so uses follow annotation-error recovery. Record fields, tuple
+elements, tag payloads, and row tails keep their container's direction. A
+variable that only flows to the host is fine: the host receives it and needs
+nothing back.
+
+A nominal type's arguments are placed by its backing, opened under them through
+a scoped type view (`src/check/type_view.zig`), so `Sink(a) := { put :
+Box((Box(a) -> {})) }` as an argument holds `a` flowing to Roc and is no
+source, while `Holder(a) := { value : Box(a) }` is. An argument the
+declaration's backing never mentions has no value behind it; it names a type
+that the nominal's value stands for, as a typed handle like `Capability(a) :=
+[Capability(U64)]` does, so it flows in the nominal's own direction: `get! :
+HostValue, Capability(a) => Box(a)` is accepted, because the handle Roc passes
+fixes `a`, and `new! : Str => Capability(a)` is rejected, because the host
+would be claiming a type the caller chose. That a handle's type matches the
+value the host holds for it is the platform's own invariant, kept by the code
+that builds its handles, which an opaque declaration can restrict to the
+platform. A builtin with no Roc-visible backing holds its arguments directly
+(`Box`, `List`), which is the same rule. The rule reads only the declared
+signature, with no exception for a function the host only holds inside a
+`Box`: a direction is a property of the type, and a variable that only such a
+function's argument mentions is one no value Roc passes can fix
+(`src/check/hosted_sources.zig`).
+
 The host never looks inside a variable slot, so a slot crosses the boundary
 exactly as the calling Roc code represents it. In `.boxy` a hosted worker is
 lowered once, generic in its declaration's variables. A variable slot crosses

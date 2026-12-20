@@ -740,6 +740,7 @@ Hosted functions have a few restrictions:
 - They must be [effectful functions](functions#effectful-functions) (with `=>` in their types), because the compiler can't run host code during [compile-time evaluation](compile-time).
 - Every hosted function declaration must be listed in the platform's `hosted` section; otherwise, there would be no host function for calls to it to reach.
 - Type variables in a hosted function's type can only appear inside a `Box`. A `Box` is always a pointer at runtime no matter what it contains, so this lets a single host function work for every type the variable could be.
+- A type variable can only appear in what a hosted function gives back if it also appears in what the function is given. Each call chooses the variable's type and the host never learns which type was chosen, so the host can only give back a value of that type if the call gave it one. For example, `take! : Str => Box(a)` is not allowed, but `take! : Box(a) => Box(a)` is, and so is `get! : Capability(a) => Box(a)`, where `Capability(a)` is a handle whose type says which type the host is holding for it. This applies to functions the hosted function takes, too: when the host calls a callback, the callback's argument is something the host gives and the callback's result is something the host is given.
 
 ## Application Modules
 
