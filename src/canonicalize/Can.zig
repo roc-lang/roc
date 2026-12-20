@@ -4401,6 +4401,25 @@ fn varReassignedInExpectDiagnostic(self: *Self, ident: Ident.Idx, pattern_idx: P
     } };
 }
 
+/// The kind of a top-level `expect`, which is the kind it was written with.
+fn topLevelExpectKind(kind: AST.ExpectKind) CIR.ExpectKind {
+    return switch (kind) {
+        .pure => .pure,
+        .effectful => .effectful,
+    };
+}
+
+/// The kind of an `expect` inside a body. Only `roc test` runs an `expect!`,
+/// so one written inside a body is reported and canonicalized as the pure
+/// `expect` an inline statement can be.
+fn inlineExpectKind(self: *Self, kind: AST.ExpectKind, region: Region) std.mem.Allocator.Error!CIR.ExpectKind {
+    switch (kind) {
+        .pure => {},
+        .effectful => try self.env.pushDiagnostic(Diagnostic{ .effectful_expect_not_top_level = .{ .region = region } }),
+    }
+    return .pure;
+}
+
 /// The diagnostic for a `break` with no loop to exit. Directly inside an
 /// `expect`, loops enclosing the `expect` are unreachable (see `enterExpect`).
 fn breakWithoutLoopDiagnostic(self: *const Self, region: Region) Diagnostic {
@@ -5018,6 +5037,7 @@ fn finishAssociatedExpect(
     if (capture) |active| body.idx = try self.finishExpectCaptureRoot(active, body.idx, region);
     const stmt_idx = try self.env.addStatement(Statement{ .s_expect = .{
         .body = body.idx,
+        .kind = if (work.owner_is_module_visible) topLevelExpectKind(work.expect.kind) else try self.inlineExpectKind(work.expect.kind, region),
     } }, region);
     if (capture) |active| try self.recordExpectCaptures(active, stmt_idx);
 
@@ -5679,6 +5699,7 @@ pub fn canonicalizeFile(
                 // Create expect statement
                 const expect_stmt = Statement{ .s_expect = .{
                     .body = expect_body,
+                    .kind = topLevelExpectKind(e.kind),
                 } };
                 const expect_stmt_idx = try self.env.addStatement(expect_stmt, region);
                 try self.recordExpectCaptures(capture, expect_stmt_idx);
@@ -13624,10 +13645,12 @@ fn runExprKernel(
                     try stacks.push(.parse, frame_allocator, .{ .idx = d.expr, .target = .scratch });
                 },
                 .expect => |e_| {
+                    const expect_region = self.parse_ir.tokenizedRegionToRegion(e_.region);
                     try stacks.push(.finish_block_expect_stmt, frame_allocator, .{
                         .block = work,
                         .next = next,
-                        .region = self.parse_ir.tokenizedRegionToRegion(e_.region),
+                        .region = expect_region,
+                        .kind = try self.inlineExpectKind(e_.kind, expect_region),
                         .saved_expect = self.enterExpect(.@"inline"),
                     });
                     try stacks.push(.parse, frame_allocator, .{ .idx = e_.body, .target = .scratch });
@@ -13955,6 +13978,7 @@ fn runExprKernel(
             const expr = child_slots.items[result_start].expr;
             const stmt_idx = try self.env.addStatement(Statement{ .s_expect = .{
                 .body = expr.idx,
+                .kind = state.kind,
             } }, state.region);
             // Optimized builds omit inline expects, so code after one is
             // reachable even when its body never finishes.
@@ -17871,6 +17895,7 @@ const ExprFinishBlockExpectStmtWork = struct {
     block: BlockState,
     next: usize,
     region: Region,
+    kind: CIR.ExpectKind,
     saved_expect: SavedExpectState,
 };
 
@@ -22717,10 +22742,13 @@ fn injectEchoPlatform(self: *Self) std.mem.Allocator.Error!void {
     try self.env.store.scratch.?.patterns.append(arg_pattern_idx);
     const args_span = try self.env.store.patternSpanFrom(patterns_start);
 
-    // Create e_hosted_lambda expression (sole hosted function)
+    // Create e_hosted_lambda expression (sole hosted function). Its linker
+    // symbol is the one the default platform's header gives `Echo.line!`,
+    // which the default platform's startup object defines.
+    const symbol_ident = try self.env.insertIdent(base.Ident.for_text(builtins.shim_symbols.roc_default_echo_line));
     const expr_idx = try self.env.addExpr(.{
         .e_hosted_lambda = .{
-            .symbol_name = echo_ident,
+            .symbol_name = symbol_ident,
             .args = args_span,
         },
     }, synthetic_region);
