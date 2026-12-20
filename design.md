@@ -34889,14 +34889,12 @@ The dev backend's shared driver (`LirCodeGen`, `FrameBuilder`,
 `switch (isa)` that names each instruction set's answer. The driver never
 compares `isa` with `==` or `!=` and never gives a `switch (isa)` an `else`
 prong: adding an instruction set must make every choice a compile error until
-it has an answer for the new one. One comparison is allowed: a function may
-return early with one instruction set's own lowering of the whole operation,
-as in `if (comptime isa == .arm32) return self.generateSimdMultiplyNeon(...);`.
-The code after it serves the other instruction sets, every choice it makes is
-still an exhaustive `switch (isa)`, and that function's switches give the
-instruction set that returned an `unreachable` arm whose reason is the early
-return. A new instruction set still meets every one of those switches. A
-`bool` may hold an instruction-set choice only when an exhaustive
+it has an answer for the new one. An instruction set whose lowering of an
+operation differs from the shared sequence partway through finishes it in its
+own arm of the `switch (isa)` where they part and returns from that arm. A later
+`switch (isa)` in the same function then gives it an `unreachable` arm whose
+reason is that return, so a new instruction set still meets every one of those
+switches. A `bool` may hold an instruction-set choice only when an exhaustive
 `switch (isa)` computes it, as `use_swar` does; a `bool` set from
 `isa == .x86_64` would silently answer for the new instruction set. Code that
 builds a backend for a specific target asks `isaOfOrNull`, so the list of
