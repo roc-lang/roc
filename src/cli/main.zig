@@ -19850,7 +19850,8 @@ fn rocRepl(ctx: *CliCtx, repl_args: cli_args.ReplArgs) CliMainError!void {
         const source_dir = std.fs.path.dirname(path) orelse ".";
         program_runner.source_dir = source_dir;
         session.module_root = source_dir;
-        const root = try repl_root.load(ctx.gpa, source, std.fs.path.basename(path));
+        var root_reader: ReplRootReader = .{ .ctx = ctx, .source_dir = source_dir };
+        const root = try repl_root.load(ctx.gpa, source, std.fs.path.basename(path), .{ .context = &root_reader, .read = ReplRootReader.read });
         switch (root) {
             .rejected => |why| {
                 defer ctx.gpa.free(why);
@@ -19952,6 +19953,22 @@ fn rocRepl(ctx: *CliCtx, repl_args: cli_args.ReplArgs) CliMainError!void {
 /// `roc test` pipeline (design.md "Isolated Effects"): a pure input in the
 /// compiler's own process, an effectful one in an isolated-effects process
 /// that shares the REPL's terminal.
+/// Reads the files a root module's header names, for `repl_root.load`.
+const ReplRootReader = struct {
+    ctx: *CliCtx,
+    source_dir: []const u8,
+
+    fn read(context: *anyopaque, gpa: Allocator, relative_path: []const u8) Allocator.Error!?[]u8 {
+        const self: *ReplRootReader = @ptrCast(@alignCast(context));
+        const path = try std.fs.path.join(gpa, &.{ self.source_dir, relative_path });
+        defer gpa.free(path);
+        return std.Io.Dir.cwd().readFileAlloc(self.ctx.io.std_io, path, gpa, .unlimited) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+    }
+};
+
 const ReplProgramRunner = struct {
     ctx: *CliCtx,
     mode: ReplMode,

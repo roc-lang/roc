@@ -35479,11 +35479,15 @@ it.
   - A package's root program is `app [main!]` with the package's own
     `packages` record and `main! = |_args| Ok({})`. It names no platform, so
     it is a default app, and its sibling modules resolve from the package's
-    directory.
-  - A platform's root program is an app on that platform that defines each
-    function the platform requires as one that crashes if called. A platform
-    that requires something other than a function, or that requires types of
-    its app, has no such app and is rejected.
+    directory. A package that names a platform instead gets an app on that
+    platform, written as for a platform root from the requirements in the
+    platform's header, which `repl_root.load` reads; the platform must
+    therefore be a file on this machine.
+  - A platform's root program is an app that names the platform `pf`, keeps
+    the platform's own packages, and defines each function the platform
+    requires as one that crashes if called. A platform that requires
+    something other than a function, or that requires types of its app, has
+    no such app and is rejected.
 - A file whose header cannot be read is rejected with its syntax problem.
 
 A root program's `packages` record is the root's own text, so its relative
