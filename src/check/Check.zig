@@ -35853,6 +35853,17 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                     // No extern has this ABI. Uses must follow annotation-error
                     // recovery rather than reaching host layout construction.
                     self.cir.store.markAnnotationErroneous(annotation_idx);
+                } else if (try self.hostedTypeVariableWithoutSource(annotation_var)) |variable| {
+                    // A variable outside every `Box` is reported above; the
+                    // source rule is about declarations that rule accepts.
+                    const variable_content = self.types.resolveVar(variable).desc.content;
+                    _ = try self.problems.appendProblem(.{ .hosted_type_variable_without_source = .{
+                        .region = self.cir.store.getAnnotationRegion(annotation_idx),
+                        .variable = if (variable_content == .rigid) variable_content.rigid.name else null,
+                    } });
+                    // The host has no value to return at the caller's chosen
+                    // type, so uses follow annotation-error recovery.
+                    self.cir.store.markAnnotationErroneous(annotation_idx);
                 }
                 try self.checkHostBoundaryType(annotation_var, self.cir.store.getAnnotationRegion(annotation_idx));
                 // The expr will be unified with the expected type below
@@ -61094,6 +61105,24 @@ fn hostedWalkVisit(
         },
     }
     return false;
+}
+
+/// A type variable in a hosted signature's result that the host cannot obtain
+/// a value of from what Roc gives it (see `hosted_sources.zig`).
+fn hostedTypeVariableWithoutSource(self: *Self, var_: Var) std.mem.Allocator.Error!?Var {
+    const Context = struct {
+        check: *Self,
+
+        pub fn holdsArguments(ctx: @This(), nominal: types_mod.NominalType) bool {
+            return ctx.check.nominalIsBuiltinDecl(nominal, .box) or ctx.check.nominalIsBuiltinDecl(nominal, .list);
+        }
+
+        pub fn declOf(ctx: @This(), nominal: types_mod.NominalType) ?types_mod.NominalDecl.Idx {
+            if (ctx.check.nominalDeclBackingTemplate(nominal) == null) return null;
+            return ctx.check.types.lookupNominalDecl(nominal).?;
+        }
+    };
+    return try @import("hosted_sources.zig").findUnsourcedVariable(self.gpa, self.types, var_, Context{ .check = self });
 }
 
 const HostBoundaryRule = enum {

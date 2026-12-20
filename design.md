@@ -36311,6 +36311,64 @@ variable of a hosted declaration may appear only inside a `Box`, either directly
 or as the argument of a nominal whose backing uses it only inside a `Box`, and
 any other occurrence is reported at the declaration.
 
+Each caller chooses the instantiation, and the host never learns which type it
+chose, so every value the host gives Roc must be one it can build from the
+values Roc gave it. Without that, `take! : Str => Box(a)` lets one caller read
+the same pointer as `Box(Str)` and another as `Box(U64)`. Checking therefore
+gives every position of the signature a direction: a value there flows either
+from Roc to the host or from the host to Roc. The declaration's arguments flow
+to the host and its result flows to Roc, and every function type reverses the
+direction of its own arguments. A function flowing to the host is a callback
+Roc made; a function flowing to Roc is one the host made, either one it returns
+or one it passes to a callback.
+
+A declaration variable at a position flowing to the host is available wherever
+the host holds that position: an argument of the declaration everywhere, a
+parameter of a host-made function only while building that function's result,
+and a callback's result wherever the host can call the callback, which it can
+where every variable in the callback's arguments is available (for a host-made
+function among those arguments, where its result can be built). Every variable
+in the declaration's result, including the result of every host-made function
+inside it, must be available at its position; otherwise the declaration is a
+checking error (`hosted_type_variable_without_source`) reported at its
+annotation, which is marked erroneous so uses follow annotation-error recovery.
+So `Box(({} -> Box(a))) => Box(a)` is accepted, `Box((Box(a) -> Box(a))) =>
+Box(a)` is rejected (the host would need an `a` to get one), `{} => Box((Box(a)
+-> Box(a)))` is accepted (the returned function hands back its argument), and
+`{} => (Box((Box(a) -> {})), Box(a))` is rejected (the returned function's
+argument exists only once Roc calls it). A variable that appears only in a
+callback's arguments is no obligation: the host never has to call that
+callback, so it never has to supply that value. Record fields, tuple items,
+and every alternative of a tag union keep their container's direction (a row
+tail is no position: the open-row rule above rejects any open row at the
+boundary, and a declaration with a variable outside every `Box` gets only that
+error); an alternative of the result is part of what the host may give, so
+`Str => Try(Box(a), [Missing])` is rejected even though the host could always
+answer `Missing`.
+
+A nominal type's arguments are placed by its backing, opened under them
+through a scoped type view (`src/check/type_view.zig`), so `Sink(a) := { put :
+Box((Box(a) -> {})) }` received from Roc gives the host no `a`, while
+`Holder(a) := { value : Box(a) }` does. A formal that its declaration's backing
+never mentions (through any structure, or as an argument of another nominal
+whose own backing mentions that argument, so an alias's arguments and a
+recursive use of the declaration itself do not count) has no value behind it.
+It names the type that the nominal's value stands for, as a typed handle like
+`Capability(a) := [Capability(U64)]` does, so it takes the nominal's own
+direction: `get! : HostValue, Capability(a) => Box(a)` is accepted, because the
+handle Roc passes fixes `a`, and `new! : Str => Capability(a)` is rejected,
+because the host would be claiming a type the caller chose. That a handle's
+type matches the value the host holds for it is the platform's own invariant,
+kept by the code that builds its handles, which an opaque declaration can
+restrict to the platform. `Box` and `List` hold their arguments' values
+directly. The rule reads only the declared signature, through one walk on an
+explicit stack that records each variable occurrence with its scope (the
+host-made functions whose parameters the host holds there), the callbacks whose
+results it is part of, and the callback whose arguments it is part of; which
+variables are available in which scope, and which callbacks can be called
+there, is then computed by repeating until neither grows
+(`src/check/hosted_sources.zig`).
+
 The host never looks inside a variable slot, so a slot crosses the boundary
 exactly as the calling Roc code represents it. In `.boxy` a hosted worker is
 lowered once, generic in its declaration's variables. A variable slot crosses
