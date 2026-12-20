@@ -5715,7 +5715,7 @@ pub const ReportBuilder = struct {
 
     fn buildHostedTypeVariableWithoutSourceReport(self: *Self, data: HostedTypeVariableWithoutSource) Allocator.Error!Report {
         const explanation = [_]D{
-            D.bytes("This hosted function's type says the host gives Roc a value whose type mentions that variable, either in its result or as an argument to a function the host calls, but none of its arguments gives the host a value whose type mentions it. Every caller chooses the variable's type, and the host cannot know which type was chosen, so it has no value of that type to give. Take an argument whose type fixes the variable, like a"),
+            D.bytes("This hosted function's result mentions that variable, but nothing Roc gives the host does: no argument mentions it, or the only one that does is the result of a callback the host cannot call without already having such a value. Every caller chooses the variable's type, and the host cannot know which type was chosen, so it has no value of that type to give. Take an argument whose type fixes the variable, like a"),
             D.bytes("Box(a)").withAnnotation(.inline_code),
             D.bytes("or a typed handle such as"),
             D.bytes("Capability(a)").withAnnotation(.inline_code),
