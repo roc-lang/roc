@@ -64,11 +64,15 @@ const method_body_window_bytes: usize = 28;
 // shifts symbol IDs of any subsequent declaration or module.
 const module_id_stride: u32 = 100_000;
 const pre_val_id_offset: u32 = 1_000;
+const pre_mutual_top_val_id_offset: u32 = 4_000;
 const post_val_id_offset: u32 = 5_000;
 const expect_id_offset: u32 = 8_000;
+const mutual_top_val_id_offset: u32 = 9_000;
 const top_val_id_stride: u32 = 1_000;
 const method_id_offset: u32 = 10_000;
 const method_id_stride: u32 = 2_000;
+const mutual_method_id_offset: u32 = 70_000;
+const ctor_id_offset: u32 = 80_000;
 const wrapper_id_base: u32 = 500_000;
 
 pub const WhereKind = enum {
@@ -121,6 +125,8 @@ method_count: usize,
 main_methods_start: usize,
 errors: Errors.ErrorTracker,
 eval_safe: bool,
+allow_effectful_expects: bool,
+share_nested_bare_name: bool,
 
 pub fn init(allocator: std.mem.Allocator, reader: *FuzzReader) Self {
     return .{
@@ -143,6 +149,8 @@ pub fn init(allocator: std.mem.Allocator, reader: *FuzzReader) Self {
         .main_methods_start = 0,
         .errors = .{},
         .eval_safe = false,
+        .allow_effectful_expects = false,
+        .share_nested_bare_name = false,
     };
 }
 
@@ -150,6 +158,12 @@ pub fn init(allocator: std.mem.Allocator, reader: *FuzzReader) Self {
 /// differential runtime evaluation (`fuzz-eval`).
 pub fn setEvalSafeMode(self: *Self, enabled: bool) void {
     self.eval_safe = enabled;
+}
+
+/// Enable top-level `expect!` generation (only valid for standalone module
+/// checking in `fuzz-typecheck`, since build platforms lack `isolated` targets).
+pub fn setAllowEffectfulExpects(self: *Self, enabled: bool) void {
+    self.allow_effectful_expects = enabled;
 }
 
 pub fn deinit(self: *Self) void {
@@ -265,6 +279,7 @@ pub fn generateModules(self: *Self) std.mem.Allocator.Error!void {
     // Weighted module count: 0,1 -> 1; 2 -> 2; 3 -> 3 (so 0x00 yields 1 module).
     const mod_byte = self.reader.readByte() & 3;
     self.module_count = if (mod_byte <= 1) 1 else mod_byte;
+    self.share_nested_bare_name = self.module_count >= 2 and self.reader.intRangeAtMost(u8, 0, 2) == 1;
     self.errors.prepareRun(self.reader, self.module_count);
 
     // Assign deterministic module root type symbols & filenames up front.
@@ -329,6 +344,7 @@ fn generateModule(self: *Self, index: u8) std.mem.Allocator.Error!void {
         var mut_syms = SymbolGen.initAt(module_base + pre_val_id_offset + max_top_level_values * top_val_id_stride);
         try self.writeMutualTopLevelValues(&mut_win, &mut_syms);
     }
+    try self.maybeEmitMutualTopLevelFuncs(module_base, pre_mutual_top_val_id_offset);
 
     // 3. Root type header and nested nominal definitions.
     try self.writeRootTypeHeader(index);
@@ -341,6 +357,8 @@ fn generateModule(self: *Self, index: u8) std.mem.Allocator.Error!void {
         var meth_syms = SymbolGen.initAt(module_base + method_id_offset + @as(u32, @intCast(k)) * method_id_stride);
         try self.generateMethod(&sig_win, &body_win, &meth_syms);
     }
+    try self.maybeEmitMutualMethodPair(module_base);
+    try self.writeOpaqueCtorMethods(index, module_base);
 
     try self.write("}\n");
 
@@ -355,6 +373,7 @@ fn generateModule(self: *Self, index: u8) std.mem.Allocator.Error!void {
         var mut_syms = SymbolGen.initAt(module_base + post_val_id_offset + max_top_level_values * top_val_id_stride);
         try self.writeMutualTopLevelValues(&mut_win, &mut_syms);
     }
+    try self.maybeEmitMutualTopLevelFuncs(module_base, mutual_top_val_id_offset);
     if (self.errors.wantsFocus(.effectful_top_level_value, index)) {
         var eff_win = self.reader.subWindow(8);
         var eff_syms = SymbolGen.initAt(module_base + post_val_id_offset + (max_top_level_values + 1) * top_val_id_stride);
@@ -418,6 +437,7 @@ fn buildModuleTypes(self: *Self, reader: *FuzzReader, syms: *SymbolGen, module: 
     const info = &self.modules[module];
     info.nested_count = 0;
     info.pool_len = 0;
+    var ctor_syms = SymbolGen.initAt((@as(u32, module) + 1) * module_id_stride + ctor_id_offset);
 
     // Seed pool with core primitives.
     self.addPoolType(module, self.types.bool_id);
@@ -505,6 +525,8 @@ fn buildModuleTypes(self: *Self, reader: *FuzzReader, syms: *SymbolGen, module: 
     }
     const root_tags_range = try self.types.appendTags(root_tags[0..root_tag_count]);
     const root_has_to_inspect = reader.boolean();
+    const root_is_opaque = reader.intRangeAtMost(u8, 0, 3) == 1;
+    const root_ctor: ?Symbol = if (root_is_opaque) ctor_syms.fresh(.function) else null;
     const root_nom = try self.types.addNominalDef(.{
         .module = module,
         .owner_root = info.root_symbol,
@@ -512,6 +534,8 @@ fn buildModuleTypes(self: *Self, reader: *FuzzReader, syms: *SymbolGen, module: 
         .is_root = true,
         .type_param_count = 0,
         .kind = .{ .tag_union = root_tags_range },
+        .is_opaque = root_is_opaque,
+        .ctor_method = root_ctor,
         .has_is_eq = root_can_eq,
         .has_to_hash = root_can_hash,
         .has_encoder = root_can_json,
@@ -526,7 +550,12 @@ fn buildModuleTypes(self: *Self, reader: *FuzzReader, syms: *SymbolGen, module: 
     // Nested nominal 0: nominal record with 0, 1, or 2 type params (instantiated
     // at 2 distinct concrete type tuples in the pool when generic!).
     const nom_rec_params: u8 = reader.intRangeAtMost(u8, 0, 2);
-    const nom_rec_sym = syms.fresh(.type);
+    const nom_rec_sym = if (self.share_nested_bare_name and (module == 0 or module == 1))
+        Symbol{ .kind = .type, .id = 50 }
+    else
+        syms.fresh(.type);
+    const nom_rec_opaque = reader.intRangeAtMost(u8, 0, 2) == 1;
+    const nom_rec_ctor: ?Symbol = if (nom_rec_opaque) ctor_syms.fresh(.function) else null;
     const nom_rec_f0_typ = if (nom_rec_params >= 1) try self.types.makeTypeVar(0) else self.types.bool_id;
     const nom_rec_f1_typ = if (nom_rec_params >= 2) try self.types.makeTypeVar(1) else self.pickNonEffectfulPoolType(module, reader);
     const nom_rec_fields = try self.types.appendFields(&.{
@@ -541,6 +570,8 @@ fn buildModuleTypes(self: *Self, reader: *FuzzReader, syms: *SymbolGen, module: 
         .is_root = false,
         .type_param_count = nom_rec_params,
         .kind = .{ .record = nom_rec_fields },
+        .is_opaque = nom_rec_opaque,
+        .ctor_method = nom_rec_ctor,
     });
     info.nested_nominals[info.nested_count] = nom_rec_id;
     info.nested_count += 1;
@@ -550,6 +581,8 @@ fn buildModuleTypes(self: *Self, reader: *FuzzReader, syms: *SymbolGen, module: 
     // and derived `is_eq`/`to_hash`/`encoder_for`/`parser_for` when eligible!
     const wrap_params: u8 = reader.intRangeAtMost(u8, 0, 2);
     const wrap_sym = syms.fresh(.type);
+    const wrap_opaque = reader.intRangeAtMost(u8, 0, 2) == 1;
+    const wrap_ctor: ?Symbol = if (wrap_opaque) ctor_syms.fresh(.function) else null;
     const wrap_tag_sym = syms.fresh(.tag);
     const wrap_p0 = if (wrap_params >= 1) try self.types.makeTypeVar(0) else self.pickNonEffectfulPoolType(module, reader);
     const wrap_p1 = if (wrap_params >= 2) try self.types.makeTypeVar(1) else self.pickNonEffectfulPoolType(module, reader);
@@ -565,6 +598,8 @@ fn buildModuleTypes(self: *Self, reader: *FuzzReader, syms: *SymbolGen, module: 
         .is_root = false,
         .type_param_count = wrap_params,
         .kind = .{ .tag_union = wrap_tags },
+        .is_opaque = wrap_opaque,
+        .ctor_method = wrap_ctor,
         .has_is_eq = wrap_can_eq,
         .has_to_hash = wrap_can_hash,
         .has_encoder = wrap_can_json,
@@ -579,6 +614,8 @@ fn buildModuleTypes(self: *Self, reader: *FuzzReader, syms: *SymbolGen, module: 
     // where variant 0 is always non-recursive so zero-fuel intro terminates!
     if (info.nested_count < max_nested_nominals and reader.intRangeAtMost(u8, 0, 2) != 0) {
         const rec_sym = syms.fresh(.type);
+        const rec_opaque = reader.intRangeAtMost(u8, 0, 2) == 1;
+        const rec_ctor: ?Symbol = if (rec_opaque) ctor_syms.fresh(.function) else null;
         const base_tag = syms.fresh(.tag);
         const rec_tag = syms.fresh(.tag);
         const use_box = reader.boolean();
@@ -592,6 +629,8 @@ fn buildModuleTypes(self: *Self, reader: *FuzzReader, syms: *SymbolGen, module: 
             .type_param_count = 0,
             .kind = .{ .tag_union = .{} },
             .is_recursive = true,
+            .is_opaque = rec_opaque,
+            .ctor_method = rec_ctor,
             .has_is_eq = !use_box,
             .has_to_hash = !use_box,
         });
@@ -618,6 +657,8 @@ fn buildModuleTypes(self: *Self, reader: *FuzzReader, syms: *SymbolGen, module: 
     if (reader.boolean() and info.nested_count < max_nested_nominals) {
         const extra_params: u8 = if (reader.boolean()) 1 else 0;
         const extra_sym = syms.fresh(.type);
+        const extra_opaque = reader.intRangeAtMost(u8, 0, 2) == 1;
+        const extra_ctor: ?Symbol = if (extra_opaque) ctor_syms.fresh(.function) else null;
         const t0 = syms.fresh(.tag);
         const t1 = syms.fresh(.tag);
         const p0 = if (extra_params == 1) try self.types.makeTypeVar(0) else self.pickNonEffectfulPoolType(module, reader);
@@ -636,6 +677,8 @@ fn buildModuleTypes(self: *Self, reader: *FuzzReader, syms: *SymbolGen, module: 
             .is_root = false,
             .type_param_count = extra_params,
             .kind = .{ .tag_union = extra_tags },
+            .is_opaque = extra_opaque,
+            .ctor_method = extra_ctor,
             .has_is_eq = can_eq,
             .has_to_hash = can_hash,
             .has_encoder = can_json,
@@ -918,7 +961,7 @@ fn writeRootTypeHeader(self: *Self, module: u8) std.mem.Allocator.Error!void {
     const info = &self.modules[module];
     const def = self.types.nominalDef(info.root_nominal);
     try self.writeSymbol(def.name);
-    try self.write(" := ");
+    try self.write(if (def.is_opaque) " :: " else " := ");
     try self.types.writeNominalBodyTo(self.currentOutput(), self.allocator, def);
     try self.write(".{\n");
     if (def.has_is_eq) {
@@ -961,7 +1004,7 @@ fn writeNestedNominals(self: *Self, module: u8) std.mem.Allocator.Error!void {
             }
             try self.write(")");
         }
-        try self.write(" := ");
+        try self.write(if (def.is_opaque) " :: " else " := ");
         try self.types.writeNominalBodyTo(self.currentOutput(), self.allocator, def);
         const has_derives = def.has_is_eq or def.has_to_hash or def.has_encoder or def.has_parser;
         if (has_derives) {
@@ -998,7 +1041,7 @@ fn generateTopLevelValue(self: *Self, reader: *FuzzReader, syms: *SymbolGen) std
     }
 
     const typ = self.pickNonEffectfulPoolType(self.current_module, reader);
-    if (!self.types.isDestructurable(typ) or reader.boolean()) {
+    if (!self.types.isDestructurable(typ, self.current_module) or reader.boolean()) {
         try self.writeAnnotatedTopLevelValue(typ, visible_methods, reader, syms);
         return;
     }
@@ -1031,8 +1074,8 @@ fn writeAnnotatedTopLevelValue(self: *Self, typ: TypeId, visible_methods: usize,
 }
 
 fn writeTopLevelPattern(self: *Self, typ: TypeId, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
-    if (self.types.isDestructurable(typ) and reader.boolean()) {
-        self.module_values = try Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, typ, self.module_values);
+    if (self.types.isDestructurable(typ, self.current_module) and reader.boolean()) {
+        self.module_values = try Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, typ, self.module_values, self.current_module);
         return;
     }
     const value = syms.fresh(.value);
@@ -1600,16 +1643,297 @@ fn writeOpenTagUnionMethodBody(
     try self.write("}");
 }
 
+fn writeOpaqueCtorCall(
+    self: *Self,
+    def: Types.NominalDef,
+    type_args: []const TypeId,
+    ctx: ExprContext,
+    fuel: u8,
+    visible_methods: usize,
+    reader: *FuzzReader,
+    syms: *SymbolGen,
+) std.mem.Allocator.Error!void {
+    const ctor = def.ctor_method.?;
+    try self.writeSymbol(def.owner_root);
+    try self.write(".");
+    try self.writeSymbol(ctor);
+    try self.write("(");
+    for (type_args, 0..) |arg, i| {
+        if (i > 0) try self.write(", ");
+        try self.genExpr(arg, ctx, fuel, visible_methods, reader, syms);
+    }
+    try self.write(")");
+}
+
+fn writeOpaqueCtorMethods(self: *Self, module: u8, module_base: u32) std.mem.Allocator.Error!void {
+    var syms = SymbolGen.initAt(module_base + ctor_id_offset + 100);
+    const info = &self.modules[module];
+    try self.writeOpaqueCtorMethod(info.root_nominal, &syms);
+    for (info.nested_nominals[0..info.nested_count]) |nom_id| {
+        try self.writeOpaqueCtorMethod(nom_id, &syms);
+    }
+}
+
+fn writeOpaqueCtorMethod(self: *Self, def_id: NominalId, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    const def = self.types.nominalDef(def_id);
+    const ctor = def.ctor_method orelse return;
+    var tv_args: [Types.max_type_vars]TypeId = undefined;
+    var param_syms: [Types.max_type_vars]Symbol = undefined;
+    var body_ctx = ExprContext.empty();
+
+    for (0..def.type_param_count) |pi| {
+        const tv = try self.types.makeTypeVar(@intCast(pi));
+        tv_args[pi] = tv;
+        const psym = syms.fresh(.value);
+        param_syms[pi] = psym;
+        body_ctx = body_ctx.extend(psym, tv);
+    }
+    const result_type = try self.types.makeNominal(def_id, tv_args[0..def.type_param_count]);
+
+    try self.writeIndent(1);
+    try self.writeSymbol(ctor);
+    try self.write(" : ");
+    if (def.type_param_count == 0) {
+        try self.write("()");
+    } else {
+        for (0..def.type_param_count) |pi| {
+            if (pi > 0) try self.write(", ");
+            try TypeTable.writeTypeVarTo(self.currentOutput(), self.allocator, @intCast(pi));
+        }
+    }
+    try self.write(" -> ");
+    try self.writeType(result_type);
+    try self.write("\n");
+
+    try self.writeIndent(1);
+    try self.writeSymbol(ctor);
+    try self.write(" = |");
+    for (0..def.type_param_count) |pi| {
+        if (pi > 0) try self.write(", ");
+        try self.writeSymbol(param_syms[pi]);
+    }
+    try self.write("| ");
+    try Literals.writeZeroFuel(&self.types, self.currentOutput(), self.allocator, syms, result_type, body_ctx, def.module);
+    try self.write("\n");
+}
+
+fn maybeEmitMutualMethodPair(self: *Self, module_base: u32) std.mem.Allocator.Error!void {
+    var sig_win = self.reader.subWindow(method_sig_window_bytes);
+    var body_win = self.reader.subWindow(method_body_window_bytes * 2);
+    if (self.method_count + 2 > self.methods.len) return;
+    // Non-zero exhaustion guard: exhausted FuzzReader reads 0 so skips.
+    if (sig_win.intRangeAtMost(u8, 0, 2) == 0) return;
+
+    var syms = SymbolGen.initAt(module_base + mutual_method_id_offset);
+    const sym_a = syms.fresh(.function);
+    const sym_b = syms.fresh(.function);
+
+    const res_a = self.pickNonEffectfulPoolType(self.current_module, &sig_win);
+    const res_b = self.pickNonEffectfulPoolType(self.current_module, &sig_win);
+    const has_payload = sig_win.boolean();
+    const arity: u8 = if (has_payload) 2 else 1;
+    const payload_t: TypeId = if (has_payload) blk: {
+        if (sig_win.boolean()) {
+            const fn_res = self.pickNonEffectfulPoolType(self.current_module, &sig_win);
+            break :blk try self.types.makeFunc(&.{self.types.u64_id}, fn_res, false);
+        }
+        break :blk self.pickNonEffectfulPoolType(self.current_module, &sig_win);
+    } else self.types.u64_id;
+
+    var params_a: [max_method_arity]TypeId = undefined;
+    params_a[0] = self.types.u64_id;
+    if (has_payload) params_a[1] = payload_t;
+
+    const m_a: Method = .{
+        .symbol = sym_a,
+        .module = self.current_module,
+        .effectful = false,
+        .generic_var_count = 0,
+        .where_kind = .none,
+        .is_recursive = true,
+        .has_open_row = false,
+        .param_types = params_a,
+        .arity = arity,
+        .result_type = res_a,
+    };
+    const m_b: Method = .{
+        .symbol = sym_b,
+        .module = self.current_module,
+        .effectful = false,
+        .generic_var_count = 0,
+        .where_kind = .none,
+        .is_recursive = true,
+        .has_open_row = false,
+        .param_types = params_a,
+        .arity = arity,
+        .result_type = res_b,
+    };
+
+    // Fix `visible_methods` before generating `m_a`'s body so `genExpr` in
+    // base cases never recursively calls `m_a` or `m_b` with fresh fuel.
+    const visible_methods = self.method_count;
+    self.methods[visible_methods] = m_a;
+    self.methods[visible_methods + 1] = m_b;
+    self.method_count = visible_methods + 2;
+
+    try self.emitOneMutualMethod(m_a, m_b, visible_methods, &body_win, &syms);
+    try self.emitOneMutualMethod(m_b, m_a, visible_methods, &body_win, &syms);
+}
+
+fn emitOneMutualMethod(
+    self: *Self,
+    me: Method,
+    peer: Method,
+    visible_methods: usize,
+    reader: *FuzzReader,
+    syms: *SymbolGen,
+) std.mem.Allocator.Error!void {
+    try self.writeIndent(1);
+    try self.writeMethodSymbol(me);
+    try self.write(" : ");
+    for (0..me.arity) |i| {
+        if (i > 0) try self.write(", ");
+        try self.types.writeTypeInner(self.currentOutput(), self.allocator, me.param_types[i], true);
+    }
+    try self.write(" -> ");
+    try self.types.writeTypeInner(self.currentOutput(), self.allocator, me.result_type, true);
+    try self.write("\n");
+
+    try self.writeIndent(1);
+    try self.writeMethodSymbol(me);
+    try self.write(" = |");
+    var ctx = self.module_values.pure();
+    var param_syms: [max_method_arity]Symbol = undefined;
+    for (0..me.arity) |i| {
+        if (i > 0) try self.write(", ");
+        const arg = syms.fresh(.value);
+        param_syms[i] = arg;
+        try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, arg, me.param_types[i]);
+        ctx = ctx.extend(arg, me.param_types[i]);
+    }
+    try self.write("| if ");
+    try self.writeSymbol(param_syms[0]);
+    try self.write(" == 0.U64 {\n");
+    try self.writeIndent(2);
+    try self.genExpr(me.result_type, ctx, 1, visible_methods, reader, syms);
+    try self.write("\n");
+    try self.writeIndent(1);
+    try self.write("} else {\n");
+    const next_fuel_sym = syms.fresh(.value);
+    try self.writeIndent(2);
+    try self.writeSymbol(next_fuel_sym);
+    try self.write(" = if U64.is_gt(");
+    try self.writeSymbol(param_syms[0]);
+    try self.write(", 3.U64) 2.U64 else U64.minus_wrap(");
+    try self.writeSymbol(param_syms[0]);
+    try self.write(", 1.U64)\n");
+    const rec_sym = syms.fresh(.value);
+    try self.writeIndent(2);
+    try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, rec_sym, peer.result_type);
+    try self.write(" = ");
+    try self.writeSymbol(self.modules[peer.module].root_symbol);
+    try self.write(".");
+    try self.writeMethodSymbol(peer);
+    try self.write("(");
+    try self.writeSymbol(next_fuel_sym);
+    if (me.arity >= 2) {
+        try self.write(", ");
+        if (reader.boolean()) {
+            try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, param_syms[1], me.param_types[1]);
+        } else {
+            try self.genExpr(me.param_types[1], ctx, 0, visible_methods, reader, syms);
+        }
+    }
+    try self.write(")\n");
+    try self.writeIndent(2);
+    const rec_ctx = ctx.extend(rec_sym, peer.result_type);
+    try self.genExpr(me.result_type, rec_ctx, 1, visible_methods, reader, syms);
+    try self.write("\n");
+    try self.writeIndent(1);
+    try self.write("}\n");
+}
+
+fn maybeEmitMutualTopLevelFuncs(self: *Self, module_base: u32, id_offset: u32) std.mem.Allocator.Error!void {
+    var win = self.reader.subWindow(top_value_window_bytes * 2);
+    if (self.errors.hasBudget()) return;
+    // Non-zero exhaustion guard: exhausted FuzzReader reads 0 so skips.
+    if (win.intRangeAtMost(u8, 0, 3) != 1) return;
+
+    var syms = SymbolGen.initAt(module_base + id_offset);
+    const f_a = syms.fresh(.function);
+    const f_b = syms.fresh(.function);
+    const res_a = self.pickNonEffectfulPoolType(self.current_module, &win);
+    const res_b = self.pickNonEffectfulPoolType(self.current_module, &win);
+    const fn_a_type = try self.types.makeFunc(&.{self.types.u64_id}, res_a, false);
+    const fn_b_type = try self.types.makeFunc(&.{self.types.u64_id}, res_b, false);
+    const visible_methods = self.method_count;
+    const base_ctx = self.module_values.pure();
+
+    try self.emitOneMutualTopLevelFunc(f_a, fn_a_type, res_a, f_b, res_b, base_ctx, visible_methods, &win, &syms);
+    try self.emitOneMutualTopLevelFunc(f_b, fn_b_type, res_b, f_a, res_a, base_ctx, visible_methods, &win, &syms);
+
+    self.module_values = self.module_values.extend(f_a, fn_a_type).extend(f_b, fn_b_type);
+}
+
+fn emitOneMutualTopLevelFunc(
+    self: *Self,
+    me_sym: Symbol,
+    me_type: TypeId,
+    me_res: TypeId,
+    peer_sym: Symbol,
+    peer_res: TypeId,
+    base_ctx: ExprContext,
+    visible_methods: usize,
+    reader: *FuzzReader,
+    syms: *SymbolGen,
+) std.mem.Allocator.Error!void {
+    const fuel_sym = syms.fresh(.value);
+    const next_fuel_sym = syms.fresh(.value);
+    const rec_sym = syms.fresh(.value);
+    const body_ctx = base_ctx.extend(fuel_sym, self.types.u64_id);
+
+    try self.writeSymbol(me_sym);
+    try self.write(" : ");
+    try self.writeType(me_type);
+    try self.write("\n");
+    try self.writeSymbol(me_sym);
+    try self.write(" = |");
+    try self.writeSymbol(fuel_sym);
+    try self.write("| if ");
+    try self.writeSymbol(fuel_sym);
+    try self.write(" == 0.U64 {\n");
+    try self.writeIndent(1);
+    try self.genExpr(me_res, body_ctx, 1, visible_methods, reader, syms);
+    try self.write("\n} else {\n");
+    try self.writeIndent(1);
+    try self.writeSymbol(next_fuel_sym);
+    try self.write(" = if U64.is_gt(");
+    try self.writeSymbol(fuel_sym);
+    try self.write(", 3.U64) 2.U64 else U64.minus_wrap(");
+    try self.writeSymbol(fuel_sym);
+    try self.write(", 1.U64)\n");
+    try self.writeIndent(1);
+    try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, rec_sym, peer_res);
+    try self.write(" = ");
+    try self.writeSymbol(peer_sym);
+    try self.write("(");
+    try self.writeSymbol(next_fuel_sym);
+    try self.write(")\n");
+    try self.writeIndent(1);
+    try self.genExpr(me_res, body_ctx.extend(rec_sym, peer_res), 1, visible_methods, reader, syms);
+    try self.write("\n}\n");
+}
+
 fn writeParamPattern(self: *Self, param_type: TypeId, ctx: ExprContext, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!ExprContext {
     if (!self.types.containsTypeVar(param_type) and self.errors.shouldInjectKind(.wrong_type, self.current_module, reader, 16)) {
         if (self.chooseOtherDestructurableType(param_type, reader)) |written| {
             self.recordTypeError(.{ .wrong_type = .{ .expected = param_type, .written = written } });
-            return Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, written, ctx);
+            return Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, written, ctx, self.current_module);
         }
     }
     // Avoid destructuring generic type_var params (they aren't destructurable)
     // and avoid destructuring if it would drop a needed type_var from scope.
-    if (self.types.isDestructurable(param_type) and !self.types.containsTypeVar(param_type) and reader.boolean()) {
+    if (self.types.isDestructurable(param_type, self.current_module) and !self.types.containsTypeVar(param_type) and reader.boolean()) {
         return self.writeDestructurePatternOrError(param_type, ctx, reader, syms);
     }
     const arg = syms.fresh(.value);
@@ -1636,7 +1960,7 @@ pub fn genExpr(self: *Self, expected: TypeId, ctx: ExprContext, fuel: u8, visibl
                 return;
             }
         }
-        try Literals.writeZeroFuel(&self.types, self.currentOutput(), self.allocator, syms, typ, ctx);
+        try Literals.writeZeroFuel(&self.types, self.currentOutput(), self.allocator, syms, typ, ctx, self.current_module);
         return;
     }
 
@@ -1904,6 +2228,10 @@ fn writeIntroForm(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_
         },
         .nominal => |n| {
             const def = self.types.nominalDef(n.def);
+            if (!self.types.canLiftNominal(n.def, self.current_module)) {
+                try self.writeOpaqueCtorCall(def, self.types.typesOf(n.type_args), ctx, fuel, visible_methods, reader, syms);
+                return;
+            }
             const subst = Substitution.fromArgs(self.types.typesOf(n.type_args));
             switch (def.kind) {
                 .record => |fr| {
@@ -2181,7 +2509,7 @@ fn matchAndInstantiateMethod(
     return inst;
 }
 
-fn instantiateForDirectCall(self: *Self, method: Method, reader: *FuzzReader) std.mem.Allocator.Error!InstantiatedMethod {
+pub fn instantiateForDirectCall(self: *Self, method: Method, reader: *FuzzReader) std.mem.Allocator.Error!InstantiatedMethod {
     var subst: Substitution = .{};
     for (0..method.generic_var_count) |v| {
         if (v == 0 and method.where_kind != .none) {
@@ -2230,7 +2558,7 @@ fn hasCallableMethod(self: *const Self, result_type: TypeId, allow_effectful: bo
     return false;
 }
 
-fn chooseEffectfulMethod(self: *const Self, visible_methods: usize, reader: *FuzzReader) ?Method {
+pub fn chooseEffectfulMethod(self: *const Self, visible_methods: usize, reader: *FuzzReader) ?Method {
     var indices: [max_methods]usize = undefined;
     var count: usize = 0;
     for (self.methods[0..visible_methods], 0..) |method, idx| {
@@ -2265,7 +2593,7 @@ fn writeAssociatedMethodCall(self: *Self, result_type: TypeId, ctx: ExprContext,
     return true;
 }
 
-fn writeAssociatedCallWithTypes(
+pub fn writeAssociatedCallWithTypes(
     self: *Self,
     method: Method,
     param_types: []const TypeId,
@@ -2545,6 +2873,7 @@ fn writeFieldAccessExpr(self: *Self, result_type: TypeId, ctx: ExprContext, fuel
                 }
             },
             .nominal => |n| {
+                if (!self.types.canLiftNominal(n.def, self.current_module)) continue;
                 const def = self.types.nominalDef(n.def);
                 if (def.kind != .record) continue;
                 const subst = Substitution.fromArgs(self.types.typesOf(n.type_args));
@@ -2722,8 +3051,9 @@ fn writeMatchElimExpr(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: 
     for (pool) |t| {
         if (self.types.containsEffectfulFunc(t)) continue;
         const ok = switch (self.types.get(t)) {
-            .nominal, .tag_union, .try_type, .list, .tuple, .u64, .u8, .i64, .str, .bool => true,
-            .record => self.types.isDestructurable(t),
+            .nominal => |n| self.types.canLiftNominal(n.def, self.current_module),
+            .tag_union, .try_type, .list, .tuple, .u64, .u8, .i64, .str, .bool => true,
+            .record => self.types.isDestructurable(t, self.current_module),
             .i8, .u16, .i16, .u32, .i32, .u128, .i128, .f32, .f64, .dec, .empty_record, .box_type, .dict, .set, .func, .type_var => false,
         };
         if (ok and count < scrutinees.len) {
@@ -2816,6 +3146,7 @@ fn writeMatchElimExpr(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: 
             return true;
         },
         .nominal => |n| {
+            std.debug.assert(self.types.canLiftNominal(n.def, self.current_module));
             const def = self.types.nominalDef(n.def);
             const subst = Substitution.fromArgs(self.types.typesOf(n.type_args));
             switch (def.kind) {
@@ -2954,7 +3285,7 @@ fn writeMatchElimExpr(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: 
             try self.writeIndent(2);
             try self.write("Ok(");
             const ok_ctx = if (Patterns.canNestPattern(&self.types, tr.ok) and reader.boolean())
-                try Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, tr.ok, ctx)
+                try Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, tr.ok, ctx, self.current_module)
             else blk: {
                 const ok_sym = syms.fresh(.value);
                 try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, ok_sym, tr.ok);
@@ -2966,7 +3297,7 @@ fn writeMatchElimExpr(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: 
             try self.writeIndent(2);
             try self.write("Err(");
             const err_ctx = if (Patterns.canNestPattern(&self.types, tr.err) and reader.boolean())
-                try Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, tr.err, ctx)
+                try Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, tr.err, ctx, self.current_module)
             else blk: {
                 const err_sym = syms.fresh(.value);
                 try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, err_sym, tr.err);
@@ -3024,7 +3355,7 @@ fn writeMatchElimExpr(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: 
             try self.writeIndent(2);
             try self.write("[");
             const head_ctx = if (Patterns.canNestPattern(&self.types, elem) and reader.boolean())
-                try Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, elem, ctx)
+                try Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, elem, ctx, self.current_module)
             else blk: {
                 const head_sym = syms.fresh(.value);
                 try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, head_sym, elem);
@@ -3073,7 +3404,7 @@ fn writeExternalExpr(
 ) std.mem.Allocator.Error!void {
     const empty_ctx = ExprContext.empty();
     if (fuel == 0) {
-        try Literals.writeZeroFuel(&self.types, output, allocator, syms, typ, empty_ctx);
+        try Literals.writeZeroFuel(&self.types, output, allocator, syms, typ, empty_ctx, null);
         return;
     }
 
@@ -3174,6 +3505,19 @@ fn writeExternalExpr(
         },
         .nominal => |n| {
             const def = self.types.nominalDef(n.def);
+            if (!self.types.canLiftNominal(n.def, null)) {
+                const ctor = def.ctor_method.?;
+                try writeSymbolTo(output, allocator, def.owner_root);
+                try output.appendSlice(allocator, ".");
+                try writeSymbolTo(output, allocator, ctor);
+                try output.appendSlice(allocator, "(");
+                for (self.types.typesOf(n.type_args), 0..) |arg, i| {
+                    if (i > 0) try output.appendSlice(allocator, ", ");
+                    try self.writeExternalExpr(output, allocator, reader, syms, arg, fuel - 1);
+                }
+                try output.appendSlice(allocator, ")");
+                return;
+            }
             const subst = Substitution.fromArgs(self.types.typesOf(n.type_args));
             switch (def.kind) {
                 .record => |fr| {
@@ -3287,7 +3631,7 @@ fn writeMutualTopLevelValues(self: *Self, reader: *FuzzReader, syms: *SymbolGen)
         try self.write(") (");
         try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, v_b, typ);
         try self.write(") else (");
-        try Literals.writeZeroFuel(&self.types, self.currentOutput(), self.allocator, syms, typ, self.module_values);
+        try Literals.writeZeroFuel(&self.types, self.currentOutput(), self.allocator, syms, typ, self.module_values, self.current_module);
         try self.write(")\n");
     } else {
         try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, v_b, typ);
@@ -3308,7 +3652,7 @@ fn writeMutualTopLevelValues(self: *Self, reader: *FuzzReader, syms: *SymbolGen)
         try self.write(") (");
         try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, v_a, typ);
         try self.write(") else (");
-        try Literals.writeZeroFuel(&self.types, self.currentOutput(), self.allocator, syms, typ, self.module_values);
+        try Literals.writeZeroFuel(&self.types, self.currentOutput(), self.allocator, syms, typ, self.module_values, self.current_module);
         try self.write(")\n");
     } else {
         try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, v_a, typ);
@@ -3463,6 +3807,7 @@ fn writeFieldAccessErrorExpr(
                 }
             },
             .nominal => |n| {
+                if (!self.types.canLiftNominal(n.def, self.current_module)) continue;
                 const def = self.types.nominalDef(n.def);
                 if (def.kind != .record) continue;
                 const subst = Substitution.fromArgs(self.types.typesOf(n.type_args));
@@ -3854,7 +4199,7 @@ fn writeDestructurePatternOrError(
             .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .empty_record, .list, .try_type, .box_type, .dict, .set, .tuple, .tag_union, .func, .type_var => {},
         }
     }
-    return Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, typ, ctx);
+    return Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, typ, ctx, self.current_module);
 }
 
 fn writeFaultyRecordPattern(
@@ -3977,7 +4322,7 @@ fn chooseOtherDestructurableType(self: *const Self, expected: TypeId, reader: *F
     var count: usize = 0;
     for (pool) |t| {
         if (t == expected) continue;
-        if (!self.types.isDestructurable(t)) continue;
+        if (!self.types.isDestructurable(t, self.current_module)) continue;
         others[count] = t;
         count += 1;
     }

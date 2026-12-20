@@ -154,9 +154,16 @@ pub fn generateModule(self: *Self) std.mem.Allocator.Error!void {
     self.scope_depth = 0;
 
     try self.writeHeader();
+    if (self.choose(16) == 1) {
+        try self.write(if (self.reader.boolean()) "# " else "## ");
+        try self.writeStringChars();
+        try self.write("\n");
+    }
     const statement_count = self.reader.intRangeAtMost(u8, 1, 6);
     for (0..statement_count) |_| {
         try self.writeTopLevelStatement(self.chooseDepth());
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
         try self.write("\n");
     }
     try self.writeUndefined();
@@ -191,6 +198,8 @@ fn writeUndefinedRound(self: *Self) std.mem.Allocator.Error!void {
         try self.types.append(self.allocator, name);
         try self.writeSymbol(name);
         try self.writeTypeDeclBody(name, self.chooseDepth());
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
         try self.write("\n");
     }
     for (values.items) |binding| {
@@ -199,6 +208,8 @@ fn writeUndefinedRound(self: *Self) std.mem.Allocator.Error!void {
         try self.values.append(self.allocator, binding);
         try self.writeBinding(binding);
         try self.writeDeclBody(bound_start, self.chooseDepth());
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
         try self.write("\n");
     }
 }
@@ -211,6 +222,24 @@ fn choose(self: *Self, count: u8) u8 {
     return self.reader.intRangeLessThan(u8, 0, count);
 }
 
+/// Emit an optional inline comment (` # ...` or ` ## ...`) immediately before
+/// a mandatory newline (`\n` or `writeNewline()`). Triggered only on a
+/// non-zero choice so exhausted `FuzzReader` input does not spam comments.
+fn maybeCommentSuffix(self: *Self) std.mem.Allocator.Error!void {
+    if (self.choose(16) != 1) return;
+    try self.write(if (self.reader.boolean()) " # " else " ## ");
+    try self.writeStringChars();
+}
+
+/// Emit an optional standalone comment line (`\n<indent># ...` or `## ...`)
+/// immediately before a mandatory newline (`\n` or `writeNewline()`).
+fn maybeCommentLine(self: *Self) std.mem.Allocator.Error!void {
+    if (self.choose(16) != 1) return;
+    try self.writeNewline();
+    try self.write(if (self.reader.boolean()) "# " else "## ");
+    try self.writeStringChars();
+}
+
 // Headers
 
 fn writeHeader(self: *Self) std.mem.Allocator.Error!void {
@@ -219,31 +248,65 @@ fn writeHeader(self: *Self) std.mem.Allocator.Error!void {
         1 => {
             try self.write("module ");
             try self.writeExposedList();
+            try self.maybeCommentSuffix();
+            try self.maybeCommentLine();
             try self.write("\n\n");
         },
         2 => {
             try self.write("app ");
             try self.writeExposedList();
-            try self.write(" { ");
+            const multiline = self.choose(6) == 1;
+            if (multiline) {
+                try self.write(" {");
+                self.indent += 1;
+                try self.maybeCommentSuffix();
+                try self.maybeCommentLine();
+                try self.writeNewline();
+            } else {
+                try self.write(" { ");
+            }
             try self.writeSymbol(self.fresh(.package));
             try self.write(": platform ");
             try self.writePlainString();
             if (self.reader.boolean()) {
-                try self.write(", ");
+                try self.write(",");
+                if (multiline) {
+                    try self.maybeCommentSuffix();
+                    try self.maybeCommentLine();
+                    try self.writeNewline();
+                } else {
+                    try self.write(" ");
+                }
                 try self.writePackageEntry();
             }
-            try self.write(" }\n\n");
+            if (multiline) {
+                try self.maybeCommentSuffix();
+                try self.maybeCommentLine();
+                self.indent -= 1;
+                try self.writeNewline();
+                try self.write("}");
+            } else {
+                try self.write(" }");
+            }
+            try self.maybeCommentSuffix();
+            try self.maybeCommentLine();
+            try self.write("\n\n");
         },
         3 => {
             try self.write("package ");
             try self.writeExposedList();
             try self.write(" {");
             try self.writePackageEntries();
-            try self.write("}\n\n");
+            try self.write("}");
+            try self.maybeCommentSuffix();
+            try self.maybeCommentLine();
+            try self.write("\n\n");
         },
         4 => {
             try self.write("hosted ");
             try self.writeExposedList();
+            try self.maybeCommentSuffix();
+            try self.maybeCommentLine();
             try self.write("\n\n");
         },
         5 => try self.writePlatformHeader(),
@@ -254,8 +317,20 @@ fn writeHeader(self: *Self) std.mem.Allocator.Error!void {
 fn writeExposedList(self: *Self) std.mem.Allocator.Error!void {
     try self.write("[");
     const count = self.choose(4);
+    const multiline = self.choose(6) == 1;
+    if (multiline) {
+        self.indent += 1;
+        try self.maybeCommentSuffix();
+    }
     for (0..count) |index| {
-        if (index != 0) try self.write(", ");
+        if (index != 0) try self.write(",");
+        if (multiline) {
+            if (index != 0) try self.maybeCommentSuffix();
+            try self.maybeCommentLine();
+            try self.writeNewline();
+        } else if (index != 0) {
+            try self.write(" ");
+        }
         switch (self.choose(5)) {
             0 => try self.writeBinding(try self.expose(.value, .plain)),
             1 => try self.writeBinding(try self.expose(.function, .effectful)),
@@ -273,17 +348,42 @@ fn writeExposedList(self: *Self) std.mem.Allocator.Error!void {
         }
     }
     try self.writeTrailingComma(count);
+    if (multiline) {
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
+        self.indent -= 1;
+        try self.writeNewline();
+    }
     try self.write("]");
 }
 
 fn writePackageEntries(self: *Self) std.mem.Allocator.Error!void {
     const count = self.choose(3);
+    const multiline = self.choose(6) == 1;
+    if (multiline) {
+        self.indent += 1;
+        try self.maybeCommentSuffix();
+    }
     for (0..count) |index| {
-        try self.write(if (index == 0) " " else ", ");
+        if (index != 0) try self.write(",");
+        if (multiline) {
+            if (index != 0) try self.maybeCommentSuffix();
+            try self.maybeCommentLine();
+            try self.writeNewline();
+        } else {
+            try self.write(" ");
+        }
         try self.writePackageEntry();
     }
     try self.writeTrailingComma(count);
-    if (count != 0) try self.write(" ");
+    if (multiline) {
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
+        self.indent -= 1;
+        try self.writeNewline();
+    } else if (count != 0) {
+        try self.write(" ");
+    }
 }
 
 fn writePackageEntry(self: *Self) std.mem.Allocator.Error!void {
@@ -300,12 +400,24 @@ fn writePackageEntry(self: *Self) std.mem.Allocator.Error!void {
 fn writePlatformHeader(self: *Self) std.mem.Allocator.Error!void {
     try self.write("platform ");
     try self.writePlainString();
+    try self.maybeCommentSuffix();
+    try self.maybeCommentLine();
     try self.write("\n    requires {");
+    const multiline_requires = self.choose(6) == 1;
+    if (multiline_requires) {
+        self.indent += 2;
+        try self.maybeCommentSuffix();
+    }
     // A requires entry's function type can take comma-separated arguments,
     // so a second entry would parse as another argument.
     const requires_count = self.choose(2);
     for (0..requires_count) |_| {
-        try self.write(" ");
+        if (multiline_requires) {
+            try self.maybeCommentLine();
+            try self.writeNewline();
+        } else {
+            try self.write(" ");
+        }
         if (self.reader.boolean()) {
             try self.write("[");
             const rigid_count = self.reader.intRangeAtMost(u8, 1, 2);
@@ -321,36 +433,100 @@ fn writePlatformHeader(self: *Self) std.mem.Allocator.Error!void {
         try self.write(" : ");
         try self.writeTypeAnno(2, .top);
     }
-    if (requires_count != 0) try self.write(" ");
-    try self.write("}\n    exposes ");
+    if (multiline_requires) {
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
+        self.indent -= 1;
+        try self.writeNewline();
+        self.indent -= 1;
+    } else if (requires_count != 0) {
+        try self.write(" ");
+    }
+    try self.write("}");
+    try self.maybeCommentSuffix();
+    try self.maybeCommentLine();
+    try self.write("\n    exposes ");
+    self.indent += 1;
     try self.writeExposedList();
+    self.indent -= 1;
+    try self.maybeCommentSuffix();
+    try self.maybeCommentLine();
     try self.write("\n    packages {");
+    self.indent += 1;
     try self.writePackageEntries();
-    try self.write("}\n    provides ");
+    self.indent -= 1;
+    try self.write("}");
+    try self.maybeCommentSuffix();
+    try self.maybeCommentLine();
+    try self.write("\n    provides ");
+    self.indent += 1;
     try self.writeSymbolMap();
+    self.indent -= 1;
     if (self.reader.boolean()) {
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
         try self.write("\n    hosted ");
+        self.indent += 1;
         try self.writeSymbolMap();
+        self.indent -= 1;
     }
     if (self.reader.boolean()) {
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
         try self.write("\n    targets: {");
+        const multiline_targets = self.choose(6) == 1;
+        self.indent += 1;
+        if (multiline_targets) {
+            self.indent += 1;
+            try self.maybeCommentSuffix();
+        }
         const target_count = self.choose(3);
         for (0..target_count) |index| {
-            try self.write(if (index == 0) " " else ", ");
+            if (index != 0) try self.write(",");
+            if (multiline_targets) {
+                if (index != 0) try self.maybeCommentSuffix();
+                try self.maybeCommentLine();
+                try self.writeNewline();
+            } else {
+                try self.write(" ");
+            }
             try self.writeTargetEntry(index);
         }
         try self.writeTrailingComma(target_count);
-        if (target_count != 0) try self.write(" ");
+        if (multiline_targets) {
+            try self.maybeCommentSuffix();
+            try self.maybeCommentLine();
+            self.indent -= 1;
+            try self.writeNewline();
+            self.indent -= 1;
+        } else {
+            self.indent -= 1;
+            if (target_count != 0) try self.write(" ");
+        }
         try self.write("}");
     }
+    try self.maybeCommentSuffix();
+    try self.maybeCommentLine();
     try self.write("\n\n");
 }
 
 fn writeSymbolMap(self: *Self) std.mem.Allocator.Error!void {
     try self.write("{");
     const count = self.choose(3);
+    const multiline = self.choose(6) == 1;
+    if (multiline) {
+        self.indent += 1;
+        try self.maybeCommentSuffix();
+    }
     for (0..count) |index| {
-        try self.write(if (index == 0) " " else ", ");
+        if (index != 0) try self.write(",");
+        if (multiline) {
+            if (index != 0) try self.maybeCommentSuffix();
+            try self.maybeCommentLine();
+            try self.writeNewline();
+        } else {
+            try self.write(" ");
+        }
         try self.writePlainString();
         try self.write(": ");
         if (self.reader.boolean()) {
@@ -360,7 +536,14 @@ fn writeSymbolMap(self: *Self) std.mem.Allocator.Error!void {
         try self.writeBinding(try self.expectValue(.value, .plain));
     }
     try self.writeTrailingComma(count);
-    if (count != 0) try self.write(" ");
+    if (multiline) {
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
+        self.indent -= 1;
+        try self.writeNewline();
+    } else if (count != 0) {
+        try self.write(" ");
+    }
     try self.write("}");
 }
 
@@ -374,18 +557,48 @@ fn writeTargetEntry(self: *Self, index: usize) std.mem.Allocator.Error!void {
     try self.write(target_names[self.choose(target_names.len)]);
     try self.write(": {");
     const entry_count = self.choose(3);
+    const multiline = self.choose(6) == 1;
+    if (multiline) {
+        self.indent += 1;
+        try self.maybeCommentSuffix();
+    }
     for (0..entry_count) |entry_index| {
-        try self.write(if (entry_index == 0) " " else ", ");
+        if (entry_index != 0) try self.write(",");
+        if (multiline) {
+            if (entry_index != 0) try self.maybeCommentSuffix();
+            try self.maybeCommentLine();
+            try self.writeNewline();
+        } else {
+            try self.write(" ");
+        }
         if (entry_index == 0) {
             try self.write("inputs: [");
             const input_count = self.choose(3);
+            const multiline_inputs = self.choose(6) == 1;
+            if (multiline_inputs) {
+                self.indent += 1;
+                try self.maybeCommentSuffix();
+            }
             for (0..input_count) |input_index| {
-                if (input_index != 0) try self.write(", ");
+                if (input_index != 0) try self.write(",");
+                if (multiline_inputs) {
+                    if (input_index != 0) try self.maybeCommentSuffix();
+                    try self.maybeCommentLine();
+                    try self.writeNewline();
+                } else if (input_index != 0) {
+                    try self.write(" ");
+                }
                 if (self.reader.boolean()) {
                     try self.writePlainString();
                 } else {
                     try self.write("app");
                 }
+            }
+            if (multiline_inputs) {
+                try self.maybeCommentSuffix();
+                try self.maybeCommentLine();
+                self.indent -= 1;
+                try self.writeNewline();
             }
             try self.write("]");
         } else {
@@ -395,7 +608,14 @@ fn writeTargetEntry(self: *Self, index: usize) std.mem.Allocator.Error!void {
         }
     }
     try self.writeTrailingComma(entry_count);
-    if (entry_count != 0) try self.write(" ");
+    if (multiline) {
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
+        self.indent -= 1;
+        try self.writeNewline();
+    } else if (entry_count != 0) {
+        try self.write(" ");
+    }
     try self.write("}");
 }
 
@@ -408,9 +628,27 @@ fn writeTargetConfigValue(self: *Self, depth: u8) std.mem.Allocator.Error!void {
         4 => {
             try self.write("[");
             const count = self.choose(3);
+            const multiline = self.choose(6) == 1;
+            if (multiline) {
+                self.indent += 1;
+                try self.maybeCommentSuffix();
+            }
             for (0..count) |index| {
-                if (index != 0) try self.write(", ");
+                if (index != 0) try self.write(",");
+                if (multiline) {
+                    if (index != 0) try self.maybeCommentSuffix();
+                    try self.maybeCommentLine();
+                    try self.writeNewline();
+                } else if (index != 0) {
+                    try self.write(" ");
+                }
                 try self.writeTargetConfigValue(depth - 1);
+            }
+            if (multiline) {
+                try self.maybeCommentSuffix();
+                try self.maybeCommentLine();
+                self.indent -= 1;
+                try self.writeNewline();
             }
             try self.write("]");
         },
@@ -427,7 +665,7 @@ fn writeTopLevelStatement(self: *Self, depth: u8) std.mem.Allocator.Error!void {
         2 => try self.writeWhereAlias(depth),
         3 => try self.writeTypeAnnoStatement(depth),
         4 => {
-            try self.write("expect ");
+            try self.write(if (self.reader.boolean()) "expect! " else "expect ");
             try self.writeExpr(depth);
         },
         else => try self.writeDecl(depth),
@@ -464,8 +702,20 @@ fn writeImport(self: *Self) std.mem.Allocator.Error!void {
     if (self.reader.boolean()) {
         try self.write(" exposing [");
         const count = self.reader.intRangeAtMost(u8, 1, 3);
+        const multiline = self.choose(6) == 1;
+        if (multiline) {
+            self.indent += 1;
+            try self.maybeCommentSuffix();
+        }
         for (0..count) |index| {
-            if (index != 0) try self.write(", ");
+            if (index != 0) try self.write(",");
+            if (multiline) {
+                if (index != 0) try self.maybeCommentSuffix();
+                try self.maybeCommentLine();
+                try self.writeNewline();
+            } else if (index != 0) {
+                try self.write(" ");
+            }
             switch (self.choose(3)) {
                 0 => try self.writeBinding(try self.bind(.value, .plain)),
                 1 => try self.writeSymbol(try self.declareType()),
@@ -478,6 +728,12 @@ fn writeImport(self: *Self) std.mem.Allocator.Error!void {
             }
         }
         try self.writeTrailingComma(count);
+        if (multiline) {
+            try self.maybeCommentSuffix();
+            try self.maybeCommentLine();
+            self.indent -= 1;
+            try self.writeNewline();
+        }
         try self.write("]");
     }
 }
@@ -554,8 +810,20 @@ fn writeWhereAlias(self: *Self, depth: u8) std.mem.Allocator.Error!void {
 fn writeWhereClause(self: *Self, receiver: Symbol, depth: u8) std.mem.Allocator.Error!void {
     try self.write("where [");
     const count = self.reader.intRangeAtMost(u8, 1, 3);
+    const multiline = self.choose(6) == 1;
+    if (multiline) {
+        self.indent += 1;
+        try self.maybeCommentSuffix();
+    }
     for (0..count) |index| {
-        if (index != 0) try self.write(", ");
+        if (index != 0) try self.write(",");
+        if (multiline) {
+            if (index != 0) try self.maybeCommentSuffix();
+            try self.maybeCommentLine();
+            try self.writeNewline();
+        } else if (index != 0) {
+            try self.write(" ");
+        }
         try self.writeSymbol(receiver);
         try self.write(".");
         try self.writeSymbol(self.fresh(.function));
@@ -563,6 +831,12 @@ fn writeWhereClause(self: *Self, receiver: Symbol, depth: u8) std.mem.Allocator.
         try self.writeTypeAnno(depth -| 1, .top);
     }
     try self.writeTrailingComma(count);
+    if (multiline) {
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
+        self.indent -= 1;
+        try self.writeNewline();
+    }
     try self.write("]");
 }
 
@@ -618,6 +892,8 @@ fn writeBlockStatements(self: *Self, depth: u8, kind: BlockKind) std.mem.Allocat
     const outer = self.openScope();
     defer self.closeScope(outer);
     self.indent += 1;
+    try self.maybeCommentSuffix();
+    try self.maybeCommentLine();
     const count: u8 = switch (kind) {
         .associated => self.choose(3),
         .body, .loop_body => self.choose(3),
@@ -632,12 +908,16 @@ fn writeBlockStatements(self: *Self, depth: u8, kind: BlockKind) std.mem.Allocat
             },
             .body, .loop_body => try self.writeBodyStatement(depth -| 1, kind, index == 0),
         }
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
     }
     if (kind != .associated and count == 0) {
         // `{ v }` and `{ v.f() }` start a record, so a block that is only an
         // expression must not begin with a lowercase name.
         try self.writeNewline();
         try self.writeDecl(depth -| 1);
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
     }
     if (kind == .associated) {
         if (self.owner) |owner| {
@@ -652,6 +932,8 @@ fn writeBlockStatements(self: *Self, depth: u8, kind: BlockKind) std.mem.Allocat
         } else {
             try self.writeExpr(depth -| 1);
         }
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
     }
     self.indent -= 1;
     try self.writeNewline();
@@ -680,7 +962,7 @@ fn writeBodyStatement(self: *Self, depth: u8, kind: BlockKind, first: bool) std.
             try self.writeExpr(depth);
         },
         3 => {
-            try self.write("expect ");
+            try self.write(if (self.choose(12) == 1) "expect! " else "expect ");
             try self.writeExpr(depth);
         },
         4 => {
@@ -745,11 +1027,29 @@ fn writeTypeAnno(self: *Self, depth: u8, position: AnnoPosition) std.mem.Allocat
             try self.writeTypeName();
             try self.write("(");
             const count = self.reader.intRangeAtMost(u8, 1, 3);
+            const multiline = self.choose(6) == 1;
+            if (multiline) {
+                self.indent += 1;
+                try self.maybeCommentSuffix();
+            }
             for (0..count) |index| {
-                if (index != 0) try self.write(", ");
+                if (index != 0) try self.write(",");
+                if (multiline) {
+                    if (index != 0) try self.maybeCommentSuffix();
+                    try self.maybeCommentLine();
+                    try self.writeNewline();
+                } else if (index != 0) {
+                    try self.write(" ");
+                }
                 try self.writeTypeAnno(depth - 1, .nested);
             }
             try self.writeTrailingComma(count);
+            if (multiline) {
+                try self.maybeCommentSuffix();
+                try self.maybeCommentLine();
+                self.indent -= 1;
+                try self.writeNewline();
+            }
             try self.write(")");
         },
         2 => try self.writeTagUnionAnno(depth),
@@ -757,11 +1057,29 @@ fn writeTypeAnno(self: *Self, depth: u8, position: AnnoPosition) std.mem.Allocat
         4 => {
             try self.write("(");
             const count = self.reader.intRangeAtMost(u8, 1, 3);
+            const multiline = self.choose(6) == 1;
+            if (multiline) {
+                self.indent += 1;
+                try self.maybeCommentSuffix();
+            }
             for (0..count) |index| {
-                if (index != 0) try self.write(", ");
+                if (index != 0) try self.write(",");
+                if (multiline) {
+                    if (index != 0) try self.maybeCommentSuffix();
+                    try self.maybeCommentLine();
+                    try self.writeNewline();
+                } else if (index != 0) {
+                    try self.write(" ");
+                }
                 try self.writeTypeAnno(depth - 1, .nested);
             }
             if (count == 1) try self.write(",") else try self.writeTrailingComma(count);
+            if (multiline) {
+                try self.maybeCommentSuffix();
+                try self.maybeCommentLine();
+                self.indent -= 1;
+                try self.writeNewline();
+            }
             try self.write(")");
         },
         5 => {
@@ -811,8 +1129,20 @@ fn writeTypeName(self: *Self) std.mem.Allocator.Error!void {
 fn writeTagUnionAnno(self: *Self, depth: u8) std.mem.Allocator.Error!void {
     try self.write("[");
     const count = self.choose(4);
+    const multiline = self.choose(6) == 1;
+    if (multiline) {
+        self.indent += 1;
+        try self.maybeCommentSuffix();
+    }
     for (0..count) |index| {
-        if (index != 0) try self.write(", ");
+        if (index != 0) try self.write(",");
+        if (multiline) {
+            if (index != 0) try self.maybeCommentSuffix();
+            try self.maybeCommentLine();
+            try self.writeNewline();
+        } else if (index != 0) {
+            try self.write(" ");
+        }
         const tag = self.fresh(.tag);
         try self.tags.append(self.allocator, tag);
         try self.writeSymbol(tag);
@@ -826,33 +1156,74 @@ fn writeTagUnionAnno(self: *Self, depth: u8) std.mem.Allocator.Error!void {
             try self.write(")");
         }
     }
-    try self.writeAnnoExtension(count);
+    try self.writeAnnoExtension(count, multiline);
+    if (multiline) {
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
+        self.indent -= 1;
+        try self.writeNewline();
+    }
     try self.write("]");
 }
 
 fn writeRecordAnno(self: *Self, depth: u8) std.mem.Allocator.Error!void {
     try self.write("{");
     const count = self.choose(4);
+    const multiline = self.choose(6) == 1;
+    if (multiline) {
+        self.indent += 1;
+        try self.maybeCommentSuffix();
+    }
     for (0..count) |index| {
-        try self.write(if (index == 0) " " else ", ");
+        if (index != 0) try self.write(",");
+        if (multiline) {
+            if (index != 0) try self.maybeCommentSuffix();
+            try self.maybeCommentLine();
+            try self.writeNewline();
+        } else {
+            try self.write(" ");
+        }
         const field = self.fresh(.field);
         try self.fields.append(self.allocator, field);
         try self.writeSymbol(field);
         try self.write(" : ");
         try self.writeTypeAnno(depth -| 1, .top);
     }
-    try self.writeAnnoExtension(count);
-    if (count != 0) try self.write(" ");
+    try self.writeAnnoExtension(count, multiline);
+    if (multiline) {
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
+        self.indent -= 1;
+        try self.writeNewline();
+    } else if (count != 0) {
+        try self.write(" ");
+    }
     try self.write("}");
 }
 
-fn writeAnnoExtension(self: *Self, count: usize) std.mem.Allocator.Error!void {
+fn writeAnnoExtension(self: *Self, count: usize, multiline: bool) std.mem.Allocator.Error!void {
     switch (self.choose(4)) {
         0 => {
-            try self.write(if (count == 0) ".." else ", ..");
+            if (count != 0) try self.write(",");
+            if (multiline) {
+                if (count != 0) try self.maybeCommentSuffix();
+                try self.maybeCommentLine();
+                try self.writeNewline();
+            } else if (count != 0) {
+                try self.write(" ");
+            }
+            try self.write("..");
         },
         1 => {
-            try self.write(if (count == 0) ".." else ", ..");
+            if (count != 0) try self.write(",");
+            if (multiline) {
+                if (count != 0) try self.maybeCommentSuffix();
+                try self.maybeCommentLine();
+                try self.writeNewline();
+            } else if (count != 0) {
+                try self.write(" ");
+            }
+            try self.write("..");
             try self.writeSymbol(try self.typeVar());
         },
         else => try self.writeTrailingComma(count),
@@ -887,8 +1258,22 @@ const PatternPosition = enum {
 fn writePattern(self: *Self, depth: u8, position: PatternPosition) std.mem.Allocator.Error!void {
     if (position == .branch and depth > 0 and self.choose(4) == 0) {
         const count = self.reader.intRangeAtMost(u8, 2, 3);
+        const multiline = self.choose(6) == 1;
+        if (multiline) self.indent += 1;
+        defer if (multiline) {
+            self.indent -= 1;
+        };
         for (0..count) |index| {
-            if (index != 0) try self.write(" | ");
+            if (index != 0) {
+                if (multiline) {
+                    try self.maybeCommentSuffix();
+                    try self.maybeCommentLine();
+                    try self.writeNewline();
+                    try self.write("| ");
+                } else {
+                    try self.write(" | ");
+                }
+            }
             try self.writePatternNoAlternatives(depth - 1);
         }
         return;
@@ -911,20 +1296,50 @@ fn writePatternNoAlternatives(self: *Self, depth: u8) std.mem.Allocator.Error!vo
             try self.writeTagName();
             try self.write("(");
             const count = self.reader.intRangeAtMost(u8, 1, 3);
+            const multiline = self.choose(6) == 1;
+            if (multiline) {
+                self.indent += 1;
+                try self.maybeCommentSuffix();
+            }
             for (0..count) |index| {
-                if (index != 0) try self.write(", ");
+                if (index != 0) try self.write(",");
+                if (multiline) {
+                    if (index != 0) try self.maybeCommentSuffix();
+                    try self.maybeCommentLine();
+                    try self.writeNewline();
+                } else if (index != 0) {
+                    try self.write(" ");
+                }
                 try self.writePattern(depth - 1, .arg);
             }
             try self.writeTrailingComma(count);
+            if (multiline) {
+                try self.maybeCommentSuffix();
+                try self.maybeCommentLine();
+                self.indent -= 1;
+                try self.writeNewline();
+            }
             try self.write(")");
         },
         2 => try self.writeRecordPattern(depth),
         3 => {
             try self.write("[");
             const count = self.choose(4);
+            const multiline = self.choose(6) == 1;
+            if (multiline) {
+                self.indent += 1;
+                try self.maybeCommentSuffix();
+            }
             const rest_index = if (count != 0 and self.reader.boolean()) self.choose(@intCast(count)) else count;
             for (0..count) |index| {
-                if (index != 0) try self.write(", ");
+                if (index != 0) try self.write(",");
+                if (multiline) {
+                    if (index != 0) try self.maybeCommentSuffix();
+                    try self.maybeCommentLine();
+                    try self.writeNewline();
+                } else if (index != 0) {
+                    try self.write(" ");
+                }
                 if (index == rest_index) {
                     try self.write("..");
                     if (self.reader.boolean()) {
@@ -936,6 +1351,12 @@ fn writePatternNoAlternatives(self: *Self, depth: u8) std.mem.Allocator.Error!vo
                 }
             }
             try self.writeTrailingComma(count);
+            if (multiline) {
+                try self.maybeCommentSuffix();
+                try self.maybeCommentLine();
+                self.indent -= 1;
+                try self.writeNewline();
+            }
             try self.write("]");
         },
         4 => try self.writeTuplePattern(depth),
@@ -950,8 +1371,20 @@ fn writePatternNoAlternatives(self: *Self, depth: u8) std.mem.Allocator.Error!vo
 fn writeRecordPattern(self: *Self, depth: u8) std.mem.Allocator.Error!void {
     try self.write("{");
     const count = self.choose(4);
+    const multiline = self.choose(6) == 1;
+    if (multiline) {
+        self.indent += 1;
+        try self.maybeCommentSuffix();
+    }
     for (0..count) |index| {
-        try self.write(if (index == 0) " " else ", ");
+        if (index != 0) try self.write(",");
+        if (multiline) {
+            if (index != 0) try self.maybeCommentSuffix();
+            try self.maybeCommentLine();
+            try self.writeNewline();
+        } else {
+            try self.write(" ");
+        }
         if (index + 1 == count and self.choose(3) == 0) {
             try self.write("..");
             if (self.reader.boolean()) try self.writeBinding(try self.bind(.value, .plain));
@@ -967,18 +1400,43 @@ fn writeRecordPattern(self: *Self, depth: u8) std.mem.Allocator.Error!void {
             try self.values.append(self.allocator, .{ .symbol = field, .style = .plain });
         }
     }
-    if (count != 0) try self.write(" ");
+    if (multiline) {
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
+        self.indent -= 1;
+        try self.writeNewline();
+    } else if (count != 0) {
+        try self.write(" ");
+    }
     try self.write("}");
 }
 
 fn writeTuplePattern(self: *Self, depth: u8) std.mem.Allocator.Error!void {
     try self.write("(");
     const count = self.reader.intRangeAtMost(u8, 1, 3);
+    const multiline = self.choose(6) == 1;
+    if (multiline) {
+        self.indent += 1;
+        try self.maybeCommentSuffix();
+    }
     for (0..count) |index| {
-        if (index != 0) try self.write(", ");
+        if (index != 0) try self.write(",");
+        if (multiline) {
+            if (index != 0) try self.maybeCommentSuffix();
+            try self.maybeCommentLine();
+            try self.writeNewline();
+        } else if (index != 0) {
+            try self.write(" ");
+        }
         try self.writePattern(depth -| 1, .arg);
     }
     if (count == 1) try self.write(",") else try self.writeTrailingComma(count);
+    if (multiline) {
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
+        self.indent -= 1;
+        try self.writeNewline();
+    }
     try self.write(")");
 }
 
@@ -1104,6 +1562,8 @@ fn writeMatch(self: *Self, depth: u8) std.mem.Allocator.Error!void {
     try self.writeReceiver(depth - 1);
     try self.write(" {");
     self.indent += 1;
+    try self.maybeCommentSuffix();
+    try self.maybeCommentLine();
     const count = self.reader.intRangeAtMost(u8, 1, 3);
     for (0..count) |_| {
         const outer = self.openScope();
@@ -1117,6 +1577,8 @@ fn writeMatch(self: *Self, depth: u8) std.mem.Allocator.Error!void {
         try self.write(" => ");
         try self.writeExpr(depth - 1);
         if (self.reader.boolean()) try self.write(",");
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
     }
     self.indent -= 1;
     try self.writeNewline();
@@ -1156,8 +1618,20 @@ fn writePostfixExpr(self: *Self, depth: u8) std.mem.Allocator.Error!void {
         3 => {
             try self.write("(");
             const count = self.reader.intRangeAtMost(u8, 1, 3);
+            const multiline = self.choose(6) == 1;
+            if (multiline) {
+                self.indent += 1;
+                try self.maybeCommentSuffix();
+            }
             for (0..count) |index| {
-                if (index != 0) try self.write(", ");
+                if (index != 0) try self.write(",");
+                if (multiline) {
+                    if (index != 0) try self.maybeCommentSuffix();
+                    try self.maybeCommentLine();
+                    try self.writeNewline();
+                } else if (index != 0) {
+                    try self.write(" ");
+                }
                 if (count == 1 and self.choose(3) == 0) {
                     try self.writeMultilineString();
                 } else {
@@ -1165,6 +1639,12 @@ fn writePostfixExpr(self: *Self, depth: u8) std.mem.Allocator.Error!void {
                 }
             }
             if (count == 1) try self.write(",") else try self.writeTrailingComma(count);
+            if (multiline) {
+                try self.maybeCommentSuffix();
+                try self.maybeCommentLine();
+                self.indent -= 1;
+                try self.writeNewline();
+            }
             try self.write(")");
         },
         4 => try self.writeRecordExpr(depth, false),
@@ -1174,14 +1654,33 @@ fn writePostfixExpr(self: *Self, depth: u8) std.mem.Allocator.Error!void {
         6 => {
             try self.write("{");
             const count = self.choose(3);
+            const multiline = self.choose(6) == 1;
+            if (multiline) {
+                self.indent += 1;
+                try self.maybeCommentSuffix();
+            }
             for (0..count) |index| {
-                try self.write(if (index == 0) " " else ", ");
+                if (index != 0) try self.write(",");
+                if (multiline) {
+                    if (index != 0) try self.maybeCommentSuffix();
+                    try self.maybeCommentLine();
+                    try self.writeNewline();
+                } else {
+                    try self.write(" ");
+                }
                 try self.writeSymbol(try self.recordField());
                 try self.write(": ");
                 try self.writeExpr(depth - 1);
             }
             try self.writeTrailingComma(count);
-            if (count != 0) try self.write(" ");
+            if (multiline) {
+                try self.maybeCommentSuffix();
+                try self.maybeCommentLine();
+                self.indent -= 1;
+                try self.writeNewline();
+            } else if (count != 0) {
+                try self.write(" ");
+            }
             try self.write("}.");
             try self.writeSymbol(try self.typeRef());
         },
@@ -1223,6 +1722,8 @@ fn writePostfixExpr(self: *Self, depth: u8) std.mem.Allocator.Error!void {
             };
             for (0..step_count) |_| {
                 if (multiline) {
+                    try self.maybeCommentSuffix();
+                    try self.maybeCommentLine();
                     try self.writeNewline();
                     try self.write("|> ");
                 } else {
@@ -1265,6 +1766,8 @@ fn writePipeTarget(self: *Self, depth: u8) std.mem.Allocator.Error!void {
                         try self.write(" |> ");
                     } else {
                         self.indent += 1;
+                        try self.maybeCommentSuffix();
+                        try self.maybeCommentLine();
                         try self.writeNewline();
                         try self.write("|> ");
                         self.indent -= 1;
@@ -1329,36 +1832,90 @@ fn writeReceiver(self: *Self, depth: u8) std.mem.Allocator.Error!void {
 fn writeCallArgs(self: *Self, depth: u8) std.mem.Allocator.Error!void {
     try self.write("(");
     const count = self.choose(4);
+    const multiline = self.choose(6) == 1;
+    if (multiline) {
+        self.indent += 1;
+        try self.maybeCommentSuffix();
+    }
     for (0..count) |index| {
-        if (index != 0) try self.write(", ");
+        if (index != 0) try self.write(",");
+        if (multiline) {
+            if (index != 0) try self.maybeCommentSuffix();
+            try self.maybeCommentLine();
+            try self.writeNewline();
+        } else if (index != 0) {
+            try self.write(" ");
+        }
         try self.writeExpr(depth - 1);
     }
     try self.writeTrailingComma(count);
+    if (multiline) {
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
+        self.indent -= 1;
+        try self.writeNewline();
+    }
     try self.write(")");
 }
 
 fn writeListExpr(self: *Self, depth: u8) std.mem.Allocator.Error!void {
     try self.write("[");
     const count = self.choose(4);
+    const multiline = self.choose(6) == 1;
+    if (multiline) {
+        self.indent += 1;
+        try self.maybeCommentSuffix();
+    }
     for (0..count) |index| {
-        if (index != 0) try self.write(", ");
+        if (index != 0) try self.write(",");
+        if (multiline) {
+            if (index != 0) try self.maybeCommentSuffix();
+            try self.maybeCommentLine();
+            try self.writeNewline();
+        } else if (index != 0) {
+            try self.write(" ");
+        }
         try self.writeExpr(depth - 1);
     }
     try self.writeTrailingComma(count);
+    if (multiline) {
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
+        self.indent -= 1;
+        try self.writeNewline();
+    }
     try self.write("]");
 }
 
 fn writeRecordExpr(self: *Self, depth: u8, update: bool) std.mem.Allocator.Error!void {
     try self.write("{");
+    const multiline = self.choose(6) == 1;
+    if (multiline) {
+        self.indent += 1;
+        try self.maybeCommentSuffix();
+    }
     var count: usize = 0;
     if (update) {
-        try self.write(" ..");
+        if (multiline) {
+            try self.maybeCommentLine();
+            try self.writeNewline();
+            try self.write("..");
+        } else {
+            try self.write(" ..");
+        }
         try self.writePostfixExpr(depth - 1);
         count += 1;
     }
     const field_count = if (update) self.reader.intRangeAtMost(u8, 1, 3) else self.choose(4);
     for (0..field_count) |_| {
-        try self.write(if (count == 0) " " else ", ");
+        if (count != 0) try self.write(",");
+        if (multiline) {
+            if (count != 0) try self.maybeCommentSuffix();
+            try self.maybeCommentLine();
+            try self.writeNewline();
+        } else {
+            try self.write(" ");
+        }
         if (self.choose(3) != 0) {
             try self.writeSymbol(try self.recordField());
             try self.write(": ");
@@ -1370,7 +1927,14 @@ fn writeRecordExpr(self: *Self, depth: u8, update: bool) std.mem.Allocator.Error
         count += 1;
     }
     try self.writeTrailingComma(count);
-    if (count != 0) try self.write(" ");
+    if (multiline) {
+        try self.maybeCommentSuffix();
+        try self.maybeCommentLine();
+        self.indent -= 1;
+        try self.writeNewline();
+    } else if (count != 0) {
+        try self.write(" ");
+    }
     try self.write("}");
 }
 
@@ -1455,8 +2019,8 @@ fn writePlainString(self: *Self) std.mem.Allocator.Error!void {
     try self.write("\"");
 }
 
-/// String contents never contain `#`, so every comment in a generated module
-/// is one the fuzzer inserted.
+/// String and comment contents never contain `#` or `\r`, so string literals
+/// never confuse `fuzz-format`'s `collectComments` or `insertComments`.
 fn writeStringChars(self: *Self) std.mem.Allocator.Error!void {
     const chars = "abcxyz ";
     const len = self.choose(5);

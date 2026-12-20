@@ -64,6 +64,8 @@ pub const NominalDef = struct {
     type_param_count: u8,
     kind: NominalKind,
     is_recursive: bool = false,
+    is_opaque: bool = false,
+    ctor_method: ?Symbol = null,
     has_is_eq: bool = false,
     has_to_hash: bool = false,
     has_encoder: bool = false,
@@ -552,9 +554,55 @@ pub const TypeTable = struct {
         };
     }
 
+    /// Whether `caller_module` may construct, destructure, field-access, or
+    /// pattern-match `def_id` (always true for `:=`, or inside `def.module`
+    /// for `::`).
+    pub fn canLiftNominal(self: *const TypeTable, def_id: NominalId, caller_module: ?u8) bool {
+        const def = self.nominalDef(def_id);
+        return !def.is_opaque or (caller_module != null and caller_module.? == def.module);
+    }
+
+    /// Whether `id` contains an opaque `::` nominal whose defining module
+    /// differs from `caller_module`.
+    pub fn containsOpaqueNominalOutside(self: *const TypeTable, id: TypeId, caller_module: ?u8) bool {
+        return switch (self.get(id)) {
+            .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .empty_record, .type_var => false,
+            .list => |t| self.containsOpaqueNominalOutside(t, caller_module),
+            .box_type => |t| self.containsOpaqueNominalOutside(t, caller_module),
+            .set => |t| self.containsOpaqueNominalOutside(t, caller_module),
+            .try_type => |tr| self.containsOpaqueNominalOutside(tr.ok, caller_module) or
+                self.containsOpaqueNominalOutside(tr.err, caller_module),
+            .dict => |d| self.containsOpaqueNominalOutside(d.key, caller_module) or
+                self.containsOpaqueNominalOutside(d.value, caller_module),
+            .tuple => |r| {
+                for (self.typesOf(r)) |t| if (self.containsOpaqueNominalOutside(t, caller_module)) return true;
+                return false;
+            },
+            .record => |rec| {
+                for (self.fieldsOf(rec.fields)) |f| if (self.containsOpaqueNominalOutside(f.typ, caller_module)) return true;
+                return false;
+            },
+            .tag_union => |tu| {
+                for (self.tagsOf(tu.tags)) |tag| {
+                    for (self.typesOf(tag.payloads)) |p| if (self.containsOpaqueNominalOutside(p, caller_module)) return true;
+                }
+                return false;
+            },
+            .nominal => |n| {
+                if (!self.canLiftNominal(n.def, caller_module)) return true;
+                for (self.typesOf(n.type_args)) |a| if (self.containsOpaqueNominalOutside(a, caller_module)) return true;
+                return false;
+            },
+            .func => |f| {
+                for (self.typesOf(f.params)) |p| if (self.containsOpaqueNominalOutside(p, caller_module)) return true;
+                return self.containsOpaqueNominalOutside(f.result, caller_module);
+            },
+        };
+    }
+
     /// Whether a value of `id` can be destructured unconditionally in a pattern
-    /// (parameter pattern, let destructure, single-arm match).
-    pub fn isDestructurable(self: *const TypeTable, id: TypeId) bool {
+    /// (parameter pattern, let destructure, single-arm match) from `caller_module`.
+    pub fn isDestructurable(self: *const TypeTable, id: TypeId, caller_module: ?u8) bool {
         return switch (self.get(id)) {
             .empty_record => true,
             .tuple => true,
@@ -567,9 +615,12 @@ pub const TypeTable = struct {
                 }
                 break :blk true;
             },
-            .nominal => |n| switch (self.nominalDef(n.def).kind) {
-                .record => true,
-                .tag_union => |tr| tr.len == 1,
+            .nominal => |n| blk: {
+                if (!self.canLiftNominal(n.def, caller_module)) break :blk false;
+                break :blk switch (self.nominalDef(n.def).kind) {
+                    .record => true,
+                    .tag_union => |tr| tr.len == 1,
+                };
             },
             .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .list, .try_type, .box_type, .dict, .set, .tag_union, .func, .type_var => false,
         };

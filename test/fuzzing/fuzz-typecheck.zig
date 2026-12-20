@@ -51,6 +51,7 @@ pub fn zig_fuzz_test_inner(buf: [*]u8, len: isize, debug: bool) void {
 
     var generator = TypedCodeGenerator.init(gpa, &reader);
     defer generator.deinit();
+    generator.setAllowEffectfulExpects(true);
     generator.generateModules() catch |err| switch (err) {
         error.OutOfMemory => @panic("OOM during typecheck fuzz source generation"),
     };
