@@ -18113,7 +18113,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     // cannot run them is reported before anything runs.
     const collected_isolated_roots: []const CliIsolatedTestRoot = test_plan.isolated_roots;
     const isolated_link: ?IsolatedTestLink = if (collected_isolated_roots.len != 0)
-        requireIsolatedTestLink(ctx, &build_env) catch |err| {
+        requireIsolatedTestLink(ctx, &build_env, args.repl != null) catch |err| {
             reporter.fail();
             return err;
         }
@@ -18215,6 +18215,17 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         // The REPL shows an input's warnings no more than it shows a pure
         // input's.
         if (args.repl != null and !report.severity.isError()) continue;
+        if (args.repl != null) {
+            // The session wrote the `expect!` this report shows; the user
+            // wrote only the input inside it.
+            if (report.lacks_isolated_effects_host) |platform_path| {
+                try ctx.addProblem(.{ .repl_effects_unsupported = .{
+                    .platform_path = try ctx.arena.dupe(u8, platform_path),
+                    .target = null,
+                } });
+                continue;
+            }
+        }
         reporting.renderReportToTerminal(report, stderr, reporting.ColorUtils.getPaletteForConfig(ctx.reportConfig(.stderr)), ctx.reportConfig(.stderr)) catch {};
     };
     reporter.recordCounters("Test outcome admission", &.{
@@ -18532,15 +18543,17 @@ const IsolatedTestLink = union(enum) {
 /// The isolated-effects link `roc test` runs this machine's `expect!`s
 /// with. Null when the platform declares none for any target, which checking
 /// reports at each `expect!`. Otherwise a missing link is reported here.
-fn requireIsolatedTestLink(ctx: *CliCtx, build_env: *BuildEnv) CliMainError!?IsolatedTestLink {
+fn requireIsolatedTestLink(ctx: *CliCtx, build_env: *BuildEnv, repl: bool) CliMainError!?IsolatedTestLink {
     const root_file = build_env.getPlatformRootFile() orelse return .default_platform;
     const config = build_env.getPlatformTargetsConfig() orelse return null;
     if (!config.supportsIsolatedEffects()) return null;
-    const spec = target_selection.selectIsolatedTarget(config, roc_target.host_cpu.level()) orelse
-        return ctx.fail(.{ .isolated_effects_unsupported = .{
-            .platform_path = root_file,
-            .target = @tagName(roc_target.host_cpu.nativeTarget()),
-        } });
+    const spec = target_selection.selectIsolatedTarget(config, roc_target.host_cpu.level()) orelse {
+        const target = @tagName(roc_target.host_cpu.nativeTarget());
+        return ctx.fail(if (repl)
+            .{ .repl_effects_unsupported = .{ .platform_path = root_file, .target = target } }
+        else
+            .{ .isolated_effects_unsupported = .{ .platform_path = root_file, .target = target } });
+    };
     build_env.validateIsolatedTargetFiles(spec) catch |err| {
         _ = try build_env.renderDiagnostics(ctx.io.stderr(), ctx.reportConfig(.stderr));
         return err;

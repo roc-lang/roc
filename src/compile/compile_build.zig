@@ -3247,6 +3247,7 @@ pub const BuildEnv = struct {
                     try report.document.addText("Platform: ");
                     const owned_platform = try report.addOwnedString(platform.root_file);
                     try report.document.addAnnotated(owned_platform, .path);
+                    report.lacks_isolated_effects_host = owned_platform;
                     try report.document.addLineBreaks(2);
                     try report.document.addReflowingText("Use a plain expect for anything that performs no effects, or use a platform that supports isolated effects.");
                     try mod.reports.append(self.gpa, report);

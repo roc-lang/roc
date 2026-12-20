@@ -264,6 +264,11 @@ pub const Report = struct {
     /// `expect` and runs the input in an `expect!` instead when this is all
     /// that checking found wrong with it.
     expect_performs_effects: bool = false,
+    /// The root file of the platform when the report says that an `expect!`
+    /// cannot run because that platform has no isolated-effects host. Set
+    /// where the report is created; `roc repl` says the same of the input it
+    /// held in that `expect!`. Owned by `owned_strings`.
+    lacks_isolated_effects_host: ?[]const u8 = null,
     allocator: Allocator,
 
     pub const FilePosition = struct { line: u32, column: u32 };
