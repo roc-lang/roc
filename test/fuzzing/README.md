@@ -100,6 +100,13 @@ It lives beside the tokenizer so `src/parse/test/fuzz_dict_test.zig` can embed
 it; `zig build run-test-zig-module-parse` fails when a keyword or fixed-spelling
 token in `src/parse/tokenize.zig` has no entry.
 
+For generator-backed syntax/checking targets (`fuzz-format`, `fuzz-check-syntax`,
+`fuzz-typecheck`), do **not** rely on raw Roc token text from `-x src/parse/roc.dict`
+to mutate generator decision bytes—those targets interpret input bytes as
+`FuzzReader` entropy rather than Roc source text (passing `-x src/parse/roc.dict`
+is harmlessly ignored as random byte sequences, whereas raw-byte targets
+`tokenize`, `parse`, and `canonicalize` benefit directly from it).
+
 ## Campaign seeding tips
 
 - **Cross-stage corpus seeding**: Harvesting minimized non-crashing queue
@@ -112,6 +119,11 @@ token in `src/parse/tokenize.zig` has no entry.
   targets (`fuzz-eval-debug`, `fuzz-build-incremental-debug`) compact (around
   10–15 high-diversity inputs) so dry-run calibration does not consume the
   fuzzing window.
+- **Spacious AFL++ output directory**: Extended fuzzing campaigns and
+  `ASAN`/`Debug` queues/crashes can exhaust small tmpfs mounts (`/tmp`). Point
+  `-o` at a spacious disk directory (for example,
+  `/home/lbw/Documents/Github/.roc-fuzz-work/<target>-out`) and monitor RSS /
+  disk space across concurrent instances.
 
 ## Compiler configuration
 

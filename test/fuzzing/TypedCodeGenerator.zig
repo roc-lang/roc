@@ -2475,7 +2475,32 @@ fn writeTypedDictOrSet(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, vis
             }
             return true;
         },
-        else => return false,
+        .bool,
+        .str,
+        .u8,
+        .i8,
+        .u16,
+        .i16,
+        .u32,
+        .i32,
+        .u64,
+        .i64,
+        .u128,
+        .i128,
+        .f32,
+        .f64,
+        .dec,
+        .empty_record,
+        .list,
+        .try_type,
+        .box_type,
+        .record,
+        .tuple,
+        .tag_union,
+        .nominal,
+        .func,
+        .type_var,
+        => return false,
     }
 }
 

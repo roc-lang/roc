@@ -500,13 +500,14 @@ fn writeTypeDeclBody(self: *Self, name: Symbol, depth: u8) std.mem.Allocator.Err
     defer self.type_vars.shrinkRetainingCapacity(type_vars_start);
     if (self.choose(4) != 3) {
         try self.write("(");
-        const count = self.reader.intRangeAtMost(u8, 1, 2);
+        const count = self.choose(3);
         for (0..count) |index| {
             if (index != 0) try self.write(", ");
             const param = self.fresh(.value);
             try self.type_vars.append(self.allocator, param);
             try self.writeSymbol(param);
         }
+        try self.writeTrailingComma(count);
         try self.write(")");
     }
     const kind = self.choose(3);
@@ -518,6 +519,10 @@ fn writeTypeDeclBody(self: *Self, name: Symbol, depth: u8) std.mem.Allocator.Err
     });
     if (kind != 0 and self.reader.boolean()) {
         if (self.reader.boolean()) try self.writeTagUnionAnno(depth) else try self.writeRecordAnno(depth);
+        if (self.choose(4) == 0) {
+            try self.write(" ");
+            try self.writeWhereClause(try self.typeVar(), depth);
+        }
         try self.write(".{");
         const outer_owner = self.owner;
         self.owner = name;
@@ -529,6 +534,10 @@ fn writeTypeDeclBody(self: *Self, name: Symbol, depth: u8) std.mem.Allocator.Err
         return;
     }
     try self.writeTypeAnno(depth, .top);
+    if (self.choose(4) == 0) {
+        try self.write(" ");
+        try self.writeWhereClause(try self.typeVar(), depth);
+    }
 }
 
 fn writeWhereAlias(self: *Self, depth: u8) std.mem.Allocator.Error!void {
@@ -747,12 +756,12 @@ fn writeTypeAnno(self: *Self, depth: u8, position: AnnoPosition) std.mem.Allocat
         3 => try self.writeRecordAnno(depth),
         4 => {
             try self.write("(");
-            const count = self.reader.intRangeAtMost(u8, 2, 3);
+            const count = self.reader.intRangeAtMost(u8, 1, 3);
             for (0..count) |index| {
                 if (index != 0) try self.write(", ");
                 try self.writeTypeAnno(depth - 1, .nested);
             }
-            try self.writeTrailingComma(count);
+            if (count == 1) try self.write(",") else try self.writeTrailingComma(count);
             try self.write(")");
         },
         5 => {
@@ -896,7 +905,7 @@ fn writePatternNoAlternatives(self: *Self, depth: u8) std.mem.Allocator.Error!vo
         try self.writeLeafPattern();
         return;
     }
-    switch (self.choose(7)) {
+    switch (self.choose(8)) {
         0 => try self.writeLeafPattern(),
         1 => {
             try self.writeTagName();
@@ -930,6 +939,10 @@ fn writePatternNoAlternatives(self: *Self, depth: u8) std.mem.Allocator.Error!vo
             try self.write("]");
         },
         4 => try self.writeTuplePattern(depth),
+        5 => {
+            try self.write("var ");
+            try self.writeBinding(try self.bind(.value, .plain));
+        },
         else => try self.writeBinding(try self.bind(.value, .plain)),
     }
 }
@@ -960,12 +973,12 @@ fn writeRecordPattern(self: *Self, depth: u8) std.mem.Allocator.Error!void {
 
 fn writeTuplePattern(self: *Self, depth: u8) std.mem.Allocator.Error!void {
     try self.write("(");
-    const count = self.reader.intRangeAtMost(u8, 2, 3);
+    const count = self.reader.intRangeAtMost(u8, 1, 3);
     for (0..count) |index| {
         if (index != 0) try self.write(", ");
         try self.writePattern(depth -| 1, .arg);
     }
-    try self.writeTrailingComma(count);
+    if (count == 1) try self.write(",") else try self.writeTrailingComma(count);
     try self.write(")");
 }
 
@@ -1142,12 +1155,16 @@ fn writePostfixExpr(self: *Self, depth: u8) std.mem.Allocator.Error!void {
         },
         3 => {
             try self.write("(");
-            const count = self.reader.intRangeAtMost(u8, 2, 3);
+            const count = self.reader.intRangeAtMost(u8, 1, 3);
             for (0..count) |index| {
                 if (index != 0) try self.write(", ");
-                try self.writeExpr(depth - 1);
+                if (count == 1 and self.choose(3) == 0) {
+                    try self.writeMultilineString();
+                } else {
+                    try self.writeExpr(depth - 1);
+                }
             }
-            try self.writeTrailingComma(count);
+            if (count == 1) try self.write(",") else try self.writeTrailingComma(count);
             try self.write(")");
         },
         4 => try self.writeRecordExpr(depth, false),
@@ -1198,9 +1215,21 @@ fn writePostfixExpr(self: *Self, depth: u8) std.mem.Allocator.Error!void {
         },
         12 => {
             try self.writeReceiver(depth - 1);
-            try self.write(" |> ");
-            try self.writeFunctionName();
-            try self.writeCallArgs(depth);
+            const step_count = self.reader.intRangeAtMost(u8, 1, 3);
+            const multiline = step_count > 1 and self.reader.boolean();
+            if (multiline) self.indent += 1;
+            defer if (multiline) {
+                self.indent -= 1;
+            };
+            for (0..step_count) |_| {
+                if (multiline) {
+                    try self.writeNewline();
+                    try self.write("|> ");
+                } else {
+                    try self.write(" |> ");
+                }
+                try self.writePipeTarget(depth);
+            }
         },
         13 => {
             try self.writeReceiver(depth - 1);
@@ -1208,6 +1237,70 @@ fn writePostfixExpr(self: *Self, depth: u8) std.mem.Allocator.Error!void {
         },
         14 => try self.writeInterpolatedString(depth),
         15 => try self.writeQualifiedRef(StyleSet.initOne(.plain), .value),
+        else => unreachable,
+    }
+}
+
+fn writePipeTarget(self: *Self, depth: u8) std.mem.Allocator.Error!void {
+    switch (self.choose(5)) {
+        0, 1 => {
+            try self.writeFunctionName();
+            try self.writeCallArgs(depth);
+        },
+        2 => {
+            const suffix = self.choose(6);
+            try self.write("(");
+            // Calling `.?field` directly as `(r.?f)()` is a parse error
+            // (`optional_field_access_cannot_be_called_directly`), so omit the
+            // arbitrary-expr arm when a direct call suffix follows.
+            const inner = self.choose(if (suffix == 4) 5 else 6);
+            switch (inner) {
+                0 => try self.write("break"),
+                1 => try self.write("..."),
+                2 => try self.writeMultilineString(),
+                3 => if (suffix == 4) try self.writeFunctionName() else try self.writeTagName(),
+                4 => {
+                    try self.writeReceiver(depth - 1);
+                    if (self.reader.boolean()) {
+                        try self.write(" |> ");
+                    } else {
+                        self.indent += 1;
+                        try self.writeNewline();
+                        try self.write("|> ");
+                        self.indent -= 1;
+                    }
+                    try self.writeFunctionName();
+                    try self.writeCallArgs(depth);
+                },
+                5 => try self.writeExpr(depth - 1),
+                else => unreachable,
+            }
+            try self.write(")");
+            switch (suffix) {
+                0 => {},
+                1 => {
+                    try self.write(".");
+                    try self.writeFunctionName();
+                    try self.writeCallArgs(depth);
+                },
+                2 => {
+                    try self.write(".");
+                    try self.writeSymbol(self.fieldRef());
+                },
+                3 => {
+                    try self.write(".");
+                    try self.writeTupleIndex();
+                },
+                4 => try self.writeCallArgs(depth),
+                5 => try self.write("?"),
+                else => unreachable,
+            }
+        },
+        3 => {
+            try self.writeQualifiedRef(callable, .function);
+            try self.writeCallArgs(depth);
+        },
+        4 => try self.writeTagName(),
         else => unreachable,
     }
 }
