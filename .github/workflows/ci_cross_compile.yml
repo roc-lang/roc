@@ -182,6 +182,18 @@ jobs:
           ./zig-out/bin/roc build --opt=dev --target=arm32musl --output=greeting-arm32 test/fx/hosted_effect_opaque_with_data.roc
           qemu-arm-static -cpu cortex-a9 ./greeting-arm32 | grep -Fx "Hello, World!"
 
+      # Files without a platform header, built against the default platform
+      # and run under qemu on the CPU floor: its startup code passes the
+      # arguments, and its compiler-rt carrier links the float routines.
+      - name: Run default platform apps on arm32
+        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          ./zig-out/bin/roc build --opt=dev --target=arm32musl --output=default-args-arm32 test/echo/issue_10492_build_args.roc
+          qemu-arm-static -cpu cortex-a9 ./default-args-arm32 aaa bbb ccc | grep -Fx "[aaa][bbb][ccc]"
+          ./zig-out/bin/roc build --opt=dev --target=arm32musl --output=default-float-arm32 test/echo/runtime_float_libcalls.roc
+          qemu-arm-static -cpu cortex-a9 ./default-float-arm32 | grep -Fx "rem: 1.5 1.5 -1.5, div_trunc: 3 3, floor: Ok(7) Ok(7), ceiling: Ok(8) Ok(8)"
+
   # The eval corpus on a 32-bit host: the eval test runner built for
   # arm32musl and run under qemu on the arm32 CPU floor. A compiler on a
   # 32-bit host runs its compile-time code at its own pointer width, which no

@@ -783,6 +783,8 @@ const CustomCase = enum {
     default_platform_build_arm64glibc,
     default_platform_build_x64freebsd,
     default_platform_build_x64netbsd,
+    default_platform_build_arm32musl,
+    default_platform_build_arm32linux,
     default_platform_float_libcalls_x64musl,
     default_platform_float_libcalls_arm64musl,
     default_platform_float_libcalls_x64glibc,
@@ -790,6 +792,8 @@ const CustomCase = enum {
     default_platform_float_libcalls_x64v1musl,
     default_platform_float_libcalls_x64freebsd,
     default_platform_float_libcalls_x64netbsd,
+    default_platform_float_libcalls_arm32musl,
+    default_platform_float_libcalls_arm32linux,
     default_platform_build_x64openbsd,
     default_platform_float_libcalls_x64openbsd,
     default_platform_large_copy,
@@ -1088,6 +1092,12 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .default_platform_build_x64netbsd,
         .default_platform_float_libcalls_x64netbsd,
         => .{ .target = .x64netbsd },
+        .default_platform_build_arm32musl,
+        .default_platform_float_libcalls_arm32musl,
+        => .{ .target = .arm32musl },
+        .default_platform_build_arm32linux,
+        .default_platform_float_libcalls_arm32linux,
+        => .{ .target = .arm32linux },
         .default_platform_build_x64openbsd,
         .default_platform_float_libcalls_x64openbsd,
         => .{ .target = .x64openbsd },
@@ -5575,6 +5585,8 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform arm64glibc succeeds", .body = .{ .custom = .default_platform_build_arm64glibc } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 10598: roc build default platform x64freebsd succeeds", .body = .{ .custom = .default_platform_build_x64freebsd } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 10598: roc build default platform x64netbsd succeeds", .body = .{ .custom = .default_platform_build_x64netbsd } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc build default platform arm32musl succeeds", .body = .{ .custom = .default_platform_build_arm32musl } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc build default platform arm32linux succeeds", .body = .{ .custom = .default_platform_build_arm32linux } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64musl links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64musl } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform arm64musl links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_arm64musl } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64glibc links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64glibc } },
@@ -5582,6 +5594,8 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64v1musl links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64v1musl } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64freebsd links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64freebsd } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64netbsd links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64netbsd } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc build default platform arm32musl links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_arm32musl } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc build default platform arm32linux links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_arm32linux } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64openbsd succeeds", .body = .{ .custom = .default_platform_build_x64openbsd } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64openbsd links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64openbsd } },
     .{ .id = 0, .suite = .subcommands, .name = "a built default platform program moves a list larger than the stack", .body = .{ .custom = .default_platform_large_copy } },
@@ -9126,6 +9140,8 @@ fn runCustomCase(
         .default_platform_build_arm64glibc => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .arm64glibc),
         .default_platform_build_x64freebsd => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .x64freebsd),
         .default_platform_build_x64netbsd => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .x64netbsd),
+        .default_platform_build_arm32musl => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .arm32musl),
+        .default_platform_build_arm32linux => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .arm32linux),
         .default_platform_float_libcalls_x64musl => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .x64musl),
         .default_platform_float_libcalls_arm64musl => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .arm64musl),
         .default_platform_float_libcalls_x64glibc => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .x64glibc),
@@ -9133,6 +9149,8 @@ fn runCustomCase(
         .default_platform_float_libcalls_x64v1musl => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .x64v1musl),
         .default_platform_float_libcalls_x64freebsd => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .x64freebsd),
         .default_platform_float_libcalls_x64netbsd => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .x64netbsd),
+        .default_platform_float_libcalls_arm32musl => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .arm32musl),
+        .default_platform_float_libcalls_arm32linux => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .arm32linux),
         .default_platform_build_x64openbsd => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .x64openbsd),
         .default_platform_float_libcalls_x64openbsd => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .x64openbsd),
         .default_platform_large_copy => customDefaultPlatformLargeCopy(io, allocator, &env, &timer, timeout_ms),
@@ -13981,6 +13999,8 @@ const DefaultPlatformTarget = enum {
     x64freebsd,
     x64netbsd,
     x64openbsd,
+    arm32musl,
+    arm32linux,
     wasm32,
 
     fn cliName(self: DefaultPlatformTarget) []const u8 {
@@ -13988,7 +14008,13 @@ const DefaultPlatformTarget = enum {
     }
 
     fn canBuildOnHost(self: DefaultPlatformTarget) bool {
-        return (self != .x64glibc and self != .arm64glibc) or builtin.os.tag == .linux;
+        return (self != .x64glibc and self != .arm64glibc and self != .arm32linux) or builtin.os.tag == .linux;
+    }
+
+    /// The LLVM backend refuses 32-bit targets, so arm32 builds with the dev
+    /// backend alone.
+    fn llvmBuilds(self: DefaultPlatformTarget) bool {
+        return self != .arm32musl and self != .arm32linux;
     }
 
     fn canRunOnHost(self: DefaultPlatformTarget) bool {
@@ -13997,6 +14023,8 @@ const DefaultPlatformTarget = enum {
                 self == .x64musl or self == .x64v1musl or self == .x64glibc
             else if (builtin.cpu.arch == .aarch64)
                 self == .arm64musl or self == .arm64glibc
+            else if (builtin.cpu.arch == .arm)
+                self == .arm32musl or self == .arm32linux
             else
                 false,
             .macos => if (builtin.cpu.arch == .x86_64)
@@ -14146,11 +14174,13 @@ fn customDefaultPlatformBuild(
     const out_arg = outputArg(allocator, output_path) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
 
+    const opt_arg = if (target.llvmBuilds()) "--opt=speed" else "--opt=dev";
+
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = default_platform_echo_app }) catch |err|
         return customInfraFailure(allocator, timer, "failed to write default platform app: {}", .{err});
 
     if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
-        .args = &.{ "build", "--opt=speed", "--no-cache", target_arg, out_arg },
+        .args = &.{ "build", opt_arg, "--no-cache", target_arg, out_arg },
         .roc_file = app_path,
         .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
     })) |failure| return failure;
@@ -14422,7 +14452,8 @@ fn customDefaultPlatformFloatLibcallsBuild(
     const target_arg = std.fmt.allocPrint(allocator, "--target={s}", .{target.cliName()}) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate target arg: {}", .{err});
 
-    for ([_][]const u8{ "dev", "size", "speed" }) |opt| {
+    const opts: []const []const u8 = if (target.llvmBuilds()) &.{ "dev", "size", "speed" } else &.{"dev"};
+    for (opts) |opt| {
         const output_name = std.fmt.allocPrint(allocator, "default_platform_float_libcalls_{s}", .{opt}) catch |err|
             return customInfraFailure(allocator, timer, "failed to allocate default platform output name: {}", .{err});
         const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, output_name }) catch |err|
@@ -21253,6 +21284,8 @@ fn customBuildDefaultAppGlibcDev(
         "x64glibc"
     else if (builtin.cpu.arch == .aarch64)
         "arm64glibc"
+    else if (builtin.cpu.arch == .arm)
+        "arm32linux"
     else
         return null;
     return customBuildDefaultAppArgs(io, allocator, env, timer, timeout_ms, .dev, target);

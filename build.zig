@@ -7068,6 +7068,7 @@ fn addDefaultPlatformObject(
     root.addImport("raw_pages", roc_modules.raw_pages);
     root.addImport("memory_fault", roc_modules.memory_fault);
     root.addImport("shim_symbols", roc_modules.shim_symbols);
+    root.addImport("shim_io", createShimIoModule(b));
     root.addImport("proc_record", roc_modules.proc_record);
     root.addImport("eh_frame", roc_modules.eh_frame);
     root.addImport("static_pie", b.createModule(.{
@@ -8244,10 +8245,7 @@ fn addMainExe(
         const cross_is_wasm = cross_target.query.cpu_arch == .wasm32;
         const cross_is_macos = cross_target.query.os_tag == .macos;
         const cross_bundle_compiler_rt = !cross_is_wasm and !cross_is_macos;
-        // The default platform has process-entry code for x86_64 and
-        // aarch64 only (`LinuxArch` in src/default_platform/linux_runtime.zig),
-        // so arm32 targets embed none (`EmbeddedTargetObjects.forTarget`).
-        const cross_has_default_platform = !cross_is_wasm and cross_target.query.cpu_arch != .arm;
+        const cross_has_default_platform = !cross_is_wasm;
 
         // Build builtins object file for this target.
         // Non-extern (RocOps-ABI) object is not linked into executables; only

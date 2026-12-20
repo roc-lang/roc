@@ -12,6 +12,7 @@ const memory_fault = @import("memory_fault");
 const RocStr = @import("roc_str_view").RocStr;
 const roc_args = @import("roc_args");
 const RocList = @import("roc_str_view").RocList;
+const shim_io = @import("shim_io");
 const shim_symbols = @import("shim_symbols");
 const static_pie = @import("static_pie");
 const page_heap = @import("page_heap.zig");
@@ -21,6 +22,12 @@ const stack_walk = @import("stack_walk.zig");
 const SourceFrame = runtime_shared.SourceFrame;
 
 pub const panic = std.debug.no_panic;
+
+/// Sets `page_size_max`, as every root built for the target does
+/// (`shim_io.page_size_max`).
+pub const std_options: std.Options = .{
+    .page_size_max = shim_io.page_size_max,
+};
 
 const stdout_fd: i32 = 1;
 const stderr_fd: i32 = 2;
@@ -62,6 +69,10 @@ comptime {
                 @export(&linuxStartAarch64, .{ .name = "_start" });
                 @export(&linuxStartMain, .{ .name = "roc_default_linux_start_main", .visibility = .hidden });
             },
+            .arm => {
+                @export(&linuxStartArm, .{ .name = "_start" });
+                @export(&linuxStartMain, .{ .name = "roc_default_linux_start_main", .visibility = .hidden });
+            },
             .unsupported => @compileError("unsupported default-platform Linux architecture"),
         }
     }
@@ -73,16 +84,16 @@ comptime {
 var inline_expect_failed: bool = false;
 
 /// The architectures this runtime has process-entry and backtrace code for.
-const LinuxArch = enum { x86_64, aarch64, unsupported };
+const LinuxArch = enum { x86_64, aarch64, arm, unsupported };
 
 const linux_arch: LinuxArch = switch (builtin.cpu.arch) {
     .x86_64 => .x86_64,
     .aarch64 => .aarch64,
+    .arm => .arm,
     .alpha,
     .amdgcn,
     .arc,
     .arceb,
-    .arm,
     .armeb,
     .aarch64_be,
     .avr,
@@ -181,6 +192,19 @@ fn linuxStartAarch64() callconv(.naked) noreturn {
         \\add x1, x19, #8
         \\bl roc_default_linux_start_main
         \\brk #0
+    );
+}
+
+/// Realigns the stack to 16 bytes, as the x86_64 entry does: the alignment
+/// every arm32 frame Roc generates keeps.
+fn linuxStartArm() callconv(.naked) noreturn {
+    asm volatile (
+        \\mov r4, sp
+        \\bic sp, sp, #15
+        \\ldr r0, [r4]
+        \\add r1, r4, #4
+        \\bl roc_default_linux_start_main
+        \\udf #0
     );
 }
 
@@ -350,6 +374,15 @@ fn interruptedRegisters(ctx: ?*anyopaque) ?stack_walk.Registers {
             registers.set(31, context.mcontext.sp);
             registers.pc = context.mcontext.pc;
         },
+        .arm => {
+            const context: *const ArmUContext = @ptrCast(@alignCast(context_ptr));
+            for (context.mcontext.regs, 0..) |value, register| registers.set(register, value);
+            registers.set(11, context.mcontext.fp);
+            registers.set(12, context.mcontext.ip);
+            registers.set(13, context.mcontext.sp);
+            registers.set(14, context.mcontext.lr);
+            registers.pc = context.mcontext.pc;
+        },
         .unsupported => return null,
     }
     return registers;
@@ -389,6 +422,28 @@ const Aarch64UContext = extern struct {
     sigmask: linux.sigset_t,
     unused: [120]u8,
     mcontext: Aarch64MContext,
+};
+
+/// `struct sigcontext` in the kernel's arch/arm/include/uapi/asm/sigcontext.h.
+const ArmMContext = extern struct {
+    trap_no: u32,
+    error_code: u32,
+    oldmask: u32,
+    regs: [11]u32,
+    fp: u32,
+    ip: u32,
+    sp: u32,
+    lr: u32,
+    pc: u32,
+    cpsr: u32,
+    fault_address: u32,
+};
+
+const ArmUContext = extern struct {
+    flags: u32,
+    link: ?*anyopaque,
+    stack: linux.stack_t,
+    mcontext: ArmMContext,
 };
 
 /// Print the calls the program is inside, innermost first: `source_frames`,

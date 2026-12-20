@@ -4,15 +4,18 @@
 //! Every function linked into a default-platform program has a record in the
 //! executable's `.eh_frame` that is exact at each of its instructions, so the
 //! walk visits every frame, whether or not its function keeps a frame pointer
-//! and wherever in the function it stopped.
+//! and wherever in the function it stopped. On 32-bit Arm, LLVM writes
+//! `.ARM.exidx` instead, so a walk there ends at the first function LLVM
+//! compiled.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const eh_frame = @import("eh_frame");
 const elf = std.elf;
 
-/// The instruction set, by the name its CPU architecture has.
-const isa: eh_frame.Isa = @field(eh_frame.Isa, @tagName(builtin.cpu.arch));
+/// The instruction set, which has the name of its CPU architecture on every
+/// architecture but Arm.
+const isa: eh_frame.Isa = if (builtin.cpu.arch == .arm) .arm32 else @field(eh_frame.Isa, @tagName(builtin.cpu.arch));
 
 /// The registers of one frame, by DWARF register number.
 pub const Registers = struct {
@@ -48,7 +51,27 @@ pub const Registers = struct {
         var registers: Registers = .none;
         // The frame pointer is read first: an output may be allocated to it.
         switch (isa) {
-            .arm32 => comptime unreachable, // the default platform has no arm32 build
+            .arm32 => {
+                var fp: usize = undefined;
+                var lr: usize = undefined;
+                var sp: usize = undefined;
+                var pc: usize = undefined;
+                // PC reads as the address of the instruction 8 bytes on.
+                asm volatile (
+                    \\mov %[fp], r11
+                    \\mov %[lr], lr
+                    \\mov %[sp], sp
+                    \\sub %[pc], pc, #8
+                    : [fp] "=&r" (fp),
+                      [lr] "=&r" (lr),
+                      [sp] "=&r" (sp),
+                      [pc] "=&r" (pc),
+                );
+                registers.pc = pc;
+                registers.set(isa.fp(), fp);
+                registers.set(isa.returnAddressColumn(), lr);
+                registers.set(isa.sp(), sp);
+            },
             .x86_64 => {
                 var fp: usize = undefined;
                 var sp: usize = undefined;
