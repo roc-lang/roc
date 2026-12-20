@@ -35087,8 +35087,8 @@ out, but qemu's Cortex-A9 has it.
   arm32 code.
 - The int platform's test app, built with `roc build --target=arm32musl
   --opt=dev` on each host, runs under qemu and must print what the x64musl app
-  prints. Its `arm32linux` build is built only, since running it needs the
-  target's dynamic loader.
+  prints. Its `arm32linux` build, like those of the fx and fx-open apps, is
+  built only, since running it needs the target's dynamic loader.
 - The SIMD corpus (`test/simd/differential.roc`), built for `arm32musl` with
   the dev backend, runs under qemu and checks every SIMD operation against its
   scalar reference.

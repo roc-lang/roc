@@ -105,9 +105,9 @@ jobs:
 
       # arm32linux executables need the target's dynamic loader
       # (/lib/ld-linux-armhf.so.3) to run, so this lane only builds them.
-      - name: Cross-compile int platform test app for arm32linux (glibc)
+      - name: Cross-compile int, fx and fx-open platform test apps for arm32linux (glibc)
         if: matrix.target == 'arm32musl' && runner.os == 'Linux'
-        run: zig build run-test-cli -- --suite platforms --filter test/int/ --cross-target=arm32linux --cross-opt=dev
+        run: zig build run-test-cli -- --suite platforms --filter test/int/ --filter test/fx/ --filter test/fx-open/ --cross-target=arm32linux --cross-opt=dev
 
       - name: Install qemu (arm32)
         if: matrix.target == 'arm32musl' && runner.os == 'Linux'

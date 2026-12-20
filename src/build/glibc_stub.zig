@@ -73,6 +73,21 @@ pub fn generateComprehensiveStub(
         // Signal handling
         "sigaction",
         "sigemptyset",
+        // std.process.exit, and the fx hosts' fault handler
+        // (src/base/signal_handler.zig), which exits with `_exit`
+        "exit",
+        "_exit",
+        "raise",
+        "nanosleep",
+        "sigaddset",
+        "sigaltstack",
+        "sigprocmask",
+        "pthread_self",
+        "pthread_getattr_np",
+        "pthread_attr_init",
+        "pthread_attr_destroy",
+        "pthread_attr_getstack",
+        "pthread_attr_getguardsize",
         // Dynamic linker
         "dl_iterate_phdr",
         "getcontext",

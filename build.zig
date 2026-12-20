@@ -68,6 +68,9 @@ const CrossTarget = struct {
     /// pinned Zig links for the target (`zigLibcRuntime`) rather than
     /// committed.
     zig_runtime: []const []const u8 = &.{},
+    /// Start files committed in `int`'s target directory that the target's
+    /// other platforms link too, copied there rather than committed again.
+    int_start_files: []const []const u8 = &.{},
 
     fn listedBy(self: CrossTarget, platform_dir: []const u8) bool {
         const platforms = self.platforms orelse return true;
@@ -95,13 +98,14 @@ const glibc_cross_targets = [_]CrossTarget{
     .{ .name = "x64glibc", .query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu } },
     .{ .name = "arm64glibc", .query = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu } },
     // Named for its RocTarget, as the platforms' target directories are.
-    // Only `int` lists it: the arm32 lane builds no other platform against
-    // glibc (`str`, `dylib` and `archive` also list glibc targets).
+    // `str`, `dylib` and `archive` also list glibc targets, but the arm32
+    // lane builds only these platforms against glibc.
     .{
         .name = "arm32linux",
         .query = .{ .cpu_arch = .arm, .os_tag = .linux, .abi = .gnueabihf },
-        .platforms = &.{"int"},
+        .platforms = &.{ "int", "fx", "fx-open" },
         .zig_runtime = &.{"Scrt1.o"},
+        .int_start_files = &.{ "crti.o", "crtn.o" },
     },
 };
 
@@ -2034,6 +2038,17 @@ fn setupTestPlatforms(
                     test_fixtures.copy(copy_runtime, dir.path(b, file_name), b.pathJoin(&.{ "test", platform_dir, "platform/targets", cross_target.name, file_name }));
                 }
                 prepared_hosts_step.dependOn(&copy_runtime.step);
+            }
+            if (cross_target.int_start_files.len != 0 and !std.mem.eql(u8, platform_dir, "int")) {
+                const copy_start_files = b.addWriteFiles();
+                for (cross_target.int_start_files) |file_name| {
+                    test_fixtures.copy(
+                        copy_start_files,
+                        b.path(b.pathJoin(&.{ "test/int/platform/targets", cross_target.name, file_name })),
+                        b.pathJoin(&.{ "test", platform_dir, "platform/targets", cross_target.name, file_name }),
+                    );
+                }
+                prepared_hosts_step.dependOn(&copy_start_files.step);
             }
             const copy_step = buildAndCopyTestPlatformHostLib(
                 b,
@@ -9148,6 +9163,12 @@ fn compilerVersionForMode(b: *std.Build, mode: std.builtin.OptimizeMode, compile
     });
 }
 
+/// The platforms that link `cross_target`'s glibc stub: the ones it names,
+/// or else `int` and `str`, which list the other glibc targets.
+fn glibcStubPlatforms(cross_target: CrossTarget) []const []const u8 {
+    return cross_target.platforms orelse &.{ "int", "str" };
+}
+
 /// Generate glibc stubs at build time for cross-compilation
 ///
 /// This is a minimal implementation that generates essential symbols needed for basic
@@ -9185,10 +9206,7 @@ fn generateGlibcStub(b: *std.Build, cross_target: CrossTarget) ?*Step.WriteFile 
         const libc_so = write_stub.add("libc.so", stub_content);
 
         const copy_stubs = b.addWriteFiles();
-        // Platforms that need glibc stubs
-        const glibc_platforms = [_][]const u8{ "int", "str" };
-        for (glibc_platforms) |platform| {
-            if (!cross_target.listedBy(platform)) continue;
+        for (glibcStubPlatforms(cross_target)) |platform| {
             test_fixtures.copy(copy_stubs, libc_so_6, b.pathJoin(&.{ "test", platform, "platform/targets", target_name, "libc.so.6" }));
             test_fixtures.copy(copy_stubs, libc_so, b.pathJoin(&.{ "test", platform, "platform/targets", target_name, "libc.so" }));
         }
@@ -9208,10 +9226,7 @@ fn generateGlibcStub(b: *std.Build, cross_target: CrossTarget) ?*Step.WriteFile 
     // Copy the generated files to all platforms that use glibc targets
     const copy_stubs = b.addWriteFiles();
 
-    // Platforms that need glibc stubs (have glibc targets defined in their .roc files)
-    const glibc_platforms = [_][]const u8{ "int", "str" };
-    for (glibc_platforms) |platform| {
-        if (!cross_target.listedBy(platform)) continue;
+    for (glibcStubPlatforms(cross_target)) |platform| {
         test_fixtures.copy(copy_stubs, libc_stub.getEmittedBin(), b.pathJoin(&.{ "test", platform, "platform/targets", target_name, "libc.so.6" }));
         test_fixtures.copy(copy_stubs, libc_stub.getEmittedBin(), b.pathJoin(&.{ "test", platform, "platform/targets", target_name, "libc.so" }));
         test_fixtures.copy(copy_stubs, asm_file, b.pathJoin(&.{ "test", platform, "platform/targets", target_name, "libc_stub.s" }));
