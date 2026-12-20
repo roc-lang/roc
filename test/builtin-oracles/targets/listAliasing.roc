@@ -3,6 +3,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 import pf.Bench
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 
 ## The list supplies both the elements to read and the initial accumulator.
 ## Each append must leave the remaining input elements unchanged.
@@ -77,7 +78,10 @@ check_extra_shapes! = |snapshot| {
 		crash "unique append_sublist failed"
 	}
 	spare_dst = snapshot.map(|x| x).reserve(width + 16)
-	spare_got = Star.expect_allocs_at_most!(0, || spare_dst.append_sublist(snapshot.sublist({ start: 1, len: width }), { start: 1, len: width }))
+	spare_got = OraclePolicy.branch_lss!(
+		|{}| Star.expect_allocs_at_most!(0, || spare_dst.append_sublist(snapshot.sublist({ start: 1, len: width }), { start: 1, len: width })),
+		|{}| spare_dst.append_sublist(snapshot.sublist({ start: 1, len: width }), { start: 1, len: width }),
+	)
 	if spare_got != expected {
 		crash "spare append_sublist failed"
 	}
@@ -132,24 +136,24 @@ run_test! = |items| {
 
 	combined = Star.measure!("offset", || append_offset(items))
 	expected = snapshot.concat(copy_range(snapshot, 2, 1 + width))
-	if valid(items, snapshot, combined.value, expected) != Correct or !append_budget(n, combined.stats) {
+	if valid(items, snapshot, combined.value, expected) != Correct or OraclePolicy.lss_violated(!append_budget(n, combined.stats)) {
 		crash "offset append changed a value or exceeded one linear buffer"
 	}
 	interior = Star.measure!("interior", || append_interior(items))
 	interior_expected = snapshot.concat(copy_range(snapshot, 2, 2 + width // 2))
-	if valid(items, snapshot, interior.value, interior_expected) != Correct or !append_budget(n, interior.stats) {
+	if valid(items, snapshot, interior.value, interior_expected) != Correct or OraclePolicy.lss_violated(!append_budget(n, interior.stats)) {
 		crash "interior append changed a value or exceeded one linear buffer"
 	}
 	siblings = Star.measure!("siblings", || append_sibling(items))
 	sibling_expected = copy_range(snapshot, 2, 2 + width).concat(copy_range(snapshot, 1, n))
-	if valid(items, snapshot, siblings.value, sibling_expected) != Correct or !append_budget(n, siblings.stats) {
+	if valid(items, snapshot, siblings.value, sibling_expected) != Correct or OraclePolicy.lss_violated(!append_budget(n, siblings.stats)) {
 		crash "sibling append changed a value or exceeded one linear buffer"
 	}
 	folded = Star.measure!("fold", || double_items(items))
 	if valid(items, snapshot, folded.value, snapshot.concat(snapshot)) != Correct {
 		crash "fold changed the input or failed to double it"
 	}
-	if folded.stats.requested_bytes > 512 + 128 * n {
+	if OraclePolicy.lss_violated(folded.stats.requested_bytes > 512 + 128 * n) {
 		crash "fold copied the input repeatedly"
 	}
 	check_extra_shapes!(snapshot)

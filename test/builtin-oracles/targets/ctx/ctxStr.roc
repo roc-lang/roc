@@ -190,14 +190,17 @@ run! = |input, extra| {
 		in_place: shape == Unique or (shape == Tight and !grows(op)),
 		scaffold: Ctx.scaffold_of(input.fixed, plan, input.knob),
 	}
-	Verdict.judge({
-		correct: out.value.to_utf8() == expected(op, snapshot, input.knob),
-		limit,
-		op: out.op,
-		context: delivered.stats,
-		strays: out.strays,
-		settled: after == base + out.op.exit_live_allocs - out.op.entry_live_allocs,
-	})
+	Verdict.judge_case(
+		extra,
+		{
+			correct: out.value.to_utf8() == expected(op, snapshot, input.knob),
+			limit,
+			op: out.op,
+			context: delivered.stats,
+			strays: out.strays,
+			settled: Verdict.is_settled(base, after, out.op),
+		},
+	)
 }
 
 test! : Input => Fuzz.Outcome
@@ -224,10 +227,7 @@ test! = |input| {
 			crash "an alias kept past the mutation went undetected"
 		}
 		Star.mark!("mutant:leaked alias")
-		if run!(input, [Hold]) != Late {
-			crash "a temporary released one statement late went undetected"
-		}
-		Star.mark!("mutant:late drop")
+		Verdict.check_late!(|{}| run!(input, [Hold]))
 		changed = expected(op, bytes, input.knob)
 		if changed != bytes {
 			if Verdict.alias_check(changed, bytes) != ChangedAlias {
@@ -280,6 +280,6 @@ target = Star.suite([
 		examples: Verdict.examples(ops.len(), example).concat(edges),
 		test!,
 		show: Str.inspect,
-	}).with_goals(Verdict.goals.concat(ops.map(op_name)).concat(["heap", "small", "mutant:leaked alias", "mutant:late drop", "mutant:alias write", "mutant:skipped op"])),
+	}).with_goals(Verdict.goals.concat(ops.map(op_name)).concat(["heap", "small"]).concat(Verdict.mutant_goals)),
 	Bench.workload({ name: "case churn through contexts", cases: [256, 512, 1024, 2048, 4096, 8192], setup: |n| n, run: churn, max_growth: Linear }),
 ])

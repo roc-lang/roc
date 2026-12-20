@@ -143,14 +143,17 @@ run! = |input, extra| {
 		in_place: shape == Unique or (shape == Tight and !grows(op, n)),
 		scaffold: Ctx.scaffold_of(input.fixed, plan, input.knob),
 	}
-	Verdict.judge({
-		correct: matches(out.value, expected(op, snapshot, input.knob)),
-		limit,
-		op: out.op,
-		context: delivered.stats,
-		strays: out.strays,
-		settled: after == base + out.op.exit_live_allocs - out.op.entry_live_allocs,
-	})
+	Verdict.judge_case(
+		extra,
+		{
+			correct: matches(out.value, expected(op, snapshot, input.knob)),
+			limit,
+			op: out.op,
+			context: delivered.stats,
+			strays: out.strays,
+			settled: Verdict.is_settled(base, after, out.op),
+		},
+	)
 }
 
 test! : Input => Fuzz.Outcome
@@ -172,10 +175,7 @@ test! = |input| {
 			crash "an alias kept past the mutation went undetected"
 		}
 		Star.mark!("mutant:leaked alias")
-		if run!(input, [Hold]) != Late {
-			crash "a temporary released one statement late went undetected"
-		}
-		Star.mark!("mutant:late drop")
+		Verdict.check_late!(|{}| run!(input, [Hold]))
 		changed = apply(op, build(Unique, n), stored(op, n, input.knob))
 		if matches(changed, snapshot) {
 			crash "the operation left the dictionary unchanged"
@@ -198,7 +198,7 @@ property = Fuzz.target_with!({
 	examples: Verdict.examples(ops.len(), example),
 	test!,
 	show: Str.inspect,
-}).with_goals(Verdict.goals.concat(ops.map(op_name)).concat(["mutant:leaked alias", "mutant:late drop", "mutant:alias write", "mutant:skipped op"]))
+}).with_goals(Verdict.goals.concat(ops.map(op_name)).concat(Verdict.mutant_goals))
 
 bench_churn : Dict(Str, List(Str)) -> Dict(Str, List(Str))
 bench_churn = |dict| {

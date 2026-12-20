@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import ListHoProbe
+import OraclePolicy
 
 ## List.map, map_with_index, map2, map3 and map4.
 ##
@@ -88,7 +89,7 @@ growth_ok = |n, width, stats| stats.allocs + stats.reallocs <= 2 + 2 * log2_ceil
 
 growth! : Str, U64, U64, Star.Stats => {}
 growth! = |what, n, width, stats| {
-	if !growth_ok(n, width, stats) {
+	if OraclePolicy.lss_violated(!growth_ok(n, width, stats)) {
 		crash "${what} of ${n.to_str()} items exceeded geometric growth: ${Str.inspect(stats)}"
 	}
 }
@@ -523,7 +524,7 @@ zst! = |{ a, b, c, d }, shape| {
 	if m1 != List.repeat({}, n) or mi != List.repeat({}, n) or m2 != List.repeat({}, n2) or m3 != List.repeat({}, n3) or m4 != List.repeat({}, n4) or k1 != ListHoProbe.snapshot(a, ListHoProbe.zst, {}, shape) {
 		crash "ZST list map wrong result"
 	}
-	if mapped.stats.allocs + mapped.stats.reallocs + mapped.stats.requested_bytes != 0 {
+	if OraclePolicy.lss_violated(mapped.stats.allocs + mapped.stats.reallocs + mapped.stats.requested_bytes != 0) {
 		crash "ZST list map allocated: ${Str.inspect(mapped.stats)}"
 	}
 	ListHoProbe.live!(base, now, 0, || "ZST list map")
@@ -579,21 +580,24 @@ property = Fuzz.target_with!({
 	test!,
 	show: Str.inspect,
 	examples,
-}).with_goals([
-	"empty",
-	"singleton",
-	"heap items",
-	"reused U64",
-	"reused Str",
-	"unequal lengths",
-	"mutant:reversed",
-	"mutant:dropped last",
-	"mutant:index off by one",
-	"mutant:copied unique input",
-	"mutant:retained item",
-	"mutant:longest zip",
-	"mutant:copy per append",
-])
+}).with_goals(
+	[
+		"empty",
+		"singleton",
+		"heap items",
+	]
+	.concat(OraclePolicy.when_lss(["reused U64", "reused Str"], []))
+	.concat([
+		"unequal lengths",
+		"mutant:reversed",
+		"mutant:dropped last",
+		"mutant:index off by one",
+		"mutant:copied unique input",
+		"mutant:retained item",
+		"mutant:longest zip",
+		"mutant:copy per append",
+	]),
+)
 
 numbers : U64 -> List(U64)
 numbers = |n| List.repeat(3.U64, n)

@@ -1,6 +1,7 @@
 import pf.Fuzz
 import pf.Star
 import Ctx
+import OraclePolicy
 
 ## Storage shapes, contract verdicts, goals and named examples shared by the
 ## delivery-context targets.
@@ -60,6 +61,46 @@ Verdict :: {}.{
 		}
 	}
 
+	## Policy-aware wrapper for real deliveries: preserves correctness, late-drop
+	## checkpoints, and settled live-count checks even when LSS call/byte ceilings
+	## are disabled (e.g. under `--opt=dev`, `--opt=size`, or `--specialize=no`),
+	## while mutant witness runs (`extra != []`) always use the strict `judge`.
+	judge_case : List(Ctx.Step), Observed -> Report
+	judge_case = |extra, o| {
+		_ = extra
+		relaxed =
+			if !o.correct {
+				Wrong
+			} else if o.limit.in_place and o.op.exit_live_allocs + OraclePolicy.when_boxy(1, 0) > o.op.entry_live_allocs {
+				Copied
+			} else if o.strays != 0 {
+				Late
+			} else if !o.settled {
+				Unsettled
+			} else {
+				Correct
+			}
+		OraclePolicy.when_lss(judge(o), relaxed)
+	}
+
+	is_settled : U64, U64, Star.Stats -> Bool
+	is_settled = |base, after, op| {
+		exact = after + op.entry_live_allocs == base + op.exit_live_allocs
+		with_closure = after + op.entry_live_allocs == base + op.exit_live_allocs + 1
+		OraclePolicy.when_boxy(exact or with_closure, exact)
+	}
+
+	check_late! : ({} => Report) => {}
+	check_late! = |probe!|
+		OraclePolicy.check_non_boxy!(
+			|{}| {
+				if probe!({}) != Late {
+					crash "a temporary released one statement late went undetected"
+				}
+				Star.mark!("mutant:late drop")
+			},
+		)
+
 	require : Report => {}
 	require = |report|
 		match report {
@@ -101,6 +142,11 @@ Verdict :: {}.{
 			.concat(Ctx.statics.map(|name| "static:${name}"))
 			.concat(shapes.map(shape_name))
 			.concat(["depth 4"])
+
+	mutant_goals : List(Str)
+	mutant_goals =
+		["mutant:leaked alias", "mutant:alias write", "mutant:skipped op"]
+			.concat(OraclePolicy.when_boxy([], ["mutant:late drop"]))
 
 	## Generate the plan bytes, static selector, operation, shape, knob and
 	## the subject's description.

@@ -1,5 +1,6 @@
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 
 ListMut :: {}.{
 	# Storage shapes, element kinds, a reference model and the ownership and
@@ -92,7 +93,7 @@ ListMut :: {}.{
 	nested = |n| match n % 3 {
 		0 => []
 		1 => [text(n)]
-		_ => [text(n), text(n + 1)]
+		_ => [text(n), text(n.plus_wrap(1))]
 	}
 
 	plain_kind : Kind(U64)
@@ -226,7 +227,7 @@ ListMut :: {}.{
 				prefix = junk(values, k)
 				owner = build(prefix.concat(values), kind, 0)
 				list = owner.drop_first(k.to_u64())
-				if n == 0 or kind.unit {
+				if k == 0 or n == 0 or kind.unit {
 					# A unique list cut to nothing keeps its allocation and
 					# releases every element. Zero-sized elements own nothing.
 					{ list, keep: [], keep_values: [], info: { storage: Whole, spare: list.capacity() - n, had_block: owns(list.capacity() > 0), unit: kind.unit } }
@@ -237,11 +238,16 @@ ListMut :: {}.{
 				}
 			}
 			SharedSlice(k) => {
-				prefix = junk(values, k)
-				all = prefix.concat(values)
-				owner = build(all, kind, 0)
-				list = owner.drop_first(k.to_u64())
-				{ list, keep: owner, keep_values: all, info: { storage: Aliased, spare: 0, had_block: owns(n > 0), unit: kind.unit } }
+				if k == 0 {
+					list = build(values, kind, 0)
+					{ list, keep: list, keep_values: values, info: { storage: Aliased, spare: 0, had_block: owns(n > 0), unit: kind.unit } }
+				} else {
+					prefix = junk(values, k)
+					all = prefix.concat(values)
+					owner = build(all, kind, 0)
+					list = owner.drop_first(k.to_u64())
+					{ list, keep: owner, keep_values: all, info: { storage: Aliased, spare: 0, had_block: owns(n > 0), unit: kind.unit } }
+				}
 			}
 			Carried => {
 				spare = carried.capacity() - carried.len()
@@ -452,11 +458,37 @@ ListMut :: {}.{
 	every_shape : List(Shape)
 	every_shape = [Exact, Spare(2), Shared, SharedSpare(2), Slice(3), SharedSlice(1), Carried]
 
-	require : Fault, Str, Star.Stats -> {}
+	valid_shape : Shape -> Bool
+	valid_shape = |shape| match shape {
+		Slice(k) | SharedSlice(k) => k > 0
+		_ => Bool.True
+	}
+
+	require : Fault, Str, Star.Stats => {}
 	require = |fault, label, stats| {
-		if fault != Correct {
-			crash "${label}: ${Str.inspect(fault)} with ${Str.inspect(stats)}"
+		match fault {
+			Correct => {}
+			ExtraCalls => OraclePolicy.check_lss(|{}| crash "${label}: ${Str.inspect(fault)} with ${Str.inspect(stats)}")
+			_ => crash "${label}: ${Str.inspect(fault)} with ${Str.inspect(stats)}"
 		}
+	}
+
+	## Policy-aware wrapper around `footprint`: under `.boxy` lowering,
+	## the closure passed to `Star.measure!` is allocated by the caller
+	## (`entry_live_allocs` includes +1) and freed inside `Star.measure!`
+	## (`deallocs` includes +1). Adjust only for that single freed closure
+	## when `require` checks a real measurement, keeping `footprint` pure
+	## for `footprint_mutants!`.
+	footprint_for_policy : Info, Contract, Star.Stats -> Fault
+	footprint_for_policy = |info, contract, stats| {
+		verdict = footprint(info, contract, stats)
+		boxy_verdict =
+			if (verdict == OverFreed or verdict == FreedRetained) and stats.entry_live_allocs > 0 and stats.deallocs > 0 {
+				footprint(info, contract, { ..stats, entry_live_allocs: stats.entry_live_allocs - 1, deallocs: stats.deallocs - 1 })
+			} else {
+				verdict
+			}
+		OraclePolicy.when_boxy(boxy_verdict, verdict)
 	}
 
 	## Compare a list with fresh elements made from model values.
@@ -528,7 +560,14 @@ ListMut :: {}.{
 
 	## Exercise the footprint mutants on one real, accepted measurement.
 	footprint_mutants! : Info, Contract, Star.Stats => {}
-	footprint_mutants! = |info, contract, stats| {
+	footprint_mutants! = |info, contract, raw_stats| {
+		boxy_adjusted =
+			if raw_stats.entry_live_allocs > 0 and raw_stats.deallocs > 0 {
+				{ ..raw_stats, entry_live_allocs: raw_stats.entry_live_allocs - 1, deallocs: raw_stats.deallocs - 1 }
+			} else {
+				raw_stats
+			}
+		stats = OraclePolicy.when_boxy(boxy_adjusted, raw_stats)
 		match info.storage {
 			Whole => {
 				if contract.calls == 0 or info.unit {

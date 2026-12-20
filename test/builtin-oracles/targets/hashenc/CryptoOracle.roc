@@ -2,6 +2,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import pf.Target
+import OraclePolicy
 
 ## One property shared by the SHA-256 and BLAKE3 digest APIs. Each algorithm
 ## passes its builtins and an independent reference digest written in plain
@@ -62,7 +63,13 @@ CryptoOracle :: {}.{
 
 	within! : Str, Budget, Star.Stats => {}
 	within! = |what, limit, stats| {
-		verdict = over(limit, stats)
+		checked_stats = {
+			..stats,
+			allocs: OraclePolicy.measured_allocations(stats.allocs),
+			reallocs: OraclePolicy.measured_allocations(stats.reallocs),
+			requested_bytes: OraclePolicy.measured_allocations(stats.requested_bytes),
+		}
+		verdict = over(limit, checked_stats)
 		if verdict != Within {
 			crash "${what}: ${Str.inspect(verdict)} against ${Str.inspect(limit)} with ${Str.inspect(stats)}"
 		}
@@ -504,7 +511,12 @@ CryptoOracle :: {}.{
 			generator: generator(64),
 			examples,
 			test!: |input| {
-				if message(input).len() > algo.max_message or input.cuts.len() > 8 {
+				if (
+					input.cuts.len() > 8
+					or input.prefix.len() > algo.max_message
+					or (input.unit.is_empty() and input.repeat > 40)
+					or (!input.unit.is_empty() and input.repeat.to_u64() > (algo.max_message - input.prefix.len()) // input.unit.len())
+				) {
 					return Fuzz.reject
 				}
 				run!(algo, input)

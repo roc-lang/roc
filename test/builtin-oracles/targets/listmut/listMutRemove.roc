@@ -79,7 +79,7 @@ step! = |{ shape, op }, values, carried, kind| {
 				gone = (kind.weight)(ListMut.at_or_crash(values, i))
 				lingering = if (may_linger(info, i == 0)) gone else 0
 				contract = { calls: remove_calls(info), released: gone, discarded: 0, out_block: value.capacity() > 0, lingering }
-				ListMut.require(ListMut.footprint(info, contract, stats), "drop_at", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "drop_at", stats)
 				ListMut.check_content(value, expected, kind, "drop_at")
 				ListMut.footprint_mutants!(info, contract, stats)
 				Star.mark!(if (i == 0) "drop_at first" else if (i == n - 1) "drop_at last" else "drop_at middle")
@@ -97,7 +97,7 @@ step! = |{ shape, op }, values, carried, kind| {
 			} else {
 				# Out of bounds returns the list unchanged.
 				contract = { calls: 0, released: 0, discarded: 0, out_block: value.capacity() > 0, lingering: 0 }
-				ListMut.require(ListMut.footprint(info, contract, stats), "drop_at out of bounds", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "drop_at out of bounds", stats)
 				ListMut.check_content(value, values, kind, "drop_at out of bounds")
 				Star.mark!("drop_at out of bounds")
 				if n > 0 {
@@ -118,7 +118,7 @@ step! = |{ shape, op }, values, carried, kind| {
 				gone = (kind.weight)(ListMut.at_or_crash(values, i))
 				lingering = if (may_linger(info, False)) gone else 0
 				contract = { calls: if (info.storage == Aliased) 1 else 0, released: gone, discarded: 0, out_block: value.capacity() > 0, lingering }
-				ListMut.require(ListMut.footprint(info, contract, stats), "drop_swap", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "drop_swap", stats)
 				ListMut.check_content(value, expected, kind, "drop_swap")
 				ListMut.footprint_mutants!(info, contract, stats)
 				Star.mark!(if (i == n - 1) "drop_swap last" else "drop_swap moved")
@@ -132,7 +132,7 @@ step! = |{ shape, op }, values, carried, kind| {
 				{ values: expected, list: value }
 			} else {
 				contract = { calls: 0, released: 0, discarded: 0, out_block: value.capacity() > 0, lingering: 0 }
-				ListMut.require(ListMut.footprint(info, contract, stats), "drop_swap out of bounds", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "drop_swap out of bounds", stats)
 				ListMut.check_content(value, values, kind, "drop_swap out of bounds")
 				Star.mark!("drop_swap out of bounds")
 				{ values, list: value }
@@ -142,7 +142,7 @@ step! = |{ shape, op }, values, carried, kind| {
 			capacity_before = n + info.spare
 			{ value, stats } = Star.measure!("clear", || list.clear())
 			contract = { calls: 0, released: ListMut.weigh(values, kind.weight), discarded: 0, out_block: value.capacity() > 0, lingering: 0 }
-			ListMut.require(ListMut.footprint(info, contract, stats), "clear", stats)
+			ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "clear", stats)
 			ListMut.check_content(value, [], kind, "clear")
 			if info.storage == Whole {
 				# A unique list keeps its whole capacity for refilling.
@@ -181,7 +181,7 @@ step! = |{ shape, op }, values, carried, kind| {
 
 test! : Case => Fuzz.Outcome
 test! = |case| {
-	if case.values.len() > 24 or case.steps.len() > 24 {
+	if case.values.len() > 24 or case.steps.len() > 24 or case.steps.any(|s| !ListMut.valid_shape(s.shape)) {
 		return Fuzz.reject
 	}
 	if case.steps.is_empty() {

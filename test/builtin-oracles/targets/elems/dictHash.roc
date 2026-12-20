@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import DictModel
+import OraclePolicy
 
 ## `Dict.to_hash`, `Dict.parser_for` and `Dict.encoder_for` over the three
 ## `DictModel` storage shapes.
@@ -92,7 +93,7 @@ check! = |shape, decoded, input| {
 	encoded_built = Star.measure!("encode built", || Fuzz.encode(built))
 	encoded_decoded = Star.measure!("encode decoded", || Fuzz.encode(decoded))
 	encoded_len = encoded_built.value.len()
-	if encoded_built.stats.allocs + encoded_built.stats.reallocs > 40 or encoded_built.stats.requested_bytes > 4 * encoded_len + 512 {
+	if OraclePolicy.lss_violated(encoded_built.stats.allocs + encoded_built.stats.reallocs > 40 or encoded_built.stats.requested_bytes > 4 * encoded_len + 512) {
 		crash "Dict.encoder_for (${shape.name}) exceeded its budget: ${Str.inspect(encoded_built.stats)}"
 	}
 	if encoded_built.value != encoded_decoded.value {
@@ -148,7 +149,14 @@ check! = |shape, decoded, input| {
 
 test! : Input => Fuzz.Outcome
 test! = |input| {
-	if input.pairs.len() > 32 or input.order.len() > 32 or input.pairs.any(|(k, _)| k >= 32) {
+	if (
+		input.pairs.len() > 32
+		or input.order.len() > 32
+		or input.pairs.any(|(k, _)| k >= 32)
+		or input.bytes != shaped(DictModel.bytes, input.pairs)
+		or input.heap != shaped(DictModel.heap, input.pairs)
+		or input.nested != shaped(DictModel.nested, input.pairs)
+	) {
 		return Fuzz.reject
 	}
 	before = Star.live_alloc_count!()

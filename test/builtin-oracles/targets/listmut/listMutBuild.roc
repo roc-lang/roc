@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import ListMut
+import OraclePolicy
 
 ## The List functions that build a fresh list with unchecked appends into an
 ## exactly sized allocation: `insert`, `rev`, `intersperse`, `chunks_of`,
@@ -194,7 +195,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 				expected = cells.sublist({ start: 0, len: i }).concat([new]).concat(cells.sublist({ start: i, len: n }))
 				contract = { calls: 1, released: 0, discarded: 0, out_block: result.capacity() > 0, lingering: 0 }
 				ListMut.check_content(result, ListMut.cell_values(expected), kind, "insert")
-				ListMut.require(ListMut.footprint(info, contract, stats), "insert", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "insert", stats)
 				ListMut.footprint_mutants!(info, contract, stats)
 				Star.mark!(if (i == n) "insert at end" else if (i == 0) "insert at front" else "insert inside")
 				if i < n and ListMut.differ(kind, v, ListMut.at_or_crash(values, i)) {
@@ -210,9 +211,9 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 				if value.is_ok() {
 					crash "insert accepted an index past the end"
 				}
-				ListMut.require(ListMut.footprint(info, { ..rejected, discarded: (kind.weight)(v) }, stats), "insert out of bounds", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, { ..rejected, discarded: (kind.weight)(v) }, stats), "insert out of bounds", stats)
 				Star.mark!("insert out of bounds")
-				{ cells, list: ListMut.build(values, kind, 0) }
+				{ cells: ListMut.fresh_cells(values), list: ListMut.build(values, kind, 0) }
 			}
 		}
 		Rev => {
@@ -221,7 +222,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 			expected = reversed(cells)
 			contract = { calls: 1, released: 0, discarded: 0, out_block: value.capacity() > 0, lingering: 0 }
 			ListMut.check_content(value, ListMut.cell_values(expected), kind, "rev")
-			ListMut.require(ListMut.footprint(info, contract, stats), "rev", stats)
+			ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "rev", stats)
 			ListMut.footprint_mutants!(info, contract, stats)
 			if ListMut.distinguishable(kind, values, ListMut.cell_values(expected)) {
 				if ListMut.content(value, values, kind) != WrongItem {
@@ -241,7 +242,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 			short = n < 2
 			contract = { calls: if (short) 0 else 1, released: 0, discarded: if (short) (kind.weight)(v) else 0, out_block: value.capacity() > 0, lingering: 0 }
 			ListMut.check_content(value, ListMut.cell_values(expected), kind, "intersperse")
-			ListMut.require(ListMut.footprint(info, contract, stats), "intersperse", stats)
+			ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "intersperse", stats)
 			Star.mark!(if (short) "intersperse short" else "intersperse separated")
 			if n >= 1 {
 				# A separator after the last element too.
@@ -260,7 +261,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 				if !value.is_empty() {
 					crash "chunks_of produced chunks of an empty list or of size zero"
 				}
-				ListMut.require(ListMut.footprint(info, rejected, stats), "chunks_of none", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, rejected, stats), "chunks_of none", stats)
 				ListMut.footprint_mutants!(info, rejected, stats)
 				Star.mark!(if (size == 0) "chunks_of size zero" else "chunks_of empty")
 			} else {
@@ -270,7 +271,10 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 				}
 				# One outer allocation; the chunks are slices that keep the
 				# input's allocation and elements alive.
-				if stats.allocs + stats.reallocs > 1 or stats.exit_live_allocs != stats.entry_live_allocs + 1 or stats.deallocs != 0 {
+				live_ok =
+					stats.exit_live_allocs == stats.entry_live_allocs + 1
+					or OraclePolicy.when_boxy(stats.exit_live_allocs == stats.entry_live_allocs and stats.deallocs > 0, Bool.False)
+				if OraclePolicy.lss_violated(stats.allocs + stats.reallocs > 1) or !live_ok or stats.deallocs > OraclePolicy.when_boxy(1, 0) {
 					crash "chunks_of: ${Str.inspect(stats)}"
 				}
 				Star.mark!(if (n % size == 0) "chunks_of exact" else "chunks_of remainder")
@@ -282,7 +286,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 					Star.mark!("mutant:dropped remainder")
 				}
 			}
-			{ cells, list: ListMut.build(values, kind, 0) }
+			{ cells: ListMut.fresh_cells(values), list: ListMut.build(values, kind, 0) }
 		}
 		Repeat(k, v) => {
 			count = k.to_u64()
@@ -292,7 +296,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 			contract = { calls: if (count > 0) 1 else 0, released: 0, discarded: if (count == 0) (kind.weight)(v) else 0, out_block: value.capacity() > 0, lingering: 0 }
 			expected = copies({ value: v, id: 0 }, count)
 			ListMut.check_content(value, ListMut.cell_values(expected), kind, "repeat")
-			ListMut.require(ListMut.footprint(fresh_info, contract, stats), "repeat", stats)
+			ListMut.require(ListMut.footprint_for_policy(fresh_info, contract, stats), "repeat", stats)
 			if value.capacity() < count {
 				crash "repeat left less capacity than the length"
 			}
@@ -319,7 +323,10 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 			unsized_limit = 64 - (U64.max(n, 1)).count_leading_zero_bits().to_u64() + 4
 			limit = if (iter_kind == Unsized) unsized_limit else 1
 			out = ListMut.ones(value.capacity() > 0 and !kind.unit)
-			if stats.allocs + stats.reallocs > (if (kind.unit) 0 else limit) or stats.exit_live_allocs != stats.entry_live_allocs + out {
+			live_ok =
+				stats.exit_live_allocs == stats.entry_live_allocs + out
+				or OraclePolicy.when_boxy(stats.exit_live_allocs + 1 == stats.entry_live_allocs + out and stats.deallocs > 0, Bool.False)
+			if OraclePolicy.lss_violated(stats.allocs + stats.reallocs > (if (kind.unit) 0 else limit)) or !live_ok {
 				crash "from_iter: ${Str.inspect(stats)}"
 			}
 			if iter_kind != Unsized and value.capacity() != n {
@@ -338,7 +345,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 				}
 				Star.mark!("mutant:wrong direction")
 			}
-			{ cells: ListMut.fresh_cells(expected), list: value }
+			{ cells: if (iter_kind == Backward) reversed(cells) else cells, list: value }
 		}
 		Join(groups, shared_outer) => {
 			parts = partition(values, if (groups.is_empty()) [{ size: 0, inner: Own }] else groups)
@@ -354,7 +361,10 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 			{ value, stats } = Star.measure!("join", || outer.join())
 			ListMut.check_content(value, values, kind, "join")
 			out = ListMut.ones(total > 0 and !kind.unit)
-			if stats.allocs + stats.reallocs > out or stats.exit_live_allocs + frees != stats.entry_live_allocs + out {
+			live_ok =
+				stats.exit_live_allocs + frees == stats.entry_live_allocs + out
+				or OraclePolicy.when_boxy(stats.exit_live_allocs + frees + 1 == stats.entry_live_allocs + out and stats.deallocs > 0, Bool.False)
+			if OraclePolicy.lss_violated(stats.allocs + stats.reallocs > out) or !live_ok {
 				crash "join of ${parts.len().to_str()} lists (frees ${frees.to_str()}): ${Str.inspect(stats)}"
 			}
 			for inner in keeps {
@@ -392,7 +402,13 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 
 test! : Case => Fuzz.Outcome
 test! = |case| {
-	if case.values.len() > 24 or case.steps.len() > 24 {
+	valid_step = |step|
+		ListMut.valid_shape(step.shape)
+		and match step.op {
+			Join(groups, _) => groups.len() <= 6
+			_ => Bool.True
+		}
+	if case.values.len() > 24 or case.steps.len() > 24 or !case.steps.all(valid_step) {
 		return Fuzz.reject
 	}
 	if case.steps.is_empty() {

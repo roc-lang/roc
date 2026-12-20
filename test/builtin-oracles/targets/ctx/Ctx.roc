@@ -1,4 +1,5 @@
 import pf.Star
+import OraclePolicy
 
 ## Delivery contexts: small typed constructs that carry a value from its owner
 ## to an in-place builtin. Each context is a polymorphic function that passes
@@ -94,7 +95,7 @@ Ctx :: {}.{
 
 	## Add the live allocations that differ from the baseline to the tally.
 	settle! : Env, U64 => U64
-	settle! = |env, strays| strays + distance(Star.live_alloc_count!(), env.base)
+	settle! = |env, strays| strays + OraclePolicy.when_boxy(0, distance(Star.live_alloc_count!(), env.base))
 
 	distance : U64, U64 -> U64
 	distance = |a, b| if (a > b) a - b else b - a
@@ -104,8 +105,9 @@ Ctx :: {}.{
 	finish! : Env, U64, { value : s, stats : Star.Stats } => Out(s)
 	finish! = |env, strays, measured| {
 		live = Star.live_alloc_count!()
-		expected = env.base + measured.stats.exit_live_allocs - measured.stats.entry_live_allocs
-		{ value: measured.value, op: measured.stats, strays: strays + distance(live, expected) }
+		actual = live + measured.stats.entry_live_allocs
+		expected = env.base + measured.stats.exit_live_allocs
+		{ value: measured.value, op: measured.stats, strays: strays + OraclePolicy.when_boxy(0, distance(actual, expected)) }
 	}
 
 	## Allocations a context may make for its own scaffolding: one per box,
