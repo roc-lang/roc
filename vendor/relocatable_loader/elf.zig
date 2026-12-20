@@ -311,6 +311,7 @@ const R_ARM = enum(u32) {
     REL32 = 3,
     CALL = 28,
     JUMP24 = 29,
+    PREL31 = 42,
     MOVW_PREL_NC = 45,
     MOVT_PREL = 46,
 };
@@ -326,6 +327,7 @@ fn armAddend(section: loader.Section, offset: u32, kind: u32) LoadError!i64 {
         .NONE => unreachable, // returned above
         .ABS32, .REL32 => @as(i32, @bitCast(field)),
         .CALL, .JUMP24 => arm.branchAddend(field),
+        .PREL31 => @as(i31, @bitCast(@as(u31, @truncate(field)))),
         .MOVW_PREL_NC, .MOVT_PREL => arm.movAddend(field),
     };
 }
@@ -497,6 +499,11 @@ fn applyArm(ctx: *loader.Apply) LoadError!void {
             };
             if (@rem(disp, 4) != 0) return error.MalformedObject;
             arm.writeBranchImm(field, disp);
+        },
+        // The unwind tables' 31-bit distances; bit 31 is the table's own.
+        .PREL31 => {
+            const distance: u31 = @bitCast(try fits(i31, ((S + A) | T) - P));
+            ctx.write(u32, (std.mem.readInt(u32, field, .little) & 0x8000_0000) | distance);
         },
         .MOVW_PREL_NC => arm.writeMovImm(field, @truncate(@as(u64, @bitCast(((S + A) | T) - P)))),
         .MOVT_PREL => arm.writeMovImm(field, @truncate(@as(u64, @bitCast(S + A - P)) >> 16)),

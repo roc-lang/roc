@@ -506,6 +506,33 @@ test "a 32-bit Arm ABS32 to a data symbol at an odd address keeps bit 0" {
     ));
 }
 
+test "a 32-bit Arm PREL31 writes 31 bits of distance and keeps the table's top bit" {
+    if (builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const spec: ElfSpec = .{
+        .text = a32(&.{ 0xe12fff1e, 0xe12fff1e }), // bx lr; bx lr
+        // Addend 4 with bit 31 clear, then addend -4 with it set.
+        .data = a32(&.{ 0x0000_0004, 0xffff_fffc }),
+        .symbols = &.{ .{ .name = "entry", .section = 1, .value = 0 }, .{ .name = "base", .section = 2, .value = 0 } },
+        .data_relocs = &.{
+            .{ .offset = 0, .symbol = 1, .kind = 42, .addend = 0 }, // R_ARM_PREL31
+            .{ .offset = 4, .symbol = 2, .kind = 42, .addend = 0 },
+        },
+    };
+    const object = try spec.build32(allocator);
+    defer allocator.free(object);
+    var host = HostSymbols{};
+    var image = try loader.Image.load(allocator, object, host.resolver());
+    defer image.deinit();
+    const entry = image.lookupAddress("entry") orelse return error.TestUnexpectedResult;
+    const data = image.lookupAddress("base") orelse return error.TestUnexpectedResult;
+    const words: *const [2]u32 = @ptrFromInt(data);
+    const to_code: u32 = @truncate(entry +% 4 -% data);
+    try testing.expectEqual(to_code & 0x7fff_ffff, words[0]);
+    // base - 4, seen from the word at base + 4.
+    try testing.expectEqual(@as(u32, @bitCast(@as(i32, -8))), words[1]);
+}
+
 test "32-bit Arm objects with the wrong class, machine or relocation sections are rejected on every host" {
     const allocator = testing.allocator;
     const spec: ElfSpec = .{

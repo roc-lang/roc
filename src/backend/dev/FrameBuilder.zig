@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const invariant = @import("base").invariant;
+const arm_exidx = @import("object/arm_exidx.zig");
 const Allocator = std.mem.Allocator;
 
 const stack_probe_page_size: u32 = 0x1000;
@@ -1074,6 +1075,16 @@ test "DeferredFrameBuilder arm32 saves used callee-saved registers at fixed fp s
     try want.ldrRegMem(.sp, .sp, 0);
     try want.ret();
     try std.testing.expectEqualSlices(u8, want.buf.items, emit.buf.items);
+}
+
+test "arm32 unwind tables read each callee-saved register from the slot the prologue stores it in" {
+    const Builder = DeferredFrameBuilder(arm32.LinuxEmit);
+    var saved: u32 = 0;
+    for (Builder.CALLEE_SAVED_SLOTS) |slot| {
+        saved |= slot.reg.listBit();
+        try std.testing.expectEqual(-slot.offset, @as(i32, @intCast(arm_exidx.savedSlotBelowFp(@intCast(@backingInt(slot.reg))))));
+    }
+    try std.testing.expectEqual(arm_exidx.saved_register_mask, saved);
 }
 
 test "DeferredFrameBuilder arm32 forms a frame size that is not a modified immediate in r12" {

@@ -35041,13 +35041,15 @@ machine-code shim runs in the platform host's process gets them from the
 shim's private compiler-rt (`src/machine_code_shim/compiler_rt.zig`).
 
 Objects are ELF32 with REL relocations, so each addend is in the field it
-patches, and carry the hard-float attribute. The dev backend emits five
-relocation kinds: `R_ARM_CALL` for a call (the linker may turn it into `blx`
-for a Thumb target, which it may not do for `R_ARM_JUMP24`), `R_ARM_ABS32`
-for an absolute word (a pointer in data, a relocatable expect site's literal
-in code, a four-byte DWARF field), the `R_ARM_MOVW_PREL_NC` and
-`R_ARM_MOVT_PREL` pair for a PC-relative address, and `R_ARM_REL32` for a
-function's address in `.eh_frame`.
+patches, and carry the hard-float attribute. The dev backend emits seven
+relocation kinds. Code and data use four: `R_ARM_CALL` for a call (the linker
+may turn it into `blx` for a Thumb target, which it may not do for
+`R_ARM_JUMP24`), `R_ARM_ABS32` for an absolute word (a pointer in data, a
+relocatable expect site's literal in code, a four-byte DWARF field), and the
+`R_ARM_MOVW_PREL_NC` and `R_ARM_MOVT_PREL` pair for a PC-relative address.
+`.eh_frame` uses `R_ARM_REL32` for a function's address. The EHABI32 unwind
+tables use `R_ARM_PREL31` for an address and `R_ARM_NONE` to name their
+personality routine (see "Unwind Tables").
 
 ### arm32 Testing
 
@@ -35064,7 +35066,7 @@ out, but qemu's Cortex-A9 has it.
   test` needs no external tool, and `zig build
   run-check-arm32-encoding-oracle` checks that the file is current.
 - `zig build run-check-arm32-link-smoke` links an object that uses each
-  relocation kind with a C `main` and checks what the linker resolved. It
+  relocation kind of code and data with a C `main` and checks what the linker resolved. It
   also checks that the arm32 Boxy runtime object leaves nothing but `roc_*`
   undefined, since a `roc app.roc` run links it without the extern builtins
   object.
@@ -35075,7 +35077,9 @@ out, but qemu's Cortex-A9 has it.
   host, so its object would only print a stored value. `zig build
   build-arm32-linked` links the same executables without running them and
   installs them to `zig-out/arm32-linked` with their expected output and
-  `run.sh`, which runs them on arm32 hardware.
+  `run.sh`, which runs them on arm32 hardware. A few cases crash, and link a
+  C++ host whose `roc_crashed` throws an exception. Its `main` must catch it
+  with its own registers unchanged, which tests the unwind tables.
 - `zig build run-test-arm32-unit` runs the sljmp, base, relocatable loader
   and machine-code shim unit tests, built for `arm32musl`, under qemu.
 - The eval test runner, built for `arm32musl` and run under qemu, runs the
@@ -38899,11 +38903,40 @@ An arm32 prologue rounds the stack pointer down, so in a function's body the
 CFA is at no fixed distance from the frame pointer or the stack pointer. The
 FDE gives it as the word the prologue stored 8 bytes above the frame pointer
 (`DW_CFA_def_cfa_expression`), and gives each saved register's place from the
-frame pointer (`DW_CFA_expression`). arm32 objects' tables serve debuggers and
-profilers that read DWARF. Exceptions on 32-bit Arm Linux use another format,
-the EHABI tables in `.ARM.exidx` and `.ARM.extab`, which the dev backend does
-not write, so a C++ exception or a Rust panic cannot cross an arm32 dev
-backend frame: the unwinder stops there and the program ends.
+frame pointer (`DW_CFA_expression`). arm32 objects' FDEs serve debuggers and
+profilers that read DWARF.
+
+C++ exceptions and Rust panics on 32-bit Arm Linux read another format: the
+tables of the Exception Handling ABI for the Arm Architecture (EHABI32). So
+every arm32 object the dev backend writes also carries those
+(`backend/dev/object/arm_exidx.zig`), and an exception a host function throws
+crosses Roc frames to a handler in the host:
+- `.ARM.exidx` is the index. It has one entry for each function, in address
+  order, reference-count helpers and entrypoint wrappers included. An entry
+  covers the code up to the next entry's, so code a function has nested inside
+  it splits the function into several entries.
+- `.ARM.extab` holds the steps that undo a frame. Every function has the same
+  frame but for the callee-saved registers it stores, so there is one table
+  entry for each set of registers, shared by all the functions that store it.
+
+The tables come from what code generation recorded about each function, its
+range and the registers it saves, never from its instructions.
+
+Bytes of the text outside every function, such as a pool of messages, get an
+index entry that stops an unwinder (`EXIDX_CANTUNWIND`). Without one, the entry
+before them would cover them too.
+
+The steps describe the frame once the prologue has built it and before the
+epilogue takes it down, which is the only state EHABI32 can describe. An
+exception is only ever thrown from a call, where that holds. An unwinder that
+starts from a signal inside a prologue or epilogue can go wrong, as it does in
+a C compiler's code for this architecture.
+
+EHABI32 makes an object name the routine that interprets its tables,
+`__aeabi_unwind_cpp_pr1`, with an `R_ARM_NONE` relocation. The reference is
+weak, because a host with no unwinder does not define the routine and GNU ld
+refuses an undefined strong symbol. Nothing is lost: LLVM's libunwind and
+GCC's libgcc both define the routine beside the unwinder that calls it.
 
 A unit image carries its frames as an `eh_frame` region in one form,
 whatever object it came from (`eh_frame.normalize`):
@@ -38984,8 +39017,12 @@ registers with the process's unwinder when the image is loaded. It is
 deregistered when the shim destroys the loaded image, including a program a
 hot reload retires. Which registration entry point a process has depends on
 how it was linked, so the shim looks the candidates up weakly and uses the
-one it finds. Compiled code the compiler runs inside its own process is
-not registered: nothing unwinds through it except the compiler's own crash
+one it finds. A run image's EHABI32 tables are not registered: registration
+covers `.eh_frame` records only, which no EHABI32 unwinder reads, so an
+exception cannot cross a run image's frames on 32-bit Arm. The relocatable
+loader still applies the tables' relocations, since it loads an object's
+allocated sections whole. Compiled code the compiler runs inside its own
+process is not registered: nothing unwinds through it except the compiler's own crash
 handling, which walks frame pointers (see "Compile-Time Constants").
 
 The native objects Roc's own build compiles for programs are built with

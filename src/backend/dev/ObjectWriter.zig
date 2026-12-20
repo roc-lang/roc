@@ -238,6 +238,15 @@ fn emitIndexed(
             var eh = try EncodedEhFrame.init(allocator, ehIsa(isa), .pcrel_sdata4, unwind);
             defer eh.deinit(allocator);
             elf.eh_frame = eh.section();
+            var arm_unwind: object.arm_exidx.Tables = .{};
+            defer arm_unwind.deinit(allocator);
+            switch (isa) {
+                .arm32 => if (unwind.functions.len != 0) {
+                    arm_unwind = try armUnwindTables(allocator, unwind.functions, @intCast(code.len));
+                    elf.setArmUnwind(arm_unwind);
+                },
+                .x86_64, .aarch64 => {},
+            }
 
             // Add symbols
             for ([_]bool{ false, true }) |global| {
@@ -409,6 +418,23 @@ fn ehIsa(isa: @import("isa.zig").Isa) object.eh_frame.Isa {
         .aarch64 => .aarch64,
         .arm32 => .arm32,
     };
+}
+
+/// The unwind tables of the arm32 functions code generation recorded, every
+/// one of which has the frame `FrameBuilder` emits.
+fn armUnwindTables(allocator: Allocator, unwind_functions: []const object.coff.FunctionInfo, text_len: u32) Allocator.Error!object.arm_exidx.Tables {
+    // A helper can sit inside the procedure it was compiled for. The index
+    // has one entry for each address, so the procedure's range is cut
+    // around it.
+    const ranges = try object.coff.splitNestedFunctions(allocator, unwind_functions);
+    defer allocator.free(ranges);
+    const functions = try allocator.alloc(object.arm_exidx.Function, ranges.len);
+    defer allocator.free(functions);
+    for (ranges, functions) |range, *function| {
+        std.debug.assert(range.uses_frame_pointer);
+        function.* = .{ .start = range.start_offset, .end = range.end_offset, .callee_saved_mask = range.callee_saved_mask };
+    }
+    return object.arm_exidx.build(allocator, functions, text_len);
 }
 
 /// Symbol information for object file generation
@@ -764,6 +790,28 @@ test "x86_64 windows object covers recorded helper ranges without symbols" {
         const pdata_size = std.mem.readInt(u32, pdata_header[16..20], .little);
         try std.testing.expectEqual(case.entries * 12, pdata_size);
     }
+}
+
+test "an arm32 object's unwind tables cover a helper emitted inside a procedure" {
+    const allocator = std.testing.allocator;
+    const code: [64]u8 = @splat(0);
+    // Both functions share one mark, which their `.eh_frame` records need.
+    const marks = [_]object.eh_frame.FrameMark{.{ .offset = 0, .state = .entry(.arm32) }};
+    const procedure: object.coff.FunctionInfo = .{ .start_offset = 0, .end_offset = 64, .prologue_size = 16, .frame_reg_offset = 0, .uses_frame_pointer = true, .stack_alloc = 0, .callee_saved_mask = 1 << 4, .marks_len = 1 };
+    const helper: object.coff.FunctionInfo = .{ .start_offset = 24, .end_offset = 40, .prologue_size = 8, .frame_reg_offset = 0, .uses_frame_pointer = true, .stack_alloc = 0, .marks_len = 1 };
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(allocator);
+    // Recorded in the order code generation finishes them.
+    try generateIndexedObjectFileWithDebug(allocator, .arm32musl, &code, .{}, 0, &.{}, &.{}, &.{}, .{ .functions = &.{ helper, procedure }, .marks = &marks }, null, &output);
+
+    const Elf = std.elf.Elf32;
+    const header = std.mem.bytesToValue(Elf.Ehdr, output.items[0..@sizeOf(Elf.Ehdr)]);
+    try std.testing.expectEqual(@as(u16, 21), header.shnum);
+    const index = std.mem.bytesToValue(Elf.Shdr, output.items[header.shoff + 18 * @sizeOf(Elf.Shdr) ..][0..@sizeOf(Elf.Shdr)]);
+    // The procedure, the helper, and the rest of the procedure, whose
+    // entry is the first one's.
+    const expected = [_][2]u32{ .{ 0, 0 }, .{ 24, 16 }, .{ 40, 0 } };
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&expected), output.items[index.offset..][0..index.size]);
 }
 
 test "ELF objects declare the OSABI their target's linker looks for" {

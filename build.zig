@@ -3311,7 +3311,7 @@ pub fn build(b: *std.Build) void {
         .source_dir = kept_arm32_linked_dir,
         .install_dir = .prefix,
         .install_subdir = "arm32-linked",
-        .exclude_extensions = &.{ ".o", ".c" },
+        .exclude_extensions = &.{ ".o", ".c", ".cpp" },
     });
     const clean_kept_arm32_linked = buildChecksRun(b, "remove-dir-tree");
     clean_kept_arm32_linked.addDirectoryArg(.{ .relative = .{ .base = .install_prefix, .sub_path = "arm32-linked" } });

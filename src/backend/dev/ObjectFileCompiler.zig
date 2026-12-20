@@ -43,6 +43,7 @@ const UnitImage = @import("UnitImage.zig");
 const Composition = @import("Composition.zig");
 const arm32 = @import("arm32/mod.zig");
 const eh_frame_mod = @import("object/eh_frame.zig");
+const arm_exidx = @import("object/arm_exidx.zig");
 const TargetUsize = @import("base").target.TargetUsize;
 
 /// Information about an entrypoint to compile
@@ -2458,6 +2459,32 @@ test "an arm32 program with too much code is refused" {
     try checkArm32Wrapped(LirCodeGenMod.LirCodeGen(.x86_64_sysv), arm32.code_limit + 4);
 }
 
+/// Check that an unwinder finds the way out of every function an arm32
+/// object defines: an index entry at its first byte that names a handling
+/// table entry.
+fn expectArm32FunctionsUnwind(object_bytes: []const u8) error{ TestExpectedEqual, TestUnexpectedResult }!void {
+    const Elf = std.elf.Elf32;
+    const header = std.mem.bytesToValue(Elf.Ehdr, object_bytes[0..@sizeOf(Elf.Ehdr)]);
+    const sections = std.mem.bytesAsSlice(Elf.Shdr, object_bytes[header.shoff..][0 .. header.shnum * @sizeOf(Elf.Shdr)]);
+    var index: []const u8 = &.{};
+    var symbols: []const u8 = &.{};
+    for (sections) |section| {
+        if (@backingInt(section.type) == 0x70000001) index = object_bytes[section.offset..][0..section.size]; // SHT_ARM_EXIDX
+        if (section.type == .SYMTAB) symbols = object_bytes[section.offset..][0..section.size];
+    }
+    var functions: usize = 0;
+    for (std.mem.bytesAsSlice(Elf.Sym, symbols)) |symbol| {
+        if (symbol.info.type != .FUNC or symbol.shndx == 0) continue;
+        functions += 1;
+        var found = false;
+        for (std.mem.bytesAsSlice([2]u32, index)) |entry| {
+            if (entry[0] == symbol.value and entry[1] != arm_exidx.cant_unwind) found = true;
+        }
+        try std.testing.expect(found);
+    }
+    try std.testing.expect(functions != 0);
+}
+
 test "an arm32 program builds, whole or composed from pieces, and so does one holding a vector" {
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -2502,6 +2529,7 @@ test "an arm32 program builds, whole or composed from pieces, and so does one ho
         var built = try compiler.compileToObjectFile(&store, &layouts, &entrypoints, &.{}, store.getProcSpecs(), .arm32musl);
         defer built.deinit();
         try std.testing.expect(std.mem.startsWith(u8, built.object_bytes, "\x7fELF"));
+        try expectArm32FunctionsUnwind(built.object_bytes);
 
         // The unit's pieces hold both procedures; composition keeps the
         // entrypoint's.
@@ -2510,5 +2538,6 @@ test "an arm32 program builds, whole or composed from pieces, and so does one ho
         var composed = try compiler.composeObject(&.{&pieces}, .arm32musl, .{ .roots = &.{} });
         defer composed.deinit();
         try std.testing.expect(std.mem.startsWith(u8, composed.object_bytes, "\x7fELF"));
+        try expectArm32FunctionsUnwind(composed.object_bytes);
     }
 }
