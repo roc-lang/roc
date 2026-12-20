@@ -5598,10 +5598,13 @@ The rules:
   (`unlisted_tags_type` on the match and destructure problems, carried through
   the deferred evaluation diagnostics).
 
-`roc bump` records the flag in the package API, so adding or removing a `..`
-is a major change, and treats adding tags to a transparent non-exhaustive
-declaration, with every existing tag's payload unchanged, as minor
-(`PackageApi.addsNonExhaustiveTags`). Docs render the backing with its `..`.
+`roc bump` records the flag of a transparent declaration in the package API,
+so adding or removing its `..` is a major change; an opaque declaration's flag
+is invisible to consumers and not recorded. Adding a tag to a non-exhaustive
+declaration is major, as for any nominal type: unification is unchanged, so a
+consumer function whose match infers exactly the declared tags as a closed
+structural row (with no default branch) accepts values of the type until it
+gains a tag. Docs render the backing with its `..`.
 The rejected and accepted sides are pinned in
 `src/check/test/exhaustiveness_test.zig` (local, imported, opaque, block-local,
 nested, destructures, parameters, `for`, constructed scrutinees, and the

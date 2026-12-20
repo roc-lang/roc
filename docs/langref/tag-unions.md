@@ -260,9 +260,15 @@ describe = |origin| match origin {
 }
 ```
 
-This applies everywhere `Origin` is matched on, including in the module that defines it. In
-return, adding a tag to `Origin` later can't break any code that matches on it, so a package
-can add one without that being a breaking change.
+This applies everywhere `Origin` is matched on, including in the module that defines it, so when
+a later version of `Origin` adds a tag, every `match` on an `Origin` already has a branch for it.
+
+Adding a tag still changes `Origin`'s type, though, so it's a breaking change for a package. For
+example, a function without a type annotation like `|o| match o { ListMap => 1, IterMap => 2 }`
+takes the structural tag union `[IterMap, ListMap]`, and
+[structural-nominal compatibility](#structural-nominal-compatibility) lets code pass it an `Origin`
+for as long as `Origin` has exactly those tags. Once `Origin` gains a tag, that call no longer
+compiles.
 
 The `_` branch here is never reported as unreachable, even though it doesn't match any tag
 `Origin` has today.

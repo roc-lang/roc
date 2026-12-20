@@ -1094,7 +1094,7 @@ fn getUnionFromType(
                 .nominal_type => |nominal| {
                     const backing_var = (try openNominalBacking(type_store, builtin_idents, resolved.var_, nominal)) orelse return .not_a_union;
                     if (declaresUnlistedTags(type_store, nominal)) {
-                        return .{ .success = try nonExhaustiveBackingUnion(allocator, type_store, backing_var, nominal) };
+                        return try nonExhaustiveBackingUnion(allocator, type_store, backing_var, nominal);
                     }
                     return getUnionFromType(allocator, type_store, builtin_idents, backing_var);
                 },
@@ -1129,31 +1129,35 @@ fn declaresUnlistedTags(type_store: *const TypeStore, nominal: types.NominalType
 
 /// The constructor family of a non-exhaustive nominal type: the tags its
 /// backing lists, then one alternative for every tag it does not list. The
-/// backing is the closed union of the listed tags, written in the declaration
-/// as a tag union.
+/// declaration writes the backing as a tag union; like any other type, one
+/// checking rejected is not a union.
 fn nonExhaustiveBackingUnion(
     allocator: std.mem.Allocator,
     type_store: *TypeStore,
     backing_var: Var,
     nominal: types.NominalType,
-) error{OutOfMemory}!Union {
-    const backing = try resolveType(type_store, backing_var);
-    var union_info: Union = switch (backing.desc.content) {
-        .structure => |flat| switch (flat) {
-            .tag_union => |tag_union| switch (try buildUnionFromTagUnion(allocator, type_store, tag_union, true)) {
-                .success => |info| info,
-                .not_a_union => unreachable, // buildUnionFromTagUnion always succeeds
+) error{OutOfMemory}!UnionResult {
+    var current = backing_var;
+    var union_info: Union = while (true) {
+        const backing = try resolveType(type_store, current);
+        switch (backing.desc.content) {
+            .alias => |alias| current = type_store.getAliasBackingVar(alias),
+            .structure => |flat| switch (flat) {
+                .tag_union => |tag_union| switch (try buildUnionFromTagUnion(allocator, type_store, tag_union, true)) {
+                    .success => |info| break info,
+                    .not_a_union => unreachable, // buildUnionFromTagUnion always succeeds
+                },
+                .empty_tag_union => break .{
+                    .alternatives = try unlistedTagsAlternatives(allocator, &.{}),
+                    .render_as = .tag,
+                },
+                .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record => return .not_a_union,
             },
-            .empty_tag_union => .{
-                .alternatives = try unlistedTagsAlternatives(allocator, &.{}),
-                .render_as = .tag,
-            },
-            .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record => unreachable, // a non-exhaustive declaration's backing is a tag union
-        },
-        .flex, .rigid, .alias, .field_presence, .err => unreachable, // a non-exhaustive declaration's backing is a tag union
+            .flex, .rigid, .field_presence, .err => return .not_a_union,
+        }
     };
     union_info.non_exhaustive_nominal = nominal.ident.ident_idx;
-    return union_info;
+    return .{ .success = union_info };
 }
 
 /// `listed` followed by the one alternative that stands for every tag a union
@@ -3378,8 +3382,9 @@ const ExhaustiveCtx = struct {
                                 if (args.len == 1 and try ctx.inhabited(args[0])) try pushReachVar(allocator, store, &pending, &visited, args[0]);
                                 break :expand;
                             }
-                            if (declaresUnlistedTags(store, nominal)) return true;
+                            // Only a backing the walk can open splits into its tags.
                             current = (try openNominalBacking(store, idents, resolved.var_, nominal)) orelse break :expand;
+                            if (declaresUnlistedTags(store, nominal)) return true;
                         },
                         .tag_union => |tag_union| {
                             const union_info = switch (try buildUnionFromTagUnion(allocator, store, tag_union, false)) {
@@ -3475,9 +3480,11 @@ const ExhaustiveCtx = struct {
                             unlisted_tags_of = if (declaresUnlistedTags(store, nominal)) nominal else null;
                         },
                         .tag_union => |tag_union| {
-                            const union_info = if (unlisted_tags_of) |nominal|
+                            const union_result = if (unlisted_tags_of) |nominal|
                                 try nonExhaustiveBackingUnion(allocator, store, resolved.var_, nominal)
-                            else switch (try buildUnionFromTagUnion(allocator, store, tag_union, false)) {
+                            else
+                                try buildUnionFromTagUnion(allocator, store, tag_union, false);
+                            const union_info = switch (union_result) {
                                 .success => |info| info,
                                 .not_a_union => break :expand,
                             };

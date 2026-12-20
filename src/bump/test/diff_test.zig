@@ -319,7 +319,7 @@ fn tagsNominalApi(tags_in: []const struct { []const u8, []const u8 }, non_exhaus
     return api;
 }
 
-test "adding a tag to a non-exhaustive union backing is minor" {
+test "adding a tag to a non-exhaustive union backing is major" {
     var old = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, true, 0);
     defer old.deinit();
     var new = try tagsNominalApi(&.{ .{ "Blue", "" }, .{ "Green", "" }, .{ "Red", "" } }, true, 0);
@@ -329,28 +329,12 @@ test "adding a tag to a non-exhaustive union backing is minor" {
     try new.normalize();
     var result = try diff_mod.diff(gpa, &old, &new);
     defer result.deinit();
-    try std.testing.expectEqual(Magnitude.minor, result.magnitude);
+    // An unannotated consumer function can match on exactly these tags
+    // without a default branch and still accept this type's values.
+    try std.testing.expectEqual(Magnitude.major, result.magnitude);
     try std.testing.expectEqual(@as(usize, 1), result.changes.len);
     try std.testing.expectEqualStrings(":= [Green, Red, ..]", result.changes[0].old_rendered.?);
     try std.testing.expectEqualStrings(":= [Blue, Green, Red, ..]", result.changes[0].new_rendered.?);
-}
-
-test "adding a tag before a generic tag of a non-exhaustive union backing is minor" {
-    var old = try tagsNominalApi(&.{ .{ "B", "a" }, .{ "C", "b" } }, true, 2);
-    defer old.deinit();
-    var new = try tagsNominalApi(&.{ .{ "A", "b" }, .{ "B", "a" }, .{ "C", "b" } }, true, 2);
-    defer new.deinit();
-
-    try std.testing.expectEqual(Magnitude.minor, try diffMagnitude(&old, &new));
-}
-
-test "adding a tag while moving a payload to another parameter of a non-exhaustive union backing is major" {
-    var old = try tagsNominalApi(&.{.{ "A", "b" }}, true, 2);
-    defer old.deinit();
-    var new = try tagsNominalApi(&.{ .{ "A", "a" }, .{ "B", "b" } }, true, 2);
-    defer new.deinit();
-
-    try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
 }
 
 test "swapping the parameters two payloads use is major" {
@@ -362,6 +346,23 @@ test "swapping the parameters two payloads use is major" {
     try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
 }
 
+test "a union backing split across extensions compares and renders like the same backing in one piece" {
+    var old = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, true, 0);
+    defer old.deinit();
+    var new = PackageApi.init(gpa);
+    defer new.deinit();
+    const rest = try new.addType(.{ .tag_union = .{ .tags = try new.allocator().dupe(PackageApi.Tag, &.{.{ .name = "Green", .args = &.{} }}), .ext = null } });
+    const backing = try new.addType(.{ .tag_union = .{ .tags = try new.allocator().dupe(PackageApi.Tag, &.{.{ .name = "Red", .args = &.{} }}), .ext = rest } });
+    const module = try new.addModule("M");
+    try new.addItem(module, .{ .path = "M", .kind = .{ .nominal = .{ .formals = &.{}, .is_opaque = false, .non_exhaustive = true, .backing = backing } } });
+
+    try std.testing.expectEqual(Magnitude.patch, try diffMagnitude(&old, &new));
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    try new.renderItemSignature(gpa, new.modules.items[0].items.items[0], &out.writer);
+    try std.testing.expectEqualStrings(":= [Green, Red, ..]", out.written());
+}
+
 test "removing a tag from a non-exhaustive union backing is major" {
     var old = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, true, 0);
     defer old.deinit();
@@ -371,28 +372,10 @@ test "removing a tag from a non-exhaustive union backing is major" {
     try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
 }
 
-test "adding a tag while changing another's payload in a non-exhaustive union backing is major" {
-    var old = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, true, 0);
-    defer old.deinit();
-    var new = try tagsNominalApi(&.{ .{ "Blue", "" }, .{ "Green", "Str" }, .{ "Red", "" } }, true, 0);
-    defer new.deinit();
-
-    try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
-}
-
 test "declaring a union backing non-exhaustive is major" {
     var old = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, false, 0);
     defer old.deinit();
     var new = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, true, 0);
-    defer new.deinit();
-
-    try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
-}
-
-test "adding a tag while declaring a union backing non-exhaustive is major" {
-    var old = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, false, 0);
-    defer old.deinit();
-    var new = try tagsNominalApi(&.{ .{ "Blue", "" }, .{ "Green", "" }, .{ "Red", "" } }, true, 0);
     defer new.deinit();
 
     try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));

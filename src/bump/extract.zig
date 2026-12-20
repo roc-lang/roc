@@ -496,7 +496,7 @@ const Extractor = struct {
         return .{ .nominal = .{
             .formals = formals,
             .is_opaque = nominal.is_opaque,
-            .non_exhaustive = non_exhaustive,
+            .non_exhaustive = non_exhaustive and !nominal.is_opaque,
             .backing = if (backing) |backing_ty|
                 try self.convertType(view, names, backing_ty, &memo)
             else

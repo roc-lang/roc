@@ -335,7 +335,7 @@ The compiler already knows that value, so the `match` only has to handle it.
 A [non-exhaustive tag union](tag-unions#non-exhaustive-tag-unions) (a nominal tag union whose tags
 end with `..`) always needs a branch for tags it doesn't list yet, such as `_`, even when the
 `match` has a branch for every tag it lists today, and even when its value is computed at compile
-time. That's what lets its author add tags later without breaking your code.
+time. That way, when the type gains a tag later, every `match` on it already has a branch for it.
 
 The compiler also tells you about branches that can never match, because every value they'd
 match was already handled by earlier branches. Here, the `Ok(_)` branch can never be reached:
