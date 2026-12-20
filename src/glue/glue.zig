@@ -25,7 +25,7 @@
 const std = @import("std");
 const collections = @import("collections");
 const builtin = @import("builtin");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const Allocator = std.mem.Allocator;
 const base = @import("base");
 const parse = @import("parse");
@@ -52,6 +52,7 @@ const RocStr = builtins.str.RocStr;
 const RocList = builtins.list.RocList;
 
 const eval_mod = @import("eval");
+const unbundle = @import("unbundle");
 
 /// Backend used to execute the glue spec.
 pub const GlueOpt = enum {
@@ -361,21 +362,30 @@ fn rocGlueInner(gpa: Allocator, stderr: *std.Io.Writer, stdout: *std.Io.Writer, 
         return;
     }
 
-    std.Io.Dir.cwd().createDirPath(std_io, args.output_dir) catch {
+    // Each name is a file to create in the output directory, so every name
+    // is checked before any file is written.
+    for (files) |file| {
+        if (!unbundle.isPortableFileName(file.name)) {
+            stderr.print("Error: The glue spec returned the file name \"{s}\", which is not a plain file name. Each file name must name a file directly inside the output directory.\n", .{file.name}) catch {};
+            return error.CompilationFailed;
+        }
+    }
+
+    var output_dir = std.Io.Dir.cwd().createDirPathOpen(std_io, args.output_dir, .{}) catch {
         printPath(gpa, stderr, "Error: Could not create output directory: {s}\n", args.output_dir, args.report_config) catch {};
         return error.CompilationFailed;
     };
+    defer output_dir.close(std_io);
 
     stdout.print("Glue spec returned {d} file(s):\n", .{files.len}) catch {};
     for (files) |file| {
-        const file_name = file.name;
-        const file_path = std.fs.path.join(gpa, &.{ args.output_dir, file_name }) catch {
+        const file_path = std.fs.path.join(gpa, &.{ args.output_dir, file.name }) catch {
             return error.OutOfMemory;
         };
         defer gpa.free(file_path);
 
-        std.Io.Dir.cwd().writeFile(std_io, .{
-            .sub_path = file_path,
+        output_dir.writeFile(std_io, .{
+            .sub_path = file.name,
             .data = file.content,
         }) catch {
             printPath(gpa, stderr, "Error: Could not write file '{s}'\n", file_path, args.report_config) catch {};
@@ -1009,7 +1019,27 @@ fn loadVerifiedGluePlugin(
     expected: *const GluePluginStampV1,
     report_errors: bool,
 ) GlueError!eval_mod.object_image.Image {
-    var image = eval_mod.object_image.load(gpa, plugin.bytes) catch |err| switch (err) {
+    var parse_arena = std.heap.ArenaAllocator.init(gpa);
+    defer parse_arena.deinit();
+    const parsed = eval_mod.object_image.parse(parse_arena.allocator(), plugin.bytes) catch |err|
+        return gluePluginLoadFailed(stderr, err, report_errors);
+
+    // The stamp is plain data, so it is compared before any of the plugin's
+    // code is mapped, let alone run.
+    const actual = parsed.globalBytes("roc_plugin_stamp_v1", @sizeOf(GluePluginStampV1));
+    if (actual == null or !std.mem.eql(u8, actual.?, std.mem.asBytes(expected))) {
+        if (report_errors) {
+            stderr.print("Error verifying the compiled glue plugin stamp: GluePluginStampMismatch\n", .{}) catch {};
+        }
+        return error.GluePluginStampMismatch;
+    }
+
+    return eval_mod.object_image.loadParsed(gpa, parsed) catch |err|
+        return gluePluginLoadFailed(stderr, err, report_errors);
+}
+
+fn gluePluginLoadFailed(stderr: *std.Io.Writer, err: eval_mod.object_image.LoadError, report_errors: bool) GlueError {
+    switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnsupportedObject,
         error.MalformedObject,
@@ -1023,23 +1053,6 @@ fn loadVerifiedGluePlugin(
             }
             return error.GluePluginUnavailable;
         },
-    };
-    errdefer image.deinit();
-    verifyGluePluginStamp(&image, expected) catch |err| {
-        if (report_errors) {
-            stderr.print("Error verifying the compiled glue plugin stamp: {s}\n", .{@errorName(err)}) catch {};
-        }
-        return err;
-    };
-    return image;
-}
-
-fn verifyGluePluginStamp(image: *const eval_mod.object_image.Image, expected: *const GluePluginStampV1) GlueError!void {
-    const StampFn = *const fn () callconv(.c) *const GluePluginStampV1;
-    const stamp_fn = image.lookup(StampFn, "roc_plugin_stamp_v1") orelse return error.GluePluginStampMismatch;
-    const actual = stamp_fn();
-    if (!std.mem.eql(u8, std.mem.asBytes(actual), std.mem.asBytes(expected))) {
-        return error.GluePluginStampMismatch;
     }
 }
 
@@ -1100,6 +1113,45 @@ test "glue plugin output hash includes specialization strategy" {
     try std.testing.expect(!std.mem.eql(u8, &lss_hash, &boxy_hash));
 }
 
+// A plugin's stamp is data outside its code, so a plugin built for another
+// compiler is refused before any of its code is mapped or run.
+test "glue plugin stamp is read-only data checked before loading" {
+    if (builtin.target.os.tag == .freestanding) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var diagnostics = std.Io.Writer.Allocating.init(gpa);
+    defer diagnostics.deinit();
+    var spec = compileGlueSpec(gpa, &diagnostics.writer, "src/glue/src/DebugGlue.roc", true, reporting.ReportingConfig.initMarkdown(), .lss, std.testing.io) catch |err| {
+        std.debug.print("{s}", .{diagnostics.written()});
+        return err;
+    };
+    defer spec.deinit(gpa);
+    const stamp = gluePluginStamp(spec.root_artifact.executableIdentity(), .lss);
+    const plugin = BuiltGluePlugin{ .bytes = try buildGluePlugin(gpa, &spec.lowered, .{
+        .root = CheckedArtifact.loweringViewWithRelations(spec.root_artifact, spec.relation_artifacts),
+        .imports = spec.imported_artifacts,
+    }, spec.glue_proc, spec.arg_layouts, stamp, .size, std.testing.io) };
+    defer plugin.deinit(gpa);
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const parsed = try eval_mod.object_image.parse(arena.allocator(), plugin.bytes);
+    var stamp_symbols: usize = 0;
+    for (parsed.symbols) |symbol| {
+        if (!std.mem.eql(u8, symbol.name, "roc_plugin_stamp_v1")) continue;
+        stamp_symbols += 1;
+        try std.testing.expect(symbol.kind == .defined and symbol.global);
+        try std.testing.expect(parsed.sections[symbol.section].kind == .readonly);
+    }
+    try std.testing.expectEqual(@as(usize, 1), stamp_symbols);
+    const stamp_bytes = parsed.globalBytes("roc_plugin_stamp_v1", @sizeOf(GluePluginStampV1)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&stamp), stamp_bytes);
+
+    var image = try loadVerifiedGluePlugin(gpa, &diagnostics.writer, plugin, &stamp, false);
+    image.deinit();
+    const other_stamp = gluePluginStamp(spec.root_artifact.executableIdentity(), .boxy);
+    try std.testing.expectError(error.GluePluginStampMismatch, loadVerifiedGluePlugin(gpa, &diagnostics.writer, plugin, &other_stamp, false));
+}
+
 fn hashTarget() [32]u8 {
     var hasher = std.crypto.hash.Blake3.init(.{});
     hashTaggedBytes(&hasher, "roc-target", RocTarget.detectNative().toName());
@@ -1116,8 +1168,9 @@ fn hashTarget() [32]u8 {
 
 fn hashCompiler() [32]u8 {
     var hasher = std.crypto.hash.Blake3.init(.{});
-    hashTaggedBytes(&hasher, "compiler-version", build_options.compiler_compatibility_id);
-    hashTaggedBytes(&hasher, "compiler-artifact-hash", &build_options.compiler_artifact_hash);
+    const artifact_hash = compiler_identity.artifactHash();
+    hashTaggedBytes(&hasher, "compiler-version", compiler_identity.compatibilityId());
+    hashTaggedBytes(&hasher, "compiler-artifact-hash", &artifact_hash);
     var digest: [32]u8 = undefined;
     hasher.final(&digest);
     return digest;
@@ -1852,16 +1905,14 @@ const TypeTable = struct {
         artifact: *const CheckedArtifact.CheckedModuleArtifact,
         checked_type: CheckedArtifact.CheckedTypeId,
     ) Allocator.Error!BoundSource {
-        var cur = BoundSource{ .artifact = artifact, .checked_type = checked_type };
-        // Follow the binding chain: a nested opening can bind a formal to an
-        // outer formal, which is bound in turn to a concrete argument.
-        while (self.template_bindings.count() != 0) {
-            const key = TypeTableKey{ .artifact_key = cur.artifact.key, .checked_type = cur.checked_type };
-            const bound = self.template_bindings.get(key) orelse break;
-            cur = bound;
-        }
-        cur.checked_type = try cur.artifact.typesView().canonicalId(cur.checked_type);
-        return cur;
+        // A binding already holds its argument resolved through the bindings
+        // in force where the application was opened (`bindNominalFormals`),
+        // so one lookup answers it. Following a bound source as a key again
+        // would read a formal of an outer opening as one of an inner opening
+        // of the same declaration.
+        const key = TypeTableKey{ .artifact_key = artifact.key, .checked_type = checked_type };
+        if (self.template_bindings.get(key)) |bound| return bound;
+        return .{ .artifact = artifact, .checked_type = try artifact.typesView().canonicalId(checked_type) };
     }
 
     fn bindNominalFormals(
@@ -1869,22 +1920,31 @@ const TypeTable = struct {
         artifact: *const CheckedArtifact.CheckedModuleArtifact,
         nominal: CheckedArtifact.CheckedNominalType,
         lookup: NominalDeclarationLookup,
+        resolved_args: []BoundSource,
         saved: []?BoundSource,
         bound_formals: []bool,
     ) Allocator.Error!void {
         const formals = lookup.declaration.formalArgs(&lookup.artifact.checked_types);
-        if (formals.len != nominal.args.len) glueInvariant("nominal application arity disagreed with its declaration in glue metadata opening", .{});
+        if (formals.len != nominal.args.len) glueInvariant("nominal application arity disagreed with its declaration in glue nominal opening", .{});
 
-        for (formals, nominal.args, saved, bound_formals) |formal, arg, *slot, *is_bound| {
+        // Resolve every argument through the enclosing bindings before binding
+        // any formal: the substitution is simultaneous, so an argument that
+        // mentions a formal this opening rebinds still means the enclosing
+        // binding of it.
+        for (nominal.args, resolved_args) |arg, *resolved| {
+            resolved.* = try self.substituteFormal(artifact, arg);
+        }
+        for (formals, resolved_args, saved, bound_formals) |formal, resolved, *slot, *is_bound| {
             const fkey = TypeTableKey{ .artifact_key = lookup.artifact.key, .checked_type = formal };
-            const resolved = try self.substituteFormal(artifact, arg);
+            // A polymorphic application binds a formal to itself; leaving it
+            // unbound resolves it as the rigid it is.
             if (checkedArtifactKeysEqual(resolved.artifact.key, fkey.artifact_key) and resolved.checked_type == fkey.checked_type) {
                 is_bound.* = false;
                 continue;
             }
             is_bound.* = true;
             slot.* = self.template_bindings.get(fkey);
-            try self.template_bindings.put(fkey, .{ .artifact = resolved.artifact, .checked_type = resolved.checked_type });
+            try self.template_bindings.put(fkey, resolved);
         }
     }
 
@@ -2034,11 +2094,13 @@ const TypeTable = struct {
             .alias => |alias| return try self.collectRecordFieldsForRootBound(src.artifact, alias.backing, fields),
             .nominal => |nominal| {
                 const lookup = self.nominalDeclarationFor(src.artifact, nominal) orelse return false;
+                const resolved_args = try self.gpa.alloc(BoundSource, nominal.args.len);
+                defer self.gpa.free(resolved_args);
                 const saved = try self.gpa.alloc(?BoundSource, nominal.args.len);
                 defer self.gpa.free(saved);
                 const bound_formals = try self.gpa.alloc(bool, nominal.args.len);
                 defer self.gpa.free(bound_formals);
-                try self.bindNominalFormals(src.artifact, nominal, lookup, saved, bound_formals);
+                try self.bindNominalFormals(src.artifact, nominal, lookup, resolved_args, saved, bound_formals);
                 defer self.restoreNominalFormals(lookup, saved, bound_formals);
                 return try self.collectRecordFieldsForRootBound(lookup.artifact, lookup.declaration.backing, fields);
             },
@@ -3671,48 +3733,21 @@ const TypeTable = struct {
             // Open the declaration's backing TEMPLATE with the application's
             // args substituted for the declaration's formals (issue #9983).
             const decl = lookup.declaration;
-            const formals = decl.formalArgs(&lookup.artifact.checked_types);
-            if (formals.len != nominal.args.len) glueInvariant("nominal application arity disagreed with its declaration in glue backing opening", .{});
-
-            // Resolve the application's args through the CURRENT (outer)
-            // bindings before this open's bindings shadow anything, giving the
-            // open its concrete identity.
-            const resolved_arg_keys = try self.gpa.alloc(TypeTableKey, nominal.args.len);
-            defer self.gpa.free(resolved_arg_keys);
-            for (nominal.args, resolved_arg_keys) |arg, *arg_key| {
-                const resolved = try self.substituteFormal(artifact, arg);
-                arg_key.* = .{ .artifact_key = resolved.artifact.key, .checked_type = resolved.checked_type };
-            }
-
-            const saved = try self.gpa.alloc(?BoundSource, formals.len);
+            const resolved_args = try self.gpa.alloc(BoundSource, nominal.args.len);
+            defer self.gpa.free(resolved_args);
+            const saved = try self.gpa.alloc(?BoundSource, nominal.args.len);
             defer self.gpa.free(saved);
-            const bound_formals = try self.gpa.alloc(bool, formals.len);
+            const bound_formals = try self.gpa.alloc(bool, nominal.args.len);
             defer self.gpa.free(bound_formals);
-            for (formals, nominal.args, saved, bound_formals) |formal, arg, *slot, *is_bound| {
-                const fkey = TypeTableKey{ .artifact_key = lookup.artifact.key, .checked_type = formal };
-                // A polymorphic application binds a formal to itself (arg == formal,
-                // a bare rigid). Skip it: leaving the formal unbound resolves it as
-                // a rigid in-context and avoids a self-referential binding cycle.
-                const resolved = try self.substituteFormal(artifact, arg);
-                if (std.meta.eql(resolved.artifact.key, fkey.artifact_key) and resolved.checked_type == fkey.checked_type) {
-                    is_bound.* = false;
-                    continue;
-                }
-                is_bound.* = true;
-                slot.* = self.template_bindings.get(fkey);
-                try self.template_bindings.put(fkey, .{ .artifact = artifact, .checked_type = arg });
-            }
-            defer {
-                for (formals, saved, bound_formals) |formal, slot, is_bound| {
-                    if (!is_bound) continue;
-                    const fkey = TypeTableKey{ .artifact_key = lookup.artifact.key, .checked_type = formal };
-                    if (slot) |prev| {
-                        const binding = self.template_bindings.getPtr(fkey) orelse unreachable; // the loop above put fkey, and nested bindings of it only overwrite it
-                        binding.* = prev;
-                    } else {
-                        _ = self.template_bindings.remove(fkey);
-                    }
-                }
+            try self.bindNominalFormals(artifact, nominal, lookup, resolved_args, saved, bound_formals);
+            defer self.restoreNominalFormals(lookup, saved, bound_formals);
+
+            // The arguments resolved through the enclosing bindings give the
+            // open its concrete identity.
+            const resolved_arg_keys = try self.gpa.alloc(TypeTableKey, resolved_args.len);
+            defer self.gpa.free(resolved_arg_keys);
+            for (resolved_args, resolved_arg_keys) |resolved, *arg_key| {
+                arg_key.* = .{ .artifact_key = resolved.artifact.key, .checked_type = resolved.checked_type };
             }
 
             const prev_ctx = self.open_ctx;
@@ -5424,6 +5459,65 @@ test "Str.from_utf8 in a dev glue plugin accepts well-formed text and rejects il
     var expected: [9 * "ok ok err\n".len]u8 = undefined;
     for (0..9) |line| @memcpy(expected[line * "ok ok err\n".len ..][0.."ok ok err\n".len], "ok ok err\n");
     try std.testing.expectEqualStrings(&expected, result);
+}
+
+// A `File` names a file to create in the output directory, so a name that
+// reaches outside it is refused, and no file of the result is written.
+test "glue refuses file names that leave the output directory" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.roc", .data =
+        \\platform "names-probe"
+        \\    requires {} { main : U64 -> U64 }
+        \\    exposes []
+        \\    packages {}
+        \\    provides { "roc_probe": probe }
+        \\    targets: {}
+        \\
+        \\probe : U64 -> U64
+        \\probe = |n| main(n)
+    });
+    const platform_path = try tmp.dir.realPathFileAlloc(io, "main.roc", gpa);
+    defer gpa.free(platform_path);
+    try tmp.dir.createDirPath(io, "out");
+    const out_dir = try tmp.dir.realPathFileAlloc(io, "out", gpa);
+    defer gpa.free(out_dir);
+
+    for ([_][]const u8{ "../escaped.txt", "sub/../../escaped.txt", "..\\\\escaped.txt" }) |name| {
+        var spec_source = std.Io.Writer.Allocating.init(gpa);
+        defer spec_source.deinit();
+        try spec_source.writer.print(
+            \\app [make_glue] {{ pf: platform glue }}
+            \\
+            \\import pf.Types
+            \\import pf.File
+            \\
+            \\make_glue : List(Types) -> Try(List(File), Str)
+            \\make_glue = |_| Ok([{{ name: "kept.txt", content: "kept" }}, {{ name: "{s}", content: "escaped" }}])
+        , .{name});
+        try tmp.dir.writeFile(io, .{ .sub_path = "Spec.roc", .data = spec_source.written() });
+        const spec_path = try tmp.dir.realPathFileAlloc(io, "Spec.roc", gpa);
+        defer gpa.free(spec_path);
+
+        var stderr = std.Io.Writer.Allocating.init(gpa);
+        defer stderr.deinit();
+        var stdout = std.Io.Writer.Allocating.init(gpa);
+        defer stdout.deinit();
+        try std.testing.expectError(error.CompilationFailed, rocGlue(gpa, &stderr.writer, &stdout.writer, .{
+            .glue_spec = spec_path,
+            .output_dir = out_dir,
+            .platform_path = platform_path,
+            .report_config = reporting.ReportingConfig.initMarkdown(),
+            .opt = .dev,
+            .no_cache = true,
+        }, io));
+
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "escaped.txt", .{}));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "out/..\\escaped.txt", .{}));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "out/kept.txt", .{}));
+    }
 }
 
 // Lock the schema-directed marshaller against the actual checked glue platform.

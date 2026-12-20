@@ -1,8 +1,9 @@
 //! Reference-counted wrapper for BuildEnv used by the LSP.
 //!
 //! This is a small ownership layer that ensures a BuildEnv is only deinitialized
-//! once all logical owners (build_env, previous_build_env, snapshot) have
-//! released it. Debug tracking records who retains/releases to catch mismatches.
+//! once all logical owners (the syntax checker's current build and any request
+//! still reading it) have released it. Debug tracking records who
+//! retains/releases to catch mismatches.
 
 const std = @import("std");
 const compile = @import("compile");

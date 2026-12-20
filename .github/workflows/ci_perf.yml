@@ -9,7 +9,7 @@ name: Perf
 # Compares the release roc of a PR ("head", built from the merge commit) with
 # that of its base (the merge commit's first parent) on Linux, macOS and
 # Windows, by running ci/perf/bench.roc. ci_manager.yml calls this once
-# ci_perf_build.yml and `bsd-build-hello-world` have built the binaries.
+# ci_perf_build.yml and `bsd-build-all-syntax` have built the binaries.
 #
 #   perf-screen (linux, macos, windows) ─> perf-triage
 #     ─> perf-confirm (only the OSes with flagged benchmarks) ─> perf-report

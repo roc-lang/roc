@@ -45,8 +45,9 @@ pub const IntrinsicId = enum(u8) {
     };
 
     /// Arity for intrinsics whose implementation is emitted at each checked
-    /// call site. Null identifies wrappers lowered through another explicit
-    /// checked protocol.
+    /// call site, and as the body of the wrapper procedure a use of the
+    /// intrinsic as a function value specializes. Null identifies wrappers
+    /// lowered through another explicit checked protocol.
     pub fn callsiteArity(self: IntrinsicId) ?u8 {
         return switch (self) {
             .str_inspect, .structural_eq => null,
@@ -234,6 +235,7 @@ fn replaceProvidedByCompilerLowLevels(env: *ModuleEnv) (Allocator.Error || error
         .{ "u8_list_reserve_for_append", .list_reserve_for_append },
         .{ "list_release_excess_capacity", .list_release_excess_capacity },
         .{ "list_clear", .list_clear },
+        .{ "list_reverse", .list_reverse },
         .{ "Builtin.List.drop_at", .list_drop_at },
         .{ "Builtin.List.sublist", .list_sublist },
         .{ "Builtin.List.prepend", .list_prepend },
@@ -247,6 +249,7 @@ fn replaceProvidedByCompilerLowLevels(env: *ModuleEnv) (Allocator.Error || error
         .{ "list_map_write_unsafe", .list_map_write_unsafe },
         .{ "list_move_out_unsafe", .list_move_out_unsafe },
         .{ "list_move_in_unsafe", .list_map_write_unsafe },
+        .{ "list_set_len_unsafe", .list_set_len_unsafe },
         .{ "list_owned_unique", .list_owned_unique },
         .{ "list_item_size_at_most", .list_item_size_at_most },
         .{ "plus_infallible", .num_int_add_proven_cannot_overflow },
@@ -277,6 +280,7 @@ fn replaceProvidedByCompilerLowLevels(env: *ModuleEnv) (Allocator.Error || error
         .{ "crypto_blake3_hasher_empty", .crypto_blake3_hasher_empty },
         .{ "crypto_blake3_hasher_write", .crypto_blake3_hasher_write },
         .{ "crypto_blake3_hasher_finish", .crypto_blake3_hasher_finish },
+        .{ "crypto_digest_is_eq", .crypto_digest_is_eq },
     }) |entry| {
         try putLowLevel(&low_level_map, env, entry[0], entry[1]);
     }

@@ -234,6 +234,14 @@ test "NodeStore round trip - Statement" {
     });
     try statements.append(gpa, AST.Statement{
         .expect = .{
+            .kind = .pure,
+            .body = rand_idx(random, AST.Expr.Idx),
+            .region = rand_region(random),
+        },
+    });
+    try statements.append(gpa, AST.Statement{
+        .expect = .{
+            .kind = .effectful,
             .body = rand_idx(random, AST.Expr.Idx),
             .region = rand_region(random),
         },
@@ -859,6 +867,12 @@ test "NodeStore round trip - Expr" {
         .tuple_access = .{
             .expr = rand_idx(random, AST.Expr.Idx),
             .elem_token = rand_token_idx(random),
+            .region = rand_region(random),
+        },
+    });
+    try expressions.append(gpa, AST.Expr{
+        .incomplete_access = .{
+            .expr = rand_idx(random, AST.Expr.Idx),
             .region = rand_region(random),
         },
     });

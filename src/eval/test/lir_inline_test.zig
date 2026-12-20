@@ -161,6 +161,13 @@ const LowerModuleOptions = struct {
     imports: []const helpers.ModuleSource = &.{},
 };
 
+/// An inline mode with the SpecConstr clone-inlining scope it is lowered
+/// under. `.wrappers_and_source_single_use` requires `.no_calls`.
+const InlineSetting = struct {
+    mode: lir.CheckedPipeline.InlineMode,
+    clone_inlining: lir.CheckedPipeline.SpecConstrCloneInlining,
+};
+
 fn lowerModuleWithOptions(
     allocator: Allocator,
     source: []const u8,
@@ -1949,8 +1956,8 @@ fn expectRootTargetHasCalls(
     try std.testing.expect(target_calls.len > 0);
 }
 
-fn nestedSite(def: postcheck.Monotype.Ast.NestedDef) ?postcheck.Monotype.Ast.NestedFn {
-    return switch (def.fn_def.fn_def) {
+fn nestedSite(template: postcheck.Monotype.Ast.FnTemplate) ?postcheck.Monotype.Ast.NestedFn {
+    return switch (template.fn_def) {
         .nested => |site| site,
         .local_template,
         .imported_template,
@@ -3311,11 +3318,13 @@ test "nested function specializations keep equal types at different sites distin
     var found_distinct_sites = false;
     const nested_defs = lowered.mono.nestedDefsView();
     for (nested_defs, 0..) |lhs, lhs_index| {
-        const lhs_site = nestedSite(lhs) orelse continue;
+        const lhs_template = lowered.mono.fnSource(lhs.fn_id);
+        const lhs_site = nestedSite(lhs_template) orelse continue;
         for (nested_defs[lhs_index + 1 ..]) |rhs| {
-            const rhs_site = nestedSite(rhs) orelse continue;
+            const rhs_template = lowered.mono.fnSource(rhs.fn_id);
+            const rhs_site = nestedSite(rhs_template) orelse continue;
             if (!sameNestedSourceSite(lhs_site, rhs_site) and
-                try lowered.mono.types.typeEql(&lowered.mono.names, lhs.fn_def.mono_fn_ty, rhs.fn_def.mono_fn_ty))
+                try lowered.mono.types.typeEql(&lowered.mono.names, lhs_template.mono_fn_ty, rhs_template.mono_fn_ty))
             {
                 found_distinct_sites = true;
             }
@@ -3345,11 +3354,13 @@ test "one nested function site specializes at multiple closed function types" {
     var found_same_site_distinct_types = false;
     const nested_defs = lowered.mono.nestedDefsView();
     for (nested_defs, 0..) |lhs, lhs_index| {
-        const lhs_site = nestedSite(lhs) orelse continue;
+        const lhs_template = lowered.mono.fnSource(lhs.fn_id);
+        const lhs_site = nestedSite(lhs_template) orelse continue;
         for (nested_defs[lhs_index + 1 ..]) |rhs| {
-            const rhs_site = nestedSite(rhs) orelse continue;
+            const rhs_template = lowered.mono.fnSource(rhs.fn_id);
+            const rhs_site = nestedSite(rhs_template) orelse continue;
             if (!sameNestedSourceSite(lhs_site, rhs_site)) continue;
-            if (lhs.fn_def.mono_fn_ty != rhs.fn_def.mono_fn_ty) {
+            if (lhs_template.mono_fn_ty != rhs_template.mono_fn_ty) {
                 found_same_site_distinct_types = true;
             }
         }
@@ -3530,6 +3541,55 @@ test "single-use block helper with statements is inlined" {
         \\main : U64
         \\main = wrapper(41)
     , "wrapper", true);
+}
+
+test "issue 13627 a function called with a different closure at each site stays out of line" {
+    // Repro for https://github.com/roc-lang/roc/issues/13627.
+    // `show` is called at three sites, each passing a boxed record whose
+    // `read` is a lambda no other site passes. Every instance of `show` has
+    // one call, but the program calls `show` three times, so its body must
+    // stay a procedure rather than be copied into `main` at every site.
+    const source =
+        \\Err := [Missing(Str), Wrong(Str, I64), Short(U64)]
+        \\
+        \\Prep : { sql : Str, read : List(Str) -> Try(U64, Err) }
+        \\
+        \\reader : Str -> (List(Str) -> Try(U64, Err))
+        \\reader = |tag| |rows| if rows.len() > 1000 Err(Err.Missing(tag)) else Ok(rows.len())
+        \\
+        \\show : Str, Box(Prep) -> Str
+        \\show = |label, bp| {
+        \\    p = Box.unbox(bp)
+        \\    match (p.read)([label]) {
+        \\        Ok(_) => "#${label} ${p.sql}"
+        \\        Err(e) => "#${label} ${Str.inspect(e)}"
+        \\    }
+        \\}
+        \\
+        \\q0 : I64 -> Box(Prep)
+        \\q0 = |n| Box.box({ sql: "a ${n.to_str()}", read: |rows| reader("t0")(rows) })
+        \\
+        \\q1 : I64 -> Box(Prep)
+        \\q1 = |n| Box.box({ sql: "b ${n.to_str()}", read: |rows| reader("t1")(rows) })
+        \\
+        \\q2 : I64 -> Box(Prep)
+        \\q2 = |n| Box.box({ sql: "c ${n.to_str()}", read: |rows| reader("t2")(rows) })
+        \\
+        \\main : I64 -> Str
+        \\main = |n| Str.concat(Str.concat(show("q0", q0(n)), show("q1", q1(n))), show("q2", q2(n)))
+    ;
+    try expectInlinePlanDecision(source, "show", false);
+
+    // With inlining enabled, `show` keeps every procedure it has without it.
+    const allocator = std.testing.allocator;
+    var not_inlined = try lowerModuleWithProcDebugNames(allocator, source, .none);
+    defer not_inlined.deinit(allocator);
+    const show_procs = countProcsNamed(&not_inlined.lowered.lir_result.store, "show");
+    try std.testing.expect(show_procs > 0);
+
+    var inlined = try lowerModuleWithProcDebugNames(allocator, source, .wrappers);
+    defer inlined.deinit(allocator);
+    try std.testing.expectEqual(show_procs, countProcsNamed(&inlined.lowered.lir_result.store, "show"));
 }
 
 test "multi-use block helper with statements is not inlined" {
@@ -3834,8 +3894,11 @@ test "single-use capturing lambda is inlined with its captures bound" {
     // wrapper, so it stays a procedure; the loop keeps `main` from being a
     // wrapper, which dev never inlines a source-single-use body into.
     const allocator = std.testing.allocator;
-    for ([_]lir.CheckedPipeline.InlineMode{ .wrappers, .wrappers_and_source_single_use }) |inline_mode| {
-        var lowered_source = try lowerModule(allocator,
+    for ([_]InlineSetting{
+        .{ .mode = .wrappers, .clone_inlining = .all_calls },
+        .{ .mode = .wrappers_and_source_single_use, .clone_inlining = .no_calls },
+    }) |setting| {
+        var lowered_source = try lowerModuleWithOptions(allocator,
             \\callee : U64 -> U64
             \\callee = |x| {
             \\    y = x * 3
@@ -3853,7 +3916,7 @@ test "single-use capturing lambda is inlined with its captures bound" {
             \\    wrapper = |x| callee(x + offset)
             \\    wrapper($total) + callee(offset)
             \\}
-        , inline_mode);
+        , setting.mode, .{ .spec_constr_clone_inlining = setting.clone_inlining });
         defer lowered_source.deinit(allocator);
 
         const root_calls = try collectAssignCallProcs(allocator, &lowered_source.lowered, try rootProc(&lowered_source.lowered));
@@ -3873,14 +3936,17 @@ test "issue 12029: recursion through an inlined capturing lambda is a loop" {
     // guard makes `capturing_lambda` a wrapper as well, and the two form a
     // cycle; rejecting only the wrapper leaves the lambda inlined.
     const allocator = std.testing.allocator;
-    for ([_]lir.CheckedPipeline.InlineMode{ .wrappers, .wrappers_and_source_single_use }) |inline_mode| {
-        var lowered_source = try lowerModule(allocator,
+    for ([_]InlineSetting{
+        .{ .mode = .wrappers, .clone_inlining = .all_calls },
+        .{ .mode = .wrappers_and_source_single_use, .clone_inlining = .no_calls },
+    }) |setting| {
+        var lowered_source = try lowerModuleWithOptions(allocator,
             \\capturing_lambda : U64 -> U64
             \\capturing_lambda = |n| if n == 0 0 else 0 |> (|_| capturing_lambda(n - 1))
             \\
             \\main : U64
             \\main = capturing_lambda(10)
-        , inline_mode);
+        , setting.mode, .{ .spec_constr_clone_inlining = setting.clone_inlining });
         defer lowered_source.deinit(allocator);
 
         const target = try rootDirectCallTarget(allocator, &lowered_source.lowered);
@@ -6140,12 +6206,13 @@ test "ARC keeps a loop-invariant record field out of the loop body keep" {
 // case below must retain `sum_it` as either a reachable proc or an inline scope
 // (the debug-name sanity probe), avoid the public `Iter.next` boundary, and
 // lower without iterator-state heap or ARC operations.
-// List-backed cases retain exactly the one decref required to release their
-// concrete source list; range-backed cases have none.
+// A list of number literals is packed image data, which is never released, so
+// those cases and the range-backed ones have no decref. The list of tuples is
+// built at runtime and keeps exactly the one decref that releases it.
 test "iterator producers and delegating wrappers fuse into a scalar loop" {
     const allocator = std.testing.allocator;
     const cases = [_]struct { name: []const u8, decrefs: usize, src: []const u8 }{
-        .{ .name = "direct List (baseline)", .decrefs = 1, .src =
+        .{ .name = "direct List (baseline)", .decrefs = 0, .src =
         \\sum_it : List(U64) -> U64
         \\sum_it = |xs| {
         \\    var $sum = 0
@@ -6158,7 +6225,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it([1, 2, 3])
         },
-        .{ .name = "type alias of List", .decrefs = 1, .src =
+        .{ .name = "type alias of List", .decrefs = 0, .src =
         \\Nums : List(U64)
         \\
         \\sum_it : Nums -> U64
@@ -6173,7 +6240,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it([1, 2, 3])
         },
-        .{ .name = "record wrapper with method delegate", .decrefs = 1, .src =
+        .{ .name = "record wrapper with method delegate", .decrefs = 0, .src =
         \\Rows := { items : List(U64) }.{
         \\    iter : Rows -> Iter(U64)
         \\    iter = |rows| rows.items.iter()
@@ -6191,7 +6258,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it(Rows.{ items: [1, 2, 3] })
         },
-        .{ .name = "tag wrapper with qualified delegate", .decrefs = 1, .src =
+        .{ .name = "tag wrapper with qualified delegate", .decrefs = 0, .src =
         \\Bag(a) := [Items({ entries : List(a) })].{
         \\    iter : Bag(a) -> Iter(a)
         \\    iter = |bag| match bag {
@@ -6211,7 +6278,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it(Bag.Items({ entries: [1, 2, 3] }))
         },
-        .{ .name = "generic record wrapper", .decrefs = 1, .src =
+        .{ .name = "generic record wrapper", .decrefs = 0, .src =
         \\Bag(a) := { entries : List(a) }.{
         \\    iter : Bag(a) -> Iter(a)
         \\    iter = |bag| bag.entries.iter()
@@ -6247,7 +6314,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it(Bag.{ entries: [(1, 10), (2, 20)] })
         },
-        .{ .name = "explicit method invocation", .decrefs = 1, .src =
+        .{ .name = "explicit method invocation", .decrefs = 0, .src =
         \\Rows := { items : List(U64) }.{
         \\    iter : Rows -> Iter(U64)
         \\    iter = |rows| rows.items.iter()
@@ -6266,7 +6333,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it(Rows.{ items: [1, 2, 3] })
         },
-        .{ .name = "fully qualified invocation", .decrefs = 1, .src =
+        .{ .name = "fully qualified invocation", .decrefs = 0, .src =
         \\Rows := { items : List(U64) }.{
         \\    iter : Rows -> Iter(U64)
         \\    iter = |rows| rows.items.iter()
@@ -6285,7 +6352,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it(Rows.{ items: [1, 2, 3] })
         },
-        .{ .name = "reverse-list delegate", .decrefs = 1, .src =
+        .{ .name = "reverse-list delegate", .decrefs = 0, .src =
         \\Rows := { items : List(U64) }.{
         \\    iter : Rows -> Iter(U64)
         \\    iter = |rows| rows.items.iter_rev()
@@ -10006,6 +10073,7 @@ test "spec constr keeps a same-binder scalar distinct from a substituted aggrega
         .args = try mono.addTypedLocalSpan(&.{.{ .local = pair_local, .ty = pair_ty }}),
         .body = .{ .roc = worker_body },
         .ret = pair_ty,
+        .decl_loc = base.SourceLoc.none,
     });
 
     const lit_a = try mono.addExpr(.{ .ty = u32_ty, .data = .{ .int_lit = .{ .bytes = @bitCast(@as(u128, 3)), .kind = .u128 } } });
@@ -10020,6 +10088,7 @@ test "spec constr keeps a same-binder scalar distinct from a substituted aggrega
         .args = MonoAst.Span(MonoAst.TypedLocal).empty(),
         .body = .{ .roc = caller_body },
         .ret = pair_ty,
+        .decl_loc = base.SourceLoc.none,
     });
 
     var lifted = try postcheck.MonotypeLifted.Lift.run(allocator, mono);
@@ -12131,6 +12200,9 @@ fn mainFieldReadTakes(allocator: Allocator, lowered: *const lir.CheckedPipeline.
         for (stmts) |stmt_id| {
             const stmt = store.getCFStmtImmediate(stmt_id);
             if (stmt.* != .assign_ref or stmt.assign_ref.op.kind != .field) continue;
+            // Residual field releases inserted by ARC dismantle (such as early
+            // field-death releases of unread fields) are not source field reads.
+            if (store.stmtOriginKind(stmt_id).isArcInserted()) continue;
             const taken = store.stmtRowOrDefault(stmt.assign_ref.extra).take_kind == .take;
             const tag = layouts.getLayout(store.getLocal(stmt.assign_ref.target).layout_idx).tag;
             if (tag == .struct_) counts.struct_takes += @intFromBool(taken);
@@ -14507,12 +14579,14 @@ test "stored codec restore emits the same Monotype shape from Phase B" {
     // equal format errors propagate without generated row-injection branches.
     // Exact counts pin the complete sealed body, including its reservations,
     // so later changes cannot silently drop or duplicate generated operations.
+    // Checked-cursor codec lowering routes stored restore through the root
+    // `parse-shape-helper` def (+1 def, +5 exprs, +3 locals vs direct inline).
     const allocator = std.testing.allocator;
     const stats = try structuralJsonMonotypeStatsForSource(allocator, stored_parser_gate_source);
     try std.testing.expectEqual(@as(usize, 11), stats.functions);
-    try std.testing.expectEqual(@as(usize, 12), stats.definitions);
-    try std.testing.expectEqual(@as(usize, 519), stats.expressions);
-    try std.testing.expectEqual(@as(usize, 110), stats.locals);
+    try std.testing.expectEqual(@as(usize, 13), stats.definitions);
+    try std.testing.expectEqual(@as(usize, 510), stats.expressions);
+    try std.testing.expectEqual(@as(usize, 126), stats.locals);
     try std.testing.expectEqual(@as(u64, 16), stats.template_misses);
     try std.testing.expectEqual(@as(u64, 0), stats.nested_misses);
 }
@@ -14634,12 +14708,14 @@ test "stored parser restore lowers a shape with an optional field" {
     // Optional fields add presence handling but no second missing_field
     // specialization. This shares the required-record gate's method counts
     // while pinning the optional field's complete generated operations.
+    // Checked-cursor codec lowering routes stored restore through the root
+    // `parse-shape-helper` def (+1 def, +7 exprs, +4 locals vs direct inline).
     const allocator = std.testing.allocator;
     const stats = try structuralJsonMonotypeStatsForSource(allocator, stored_parser_optional_gate_source);
     try std.testing.expectEqual(@as(usize, 11), stats.functions);
-    try std.testing.expectEqual(@as(usize, 12), stats.definitions);
-    try std.testing.expectEqual(@as(usize, 657), stats.expressions);
-    try std.testing.expectEqual(@as(usize, 130), stats.locals);
+    try std.testing.expectEqual(@as(usize, 13), stats.definitions);
+    try std.testing.expectEqual(@as(usize, 622), stats.expressions);
+    try std.testing.expectEqual(@as(usize, 149), stats.locals);
     try std.testing.expectEqual(@as(u64, 16), stats.template_misses);
     try std.testing.expectEqual(@as(u64, 0), stats.nested_misses);
 }
@@ -14649,18 +14725,20 @@ test "stored encoder_for restore lowers a shape with an optional field" {
     // The container and scalar format methods must share their List.append,
     // list_append_unsafe, and list_reserve_for_append specializations;
     // an enclosing codec contract must not split those ordinary helpers.
+    // Checked-cursor codec lowering routes encoder roots through `.helper_call`
+    // (`+2` defs, `+22` exprs, `+12` locals for encoder_for_value + restore).
     const allocator = std.testing.allocator;
     const stats = try structuralJsonMonotypeStatsForSource(allocator, stored_encoder_optional_gate_source);
     // Pin specialization, not expression/local bookkeeping within a worker.
     try std.testing.expectEqual(@as(usize, 23), stats.functions);
-    try std.testing.expectEqual(@as(usize, 16), stats.definitions);
+    try std.testing.expectEqual(@as(usize, 18), stats.definitions);
     // Each of the two restored Values keeps its source static-data candidate,
     // active-binding reservation, and deferred-use reservation. These six
     // graph slots do not add helper workers; the counts above and below pin
     // sharing. A restored Value is its stored image, one static datum.
-    try std.testing.expectEqual(@as(usize, 206), stats.expressions);
+    try std.testing.expectEqual(@as(usize, 228), stats.expressions);
     try std.testing.expectEqual(@as(usize, 6), stats.static_candidates);
-    try std.testing.expectEqual(@as(usize, 71), stats.locals);
+    try std.testing.expectEqual(@as(usize, 83), stats.locals);
     try std.testing.expectEqual(@as(u64, 18), stats.template_misses);
     try std.testing.expectEqual(@as(u64, 1), stats.nested_misses);
 }
@@ -15672,7 +15750,7 @@ fn lambdaSolvedSetCensusInOrder(
                     for (types.captureSpan(member.captures)) |capture| try pending.append(allocator, .{ .ty = capture.ty, .env = member.captures_env });
                 }
             },
-            .link, .unbound, .primitive, .zst, .hole, .mono => {},
+            .link, .unbound, .primitive, .zst, .hole, .mono, .image => {},
         }
     }
 
@@ -15715,7 +15793,7 @@ fn lambdaSolvedSetCensusInOrder(
                         for (types.captureSpan(member.captures)) |capture| try pending.append(allocator, .{ .ty = capture.ty, .env = member.captures_env });
                     }
                 },
-                .link, .unbound, .primitive, .erased, .zst, .hole, .mono => {},
+                .link, .unbound, .primitive, .erased, .zst, .hole, .mono, .image => {},
             }
         } else false;
         if (contains_itself) census.self_containing_sets += 1;
@@ -15784,7 +15862,7 @@ fn lambdaSolvedSetCensusInOrder(
                                 try children.append(allocator, .{ .ty = func.callable, .env = env });
                                 try children.append(allocator, .{ .ty = func.ret, .env = env });
                             },
-                            .link, .unbound, .primitive, .erased, .zst, .hole, .mono => {},
+                            .link, .unbound, .primitive, .erased, .zst, .hole, .mono, .image => {},
                         }
                         var index = children.items.len;
                         while (index > 0) {
@@ -16288,6 +16366,191 @@ fn inspectSolved(
     return try inspect(&solved);
 }
 
+/// How much one solve of a program made.
+const SolvedSize = struct {
+    types: usize,
+    scheme_nodes: usize,
+    instantiations: usize,
+};
+
+fn solvedSize(solved: *const postcheck.LambdaSolved.Ast.Program) TestError!SolvedSize {
+    return .{
+        .types = solved.types.varCount(),
+        .scheme_nodes = solved.poly.scheme_nodes.items.len,
+        .instantiations = solved.poly.instantiations.items.len,
+    };
+}
+
+/// A function nested `depth` lambdas deep, applied to `depth` arguments
+/// `uses` times.
+fn curriedLambdasSource(allocator: std.mem.Allocator, depth: usize, uses: usize) std.mem.Allocator.Error![]u8 {
+    var source: std.ArrayList(u8) = .empty;
+    errdefer source.deinit(allocator);
+    try source.appendSlice(allocator, "f = ");
+    for (0..depth) |_| try source.appendSlice(allocator, "|_| ");
+    try source.appendSlice(allocator, "1.U64\nmain : U64\nmain = ");
+    for (0..uses) |use| {
+        if (use != 0) try source.appendSlice(allocator, " + ");
+        try source.appendSlice(allocator, "f");
+        for (0..depth) |_| try source.appendSlice(allocator, "(0)");
+    }
+    try source.appendSlice(allocator, "\n");
+    return try source.toOwnedSlice(allocator);
+}
+
+// Each lambda of a curried function is its own generalized group, whose
+// function type returns the next lambda's. Instantiating a group copies
+// nothing: a lambda's scheme holds one delayed image of the next lambda's
+// type, and a reference reads the whole nest through one chain, so the
+// types, scheme nodes and instantiations a solve makes all grow linearly
+// with the nesting depth, whether the function is used once or twice.
+test "issue 13560: curried lambdas solve in linear work" {
+    const allocator = std.testing.allocator;
+    for ([_]usize{ 1, 2 }) |uses| {
+        var sizes: [3]SolvedSize = undefined;
+        for ([_]usize{ 16, 32, 64 }, &sizes) |depth, *out| {
+            const source = try curriedLambdasSource(allocator, depth, uses);
+            defer allocator.free(source);
+            out.* = try inspectSolved(source, SolvedSize, solvedSize, .none);
+        }
+        // Compare deltas to remove fixed module work. A linear delta
+        // doubles; quadratic work approaches four times the preceding delta.
+        inline for (@typeInfo(SolvedSize).@"struct".field_names) |field_name| {
+            const small = @field(sizes[0], field_name);
+            const medium = @field(sizes[1], field_name);
+            const large = @field(sizes[2], field_name);
+            const linear = small <= medium and medium <= large and
+                large - medium <= ((medium - small) *| 5) / 2;
+            if (!linear) std.debug.print("issue 13560 {s} grew nonlinearly at {d} uses: {d}->{d}->{d}\n", .{ field_name, uses, small, medium, large });
+            try std.testing.expect(linear);
+        }
+    }
+}
+
+/// A chain of `count` first-order `I64 -> I64` functions, each calling the
+/// one before it once and the first one `calls` more times, with `main`
+/// calling the last one twice. `main` is evaluated at compile time, so every
+/// function makes a constant number of calls that reach the chain.
+fn firstOrderChainSource(allocator: std.mem.Allocator, count: usize, calls: usize) std.mem.Allocator.Error![]u8 {
+    var source: std.ArrayList(u8) = .empty;
+    errdefer source.deinit(allocator);
+    for (0..count) |index| {
+        const head = try std.fmt.allocPrint(allocator, "f{d} : I64 -> I64\nf{d} = |x| ", .{ index, index });
+        defer allocator.free(head);
+        try source.appendSlice(allocator, head);
+        if (index == 0) {
+            try source.appendSlice(allocator, "x + 1");
+        } else {
+            const previous = try std.fmt.allocPrint(allocator, "f{d}(x) * 2", .{index - 1});
+            defer allocator.free(previous);
+            try source.appendSlice(allocator, previous);
+            for (0..calls) |call| {
+                const term = try std.fmt.allocPrint(allocator, " + f0(x + {d})", .{call});
+                defer allocator.free(term);
+                try source.appendSlice(allocator, term);
+            }
+        }
+        try source.appendSlice(allocator, "\n\n");
+    }
+    const main = try std.fmt.allocPrint(allocator, "main : I64\nmain = f{d}(3) + f{d}(4)\n", .{ count - 1, count - 1 });
+    defer allocator.free(main);
+    try source.appendSlice(allocator, main);
+    return try source.toOwnedSlice(allocator);
+}
+
+/// What solving a first-order program made: its types, its scheme nodes,
+/// and the instantiations references made beyond each binding group's own
+/// identity row.
+const FirstOrderSolve = struct {
+    types: usize,
+    scheme_nodes: usize,
+    reference_instantiations: usize,
+};
+
+fn firstOrderSolve(solved: *const postcheck.LambdaSolved.Ast.Program) TestError!FirstOrderSolve {
+    return .{
+        .types = solved.types.varCount(),
+        .scheme_nodes = solved.poly.scheme_nodes.items.len,
+        .reference_instantiations = solved.poly.instantiations.items.len - solved.binding_groups.count(),
+    };
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13498
+// A function with no function type in its signature or anywhere in its body,
+// that no function value names, needs no lambda-set solving (design.md
+// "First-Order Functions"): Lambda Solved leaves its body unsolved, gives it
+// no scheme, and instantiates nothing where it is called. Solving such a
+// program then makes no scheme nodes and no instantiations however many calls
+// it has, and the same number of solved types however much body each
+// function has.
+test "issue 13498: pure first-order functions bypass lambda-set solving" {
+    for ([_]usize{ 4, 16 }) |count| {
+        var sizes: [2]FirstOrderSolve = undefined;
+        for ([_]usize{ 2, 8 }, &sizes) |calls, *out| {
+            const source = try firstOrderChainSource(std.testing.allocator, count, calls);
+            defer std.testing.allocator.free(source);
+            out.* = try inspectSolved(source, FirstOrderSolve, firstOrderSolve, .none);
+            try std.testing.expectEqual(@as(usize, 0), out.scheme_nodes);
+            try std.testing.expectEqual(@as(usize, 0), out.reference_instantiations);
+        }
+        try std.testing.expectEqual(sizes[0].types, sizes[1].types);
+    }
+}
+
+// design.md "First-Order Functions": a function whose signature holds no
+// function type still has its body solved when that body builds a closure or
+// calls a higher-order function, when a function value names it, or when one
+// of its tag rows is joined into a wider row. Every other first-order
+// function, tag unions included, is left unsolved, and the program computes
+// the same values either way.
+test "issue 13498: first-order bypass keeps closures, function values and row joins" {
+    try expectOptimizedDbgEvents(
+        \\double : I64 -> I64
+        \\double = |x| x * 2
+        \\
+        \\with_closure : I64 -> I64
+        \\with_closure = |n| List.fold(List.map([n, n + 1], |v| v + n), 0, |acc, v| acc + v)
+        \\
+        \\apply : (I64 -> I64), I64 -> I64
+        \\apply = |f, x| f(x)
+        \\
+        \\Size : [Small, Big(I64)]
+        \\
+        \\classify : I64 -> Size
+        \\classify = |n| if n > 10 { Big(n) } else { Small }
+        \\
+        \\size_value : Size -> I64
+        \\size_value = |size|
+        \\    match size {
+        \\        Small => 0
+        \\        Big(n) => n
+        \\    }
+        \\
+        \\widen : I64 -> [Huge, Small, Big(I64)]
+        \\widen = |n| if n > 100 { Huge } else { classify(n) }
+        \\
+        \\widened_value : I64 -> I64
+        \\widened_value = |n|
+        \\    match widen(n) {
+        \\        Huge => 1000
+        \\        Small => 0
+        \\        Big(k) => k
+        \\    }
+        \\
+        \\main : I64
+        \\main = {
+        \\    dbg double(3)
+        \\    dbg with_closure(2)
+        \\    dbg apply(double, 5)
+        \\    dbg size_value(classify(20))
+        \\    dbg size_value(classify(1))
+        \\    dbg widened_value(500)
+        \\    dbg widened_value(50)
+        \\    0
+        \\}
+    , &.{ "6", "9", "10", "20", "0", "1000", "50" });
+}
+
 /// How the instances of a definer group classify the references its bodies
 /// make to one callee group (`Instances.referenceEnv`).
 const NamedInstances = struct {
@@ -16430,6 +16693,8 @@ test "lambda set instances: identity members read the instance of their own grou
 // Call-pattern cloning leaves every original function unreferenced: each
 // generalized group is instantiated nowhere, its identity row is its only
 // instance, and its members read its own types in the global environment.
+// The first-order `inc` and `double` are left unsolved and have no scheme
+// (design.md "First-Order Functions"), so `apply` is the generalized group.
 test "lambda set instances: a generalized group nothing instantiated reads its own types" {
     const observed = try inspectSolved(poly_functions ++
         \\main : I64
@@ -16440,8 +16705,8 @@ test "lambda set instances: a generalized group nothing instantiated reads its o
         \\}
     , IdentityReadings, identityReadings, .wrappers);
     try std.testing.expectEqual(IdentityReadings{
-        .generalized_groups = 3,
-        .uninstantiated_groups = 3,
+        .generalized_groups = 1,
+        .uninstantiated_groups = 1,
         .own_further_readings = 0,
         .other_further_readings = 0,
     }, observed);
@@ -16466,7 +16731,7 @@ test "lambda set generalization: mutually recursive capturing closures" {
         \\    dbg total
         \\    total
         \\}
-    , "122", .{ .multi_member_sets = 0, .instance_fns = 2, .instances = 6 });
+    , "122", .{ .multi_member_sets = 0, .instance_fns = 2, .instances = 4 });
 }
 
 // The definer joins the captured local's set with another closure after the
@@ -16485,7 +16750,7 @@ test "lambda set generalization: a capture stays tied to the local its definer j
         \\    dbg total
         \\    total
         \\}
-    , "34", .{ .multi_member_sets = 1, .instance_fns = 1, .instances = 10 });
+    , "34", .{ .multi_member_sets = 1, .instance_fns = 0, .instances = 2 });
 }
 
 // A closure that captures a callable escapes its definer and is called
@@ -16648,6 +16913,8 @@ test "a closure inlined into a closure of its own lambda clones its arguments un
     for (cases) |case| {
         inline for (.{ .none, .procedures, .wrappers, .wrappers_and_source_single_use }) |mode| {
             inline for (.{ .all_calls, .no_calls }) |clone_inlining| {
+                // Source single-use inlining requires SpecConstr to inline no call.
+                if (mode == .wrappers_and_source_single_use and clone_inlining == .all_calls) continue;
                 var lowered = try lowerModuleWithOptions(allocator, case.source, mode, .{ .spec_constr_clone_inlining = clone_inlining });
                 defer lowered.deinit(allocator);
                 var run = try runLoweredWithHostEvents(allocator, &lowered.lowered);
@@ -17039,4 +17306,694 @@ test "issue 13416 List.sort_with and List.map fold layout-resolved matches under
         try std.testing.expectEqual(@as(usize, 0), reuse_checks);
         try std.testing.expectEqual(@as(usize, 0), reuse_casts);
     }
+}
+
+// Issue 13413: matching the members of one lambda held at several
+// instantiations must not repeat the equality work once per candidate
+// pairing. Each list holds `n` closures of `make`'s lambda, and `apply_all` is
+// instantiated at all three lists, so classifying its occurrences compares
+// sets holding `n` members of one lambda on each side. With `mixed`, the
+// closures alternate between two instances, capturing an `I64` or a `U8`, so
+// some candidate pairings are unequal. Doubling `n` must at most about double
+// the member trials and the type pairs compared; the second increase is at
+// most twice the first.
+fn repeatedMemberSource(allocator: std.mem.Allocator, n: usize, mixed: bool) (std.mem.Allocator.Error || std.Io.Writer.Error)![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll(
+        \\make = |k| |x| if k.to_str() == "" 0 else x
+        \\
+        \\apply_all = |fs, v| fs.fold(0.I64, |acc, f| acc + f(v))
+        \\
+        \\main : I64
+        \\main = {
+        \\
+    );
+    for (0..3) |list| {
+        try w.print("    fs{d} = [", .{list});
+        for (0..n) |i| {
+            const suffix = if (mixed and i % 2 == 1) "U8" else "I64";
+            try w.print("make({d}.{s}), ", .{ i + list, suffix });
+        }
+        try w.writeAll("]\n");
+    }
+    try w.writeAll(
+        \\    total = apply_all(fs0, 1) + apply_all(fs1, 2) + apply_all(fs2, 3)
+        \\    dbg total
+        \\    total
+        \\}
+        \\
+    );
+    return out.toOwnedSlice();
+}
+
+fn expectMemberMatchingLinear(mixed: bool) TestError!void {
+    const allocator = std.testing.allocator;
+    const sizes = [_]usize{ 8, 16, 32 };
+    var trials: [sizes.len]usize = undefined;
+    var pairs: [sizes.len]usize = undefined;
+    for (sizes, 0..) |n, index| {
+        const source = try repeatedMemberSource(allocator, n, mixed);
+        defer allocator.free(source);
+        var specialized: postcheck.LambdaSolved.Instances.Census = .{};
+        _ = try lambdaSolvedSetCensusInOrder(source, .none, .binding_groups, null, &specialized);
+        trials[index] = specialized.member_trials;
+        pairs[index] = specialized.compared_pairs;
+    }
+    const linear = trials[2] - trials[1] <= 2 * (trials[1] - trials[0]) + 2 and
+        pairs[2] - pairs[1] <= 2 * (pairs[1] - pairs[0]) + 2;
+    if (!linear) {
+        std.debug.print("member trials at n = 8, 16, 32: {any}; compared pairs: {any}\n", .{ trials, pairs });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "lambda set instances: matching repeated equivalent members grows linearly" {
+    try expectMemberMatchingLinear(false);
+}
+
+test "lambda set instances: matching members at two instances grows linearly" {
+    try expectMemberMatchingLinear(true);
+}
+
+// `shrink` has one source call site inside `step`, and `step` is called twice
+// from `main` with a known `Wrapped` value. Source single-use inlining runs
+// SpecConstr without call inlining, so `step` stays one procedure and
+// `shrink`'s body is lowered once in it.
+test "a source single-use body whose owner is called twice is lowered once per owner" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\Payload : { xs : List(U64), ys : List(U64), n : U64 }
+        \\
+        \\Wrapped : [Wrapped(Payload), Missing]
+        \\
+        \\keep : Wrapped -> Wrapped
+        \\keep = |wrapped| wrapped
+        \\
+        \\shrink : Payload -> Payload
+        \\shrink = |payload| { xs: payload.xs.append(payload.n), ys: payload.ys.drop_last(1), n: payload.n }
+        \\
+        \\step : Wrapped, U8 -> Wrapped
+        \\step = |wrapped, kind| match kind {
+        \\    0 => keep(wrapped)
+        \\    _ => match wrapped {
+        \\        Wrapped(payload) => Wrapped(shrink(payload))
+        \\        Missing => wrapped
+        \\    }
+        \\}
+        \\
+        \\main : U64 -> U64
+        \\main = |n| {
+        \\    first = step(Wrapped({ xs: List.repeat(1, n), ys: List.repeat(2, n), n }), U64.to_u8_wrap(n))
+        \\    match step(first, U64.to_u8_wrap(n + 1)) {
+        \\        Wrapped({ xs, ys, .. }) => List.len(xs) + List.len(ys)
+        \\        Missing => 0
+        \\    }
+        \\}
+    ;
+
+    var lowered = try lowerModuleWithOptions(allocator, source, .wrappers_and_source_single_use, .{ .spec_constr_clone_inlining = .no_calls });
+    defer lowered.deinit(allocator);
+}
+
+/// Lower `source` as `--opt=speed` does, generate its LLVM module with `main`
+/// as the only entrypoint, and return LLVM's O3-optimized textual IR.
+fn issue12868OptimizedIr(allocator: Allocator, source: []const u8) TestError![]u8 {
+    const llvm_compile = @import("llvm_compile");
+    const bindings = llvm_compile.bindings;
+
+    var lowered_source = try lowerModule(allocator, source, .wrappers);
+    defer lowered_source.deinit(allocator);
+    const lowered = &lowered_source.lowered;
+    const main_proc = try rootProc(lowered);
+    const arg_layouts = try mainProcArgLayouts(allocator, lowered);
+    defer allocator.free(arg_layouts);
+    const entrypoints = [_]llvm_compile.MonoLlvmCodeGen.Entrypoint{.{
+        .symbol_name = "issue_12868_main",
+        .proc = main_proc,
+        .arg_layouts = arg_layouts,
+        .ret_layout = lowered.lir_result.store.getProcSpec(main_proc).ret_layout,
+    }};
+    var bitcode = generate: {
+        var codegen = llvm_compile.MonoLlvmCodeGen.initForLinkedObject(allocator, &lowered.lir_result.store, @import("builtin").target);
+        defer codegen.deinit();
+        codegen.layout_store = &lowered.lir_result.layouts;
+        break :generate codegen.generateEntrypointModule("issue_12868", &entrypoints) catch return error.TestUnexpectedResult;
+    };
+    defer bitcode.deinit();
+
+    bindings.initializeAllTargets();
+    const bytes = std.mem.sliceAsBytes(bitcode.bitcode);
+    const mem_buf = bindings.MemoryBuffer.createMemoryBufferWithMemoryRange(bytes.ptr, bytes.len, "issue_12868", bindings.Bool.False);
+    defer mem_buf.dispose();
+    const context = bindings.Context.create();
+    defer context.dispose();
+    var module: *bindings.Module = undefined;
+    if (context.parseBitcodeInContext2(mem_buf, &module).toBool()) return error.TestUnexpectedResult;
+    defer module.dispose();
+    const triple = module.getTargetTriple();
+    var target: *bindings.Target = undefined;
+    var error_message: [*:0]const u8 = undefined;
+    if (bindings.Target.getFromTriple(triple, &target, &error_message).toBool()) return error.TestUnexpectedResult;
+    const machine = bindings.TargetMachine.create(target, triple, null, null, .Aggressive, .Default, .Default, true, true, .Default, null, false);
+    defer machine.dispose();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator) catch return error.TestUnexpectedResult;
+    defer allocator.free(dir_path);
+    const ir_path = try std.fmt.allocPrintSentinel(allocator, "{s}/optimized.ll", .{dir_path}, 0);
+    defer allocator.free(ir_path);
+    const emit_options = bindings.TargetMachine.EmitOptions{
+        .is_debug = false,
+        .ir_opt_level = .O3,
+        .time_report_out = null,
+        .tsan = false,
+        .sancov = false,
+        .lto = .None,
+        .allow_fast_isel = false,
+        .allow_machine_outliner = true,
+        .asm_filename = null,
+        .bin_filename = null,
+        .llvm_ir_filename = ir_path.ptr,
+        .bitcode_filename = null,
+        .coverage = std.mem.zeroes(bindings.TargetMachine.EmitOptions.Coverage),
+        .no_target_libcalls = false,
+        .lower_memory_intrinsics_to_loops = false,
+    };
+    if (machine.emitToFile(module, &error_message, &emit_options)) return error.TestUnexpectedResult;
+    return tmp.dir.readFileAlloc(std.testing.io, "optimized.ll", allocator, .unlimited) catch return error.TestUnexpectedResult;
+}
+
+/// The number of `llvm.memcpy` calls of at least `min_bytes` in the module's
+/// one self-recursive function. LLVM writes textual IR with the host's text
+/// line endings, so each line drops a trailing carriage return.
+fn issue12868RecursiveFunctionCopies(ir: []const u8, min_bytes: u64) TestError!usize {
+    var lines = std.mem.splitScalar(u8, ir, '\n');
+    var name: []const u8 = "";
+    var self_call_buf: [256]u8 = undefined;
+    var self_call: []const u8 = "";
+    var copies: usize = 0;
+    var recursive = false;
+    var found: ?usize = null;
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (std.mem.startsWith(u8, line, "define ")) {
+            const at = std.mem.findScalar(u8, line, '@') orelse return error.TestUnexpectedResult;
+            const paren = std.mem.findScalarPos(u8, line, at, '(') orelse return error.TestUnexpectedResult;
+            name = line[at..paren];
+            self_call = std.fmt.bufPrint(&self_call_buf, "{s}(", .{name}) catch return error.TestUnexpectedResult;
+            copies = 0;
+            recursive = false;
+            continue;
+        }
+        if (name.len == 0) continue;
+        if (std.mem.eql(u8, line, "}")) {
+            if (recursive) {
+                if (found != null) return error.TestUnexpectedResult;
+                found = copies;
+            }
+            name = "";
+            continue;
+        }
+        if (std.mem.find(u8, line, "call ") != null and std.mem.find(u8, line, self_call) != null) recursive = true;
+        if (std.mem.find(u8, line, "@llvm.memcpy") == null) continue;
+        const tail = ", i1 false)";
+        const end = std.mem.find(u8, line, tail) orelse continue;
+        const start = (std.mem.findLast(u8, line[0..end], "i64 ") orelse continue) + "i64 ".len;
+        const len = std.fmt.parseInt(u64, line[start..end], 10) catch continue;
+        if (len >= min_bytes) copies += 1;
+    }
+    return found orelse error.TestUnexpectedResult;
+}
+
+const issue12868Main =
+    \\main : U64 -> Str
+    \\main = |seed| {
+    \\    q = (seed, seed + 1, seed + 2, seed + 3, seed + 4, seed + 5, seed + 6, seed + 7)
+    \\    s = { pad: (q, q, q, q, q, q, q, q), now: seed }
+    \\    Str.inspect((advance(s, seed + 10), s))
+    \\}
+;
+
+// repro for https://github.com/roc-lang/roc/issues/12868
+// A function whose body is `if c { a } else { b }` returns each branch's value
+// the same way as the equivalent `if c { return a }` followed by `b`: the
+// 512-byte payload of the record `advance` returns is copied into the return
+// buffer once per path, not first into a stack temporary shared by both
+// branches and then again into the return buffer.
+test "issue 12868: an if/else body copies its large result no more than the early-return spelling" {
+    const allocator = std.testing.allocator;
+    const payload_bytes = 512;
+
+    const if_else = try issue12868OptimizedIr(allocator,
+        \\advance = |s, target| if target - s.now > 2 {
+        \\    { ..advance({ ..s, now: s.now + 2 }, target), now: s.now.bitwise_xor(target) }
+        \\} else {
+        \\    { ..s, now: target }
+        \\}
+        \\
+    ++ issue12868Main);
+    defer allocator.free(if_else);
+    const early_return = try issue12868OptimizedIr(allocator,
+        \\advance = |s, target| {
+        \\    if target - s.now > 2 {
+        \\        return { ..advance({ ..s, now: s.now + 2 }, target), now: s.now.bitwise_xor(target) }
+        \\    }
+        \\    { ..s, now: target }
+        \\}
+        \\
+    ++ issue12868Main);
+    defer allocator.free(early_return);
+
+    const if_else_copies = try issue12868RecursiveFunctionCopies(if_else, payload_bytes);
+    const early_return_copies = try issue12868RecursiveFunctionCopies(early_return, payload_bytes);
+    // The early-return spelling must still move its payload with a whole
+    // `llvm.memcpy`; otherwise the counts no longer measure the copies.
+    if (early_return_copies == 0 or if_else_copies > early_return_copies) {
+        std.debug.print("payload-sized copies in optimized `advance`: if/else {d}, early return {d}\n", .{ if_else_copies, early_return_copies });
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// Machine code and unwind coverage of one object, for comparing the same
+/// LLVM module compiled with and without `uwtable`.
+const UnwindObjectSummary = struct {
+    /// Every executable section's bytes, in section order.
+    code: []u8,
+    /// Functions the object defines.
+    functions: usize,
+    /// Functions with an unwind entry: compact unwind entries with a nonzero
+    /// encoding in Mach-O, `.eh_frame` FDEs in ELF.
+    unwind_entries: usize,
+
+    fn deinit(self: *UnwindObjectSummary, allocator: Allocator) void {
+        allocator.free(self.code);
+    }
+};
+
+fn objectInt(comptime T: type, bytes: []const u8, offset: usize) TestError!T {
+    if (offset + @sizeOf(T) > bytes.len) return error.TestUnexpectedResult;
+    return std.mem.readInt(T, bytes[offset..][0..@sizeOf(T)], .little);
+}
+
+fn objectSlice(bytes: []const u8, offset: u64, len: u64) TestError![]const u8 {
+    if (offset > bytes.len or len > bytes.len - offset) return error.TestUnexpectedResult;
+    return bytes[@intCast(offset)..@intCast(offset + len)];
+}
+
+fn cString(bytes: []const u8, offset: usize) TestError![]const u8 {
+    if (offset >= bytes.len) return error.TestUnexpectedResult;
+    const end = std.mem.findScalarPos(u8, bytes, offset, 0) orelse return error.TestUnexpectedResult;
+    return bytes[offset..end];
+}
+
+fn fixedName(bytes: []const u8) []const u8 {
+    return bytes[0 .. std.mem.findScalar(u8, bytes, 0) orelse bytes.len];
+}
+
+/// Summarize a relocatable 64-bit Mach-O object: its `__text` bytes, the
+/// functions its symbol table defines there, and its `__compact_unwind`
+/// entries.
+fn summarizeMachO(allocator: Allocator, bytes: []const u8) TestError!UnwindObjectSummary {
+    if (try objectInt(u32, bytes, 0) != 0xfeedfacf) return error.TestUnexpectedResult;
+    const command_count = try objectInt(u32, bytes, 16);
+    var text_ordinal: ?u8 = null;
+    var text: ?[]const u8 = null;
+    var compact_unwind: ?[]const u8 = null;
+    var eh_frame: ?struct { bytes: []const u8, addr: u64 } = null;
+    var symtab: ?struct { symoff: u32, nsyms: u32, stroff: u32, strsize: u32 } = null;
+    var section_ordinal: u8 = 0;
+    var cursor: usize = 32;
+    for (0..command_count) |_| {
+        const cmd = try objectInt(u32, bytes, cursor);
+        const cmdsize = try objectInt(u32, bytes, cursor + 4);
+        switch (cmd) {
+            0x19 => { // LC_SEGMENT_64
+                const nsects = try objectInt(u32, bytes, cursor + 64);
+                for (0..nsects) |i| {
+                    const section = cursor + 72 + i * 80;
+                    section_ordinal += 1;
+                    const sectname = fixedName(try objectSlice(bytes, section, 16));
+                    const segname = fixedName(try objectSlice(bytes, section + 16, 16));
+                    const size = try objectInt(u64, bytes, section + 40);
+                    const offset = try objectInt(u32, bytes, section + 48);
+                    if (std.mem.eql(u8, segname, "__TEXT") and std.mem.eql(u8, sectname, "__text")) {
+                        text_ordinal = section_ordinal;
+                        text = try objectSlice(bytes, offset, size);
+                    } else if (std.mem.eql(u8, segname, "__LD") and std.mem.eql(u8, sectname, "__compact_unwind")) {
+                        compact_unwind = try objectSlice(bytes, offset, size);
+                    } else if (std.mem.eql(u8, segname, "__TEXT") and std.mem.eql(u8, sectname, "__eh_frame")) {
+                        eh_frame = .{ .bytes = try objectSlice(bytes, offset, size), .addr = try objectInt(u64, bytes, section + 32) };
+                    }
+                }
+            },
+            0x2 => symtab = .{ // LC_SYMTAB
+                .symoff = try objectInt(u32, bytes, cursor + 8),
+                .nsyms = try objectInt(u32, bytes, cursor + 12),
+                .stroff = try objectInt(u32, bytes, cursor + 16),
+                .strsize = try objectInt(u32, bytes, cursor + 20),
+            },
+            else => {},
+        }
+        cursor += cmdsize;
+    }
+    const text_bytes = text orelse return error.TestUnexpectedResult;
+    const table = symtab orelse return error.TestUnexpectedResult;
+    const strings = try objectSlice(bytes, table.stroff, table.strsize);
+
+    // A function has unwind information when a compact unwind entry with a
+    // nonzero encoding or an `__eh_frame` FDE starts at its address. LLVM
+    // describes some functions only with an FDE, from which the linker builds
+    // their compact unwind entries.
+    var covered = std.AutoHashMap(u64, void).init(allocator);
+    defer covered.deinit();
+    if (compact_unwind) |entries| {
+        if (entries.len % 32 != 0) return error.TestUnexpectedResult;
+        var offset: usize = 0;
+        while (offset < entries.len) : (offset += 32) {
+            if (try objectInt(u32, entries, offset + 12) != 0) try covered.put(try objectInt(u64, entries, offset), {});
+        }
+    }
+    if (eh_frame) |frames| try collectFdeStarts(frames.bytes, frames.addr, &covered);
+
+    var functions: usize = 0;
+    var unwind_entries: usize = 0;
+    for (0..table.nsyms) |i| {
+        const entry = table.symoff + i * 16;
+        const n_type = (try objectSlice(bytes, entry + 4, 1))[0];
+        const n_sect = (try objectSlice(bytes, entry + 5, 1))[0];
+        const is_stab = n_type & 0xe0 != 0;
+        const in_section = n_type & 0x0e == 0x0e;
+        if (is_stab or !in_section or n_sect != text_ordinal.?) continue;
+        // `ltmp<n>` marks a section start, not a function.
+        if (std.mem.startsWith(u8, try cString(strings, try objectInt(u32, bytes, entry)), "ltmp")) continue;
+        functions += 1;
+        if (covered.contains(try objectInt(u64, bytes, entry + 8))) unwind_entries += 1;
+    }
+    return .{ .code = try allocator.dupe(u8, text_bytes), .functions = functions, .unwind_entries = unwind_entries };
+}
+
+fn readUleb(bytes: []const u8, cursor: *usize) TestError!u64 {
+    var result: u64 = 0;
+    var shift: u6 = 0;
+    while (true) {
+        if (cursor.* >= bytes.len) return error.TestUnexpectedResult;
+        const byte = bytes[cursor.*];
+        cursor.* += 1;
+        result |= @as(u64, byte & 0x7f) << shift;
+        if (byte & 0x80 == 0) return result;
+        shift = std.math.add(u6, shift, 7) catch return error.TestUnexpectedResult;
+    }
+}
+
+/// Add the start address of every FDE in a Mach-O object's `__eh_frame`
+/// (at `section_addr`) to `starts`. FDE start addresses are PC-relative
+/// (`DW_EH_PE_pcrel`) 8-byte or signed 4-byte values, as each CIE says, and
+/// the object holds the resolved differences.
+fn collectFdeStarts(frames: []const u8, section_addr: u64, starts: *std.AutoHashMap(u64, void)) TestError!void {
+    const PcEncoding = enum { pcrel_absptr, pcrel_sdata4 };
+    var cie_encodings = std.AutoHashMap(usize, PcEncoding).init(starts.allocator);
+    defer cie_encodings.deinit();
+    var at: usize = 0;
+    while (at + 8 <= frames.len) {
+        const len = try objectInt(u32, frames, at);
+        if (len == 0) break;
+        const id_at = at + 4;
+        const id = try objectInt(u32, frames, id_at);
+        if (id == 0) {
+            var cursor = id_at + 5; // id, version
+            const augmentation = try cString(frames, cursor);
+            cursor += augmentation.len + 1;
+            _ = try readUleb(frames, &cursor); // code alignment
+            _ = try readUleb(frames, &cursor); // data alignment (its sign is irrelevant here)
+            _ = try readUleb(frames, &cursor); // return address register
+            if (!std.mem.eql(u8, augmentation, "zR")) return error.TestUnexpectedResult;
+            _ = try readUleb(frames, &cursor); // augmentation data length
+            const encoding: PcEncoding = switch ((try objectSlice(frames, cursor, 1))[0]) {
+                0x10 => .pcrel_absptr,
+                0x1b => .pcrel_sdata4,
+                else => return error.TestUnexpectedResult,
+            };
+            try cie_encodings.put(at, encoding);
+        } else {
+            const cie_at = std.math.sub(usize, id_at, id) catch return error.TestUnexpectedResult;
+            const encoding = cie_encodings.get(cie_at) orelse return error.TestUnexpectedResult;
+            const pc_at = id_at + 4;
+            const delta: i64 = switch (encoding) {
+                .pcrel_absptr => @bitCast(try objectInt(u64, frames, pc_at)),
+                .pcrel_sdata4 => @as(i32, @bitCast(try objectInt(u32, frames, pc_at))),
+            };
+            try starts.put(@bitCast(@as(i64, @bitCast(section_addr + pc_at)) +% delta), {});
+        }
+        at += 4 + len;
+    }
+}
+
+/// Summarize a relocatable 64-bit ELF object: its executable sections'
+/// bytes, the functions its symbol table defines, and its `.eh_frame` FDEs.
+fn summarizeElf(allocator: Allocator, bytes: []const u8) TestError!UnwindObjectSummary {
+    if (!std.mem.eql(u8, try objectSlice(bytes, 0, 4), "\x7fELF")) return error.TestUnexpectedResult;
+    const shoff = try objectInt(u64, bytes, 0x28);
+    const shnum = try objectInt(u16, bytes, 0x3c);
+    const shstrndx = try objectInt(u16, bytes, 0x3e);
+    const SectionHeader = struct { name: u32, kind: u32, flags: u64, offset: u64, size: u64, link: u32 };
+    const sectionHeader = struct {
+        fn read(object: []const u8, base_offset: u64, index: usize) TestError!SectionHeader {
+            const at: usize = @intCast(base_offset + index * 64);
+            return .{
+                .name = try objectInt(u32, object, at),
+                .kind = try objectInt(u32, object, at + 4),
+                .flags = try objectInt(u64, object, at + 8),
+                .offset = try objectInt(u64, object, at + 24),
+                .size = try objectInt(u64, object, at + 32),
+                .link = try objectInt(u32, object, at + 40),
+            };
+        }
+    }.read;
+    const names_header = try sectionHeader(bytes, shoff, shstrndx);
+    const names = try objectSlice(bytes, names_header.offset, names_header.size);
+
+    var code = std.ArrayList(u8).empty;
+    errdefer code.deinit(allocator);
+    var functions: usize = 0;
+    var unwind_entries: usize = 0;
+    for (0..shnum) |index| {
+        const header = try sectionHeader(bytes, shoff, index);
+        const name = try cString(names, header.name);
+        if (header.flags & 0x4 != 0) { // SHF_EXECINSTR
+            try code.appendSlice(allocator, try objectSlice(bytes, header.offset, header.size));
+        } else if (header.kind == 2) { // SHT_SYMTAB
+            const symbols = try objectSlice(bytes, header.offset, header.size);
+            var at: usize = 0;
+            while (at + 24 <= symbols.len) : (at += 24) {
+                const info = symbols[at + 4];
+                const shndx = try objectInt(u16, symbols, at + 6);
+                if (info & 0xf == 2 and shndx != 0) functions += 1; // defined STT_FUNC
+            }
+        } else if (std.mem.eql(u8, name, ".eh_frame")) {
+            const records = try objectSlice(bytes, header.offset, header.size);
+            var at: usize = 0;
+            while (at + 8 <= records.len) {
+                const len = try objectInt(u32, records, at);
+                if (len == 0) break;
+                if (try objectInt(u32, records, at + 4) != 0) unwind_entries += 1; // FDE, not CIE
+                at += 4 + len;
+            }
+        }
+    }
+    return .{ .code = try code.toOwnedSlice(allocator), .functions = functions, .unwind_entries = unwind_entries };
+}
+
+const ObjectFormat = enum { macho, elf };
+
+/// Compile `bitcode` to a relocatable object for its own target triple,
+/// optionally with `uwtable` removed from every function first, and summarize
+/// the result.
+fn compileUnwindObject(
+    allocator: Allocator,
+    bitcode: []const u32,
+    strip_uwtable: bool,
+    format: ObjectFormat,
+) TestError!UnwindObjectSummary {
+    const bindings = @import("llvm_compile").bindings;
+    bindings.initializeAllTargets();
+    const bytes = std.mem.sliceAsBytes(bitcode);
+    const mem_buf = bindings.MemoryBuffer.createMemoryBufferWithMemoryRange(bytes.ptr, bytes.len, "unwind_tables", bindings.Bool.False);
+    defer mem_buf.dispose();
+    const context = bindings.Context.create();
+    defer context.dispose();
+    var module: *bindings.Module = undefined;
+    if (context.parseBitcodeInContext2(mem_buf, &module).toBool()) return error.TestUnexpectedResult;
+    defer module.dispose();
+
+    // A real build merges the builtins, which cannot unwind, into this
+    // module, so LLVM proves that functions calling only builtins (such as
+    // the reference-counting helpers) cannot unwind either, and gives them no
+    // unwind entry unless they ask for one. Declaring the builtins `nounwind`
+    // gives LLVM the same knowledge here.
+    const nounwind_kind = bindings.getEnumAttributeKindForName("nounwind", "nounwind".len);
+    const uwtable_kind = bindings.getEnumAttributeKindForName("uwtable", "uwtable".len);
+    if (nounwind_kind == 0 or uwtable_kind == 0) return error.TestUnexpectedResult;
+    const nounwind = context.createEnumAttribute(nounwind_kind, 0);
+    var function = module.getFirstFunction();
+    while (function) |f| : (function = f.getNextFunction()) {
+        var name_len: usize = 0;
+        const name = f.getName(&name_len)[0..name_len];
+        if (f.isDeclaration().toBool()) {
+            if (std.mem.startsWith(u8, name, "roc_builtins_")) f.addAttributeAtIndex(bindings.attribute_function_index, nounwind);
+        } else if (strip_uwtable) {
+            f.removeEnumAttributeAtIndex(bindings.attribute_function_index, uwtable_kind);
+        }
+    }
+
+    const triple = module.getTargetTriple();
+    var target: *bindings.Target = undefined;
+    var error_message: [*:0]const u8 = undefined;
+    if (bindings.Target.getFromTriple(triple, &target, &error_message).toBool()) return error.TestUnexpectedResult;
+    const machine = bindings.TargetMachine.create(target, triple, null, null, .Aggressive, .PIC, .Default, true, true, .Default, null, false);
+    defer machine.dispose();
+    const emit_options = bindings.TargetMachine.EmitOptions{
+        .is_debug = false,
+        .ir_opt_level = .O3,
+        .time_report_out = null,
+        .tsan = false,
+        .sancov = false,
+        .lto = .None,
+        .allow_fast_isel = false,
+        .allow_machine_outliner = true,
+        .asm_filename = null,
+        .bin_filename = null,
+        .llvm_ir_filename = null,
+        .bitcode_filename = null,
+        .coverage = std.mem.zeroes(bindings.TargetMachine.EmitOptions.Coverage),
+        .no_target_libcalls = false,
+        .lower_memory_intrinsics_to_loops = false,
+    };
+    var object_ptr: [*]u8 = undefined;
+    var object_len: usize = 0;
+    if (machine.emitObjectToMemory(module, &error_message, &emit_options, &object_ptr, &object_len)) return error.TestUnexpectedResult;
+    defer bindings.TargetMachine.freeEmittedObject(object_ptr);
+    const object = object_ptr[0..object_len];
+    return switch (format) {
+        .macho => summarizeMachO(allocator, object),
+        .elf => summarizeElf(allocator, object),
+    };
+}
+
+test "LLVM unwind tables cover every generated function without changing its instructions" {
+    // Issue 13610: debuggers, crash reporters and sampling profilers unwind
+    // through Roc code from its unwind tables. The program has Roc
+    // procedures, their fast-convention bodies and an out-of-line
+    // reference-counting helper that drops the list of strings. It passes no
+    // arguments on the stack and is compiled for speed, so having unwind
+    // entries leaves LLVM's choices unchanged (see `addUnwindTableAttr`).
+    const allocator = std.testing.allocator;
+    const llvm_compile = @import("llvm_compile");
+    const source =
+        \\fib : U64 -> U64
+        \\fib = |n| if n < 2 n else fib(n - 1) + fib(n - 2)
+        \\
+        \\main : U64 -> Str
+        \\main = |n| {
+        \\    text = Str.join_with(List.repeat("alpha beta", n + 3), " ")
+        \\    count = text.split_on(" ").keep_if(|w| !w.is_empty()).len()
+        \\    "${fib(n + 20).to_str()} ${count.to_str()}"
+        \\}
+    ;
+    var lowered_source = try lowerModule(allocator, source, .wrappers);
+    defer lowered_source.deinit(allocator);
+    const lowered = &lowered_source.lowered;
+    const main_proc = try rootProc(lowered);
+    const arg_layouts = try mainProcArgLayouts(allocator, lowered);
+    defer allocator.free(arg_layouts);
+    const entrypoints = [_]llvm_compile.MonoLlvmCodeGen.Entrypoint{.{
+        .symbol_name = "issue_13610_main",
+        .proc = main_proc,
+        .arg_layouts = arg_layouts,
+        .ret_layout = lowered.lir_result.store.getProcSpec(main_proc).ret_layout,
+    }};
+
+    const targets = [_]std.Target.Query{
+        .{ .cpu_arch = .aarch64, .os_tag = .macos },
+        .{ .cpu_arch = .x86_64, .os_tag = .macos },
+        .{ .cpu_arch = .aarch64, .os_tag = .linux },
+        .{ .cpu_arch = .x86_64, .os_tag = .linux },
+    };
+    for (targets) |query| {
+        const target = std.zig.system.resolveTargetQuery(std.testing.io, query) catch return error.TestUnexpectedResult;
+        var bitcode = generate: {
+            var codegen = llvm_compile.MonoLlvmCodeGen.initForLinkedObject(allocator, &lowered.lir_result.store, target);
+            defer codegen.deinit();
+            codegen.layout_store = &lowered.lir_result.layouts;
+            break :generate codegen.generateEntrypointModule("issue_13610", &entrypoints) catch return error.TestUnexpectedResult;
+        };
+        defer bitcode.deinit();
+
+        const format: ObjectFormat = if (query.os_tag.? == .macos) .macho else .elf;
+        var with_tables = try compileUnwindObject(allocator, bitcode.bitcode, false, format);
+        defer with_tables.deinit(allocator);
+        var without_tables = try compileUnwindObject(allocator, bitcode.bitcode, true, format);
+        defer without_tables.deinit(allocator);
+
+        errdefer std.debug.print("{s}-{s}: {d} functions, {d} unwind entries ({d} without uwtable), code {s}\n", .{
+            @tagName(query.cpu_arch.?),
+            @tagName(query.os_tag.?),
+            with_tables.functions,
+            with_tables.unwind_entries,
+            without_tables.unwind_entries,
+            if (std.mem.eql(u8, with_tables.code, without_tables.code)) "identical" else "different",
+        });
+        try std.testing.expect(with_tables.functions > 0);
+        // Every function has an unwind entry, which the reference-counting
+        // helpers lack without the attribute.
+        try std.testing.expectEqual(with_tables.functions, with_tables.unwind_entries);
+        try std.testing.expect(without_tables.unwind_entries < with_tables.unwind_entries);
+        // The attribute adds unwind metadata only.
+        try std.testing.expectEqualSlices(u8, without_tables.code, with_tables.code);
+    }
+}
+
+test "List.keep_if over a unique seamless slice keeps its list_owned_unique query check-free" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\main : U64 -> List(Str)
+        \\main = |n| {
+        \\    var $strs = List.with_capacity(n + 4)
+        \\    for i in (0.U64).until(n + 4) {
+        \\        word = if i % 2 == 0 "drop" else "keep"
+        \\        $strs = $strs.append("${word} heap string ${i.to_str()} padded out to stay on the heap")
+        \\    }
+        \\    swapped = $strs.drop_first(1).swap(0, 0) ?? []
+        \\    swapped.keep_if(|s| s.starts_with("keep"))
+        \\}
+    ;
+
+    var lowered = try lowerModuleWithOptions(allocator, source, .wrappers, .{
+        .tag_reachability = true,
+        .prove_ranges = true,
+    });
+    defer lowered.deinit(allocator);
+
+    const store = &lowered.lowered.lir_result.store;
+    var checked: usize = 0;
+    var check_free: usize = 0;
+    for (0..store.procSpecCount()) |index| {
+        const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+        const body = store.getProcSpecImmediate(proc_id).body.get() orelse continue;
+        var stmts = try lir.BodyClone.ReachableStmts.init(store, body);
+        defer stmts.deinit();
+        while (try stmts.next()) |stmt_id| {
+            const stmt = store.getCFStmtImmediate(stmt_id);
+            if (stmt.* != .assign_low_level or stmt.assign_low_level.op != .list_owned_unique) continue;
+            if (store.stmtRowOrDefault(stmt.assign_low_level.extra).unique_args == 0) {
+                checked += 1;
+            } else {
+                check_free += 1;
+            }
+        }
+    }
+    try std.testing.expect(check_free >= 1);
+    try std.testing.expectEqual(@as(usize, 0), checked);
 }

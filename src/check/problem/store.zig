@@ -300,6 +300,7 @@ pub const Store = struct {
                     .hosted_unboxed_function,
                     .hosted_function_not_effectful,
                     .hosted_type_variable_not_boxed,
+                    .hosted_type_variable_without_source,
                     .host_boundary_open_row,
                     .host_boundary_optional_field,
                     .polymorphic_provided_function,

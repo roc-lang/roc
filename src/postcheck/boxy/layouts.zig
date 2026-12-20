@@ -213,18 +213,31 @@ pub const Layouts = struct {
     }
 
     /// Whether `parent` stores `edge.child` in a recursion box: a struct
-    /// slot or a non-struct tag payload leading back into `parent`'s size
-    /// component, which the shared layout store boxes.
+    /// slot, or a tag payload that is not a struct through its nominal
+    /// wrappers, leading back into `parent`'s size component, which the
+    /// shared layout store boxes.
     pub fn boxedEdge(self: *Layouts, parent: TypeId, edge: InlineEdge) Allocator.Error!bool {
         const component = try self.sizeComponent(parent) orelse return false;
         if ((self.size_components.get(edge.child) orelse .none) != collections.OptionalU32.some(component)) return false;
         return switch (edge.slot) {
             .field => true,
-            .payload => switch (self.store.get(edge.child)) {
-                .record, .tuple => false,
-                .primitive, .empty_record, .tag_union, .list, .box, .nominal, .function, .variable => true,
-            },
+            .payload => !try self.isProduct(edge.child),
             .backing, .list_elem, .box_payload => false,
+        };
+    }
+
+    /// Whether `ty` is a record or tuple through its nominal wrappers: a
+    /// product the committed layout stores inline as a tag payload, with
+    /// recursion boxes in its own slots instead.
+    pub fn isProduct(self: *Layouts, ty: TypeId) Allocator.Error!bool {
+        var current = ty;
+        while (true) switch (self.store.get(current)) {
+            .record, .tuple => return true,
+            .primitive, .empty_record, .tag_union, .list, .box, .function, .variable => return false,
+            .nominal => |nominal| {
+                if (!nominal.has_backing) return false;
+                current = try self.converter.backing(current);
+            },
         };
     }
 

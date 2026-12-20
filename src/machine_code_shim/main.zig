@@ -13,6 +13,7 @@ const backend = @import("backend");
 const instruction_cache = backend.dev.instruction_cache;
 const builtins = @import("builtins");
 const ipc = @import("ipc");
+const sljmp = @import("sljmp");
 const shim_host_abi = @import("shim_host_abi");
 const shim_io = @import("shim_io");
 
@@ -51,7 +52,9 @@ const RocOps = builtins.host_abi.RocOps;
 const shim_symbols = builtins.shim_symbols;
 const SharedMemoryAllocator = ipc.SharedMemoryAllocator;
 const hot_reload = ipc.hot_reload;
+const isolated = ipc.isolated;
 const RunImage = backend.RunImage;
+const FrameRegistration = backend.dev.FrameRegistration;
 
 const DevProgram = struct {
     entrypoints: []const RunImage.Entrypoint,
@@ -67,12 +70,16 @@ const DevProgram = struct {
     /// The image's function table, registered with the process while the
     /// program is loaded (`registerFunctionTable`).
     function_table: ?*anyopaque,
+    /// The image's call frame information, registered with the process's
+    /// DWARF unwinder while the program is loaded.
+    call_frames: FrameRegistration.Registered,
 
     fn deinit(self: *DevProgram) void {
         if (comptime builtin.os.tag == .windows) {
             if (self.function_table) |table| _ = unwind_tables.RtlDeleteFunctionTable(table);
         }
         self.function_table = null;
+        self.call_frames.deregister();
         self.entrypoints = &.{};
         self.code = &.{};
         self.executable = &.{};
@@ -83,11 +90,26 @@ const DevProgram = struct {
 const RuntimeState = struct {
     shm: SharedMemoryAllocator,
     program: *DevProgram,
-    /// Loaded generations that are no longer the active entrypoint target. The
-    /// compiler parent reclaims shared-memory bytes after the descriptor refcount
-    /// reaches zero; the shim only frees these small process-local descriptors.
+    /// Loaded generations that are no longer the active entrypoint target.
+    /// Each holds its loaded reference until `reclaimRetiredProgramsLocked`
+    /// deregisters it. The compiler parent reclaims shared-memory bytes after
+    /// the descriptor refcount reaches zero; the shim only frees these small
+    /// process-local descriptors.
     retired_programs: std.ArrayList(*DevProgram),
     control: ?*hot_reload.Control,
+    /// Present in a process the compiler started to run isolated effects.
+    isolated_run: ?IsolatedRun,
+};
+
+/// What an isolated-effects process records into (design.md "Isolated
+/// Effects").
+const IsolatedRun = struct {
+    slot: *isolated.Slot,
+    event_capacity: u32,
+
+    fn record(self: IsolatedRun, kind: isolated.EventKind, bytes: [*]const u8, len: usize) void {
+        self.slot.record(self.event_capacity, kind, bytes[0..len]);
+    }
 };
 
 const LoadDevProgramError = Allocator.Error || RunImage.ImageError || error{
@@ -120,24 +142,30 @@ fn allocator() Allocator {
 }
 
 fn viewRuntimeImage(
-    shm: *const SharedMemoryAllocator,
+    mapping: []align(1) u8,
     image_offset: usize,
     image_bound: usize,
 ) RunImage.ImageError!RunImage.ProgramView {
-    if (image_offset > shm.total_size) return error.InvalidDevRunImage;
-    if (shm.total_size - image_offset < @sizeOf(RunImage.Header)) return error.InvalidDevRunImage;
-    if (image_bound == 0 or image_bound > shm.total_size) return error.InvalidDevRunImage;
+    if (image_offset > mapping.len) return error.InvalidDevRunImage;
+    if (mapping.len - image_offset < @sizeOf(RunImage.Header)) return error.InvalidDevRunImage;
+    if (image_bound == 0 or image_bound > mapping.len) return error.InvalidDevRunImage;
 
-    const image_magic = std.mem.readInt(u32, shm.base_ptr[image_offset..][0..4], .little);
+    const image_magic = std.mem.readInt(u32, mapping[image_offset..][0..4], .little);
     if (image_magic != RunImage.MAGIC) return error.InvalidDevRunImage;
 
-    const header: *const RunImage.Header = @ptrCast(@alignCast(shm.base_ptr + image_offset));
+    const header: *const RunImage.Header = @ptrCast(@alignCast(mapping.ptr + image_offset));
     if (header.image_size > image_bound) return error.InvalidDevRunImage;
-    return RunImage.viewMappedImage(header, shm.base_ptr, image_bound, shm.total_size);
+    return RunImage.viewMappedImage(header, mapping.ptr, image_bound, mapping.len);
 }
 
 fn openRuntimeState(gpa: Allocator) RuntimeStateError!RuntimeState {
-    var shm = try SharedMemoryAllocator.fromCoordination(gpa, shimIo());
+    var fd_info = try ipc.coordination.readFdInfo(gpa, shimIo());
+    defer fd_info.deinit(gpa);
+    const handle = try ipc.coordination.parseHandle(fd_info.fd_str);
+    var shm = try SharedMemoryAllocator.fromFd(handle, fd_info.size, fd_info.page_size);
+    // An isolated-effects process records into the mapping until it exits,
+    // including the failure to load its program, so it never unmaps it.
+    if (fd_info.isolated) |assignment| return openIsolatedRuntimeState(gpa, shm, assignment);
     errdefer shm.deinit(gpa);
 
     const header_offset = @sizeOf(SharedMemoryAllocator.Header);
@@ -153,7 +181,7 @@ fn openRuntimeState(gpa: Allocator) RuntimeStateError!RuntimeState {
     const image_offset = if (retained_image) |image| image.image_offset else header_offset;
     const image_bound = if (retained_image) |image| image.image_size else shm.total_size;
 
-    const view = try viewRuntimeImage(&shm, image_offset, image_bound);
+    const view = try viewRuntimeImage(shm.base_ptr[0..shm.total_size], image_offset, image_bound);
     const program = try createDevProgram(
         gpa,
         &view,
@@ -169,7 +197,134 @@ fn openRuntimeState(gpa: Allocator) RuntimeStateError!RuntimeState {
         .program = program,
         .retired_programs = .empty,
         .control = if (has_hot_reload) control else null,
+        .isolated_run = null,
     };
+}
+
+/// Load the program for an isolated-effects process. Every such process maps
+/// the same shared image, and loading relocates an image in place, so this
+/// process loads a private copy and uses the shared mapping only for its
+/// slot.
+fn openIsolatedRuntimeState(
+    gpa: Allocator,
+    shm: SharedMemoryAllocator,
+    assignment: isolated.Assignment,
+) RuntimeStateError!RuntimeState {
+    const mapping = shm.base_ptr[0..shm.total_size];
+    const control = isolated.controlAt(mapping, assignment.control_offset) orelse return error.InvalidDevRunImage;
+    if (assignment.slot >= control.slot_count) return error.InvalidDevRunImage;
+    const run: IsolatedRun = .{
+        .slot = isolated.slotAt(control, assignment.slot),
+        .event_capacity = control.event_capacity,
+    };
+
+    // The recorders are bound while the image loads, so they must be in
+    // place first.
+    isolated_recorder = run;
+    const diagnostics: builtins.in_process_host.SymbolDiagnostics = .{
+        .dbg = &isolatedOpsDbg,
+        .expect_failed = &isolatedOpsExpectFailed,
+        .crashed = &isolatedOpsCrashed,
+        .expect_err_region = &isolatedExpectErrRegion,
+        .checked_error = &isolatedCheckedError,
+    };
+    builtins.in_process_host.redirectSymbolDiagnostics(diagnostics);
+    shim_host_abi.redirectDiagnostics(diagnostics);
+    // A linked Boxy runtime reports through its own copy of the builtins.
+    if (resolvePackageSymbol("roc_desc_redirect_diagnostics")) |address| {
+        const redirect: *const fn (*const builtins.in_process_host.SymbolDiagnostics) callconv(.c) void = @ptrFromInt(address);
+        redirect(&diagnostics);
+    }
+    const program = loadIsolatedProgram(gpa, mapping, shm.page_size, control) catch |err| {
+        const message = switch (err) {
+            error.UnresolvedSymbol => last_unresolved_symbol orelse @errorName(err),
+            else => @errorName(err),
+        };
+        run.record(.crashed, message.ptr, message.len);
+        run.slot.setState(.runner_failed);
+        return err;
+    };
+    return .{
+        .shm = shm,
+        .program = program,
+        .retired_programs = .empty,
+        .control = null,
+        .isolated_run = run,
+    };
+}
+
+fn loadIsolatedProgram(gpa: Allocator, mapping: []align(1) u8, page_size: usize, control: *const isolated.Control) RuntimeStateError!*DevProgram {
+    const image_end: usize = @intCast(control.image_end);
+    const copy_len = std.mem.alignForward(usize, image_end, page_size);
+    const private = gpa.rawAlloc(copy_len, .fromByteUnits(page_size), @returnAddress()) orelse return error.OutOfMemory;
+    @memcpy(private[0..image_end], mapping[0..image_end]);
+    @memset(private[image_end..copy_len], 0);
+    const view = try viewRuntimeImage(private[0..copy_len], @intCast(control.image_offset), image_end);
+    return createDevProgram(gpa, &view, 0, hot_reload.invalid_descriptor_offset, null);
+}
+
+/// The slot this process's Roc code records into, set before an
+/// isolated-effects image is loaded.
+var isolated_recorder: ?IsolatedRun = null;
+
+fn isolatedDbg(bytes: [*]const u8, len: usize) callconv(.c) void {
+    isolated_recorder.?.record(.dbg, bytes, len);
+}
+
+fn isolatedExpectFailed(bytes: [*]const u8, len: usize) callconv(.c) void {
+    isolated_recorder.?.record(.expect_failed, bytes, len);
+}
+
+/// Where a crash in the isolated entrypoint resumes: inside
+/// `roc_isolated_run`, which then returns to the host.
+var isolated_crash_return: sljmp.JmpBuf = undefined;
+var isolated_crash_return_set = false;
+var isolated_crash_return_thread: std.Thread.Id = undefined;
+
+fn currentThreadId() std.Thread.Id {
+    // A Linux executable without libc has no thread-local storage, which is
+    // where `std.Thread` caches the id, so the kernel is asked directly.
+    if (comptime builtin.os.tag == .linux and !builtin.link_libc) return @intCast(std.os.linux.gettid());
+    return std.Thread.getCurrentId();
+}
+
+/// Record the crash for the compiler command and leave the Roc code. The
+/// compiler command reports the crash, so the host is not told about it:
+/// `roc_isolated_run` returns to the host as it does when the entrypoint
+/// returns. Only a target with no way back to `roc_isolated_run`, or a crash
+/// outside the entrypoint, ends the process through the host's `roc_crashed`.
+fn isolatedCrashed(bytes: [*]const u8, len: usize) callconv(.c) noreturn {
+    const run = isolated_recorder.?;
+    run.record(.crashed, bytes, len);
+    // A slot that already has its final state keeps it.
+    _ = run.slot.finishRunning(.crashed);
+    // Only the thread that called `roc_isolated_run` can return to it. A
+    // crash on any other thread of the host ends the process through the
+    // host.
+    if (isolated_crash_return_set and currentThreadId() == isolated_crash_return_thread)
+        sljmp.longjmp(&isolated_crash_return, 1);
+    builtins.host_abi.extern_host.roc_crashed(bytes, len);
+    @trap();
+}
+
+fn isolatedOpsDbg(_: *RocOps, bytes: [*]const u8, len: usize) callconv(.c) void {
+    isolatedDbg(bytes, len);
+}
+
+fn isolatedOpsExpectFailed(_: *RocOps, bytes: [*]const u8, len: usize) callconv(.c) void {
+    isolatedExpectFailed(bytes, len);
+}
+
+fn isolatedOpsCrashed(_: *RocOps, bytes: [*]const u8, len: usize) callconv(.c) void {
+    isolatedCrashed(bytes, len);
+}
+
+fn isolatedExpectErrRegion(start: u32, end: u32) callconv(.c) void {
+    isolated_recorder.?.slot.recordExpectErrRegion(start, end);
+}
+
+fn isolatedCheckedError() callconv(.c) void {
+    isolated_recorder.?.slot.recordCheckedError();
 }
 
 fn ensureRuntimeState(ops: *RocOps) *RuntimeState {
@@ -327,6 +482,9 @@ fn loadDevProgram(
     try applyComposedRelocations(view);
     try finishDirectImageRelocation(view);
     const function_table = try registerFunctionTable(view);
+    // A composed image from ELF or Mach-O unit images carries call frame
+    // information; an unwinder the host links learns its functions here.
+    const call_frames: FrameRegistration.Registered = if (view.call_frames.len != 0) FrameRegistration.register(view.call_frames) else .{};
 
     return .{
         .entrypoints = view.entrypoints,
@@ -339,6 +497,7 @@ fn loadDevProgram(
         .local_refs = std.atomic.Value(usize).init(1),
         .static_code_references = view.static_code_references,
         .function_table = function_table,
+        .call_frames = call_frames,
     };
 }
 
@@ -676,6 +835,13 @@ fn resolveRuntimeSymbol(name: []const u8) ?usize {
     const extern_host = builtins.host_abi.extern_host;
     // Expect failures pass through the shim so the default run can fold
     // them into its exit status.
+    if (isolated_recorder != null) {
+        // The compiler command that started this process reports what the
+        // Roc code does, so the image's calls are recorded for it.
+        if (std.mem.eql(u8, name, shim_symbols.roc_dbg)) return @intFromPtr(&isolatedDbg);
+        if (std.mem.eql(u8, name, shim_symbols.roc_expect_failed)) return @intFromPtr(&isolatedExpectFailed);
+        if (std.mem.eql(u8, name, shim_symbols.roc_crashed)) return @intFromPtr(&isolatedCrashed);
+    }
     if (std.mem.eql(u8, name, shim_symbols.roc_expect_failed)) return @intFromPtr(&shim_host_abi.recordExpectFailed);
     inline for (shim_symbols.runtime_set) |runtime_name| {
         if (std.mem.eql(u8, name, runtime_name)) return @intFromPtr(@field(extern_host, runtime_name));
@@ -832,20 +998,6 @@ fn acquireDevProgramRef(program: *DevProgram) void {
     }
 }
 
-fn releaseDevProgramRefLocked(state: *RuntimeState, program: *DevProgram) void {
-    if (program.descriptor) |descriptor| {
-        hot_reload.releaseDescriptor(descriptor);
-    } else if (program.descriptor_offset != hot_reload.invalid_descriptor_offset) {
-        invariant("machine-code shim invariant violated: hot reload program has no descriptor", .{});
-    } else {
-        const previous = program.local_refs.fetchSub(1, .acq_rel);
-        if (builtin.mode == .debug and previous == 0) {
-            invariant("machine-code shim invariant violated: released unreferenced dev program", .{});
-        }
-    }
-    reclaimRetiredProgramsLocked(state);
-}
-
 fn releaseDevProgramRef(program: *DevProgram) void {
     runtime_state_mutex.lockUncancelable(shimIo());
     defer runtime_state_mutex.unlock(shimIo());
@@ -866,15 +1018,37 @@ fn releaseDevProgramRef(program: *DevProgram) void {
     }
 }
 
+/// Destroy each retired program that only its own loaded reference still
+/// holds. Its call frames and function table are deregistered before that
+/// reference is released: once the descriptor's count reaches zero, the
+/// compiler parent may reuse the image's bytes, which the process's unwinder
+/// reads while they are registered. A retired program gains references only
+/// under the runtime mutex, which the caller holds.
 fn reclaimRetiredProgramsLocked(state: *RuntimeState) void {
     var i: usize = 0;
     while (i < state.retired_programs.items.len) {
         const program = state.retired_programs.items[i];
-        if (devProgramRefCount(program) == 0) {
+        if (devProgramRefCount(program) == 1) {
             _ = state.retired_programs.swapRemove(i);
-            destroyDevProgram(allocator(), program);
+            program.deinit();
+            releaseLoadedReference(program);
+            allocator().destroy(program);
         } else {
             i += 1;
+        }
+    }
+}
+
+/// Release the reference a loaded program holds on itself.
+fn releaseLoadedReference(program: *DevProgram) void {
+    if (program.descriptor) |descriptor| {
+        hot_reload.releaseDescriptor(descriptor);
+    } else if (program.descriptor_offset != hot_reload.invalid_descriptor_offset) {
+        invariant("machine-code shim invariant violated: hot reload program has no descriptor", .{});
+    } else {
+        const previous = program.local_refs.fetchSub(1, .acq_rel);
+        if (builtin.mode == .debug and previous == 0) {
+            invariant("machine-code shim invariant violated: released unreferenced dev program", .{});
         }
     }
 }
@@ -901,7 +1075,7 @@ fn refreshRuntimeProgramIfNeeded(state: *RuntimeState) void {
         }
 
         const view = viewRuntimeImage(
-            &state.shm,
+            state.shm.base_ptr[0..state.shm.total_size],
             retained_image.image_offset,
             retained_image.image_size,
         ) catch {
@@ -944,7 +1118,7 @@ fn refreshRuntimeProgramIfNeeded(state: *RuntimeState) void {
         const old_program = state.program;
         state.program = next_program;
         state.retired_programs.appendAssumeCapacity(old_program);
-        releaseDevProgramRefLocked(state, old_program);
+        reclaimRetiredProgramsLocked(state);
         hot_reload.acknowledge(control, retained_image.generation, .accepted);
         return;
     }
@@ -1015,6 +1189,40 @@ comptime {
     @export(&shimGetOps, .{ .name = shim_symbols.roc_shim_get_ops });
     @export(&shimEntrypoint, .{ .name = shim_symbols.roc_entrypoint });
     @export(&shimDefaultMain, .{ .name = shim_symbols.roc_shim_default_main });
+    @export(&shimIsolatedRun, .{ .name = shim_symbols.roc_isolated_run });
+}
+
+/// Run the entrypoint this process was started for and record what it did
+/// (design.md "Isolated Effects"). An isolated-effects host calls this once,
+/// between its own setup and teardown.
+///
+/// Returns whether the entrypoint ran to its end. When it crashed instead,
+/// the crash is already recorded and whatever the Roc code had allocated was
+/// abandoned, so a host that checks for leaks at teardown should not.
+fn shimIsolatedRun() callconv(.c) bool {
+    stack_probe.retain();
+    const ops = shim_host_abi.getOps();
+    const state = ensureRuntimeState(ops);
+    const run = state.isolated_run orelse
+        ops.crash("roc_isolated_run was called in a process that roc did not start to run isolated effects");
+    if (run.slot.getState() != .assigned) ops.crash("roc_isolated_run was called more than once");
+
+    run.slot.setState(.running);
+    if (sljmp.supported) {
+        isolated_crash_return_thread = currentThreadId();
+        isolated_crash_return_set = true;
+        if (sljmp.setjmp(&isolated_crash_return) != 0) {
+            // The entrypoint crashed, and `isolatedCrashed` recorded it.
+            isolated_crash_return_set = false;
+            return false;
+        }
+    }
+    var result: u8 align(16) = 0;
+    executeDevEntrypoint(state.program, run.slot.ordinal, ops, &result, null);
+    isolated_crash_return_set = false;
+    run.slot.result = result;
+    // A crash on another thread of the host has already decided the slot.
+    return run.slot.finishRunning(.returned);
 }
 
 fn shimGetOps() callconv(.c) *anyopaque {

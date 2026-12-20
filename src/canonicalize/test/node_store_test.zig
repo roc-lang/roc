@@ -135,6 +135,7 @@ test "NodeStore round trip - Statements" {
     try statements.append(gpa, CIR.Statement{
         .s_expect = .{
             .body = rand_idx(CIR.Expr.Idx),
+            .kind = .effectful,
         },
     });
 
@@ -769,6 +770,7 @@ test "NodeStore round trip - Diagnostics" {
     try diagnostics.append(gpa, CIR.Diagnostic{
         .ident_not_in_scope = .{
             .ident = rand_ident_idx(),
+            .suggestion = rand_ident_idx(),
             .region = rand_region(),
         },
     });
@@ -1063,6 +1065,14 @@ test "NodeStore round trip - Diagnostics" {
     try diagnostics.append(gpa, CIR.Diagnostic{
         .unused_variable = .{
             .ident = rand_ident_idx(),
+            .binder = .variable,
+            .region = rand_region(),
+        },
+    });
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .unused_variable = .{
+            .ident = rand_ident_idx(),
+            .binder = .shorthand_record_field,
             .region = rand_region(),
         },
     });
@@ -1304,6 +1314,12 @@ test "NodeStore round trip - Diagnostics" {
 
     try diagnostics.append(gpa, CIR.Diagnostic{
         .break_outside_loop = .{
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .effectful_expect_not_top_level = .{
             .region = rand_region(),
         },
     });

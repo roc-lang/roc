@@ -33,9 +33,9 @@ MOD NOT FOUND - nominal_external_fully_qualified.md:7:17:7:27
 			(annotated symbol-unqualified "code")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_code")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "nominal_external_fully_qualified.md") (start 7 32) (end 7 36) (annotation error) (line-text "        MyTryMod.MyTryType.Err(code) => \"Error: $(code.toStr())\""))))
 	(report

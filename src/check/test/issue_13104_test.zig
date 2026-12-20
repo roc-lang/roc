@@ -13,8 +13,8 @@ test "issue 13104: forward alias method uses its polymorphic annotation" {
         \\    bump = |Count.(c)| Count.({ n: c.n + 1 })
         \\}
         \\
-        \\c : Counter([A])
-        \\c = Count.({ n: 0 }).twice()
+        \\counted : Counter([A])
+        \\counted = Count.({ n: 0 }).twice()
     );
     defer env.deinit();
     try env.assertNoErrors();
@@ -32,8 +32,8 @@ test "issue 13104: alias method reference after its definition" {
         \\    twice = |c| Counter.bump(Counter.bump(c))
         \\}
         \\
-        \\c : Counter([A])
-        \\c = Count.({ n: 0 }).twice()
+        \\counted : Counter([A])
+        \\counted = Count.({ n: 0 }).twice()
     );
     defer env.deinit();
     try env.assertNoErrors();
@@ -73,8 +73,8 @@ test "issue 13104: mutually recursive methods referenced through an alias" {
         \\    is_zero = |Count.(c)| c.n == 0
         \\}
         \\
-        \\c : Counter
-        \\c = Count.spin(Count.({ n: 3 }))
+        \\counted : Counter
+        \\counted = Count.spin(Count.({ n: 3 }))
     );
     defer env.deinit();
     try env.assertNoErrors();

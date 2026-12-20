@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const base = @import("base");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const check = @import("check");
 const collections = @import("collections");
 const eval = @import("eval");
@@ -193,6 +193,10 @@ pub const LirLoweringOptions = struct {
     /// the way a linked output does.
     include_internal_static_data: bool = false,
     list_in_place_map: bool = false,
+    /// Run the LIR passes optimized builds (`--opt=speed`, `--opt=size`)
+    /// enable: ARC mode specialization, scoped GVN, pure sinking, tag
+    /// reachability, thread-confined counts and immortal string literals.
+    optimized_lir: bool = false,
     /// Include backend symbol identities, which the compact LIR printer omits.
     dump_proc_identities: bool = false,
     prove_ranges: bool = false,
@@ -232,6 +236,9 @@ pub const LirLoweringOptions = struct {
     monotype_diagnostics_out: ?*postcheck.Monotype.Lower.Diagnostics = null,
     /// Let Monotype replay completed interface summaries.
     replay_interface_summaries: bool = true,
+    /// The allocator checking and lowering run on, for tests that measure
+    /// the memory lowering holds. Null uses `std.testing.allocator`.
+    allocator: ?std.mem.Allocator = null,
 };
 
 /// Lower an app whose body is `app_body` (everything after the platform header
@@ -284,18 +291,30 @@ threadlocal var inspected_modules: ?lir.CheckedPipeline.CheckedModuleSet = null;
 /// inspection. The caller installs it on its interpreter and deinitializes it
 /// after the interpreter.
 pub fn interpreterStaticData(lowered: *const lir.CheckedPipeline.LoweredProgram) std.mem.Allocator.Error!?eval.InterpreterStaticData {
+    const exports = try staticDataExports(lowered);
+    defer freeStaticDataExports(exports);
+    if (exports.len == 0) return null;
+    return try eval.InterpreterStaticData.init(std.testing.allocator, exports, lowered.lir_result.static_data_values.items.len);
+}
+
+/// The frozen exports of a lowered program's readonly object, built as
+/// every real pipeline builds them. Called from a lowered or prepared
+/// inspection; free them with `freeStaticDataExports`.
+pub fn staticDataExports(lowered: *const lir.CheckedPipeline.LoweredProgram) std.mem.Allocator.Error![]lir.Program.StaticDataExport {
     const modules = inspected_modules orelse
-        base.invariant("interpreterStaticData is called only from a lowered or prepared inspection", .{});
-    const exports = static_materialization.buildStaticDataForWidth(std.testing.allocator, .{
+        base.invariant("staticDataExports is called only from a lowered or prepared inspection", .{});
+    return static_materialization.buildStaticDataForWidth(std.testing.allocator, .{
         .root = modules.root,
         .imports = modules.imports,
     }, lowered, lowered.target_usize, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnsupportedTarget => base.invariant("a harness program's own pointer width has no static data layout", .{}),
     };
-    defer static_materialization.deinitStaticData(std.testing.allocator, exports);
-    if (exports.len == 0) return null;
-    return try eval.InterpreterStaticData.init(std.testing.allocator, exports, lowered.lir_result.static_data_values.items.len);
+}
+
+/// Frees exports returned by `staticDataExports`.
+pub fn freeStaticDataExports(exports: []lir.Program.StaticDataExport) void {
+    static_materialization.deinitStaticData(std.testing.allocator, exports);
 }
 
 /// Lower an app at `app_path` to LIR with explicit lowering options, then run
@@ -1246,7 +1265,7 @@ fn runToLirInspected(
     const app_path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, "main.roc", gpa);
     defer gpa.free(app_path);
 
-    try lowerAppPathToLir(gpa, app_path, dump, opts, inspect, inspect_lowered);
+    try lowerAppPathToLir(opts.allocator orelse gpa, app_path, dump, opts, inspect, inspect_lowered);
 }
 
 /// Keep structural and executable inspections on the same lowering policy.
@@ -1258,6 +1277,12 @@ fn loweringTarget(opts: LirLoweringOptions) lir.CheckedPipeline.TargetConfig {
         .inline_mode = opts.inline_mode,
         .spec_constr_clone_inlining = opts.spec_constr_clone_inlining,
         .prove_uniqueness = true,
+        .specialize_arc_modes = opts.optimized_lir,
+        .scoped_gvn = opts.optimized_lir,
+        .sink_pure = opts.optimized_lir,
+        .tag_reachability = opts.optimized_lir,
+        .thread_confined_rc = opts.optimized_lir,
+        .immortal_string_literals = opts.optimized_lir,
         .consume_dead_boxes = opts.consume_dead_boxes,
         .list_in_place_map = opts.list_in_place_map,
         .prove_ranges = opts.prove_ranges,
@@ -1291,7 +1316,7 @@ fn lowerAppPathToLir(
         opts.specialization_workers,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
         opts.specialization_strategy,

@@ -30,6 +30,7 @@ EXPECTED RECORD ACCESSOR - fuzz_crash_081.md:1:6:1:7
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "person.name")
@@ -40,11 +41,6 @@ EXPECTED RECORD ACCESSOR - fuzz_crash_081.md:1:6:1:7
 			(indent 1)
 			(text "pair.0")
 			(annotation-end)
-			(line-break)
-			(line-break)
-			(text "I found ")
-			(annotated code ".")
-			(text " here.")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_081.md") (start 1 6) (end 1 7) (annotation error) (line-text "x = 0.()")))))
@@ -62,18 +58,21 @@ EndOfFile,
 		(s-decl
 			(p-ident (raw "x"))
 			(e-apply
-				(e-malformed (reason "expr_dot_suffix_not_allowed"))))))
+				(e-incomplete-access
+					(e-int (raw "0")))))))
 ~~~
 # FORMATTED
 ~~~roc
-x = ()
+NO CHANGE
 ~~~
 # CANONICALIZE
 ~~~clojure
 (can-ir
 	(d-let
 		(p-assign (ident "x"))
-		(e-runtime-error (tag "erroneous_value_expr"))))
+		(e-runtime-error (tag "erroneous_value_expr")
+			(e-runtime-error (tag "expr_syntax_error")
+				(e-num (value "0"))))))
 ~~~
 # TYPES
 ~~~clojure

@@ -74,9 +74,9 @@ pub fn main(init: std.process.Init) !void {
         \\Use `roc glue` with one of these spec files:
         \\
         \\```sh
-        \\roc glue "$ROC_RUST_GLUE" platform/main.roc --output-dir generated
-        \\roc glue "$ROC_ZIG_GLUE" platform/main.roc --output-dir generated
-        \\roc glue "$ROC_C_GLUE" platform/main.roc --output-dir generated
+        \\roc glue "$ROC_RUST_GLUE" generated platform/main.roc
+        \\roc glue "$ROC_ZIG_GLUE" generated platform/main.roc
+        \\roc glue "$ROC_C_GLUE" generated platform/main.roc
         \\```
         \\
         \\`setup-roc` exports `ROC_GLUE_DIR`, `ROC_RUST_GLUE`, `ROC_ZIG_GLUE`,

@@ -257,15 +257,53 @@ const BelowContent = struct {
     highlight_color: []const u8,
     width: usize,
     gpa: Allocator,
+    /// Buffer ranges holding code blocks, in order. Their lines are column
+    /// aligned, so they are emitted as written instead of word-wrapped.
+    code_blocks: std.ArrayList(CodeBlockRange) = .empty,
+    /// Where the code block being buffered started, if one is open.
+    open_code_block: ?usize = null,
+
+    const CodeBlockRange = struct { start: usize, end: usize };
+
+    fn deinit(self: *BelowContent) void {
+        self.code_blocks.deinit(self.gpa);
+    }
+
+    fn openCodeBlock(self: *BelowContent) void {
+        if (self.open_code_block == null) self.open_code_block = self.buffer.written().len;
+    }
+
+    fn closeCodeBlock(self: *BelowContent) Allocator.Error!void {
+        const start = self.open_code_block orelse return;
+        self.open_code_block = null;
+        try self.code_blocks.append(self.gpa, .{ .start = start, .end = self.buffer.written().len });
+    }
 
     /// Emit the buffered prose word-wrapped, after a separating blank line.
-    fn flushText(self: *BelowContent) error{WriteFailed}!void {
-        defer self.buffer.clearRetainingCapacity();
-        const trimmed = std.mem.trim(u8, self.buffer.written(), "\n");
+    fn flushText(self: *BelowContent) (Allocator.Error || error{WriteFailed})!void {
+        // A code block still open continues in the next buffer.
+        const reopen = self.open_code_block != null;
+        try self.closeCodeBlock();
+        defer {
+            self.buffer.clearRetainingCapacity();
+            self.code_blocks.clearRetainingCapacity();
+            if (reopen) self.open_code_block = 0;
+        }
+        const written = self.buffer.written();
+        const trimmed = std.mem.trim(u8, written, "\n");
         if (std.mem.trim(u8, trimmed, " \n\r\t").len == 0) return;
         try self.writer.writeByte('\n');
+        var line_start: usize = @intFromPtr(trimmed.ptr) - @intFromPtr(written.ptr);
+        var next_block: usize = 0;
         var it = std.mem.splitScalar(u8, trimmed, '\n');
-        while (it.next()) |ln| try wrapAndEmitBelowLine(self.writer, ln, 0, self.width);
+        while (it.next()) |ln| : (line_start += ln.len + 1) {
+            while (next_block < self.code_blocks.items.len and self.code_blocks.items[next_block].end <= line_start) next_block += 1;
+            const in_code_block = next_block < self.code_blocks.items.len and self.code_blocks.items[next_block].start <= line_start;
+            if (in_code_block) {
+                try bidi.writeVisible(self.writer, ln);
+                try self.writer.writeByte('\n');
+            } else try wrapAndEmitBelowLine(self.writer, ln, 0, self.width);
+        }
     }
 
     fn writeSource(self: *BelowContent, palette: ColorPalette, layout: source_region.Layout) (Allocator.Error || error{WriteFailed})!void {
@@ -564,6 +602,7 @@ fn renderBelowContent(
     var ann = std.array_list.Managed(Annotation).init(gpa);
     defer ann.deinit();
     var below = BelowContent{ .writer = writer, .buffer = &buf, .highlight_color = highlight_color, .width = width, .gpa = gpa };
+    defer below.deinit();
     var ctx = RenderCtx{ .config = config, .palette = palette, .annotation_stack = &ann, .below_content = &below };
     var idx = @min(below_start, region_idx);
     while (idx < elements.len) : (idx += 1) {
@@ -709,7 +748,10 @@ fn renderReportPlainFallback(report: *const Report, writer: *std.Io.Writer, pale
     const icon_info = getSeverityIcon(report.severity, report.title, palette);
     const path = if (report.file) |file| try displayPath(gpa, file, config.source_path_base) else null;
     defer if (path) |p| gpa.free(p);
-    const location: HeaderLocation = if (path) |p| .{ .file = p } else .none;
+    const location: HeaderLocation = if (path) |p|
+        (if (report.file_position) |position| .{ .position = .{ .path = p, .line = position.line, .column = position.column } } else .{ .file = p })
+    else
+        .none;
     try renderHeaderLine(writer, palette, config, icon_info, report.title, location);
     if (report.headline.elementCount() > 0) {
         try writer.writeByte('\n');
@@ -984,11 +1026,17 @@ fn renderElementAs(comptime target: RenderTarget, element: DocumentElement, writ
             if (ctx.summary != null or ctx.source_selection != null) return;
             try ctx.annotation_stack.append(annotation);
             try S.openRegion(ctx, writer, annotation);
+            if (annotation == .code_block and ctx.depth == 0) {
+                if (ctx.below_content) |below| below.openCodeBlock();
+            }
         },
         .annotation_end => {
             if (ctx.summary != null or ctx.source_selection != null) return;
             if (ctx.annotation_stack.pop()) |popped| {
                 try S.closeRegion(ctx, writer, popped);
+                if (popped == .code_block and ctx.depth == 0 and !hasOpenAnnotation(ctx, .code_block)) {
+                    if (ctx.below_content) |below| try below.closeCodeBlock();
+                }
             }
         },
         .raw => |content| if (ctx.source_selection == null) {
@@ -1566,7 +1614,7 @@ test "report source selection uses only top-level source blocks and explicit foc
 test "issue 13070: focused report location and carets use the pattern inside its context" {
     // https://github.com/roc-lang/roc/issues/13070
     // The excerpt starts at `match`, but the diagnostic belongs to `Gren`.
-    var report = try Report.init(testing.allocator, "Type Mismatch", "These can never match.", .runtime_error);
+    var report = try Report.init(testing.allocator, "Type Mismatch", "These can never match.", .runtime_error, .source);
     defer report.deinit();
     try report.document.addSourceCodeWithUnderlines(.{
         .line_text = "    match color {\n        Red => \"red\"\n        Gren => \"green\"\n    }",
@@ -1622,7 +1670,7 @@ test "terminal source locations are relative to the configured working directory
         var config = ReportingConfig.initColorTerminal();
         config.source_path_base = canonicalTestPathBase(base);
         config.color_preference = .never;
-        var report = try Report.init(gpa, "Type Mismatch", "The types do not match.", .runtime_error);
+        var report = try Report.init(gpa, "Type Mismatch", "The types do not match.", .runtime_error, .source);
         defer report.deinit();
         const region = @import("base").RegionInfo{
             .start_line_idx = 0,
@@ -1666,7 +1714,7 @@ test "focused primary and secondary snippets preserve all underlines and row ind
         \\}
         \\
     ;
-    var report = try Report.init(testing.allocator, "Type Mismatch", "These patterns cannot match.", .runtime_error);
+    var report = try Report.init(testing.allocator, "Type Mismatch", "These patterns cannot match.", .runtime_error, .source);
     defer report.deinit();
     try report.document.addSourceCodeWithUnderlines(display, &underlines);
     try report.document.addText("Another occurrence.");
@@ -1688,7 +1736,7 @@ test "every target shows annotated paths relative to the working directory" {
         var config = initial;
         config.source_path_base = canonicalTestPathBase(base);
         config.color_preference = .never;
-        var report = try Report.initWithPath(gpa, "File Not Found", "I could not find the file ", path, ".", .fatal);
+        var report = try Report.initWithPath(gpa, "File Not Found", "I could not find the file ", path, ".", .fatal, .build);
         defer report.deinit();
         try report.document.addText("Searched in ");
         try report.document.addAnnotated(path, .path);
@@ -1767,7 +1815,7 @@ test "bidi controls are visible in every diagnostic target" {
     for (bidi.controls) |control| {
         const text = try std.mem.concat(gpa, u8, &.{ "before ", control.utf8, " after." });
         defer gpa.free(text);
-        var report = try Report.init(gpa, "Bidi Test", text, .runtime_error);
+        var report = try Report.init(gpa, "Bidi Test", text, .runtime_error, .source);
         defer report.deinit();
         try report.document.addText(text);
         try report.document.addRaw(text);

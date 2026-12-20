@@ -62,9 +62,15 @@ Host :: {
     ## Roc's type system, the way a platform's opaque host-owned values do.
     store_seed! : Box(a) => {}
 
-    ## Return the boxed value `store_seed!` was given. The result type is the
-    ## only place `a` appears, so nothing at a call site constrains it.
-    take_seed! : () => Box(a)
+    ## A typed handle to the value `store_seed!` is holding. It carries no
+    ## data: the code that builds one states the type of the held value, the
+    ## way a platform's typed capability states the type of a host-owned value.
+    SeedType(a) := [SeedType]
+
+    ## Return the boxed value `store_seed!` was given, at the type its handle
+    ## names. The code that builds the handle is responsible for naming the
+    ## type that was stored.
+    take_seed! : SeedType(a) => Box(a)
 
     ## Store a boxed function in the host by incrementing its outer refcount.
     store_boxed! : Box(I64ToI64) => {}
@@ -76,4 +82,9 @@ Host :: {
     ## list argument and releases exactly one ownership unit of it, elements
     ## included, before returning.
     sum_str_bytes! : List(Str) => U64
+
+    ## Walk the stack from the host with call frame information alone, never
+    ## frame pointers, through the Roc code that called it, and report whether
+    ## the walk reached the host's call into Roc.
+    unwind_check! : () => Str
 }

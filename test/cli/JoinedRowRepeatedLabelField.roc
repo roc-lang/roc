@@ -5,7 +5,7 @@ JoinedRowRepeatedLabelField := {}
 
 Job := [Pending([Shared])].{
 	status : Job -> [Shared]
-	status = |job| match job { Pending(s) => s }
+	status = |pending| match pending { Pending(s) => s }
 }
 
 use_a : a -> [Shared, Conflict({ a : U64 })] where [a.status : a -> [Shared]]

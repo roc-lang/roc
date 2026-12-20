@@ -15,6 +15,7 @@ const base = @import("base");
 const can = @import("can");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const reporting = @import("reporting");
 const eval = @import("eval");
 const check = @import("check");
@@ -63,6 +64,7 @@ const CacheManager = @import("cache_manager.zig").CacheManager;
 const package_source = @import("package_source.zig");
 const compiler_platforms = @import("compiler_platforms.zig");
 const package_resolution = @import("package_resolution.zig");
+const cache_config = @import("cache_config.zig");
 const package_identity = @import("package_identity.zig");
 const watch_inputs = @import("watch_inputs.zig");
 const module_discovery = @import("module_discovery.zig");
@@ -145,28 +147,21 @@ fn freeConstSlice(gpa: Allocator, s: []const u8) void {
 /// - Linux/macOS: ~/.cache/roc/packages/ (respects XDG_CACHE_HOME if set)
 /// - Windows: %LOCALAPPDATA%\roc\packages\
 pub fn packagesCacheDir(fs: CoreCtx, allocator: Allocator) error{ OutOfMemory, NoCacheDir }![]const u8 {
-    if (try optionalEnvVar(fs, allocator, "XDG_CACHE_HOME")) |xdg_cache| {
+    if (try cache_config.nonEmptyEnvVar(fs, allocator, "XDG_CACHE_HOME")) |xdg_cache| {
         defer allocator.free(xdg_cache);
         return std.fs.path.join(allocator, &.{ xdg_cache, "roc", "packages" });
     }
     if (comptime builtin.os.tag == .windows) {
-        if (try optionalEnvVar(fs, allocator, "LOCALAPPDATA")) |local_app_data| {
+        if (try cache_config.nonEmptyEnvVar(fs, allocator, "LOCALAPPDATA")) |local_app_data| {
             defer allocator.free(local_app_data);
             return std.fs.path.join(allocator, &.{ local_app_data, "roc", "packages" });
         }
     }
-    if (try optionalEnvVar(fs, allocator, "HOME")) |home| {
+    if (try cache_config.nonEmptyEnvVar(fs, allocator, "HOME")) |home| {
         defer allocator.free(home);
         return std.fs.path.join(allocator, &.{ home, ".cache", "roc", "packages" });
     }
     return error.NoCacheDir;
-}
-
-fn optionalEnvVar(fs: CoreCtx, allocator: Allocator, key: []const u8) Allocator.Error!?[]const u8 {
-    return fs.getEnvVar(key, allocator) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.EnvironmentVariableMissing => null,
-    };
 }
 
 // Rooted path + normalization helper
@@ -213,7 +208,7 @@ pub const BuildEnv = struct {
     max_threads: usize,
     target: roc_target.RocTarget,
     /// Cache namespace passed to Coordinator.init; embedders may override it.
-    compiler_version: []const u8 = build_options.compiler_compatibility_id,
+    compiler_version: []const u8,
     /// Human release/nightly version used only for source header pin warnings.
     /// Inspection tools leave it null and do not acquire Git metadata inputs.
     source_pin_version: ?[]const u8 = null,
@@ -242,7 +237,9 @@ pub const BuildEnv = struct {
     /// The lowering of the module objects a `.boxy` compile-time evaluation
     /// links against.
     boxy_object_lowering: ?@import("coordinator.zig").BoxyObjectLowering = null,
-    /// Let a caller declare a test plan from prepared artifacts before CTFE.
+    /// Leave `finishCheckedProgram` to the caller of `compileDiscovered`, so
+    /// it can declare a test plan from prepared artifacts first, or time and
+    /// sample finishing the checked program as a phase of its own.
     defer_post_check: bool = false,
     // Cache manager for compiled modules
     cache_manager: ?*CacheManager = null,
@@ -421,6 +418,7 @@ pub const BuildEnv = struct {
             .mode = mode,
             .max_threads = max_threads,
             .target = target,
+            .compiler_version = compiler_identity.compatibilityId(),
             .cwd = cwd,
             .workspace_roots = std.array_list.Managed([]const u8).init(gpa),
             .sink = OrderedSink.init(gpa),
@@ -925,6 +923,7 @@ pub const BuildEnv = struct {
             "Module Outside Package",
             "This module is not inside the source directory of the package that supplies its dependencies.",
             .runtime_error,
+            .build,
         );
         errdefer report.deinit();
         try report.document.addText("Module: ");
@@ -1405,6 +1404,7 @@ pub const BuildEnv = struct {
         self.executable_artifacts_finalized = coord.hasCheckedProgram();
 
         try self.resolvePlatformTargetConfigConstants();
+        try self.reportEffectfulExpectsWithoutIsolatedHost(coord);
 
         try self.emitCoordinatorReports();
 
@@ -1563,6 +1563,26 @@ pub const BuildEnv = struct {
         header_info.public_surface = .{};
     }
 
+    fn setPackagePublicModules(self: *BuildEnv, pkg: *Package, exposes: package_resolution.Exposes) (Allocator.Error || error{PathOutsideWorkspace})!void {
+        const modules = switch (exposes) {
+            .modules => |modules| modules,
+            .escapes_package_root => return error.PathOutsideWorkspace,
+        };
+        var surface: PublicSurface = .{};
+        errdefer surface.deinit(self.gpa);
+        try surface.modules.ensureTotalCapacityPrecise(self.gpa, modules.len);
+        for (modules) |module| {
+            const name = try self.gpa.dupe(u8, module.name);
+            errdefer self.gpa.free(name);
+            const target = try self.gpa.dupe(u8, module.target);
+            errdefer self.gpa.free(target);
+            const nested_type = if (module.nested_type) |nested| try self.gpa.dupe(u8, nested) else null;
+            surface.modules.appendAssumeCapacity(.{ .name = name, .target = target, .nested_type = nested_type });
+        }
+        self.clearPackagePublicSurface(pkg);
+        pkg.public_surface = surface;
+    }
+
     fn setHeaderPublicSurface(
         self: *BuildEnv,
         info: *HeaderInfo,
@@ -1587,7 +1607,7 @@ pub const BuildEnv = struct {
         const source_read = self.readSourceFile(file_abs) catch |err| {
             const report = blk: switch (err) {
                 error.FileNotFound => {
-                    var report = try Report.initWithPath(self.gpa, "File Not Found", "I could not find the file ", file_abs, ".", .fatal);
+                    var report = try Report.initWithPath(self.gpa, "File Not Found", "I could not find the file ", file_abs, ".", .fatal, .build);
                     try report.document.addText("Make sure the file exists and you do not have any typos in its name or path.");
                     break :blk report;
                 },
@@ -1597,7 +1617,7 @@ pub const BuildEnv = struct {
                 error.OutOfMemory,
                 error.StreamTooLong,
                 => {
-                    var other_report = try Report.initWithPath(self.gpa, "Could Not Read File", "I could not read the file ", file_abs, ".", .fatal);
+                    var other_report = try Report.initWithPath(self.gpa, "Could Not Read File", "I could not read the file ", file_abs, ".", .fatal, .build);
                     try other_report.document.addText("I did get the following error: ");
                     try other_report.addErrorMessage(@errorName(err));
                     try other_report.document.addText("Make sure the file can be read.");
@@ -2027,11 +2047,21 @@ pub const BuildEnv = struct {
         }
 
         // Transfer each dependency package's public-name-to-source-target map.
-        // Platform headers additionally provide target metadata and expose
-        // modules directly to their root application.
+        // Resolution recorded every package's; platform headers additionally
+        // provide target metadata and expose modules directly to their root
+        // application, so each platform is parsed here.
         for (resolved_packages, 0..) |package, i| {
             if (i == package_resolution.Resolved.root_index) continue;
-            if (package.kind != .package and package.kind != .platform) continue;
+            switch (package.kind) {
+                .package => {
+                    const child_pkg = self.packages.getPtr(package_keys.identity(i)) orelse base.invariant("every resolved package was registered above", .{});
+                    const exposes = package.exposes orelse base.invariant("resolution records the exposes of every package dependency", .{});
+                    try self.setPackagePublicModules(child_pkg, exposes);
+                    continue;
+                },
+                .platform => {},
+                .app, .module => continue,
+            }
 
             var child_info = try self.parseHeaderDeps(package.root_file);
             defer child_info.deinit(self.gpa);
@@ -2139,7 +2169,7 @@ pub const BuildEnv = struct {
     }
 
     fn emitWorkspaceReport(self: *BuildEnv, title: []const u8, msg: []const u8) Allocator.Error!void {
-        const rep = try Report.init(self.gpa, title, msg, .runtime_error);
+        const rep = try Report.init(self.gpa, title, msg, .runtime_error, .build);
         // Route through OrderedSink with a stable fully-qualified identity so it participates in ordering.
         // We use "workspace:root" as the fq module identity.
         try self.sink.emitReport("workspace", "root", rep);
@@ -2187,6 +2217,7 @@ pub const BuildEnv = struct {
             "Absolute Platform Path",
             "Absolute paths are not allowed for platform specifications.",
             .runtime_error,
+            .source,
         );
         errdefer report.deinit();
         try report.document.addText("    ");
@@ -2224,6 +2255,27 @@ pub const BuildEnv = struct {
         return error.MissingTargetFile;
     }
 
+    /// Report every file the selected platform's isolated-effects link
+    /// `spec` declares that does not exist.
+    pub fn validateIsolatedTargetFiles(self: *BuildEnv, spec: targets_config_mod.TargetLinkSpec) BuildError!void {
+        const name = self.selected_platform_package_name orelse return;
+        const platform = self.packages.get(name) orelse return;
+        const targets_config = platform.targets_config orelse return;
+        const validation = try targets_config.validateLinkSpecFilesExist(self.gpa, self.filesystem, platform.root_dir, spec);
+        defer validation.deinit(self.gpa);
+        if (!validation.hasErrors()) return;
+
+        for (validation.issues) |issue| {
+            switch (issue) {
+                .missing_inputs_directory => |info| try self.emitMissingTargetInputsDirectoryReport(platform.root_file, info),
+                .missing_target_file => |info| try self.emitMissingTargetFileReport(platform.root_file, info),
+            }
+        }
+        try self.makeWorkspaceReportsDrainable();
+        if (validation.hasMissingInputsDirectory()) return error.MissingFilesDirectory;
+        return error.MissingTargetFile;
+    }
+
     pub fn validateDiscoveredPlatformTargetFilesForCurrentTarget(self: *BuildEnv) BuildError!void {
         var pkg_it = self.packages.iterator();
         while (pkg_it.next()) |entry| {
@@ -2245,7 +2297,7 @@ pub const BuildEnv = struct {
         );
         defer self.gpa.free(headline);
 
-        var report = try Report.init(self.gpa, "Missing Files Directory", headline, .runtime_error);
+        var report = try Report.init(self.gpa, "Missing Files Directory", headline, .runtime_error, .build);
         try report.document.addText("Platform: ");
         try report.document.addAnnotated(platform_source_path, .path);
         try report.document.addLineBreak();
@@ -2269,7 +2321,7 @@ pub const BuildEnv = struct {
         );
         defer self.gpa.free(headline);
 
-        var report = try Report.init(self.gpa, "Missing Target File", headline, .runtime_error);
+        var report = try Report.init(self.gpa, "Missing Target File", headline, .runtime_error, .build);
         try report.document.addText("Platform: ");
         try report.document.addAnnotated(platform_source_path, .path);
         try report.document.addLineBreak();
@@ -3101,6 +3153,71 @@ pub const BuildEnv = struct {
         return keys;
     }
 
+    /// Report every `expect!` `roc test` would run when the selected platform
+    /// declares no isolated-effects link for any target, since nothing could
+    /// ever run it (design.md "Isolated Effects").
+    fn reportEffectfulExpectsWithoutIsolatedHost(self: *BuildEnv, coord: *Coordinator) Allocator.Error!void {
+        const platform_name = self.selected_platform_package_name orelse return;
+        // The default platform's host is the compiler's own, and the compiler
+        // links it for isolated effects on every target that runs it.
+        if (self.synthetic_root_platform_identity) return;
+        const platform = self.packages.get(platform_name) orelse return;
+        if (platform.targets_config) |config| {
+            if (config.supportsIsolatedEffects()) return;
+        }
+
+        var test_owned_packages = try self.collectTestOwnedPackages(self.gpa);
+        defer test_owned_packages.deinit(self.gpa);
+        var pkg_it = coord.packages.iterator();
+        while (pkg_it.next()) |entry| {
+            if (!test_owned_packages.contains(entry.key_ptr.*)) continue;
+            for (entry.value_ptr.*.modules.items) |*mod| {
+                const artifact = mod.checkedArtifact() orelse continue;
+                const env = artifact.moduleEnv();
+                for (artifact.root_requests.effectful_expect_requests.items()) |root| {
+                    const statement = switch (root.source) {
+                        .statement => |statement| statement,
+                        .def, .expr, .required_binding, .hoisted, .literal, .literal_argument => base.invariant(
+                            "build env invariant violated: an expect! root was not published from an expect statement",
+                            .{},
+                        ),
+                    };
+                    var report = try Report.init(
+                        self.gpa,
+                        "Platform Cannot Run Effectful Expects",
+                        "This expect! can never run, because this app's platform has no isolated-effects host.",
+                        .runtime_error,
+                        .source,
+                    );
+                    errdefer report.deinit();
+                    const owned_path = try report.addOwnedString(mod.path);
+                    try report.document.addSourceRegion(
+                        env.calcRegionInfo(env.store.getStatementRegion(statement)),
+                        .error_highlight,
+                        owned_path,
+                        env.getSourceAll(),
+                        env.getLineStartsAll(),
+                    );
+                    try report.document.addLineBreak();
+                    try report.document.addReflowingText("roc test runs each expect! in a process linked with a host the platform builds for that purpose. This platform declares none: its ");
+                    try report.document.addInlineCode("targets");
+                    try report.document.addReflowingText(" section has neither an ");
+                    try report.document.addInlineCode("isolated");
+                    try report.document.addReflowingText(" entry nor a target with ");
+                    try report.document.addInlineCode("isolated_inputs");
+                    try report.document.addReflowingText(".");
+                    try report.document.addLineBreaks(2);
+                    try report.document.addText("Platform: ");
+                    const owned_platform = try report.addOwnedString(platform.root_file);
+                    try report.document.addAnnotated(owned_platform, .path);
+                    try report.document.addLineBreaks(2);
+                    try report.document.addReflowingText("Use a plain expect for anything that performs no effects, or use a platform that supports isolated effects.");
+                    try mod.reports.append(self.gpa, report);
+                }
+            }
+        }
+    }
+
     fn collectTestOwnedPackages(
         self: *BuildEnv,
         allocator: Allocator,
@@ -3683,7 +3800,7 @@ pub const BuildEnv = struct {
         region: base.Region,
         config: reporting.ReportingConfig,
     ) Allocator.Error!void {
-        var report = try Report.init(self.gpa, "`dbg` in Optimized Build", "", .warning);
+        var report = try Report.init(self.gpa, "`dbg` in Optimized Build", "", .warning, .source);
         defer report.deinit();
 
         try report.headline.addReflowingText("This optimized build was compiled from a ");
@@ -4159,7 +4276,7 @@ test "BuildEnv collectWatchInputStates resolves file dependencies from module so
         1,
         roc_target.RocTarget.detectNative(),
         env.builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compatibilityId(),
         null,
         env.filesystem,
         .lss,
@@ -4771,4 +4888,21 @@ test "findModuleByQualifiedNameInPackage strictly preserves shorthand identity a
     coord.app_package_name = "app";
     const null_pkg_res = env.findModuleByQualifiedNameInPackage(null, "dep.RealModule");
     try std.testing.expect(null_pkg_res == null);
+}
+
+/// Environment for the empty-variable cache tests: every cache variable is
+/// set but empty, except HOME.
+fn emptyCacheEnvVar(_: ?*anyopaque, _: std.Io, key: []const u8, allocator: Allocator) CoreCtx.GetEnvVarError![]u8 {
+    if (std.mem.eql(u8, key, "HOME")) return allocator.dupe(u8, "/home/user");
+    return allocator.dupe(u8, "");
+}
+
+test "packagesCacheDir treats empty environment variables as unset" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = CoreCtx.testing(std.testing.allocator, arena.allocator());
+    ctx.vtable.getEnvVar = &emptyCacheEnvVar;
+    const dir = try packagesCacheDir(ctx, arena.allocator());
+    try std.testing.expectEqualStrings("/home/user/.cache/roc/packages", dir);
 }

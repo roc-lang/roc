@@ -174,7 +174,8 @@ pub const ExposedItemLookupResult = union(enum) {
 /// Result of introducing an identifier
 pub const IntroduceResult = union(enum) {
     success: void,
-    shadowing_warning: CIR.Pattern.Idx, // The pattern that was shadowed
+    /// The region of the binding that was shadowed.
+    shadowing_warning: Region,
     top_level_var_error: void,
     var_across_function_boundary: CIR.Pattern.Idx,
     /// Reassigning a var declared outside the `expect` whose body is being

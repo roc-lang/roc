@@ -280,16 +280,23 @@ test "issue 11246: a tag callback cannot hide incompatible payload errors" {
     try env.assertOneTypeError("Parser Error Type Mismatch");
 }
 
+/// A format whose error constructors a generated parser calls: `missing_field`
+/// for an absent record field, and `invalid_value` for a dict key that names no
+/// tag of its closed unit-tag key type.
 const error_constructors =
     \\Format := {}.{
     \\    parse_u8 : Format, Str -> Try({ value : U8, rest : Str }, [Bad, Absent(Str)])
     \\    parse_u8 = |_, _| ...
-    \\    parse_tuple_start : Format, Str, U64 -> Try(Str, [Bad, Absent(Str)])
-    \\    parse_tuple_start = |_, _, _| ...
-    \\    parse_tuple_next : Format, Str, U64, U64 -> Try(Str, [Bad, Absent(Str)])
-    \\    parse_tuple_next = |_, _, _, _| ...
-    \\    parse_tuple_end : Format, Str, U64 -> Try(Str, [Bad, Absent(Str)])
-    \\    parse_tuple_end = |_, _, _| ...
+    \\    parse_dict_start : Format, Str -> Try([Counted({ len : U64, rest : Str }), Uncounted(Str)], [Bad, Absent(Str)])
+    \\    parse_dict_start = |_, _| ...
+    \\    parse_dict_next : Format, Str -> Try([Entry(Str), Done(Str)], [Bad, Absent(Str)])
+    \\    parse_dict_next = |_, _| ...
+    \\    parse_dict_after_key : Format, Str -> Try(Str, [Bad, Absent(Str)])
+    \\    parse_dict_after_key = |_, _| ...
+    \\    parse_dict_after_entry : Format, Str -> Try([Continue(Str), Done(Str)], [Bad, Absent(Str)])
+    \\    parse_dict_after_entry = |_, _| ...
+    \\    parse_key_str : Format, Str -> Try({ value : Str, rest : Str }, [Bad, Absent(Str)])
+    \\    parse_key_str = |_, _| ...
     \\    parse_record_start : Format, Str -> Try([Counted({ len : U64, rest : Str }), Uncounted(Str)], [Bad, Absent(Str)])
     \\    parse_record_start = |_, _| ...
     \\    parse_record_field : Format, Encoding.FieldName.FieldNames(_shape), Str -> Try([Done(Str)], [Bad, Absent(Str)])
@@ -306,7 +313,7 @@ const error_constructors =
     \\    invalid_value = |_, _| Bad
     \\}
     \\expect {
-    \\    Shape : { count : U8, pair : (U8, U8) }
+    \\    Shape : { count : U8, colors : Dict([Red, Green], U8) }
     \\    parse = Shape.parser_for(Format.{})
     \\    match parse("") {
     \\        Ok(_) => True
@@ -335,4 +342,43 @@ test "format errors: invalid_value cannot infer a narrower error" {
     var env = try TestEnv.init("Test", input);
     defer env.deinit();
     try env.assertOneTypeError("Parser Error Type Mismatch");
+}
+
+/// A tuple's generated parser reports a wrong item count through the
+/// format's own tuple methods, which know the expected arity, so a format that
+/// parses tuples needs no `invalid_value`.
+const tuple_format_without_invalid_value =
+    \\Format := {}.{
+    \\    parse_u8 : Format, Str -> Try({ value : U8, rest : Str }, [Bad])
+    \\    parse_u8 = |_, _| ...
+    \\    parse_tuple_start : Format, Str, U64 -> Try(Str, [Bad])
+    \\    parse_tuple_start = |_, _, _| ...
+    \\    parse_tuple_next : Format, Str, U64, U64 -> Try(Str, [Bad])
+    \\    parse_tuple_next = |_, _, _, _| ...
+    \\    parse_tuple_end : Format, Str, U64 -> Try(Str, [Bad])
+    \\    parse_tuple_end = |_, _, _| ...
+    \\}
+    \\expect {
+    \\    Shape : (U8, (U8, U8))
+    \\    parse = Shape.parser_for(Format.{})
+    \\    match parse("") {
+    \\        Ok(_) => True
+    \\        Err(_) => False
+    \\    }
+    \\}
+;
+
+test "format errors: a tuple parser does not require invalid_value" {
+    var env = try TestEnv.init("Test", tuple_format_without_invalid_value);
+    defer env.deinit();
+    try env.assertNoErrors();
+}
+
+test "format errors: a closed unit-tag dict key requires invalid_value" {
+    const input = try std.mem.replaceOwned(u8, std.testing.allocator, error_constructors, "    invalid_value : Format, Str -> [Bad, Absent(Str)]\n    invalid_value = |_, _| Bad\n", "");
+    defer std.testing.allocator.free(input);
+    try std.testing.expect(!std.mem.eql(u8, input, error_constructors));
+    var env = try TestEnv.init("Test", input);
+    defer env.deinit();
+    try env.assertOneTypeError("Missing Method");
 }

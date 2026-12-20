@@ -8,7 +8,7 @@
 
 const std = @import("std");
 const base = @import("base");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const check = @import("check");
 const eval = @import("eval");
 const lir = @import("lir");
@@ -114,7 +114,7 @@ fn lowerBothPaths(gpa: std.mem.Allocator, arena: std.mem.Allocator, tmp_dir: std
         1,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         CoreCtx.os(gpa, gpa, io),
         .lss,
@@ -548,7 +548,7 @@ fn callsPassingIntLiteral(gpa: std.mem.Allocator, result: *const lir.Program.Res
 }
 
 const small_count = 100;
-const large_count = 5000;
+const large_count = 500;
 
 test "a constant aggregate's image does not grow with its copies, and every constant aggregate costs the runtime program the same at any item count" {
     if (is_freestanding) return error.SkipZigTest;

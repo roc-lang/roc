@@ -31,13 +31,23 @@ TYPE MISMATCH - interpolation_try_target.md:9:11:9:34
 		(document
 			(source-region (file "interpolation_try_target.md") (start 9 11) (end 9 34) (annotation error) (line-text "    url = \"https://${domain}.com\""))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "Try(Url, [InvalidInterpolation(Str)])")
-			(annotation-end))))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or another type with a")
+			(reflow " ")
+			(annotated code "from_interpolation")
+			(reflow " ")
+			(reflow "method."))))
 ~~~
 # TOKENS
 ~~~zig

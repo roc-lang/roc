@@ -451,6 +451,7 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "crash_expects_string", .tag = .diag_crash_expects_string, .payload = null, .names = &.{} },
     .{ .cir = "f64_pattern_literal", .tag = .diag_f64_pattern_literal, .payload = null, .names = &.{} },
     .{ .cir = "break_outside_loop", .tag = .diag_break_outside_loop, .payload = null, .names = &.{} },
+    .{ .cir = "effectful_expect_not_top_level", .tag = .diag_effectful_expect_not_top_level, .payload = null, .names = &.{} },
     .{ .cir = "infinite_loop_never_exits", .tag = .diag_infinite_loop_never_exits, .payload = null, .names = &.{} },
     .{ .cir = "trailing_try_suffix", .tag = .diag_trailing_try_suffix, .payload = null, .names = &.{} },
     .{ .cir = "redundant_return", .tag = .diag_redundant_return, .payload = null, .names = &.{} },
@@ -458,14 +459,14 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "range_op_chained", .tag = .diag_range_op_chained, .payload = null, .names = &.{} },
     .{ .cir = "ident_already_in_scope", .tag = .diag_ident_already_in_scope, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "provided_value_is_required", .tag = .diag_provided_value_is_required, .payload = "diag_single_ident", .names = &.{"ident"} },
-    .{ .cir = "ident_not_in_scope", .tag = .diag_ident_not_in_scope, .payload = "diag_single_ident", .names = &.{"ident"} },
+    .{ .cir = "ident_not_in_scope", .tag = .diag_ident_not_in_scope, .payload = "diag_two_idents", .names = &.{ "ident", "suggestion" } },
     .{ .cir = "read_uninitialized_var", .tag = .diag_read_uninitialized_var, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "self_referential_definition", .tag = .diag_self_referential_definition, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "circular_value_definition", .tag = .diag_circular_value_definition, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "local_reference_before_definition", .tag = .diag_local_reference_before_definition, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "erroneous_value_use", .tag = .diag_erroneous_value_use, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "qualified_ident_does_not_exist", .tag = .diag_qualified_ident_does_not_exist, .payload = "diag_single_ident", .names = &.{"ident"} },
-    .{ .cir = "unused_variable", .tag = .diag_unused_variable, .payload = "diag_single_ident", .names = &.{"ident"} },
+    .{ .cir = "unused_variable", .tag = .diag_unused_variable, .payload = "diag_two_idents", .names = &.{ "ident", "binder" } },
     .{ .cir = "used_underscore_variable", .tag = .diag_used_underscore_variable, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "exposed_but_not_implemented", .tag = .diagnostic_exposed_but_not_implemented, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "mutually_recursive_local_definitions", .tag = .diag_mutually_recursive_local_definitions, .payload = "diag_two_idents", .names = &.{ "ident1", "ident2" } },
@@ -1110,6 +1111,7 @@ const DiagnosticNodeTag = enum {
     diag_type_var_starting_with_dollar,
     diag_underscore_in_type_declaration,
     diag_break_outside_loop,
+    diag_effectful_expect_not_top_level,
     diag_infinite_loop_never_exits,
     diag_trailing_try_suffix,
     diag_return_outside_fn,
@@ -1622,7 +1624,7 @@ pub fn deinit(store: *NodeStore) void {
 /// when adding/removing variants from ModuleEnv unions. Update these when modifying the unions.
 ///
 /// Count of the diagnostic nodes in the ModuleEnv
-pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 97;
+pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 98;
 /// Count of the expression nodes in the ModuleEnv
 pub const MODULEENV_EXPR_NODE_COUNT = 59;
 /// Count of the statement nodes in the ModuleEnv
@@ -2095,9 +2097,10 @@ inline fn statementVariant(store: *const NodeStore, _: Node.Idx, comptime tag: S
             };
         },
         .statement_expect => {
-            const p = payload.statement_single_expr;
+            const p = payload.statement_expect;
             return .{
-                .body = @fromBackingInt(@intCast(p.expr)),
+                .body = @fromBackingInt(@intCast(p.body)),
+                .kind = @fromBackingInt(@intCast(p.kind)),
             };
         },
         .statement_import => {
@@ -3255,6 +3258,23 @@ pub fn replaceStatementWithRuntimeError(
     try store.replaceSourceNodeWithRuntimeError(@fromBackingInt(@backingInt(stmt_idx)), diagnostic_idx, evaluated);
 }
 
+/// Replaces the declaration of a capture slot the checker rejected
+/// (design.md "Expect Failure Diagrams") with the expression statement
+/// `expr_idx`. The declaration is synthesized, so no source node is kept.
+pub fn replaceExpectSlotDeclWithExprStatement(
+    store: *NodeStore,
+    stmt_idx: CIR.Statement.Idx,
+    expr_idx: CIR.Expr.Idx,
+) void {
+    const node_idx: Node.Idx = @fromBackingInt(@backingInt(stmt_idx));
+    std.debug.assert(store.nodes.get(node_idx).tag == .statement_var);
+    var node = Node.init(.statement_expr);
+    node.setPayload(.{ .statement_single_expr = .{
+        .expr = @backingInt(expr_idx),
+    } });
+    store.nodes.set(node_idx, node);
+}
+
 /// Replace a rejected literal leaf while retaining the surrounding definition
 /// pattern and its binder identities. Retire the leaf's evidence atomically.
 /// The pattern as written stays readable through `getSourcePattern`.
@@ -3271,7 +3291,10 @@ pub fn replacePatternWithRuntimeError(
 /// Keep the node being replaced in `replaced_source_nodes` and put a runtime
 /// error in its place. Callers retire the node's checked metadata first, so
 /// the kept node carries only source structure. Replacing a node that is
-/// already a runtime error keeps the source node it was replaced from.
+/// already a runtime error keeps the source node it was replaced from. A
+/// runtime error canonicalization wrote with operands is source structure
+/// itself (`isSourceRuntimeErrorWithOperands`), so it is kept like any other
+/// source node.
 fn replaceSourceNodeWithRuntimeError(
     store: *NodeStore,
     node_idx: Node.Idx,
@@ -3279,7 +3302,9 @@ fn replaceSourceNodeWithRuntimeError(
     evaluated: CIR.Expr.Span,
 ) Allocator.Error!void {
     const replaced = store.nodes.get(node_idx);
-    const source_node: collections.OptionalU32 = if (replaced.tag == .malformed)
+    const keeps_own_source = replaced.tag == .malformed and
+        (replaced.getPayload().malformed.source_node != .none or replaced.getPayload().malformed.evaluated_len == 0);
+    const source_node: collections.OptionalU32 = if (keeps_own_source)
         replaced.getPayload().malformed.source_node
     else
         .some(@backingInt(try store.replaced_source_nodes.append(store.gpa, replaced)));
@@ -3329,6 +3354,17 @@ pub fn settleDeferredPatternAsRuntimeError(
         .source_node = source_node,
     } });
     store.nodes.set(node_idx, node);
+}
+
+/// Whether `expr` is a runtime error canonicalization wrote with the operands
+/// it evaluates, such as an access with nothing after its dot, which keeps
+/// its receiver. Checking has not replaced it, so its operands are the ones
+/// written in source.
+pub fn isSourceRuntimeErrorWithOperands(store: *const NodeStore, expr: CIR.Expr.Idx) bool {
+    const node = store.nodes.get(@fromBackingInt(@intCast(@backingInt(expr))));
+    if (node.tag != .malformed) return false;
+    const malformed = node.getPayload().malformed;
+    return malformed.source_node == .none and malformed.evaluated_len != 0;
 }
 
 /// The node at `node_idx` as written in source: the node a runtime error
@@ -3848,8 +3884,9 @@ fn makeStatementNode(store: *NodeStore, statement: CIR.Statement) Allocator.Erro
         },
         .s_expect => |s| {
             node.tag = .statement_expect;
-            node.setPayload(.{ .statement_single_expr = .{
-                .expr = @backingInt(s.body),
+            node.setPayload(.{ .statement_expect = .{
+                .body = @backingInt(s.body),
+                .kind = @backingInt(s.kind),
             } });
         },
         .s_import => |s| {
@@ -5959,6 +5996,7 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
         .underscore_in_type_declaration,
         .type_var_starting_with_dollar,
         .break_outside_loop,
+        .effectful_expect_not_top_level,
         .infinite_loop_never_exits,
         .trailing_try_suffix,
         .redundant_return,
@@ -5993,9 +6031,22 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
 /// IMPORTANT: You should not use this function directly! Instead, use it's
 /// corresponding function in `ModuleEnv`.
 pub fn addMalformed(store: *NodeStore, diagnostic_idx: CIR.Diagnostic.Idx, region: Region) Allocator.Error!Node.Idx {
+    return store.addMalformedAfter(diagnostic_idx, region, .{ .span = .{ .start = 0, .len = 0 } });
+}
+
+/// Adds a runtime error node that evaluates `evaluated`
+/// (`CIR.Expr.e_runtime_error.evaluated`) before it crashes.
+pub fn addMalformedAfter(
+    store: *NodeStore,
+    diagnostic_idx: CIR.Diagnostic.Idx,
+    region: Region,
+    evaluated: CIR.Expr.Span,
+) Allocator.Error!Node.Idx {
     var malformed_node = Node.init(.malformed);
     malformed_node.setPayload(.{ .malformed = .{
         .diagnostic = @backingInt(diagnostic_idx),
+        .evaluated_start = evaluated.span.start,
+        .evaluated_len = evaluated.span.len,
     } });
     const malformed_nid = try store.nodes.append(store.gpa, malformed_node);
     _ = try store.regions.append(store.gpa, region);
@@ -6134,6 +6185,7 @@ pub fn getDiagnostic(store: *const NodeStore, diagnostic: CIR.Diagnostic.Idx) CI
         .diag_type_var_starting_with_dollar,
         .diag_underscore_in_type_declaration,
         .diag_break_outside_loop,
+        .diag_effectful_expect_not_top_level,
         .diag_infinite_loop_never_exits,
         .diag_trailing_try_suffix,
         .diag_return_outside_fn,

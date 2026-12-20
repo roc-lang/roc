@@ -266,12 +266,6 @@ pub const ParsedResult = struct {
     is_entry_module: bool,
     /// The canonicalized-module cache key this module's source missed on.
     canonicalized_cache_key: [32]u8,
-    /// Whether a `cached_parse` result already delivered this parse's reports
-    /// and imports: the cache entry's parse-stage record was read, but its
-    /// environment could not be loaded. The record and this parse come from
-    /// the same source bytes, so they are the same, and the coordinator takes
-    /// them from the earlier result alone.
-    parse_outputs_delivered: bool = false,
 };
 
 /// The parse stage of a canonicalized-module cache hit: the reports and
@@ -281,8 +275,7 @@ pub const ParsedResult = struct {
 /// schedules their parses) while the environment is still loading. The
 /// coordinator handles it exactly like the reports and imports of a parse
 /// result, and the task's own result follows it: a `canonicalized_cached`
-/// result, or a `parsed` result with `parse_outputs_delivered` set when the
-/// environment could not be loaded and the module was parsed after all.
+/// result.
 pub const CachedParseResult = struct {
     /// Package this module belongs to
     package_name: []const u8,

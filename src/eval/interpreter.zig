@@ -121,7 +121,6 @@ const InterpreterRocEnv = struct {
     expect_failures: std.ArrayList(ExpectFailure) = .empty,
     expect_err_message: ?[]const u8 = null,
     expect_err_region: ?base.Region = null,
-    jmp_buf: JmpBuf = undefined,
     active_jmp_buf: ?*JmpBuf = null,
     caller_roc_ops: *RocOps,
 
@@ -157,12 +156,6 @@ const InterpreterRocEnv = struct {
     /// Reset just the crash state before calling a builtin that might crash.
     fn resetCrash(self: *InterpreterRocEnv) void {
         self.crashed = false;
-    }
-
-    fn installJumpBuf(self: *InterpreterRocEnv, jmp_buf: *JmpBuf) ?*JmpBuf {
-        const prev = self.active_jmp_buf;
-        self.active_jmp_buf = jmp_buf;
-        return prev;
     }
 
     fn restoreJumpBuf(self: *InterpreterRocEnv, prev: ?*JmpBuf) void {
@@ -550,6 +543,23 @@ pub const Interpreter = struct {
     fn enterCrashBoundary(self: *LirInterpreter) CrashBoundary {
         self.roc_env.resetCrash();
         return CrashBoundary.init(self.roc_env);
+    }
+
+    /// The return type of a function, or of the function a pointer points to.
+    fn GuardedResult(comptime Func: type) type {
+        const func_type = if (@typeInfo(Func) == .pointer) @typeInfo(Func).pointer.child else Func;
+        return @typeInfo(func_type).@"fn".return_type.?;
+    }
+
+    /// Call `func`, which can crash or fail to allocate through `roc_ops`,
+    /// inside a crash boundary. Such a failure returns from here as an
+    /// error, so every interpreter frame above unwinds through its own
+    /// defers and records where the failure happened.
+    fn callGuarded(self: *LirInterpreter, func: anytype, args: anytype) Error!GuardedResult(@TypeOf(func)) {
+        var crash_boundary = self.enterCrashBoundary();
+        defer crash_boundary.deinit();
+        if (crash_boundary.set() != 0) return self.crashError();
+        return @call(.never_tail, func, args);
     }
 
     const LocalSlot = struct {
@@ -1417,16 +1427,21 @@ pub const Interpreter = struct {
         const frame_mark = self.frame_stack.mark();
         defer self.frame_stack.restore(frame_mark);
 
-        if (sljmp.supported) {
-            var eval_jmp_buf: JmpBuf = undefined;
-            const prev_jmp_buf = self.roc_env.installJumpBuf(&eval_jmp_buf);
-            defer self.roc_env.restoreJumpBuf(prev_jmp_buf);
-            const sj = setjmp(&eval_jmp_buf);
-            if (sj != 0) {
-                self.recordActiveFailureLocIfUnset();
-                self.recordFailedCallStackIfUnset() catch {};
-                return self.crashError();
-            }
+        // A crash that reaches this buffer has unwound past the interpreter
+        // frames between here and where it happened without running their
+        // defers, so it restores the call bookkeeping they would have.
+        var eval_jmp_buf: JmpBuf = undefined;
+        const prev_jmp_buf = self.roc_env.active_jmp_buf;
+        if (sljmp.supported) self.roc_env.active_jmp_buf = &eval_jmp_buf;
+        defer self.roc_env.restoreJumpBuf(prev_jmp_buf);
+        const entry_call_depth = self.call_depth;
+        const entry_call_stack_len = self.call_stack.items.len;
+        if (sljmp.supported and setjmp(&eval_jmp_buf) != 0) {
+            self.recordActiveFailureLocIfUnset();
+            self.recordFailedCallStackIfUnset() catch {};
+            self.call_depth = entry_call_depth;
+            self.call_stack.shrinkRetainingCapacity(entry_call_stack_len);
+            return self.crashError();
         }
 
         const args = try self.marshalAbiArgs(request.arg_ptr, request.arg_layouts);
@@ -1812,7 +1827,7 @@ pub const Interpreter = struct {
                         const field_layout = self.layout_store.getLayout(field.layout);
                         const expands = field_layout.tag == .struct_ and self.layout_store.layoutContainsRefcounted(field_layout);
                         if (!expands) {
-                            const slot = slot_base + self.layout_store.ownershipSlotBase(layout_idx, field.index);
+                            const slot = slot_base + self.layout_store.ownershipSlotBaseAt(layout_idx, @intCast(i));
                             var is_absent = false;
                             for (0..absent_fields.len) |absent_index| {
                                 if (GuardedList.at(absent_fields, absent_index) == slot) {
@@ -2490,11 +2505,16 @@ pub const Interpreter = struct {
                 .assign_ref => |assign| {
                     if (assign.op.kind == .field and self.store.getLocal(assign.op.source).dyn != null) {
                         const record_desc = self.store.getLocal(assign.op.source).dyn.?.desc;
-                        try self.execDyn(frame, current, assign.target, .{ .field_addr = .{ .base = assign.op.source, .desc = record_desc, .field_index = .{ .immediate = assign.op.index } } });
-                        // Release the slot a stamped field take left
-                        // (`LIR.RefExtra.releases_recursion_box`).
-                        if (self.store.stmtRowOrDefault(assign.extra).releases_recursion_box) {
-                            boxy.compiled.fieldReleaseBox(try self.descAt(frame, record_desc), try self.localBytes(frame, assign.op.source), assign.op.index, &self.roc_ops);
+                        switch (self.store.dynFieldAccess(assign.op.source, assign.op.index)) {
+                            .index => |field_index| {
+                                try self.execDyn(frame, current, assign.target, .{ .field_addr = .{ .base = assign.op.source, .desc = record_desc, .field_index = field_index } });
+                                // Release the slot a stamped field take left
+                                // (`LIR.RefExtra.releases_recursion_box`).
+                                if (self.store.stmtRowOrDefault(assign.extra).releases_recursion_box) {
+                                    boxy.compiled.fieldReleaseBox(try self.descAt(frame, record_desc), try self.localBytes(frame, assign.op.source), try self.indexAt(frame, field_index), &self.roc_ops);
+                                }
+                            },
+                            .rest => try self.setComponentTarget(frame, current, assign.target, try self.localBytes(frame, assign.op.source)),
                         }
                         current = assign.next;
                         continue;
@@ -2514,16 +2534,18 @@ pub const Interpreter = struct {
                     }
                     const target_layout = self.store.getLocal(assign.target).layout_idx;
                     const value = try self.evalAssignRef(frame, assign.op, target_layout);
+                    const extra = self.store.stmtRowOrDefault(assign.extra);
                     try self.setLocalCheckedWithResidualShell(
                         frame,
                         current,
                         assign.target,
                         value,
                         false,
-                        self.store.stmtRowOrDefault(assign.extra).residual_shell_absent_fields,
+                        extra.residual_shell_absent_fields,
                         switch (assign.op.kind) {
                             .local, .list_reinterpret, .nominal => .descriptor,
-                            .field, .tag_payload, .tag_payload_struct, .discriminant => .items,
+                            .field => if (extra.representation_list_field) .descriptor else .items,
+                            .tag_payload, .tag_payload_struct, .discriminant => .items,
                         },
                     );
                     current = assign.next;
@@ -3236,7 +3258,7 @@ pub const Interpreter = struct {
             self.erased_caller_drives = true;
             try self.callInterpreterErasedCallable(callable, &self.roc_ops, ret, args, reuse, &out_desc);
         } else {
-            builtins.erased_callable.payloadPtr(closure).callable_fn_ptr(&self.roc_ops, ret, args, builtins.erased_callable.capturePtr(closure), reuse, &out_desc);
+            try self.callGuarded(builtins.erased_callable.payloadPtr(closure).callable_fn_ptr, .{ &self.roc_ops, ret, args, builtins.erased_callable.capturePtr(closure), reuse, &out_desc });
         }
     }
 
@@ -3675,16 +3697,21 @@ pub const Interpreter = struct {
         defer self.scratch.restore(scratch_mark);
         const frame_mark = self.frame_stack.mark();
         defer self.frame_stack.restore(frame_mark);
-        if (sljmp.supported) {
-            var call_jmp_buf: JmpBuf = undefined;
-            const prev_jmp_buf = self.roc_env.installJumpBuf(&call_jmp_buf);
-            defer self.roc_env.restoreJumpBuf(prev_jmp_buf);
-            const sj = setjmp(&call_jmp_buf);
-            if (sj != 0) {
-                self.recordActiveFailureLocIfUnset();
-                self.recordFailedCallStackIfUnset() catch {};
-                return self.crashError();
-            }
+        // A crash that reaches this buffer has unwound past the interpreter
+        // frames between here and where it happened without running their
+        // defers, so it restores the call bookkeeping they would have.
+        var call_jmp_buf: JmpBuf = undefined;
+        const prev_jmp_buf = self.roc_env.active_jmp_buf;
+        if (sljmp.supported) self.roc_env.active_jmp_buf = &call_jmp_buf;
+        defer self.roc_env.restoreJumpBuf(prev_jmp_buf);
+        const entry_call_depth = self.call_depth;
+        const entry_call_stack_len = self.call_stack.items.len;
+        if (sljmp.supported and setjmp(&call_jmp_buf) != 0) {
+            self.recordActiveFailureLocIfUnset();
+            self.recordFailedCallStackIfUnset() catch {};
+            self.call_depth = entry_call_depth;
+            self.call_stack.shrinkRetainingCapacity(entry_call_stack_len);
+            return self.crashError();
         }
 
         const proc_id = callable.proc;
@@ -3911,14 +3938,14 @@ pub const Interpreter = struct {
         const ret_ptr: ?[*]u8 = if (ret_size == 0) null else result.ptr;
 
         var out_desc: ?*const anyopaque = null;
-        payload.callable_fn_ptr(
+        try self.callGuarded(payload.callable_fn_ptr, .{
             &self.roc_ops,
             ret_ptr,
-            if (arg_bytes) |bytes| @ptrCast(bytes.ptr) else null,
+            if (arg_bytes) |bytes| @as(?[*]const u8, @ptrCast(bytes.ptr)) else null,
             builtins.erased_callable.capturePtr(closure_ptr),
             if (reuse_closure) closure_ptr else null,
             &out_desc,
-        );
+        });
 
         return .{
             .value = if (ret_size == 0) Value.zst else result,
@@ -4517,7 +4544,7 @@ pub const Interpreter = struct {
     }
 
     fn makeRocStr(self: *LirInterpreter, bytes: []const u8) Error!Value {
-        const rs = builtins.str.RocStr.fromSlice(bytes, &self.roc_ops);
+        const rs = try self.callGuarded(builtins.str.RocStr.fromSlice, .{ bytes, &self.roc_ops });
         return self.rocStrToValue(rs, .str);
     }
 
@@ -5057,6 +5084,14 @@ pub const Interpreter = struct {
         return RocList.zeroSized(len, len);
     }
 
+    /// `length` as the length of a list of zero-sized items, crashing when it
+    /// exceeds `RocList.max_zero_sized_capacity`, as any other collection too
+    /// large for its capacity word does.
+    fn checkedZstLen(self: *LirInterpreter, length: u64) Error!usize {
+        if (length > RocList.max_zero_sized_capacity) return self.triggerCrash(builtins.utils.allocation_too_large_message);
+        return @intCast(length);
+    }
+
     fn zstSublistLen(size: usize, start_u64: u64, len_u64: u64) usize {
         if (size == 0 or len_u64 == 0 or start_u64 >= @as(u64, @intCast(size))) return 0;
 
@@ -5132,6 +5167,9 @@ pub const Interpreter = struct {
         /// emits (`LowLevelExtra.dyn_elem_desc`). Its list arguments and
         /// results, and element results, are then the values' bytes.
         elem_desc: ?*const TypeDesc = null,
+        /// For `list_map_can_reuse` with an element descriptor: the output
+        /// list's element descriptor.
+        map_output_desc: ?*const TypeDesc = null,
         /// The descriptor of a dynamic result, for an operation whose result
         /// layout is a record the static layout store does not have.
         ret_desc: ?*const TypeDesc = null,
@@ -5196,7 +5234,7 @@ pub const Interpreter = struct {
         }
         var crash_boundary = self.enterCrashBoundary();
         defer crash_boundary.deinit();
-        if (crash_boundary.set() != 0) return error.Crash;
+        if (crash_boundary.set() != 0) return self.crashError();
         var elem_rc_ctx = self.listElementRcContext(list_elems);
         const result = reserve(
             list_val,
@@ -5230,29 +5268,6 @@ pub const Interpreter = struct {
             // ── String ops ──
             .str_is_eq => blk: {
                 const result = builtins.str.strEqual(valueToRocStr(args[0]), valueToRocStr(args[1]));
-                const val = try self.alloc(ll.ret_layout);
-                val.write(u8, if (result) 1 else 0);
-                break :blk val;
-            },
-            .str_is_eq_static_small => blk: {
-                const result = builtins.str.strEqualStaticSmall(
-                    valueToRocStr(args[0]),
-                    args[1].read(u64),
-                    args[2].read(u64),
-                    args[3].read(u64),
-                    args[4].read(u64),
-                );
-                const val = try self.alloc(ll.ret_layout);
-                val.write(u8, if (result) 1 else 0);
-                break :blk val;
-            },
-            .str_static_small_word_eq => blk: {
-                const result = builtins.str.strStaticSmallWordEq(
-                    valueToRocStr(args[0]),
-                    args[1].read(u64),
-                    args[2].read(u64),
-                    args[3].read(u64),
-                );
                 const val = try self.alloc(ll.ret_layout);
                 val.write(u8, if (result) 1 else 0);
                 break :blk val;
@@ -5448,23 +5463,23 @@ pub const Interpreter = struct {
                 break :blk val;
             },
             .str_from_utf8_validated => blk: {
-                const result = builtins.str.fromUtf8Validated(self.valueToRocListForLayout(args[0], arg_layout), &self.roc_ops);
+                const result = try self.callGuarded(builtins.str.fromUtf8Validated, .{ self.valueToRocListForLayout(args[0], arg_layout), &self.roc_ops });
                 break :blk self.rocStrToValue(result, ll.ret_layout);
             },
             .str_from_utf16_le_short => blk: {
-                const result = builtins.str.fromUtf16LeShort(self.valueToRocListForLayout(args[0], arg_layout), &self.roc_ops);
+                const result = try self.callGuarded(builtins.str.fromUtf16LeShort, .{ self.valueToRocListForLayout(args[0], arg_layout), &self.roc_ops });
                 break :blk self.rocStrToValue(result, ll.ret_layout);
             },
             .str_from_utf16_be_short => blk: {
-                const result = builtins.str.fromUtf16BeShort(self.valueToRocListForLayout(args[0], arg_layout), &self.roc_ops);
+                const result = try self.callGuarded(builtins.str.fromUtf16BeShort, .{ self.valueToRocListForLayout(args[0], arg_layout), &self.roc_ops });
                 break :blk self.rocStrToValue(result, ll.ret_layout);
             },
             .str_from_utf32_le_short => blk: {
-                const result = builtins.str.fromUtf32LeShort(self.valueToRocListForLayout(args[0], arg_layout), &self.roc_ops);
+                const result = try self.callGuarded(builtins.str.fromUtf32LeShort, .{ self.valueToRocListForLayout(args[0], arg_layout), &self.roc_ops });
                 break :blk self.rocStrToValue(result, ll.ret_layout);
             },
             .str_from_utf32_be_short => blk: {
-                const result = builtins.str.fromUtf32BeShort(self.valueToRocListForLayout(args[0], arg_layout), &self.roc_ops);
+                const result = try self.callGuarded(builtins.str.fromUtf32BeShort, .{ self.valueToRocListForLayout(args[0], arg_layout), &self.roc_ops });
                 break :blk self.rocStrToValue(result, ll.ret_layout);
             },
             .str_from_utf8_lossy => blk: {
@@ -5489,13 +5504,10 @@ pub const Interpreter = struct {
                 break :blk self.rocStrToValue(result, ll.ret_layout);
             },
             .str_from_parts => blk: {
-                var crash_boundary = self.enterCrashBoundary();
-                defer crash_boundary.deinit();
-                if (crash_boundary.set() != 0) return self.crashError();
                 const parts = try self.allocator.alloc(RocStr, args.len);
                 defer self.allocator.free(parts);
                 for (args, parts) |arg, *part| part.* = valueToRocStr(arg);
-                const result = builtins.str.strFromParts(parts, &self.roc_ops);
+                const result = try self.callGuarded(builtins.str.strFromParts, .{ parts, &self.roc_ops });
                 break :blk self.rocStrToValue(result, ll.ret_layout);
             },
             .str_with_capacity => blk: {
@@ -5587,9 +5599,13 @@ pub const Interpreter = struct {
                 break :blk val;
             },
             .list_owned_unique => blk: {
-                const rl = self.listValue(list_elems, args[0]);
                 const val = try self.alloc(ll.ret_layout);
-                val.write(u64, builtins.list.listOwnedUnique(rl, &self.roc_ops));
+                if ((ll.unique_args & 1) != 0) {
+                    val.write(u64, 1);
+                } else {
+                    const rl = self.listValue(list_elems, args[0]);
+                    val.write(u64, builtins.list.listOwnedUnique(rl, &self.roc_ops));
+                }
                 break :blk val;
             },
             .list_get_unsafe => blk: {
@@ -5606,7 +5622,7 @@ pub const Interpreter = struct {
                 const info = self.listElemInfo(list_elems);
                 const list_val = self.listValue(list_elems, args[0]);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + 1));
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(try self.checkedZstLen(@as(u64, list_val.len()) + 1)));
                 }
                 const result = builtins.list.listAppendUnsafe(
                     list_val,
@@ -5622,8 +5638,8 @@ pub const Interpreter = struct {
                 const list_a = self.listValue(list_elems, args[0]);
                 const list_b = self.listValue(list_elems, args[1]);
                 if (info.width == 0) {
-                    const total_len = list_a.len() + list_b.len();
-                    break :blk self.listResult(ll, list_a.zeroSizedKeeping(total_len));
+                    const total_len = @as(u64, list_a.len()) + list_b.len();
+                    break :blk self.listResult(ll, list_a.zeroSizedKeeping(try self.checkedZstLen(total_len)));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -5654,10 +5670,7 @@ pub const Interpreter = struct {
                 const list_val = self.listValue(list_elems, args[0]);
                 const count = args[2].read(u64);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + @as(usize, @intCast(count))));
-                }
-                if (count == 0) {
-                    break :blk self.listResult(ll, list_val);
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(try self.checkedZstLen(@as(u64, list_val.len()) +| count)));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -5684,7 +5697,7 @@ pub const Interpreter = struct {
                 const elems_rc = self.builtinListElemRc(list_elems);
                 const list_val = self.listValue(list_elems, args[0]);
                 const count = args[3].read(u64);
-                if (info.width == 0 or count == 0) {
+                if (info.width == 0) {
                     break :blk self.listResult(ll, list_val);
                 }
                 var crash_boundary = self.enterCrashBoundary();
@@ -5713,7 +5726,7 @@ pub const Interpreter = struct {
                 const list_val = self.listValue(list_elems, args[0]);
                 const count = args[2].read(u64);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + @as(usize, @intCast(count))));
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(try self.checkedZstLen(@as(u64, list_val.len()) +| count)));
                 }
                 if (count == 0) {
                     break :blk self.listResult(ll, list_val);
@@ -5755,7 +5768,7 @@ pub const Interpreter = struct {
                 const src_val = self.listValue(list_elems, args[1]);
                 const count = args[3].read(u64);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + @as(usize, @intCast(count))));
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(try self.checkedZstLen(@as(u64, list_val.len()) +| count)));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -5783,7 +5796,7 @@ pub const Interpreter = struct {
                 const elems_rc = self.builtinListElemRc(list_elems);
                 const list_val = self.listValue(list_elems, args[0]);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + 1));
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(try self.checkedZstLen(@as(u64, list_val.len()) + 1)));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -5837,8 +5850,11 @@ pub const Interpreter = struct {
             .list_map_prepare_reuse => args[0],
             .list_map_can_reuse => blk: {
                 const val = try self.alloc(ll.ret_layout);
-                if (!ll.interchangeable.get(self.layout_store.targetUsize())) {
-                    // The in-place branch is statically dead on this width.
+                const interchangeable = if (ll.elem_desc) |elem_desc|
+                    elem_desc.listItemsInterchangeable(ll.map_output_desc.?)
+                else
+                    ll.interchangeable.get(self.layout_store.targetUsize());
+                if (!interchangeable) {
                     val.write(u8, 0);
                     break :blk val;
                 }
@@ -5877,6 +5893,13 @@ pub const Interpreter = struct {
                 const elem_ptr = rl.bytes.? + @as(usize, @intCast(idx)) * info.width;
                 @memcpy(elem_ptr[0..info.width], args[2].ptr[0..info.width]);
                 break :blk self.listResult(ll, rl);
+            },
+            .list_set_len_unsafe => blk: {
+                // The same list with its length replaced; no item is touched.
+                const rl = self.listValue(list_elems, args[0]);
+                var out = rl;
+                out.length = @intCast(args[1].read(u64));
+                break :blk self.listResult(ll, out);
             },
             .list_sublist, .list_sublist_borrowed => blk: {
                 if (args.len != 2 or ll.arg_layouts.len != 2) {
@@ -5989,6 +6012,7 @@ pub const Interpreter = struct {
                         info.width,
                         value_dest_ptr,
                         &builtins.list.copy_fallback,
+                        &self.roc_ops,
                     )
                 else
                     builtins.list.listReplace(
@@ -6034,6 +6058,7 @@ pub const Interpreter = struct {
                         info.width,
                         @ptrCast(old_elem.ptr),
                         &builtins.list.copy_fallback,
+                        &self.roc_ops,
                     )
                 else
                     builtins.list.listReplace(
@@ -6143,6 +6168,12 @@ pub const Interpreter = struct {
             .num_int_mul_overflows,
             .num_int_mul_proven_cannot_overflow,
             => self.evalIntegerFamily(ll.op, args[0], args[1], ll.ret_layout, arg_layout),
+            .u128_mul_high => blk: {
+                const val = try self.alloc(ll.ret_layout);
+                const product = std.math.mulWide(u128, args[0].read(u128), args[1].read(u128));
+                val.write(u128, @truncate(product >> 128));
+                break :blk val;
+            },
             .num_float_add => self.numBinOp(args[0], args[1], ll.ret_layout, arg_layout, .add, null),
             .num_float_sub => self.numBinOp(args[0], args[1], ll.ret_layout, arg_layout, .sub, null),
             .num_float_mul, .dec_mul => self.numBinOp(args[0], args[1], ll.ret_layout, arg_layout, .mul, null),
@@ -6399,6 +6430,14 @@ pub const Interpreter = struct {
                 else
                     builtins.crypto.blake3HasherFinish(state.ptr, state.len, &self.roc_ops);
                 break :blk self.rocListToValue(result, ll.ret_layout);
+            },
+            .crypto_digest_is_eq => blk: {
+                const left = try self.byteListSlice(args[0], try self.lowLevelArgLayout(ll, 0));
+                const right = try self.byteListSlice(args[1], try self.lowLevelArgLayout(ll, 1));
+                const result = builtins.crypto.digestIsEq(left.ptr, left.len, right.ptr, right.len);
+                const val = try self.alloc(ll.ret_layout);
+                val.write(u8, if (result) 1 else 0);
+                break :blk val;
             },
 
             // ── Numeric parsing ──
@@ -6948,16 +6987,24 @@ pub const Interpreter = struct {
 
     fn evalSimdStore(self: *LirInterpreter, ll: LowLevelEvalInput) Error!Value {
         var list = self.valueToRocListForLayout(ll.args[1], try self.lowLevelArgLayout(ll, 1));
+        var crash_boundary = self.enterCrashBoundary();
+        defer crash_boundary.deinit();
+        if (crash_boundary.set() != 0) return self.crashError();
         if (updateModeForArg1(ll.unique_args) == .Immutable) {
             list = builtins.list.listClone(list, 1, 1, false, null, builtins.utils.rcNone, null, builtins.utils.rcNone, &self.roc_ops);
         }
         const index: usize = @intCast(ll.args[2].read(u64));
         @memcpy(list.bytes.?[index..][0..16], ll.args[0].ptr[0..16]);
+        // The op's row claims a unique result.
+        std.debug.assert(list.isUnique(&self.roc_ops));
         return self.rocListToValue(list, ll.ret_layout);
     }
 
     fn evalSimdAppend(self: *LirInterpreter, ll: LowLevelEvalInput) Error!Value {
         var list = self.valueToRocListForLayout(ll.args[1], try self.lowLevelArgLayout(ll, 1));
+        var crash_boundary = self.enterCrashBoundary();
+        defer crash_boundary.deinit();
+        if (crash_boundary.set() != 0) return self.crashError();
         list = builtins.list.listReserveForAppend(
             list,
             1,
@@ -6974,6 +7021,8 @@ pub const Interpreter = struct {
         for (ll.args[0].readBytes(16)) |*byte| {
             list = builtins.list.listAppendUnsafe(list, @ptrCast(@constCast(byte)), 1, &builtins.list.copy_fallback);
         }
+        // The op's row claims a unique result.
+        std.debug.assert(list.isUnique(&self.roc_ops));
         return self.rocListToValue(list, ll.ret_layout);
     }
 
@@ -7050,10 +7099,18 @@ pub const Interpreter = struct {
                 .w128,
                 => |w| val.write(SInt(w), try self.intBinOp(SInt(w), a.read(SInt(w)), b.read(SInt(w)), op, checked_op)),
             },
-            .float => |width| switch (width) {
-                inline .w32,
-                .w64,
-                => |w| val.write(Float(w), floatBinOp(Float(w), a.read(Float(w)), b.read(Float(w)), op)),
+            .float => |width| {
+                // CheckedArithmetic.checkedOp never yields a checked op for F32/F64: float
+                // arithmetic follows IEEE 754 and cannot overflow or trap.
+                if (checked_op) |checked| return self.invariantFailedError(
+                    "LIR/interpreter invariant violated: checked op {s} used float layout {d}",
+                    .{ @tagName(checked), @backingInt(arg_layout) },
+                );
+                switch (width) {
+                    inline .w32,
+                    .w64,
+                    => |w| val.write(Float(w), floatBinOp(Float(w), a.read(Float(w)), b.read(Float(w)), op)),
+                }
             },
             .dec => val.write(i128, try self.decBinOp(a.read(i128), b.read(i128), op, checked_op)),
         }
@@ -7676,7 +7733,7 @@ pub const Interpreter = struct {
             .float => blk: {
                 const is_f32 = comptime spec.num == .f32;
                 const bits: u64 = if (is_f32) @as(u32, @bitCast(arg.read(f32))) else @bitCast(arg.read(f64));
-                break :blk self.rocStrToValue(builtins.str.floatToStrFromBits(bits, is_f32, &self.roc_ops), ret_layout);
+                break :blk self.rocStrToValue(try self.callGuarded(builtins.str.floatToStrFromBits, .{ bits, is_f32, &self.roc_ops }), ret_layout);
             },
             .dec => blk: {
                 const dec = RocDec{ .num = arg.read(i128) };
@@ -7804,6 +7861,15 @@ pub const Interpreter = struct {
         return self.triggerCrash(message);
     }
 
+    /// Crash for a checked Dec operation whose result left Dec's range. Dec is a
+    /// fixed-point decimal (an i128 count of 10^-18 units), so it gets the
+    /// Decimal message for its operation rather than an integer's.
+    fn checkedDecOverflow(self: *LirInterpreter, op: LIR.LowLevel) Error {
+        const message = CheckedArithmetic.overflowMessageForLayout(op, .dec) orelse
+            return self.invariantFailedError("LIR/interpreter invariant violated: checked op has no Dec overflow message {s}", .{@tagName(op)});
+        return self.triggerCrash(message);
+    }
+
     fn checkedZeroDenominator(self: *LirInterpreter, op: LIR.LowLevel, layout_idx: layout_mod.Idx) Error {
         const message = CheckedArithmetic.zeroDenominatorMessage(op, layout_idx) orelse
             return self.invariantFailedError("LIR/interpreter invariant violated: checked op has no zero denominator message {s}", .{@tagName(op)});
@@ -7836,14 +7902,20 @@ pub const Interpreter = struct {
     fn decBinOp(self: *LirInterpreter, av: i128, bv: i128, op: NumOp, checked_op: ?LIR.LowLevel) Error!i128 {
         return switch (op) {
             .add => if (checked_op) |op_tag|
-                checkedIntAdd(i128, av, bv) orelse return self.checkedOverflow(op_tag)
+                checkedIntAdd(i128, av, bv) orelse return self.checkedDecOverflow(op_tag)
             else
                 av +% bv,
             .sub => if (checked_op) |op_tag|
-                checkedIntSub(i128, av, bv) orelse return self.checkedOverflow(op_tag)
+                checkedIntSub(i128, av, bv) orelse return self.checkedDecOverflow(op_tag)
             else
                 av -% bv,
-            .negate => -%av,
+            .negate => blk: {
+                if (checked_op != null and av == std.math.minInt(i128)) {
+                    const message = CheckedArithmetic.overflowMessageForLayout(checked_op.?, .dec) orelse unreachable; // the only checked negate op is num_negate_checked, which has a Dec overflow message
+                    return self.triggerCrash(message);
+                }
+                break :blk -%av;
+            },
             .abs => blk: {
                 if (checked_op != null and av == std.math.minInt(i128)) {
                     const message = CheckedArithmetic.overflowMessageForLayout(checked_op.?, .dec) orelse unreachable; // the only checked abs op is num_abs_checked, which has a Dec overflow message
@@ -7996,6 +8068,7 @@ pub const Interpreter = struct {
     /// Callers and workers share an exact ABI: a call's result already has
     /// the representation of the statement's target.
     fn checkCallResultLayout(self: *LirInterpreter, actual_layout: layout_mod.Idx, expected_layout: layout_mod.Idx) Error!void {
+        if (!std.debug.runtime_safety) return;
         const actual = self.layout_store.runtimeRepresentationLayoutIdx(actual_layout);
         const expected = self.layout_store.runtimeRepresentationLayoutIdx(expected_layout);
         if (actual != expected and !try self.layout_store.acceptsAtHoles(self.allocator, actual, expected))
@@ -8041,6 +8114,10 @@ pub const Interpreter = struct {
                 };
 
                 if (box_info.elem_size == 0 or (unique_args & 1) != 0 or builtins.utils.isUnique(data_ptr, &self.roc_ops)) {
+                    // An in-place claim is the compiler's proof that nothing
+                    // else holds the box, and the op's row claims a unique
+                    // result.
+                    std.debug.assert(box_info.elem_size == 0 or builtins.utils.isUnique(data_ptr, &self.roc_ops));
                     const result = try self.alloc(ret_layout);
                     self.writeBoxedDataPointer(result, data_ptr);
                     return result;
@@ -8492,6 +8569,7 @@ pub const Interpreter = struct {
             .unique_args = extra.unique_args,
             .interchangeable = extra.interchangeable,
             .elem_desc = elem_desc,
+            .map_output_desc = if (assign.op == .list_map_can_reuse) try self.descAt(frame, GuardedList.at(all_args, 1)) else null,
             .ret_desc = if (target_dynamic) try self.localDesc(frame, assign.target) else null,
         });
         if (target_dynamic) return self.writeDynLocal(frame, assign.target, value.ptr);
@@ -8708,7 +8786,9 @@ pub const Interpreter = struct {
                 const desc = try self.descAt(frame, u.desc);
                 const plan: [*]const u32 = @ptrCast(try self.planAt(frame, u32, u.plan));
                 const dst = try self.targetStorage(frame, target);
-                boxy.compiled.updateRecord(try self.descAt(frame, u.base_desc), try self.localBytes(frame, u.base), desc, dst, plan, values, &self.roc_ops);
+                const base_desc = try self.descAt(frame, u.base_desc);
+                const base_bytes = try self.localBytes(frame, u.base);
+                try self.callGuarded(boxy.compiled.updateRecord, .{ base_desc, base_bytes, desc, dst, plan, values, &self.roc_ops });
                 try self.finishResultStorage(frame, stmt_id, target, dst);
             },
             .tag => |t| {
@@ -8772,7 +8852,9 @@ pub const Interpreter = struct {
             .box => |b| {
                 const payload = try self.descAt(frame, b.desc);
                 const dst = try self.targetStorage(frame, target);
-                boxy.compiled.buildBox(payload, @ptrCast(@alignCast(dst)), try self.localBytes(frame, b.payload), &self.roc_ops);
+                const payload_bytes = try self.localBytes(frame, b.payload);
+                const box_slot: *usize = @ptrCast(@alignCast(dst));
+                try self.callGuarded(boxy.compiled.buildBox, .{ payload, box_slot, payload_bytes, &self.roc_ops });
                 try self.finishResultStorage(frame, stmt_id, target, dst);
             },
             .eq => |e| {

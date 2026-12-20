@@ -9280,6 +9280,8 @@ const Pass = struct {
             },
             // A hint with no result to describe.
             .list_prefetch => try self.bindFresh(s.target),
+            // Produced only after this pass, by the constant-operand pass.
+            .u128_mul_high => try self.bindFresh(s.target),
             .list_prefetched => unreachable, // LIR lowering splits this into an alias and `list_prefetch`
             .list_capacity => {
                 // A list's capacity is a non-negative count with no tighter
@@ -9476,8 +9478,6 @@ const Pass = struct {
             .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits => try self.modelUnsignedArith(stmt, s, args, arg_count, .bit_count),
             .num_abs_diff => try self.modelUnsignedArith(stmt, s, args, arg_count, .abs_diff),
             .str_is_eq,
-            .str_is_eq_static_small,
-            .str_static_small_word_eq,
             .str_static_small_word_caseless_eq,
             .str_concat,
             .str_append,
@@ -9549,6 +9549,7 @@ const Pass = struct {
             .list_item_size_at_most,
             .list_map_extract_unsafe,
             .list_move_out_unsafe,
+            .list_set_len_unsafe,
             .dict_pseudo_seed,
             .hasher_finish,
             .hasher_write_bool,
@@ -9575,6 +9576,7 @@ const Pass = struct {
             .crypto_blake3_hasher_empty,
             .crypto_blake3_hasher_write,
             .crypto_blake3_hasher_finish,
+            .crypto_digest_is_eq,
             .num_negate,
             .num_abs,
             .num_float_add,

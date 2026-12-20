@@ -78,6 +78,14 @@ match_tag_union_advanced = |try|
 			"Unknown error"
 		}
 
+# A string pattern can capture part of the string with `${name}`.
+parse_instruction : Str -> Try([Multiply(U64), Reset], _)
+parse_instruction = |str| match str {
+	"[*${num}]" => Ok(Multiply(U64.from_str(num)?))
+	"[reset]" => Ok(Reset)
+	_ => Err(UnknownInstruction(str))
+}
+
 multiline_str : U64 -> Str
 multiline_str = |number|
 	\\Line 1
@@ -412,6 +420,7 @@ main! = |_args| {
 	echo!("${simple_match(Red)}\n")
 	print!(match_list_patterns([1, 10]))
 	echo!("${match_tag_union_advanced(Ok({}))}\n")
+	print!(parse_instruction("[*42]"))
 
 	echo!("${multiline_str(3)}\n")
 	echo!("Unicode escape sequence: \u(00A0)\n")

@@ -17,15 +17,11 @@ const RocStr = @import("roc_str_view").RocStr;
 const roc_args = @import("roc_args");
 const RocList = @import("roc_str_view").RocList;
 const shim_symbols = @import("shim_symbols");
-const linux_static_pie = @import("linux_static_pie");
+const static_pie = @import("static_pie");
 const runtime_shared = @import("runtime_shared.zig");
 const SourceFrame = runtime_shared.SourceFrame;
 const normalizedAlignment = runtime_shared.normalizedAlignment;
 const alignForward = runtime_shared.alignForward;
-const defaultTrunc = runtime_shared.defaultTrunc;
-const defaultMemcpy = runtime_shared.defaultMemcpy;
-const defaultMemmove = runtime_shared.defaultMemmove;
-const defaultMemset = runtime_shared.defaultMemset;
 
 pub const panic = std.debug.no_panic;
 
@@ -67,11 +63,6 @@ comptime {
     if (builtin.os.tag != .linux) {
         @compileError("default platform Linux runtime must be built for Linux");
     }
-
-    @export(&defaultMemcpy, .{ .name = "memcpy", .linkage = .weak });
-    @export(&defaultMemmove, .{ .name = "memmove", .linkage = .weak });
-    @export(&defaultMemset, .{ .name = "memset", .linkage = .weak });
-    @export(&defaultTrunc, .{ .name = "trunc", .linkage = .weak });
 
     @export(&linuxRelocate, .{ .name = shim_symbols.roc_default_linux_relocate, .visibility = .hidden });
     @export(&runtimeInit, .{ .name = shim_symbols.roc_default_runtime_init });
@@ -175,7 +166,7 @@ const linux_arch: LinuxArch = switch (builtin.cpu.arch) {
 
 fn linuxRelocate(argc: usize, argv: [*][*:0]u8) callconv(.c) void {
     @disableInstrumentation();
-    linux_static_pie.relocate(argc, argv);
+    static_pie.relocate(argc, argv);
 }
 
 fn linuxStartMain(argc: usize, argv: [*][*:0]u8) callconv(.c) noreturn {
@@ -272,7 +263,8 @@ fn outOfMemory() noreturn {
 fn rocAlloc(length: usize, alignment: usize) callconv(.c) *anyopaque {
     const byte_alignment = normalizedAlignment(alignment);
     const prefix = alignForward(allocation_header_size, byte_alignment);
-    const raw_len = prefix + length;
+    // A length whose header prefix overflows `usize` cannot be allocated.
+    const raw_len = std.math.add(usize, prefix, length) catch outOfMemory();
     // Allocator alignment is a base-2 exponent. Compute it directly so x86
     // baseline builds use BSR, without LLVM's REP-prefixed BSF encoding.
     std.debug.assert(std.math.isPowerOfTwo(byte_alignment));
@@ -288,7 +280,7 @@ fn rocRealloc(ptr: *anyopaque, new_length: usize, alignment: usize) callconv(.c)
     const prefix = allocationHeaderValue(old_user, 0);
     const old_raw_len = allocationHeaderValue(old_user, 1);
     const raw_alignment: std.mem.Alignment = @fromBackingInt(@intCast(allocationHeaderValue(old_user, 2)));
-    const new_raw_len = prefix + new_length;
+    const new_raw_len = std.math.add(usize, prefix, new_length) catch outOfMemory();
     const old_raw = (old_user - prefix)[0..old_raw_len];
     if (heap.rawResize(old_raw, raw_alignment, new_raw_len, @returnAddress())) {
         allocationHeaderPtr(old_user, 1).* = new_raw_len;
@@ -298,10 +290,7 @@ fn rocRealloc(ptr: *anyopaque, new_length: usize, alignment: usize) callconv(.c)
     const new_ptr = rocAlloc(new_length, alignment);
     const new_user: [*]u8 = @ptrCast(new_ptr);
     const copy_len = @min(old_raw_len - prefix, new_length);
-    var i: usize = 0;
-    while (i < copy_len) : (i += 1) {
-        new_user[i] = old_user[i];
-    }
+    @memcpy(new_user[0..copy_len], old_user[0..copy_len]);
     rocDealloc(ptr, alignment);
     return new_ptr;
 }

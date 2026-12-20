@@ -297,6 +297,7 @@ pub const Tag = enum {
     diag_redundant_exposed,
     diag_if_expr_without_else,
     diag_break_outside_loop,
+    diag_effectful_expect_not_top_level,
     diag_infinite_loop_never_exits,
     diag_trailing_try_suffix,
     diag_return_outside_fn,
@@ -339,6 +340,7 @@ pub const Payload = extern union {
     statement_reassign: StatementReassign,
     statement_crash: StatementCrash,
     statement_single_expr: StatementSingleExpr,
+    statement_expect: StatementExpect,
     statement_for: StatementFor,
     statement_while: StatementWhile,
     statement_return: StatementReturn,
@@ -510,6 +512,13 @@ pub const Payload = extern union {
     pub const StatementSingleExpr = extern struct {
         expr: u32,
         _padding: [12]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+
+    /// statement_expect: body + kind
+    pub const StatementExpect = extern struct {
+        body: u32,
+        kind: u32,
+        _padding: [8]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
     };
 
     /// statement_for: patt + expr + body
@@ -1197,7 +1206,9 @@ pub const Payload = extern union {
     /// type annotation. When it replaced a source node in place,
     /// `source_node` is that node's position in the store's
     /// `replaced_source_nodes`; it is absent when the node was malformed in
-    /// source or settles a deferred import reference.
+    /// source or settles a deferred import reference. A node malformed in
+    /// source may still evaluate operands: an access with nothing after its
+    /// dot evaluates its receiver.
     pub const Malformed = extern struct {
         diagnostic: u32,
         source_node: collections.OptionalU32 = .none,
@@ -1278,7 +1289,7 @@ pub const Payload = extern union {
     };
 
     /// Diagnostics with a single identifier.
-    /// Used by: diag_ident_not_in_scope, diag_unused_variable, diag_undeclared_type, etc.
+    /// Used by: diag_ident_not_in_scope, diag_undeclared_type, etc.
     pub const DiagSingleIdent = extern struct {
         ident: u32, // @bitCast(Ident.Idx)
         _padding: [12]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },

@@ -31,6 +31,16 @@ pub const ExtraStringIdx = ByteListRange;
 /// A range of patterns
 pub const MissingPatternsRange = struct { start: u64, count: u64 };
 
+/// The missing patterns a non-exhaustive report does not list.
+pub const UnlistedMissingPatterns = union(enum) {
+    /// The list holds every missing pattern.
+    none,
+    /// This many more patterns are missing.
+    counted: u64,
+    /// More patterns are missing; the check stopped before counting them.
+    uncounted,
+};
+
 /// The checker relation that recorded a problem, or whose unification queued
 /// a dispatch obligation whose problems then belong to it, unless the
 /// obligation is an expression's own dispatch, which that expression's
@@ -114,6 +124,7 @@ pub const Problem = union(enum) {
     hosted_unboxed_function: HostedUnboxedFunction,
     hosted_function_not_effectful: HostedFunctionNotEffectful,
     hosted_type_variable_not_boxed: HostedTypeVariableNotBoxed,
+    hosted_type_variable_without_source: HostedTypeVariableWithoutSource,
     host_boundary_open_row: HostBoundaryOpenRow,
     host_boundary_optional_field: HostBoundaryOptionalField,
     polymorphic_provided_function: PolymorphicProvidedFunction,
@@ -209,6 +220,15 @@ pub const HostedFunctionNotEffectful = struct {
 /// variables may appear only where the host sees a pointer: inside a `Box`.
 pub const HostedTypeVariableNotBoxed = struct {
     region: base.Region,
+};
+
+/// The host never learns which type a caller chose for a hosted declaration's
+/// type variable, so it can hand Roc a value whose type mentions that variable
+/// only if Roc handed it one too. `variable` names the rejected variable when
+/// the annotation gave it a name.
+pub const HostedTypeVariableWithoutSource = struct {
+    region: base.Region,
+    variable: ?Ident.Idx,
 };
 
 /// Host-bound types must not contain open record or tag-union rows.
@@ -332,25 +352,80 @@ pub const PolymorphicValueAnnotation = struct {
     writes_named_variable: bool,
 };
 
-/// A top-level value definition performs effects while initializing.
+/// The operation that makes checked code effectful, which effect
+/// diagnostics name and highlight. When code holds several, it is the one
+/// that starts first in the source (`earlier`).
+pub const EffectCause = struct {
+    kind: Kind,
+    region: base.Region,
+
+    pub const Kind = enum(u8) {
+        /// A call of an effectful function, including a method call and an
+        /// operator or literal whose method is effectful.
+        effectful_call,
+        /// A `for!` loop, which pulls each item with an effectful `next!`.
+        stream_for_loop,
+    };
+
+    /// Of two causes, the one that starts first in the source; a cause
+    /// nested in another at the same start (a call that is the receiver of
+    /// an outer call) ends first and is the one evaluated first.
+    pub fn earlier(a: ?EffectCause, b: ?EffectCause) ?EffectCause {
+        const x = a orelse return b;
+        const y = b orelse return a;
+        if (y.region.start.offset != x.region.start.offset) {
+            return if (y.region.start.offset < x.region.start.offset) y else x;
+        }
+        return if (y.region.end.offset < x.region.end.offset) y else x;
+    }
+};
+
+/// A top-level value definition calls an effectful function or runs a `for!`
+/// loop while initializing.
 pub const EffectfulTopLevel = struct {
     region: base.Region,
+    cause: EffectCause,
 };
 
-/// An explicitly selected interactive expression performs an effect even
-/// though its value must be produced during compile-time finalization.
+/// An explicitly selected interactive expression is effectful even though
+/// its value must be produced during compile-time finalization.
 pub const EffectfulComptimeExpression = struct {
     region: base.Region,
+    cause: EffectCause,
 };
 
-/// An expect expression performs effects while evaluating its condition.
+/// An expect expression is effectful while evaluating its condition.
 pub const EffectfulExpect = struct {
     region: base.Region,
+    cause: EffectCause,
 };
 
 /// Warning for an effectful function binding whose name does not end in `!`.
 pub const EffectfulFunctionName = struct {
     region: base.Region,
+    cause: FunctionEffectCause,
+};
+
+/// Why a function binding is effectful.
+pub const FunctionEffectCause = union(enum) {
+    /// Its body performs this effectful operation.
+    body: EffectCause,
+    /// It is a hosted function, which the host provides.
+    hosted,
+};
+
+/// Diagnostic-only provenance for a type mismatch whose actual value is a
+/// function written in place (a lambda) with an effectful body, so the
+/// report can show what makes it effectful when a pure function was
+/// expected.
+pub const EffectfulBody = struct {
+    cause: EffectCause,
+    /// Set when the expected type is this function's own annotation: the
+    /// region of the annotation's type.
+    annotation_region: ?base.Region,
+    /// Whether the annotated binding's name lacks the trailing `!` an
+    /// effectful function's name needs.
+    name_lacks_bang: bool,
 };
 
 // comptime errors //
@@ -581,6 +656,7 @@ pub const UnsetOfDefaultedField = struct {
 pub const EffectfulDefaultValue = struct {
     region: base.Region,
     field_name: Ident.Idx,
+    cause: EffectCause,
 };
 
 /// A `??` default whose check constrained one of the declaration's type
@@ -797,10 +873,18 @@ pub const TypeMismatch = struct {
     /// How the report suggests turning the actual value into the expected
     /// builtin `Str`.
     str_conversion: StrConversion = .none,
+    /// Set while `str_conversion` waits for the solved types of the
+    /// conversion methods (`StrMethod`) of a type declared in the module
+    /// being checked; the checker decides `str_conversion` from them and
+    /// clears this once every binding group is checked, before any report is
+    /// built.
+    pending_str_methods: ?PendingStrMethods = null,
     /// Set when the relation failed because a tag row a `match` closed by
     /// inference refused a tag (design.md "Uncommitted Tag Tails"): the
     /// report shows that match as the reason the row has only its tags.
     tag_tail_closing: ?TagTailClosing = null,
+    /// Set when the actual value is a lambda whose body is effectful.
+    effectful_body: ?EffectfulBody = null,
 };
 
 /// A `match` that closed an inferred tag row to the tags its branches name.
@@ -828,19 +912,57 @@ pub const MethodConflict = struct {
     second_type: ExtraStringIdx,
 };
 
+/// The conversion methods of a type declared in the module being checked,
+/// whose solved types decide a type mismatch's `str_conversion`.
+pub const PendingStrMethods = struct {
+    /// The type of each `StrMethod` the type has, indexed by the method.
+    method_vars: std.EnumArray(StrMethod, ?Var),
+    /// The type's declaration in its module.
+    owner_decl: ?u32,
+    /// The conversion when the type has no `to_str` method and neither other
+    /// method converts its values.
+    absent: StrConversion,
+};
+
+/// A method that converts a value to a `Str`, by name. `to_str` is the
+/// conventional one; a type without it may name a conversion that can fail
+/// `try_to_str` or `to_str_try`.
+pub const StrMethod = enum {
+    to_str,
+    try_to_str,
+    to_str_try,
+
+    /// The method's name, as written in source.
+    pub fn text(self: StrMethod) []const u8 {
+        return @tagName(self);
+    }
+
+    /// A call of the method on a value, as a hint writes it.
+    pub fn callText(self: StrMethod) []const u8 {
+        return switch (self) {
+            .to_str => ".to_str()",
+            .try_to_str => ".try_to_str()",
+            .to_str_try => ".to_str_try()",
+        };
+    }
+};
+
 /// The way a report suggests turning a value into a `Str` when it is used
 /// where the builtin `Str` is needed, decided by the checker from the value's
 /// type and that type's methods.
-pub const StrConversion = enum {
+pub const StrConversion = union(enum) {
     /// The value's type is not one a hint applies to.
     none,
-    /// The value's type has a `to_str` method.
-    to_str,
+    /// Calling the method on the value gives a `Str`.
+    call: StrMethod,
+    /// Calling the method on the value gives a `Try` whose `Ok` holds a
+    /// `Str`, so the caller also handles its `Err` case.
+    call_then_handle_err: StrMethod,
     /// The value's type is a nominal type declared in the module being
-    /// checked, and it has no `to_str` method.
+    /// checked, and it has no method that converts its values to a `Str`.
     define_to_str,
-    /// The value's type has no `to_str` method, and `Str.inspect` gives a
-    /// representation of it for debugging.
+    /// The value's type has no method that converts it to a `Str`, and
+    /// `Str.inspect` gives a representation of it for debugging.
     inspect,
 };
 
@@ -895,6 +1017,8 @@ pub const NonExhaustiveMatch = struct {
     condition_type: ExtraStringIdx,
     /// Range into the problems store's missing_patterns_backing for pattern indices
     missing_patterns: MissingPatternsRange,
+    /// The missing patterns `missing_patterns` leaves out.
+    unlisted_missing: UnlistedMissingPatterns,
     /// This was discovered by compile-time evaluation taking the generated miss branch.
     empirical: bool = false,
 };
@@ -906,6 +1030,8 @@ pub const NonExhaustiveDestructure = struct {
     value_type: ExtraStringIdx,
     /// Range into the problems store's missing_patterns_backing for pattern indices
     missing_patterns: MissingPatternsRange,
+    /// The missing patterns `missing_patterns` leaves out.
+    unlisted_missing: UnlistedMissingPatterns,
     /// This was discovered by compile-time evaluation taking the generated miss branch.
     empirical: bool = false,
 };

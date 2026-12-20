@@ -97,8 +97,12 @@ pub const Statement = union(enum) {
     /// ```roc
     /// expect [1,2,3].len() == 3
     /// ```
+    ///
+    /// `expect!` is the effectful kind: written only at the top level, and
+    /// run only by `roc test` through the platform's isolated-effects host.
     s_expect: struct {
         body: Expr.Idx,
+        kind: CIR.ExpectKind,
     },
     /// A block of code that will be ran multiple times for each item in a list.
     ///
@@ -315,7 +319,10 @@ pub const Statement = union(enum) {
                 try tree.endNode(begin, attrs);
             },
             .s_expect => |s| {
-                const begin = try env.beginSExprNodeAt(tree, "s-expect", stmt_idx);
+                const begin = try env.beginSExprNodeAt(tree, switch (s.kind) {
+                    .pure => "s-expect",
+                    .effectful => "s-expect-effectful",
+                }, stmt_idx);
                 const attrs = tree.beginNode();
 
                 try env.store.getExpr(s.body).pushToSExprTree(env, tree, s.body);

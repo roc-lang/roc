@@ -1,7 +1,8 @@
 //! Freestanding FreeBSD and NetBSD runtime for the build-only default app platform.
 //!
-//! The runtime owns process startup and reaches the kernel directly, so default
-//! apps for these targets can be cross-linked without a BSD libc or sysroot.
+//! The runtime owns process startup, relocating the static PIE itself, and
+//! reaches the kernel directly, so default apps for these targets can be
+//! cross-linked without a BSD libc or sysroot.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -12,14 +13,11 @@ const RocList = @import("roc_str_view").RocList;
 const raw_pages = @import("raw_pages");
 const roc_args = @import("roc_args");
 const shim_symbols = @import("shim_symbols");
+const static_pie = @import("static_pie");
 const runtime_shared = @import("runtime_shared.zig");
 const SourceFrame = runtime_shared.SourceFrame;
 const normalizedAlignment = runtime_shared.normalizedAlignment;
 const alignForward = runtime_shared.alignForward;
-const defaultTrunc = runtime_shared.defaultTrunc;
-const defaultMemcpy = runtime_shared.defaultMemcpy;
-const defaultMemmove = runtime_shared.defaultMemmove;
-const defaultMemset = runtime_shared.defaultMemset;
 
 pub const panic = std.debug.no_panic;
 
@@ -53,11 +51,6 @@ const roc_default_start_main: *const fn (RocList) callconv(.c) i32 =
     @extern(*const fn (RocList) callconv(.c) i32, .{ .name = shim_symbols.roc_default_start_main });
 
 comptime {
-    @export(&defaultMemcpy, .{ .name = "memcpy", .linkage = .weak });
-    @export(&defaultMemmove, .{ .name = "memmove", .linkage = .weak });
-    @export(&defaultMemset, .{ .name = "memset", .linkage = .weak });
-    @export(&defaultTrunc, .{ .name = "trunc", .linkage = .weak });
-
     @export(&runtimeInit, .{ .name = shim_symbols.roc_default_runtime_init });
     @export(&rocDbg, .{ .name = shim_symbols.roc_dbg });
     @export(&rocExpectFailed, .{ .name = shim_symbols.roc_expect_failed });
@@ -108,7 +101,16 @@ comptime {
 /// into 1, matching the other default-platform runtimes.
 var inline_expect_failed: bool = false;
 
+fn bsdRelocate(argc: usize, argv: [*][*:0]u8) callconv(.c) void {
+    @disableInstrumentation();
+    static_pie.relocate(argc, argv);
+}
+
 fn bsdStartMain(argc: usize, argv: [*][*:0]u8) callconv(.c) noreturn {
+    @disableInstrumentation();
+    // No program interpreter applies the executable's relative relocations,
+    // so they must be applied before anything reads a stored pointer.
+    bsdRelocate(argc, argv);
     runtimeInit();
     const args = roc_args.fromPosixArgv(argc, argv, &rocAlloc) orelse {
         writeLiteral(stderr_fd, "Unable to allocate command-line arguments\n");
@@ -119,14 +121,23 @@ fn bsdStartMain(argc: usize, argv: [*][*:0]u8) callconv(.c) noreturn {
     rawExit(@intCast(status));
 }
 
+/// The register holding the address of the kernel's initial process stack
+/// (argc, then the argv, envp and auxiliary vectors) at process entry.
+/// FreeBSD passes that address in %rdi and sets %rsp to
+/// `((stack - 8) & ~0xF) + 8`, which is 8 bytes below argc whenever the
+/// stack address is a multiple of 16. NetBSD passes it in %rsp.
+const initial_stack_register = switch (bsd_os) {
+    .freebsd => "rdi",
+    .netbsd => "rsp",
+};
+
 fn bsdStartX86_64() callconv(.naked) noreturn {
-    asm volatile (
-        \\movq %%rsp, %%rbx
-        \\andq $-16, %%rsp
-        \\movq (%%rbx), %%rdi
-        \\leaq 8(%%rbx), %%rsi
-        \\call roc_default_bsd_start_main
-        \\ud2
+    asm volatile ("movq %%" ++ initial_stack_register ++ ", %%rbx\n" ++
+            \\andq $-16, %%rsp
+            \\movq (%%rbx), %%rdi
+            \\leaq 8(%%rbx), %%rsi
+            \\call roc_default_bsd_start_main
+            \\ud2
     );
 }
 
@@ -207,7 +218,8 @@ fn outOfMemory() noreturn {
 fn rocAlloc(length: usize, alignment: usize) callconv(.c) *anyopaque {
     const byte_alignment = normalizedAlignment(alignment);
     const prefix = alignForward(allocation_header_size, byte_alignment);
-    const raw_len = prefix + length;
+    // A length whose header prefix overflows `usize` cannot be allocated.
+    const raw_len = std.math.add(usize, prefix, length) catch outOfMemory();
     const raw = heapAlloc(raw_len) orelse outOfMemory();
     const user = raw + prefix;
     storeAllocationHeader(user, prefix, raw_len);
@@ -218,7 +230,7 @@ fn rocRealloc(ptr: *anyopaque, new_length: usize, alignment: usize) callconv(.c)
     const old_user: [*]u8 = @ptrCast(ptr);
     const prefix = allocationHeaderValue(old_user, 0);
     const old_raw_len = allocationHeaderValue(old_user, 1);
-    const new_raw_len = prefix + new_length;
+    const new_raw_len = std.math.add(usize, prefix, new_length) catch outOfMemory();
     if (heapResizeInPlace(old_raw_len, new_raw_len)) {
         allocationHeaderPtr(old_user, 1).* = new_raw_len;
         return ptr;
@@ -227,8 +239,7 @@ fn rocRealloc(ptr: *anyopaque, new_length: usize, alignment: usize) callconv(.c)
     const new_ptr = rocAlloc(new_length, alignment);
     const new_user: [*]u8 = @ptrCast(new_ptr);
     const copy_len = @min(old_raw_len - prefix, new_length);
-    var i: usize = 0;
-    while (i < copy_len) : (i += 1) new_user[i] = old_user[i];
+    @memcpy(new_user[0..copy_len], old_user[0..copy_len]);
     rocDealloc(ptr, alignment);
     return new_ptr;
 }
@@ -302,6 +313,10 @@ fn heapFree(raw: [*]u8, raw_len: usize) void {
     slot_free_lists[class] = raw;
 }
 
+// Besides `%rax`, an x86-64 `syscall` changes `%rcx` and `%r11`, and on
+// FreeBSD it zeroes `%r8`-`%r10` while on NetBSD it returns a second value in
+// `%rdx`. Both report failure in the carry flag, which Zig's inline assembly
+// always clobbers.
 fn rawSyscall1(number: usize, arg1: usize) usize {
     return asm volatile (
         \\syscall
@@ -311,21 +326,24 @@ fn rawSyscall1(number: usize, arg1: usize) usize {
         : [ret] "={rax}" (-> usize),
         : [number] "{rax}" (number),
           [arg1] "{rdi}" (arg1),
-        : .{ .rcx = true, .r11 = true, .memory = true });
+        : .{ .rcx = true, .rdx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .memory = true });
 }
 
 fn rawSyscall3(number: usize, arg1: usize, arg2: usize, arg3: usize) usize {
-    return asm volatile (
+    var rdx: usize = undefined;
+    const ret = asm volatile (
         \\syscall
         \\jnc 1f
         \\negq %%rax
         \\1:
         : [ret] "={rax}" (-> usize),
+          [rdx] "={rdx}" (rdx),
         : [number] "{rax}" (number),
           [arg1] "{rdi}" (arg1),
           [arg2] "{rsi}" (arg2),
           [arg3] "{rdx}" (arg3),
-        : .{ .rcx = true, .r11 = true, .memory = true });
+        : .{ .rcx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .memory = true });
+    return ret;
 }
 
 fn rawExit(code: usize) noreturn {
