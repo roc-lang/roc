@@ -416,6 +416,9 @@ pub const Descriptor = struct {
         pub fn pack(kind: ContentKind, flags: DescriptorFlags, literal: Flex.Literal) FlagBits {
             std.debug.assert(kind == .flex or !flags.flexOnly());
             std.debug.assert(!flags.unlisted_tags_tail or (kind == .empty_tag_union and !flags.annotation_tag_union and !flags.uncommitted_tag_tail));
+            // An annotation's union is committed, so the pair that stores an
+            // unlisted-tags tail means nothing else.
+            std.debug.assert(!(flags.annotation_tag_union and flags.uncommitted_tag_tail));
             std.debug.assert(kind != .flex or !flags.nonFlexOnly());
             return .{
                 .frozen = flags.frozen,
@@ -2168,7 +2171,9 @@ test "a descriptor word keeps each flag alone on every kind it applies to" {
 }
 
 test "a descriptor word keeps every flag its kind holds at once" {
-    for (std.enums.values(ContentKind)) |kind| {
+    // An annotation's union is never uncommitted, so each word holds one of
+    // the two.
+    for ([_]bool{ false, true }) |annotated| for (std.enums.values(ContentKind)) |kind| {
         var all: DescriptorFlags = .{};
         inline for (@typeInfo(DescriptorFlags).@"struct".field_names) |field_name| {
             const flag = @field(std.meta.FieldEnum(DescriptorFlags), field_name);
@@ -2176,13 +2181,14 @@ test "a descriptor word keeps every flag its kind holds at once" {
         }
         // A flex cannot be both a record tail and a tag tail.
         if (kind == .flex) all.requires_tag_row = false;
+        if (annotated) all.uncommitted_tag_tail = false else all.annotation_tag_union = false;
         const literal: Flex.Literal = if (kind == .flex) .quote else .none;
         const word = Descriptor.Word.init(kind, all, literal, Rank.deepest);
         try std.testing.expectEqual(all, word.flags());
         try std.testing.expectEqual(literal, word.literal());
         try std.testing.expectEqual(Rank.deepest, word.rank);
         try std.testing.expect(!word.marked());
-    }
+    };
     // An unlisted-tags tail holds every flag but the two marks it is stored
     // as.
     var unlisted: DescriptorFlags = .{};
