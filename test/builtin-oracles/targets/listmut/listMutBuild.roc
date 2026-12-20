@@ -273,7 +273,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 				# input's allocation and elements alive.
 				live_ok =
 					stats.exit_live_allocs == stats.entry_live_allocs + 1
-					or OraclePolicy.when_boxy(stats.exit_live_allocs == stats.entry_live_allocs and stats.deallocs > 0, Bool.False)
+						or OraclePolicy.when_boxy(stats.exit_live_allocs == stats.entry_live_allocs and stats.deallocs > 0, Bool.False)
 				if OraclePolicy.lss_violated(stats.allocs + stats.reallocs > 1) or !live_ok or stats.deallocs > OraclePolicy.when_boxy(1, 0) {
 					crash "chunks_of: ${Str.inspect(stats)}"
 				}
@@ -325,7 +325,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 			out = ListMut.ones(value.capacity() > 0 and !kind.unit)
 			live_ok =
 				stats.exit_live_allocs == stats.entry_live_allocs + out
-				or OraclePolicy.when_boxy(stats.exit_live_allocs + 1 == stats.entry_live_allocs + out and stats.deallocs > 0, Bool.False)
+					or OraclePolicy.when_boxy(stats.exit_live_allocs + 1 == stats.entry_live_allocs + out and stats.deallocs > 0, Bool.False)
 			if OraclePolicy.lss_violated(stats.allocs + stats.reallocs > (if (kind.unit) 0 else limit)) or !live_ok {
 				crash "from_iter: ${Str.inspect(stats)}"
 			}
@@ -363,7 +363,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 			out = ListMut.ones(total > 0 and !kind.unit)
 			live_ok =
 				stats.exit_live_allocs + frees == stats.entry_live_allocs + out
-				or OraclePolicy.when_boxy(stats.exit_live_allocs + frees + 1 == stats.entry_live_allocs + out and stats.deallocs > 0, Bool.False)
+					or OraclePolicy.when_boxy(stats.exit_live_allocs + frees + 1 == stats.entry_live_allocs + out and stats.deallocs > 0, Bool.False)
 			if OraclePolicy.lss_violated(stats.allocs + stats.reallocs > out) or !live_ok {
 				crash "join of ${parts.len().to_str()} lists (frees ${frees.to_str()}): ${Str.inspect(stats)}"
 			}
@@ -404,10 +404,10 @@ test! : Case => Fuzz.Outcome
 test! = |case| {
 	valid_step = |step|
 		ListMut.valid_shape(step.shape)
-		and match step.op {
-			Join(groups, _) => groups.len() <= 6
-			_ => Bool.True
-		}
+			and match step.op {
+				Join(groups, _) => groups.len() <= 6
+				_ => Bool.True
+			}
 	if case.values.len() > 24 or case.steps.len() > 24 or !case.steps.all(valid_step) {
 		return Fuzz.reject
 	}

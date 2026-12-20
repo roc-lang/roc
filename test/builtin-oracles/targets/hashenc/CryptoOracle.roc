@@ -511,12 +511,10 @@ CryptoOracle :: {}.{
 			generator: generator(64),
 			examples,
 			test!: |input| {
-				if (
-					input.cuts.len() > 8
+				if input.cuts.len() > 8
 					or input.prefix.len() > algo.max_message
 					or (input.unit.is_empty() and input.repeat > 40)
-					or (!input.unit.is_empty() and input.repeat.to_u64() > (algo.max_message - input.prefix.len()) // input.unit.len())
-				) {
+					or (!input.unit.is_empty() and input.repeat.to_u64() > (algo.max_message - input.prefix.len()) // input.unit.len()) {
 					return Fuzz.reject
 				}
 				run!(algo, input)

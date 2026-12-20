@@ -356,15 +356,15 @@ property = Fuzz.target_with!({
 		"keep none",
 		"keep all",
 	]
-	.concat(OraclePolicy.when_lss(["in place", "reused filtered"], []))
-	.concat([
-		"shared all kept",
-		"mutant:complement",
-		"mutant:count off by one",
-		"mutant:retained rejects",
-		"mutant:reordered",
-		"mutant:copied fully kept list",
-	]),
+		.concat(OraclePolicy.when_lss(["in place", "reused filtered"], []))
+		.concat([
+			"shared all kept",
+			"mutant:complement",
+			"mutant:count off by one",
+			"mutant:retained rejects",
+			"mutant:reordered",
+			"mutant:copied fully kept list",
+		]),
 )
 
 numbers : U64 -> List(U64)

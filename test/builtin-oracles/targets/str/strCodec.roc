@@ -141,10 +141,8 @@ verdict : a, a, Star.Stats, Star.Stats -> Verdict where [a.is_eq : a, a -> Bool]
 verdict = |expected, got, hook, direct| {
 	if got != expected {
 		Differs
-	} else if (
-		hook.exit_live_allocs + direct.entry_live_allocs > direct.exit_live_allocs + hook.entry_live_allocs
-		or OraclePolicy.lss_violated(hook.allocs + hook.reallocs > direct.allocs + direct.reallocs or hook.requested_bytes > direct.requested_bytes)
-	) {
+	} else if hook.exit_live_allocs + direct.entry_live_allocs > direct.exit_live_allocs + hook.entry_live_allocs
+		or OraclePolicy.lss_violated(hook.allocs + hook.reallocs > direct.allocs + direct.reallocs or hook.requested_bytes > direct.requested_bytes) {
 		ExtraWork
 	} else {
 		Agrees

@@ -48,7 +48,7 @@ source = |sliced, tokens| {
 budget_ok : Star.Stats, U64 -> Bool
 budget_ok = |stats, calls|
 	stats.exit_live_allocs <= stats.entry_live_allocs + calls
-	and OraclePolicy.lss_ok((stats.allocs + stats.reallocs <= calls and stats.requested_bytes <= calls * 256 + 128))
+		and OraclePolicy.lss_ok((stats.allocs + stats.reallocs <= calls and stats.requested_bytes <= calls * 256 + 128))
 
 test! : Input => Fuzz.Outcome
 test! = |input| {

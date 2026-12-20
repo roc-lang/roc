@@ -6,6 +6,7 @@
 ## directory and overwrites every `OraclePolicy.roc` to match
 ## `src/cli/lowering_policy.zig` and `src/cli/main.zig`.
 OraclePolicy :: {}.{
+
 	## True only for `--opt=speed` with LSS specialization.
 	enforce_lss_budgets : Bool
 	enforce_lss_budgets = Bool.True

@@ -586,17 +586,17 @@ property = Fuzz.target_with!({
 		"singleton",
 		"heap items",
 	]
-	.concat(OraclePolicy.when_lss(["reused U64", "reused Str"], []))
-	.concat([
-		"unequal lengths",
-		"mutant:reversed",
-		"mutant:dropped last",
-		"mutant:index off by one",
-		"mutant:copied unique input",
-		"mutant:retained item",
-		"mutant:longest zip",
-		"mutant:copy per append",
-	]),
+		.concat(OraclePolicy.when_lss(["reused U64", "reused Str"], []))
+		.concat([
+			"unequal lengths",
+			"mutant:reversed",
+			"mutant:dropped last",
+			"mutant:index off by one",
+			"mutant:copied unique input",
+			"mutant:retained item",
+			"mutant:longest zip",
+			"mutant:copy per append",
+		]),
 )
 
 numbers : U64 -> List(U64)

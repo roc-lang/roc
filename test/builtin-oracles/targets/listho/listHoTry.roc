@@ -626,16 +626,16 @@ property = Fuzz.target_with!({
 		"failed after progress",
 		"keep all",
 	]
-	.concat(OraclePolicy.when_lss(["in place"], []))
-	.concat([
-		"shared all kept",
-		"stopped at Err",
-		"mutant:skipped Err",
-		"mutant:last Err",
-		"mutant:state before failure",
-		"mutant:retained input",
-		"mutant:copied owned input",
-	]),
+		.concat(OraclePolicy.when_lss(["in place"], []))
+		.concat([
+			"shared all kept",
+			"stopped at Err",
+			"mutant:skipped Err",
+			"mutant:last Err",
+			"mutant:state before failure",
+			"mutant:retained input",
+			"mutant:copied owned input",
+		]),
 )
 
 sample : U64 -> List(U64)

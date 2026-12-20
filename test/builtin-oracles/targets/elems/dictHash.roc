@@ -149,14 +149,12 @@ check! = |shape, decoded, input| {
 
 test! : Input => Fuzz.Outcome
 test! = |input| {
-	if (
-		input.pairs.len() > 32
+	if input.pairs.len() > 32
 		or input.order.len() > 32
 		or input.pairs.any(|(k, _)| k >= 32)
 		or input.bytes != shaped(DictModel.bytes, input.pairs)
 		or input.heap != shaped(DictModel.heap, input.pairs)
-		or input.nested != shaped(DictModel.nested, input.pairs)
-	) {
+		or input.nested != shaped(DictModel.nested, input.pairs) {
 		return Fuzz.reject
 	}
 	before = Star.live_alloc_count!()
