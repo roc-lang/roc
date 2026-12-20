@@ -27,7 +27,7 @@
 //! link needs the image.
 const std = @import("std");
 const base = @import("base");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const compile = @import("compile");
 const backend = @import("backend");
 const linker = @import("linker.zig");
@@ -76,7 +76,8 @@ pub const Spec = struct {
 pub fn supportKey(target: RocTarget, stack_checks: bool, object_digests: []const [32]u8) [32]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update("roc-wasm-support-image-v1");
-    hasher.update(&build_options.compiler_compatibility_hash);
+    const compat_hash = compiler_identity.compatibilityHash();
+    hasher.update(&compat_hash);
     hashU64(&hasher, record_version);
     hashU64(&hasher, WasmUnitImage.format_version);
     hashBytes(&hasher, @tagName(target));
@@ -90,7 +91,8 @@ pub fn supportKey(target: RocTarget, stack_checks: bool, object_digests: []const
 pub fn hostKey(spec: *const Spec, input_digests: []const [32]u8) [32]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update("roc-wasm-host-image-v1");
-    hasher.update(&build_options.compiler_compatibility_hash);
+    const compat_hash = compiler_identity.compatibilityHash();
+    hasher.update(&compat_hash);
     hashU64(&hasher, record_version);
     hashU64(&hasher, WasmUnitImage.format_version);
     hashBytes(&hasher, @tagName(spec.target));

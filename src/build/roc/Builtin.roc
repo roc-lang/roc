@@ -2206,9 +2206,13 @@ Builtin :: [].{
 			parse_u64 = |_, state| {
 				value_parts = HttpHeader.take_header_value(state.raw)?
 
-				match u64_from_str(value_parts.value) {
-					Ok(value) => Ok({ value, rest: HttpHeaderState.{ raw: value_parts.after } })
-					Err(_) => Err(BadHeader)
+				if http_header_is_digits(value_parts.value) {
+					match u64_from_str(value_parts.value) {
+						Ok(value) => Ok({ value, rest: HttpHeaderState.{ raw: value_parts.after } })
+						Err(_) => Err(BadHeader)
+					}
+				} else {
+					Err(BadHeader)
 				}
 			}
 
@@ -3370,6 +3374,13 @@ Builtin :: [].{
 		iter : Iter(item) -> Iter(item)
 		iter = |self| self
 
+		## Returns an iterator that yields no items.
+		## ```roc
+		## expect Iter.empty().collect() == []
+		## ```
+		empty : () -> Iter(item)
+		empty = || iter_from_step(Ok(0), || Done)
+
 		## Returns an iterator that yields exactly one item.
 		## ```roc
 		## expect Iter.fold(Iter.single(42.I64), [], |acc, item| acc.append(item)) == [42]
@@ -3377,7 +3388,7 @@ Builtin :: [].{
 		single : item -> Iter(item)
 		single = |item| {
 			# The post-item empty state is a `pending = Bool.False` value of this
-			# same iterator rather than the distinct `range_done` type, so the
+			# same iterator rather than the distinct `Iter.empty` type, so the
 			# `rest` a consumer holds by value keeps one monomorphic type.
 			make = |pending|
 				iter_from_step(
@@ -3434,7 +3445,7 @@ Builtin :: [].{
 					},
 					||
 						# Once `remaining_first` is exhausted it is kept (not swapped
-						# for `range_done()`) so `make`'s inner-iterator argument keeps
+						# for `Iter.empty()`) so `make`'s inner-iterator argument keeps
 						# a single monomorphic type for the whole chain. An exhausted
 						# iterator reports length 0 and its `next` stays `Done`, so this
 						# is length- and result-equivalent.
@@ -4159,6 +4170,46 @@ Builtin :: [].{
 				)
 
 			make(List.len(list))
+		}
+
+		## Returns an empty iterator when the list is empty, or an infinite lazy
+		## iterator that repeatedly cycles through a nonempty list's items. Bound a
+		## nonempty cycle (for example with [Iter.take_first]) before collecting it.
+		## ```roc
+		## expect [1, 2].cycle().take_first(4).collect() == [1, 2, 1, 2]
+		## expect [].cycle().collect() == []
+		## ```
+		cycle : List(item) -> Iter(item)
+		cycle = |list| {
+			make = |index| {
+				length = List.len(list)
+
+				iter_from_step(
+					if length == 0 {
+						Ok(0)
+					} else {
+						Err(Unknown)
+					},
+					||
+						if length == 0 {
+							Done
+						} else {
+							next_index = index + 1
+							wrapped_index = if next_index == length {
+								0
+							} else {
+								next_index
+							}
+
+							One({
+								item: list_get_unsafe(list, index),
+								rest: make(wrapped_index),
+							})
+						},
+				)
+			}
+
+			make(0)
 		}
 
 		## Build a list from a pure [Iter], pre-sizing the allocation from the
@@ -4948,25 +4999,27 @@ Builtin :: [].{
 			length = prepared.len()
 			match list_owned_unique(prepared) {
 				1 => {
-					# A dropped item is released as soon as it is rejected, and each
-					# kept item moves down into the lowest emptied slot, so the kept
-					# items stay in order and the slots past them hold nothing to
-					# release when the length is cut.
+					# Each kept item trades slots with the first dropped item, so the
+					# kept items stay in order and every slot still holds exactly one
+					# item. Dropping the last items then releases the dropped ones,
+					# and a seamless slice keeps them for the allocation it shares to
+					# release, which is all a list that is the only reference to its
+					# items can promise.
 					var $out = prepared
 					var $kept = 0
 					var $index = 0
 					while $index < length {
 						if predicate(list_get_unsafe($out, $index)) {
 							if $kept != $index {
+								dropped = list_move_out_unsafe($out, $kept)
 								$out = list_move_in_unsafe($out, $kept, list_move_out_unsafe($out, $index))
+								$out = list_move_in_unsafe($out, $index, dropped)
 							}
 							$kept = $kept + 1
-						} else {
-							_ = list_move_out_unsafe($out, $index)
 						}
 						$index = $index + 1
 					}
-					list_set_len_unsafe($out, $kept)
+					List.drop_last($out, length - $kept)
 				}
 				_ => {
 					# A shared list is returned as it is when every item is kept.
@@ -5683,7 +5736,17 @@ Builtin :: [].{
 			List.sublist(list, { len: n, start: 0 })
 		}
 
-		## Removes every item while preserving the current capacity.
+		## Removes every item.
+		##
+		## A unique list (nothing else refers to it) is cleared in place and keeps
+		## its allocation, so its capacity is unchanged and refilling it does not
+		## allocate. A list built at compile time, such as a list literal, clears
+		## to a new empty list with that list's capacity.
+		##
+		## A list that shares its items with another reference, or is a slice of
+		## a larger list (for example from `drop_first` or `sublist`), clears to
+		## an empty list with a capacity of 0 without allocating. The other
+		## reference's items are left alone.
 		## ```roc
 		## expect [1.I64, 2, 3].clear() == []
 		## ```
@@ -8173,9 +8236,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										U8.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -8743,15 +8806,18 @@ Builtin :: [].{
 			## ```
 			rem_by : I8, I8 -> I8
 
-			## Return the modulus of the first [I8] by the second. The modulus is
-			## the remainder left after dividing one number by another, and is
-			## always in the range `0` up to (but not including) the absolute value
-			## of the divisor. Unlike [I8.rem_by], the sign of the result matches the
-			## sign of the divisor.
+			## Return the modulus of the first [I8] by the second: the remainder left
+			## after dividing with the quotient rounded toward negative infinity, as
+			## [I8.div_floor_by] does. The result is `0` or has the sign of the
+			## divisor, and its absolute value is less than the absolute value of the
+			## divisor. Unlike [I8.rem_by], whose result has the sign of the dividend,
+			## a negative divisor gives a result from just above the divisor up to `0`.
 			## ```roc
 			## expect I8.mod_by(7, 3) == 1
 			##
 			## expect I8.mod_by(-7, 3) == 2
+			##
+			## expect I8.mod_by(7, -3) == -2
 			## ```
 			mod_by : I8, I8 -> I8
 
@@ -8933,9 +8999,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										I8.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -9761,9 +9827,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										U16.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -10453,15 +10519,18 @@ Builtin :: [].{
 			## ```
 			rem_by : I16, I16 -> I16
 
-			## Return the modulus of the first [I16] by the second. The modulus is
-			## the remainder left after dividing one number by another, and is
-			## always in the range `0` up to (but not including) the absolute value
-			## of the divisor. Unlike [I16.rem_by], the sign of the result matches the
-			## sign of the divisor.
+			## Return the modulus of the first [I16] by the second: the remainder left
+			## after dividing with the quotient rounded toward negative infinity, as
+			## [I16.div_floor_by] does. The result is `0` or has the sign of the
+			## divisor, and its absolute value is less than the absolute value of the
+			## divisor. Unlike [I16.rem_by], whose result has the sign of the dividend,
+			## a negative divisor gives a result from just above the divisor up to `0`.
 			## ```roc
 			## expect I16.mod_by(7, 3) == 1
 			##
 			## expect I16.mod_by(-7, 3) == 2
+			##
+			## expect I16.mod_by(7, -3) == -2
 			## ```
 			mod_by : I16, I16 -> I16
 
@@ -10666,9 +10735,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										I16.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -11510,9 +11579,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										U32.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -12236,15 +12305,18 @@ Builtin :: [].{
 			## ```
 			rem_by : I32, I32 -> I32
 
-			## Return the modulus of the first [I32] by the second. The modulus is
-			## the remainder left after dividing one number by another, and is
-			## always in the range `0` up to (but not including) the absolute value
-			## of the divisor. Unlike [I32.rem_by], the sign of the result matches the
-			## sign of the divisor.
+			## Return the modulus of the first [I32] by the second: the remainder left
+			## after dividing with the quotient rounded toward negative infinity, as
+			## [I32.div_floor_by] does. The result is `0` or has the sign of the
+			## divisor, and its absolute value is less than the absolute value of the
+			## divisor. Unlike [I32.rem_by], whose result has the sign of the dividend,
+			## a negative divisor gives a result from just above the divisor up to `0`.
 			## ```roc
 			## expect I32.mod_by(7, 3) == 1
 			##
 			## expect I32.mod_by(-7, 3) == 2
+			##
+			## expect I32.mod_by(7, -3) == -2
 			## ```
 			mod_by : I32, I32 -> I32
 
@@ -12449,9 +12521,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										I32.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -13338,9 +13410,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										U64.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -14102,15 +14174,18 @@ Builtin :: [].{
 			## ```
 			rem_by : I64, I64 -> I64
 
-			## Return the modulus of the first [I64] by the second. The modulus is
-			## the remainder left after dividing one number by another, and is
-			## always in the range `0` up to (but not including) the absolute value
-			## of the divisor. Unlike [I64.rem_by], the sign of the result matches the
-			## sign of the divisor.
+			## Return the modulus of the first [I64] by the second: the remainder left
+			## after dividing with the quotient rounded toward negative infinity, as
+			## [I64.div_floor_by] does. The result is `0` or has the sign of the
+			## divisor, and its absolute value is less than the absolute value of the
+			## divisor. Unlike [I64.rem_by], whose result has the sign of the dividend,
+			## a negative divisor gives a result from just above the divisor up to `0`.
 			## ```roc
 			## expect I64.mod_by(7, 3) == 1
 			##
 			## expect I64.mod_by(-7, 3) == 2
+			##
+			## expect I64.mod_by(7, -3) == -2
 			## ```
 			mod_by : I64, I64 -> I64
 
@@ -14318,9 +14393,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										I64.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -15200,9 +15275,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										U128.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -16001,15 +16076,18 @@ Builtin :: [].{
 			## ```
 			rem_by : I128, I128 -> I128
 
-			## Return the modulus of the first [I128] by the second. The modulus is
-			## the remainder left after dividing one number by another, and is
-			## always in the range `0` up to (but not including) the absolute value
-			## of the divisor. Unlike [I128.rem_by], the sign of the result matches the
-			## sign of the divisor.
+			## Return the modulus of the first [I128] by the second: the remainder left
+			## after dividing with the quotient rounded toward negative infinity, as
+			## [I128.div_floor_by] does. The result is `0` or has the sign of the
+			## divisor, and its absolute value is less than the absolute value of the
+			## divisor. Unlike [I128.rem_by], whose result has the sign of the dividend,
+			## a negative divisor gives a result from just above the divisor up to `0`.
 			## ```roc
 			## expect I128.mod_by(7, 3) == 1
 			##
 			## expect I128.mod_by(-7, 3) == 2
+			##
+			## expect I128.mod_by(7, -3) == -2
 			## ```
 			mod_by : I128, I128 -> I128
 
@@ -16221,9 +16299,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										I128.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -17759,9 +17837,13 @@ Builtin :: [].{
 			to_u128_wrap : Dec -> U128
 
 			## Convert a [Dec] to a [U128], returning `Err(OutOfRange)` if the
-			## value is negative. The fractional part is truncated toward zero.
+			## integer part is negative. The fractional part is truncated toward
+			## zero before the range check, so a value between `-1` and `0` has
+			## integer part `0` and succeeds.
 			## ```roc
 			## expect Dec.to_u128_try(42.5) == Ok(42)
+			##
+			## expect Dec.to_u128_try(-0.5) == Ok(0)
 			##
 			## expect Dec.to_u128_try(-1.0) == Err(OutOfRange)
 			## ```
@@ -17816,9 +17898,9 @@ Builtin :: [].{
 									Ok(next) => if next <= end {
 										Dec.to(next, end)
 									} else {
-										range_done()
+										Iter.empty()
 									}
-									Err(Overflow) => range_done()
+									Err(Overflow) => Iter.empty()
 								},
 							})
 						} else {
@@ -18765,12 +18847,16 @@ Builtin :: [].{
 			## ```
 			to_u8_wrap : F32 -> U8
 
-			## Convert an [F32] to a [U8], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## Convert an [F32] to a [U8], returning `Err(OutOfRange)` if the integer
+			## part does not fit, or if the value is `NaN`, `inf`, or `-inf`. The
+			## fractional part is truncated toward zero before the range check, so a
+			## value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `255` succeed; other values return
+			## `Err(OutOfRange)`.
 			## ```roc
 			## expect F32.to_u8_try(42.7) == Ok(42)
+			##
+			## expect F32.to_u8_try(-0.5) == Ok(0)
 			##
 			## expect F32.to_u8_try(-1.0) == Err(OutOfRange)
 			## ```
@@ -18786,11 +18872,17 @@ Builtin :: [].{
 			to_u16_wrap : F32 -> U16
 
 			## Convert an [F32] to a [U16], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `65535` succeed; other values return
+			## `Err(OutOfRange)`.
 			## ```roc
 			## expect F32.to_u16_try(42.5) == Ok(42)
+			##
+			## expect F32.to_u16_try(-0.5) == Ok(0)
+			##
+			## expect F32.to_u16_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u16_try : F32 -> Try(U16, [OutOfRange])
 			to_u16_try = |num| out_of_range_try(f32_to_u16_try_unsafe(num))
@@ -18804,11 +18896,17 @@ Builtin :: [].{
 			to_u32_wrap : F32 -> U32
 
 			## Convert an [F32] to a [U32], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `4294967295` succeed; other values
+			## return `Err(OutOfRange)`.
 			## ```roc
 			## expect F32.to_u32_try(42.5) == Ok(42)
+			##
+			## expect F32.to_u32_try(-0.5) == Ok(0)
+			##
+			## expect F32.to_u32_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u32_try : F32 -> Try(U32, [OutOfRange])
 			to_u32_try = |num| out_of_range_try(f32_to_u32_try_unsafe(num))
@@ -18822,11 +18920,17 @@ Builtin :: [].{
 			to_u64_wrap : F32 -> U64
 
 			## Convert an [F32] to a [U64], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `18446744073709551615` succeed; other
+			## values return `Err(OutOfRange)`.
 			## ```roc
 			## expect F32.to_u64_try(42.5) == Ok(42)
+			##
+			## expect F32.to_u64_try(-0.5) == Ok(0)
+			##
+			## expect F32.to_u64_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u64_try : F32 -> Try(U64, [OutOfRange])
 			to_u64_try = |num| out_of_range_try(f32_to_u64_try_unsafe(num))
@@ -18840,11 +18944,18 @@ Builtin :: [].{
 			to_u128_wrap : F32 -> U128
 
 			## Convert an [F32] to a [U128], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to
+			## `340282366920938463463374607431768211455` succeed; other values return
+			## `Err(OutOfRange)`.
 			## ```roc
 			## expect F32.to_u128_try(42.5) == Ok(42)
+			##
+			## expect F32.to_u128_try(-0.5) == Ok(0)
+			##
+			## expect F32.to_u128_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u128_try : F32 -> Try(U128, [OutOfRange])
 			to_u128_try = |num| out_of_range_try(f32_to_u128_try_unsafe(num))
@@ -19780,12 +19891,16 @@ Builtin :: [].{
 			## ```
 			to_u8_wrap : F64 -> U8
 
-			## Convert an [F64] to a [U8], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## Convert an [F64] to a [U8], returning `Err(OutOfRange)` if the integer
+			## part does not fit, or if the value is `NaN`, `inf`, or `-inf`. The
+			## fractional part is truncated toward zero before the range check, so a
+			## value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `255` succeed; other values return
+			## `Err(OutOfRange)`.
 			## ```roc
 			## expect F64.to_u8_try(42.7) == Ok(42)
+			##
+			## expect F64.to_u8_try(-0.5) == Ok(0)
 			##
 			## expect F64.to_u8_try(-1.0) == Err(OutOfRange)
 			## ```
@@ -19801,11 +19916,17 @@ Builtin :: [].{
 			to_u16_wrap : F64 -> U16
 
 			## Convert an [F64] to a [U16], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `65535` succeed; other values return
+			## `Err(OutOfRange)`.
 			## ```roc
 			## expect F64.to_u16_try(42.5) == Ok(42)
+			##
+			## expect F64.to_u16_try(-0.5) == Ok(0)
+			##
+			## expect F64.to_u16_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u16_try : F64 -> Try(U16, [OutOfRange])
 			to_u16_try = |num| out_of_range_try(f64_to_u16_try_unsafe(num))
@@ -19819,11 +19940,17 @@ Builtin :: [].{
 			to_u32_wrap : F64 -> U32
 
 			## Convert an [F64] to a [U32], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `4294967295` succeed; other values
+			## return `Err(OutOfRange)`.
 			## ```roc
 			## expect F64.to_u32_try(42.5) == Ok(42)
+			##
+			## expect F64.to_u32_try(-0.5) == Ok(0)
+			##
+			## expect F64.to_u32_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u32_try : F64 -> Try(U32, [OutOfRange])
 			to_u32_try = |num| out_of_range_try(f64_to_u32_try_unsafe(num))
@@ -19837,11 +19964,17 @@ Builtin :: [].{
 			to_u64_wrap : F64 -> U64
 
 			## Convert an [F64] to a [U64], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `18446744073709551615` succeed; other
+			## values return `Err(OutOfRange)`.
 			## ```roc
 			## expect F64.to_u64_try(42.5) == Ok(42)
+			##
+			## expect F64.to_u64_try(-0.5) == Ok(0)
+			##
+			## expect F64.to_u64_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u64_try : F64 -> Try(U64, [OutOfRange])
 			to_u64_try = |num| out_of_range_try(f64_to_u64_try_unsafe(num))
@@ -19855,11 +19988,18 @@ Builtin :: [].{
 			to_u128_wrap : F64 -> U128
 
 			## Convert an [F64] to a [U128], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to
+			## `340282366920938463463374607431768211455` succeed; other values return
+			## `Err(OutOfRange)`.
 			## ```roc
 			## expect F64.to_u128_try(42.5) == Ok(42)
+			##
+			## expect F64.to_u128_try(-0.5) == Ok(0)
+			##
+			## expect F64.to_u128_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u128_try : F64 -> Try(U128, [OutOfRange])
 			to_u128_try = |num| out_of_range_try(f64_to_u128_try_unsafe(num))
@@ -24455,7 +24595,8 @@ dict_ensure_capacity = |data, desired| {
 		data
 	} else {
 		metadata = dict_allocate_buckets_for_capacity(desired)
-		entries = List.reserve(data.entries, desired - List.len(data.entries))
+		entries_len = List.len(data.entries)
+		entries = List.reserve(data.entries, desired - entries_len)
 		buckets = dict_fill_buckets_from_entries(metadata.buckets, entries, metadata.shifts)
 		{ entries, buckets, max_entries_before_grow: metadata.max_entries_before_grow, shifts: metadata.shifts }
 	}
@@ -28026,12 +28167,6 @@ stream_from_step = |len_if_known, step!| {
 	step!,
 }
 
-range_done : () -> Iter(item)
-range_done = || iter_from_step(
-	Ok(0),
-	|| Done,
-)
-
 # The recursive worker behind `Iter.with_index`. It is a registered iterator
 # adapter (`static_dispatch_registry.zig`), so it must take the source iterator
 # first and exactly one other argument; the public `with_index` is the arity-1
@@ -28372,6 +28507,27 @@ http_header_trim_ows = |s| {
 	}
 }
 
+## Non-empty ASCII decimal digits (`1*DIGIT` per RFC 9110).
+http_header_is_digits : Str -> Bool
+http_header_is_digits = |s| {
+	len = Str.count_utf8_bytes(s)
+	if len == 0 {
+		return False
+	}
+
+	var $index = 0
+	while $index < len {
+		byte = str_get_utf8_byte_unsafe(s, $index)
+		if byte >= '0' and byte <= '9' {
+			$index = $index + 1
+		} else {
+			return False
+		}
+	}
+
+	True
+}
+
 ## A byte that ends a JSON scalar: `,`, `}`, `]`, or JSON whitespace.
 is_json_scalar_delimiter : U8 -> Bool
 is_json_scalar_delimiter = |byte|
@@ -28491,26 +28647,37 @@ list_map_extract_unsafe : List(output), U64, List(input) -> input
 list_map_write_unsafe : List(output), U64, output -> List(output)
 
 # Implemented by the compiler: the same move as list_map_extract_unsafe
-# for a list whose item type does not change. Moves the item at the index out
-# of a uniquely owned list's buffer, doing no refcount work; the slot keeps
-# stale bytes until list_move_in_unsafe refills it. No bounds checks.
+# for a list whose item type does not change. Moves the item at a caller-valid
+# index (below the length, or within spare capacity the caller allocated such
+# as `sort`'s scratch list `swap`) out of a uniquely owned list's buffer,
+# touching only that slot and doing no refcount work; the slot keeps stale
+# bytes until list_move_in_unsafe refills it. No bounds checks.
 list_move_out_unsafe : List(item), U64 -> item
 
 # Implemented by the compiler: the same operation as list_map_write_unsafe
-# for a list whose item type does not change. Stores an owned item into the
-# slot at the index, doing no refcount work. No bounds checks.
+# for a list whose item type does not change. Stores an owned item into a
+# caller-valid slot (below the length, or within spare capacity the caller
+# allocated such as `sort`'s scratch list `swap`), touching only that slot and
+# doing no refcount work. No bounds checks.
 list_move_in_unsafe : List(item), U64, item -> List(item)
 
 # Implemented by the compiler. Sets a uniquely owned, non-slice list's length to
 # one no greater than its current length, keeping its capacity and doing no
 # refcount work: the caller has already moved out or released every item past
-# the new length. No bounds checks.
+# the new length. No bounds checks. Only a `list_map_can_reuse` answer of 1
+# establishes what it needs: a 1 from `list_owned_unique` may have been proven
+# for a unique seamless slice, so the compiler never proves one for a list
+# that can reach this.
 list_set_len_unsafe : List(item), U64 -> List(item)
 
 # Implemented by the compiler. Returns 1 (otherwise 0) when the list is
 # uniquely owned, not a seamless slice, and has an allocation, so its buffer
-# may be rewritten in place. Reads the refcount without changing it; a list
-# the compiler proved unique makes it a constant 1.
+# may be rewritten in place. Reads the refcount without changing it. A list
+# the compiler proved unique makes it a constant 1, also for a unique seamless
+# slice or a list with no allocation, unless the list can reach an operation
+# that needs a whole allocation, such as `list_set_len_unsafe`. Code it selects
+# with a 1 may therefore assume only that the list is the only reference to
+# the items below its length.
 list_owned_unique : List(item) -> U64
 
 # Implemented by the compiler. Returns 1 (otherwise 0) when the list's item

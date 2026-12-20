@@ -23,6 +23,20 @@ pub const StaticDataSymbolId = lir.Program.StaticDataSymbolId;
 pub const StaticDataExport = lir.Program.StaticDataExport;
 pub const StaticDataRelocation = lir.Program.StaticDataRelocation;
 
+/// Debug-only counts of the work static data's walks do, read by the scaling
+/// tests that pin their growth.
+pub const work_counts = struct {
+    /// Frozen nodes whose identity `mergeIdenticalNodes` hashes.
+    pub var merge_node_hashes: u64 = 0;
+    /// Dependencies a static value's evaluation checks for readiness: parts
+    /// children and initializer statements.
+    pub var static_dependency_checks: u64 = 0;
+};
+
+fn countWork(counter: *u64) void {
+    if (builtin.mode == .debug) counter.* += 1;
+}
+
 /// Deterministic cross-object symbol for an atomic generated RC helper.
 pub fn atomicRcHelperSymbolName(allocator: Allocator, layouts: *const layout.Store, helper: layout.RcHelperKey) Allocator.Error![]u8 {
     return try layout.rc_helper.symbolName(allocator, layouts, helper, .atomic);
@@ -580,24 +594,27 @@ const StaticInitializerMachine = struct {
     /// reads, and theirs, from an explicit stack.
     fn evaluateStatic(self: *StaticInitializerMachine, root: lir.LIR.StaticDataId) MaterializationError!*SymbolicValue {
         if (try self.readyStatic(root)) |value| return value;
-        var pending: std.ArrayList(lir.LIR.StaticDataId) = .empty;
+        var pending: std.ArrayList(PendingStatic) = .empty;
         defer pending.deinit(self.allocator());
-        errdefer for (pending.items) |id| {
-            self.static_active[@backingInt(id)] = false;
+        errdefer for (pending.items) |frame| {
+            self.static_active[@backingInt(frame.id)] = false;
         };
         self.static_active[@backingInt(root)] = true;
-        try pending.append(self.allocator(), root);
+        try pending.append(self.allocator(), .{ .id = root });
         while (pending.items.len != 0) {
-            const id = pending.items[pending.items.len - 1];
+            const frame = &pending.items[pending.items.len - 1];
+            const id = frame.id;
             const raw = @backingInt(id);
             const definition = self.lowered.lir_result.static_data_values.items[raw];
             if (definition.parts) |parts| {
-                const dependency = for (parts.children) |child| {
+                const dependency = while (frame.ready_children < parts.children.len) : (frame.ready_children += 1) {
+                    countWork(&work_counts.static_dependency_checks);
+                    const child = parts.children[frame.ready_children];
                     if (try self.readyStatic(child) == null) break child;
                 } else null;
                 if (dependency) |child| {
                     self.static_active[@backingInt(child)] = true;
-                    try pending.append(self.allocator(), child);
+                    try pending.append(self.allocator(), .{ .id = child });
                     continue;
                 }
                 const values = try self.allocator().alloc(*SymbolicValue, parts.children.len);
@@ -626,10 +643,10 @@ const StaticInitializerMachine = struct {
             }
             const initializer = definition.initializer.get() orelse
                 staticDataInvariant("static value has neither frozen data nor an initializer");
-            if (try self.unevaluatedStaticRead(initializer)) |dependency| {
+            if (try self.unevaluatedStaticRead(initializer, &frame.next_stmt)) |dependency| {
                 if (self.static_active[@backingInt(dependency)]) staticDataInvariant("static initializer data dependency graph contained a cycle");
                 self.static_active[@backingInt(dependency)] = true;
-                try pending.append(self.allocator(), dependency);
+                try pending.append(self.allocator(), .{ .id = dependency });
                 continue;
             }
             self.static_roots[raw] = try self.evaluateProc(initializer);
@@ -668,11 +685,31 @@ const StaticInitializerMachine = struct {
         return null;
     }
 
-    /// The first static value an initializer reads whose own initializer has
-    /// not run yet.
-    fn unevaluatedStaticRead(self: *StaticInitializerMachine, proc_id: lir.LIR.LirProcSpecId) MaterializationError!?lir.LIR.StaticDataId {
-        var current = self.store().getProcSpecImmediate(proc_id).body.get() orelse staticDataInvariant("static initializer procedure had no body");
+    /// A static value whose evaluation is waiting on the values it reads.
+    /// Values once ready stay ready, so each frame records how far its
+    /// readiness checks got and the next check resumes there.
+    const PendingStatic = struct {
+        id: lir.LIR.StaticDataId,
+        /// How many leading parts children are ready.
+        ready_children: usize = 0,
+        /// The initializer statement the next check starts at; none for the
+        /// start of its body.
+        next_stmt: ?lir.LIR.CFStmtId = null,
+    };
+
+    /// The first static value an initializer reads, from `next_stmt` on,
+    /// whose own initializer has not run yet. Leaves `next_stmt` at the
+    /// statement that reads it.
+    fn unevaluatedStaticRead(
+        self: *StaticInitializerMachine,
+        proc_id: lir.LIR.LirProcSpecId,
+        next_stmt: *?lir.LIR.CFStmtId,
+    ) MaterializationError!?lir.LIR.StaticDataId {
+        var current = next_stmt.* orelse
+            self.store().getProcSpecImmediate(proc_id).body.get() orelse staticDataInvariant("static initializer procedure had no body");
+        defer next_stmt.* = current;
         while (true) {
+            countWork(&work_counts.static_dependency_checks);
             current = switch (self.store().getCFStmt(current)) {
                 .assign_literal => |assign| blk: {
                     switch (assign.value) {
@@ -1227,33 +1264,31 @@ const StaticInitializerMachine = struct {
                     .list => |elem| elem,
                     .pending, .layout_only, .zst, .scalar, .str, .box, .tuple, .record, .tag_union, .named, .fn_value, .erased_fn, .boxy_fn => staticDataInvariant("stored list had a non-list const plan"),
                 };
-                const value = switch (list.items) {
-                    .empty => try self.storedListValue(request.layout_idx, 0, list.capacity, null),
-                    .nodes => |items| nodes: {
-                        const descriptor = try self.storedListValue(request.layout_idx, items.len, list.capacity, null);
-                        const abi = self.layouts().builtinListAbi(request.layout_idx);
-                        if (items.len == 0 or abi.elem_size == 0) break :nodes descriptor;
-                        const elem_layout = abi.elem_layout_idx orelse staticDataInvariant("non-ZST stored list had no element layout");
-                        const allocation = try self.addAllocation(
-                            elem_layout,
-                            @as(usize, abi.elem_size) * items.len,
-                            abi.elem_alignment,
-                            abi.contains_refcounted,
-                            if (abi.contains_refcounted) items.len else null,
-                        );
-                        try descriptor.relocations.append(a, .{ .offset = 0, .target = .{ .allocation = allocation.id } });
-                        try pending.ensureUnusedCapacity(a, items.len);
-                        var index = items.len;
-                        while (index > 0) {
-                            index -= 1;
-                            pending.appendAssumeCapacity(.{
-                                .dest = allocation.payload,
-                                .offset = @intCast(index * abi.elem_size),
-                                .request = .{ .node = items[index], .plan = elem_plan, .layout_idx = elem_layout },
-                            });
-                        }
-                        break :nodes descriptor;
-                    },
+                const value = value: {
+                    const items = list.items;
+                    const descriptor = try self.storedListValue(request.layout_idx, items.len, list.capacity, null);
+                    const abi = self.layouts().builtinListAbi(request.layout_idx);
+                    if (items.len == 0 or abi.elem_size == 0) break :value descriptor;
+                    const elem_layout = abi.elem_layout_idx orelse staticDataInvariant("non-ZST stored list had no element layout");
+                    const allocation = try self.addAllocation(
+                        elem_layout,
+                        @as(usize, abi.elem_size) * items.len,
+                        abi.elem_alignment,
+                        abi.contains_refcounted,
+                        if (abi.contains_refcounted) items.len else null,
+                    );
+                    try descriptor.relocations.append(a, .{ .offset = 0, .target = .{ .allocation = allocation.id } });
+                    try pending.ensureUnusedCapacity(a, items.len);
+                    var index = items.len;
+                    while (index > 0) {
+                        index -= 1;
+                        pending.appendAssumeCapacity(.{
+                            .dest = allocation.payload,
+                            .offset = @intCast(index * abi.elem_size),
+                            .request = .{ .node = items[index], .plan = elem_plan, .layout_idx = elem_layout },
+                        });
+                    }
+                    break :value descriptor;
                 };
                 try self.copyInto(write.dest, write.offset, try self.rememberStored(key, value), size);
             },
@@ -2468,51 +2503,21 @@ fn deinitRelocationSlice(allocator: Allocator, relocations: []const StaticDataRe
 /// `exports` and returns the compacted image; on failure the image is freed.
 pub fn mergeIdenticalNodes(allocator: Allocator, exports: []StaticDataExport) Allocator.Error![]StaticDataExport {
     errdefer deinitStaticData(allocator, exports);
-    const canonical = try allocator.alloc(u32, exports.len);
-    defer allocator.free(canonical);
-    for (canonical, 0..) |*kept, index| kept.* = @intCast(index);
-    const hashes = try allocator.alloc(u64, exports.len);
-    defer allocator.free(hashes);
-    // Each pass compares a node only with the earlier kept nodes that share
-    // its hash, so a pass costs time proportional to the image rather than
-    // to the square of its node count.
-    var buckets: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty;
-    defer {
-        var values = buckets.valueIterator();
-        while (values.next()) |bucket| bucket.deinit(allocator);
-        buckets.deinit(allocator);
-    }
+    var merge = try NodeMerge.init(allocator, exports);
+    defer merge.deinit();
+    try merge.run();
+    const canonical = merge.canonical;
 
-    var merged_any = true;
-    while (merged_any) {
-        merged_any = false;
-        for (exports, hashes) |item, *hash| hash.* = nodeContentHash(item);
-        var values = buckets.valueIterator();
-        while (values.next()) |bucket| bucket.clearRetainingCapacity();
-        for (exports, 0..) |item, index| {
-            if (canonical[index] != index or !isMergeableNode(item)) continue;
-            const bucket = try buckets.getOrPut(allocator, hashes[index]);
-            if (!bucket.found_existing) bucket.value_ptr.* = .empty;
-            const merged_into = for (bucket.value_ptr.items) |candidate| {
-                if (nodesIdentical(item, exports[candidate], canonical)) break candidate;
-            } else null;
-            if (merged_into) |candidate| {
-                canonical[index] = candidate;
-                merged_any = true;
-            } else try bucket.value_ptr.append(allocator, @intCast(index));
-        }
-        if (!merged_any) break;
-        for (exports) |*item| for (@constCast(item.relocations)) |*relocation| {
-            if (relocation.target != .data_symbol) continue;
-            const target = @backingInt(relocation.target.data_symbol);
-            const kept = resolveCanonical(canonical, target);
-            if (kept == target) continue;
-            relocation.target.data_symbol = @fromBackingInt(@intCast(kept));
-            if (relocation.owns_target_symbol_name) allocator.free(relocation.target_symbol_name);
-            relocation.target_symbol_name = exports[kept].symbol_name;
-            relocation.owns_target_symbol_name = false;
-        };
-    }
+    for (exports) |*item| for (@constCast(item.relocations)) |*relocation| {
+        if (relocation.target != .data_symbol) continue;
+        const target = @backingInt(relocation.target.data_symbol);
+        const kept = findKept(canonical, target);
+        if (kept == target) continue;
+        relocation.target.data_symbol = @fromBackingInt(@intCast(kept));
+        if (relocation.owns_target_symbol_name) allocator.free(relocation.target_symbol_name);
+        relocation.target_symbol_name = exports[kept].symbol_name;
+        relocation.owns_target_symbol_name = false;
+    };
 
     const dense = try allocator.alloc(u32, exports.len);
     defer allocator.free(dense);
@@ -2533,7 +2538,7 @@ pub fn mergeIdenticalNodes(allocator: Allocator, exports: []StaticDataExport) Al
         }
         for (@constCast(item.relocations)) |*relocation| {
             if (relocation.target != .data_symbol) continue;
-            relocation.target.data_symbol = @fromBackingInt(@intCast(dense[resolveCanonical(canonical, @backingInt(relocation.target.data_symbol))]));
+            relocation.target.data_symbol = @fromBackingInt(@intCast(dense[@backingInt(relocation.target.data_symbol)]));
         }
         result[written] = item;
         written += 1;
@@ -2542,22 +2547,183 @@ pub fn mergeIdenticalNodes(allocator: Allocator, exports: []StaticDataExport) Al
     return result;
 }
 
+/// The state of `mergeIdenticalNodes`. Every kept mergeable node is listed
+/// in the bucket of its current hash, and no two listed nodes are identical.
+/// A merge can make only the parents of the dropped node identical to
+/// something new, so only they are hashed and compared again: each node's
+/// bytes are hashed once, and each merge costs time in proportion to the
+/// parents it touches rather than to the whole image.
+const NodeMerge = struct {
+    const no_edge = std.math.maxInt(u32);
+
+    allocator: Allocator,
+    exports: []const StaticDataExport,
+    /// The node each node merged into, itself while it is kept. The kept
+    /// node of a group of identical nodes is the first of them.
+    canonical: []u32,
+    /// Each mergeable node's hash over the parts of it no merge changes.
+    content_hashes: []u64,
+    /// Each kept mergeable node's hash with its relocation targets resolved
+    /// to the nodes they are kept as: the key it is listed under.
+    hashes: []u64,
+    /// The mergeable nodes naming each node, as linked lists of edges, so a
+    /// dropped node's parents join its kept node's in constant time.
+    first_edge: []u32,
+    last_edge: []u32,
+    edge_parent: std.ArrayList(u32) = .empty,
+    edge_next: std.ArrayList(u32) = .empty,
+    /// A bucket also holds nodes that merged or were hashed again since they
+    /// were listed; `isListed` skips them.
+    buckets: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty,
+    /// Kept nodes whose relocation targets merged, to hash and compare again.
+    dirty: std.ArrayList(u32) = .empty,
+    is_dirty: []bool,
+
+    fn init(allocator: Allocator, exports: []const StaticDataExport) Allocator.Error!NodeMerge {
+        const count = exports.len;
+        var self: NodeMerge = .{
+            .allocator = allocator,
+            .exports = exports,
+            .canonical = try allocator.alloc(u32, count),
+            .content_hashes = &.{},
+            .hashes = &.{},
+            .first_edge = &.{},
+            .last_edge = &.{},
+            .is_dirty = &.{},
+        };
+        errdefer self.deinit();
+        self.content_hashes = try allocator.alloc(u64, count);
+        self.hashes = try allocator.alloc(u64, count);
+        self.first_edge = try allocator.alloc(u32, count);
+        self.last_edge = try allocator.alloc(u32, count);
+        self.is_dirty = try allocator.alloc(bool, count);
+        for (self.canonical, 0..) |*kept, index| kept.* = @intCast(index);
+        @memset(self.first_edge, no_edge);
+        @memset(self.last_edge, no_edge);
+        @memset(self.is_dirty, false);
+        for (exports, 0..) |item, parent| {
+            if (!isMergeableNode(item)) continue;
+            for (item.relocations) |relocation| {
+                if (relocation.target != .data_symbol) continue;
+                const target = @backingInt(relocation.target.data_symbol);
+                const edge: u32 = @intCast(self.edge_parent.items.len);
+                try self.edge_parent.append(allocator, @intCast(parent));
+                try self.edge_next.append(allocator, no_edge);
+                if (self.last_edge[target] == no_edge) self.first_edge[target] = edge else self.edge_next.items[self.last_edge[target]] = edge;
+                self.last_edge[target] = edge;
+            }
+        }
+        return self;
+    }
+
+    fn deinit(self: *NodeMerge) void {
+        const allocator = self.allocator;
+        allocator.free(self.canonical);
+        allocator.free(self.content_hashes);
+        allocator.free(self.hashes);
+        allocator.free(self.first_edge);
+        allocator.free(self.last_edge);
+        allocator.free(self.is_dirty);
+        self.edge_parent.deinit(allocator);
+        self.edge_next.deinit(allocator);
+        var values = self.buckets.valueIterator();
+        while (values.next()) |bucket| bucket.deinit(allocator);
+        self.buckets.deinit(allocator);
+        self.dirty.deinit(allocator);
+    }
+
+    fn run(self: *NodeMerge) Allocator.Error!void {
+        for (self.exports, 0..) |item, index| {
+            if (!isMergeableNode(item)) continue;
+            self.content_hashes[index] = nodeContentHash(item);
+            self.hashes[index] = self.resolvedHash(@intCast(index));
+            try self.place(@intCast(index), false);
+        }
+        while (self.dirty.pop()) |index| {
+            self.is_dirty[index] = false;
+            if (self.canonical[index] != index) continue;
+            const hash = self.resolvedHash(index);
+            const listed = hash == self.hashes[index];
+            self.hashes[index] = hash;
+            try self.place(index, listed);
+        }
+    }
+
+    fn resolvedHash(self: *NodeMerge, index: u32) u64 {
+        countWork(&work_counts.merge_node_hashes);
+        var hasher = std.hash.Wyhash.init(self.content_hashes[index]);
+        for (self.exports[index].relocations) |relocation| {
+            if (relocation.target != .data_symbol) continue;
+            const kept = findKept(self.canonical, @backingInt(relocation.target.data_symbol));
+            hasher.update(std.mem.asBytes(&kept));
+        }
+        return hasher.final();
+    }
+
+    fn isListed(self: *const NodeMerge, index: u32, hash: u64) bool {
+        return self.canonical[index] == index and self.hashes[index] == hash;
+    }
+
+    /// Merge `index` with a listed node identical to it, or else list it,
+    /// unless `listed` says it already is.
+    fn place(self: *NodeMerge, index: u32, listed: bool) Allocator.Error!void {
+        const hash = self.hashes[index];
+        const bucket = try self.buckets.getOrPut(self.allocator, hash);
+        if (!bucket.found_existing) bucket.value_ptr.* = .empty;
+        for (bucket.value_ptr.items) |candidate| {
+            if (candidate == index or !self.isListed(candidate, hash)) continue;
+            if (!nodesIdentical(self.exports[index], self.exports[candidate], self.canonical)) continue;
+            if (candidate < index) {
+                try self.mergeInto(index, candidate);
+                return;
+            }
+            try self.mergeInto(candidate, index);
+            break;
+        }
+        if (!listed) try self.buckets.getPtr(hash).?.append(self.allocator, index);
+    }
+
+    fn mergeInto(self: *NodeMerge, dropped: u32, kept: u32) Allocator.Error!void {
+        self.canonical[dropped] = kept;
+        var edge = self.first_edge[dropped];
+        while (edge != no_edge) : (edge = self.edge_next.items[edge]) {
+            const parent = self.edge_parent.items[edge];
+            if (self.is_dirty[parent] or self.canonical[parent] != parent) continue;
+            self.is_dirty[parent] = true;
+            try self.dirty.append(self.allocator, parent);
+        }
+        if (self.first_edge[dropped] == no_edge) return;
+        if (self.last_edge[kept] == no_edge) self.first_edge[kept] = self.first_edge[dropped] else self.edge_next.items[self.last_edge[kept]] = self.first_edge[dropped];
+        self.last_edge[kept] = self.last_edge[dropped];
+        self.first_edge[dropped] = no_edge;
+        self.last_edge[dropped] = no_edge;
+    }
+};
+
 /// Whether a symbol is a node the merge may drop: not a root, whose slot
 /// addresses it, and not host-visible, whose name is part of the ABI.
 fn isMergeableNode(item: StaticDataExport) bool {
     return item.value_id == null and !item.is_exported;
 }
 
-fn resolveCanonical(canonical: []const u32, index: u32) u32 {
+/// The node `index` is kept as, shortening the path there for later lookups.
+fn findKept(canonical: []u32, index: u32) u32 {
+    var kept = index;
+    while (canonical[kept] != kept) kept = canonical[kept];
     var current = index;
-    while (canonical[current] != current) current = canonical[current];
-    return current;
+    while (canonical[current] != kept) {
+        const next = canonical[current];
+        canonical[current] = kept;
+        current = next;
+    }
+    return kept;
 }
 
-/// A hash of what `nodesIdentical` compares, relocation targets included as
-/// the symbols they name; a merge pass recomputes it after relocations are
-/// redirected to the nodes they resolve to.
+/// A hash of what `nodesIdentical` compares that no merge changes: every
+/// relocation target but the nodes it names, which `NodeMerge` hashes on top
+/// as the nodes they are kept as.
 fn nodeContentHash(item: StaticDataExport) u64 {
+    countWork(&work_counts.merge_node_hashes);
     var hasher = std.hash.Wyhash.init(0);
     hasher.update(item.bytes);
     hasher.update(std.mem.asBytes(&item.alignment));
@@ -2567,16 +2733,13 @@ fn nodeContentHash(item: StaticDataExport) u64 {
         hasher.update(std.mem.asBytes(&relocation.addend));
         switch (relocation.target) {
             .named => hasher.update(relocation.target_symbol_name),
-            .data_symbol => |symbol| {
-                const index: u32 = @backingInt(symbol);
-                hasher.update(std.mem.asBytes(&index));
-            },
+            .data_symbol => hasher.update(&.{0}),
         }
     }
     return hasher.final();
 }
 
-fn nodesIdentical(a: StaticDataExport, b: StaticDataExport, canonical: []const u32) bool {
+fn nodesIdentical(a: StaticDataExport, b: StaticDataExport, canonical: []u32) bool {
     if (a.alignment != b.alignment or a.symbol_offset != b.symbol_offset or a.is_global != b.is_global) return false;
     if (!std.mem.eql(u8, a.bytes, b.bytes)) return false;
     if (a.relocations.len != b.relocations.len) return false;
@@ -2587,7 +2750,7 @@ fn nodesIdentical(a: StaticDataExport, b: StaticDataExport, canonical: []const u
         if (std.meta.activeTag(x.target) != std.meta.activeTag(y.target)) return false;
         switch (x.target) {
             .named => if (!std.mem.eql(u8, x.target_symbol_name, y.target_symbol_name)) return false,
-            .data_symbol => |symbol| if (resolveCanonical(canonical, @backingInt(symbol)) != resolveCanonical(canonical, @backingInt(y.target.data_symbol))) return false,
+            .data_symbol => |symbol| if (findKept(canonical, @backingInt(symbol)) != findKept(canonical, @backingInt(y.target.data_symbol))) return false,
         }
     }
     return true;
@@ -2682,6 +2845,157 @@ test "merging a large image keeps distinct nodes and folds every copy into its f
     for (merged[0].relocations, 0..) |relocation, index| {
         try std.testing.expectEqual(@as(u32, @intCast(1 + index)), @backingInt(relocation.target.data_symbol));
     }
+}
+
+/// Whether three counts measured at sizes growing by the same factor twice
+/// grow no faster than the size: the second increase is at most the factor
+/// times the first, plus the count at the smallest size for fixed costs.
+fn expectGrowsLinearly(name: []const u8, sizes: [3]usize, counts: [3]u64) error{TestUnexpectedResult}!void {
+    const first_increase = counts[1] -| counts[0];
+    const second_increase = counts[2] -| counts[1];
+    const factor = (sizes[2] - sizes[1]) / (sizes[1] - sizes[0]);
+    if (second_increase > factor * first_increase + counts[0]) {
+        std.debug.print("{s} at sizes {any}: {any}\n", .{ name, sizes, counts });
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn emptyLoweredProgramForTest(width: @import("base").target.TargetUsize) Allocator.Error!lir.CheckedPipeline.LoweredProgram {
+    return .{
+        .lir_result = try lir.Program.Result.init(std.testing.allocator, width),
+        .main_proc = null,
+        .target_usize = width,
+        .runtime_value_schemas = lir.CheckedPipeline.RuntimeValueSchemaStore.init(std.testing.allocator),
+    };
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13531
+test "evaluating a list of unevaluated parts checks each part a constant number of times" {
+    if (builtin.mode != .debug) return;
+    const allocator = std.testing.allocator;
+    const lengths = [_]usize{ 16, 32, 64 };
+    var checks: [lengths.len]u64 = undefined;
+    for (lengths, &checks) |length, *count| {
+        var lowered = try emptyLoweredProgramForTest(.u64);
+        defer lowered.deinit();
+        const program = &lowered.lir_result;
+        const list_layout = try program.layouts.insertList(.opaque_ptr);
+        var words: [64]lir.LIR.StaticDataId = undefined;
+        for (words[0..length], 0..) |*word, i| word.* = try addCompletedValueForTest(program, .opaque_ptr, .{ .word = i }, &.{});
+        const list = try addCompletedValueForTest(program, list_layout, .{ .list = length }, words[0..length]);
+
+        var machine = try StaticInitializerMachine.init(allocator, &lowered, .{}, .u64);
+        defer machine.deinit();
+        const before = work_counts.static_dependency_checks;
+        _ = try machine.evaluateStatic(list);
+        count.* = work_counts.static_dependency_checks - before;
+        for (words[0..length]) |word| try std.testing.expect(machine.static_roots[@backingInt(word)] != null);
+    }
+    try expectGrowsLinearly("static dependency checks of list parts", lengths, checks);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13531
+test "evaluating an initializer that reads unevaluated values walks each statement a constant number of times" {
+    if (builtin.mode != .debug) return;
+    const allocator = std.testing.allocator;
+    const reads = [_]usize{ 16, 32, 64 };
+    var checks: [reads.len]u64 = undefined;
+    for (reads, &checks) |read_count, *count| {
+        var lowered = try emptyLoweredProgramForTest(.u64);
+        defer lowered.deinit();
+        const program = &lowered.lir_result;
+
+        // The initializer reads `read_count` word values in turn, each one
+        // evaluated only when the initializer first needs it, and returns
+        // the last.
+        var words: [64]lir.LIR.StaticDataId = undefined;
+        var locals: [64]lir.LIR.LocalId = undefined;
+        for (0..read_count) |i| {
+            words[i] = try addCompletedValueForTest(program, .opaque_ptr, .{ .word = i }, &.{});
+            locals[i] = try program.store.addLocal(.{ .layout_idx = .opaque_ptr });
+        }
+        var body = try program.store.addCFStmt(.{ .ret = .{ .value = locals[read_count - 1] } }, .test_fixture);
+        var i = read_count;
+        while (i > 0) {
+            i -= 1;
+            body = try program.store.addCFStmt(.{ .assign_literal = .{
+                .target = locals[i],
+                .value = .{ .static_data = .{ .id = words[i] } },
+                .next = body,
+            } }, .test_fixture);
+        }
+        const initializer = try program.store.addProcSpec(.{
+            .identity = lir.LIR.ProcIdentity.forTest(0),
+            .name = program.store.freshSyntheticSymbol(),
+            .args = .empty(),
+            .frame_locals = try program.store.addLocalSpan(locals[0..read_count]),
+            .join_points = .empty(),
+            .body = .some(body),
+            .ret_layout = .opaque_ptr,
+            .abi = .roc,
+            .is_static_initializer = true,
+        }, .none);
+        const root: lir.LIR.StaticDataId = @fromBackingInt(@intCast(program.static_data_values.items.len));
+        try program.static_data_values.append(allocator, .{
+            .initializer = .some(initializer),
+            .layout_idx = .opaque_ptr,
+        });
+
+        var machine = try StaticInitializerMachine.init(allocator, &lowered, .{}, .u64);
+        defer machine.deinit();
+        const before = work_counts.static_dependency_checks;
+        _ = try machine.evaluateStatic(root);
+        count.* = work_counts.static_dependency_checks - before;
+        for (words[0..read_count]) |word| try std.testing.expect(machine.static_roots[@backingInt(word)] != null);
+    }
+    try expectGrowsLinearly("static dependency checks of initializer statements", reads, checks);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13531
+test "merging two identical chains hashes each node a constant number of times" {
+    if (builtin.mode != .debug) return;
+    const allocator = std.testing.allocator;
+    const depths = [_]usize{ 16, 32, 64 };
+    var hashes: [depths.len]u64 = undefined;
+    for (depths, &hashes) |depth, *count| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const nodes_per_chain = depth + 2;
+        const nodes = try arena.allocator().alloc(StaticDataExport, 2 * nodes_per_chain);
+        // Each chain is a root naming its top node, which names the next one
+        // down, ending in a leaf; the two chains are copies of each other.
+        for (0..2) |chain| {
+            const first = chain * nodes_per_chain;
+            for (0..nodes_per_chain) |position| {
+                const index = first + position;
+                const is_leaf = position == nodes_per_chain - 1;
+                const relocations: []const StaticDataRelocation = if (is_leaf) &.{} else blk: {
+                    const relocation = try arena.allocator().alloc(StaticDataRelocation, 1);
+                    relocation[0] = .{ .offset = 0, .target_symbol_name = "next", .target = .{ .data_symbol = @fromBackingInt(@intCast(index + 1)) } };
+                    break :blk relocation;
+                };
+                nodes[index] = .{
+                    .symbol_name = try std.fmt.allocPrint(arena.allocator(), "chain_{d}_{d}", .{ chain, position }),
+                    .bytes = if (is_leaf) "leaf" else &.{ 0, 0, 0, 0, 0, 0, 0, 0 },
+                    .alignment = 8,
+                    .is_exported = false,
+                    .relocations = relocations,
+                };
+            }
+            nodes[first].value_id = @fromBackingInt(@intCast(chain));
+        }
+        const owned = try cloneStaticData(allocator, nodes);
+        const before = work_counts.merge_node_hashes;
+        const merged = try mergeIdenticalNodes(allocator, owned);
+        defer deinitStaticData(allocator, merged);
+        count.* = work_counts.merge_node_hashes - before;
+
+        // The two roots stay, and both name the first chain's top node.
+        try std.testing.expectEqual(nodes_per_chain + 1, merged.len);
+        try std.testing.expectEqual(@as(u32, 1), @backingInt(merged[0].relocations[0].target.data_symbol));
+        try std.testing.expectEqual(@as(u32, 1), @backingInt(merged[nodes_per_chain].relocations[0].target.data_symbol));
+    }
+    try expectGrowsLinearly("merge node hashes", depths, hashes);
 }
 
 const StaticDataBuilder = struct {

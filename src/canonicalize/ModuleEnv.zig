@@ -791,8 +791,17 @@ pub const GeneratedCodecCall = extern struct {
     /// The value shape this call handles (`Var`), absent when the method has
     /// no shape-specific call contract.
     subject_var: collections.OptionalU32,
+    /// Explicit dict key route (`DictKeyRoute`) for dict-subject calls, `.none` otherwise.
+    dict_key_route: u32 = 0,
 
     pub const SafeList = collections.SafeList(@This());
+
+    pub const DictKeyRoute = enum(u32) {
+        none = 0,
+        scalar_key = 1,
+        unit_tag_key = 2,
+        codec_with_key_start = 3,
+    };
 };
 
 /// A type a generated codec derivation's snapshot copied because it contains a

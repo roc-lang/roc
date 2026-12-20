@@ -351,6 +351,11 @@ const llvm_externs = if (llvm_available) struct {
 
 /// Embedded builtin bitcode. Stubbed out when LLVM is unavailable.
 const llvm_embedded = if (llvm_available) @import("llvm_embedded") else struct {
+    pub const has_32bit: bool = true;
+    pub const has_64bit: bool = true;
+    pub const has_x86: bool = true;
+    pub const has_aarch64: bool = true;
+    pub const has_wasm: bool = true;
     pub const builtins_bc: []const u8 = "";
     pub const builtins32_bc: []const u8 = "";
     pub const builtins64_bc: []const u8 = "";
@@ -370,6 +375,9 @@ const llvm_embedded = if (llvm_available) @import("llvm_embedded") else struct {
     pub const utf8_aarch64_neon_bc: []const u8 = "";
     pub const utf8_dfa32_bc: []const u8 = "";
     pub const utf8_wasm_simd128_bc: []const u8 = "";
+};
+
+const llvm_private_runtimes = if (llvm_available) @import("llvm_private_runtimes") else struct {
     pub const PrivateRuntime = struct { target: target.RocTarget, bitcode: []const u8 };
     pub const private_runtimes = [_]PrivateRuntime{};
 };
@@ -394,18 +402,19 @@ fn selectBuiltinBitcode(ptr_width: u16, app_decls: *const std.StringHashMap(void
         if (ptr_width != 32 or !host_call_extern) {
             base.invariant("LLVM builtins invariant violated: stack-checked builtins requested for {d}-bit {s} output", .{ ptr_width, if (host_call_extern) "symbol-ABI" else "RocOps-ABI" });
         }
+        if (comptime !llvm_embedded.has_32bit) unreachable; // host-only build rejects non-host targets before LLVM codegen
         return if (use_core) llvm_embedded.builtins32_core_extern_stack_checked_bc else llvm_embedded.builtins32_extern_stack_checked_bc;
     }
     if (host_call_extern) {
         return switch (ptr_width) {
-            32 => if (use_core) llvm_embedded.builtins32_core_extern_bc else llvm_embedded.builtins32_extern_bc,
-            64 => if (use_core) llvm_embedded.builtins64_core_extern_bc else llvm_embedded.builtins64_extern_bc,
+            32 => if (comptime llvm_embedded.has_32bit) (if (use_core) llvm_embedded.builtins32_core_extern_bc else llvm_embedded.builtins32_extern_bc) else unreachable, // host-only build rejects non-host targets before LLVM codegen
+            64 => if (comptime llvm_embedded.has_64bit) (if (use_core) llvm_embedded.builtins64_core_extern_bc else llvm_embedded.builtins64_extern_bc) else unreachable, // host-only build rejects non-host targets before LLVM codegen
             else => "",
         };
     }
     return switch (ptr_width) {
-        32 => if (use_core) llvm_embedded.builtins32_core_bc else llvm_embedded.builtins32_bc,
-        64 => if (use_core) llvm_embedded.builtins64_core_bc else llvm_embedded.builtins64_bc,
+        32 => if (comptime llvm_embedded.has_32bit) (if (use_core) llvm_embedded.builtins32_core_bc else llvm_embedded.builtins32_bc) else unreachable, // host-only build rejects non-host targets before LLVM codegen
+        64 => if (comptime llvm_embedded.has_64bit) (if (use_core) llvm_embedded.builtins64_core_bc else llvm_embedded.builtins64_bc) else unreachable, // host-only build rejects non-host targets before LLVM codegen
         else => "",
     };
 }
@@ -415,11 +424,11 @@ fn selectBuiltinBitcode(ptr_width: u16, app_decls: *const std.StringHashMap(void
 /// 32-bit target has SHA-256 instructions Roc uses.
 fn selectSha256RoundsBitcode(ptr_width: u16, rounds: builtins.sha256.Rounds) ?[]const u8 {
     return switch (ptr_width) {
-        64 => switch (rounds) {
+        64 => if (comptime llvm_embedded.has_64bit) switch (rounds) {
             .portable => llvm_embedded.sha256_portable_bc,
-            .x86_sha => llvm_embedded.sha256_x86_sha_bc,
-            .aarch64_sha2 => llvm_embedded.sha256_aarch64_sha2_bc,
-        },
+            .x86_sha => if (comptime llvm_embedded.has_x86) llvm_embedded.sha256_x86_sha_bc else unreachable, // host-only build rejects non-host targets before LLVM codegen
+            .aarch64_sha2 => if (comptime llvm_embedded.has_aarch64) llvm_embedded.sha256_aarch64_sha2_bc else unreachable, // host-only build rejects non-host targets before LLVM codegen
+        } else unreachable, // host-only build rejects non-host targets before LLVM codegen
         else => null,
     };
 }
@@ -428,17 +437,17 @@ fn selectSha256RoundsBitcode(ptr_width: u16, rounds: builtins.sha256.Rounds) ?[]
 /// at `ptr_width`.
 fn selectUtf8KernelBitcode(ptr_width: u16, kernel: builtins.utf8.Kernel) ?[]const u8 {
     return switch (ptr_width) {
-        64 => switch (kernel) {
+        64 => if (comptime llvm_embedded.has_64bit) switch (kernel) {
             .dfa => llvm_embedded.utf8_dfa_bc,
-            .x86_ssse3 => llvm_embedded.utf8_x86_ssse3_bc,
-            .aarch64_neon => llvm_embedded.utf8_aarch64_neon_bc,
+            .x86_ssse3 => if (comptime llvm_embedded.has_x86) llvm_embedded.utf8_x86_ssse3_bc else unreachable, // host-only build rejects non-host targets before LLVM codegen
+            .aarch64_neon => if (comptime llvm_embedded.has_aarch64) llvm_embedded.utf8_aarch64_neon_bc else unreachable, // host-only build rejects non-host targets before LLVM codegen
             .wasm_simd128 => unreachable, // no 64-bit target has the wasm instruction set
-        },
-        32 => switch (kernel) {
+        } else unreachable, // host-only build rejects non-host targets before LLVM codegen
+        32 => if (comptime llvm_embedded.has_32bit) switch (kernel) {
             .dfa => llvm_embedded.utf8_dfa32_bc,
-            .wasm_simd128 => llvm_embedded.utf8_wasm_simd128_bc,
+            .wasm_simd128 => if (comptime llvm_embedded.has_wasm) llvm_embedded.utf8_wasm_simd128_bc else unreachable, // host-only build rejects non-host targets before LLVM codegen
             .x86_ssse3, .aarch64_neon => unreachable, // no 32-bit target has these instruction sets
-        },
+        } else unreachable, // host-only build rejects non-host targets before LLVM codegen
         else => null,
     };
 }
@@ -539,10 +548,10 @@ pub fn writeStaticArchive(
 
 /// The embedded private runtime bitcode `runtime_target` names.
 fn privateRuntimeBitcode(runtime_target: target.RocTarget) []const u8 {
-    for (llvm_embedded.private_runtimes) |runtime| {
+    for (llvm_private_runtimes.private_runtimes) |runtime| {
         if (runtime.target == runtime_target) return runtime.bitcode;
     }
-    unreachable; // build.zig embeds a runtime for every target llvmPrivateRuntimeTarget names
+    unreachable; // build.zig embeds a runtime for every target available in this build that llvmPrivateRuntimeTarget names
 }
 
 fn isPrivateRuntimeRoutine(name: []const u8) bool {
