@@ -259,6 +259,11 @@ pub const Report = struct {
     /// The 1-based position in `file` the report is about, for a report that
     /// shows the source there itself instead of through a source region.
     file_position: ?FilePosition = null,
+    /// Whether the report says that a top-level `expect` performs effects.
+    /// Set where the report is created. `roc repl` holds each input in an
+    /// `expect` and runs the input in an `expect!` instead when this is all
+    /// that checking found wrong with it.
+    expect_performs_effects: bool = false,
     allocator: Allocator,
 
     pub const FilePosition = struct { line: u32, column: u32 };
