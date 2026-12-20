@@ -8,11 +8,11 @@ const Allocator = std.mem.Allocator;
 
 /// Maximum number of bytes a materialized `Num.Numeral` digit list can carry.
 /// The checked IR stores these list lengths in `u16` fields.
-pub const max_numeral_digit_bytes: usize = std.math.maxInt(u16);
+pub const max_numeral_digit_bytes: usize = 1786;
 
 /// Any nonzero base-10 digit sequence longer than this cannot fit in
 /// `max_numeral_digit_bytes` base-256 bytes.
-const max_decimal_digits_for_numeral_bytes: u64 = 157_825;
+const max_decimal_digits_for_numeral_bytes: u64 = 4300;
 
 /// Index of a parsed numeric literal stored in `NodeStore.numeric_literals`.
 pub const Idx = enum(u32) { _ };
@@ -1397,17 +1397,44 @@ test "parse fractional literal with minimum i64 exponent as compact numeral fact
 }
 
 test "parse large positive scientific exponent exactly" {
+    var literal = try parse(std.testing.allocator, "1E4000", .frac);
+    defer literal.deinit(std.testing.allocator);
+
+    try std.testing.expect(literal.compact == .exact);
+    try std.testing.expect(literal.is_materialized);
+    try std.testing.expectEqual(@as(u64, 0), literal.after_decimal_digit_count);
+    try std.testing.expectEqualSlices(u8, &.{}, literal.after);
+    // 10^4000 = 5^4000 * 2^4000: 13,288 bits, the low 4,000 of them zero.
+    try std.testing.expectEqual(@as(usize, 1661), literal.before.len);
+    try std.testing.expect(literal.before[0] != 0);
+    for (literal.before[literal.before.len - 500 ..]) |byte| {
+        try std.testing.expectEqual(@as(u8, 0), byte);
+    }
+}
+
+test "positive scientific exponent past the digit cap stays unmaterialized" {
+    // 1E80000 expands to 80,001 digits, past max_decimal_digits_for_numeral_bytes.
+    // Converting that many digits to base-256 is quadratic: see
+    // https://github.com/roc-lang/roc/issues/13808
     var literal = try parse(std.testing.allocator, "1E80000", .frac);
     defer literal.deinit(std.testing.allocator);
 
     try std.testing.expect(literal.compact == .exact);
-    try std.testing.expectEqual(@as(u64, 0), literal.after_decimal_digit_count);
-    try std.testing.expectEqualSlices(u8, &.{}, literal.after);
-    try std.testing.expectEqual(@as(usize, 33220), literal.before.len);
-    try std.testing.expect(literal.before[0] != 0);
-    for (literal.before[literal.before.len - 10000 ..]) |byte| {
-        try std.testing.expectEqual(@as(u8, 0), byte);
-    }
+    try std.testing.expect(!literal.is_materialized);
+    try std.testing.expectEqual(@as(usize, 0), literal.before.len);
+    try std.testing.expectEqual(@as(usize, 0), literal.after.len);
+}
+
+test "decimal literal at the digit cap materializes and one digit past it does not" {
+    const at_cap: [max_decimal_digits_for_numeral_bytes]u8 = @splat('9');
+    var fits = try parse(std.testing.allocator, &at_cap, .int);
+    defer fits.deinit(std.testing.allocator);
+    try std.testing.expect(fits.is_materialized);
+    try std.testing.expect(fits.before.len <= max_numeral_digit_bytes);
+
+    var too_long = try parse(std.testing.allocator, &(at_cap ++ "9".*), .int);
+    defer too_long.deinit(std.testing.allocator);
+    try std.testing.expect(!too_long.is_materialized);
 }
 
 test "parse enormous positive scientific exponent without expanding zeros" {
