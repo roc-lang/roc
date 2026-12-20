@@ -190,6 +190,13 @@ pub const CliProblem = union(enum) {
         app_path: []const u8,
     },
 
+    /// A file has a top-level `expect!` but its platform cannot run effects
+    /// in isolation on this machine
+    isolated_effects_unsupported: struct {
+        platform_path: []const u8,
+        target: []const u8,
+    },
+
     /// A platform with app requirements was built without an app
     platform_requires_app: struct {
         platform_path: []const u8,
@@ -481,6 +488,7 @@ pub const CliProblem = union(enum) {
             .wasm_host_parameter_limit,
             .file_not_found,
             .no_platform_found,
+            .isolated_effects_unsupported,
             .platform_requires_app,
             .build_not_supported_for_headerless,
             .unsupported_opt_level,
@@ -551,6 +559,7 @@ pub const CliProblem = union(enum) {
             .temp_dir_failed => |info| try createTempDirFailedReport(allocator, info),
             .cache_dir_unavailable => |info| try createCacheDirUnavailableReport(allocator, info),
             .no_platform_found => |info| try createNoPlatformFoundReport(allocator, info),
+            .isolated_effects_unsupported => |info| try createIsolatedEffectsUnsupportedReport(allocator, info),
             .platform_requires_app => |info| try createPlatformRequiresAppReport(allocator, info),
             .platform_source_not_found => |info| try createPlatformSourceNotFoundReport(allocator, info),
             .missing_platform_module => |info| try createMissingPlatformModuleReport(allocator, info),
@@ -1029,6 +1038,16 @@ fn createNoPlatformFoundReport(allocator: Allocator, info: anytype) Allocator.Er
     try report.document.addCodeBlock(
         \\app [main] { pf: platform "https://..." }
     );
+
+    return report;
+}
+
+fn createIsolatedEffectsUnsupportedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
+    var report = try Report.initWithPath(allocator, "Platform Cannot Run Effectful Expects", "The platform ", info.platform_path, " does not support running `expect!` on this machine.", .fatal, .build);
+
+    try report.document.addText("Running an `expect!` needs the platform to declare isolated inputs for the target ");
+    try report.document.addAnnotated(info.target, .emphasized);
+    try report.document.addText(" in the `targets` section of its header. To run only the pure `expect`s, pass `--pure=only`.");
 
     return report;
 }

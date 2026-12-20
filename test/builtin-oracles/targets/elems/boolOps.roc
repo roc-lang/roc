@@ -74,7 +74,7 @@ check_logic! = |c| {
 	before = Star.live_alloc_count!()
 	n = Star.measure!("not", || Bool.not(a))
 	after = Star.live_alloc_count!()
-	TryProbe.expect!("not", bit(n.value) == not_ref(a), { before, after, stats: n.stats }, 0, 0)
+	TryProbe.verify!("not", bit(n.value) == not_ref(a), { before, after, stats: n.stats }, 0, 0)
 	TryProbe.defect!("mutant:identity not", bit(a) == not_ref(a))
 	if bit(!a) != not_ref(a) {
 		crash "the ! operator disagreed with the truth table"
@@ -82,7 +82,7 @@ check_logic! = |c| {
 	before_eq = Star.live_alloc_count!()
 	e = Star.measure!("is_eq", || Bool.is_eq(a, b))
 	after_eq = Star.live_alloc_count!()
-	TryProbe.expect!("is_eq", bit(e.value) == eq_ref(a, b), { before: before_eq, after: after_eq, stats: e.stats }, 0, 0)
+	TryProbe.verify!("is_eq", bit(e.value) == eq_ref(a, b), { before: before_eq, after: after_eq, stats: e.stats }, 0, 0)
 	if bit(a == b) != eq_ref(a, b) or bit(a != b) != 1 - eq_ref(a, b) {
 		crash "the == or != operator disagreed with the truth table"
 	}
@@ -116,7 +116,7 @@ check_hash! = |c| {
 	before = Star.live_alloc_count!()
 	found = Star.measure!("to_hash", || set.contains(probe))
 	after = Star.live_alloc_count!()
-	TryProbe.expect!("to_hash", found.value, { before, after, stats: found.stats }, 0, 0)
+	TryProbe.verify!("to_hash", found.value, { before, after, stats: found.stats }, 0, 0)
 	# The set and the probe stay alive past the statement, so nothing may be released.
 	if !set.contains(probe) {
 		crash "the lookup set lost its key"

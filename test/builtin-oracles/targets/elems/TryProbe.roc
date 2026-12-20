@@ -134,8 +134,8 @@ TryProbe :: {}.{
 	## Crash unless the observation is correct, then show that the same
 	## judge rejects an extra callback call, a skipped release and an
 	## extra release of the same statement.
-	expect! : Str, Bool, Obs, U64, U64 => {}
-	expect! = |label, matches, obs, allocs, freed| {
+	verify! : Str, Bool, Obs, U64, U64 => {}
+	verify! = |label, matches, obs, allocs, freed| {
 		reason = judge(matches, obs, allocs, freed)
 		if reason != Correct {
 			crash "${label}: ${Str.inspect(reason)} (expected ${allocs.to_str()} allocations and ${freed.to_str()} releases; before ${obs.before.to_str()}, after ${obs.after.to_str()}, region ${Str.inspect(obs.stats)})"

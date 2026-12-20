@@ -1754,6 +1754,7 @@ fn canDiagnosticIsError(diag: anytype) bool {
         .duplicate_tag,
         .f64_pattern_literal,
         .break_outside_loop,
+        .effectful_expect_not_top_level,
         .infinite_loop_never_exits,
         .return_outside_fn,
         .control_flow_in_expect,

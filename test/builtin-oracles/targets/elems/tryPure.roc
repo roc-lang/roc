@@ -31,7 +31,7 @@ check_is_ok! = |c, sa, sb|
 			before = Star.live_alloc_count!()
 			r = Star.measure!("is_ok", || Try.is_ok(t))
 			after = Star.live_alloc_count!()
-			TryProbe.expect!("is_ok", r.value == c.first.ok, { before, after, stats: r.stats }, 0, TryProbe.own(c, TryProbe.owned(c.first, sa, sb)))
+			TryProbe.verify!("is_ok", r.value == c.first.ok, { before, after, stats: r.stats }, 0, TryProbe.own(c, TryProbe.owned(c.first, sa, sb)))
 			TryProbe.check_held!("is_ok", held, c.first, sa, sb)
 			TryProbe.defect!("mutant:inverted test", !r.value == c.first.ok)
 		},
@@ -47,7 +47,7 @@ check_is_err! = |c, sa, sb|
 			before = Star.live_alloc_count!()
 			r = Star.measure!("is_err", || Try.is_err(t))
 			after = Star.live_alloc_count!()
-			TryProbe.expect!("is_err", r.value != c.first.ok, { before, after, stats: r.stats }, 0, TryProbe.own(c, TryProbe.owned(c.first, sa, sb)))
+			TryProbe.verify!("is_err", r.value != c.first.ok, { before, after, stats: r.stats }, 0, TryProbe.own(c, TryProbe.owned(c.first, sa, sb)))
 			TryProbe.check_held!("is_err", held, c.first, sa, sb)
 		},
 	)
@@ -65,7 +65,7 @@ check_ok_or! = |c, sa, sb|
 			after = Star.live_alloc_count!()
 			expected = if (c.first.ok) (sa.ref)(c.first.spec) else (sa.ref)(c.fallback)
 			freed = if (c.first.ok) (sa.owned)(c.fallback) else TryProbe.own(c, (sb.owned)(c.first.spec))
-			TryProbe.expect!("ok_or", (sa.flat)(r.value) == expected, { before, after, stats: r.stats }, 0, freed)
+			TryProbe.verify!("ok_or", (sa.flat)(r.value) == expected, { before, after, stats: r.stats }, 0, freed)
 			TryProbe.check_held!("ok_or", held, c.first, sa, sb)
 			if c.first.ok and (sa.ref)(c.fallback) != expected {
 				TryProbe.defect!("mutant:fallback always", (sa.ref)(c.fallback) == expected)
@@ -86,7 +86,7 @@ check_err_or! = |c, sa, sb|
 			after = Star.live_alloc_count!()
 			expected = if (c.first.ok) (sb.ref)(c.fallback) else (sb.ref)(c.first.spec)
 			freed = if (c.first.ok) TryProbe.own(c, (sa.owned)(c.first.spec)) else (sb.owned)(c.fallback)
-			TryProbe.expect!("err_or", (sb.flat)(r.value) == expected, { before, after, stats: r.stats }, 0, freed)
+			TryProbe.verify!("err_or", (sb.flat)(r.value) == expected, { before, after, stats: r.stats }, 0, freed)
 			TryProbe.check_held!("err_or", held, c.first, sa, sb)
 		},
 	)
@@ -107,7 +107,7 @@ check_map_ok! = |c, sa, sb|
 			expected = if (c.first.ok) (Bool.True, TryProbe.kept_ref(keep, (sa.ref)(c.first.spec)).append(TryProbe.tag("O", n))) else TryProbe.model(c.first, sa, sb)
 			allocs = if (c.first.ok) TryProbe.cost(keep) else 0
 			freed = if (c.first.ok and !keep) TryProbe.own(c, (sa.owned)(c.first.spec)) else 0
-			TryProbe.expect!("map_ok", got == expected, { before, after, stats: r.stats }, allocs, freed)
+			TryProbe.verify!("map_ok", got == expected, { before, after, stats: r.stats }, allocs, freed)
 			TryProbe.check_held!("map_ok", held, c.first, sa, sb)
 			if c.first.ok {
 				TryProbe.defect!("mutant:unmapped", (Bool.True, (sa.ref)(c.first.spec)) == expected)
@@ -131,7 +131,7 @@ check_map_err! = |c, sa, sb|
 			expected = if (c.first.ok) TryProbe.model(c.first, sa, sb) else (Bool.False, TryProbe.kept_ref(keep, (sb.ref)(c.first.spec)).append(TryProbe.tag("E", n)))
 			allocs = if (c.first.ok) 0 else TryProbe.cost(keep)
 			freed = if (!c.first.ok and !keep) TryProbe.own(c, (sb.owned)(c.first.spec)) else 0
-			TryProbe.expect!("map_err", got == expected, { before, after, stats: r.stats }, allocs, freed)
+			TryProbe.verify!("map_err", got == expected, { before, after, stats: r.stats }, allocs, freed)
 			TryProbe.check_held!("map_err", held, c.first, sa, sb)
 		},
 	)
@@ -159,7 +159,7 @@ check_map_both! = |c, sa, sb|
 					(Bool.False, TryProbe.kept_ref(keep, (sb.ref)(c.first.spec)).append(TryProbe.tag("E", n)))
 				}
 			freed = if (keep) 0 else TryProbe.own(c, TryProbe.owned(c.first, sa, sb))
-			TryProbe.expect!("map_both", got == expected, { before, after, stats: r.stats }, TryProbe.cost(keep), freed)
+			TryProbe.verify!("map_both", got == expected, { before, after, stats: r.stats }, TryProbe.cost(keep), freed)
 			TryProbe.check_held!("map_both", held, c.first, sa, sb)
 			if c.first.ok {
 				Star.mark!("map_both Ok")
@@ -200,7 +200,7 @@ check_map2! = |c, sa, sb|
 						released,
 					)
 				}
-			TryProbe.expect!("map2", got == expected, { before, after, stats: r.stats }, allocs, freed)
+			TryProbe.verify!("map2", got == expected, { before, after, stats: r.stats }, allocs, freed)
 			TryProbe.check_held!("map2", held, c.first, sa, sb)
 			if !c.first.ok and !other.ok and (sb.ref)(c.first.spec) != (sb.ref)(other.spec) {
 				TryProbe.defect!("mutant:second error wins", TryProbe.model(other, sa, sb) == expected)
@@ -236,7 +236,7 @@ check_join_map! = |c, sa, sb|
 					Star.mark!("join_map fails")
 					((Bool.False, (sb.flat)((sb.fresh)(n))), sb.fresh_owned, TryProbe.own(c, (sa.owned)(c.first.spec)))
 				}
-			TryProbe.expect!("join_map", got == expected, { before, after, stats: r.stats }, allocs, freed)
+			TryProbe.verify!("join_map", got == expected, { before, after, stats: r.stats }, allocs, freed)
 			TryProbe.check_held!("join_map", held, c.first, sa, sb)
 		},
 	)
@@ -253,7 +253,7 @@ check_join! = |c, sa, sb|
 			r = Star.measure!("join", || Try.join(nested))
 			after = Star.live_alloc_count!()
 			expected = if (c.first.ok) TryProbe.model(other, sa, sb) else TryProbe.model(c.first, sa, sb)
-			TryProbe.expect!("join", TryProbe.flat_try(r.value, sa.flat, sb.flat) == expected, { before, after, stats: r.stats }, 0, 0)
+			TryProbe.verify!("join", TryProbe.flat_try(r.value, sa.flat, sb.flat) == expected, { before, after, stats: r.stats }, 0, 0)
 			match held {
 				Ok(alias) => {
 					(variant, ws) = TryProbe.flat_try(alias, |inner| TryProbe.flat_try(inner, sa.flat, sb.flat).1, sb.flat)
@@ -299,7 +299,7 @@ check_on_err! = |c, sa, sb|
 					Star.mark!("on_err fails again")
 					((Bool.False, TryProbe.kept_ref(keep, (sb.ref)(c.first.spec)).append(TryProbe.tag("E", n))), TryProbe.cost(keep), if (keep) 0 else TryProbe.own(c, (sb.owned)(c.first.spec)))
 				}
-			TryProbe.expect!("on_err", got == expected, { before, after, stats: r.stats }, allocs, freed)
+			TryProbe.verify!("on_err", got == expected, { before, after, stats: r.stats }, allocs, freed)
 			TryProbe.check_held!("on_err", held, c.first, sa, sb)
 		},
 	)
@@ -329,7 +329,7 @@ check_catch! = |c, sa, sb|
 					TryProbe.kept_ref(keep, (sb.ref)(c.first.spec)).append(TryProbe.tag("E", n))
 				}
 			freed = if (keep) 0 else TryProbe.own(c, TryProbe.owned(c.first, sa, sb))
-			TryProbe.expect!("catch", got == expected, { before, after, stats: r.stats }, TryProbe.cost(keep), freed)
+			TryProbe.verify!("catch", got == expected, { before, after, stats: r.stats }, TryProbe.cost(keep), freed)
 			TryProbe.check_held!("catch", held, c.first, sa, sb)
 			TryProbe.defect!("mutant:swapped handlers", got == (if (c.first.ok) [TryProbe.tag("E", n)] else [TryProbe.tag("O", n)]))
 		},
@@ -350,7 +350,7 @@ check_is_eq! = |c, sa, sb|
 			after = Star.live_alloc_count!()
 			expected = TryProbe.model(c.first, sa, sb) == TryProbe.model(other, sa, sb)
 			freed = TryProbe.own(c, TryProbe.owned(c.first, sa, sb)) + TryProbe.owned(other, sa, sb)
-			TryProbe.expect!("is_eq", r.value == expected, { before, after, stats: r.stats }, 0, freed)
+			TryProbe.verify!("is_eq", r.value == expected, { before, after, stats: r.stats }, 0, freed)
 			TryProbe.check_held!("is_eq", held, c.first, sa, sb)
 			if expected {
 				Star.mark!("is_eq equal")
@@ -377,7 +377,7 @@ check_collapse! = |c, sa|
 			before = Star.live_alloc_count!()
 			r = Star.measure!("collapse", || Try.collapse(t))
 			after = Star.live_alloc_count!()
-			TryProbe.expect!("collapse", (sa.flat)(r.value) == (sa.ref)(spec), { before, after, stats: r.stats }, 0, 0)
+			TryProbe.verify!("collapse", (sa.flat)(r.value) == (sa.ref)(spec), { before, after, stats: r.stats }, 0, 0)
 			match held {
 				Ok(alias) => TryProbe.held!("collapse", (sa.flat)(Try.collapse(alias)), (sa.ref)(spec))
 				Err(_) => Star.mark!("unique")

@@ -835,6 +835,7 @@ const CustomCase = enum {
     glue_one_tag_heap_payload_alias,
     glue_zig_bang_record_fields,
     glue_zig_keyword_tag_names,
+    glue_zig_allocation_limits,
     glue_package_nominal_api_alias,
     glue_nominal_canonical_field,
     glue_imported_nominal_field,
@@ -1863,6 +1864,20 @@ const arc_parts_of_live_str_stdout =
     "callee split_first WORD0 LOWER CASE, WORD1 LOWER CASE, WORD2 LOWER CASE, \n" ++
     "Ok({ after: \" word1 lower case, word2 lower case, \", before: \"word0 lower case\" })\n";
 
+/// Each append copies the requested range of a view of the destination's own
+/// allocation, and leaves every source list as it was.
+const issue_13882_append_sublist_stdout =
+    "prefix [100, 101, 140, 141, 142, 143, 144, 145, 146, 147]\n" ++
+    "prefix bytes [100, 101, 140, 141, 142, 143, 144, 145, 146, 147]\n" ++
+    "prefix strs True\n" ++
+    "siblings [110, 111, 112, 135, 136, 137, 138]\n" ++
+    "siblings strs True\n" ++
+    "overlapping [110, 111, 112, 113, 112, 113, 114, 115]\n" ++
+    "whole 68 [163, 135, 136, 137, 138]\n" ++
+    "whole strs True\n" ++
+    "unchanged True True True\n" ++
+    "shortened [100, 101, 102, 114, 115] 52\n";
+
 const keep_if_over_unique_seamless_slice_stdout =
     "[\"keep heap string 1 padded out to stay on the heap\", \"keep heap string 3 padded out to stay on the heap\", \"keep heap string 5 padded out to stay on the heap\"]\n" ++
     "[\"drop heap string 0 padded out to stay on the heap\", \"keep heap string 1 padded out to stay on the heap\", \"drop heap string 2 padded out to stay on the heap\", \"keep heap string 3 padded out to stay on the heap\", \"drop heap string 4 padded out to stay on the heap\", \"keep heap string 5 padded out to stay on the heap\", \"drop heap string 6 padded out to stay on the heap\"]\n" ++
@@ -1915,6 +1930,10 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "a copy-on-write list op given no-op arguments leaves a shared list unchanged (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/no_op_copy_on_write_keeps_shared_list.roc", .stdout_exact = no_op_copy_on_write_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "a copy-on-write list op given no-op arguments leaves a shared list unchanged (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/no_op_copy_on_write_keeps_shared_list.roc", .stdout_exact = no_op_copy_on_write_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "a copy-on-write list op given no-op arguments leaves a shared list unchanged (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/no_op_copy_on_write_keeps_shared_list.roc", .stdout_exact = no_op_copy_on_write_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13882: append_sublist copies a range of another view of its own allocation (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/issue_13882_append_sublist_shared_allocation.roc", .stdout_exact = issue_13882_append_sublist_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13882: append_sublist copies a range of another view of its own allocation (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_13882_append_sublist_shared_allocation.roc", .stdout_exact = issue_13882_append_sublist_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13882: append_sublist copies a range of another view of its own allocation (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/issue_13882_append_sublist_shared_allocation.roc", .stdout_exact = issue_13882_append_sublist_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13882: append_sublist copies a range of another view of its own allocation (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/issue_13882_append_sublist_shared_allocation.roc", .stdout_exact = issue_13882_append_sublist_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "a reserve of a shared empty list with capacity copies it into exactly the requested room (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/reserve_of_shared_empty_list_with_capacity.roc", .stdout_exact = reserve_of_shared_empty_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "a reserve of a shared empty list with capacity copies it into exactly the requested room (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/reserve_of_shared_empty_list_with_capacity.roc", .stdout_exact = reserve_of_shared_empty_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "a reserve of a shared empty list with capacity copies it into exactly the requested room (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/reserve_of_shared_empty_list_with_capacity.roc", .stdout_exact = reserve_of_shared_empty_stdout } } },
@@ -2108,6 +2127,35 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: closures capturing their own opaque record share a capture layout (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/echo/issue_12717_self_capturing_opaque.roc", .stdout_exact = "1" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: closures capturing their own opaque record share a capture layout (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/echo/issue_12717_self_capturing_opaque.roc", .stdout_exact = "1" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: closures capturing their own opaque record share a capture layout (speed)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/echo/issue_12717_self_capturing_opaque.roc", .stdout_exact = "1" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test runs expect! in isolated-effects processes (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--specialize=no" }, .roc_file = "test/fx-open/effectful_expects.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (3) tests passed" }}, .not_contains = &.{ .{ .stream = .stdout, .text = "printed by a passing expect" }, .{ .stream = .stderr, .text = "printed by a passing expect" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test reports failing expect! with what its process did (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--specialize=no" }, .roc_file = "test/fx-open/effectful_expects_failing.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "6.0" }, .{ .stream = .stderr, .text = "[dbg] 5.0" }, .{ .stream = .stderr, .text = "boom" }, .{ .stream = .stderr, .text = "about to crash" }, .{ .stream = .stderr, .text = "Err(ListWasEmpty)" }, .{ .stream = .stderr, .text = "looking for the first" }, .{ .stream = .stderr, .text = "1 passed" }, .{ .stream = .stderr, .text = "3 failed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test runs expect! in isolated-effects processes (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--specialize=yes" }, .roc_file = "test/fx-open/effectful_expects.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (3) tests passed" }}, .not_contains = &.{ .{ .stream = .stdout, .text = "printed by a passing expect" }, .{ .stream = .stderr, .text = "printed by a passing expect" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test reports failing expect! with what its process did (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--specialize=yes" }, .roc_file = "test/fx-open/effectful_expects_failing.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "6.0" }, .{ .stream = .stderr, .text = "[dbg] 5.0" }, .{ .stream = .stderr, .text = "boom" }, .{ .stream = .stderr, .text = "about to crash" }, .{ .stream = .stderr, .text = "Err(ListWasEmpty)" }, .{ .stream = .stderr, .text = "looking for the first" }, .{ .stream = .stderr, .text = "1 passed" }, .{ .stream = .stderr, .text = "3 failed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test runs expect! under --opt=interpreter (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/fx-open/effectful_expects.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (3) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test reports failing expect! under --opt=interpreter (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/fx-open/effectful_expects_failing.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "boom" }, .{ .stream = .stderr, .text = "Err(ListWasEmpty)" }, .{ .stream = .stderr, .text = "1 passed" }, .{ .stream = .stderr, .text = "3 failed" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test runs expect! under --opt=interpreter (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/fx-open/effectful_expects.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (3) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test reports failing expect! under --opt=interpreter (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/fx-open/effectful_expects_failing.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "boom" }, .{ .stream = .stderr, .text = "Err(ListWasEmpty)" }, .{ .stream = .stderr, .text = "1 passed" }, .{ .stream = .stderr, .text = "3 failed" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test runs expect! under --opt=size (specialize=no)", .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=size", "--specialize=no" }, .roc_file = "test/fx-open/effectful_expects.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (3) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test reports failing expect! under --opt=size (specialize=no)", .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=size", "--specialize=no" }, .roc_file = "test/fx-open/effectful_expects_failing.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "boom" }, .{ .stream = .stderr, .text = "Err(ListWasEmpty)" }, .{ .stream = .stderr, .text = "1 passed" }, .{ .stream = .stderr, .text = "3 failed" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test runs expect! under --opt=size (specialize=yes)", .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=size", "--specialize=yes" }, .roc_file = "test/fx-open/effectful_expects.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (3) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test reports failing expect! under --opt=size (specialize=yes)", .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=size", "--specialize=yes" }, .roc_file = "test/fx-open/effectful_expects_failing.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "boom" }, .{ .stream = .stderr, .text = "Err(ListWasEmpty)" }, .{ .stream = .stderr, .text = "1 passed" }, .{ .stream = .stderr, .text = "3 failed" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test runs expect! under --opt=speed (specialize=no)", .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=speed", "--specialize=no" }, .roc_file = "test/fx-open/effectful_expects.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (3) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test reports failing expect! under --opt=speed (specialize=no)", .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=speed", "--specialize=no" }, .roc_file = "test/fx-open/effectful_expects_failing.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "boom" }, .{ .stream = .stderr, .text = "Err(ListWasEmpty)" }, .{ .stream = .stderr, .text = "1 passed" }, .{ .stream = .stderr, .text = "3 failed" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test runs expect! under --opt=speed (specialize=yes)", .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=speed", "--specialize=yes" }, .roc_file = "test/fx-open/effectful_expects.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (3) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test reports failing expect! under --opt=speed (specialize=yes)", .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=speed", "--specialize=yes" }, .roc_file = "test/fx-open/effectful_expects_failing.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "boom" }, .{ .stream = .stderr, .text = "Err(ListWasEmpty)" }, .{ .stream = .stderr, .text = "1 passed" }, .{ .stream = .stderr, .text = "3 failed" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test serves expect! results the same with a warm cache", .body = .{ .command = .{ .args = &.{"test"}, .roc_file = "test/fx-open/effectful_expects.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (3) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test --jobs=1 runs every expect!", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--jobs=1" }, .roc_file = "test/fx-open/effectful_expects_failing.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "1 passed" }, .{ .stream = .stderr, .text = "3 failed" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test --pure=only skips expect!", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--pure=only" }, .roc_file = "test/fx-open/effectful_expects.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (1) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test --pure=excluded runs only expect!", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--pure=excluded" }, .roc_file = "test/fx-open/effectful_expects.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (2) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc run never runs expect!", .body = .{ .command = .{ .args = &.{ "run", "--no-cache" }, .roc_file = "test/fx-open/effectful_expects.roc", .exit = .success, .stdout_exact = "main ran\n" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc check accepts expect! under a platform with an isolated-effects host", .body = .{ .command = .{ .args = &.{ "check", "--no-cache" }, .roc_file = "test/fx-open/effectful_expects.roc", .exit = .success } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc check rejects expect! under a platform without an isolated-effects host", .body = .{ .command = .{ .args = &.{ "check", "--no-cache" }, .roc_file = "test/fx/effectful_expect_unsupported.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "platform cannot run effectful expects" }, .{ .stream = .stderr, .text = "never runs" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test runs expect! in a file with no platform on the default host", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/cli/effectful_expect_no_platform/NoPlatform.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (2) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test runs a default app's expect! on the default host", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/echo/effectful_expects.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (2) tests passed" }}, .not_contains = &.{ .{ .stream = .stdout, .text = "in test" }, .{ .stream = .stderr, .text = "in test" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test reports a default app's failing expect! with what its process did", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/echo/effectful_expects_failing.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "this one fails" }, .{ .stream = .stderr, .text = "6.0" }, .{ .stream = .stderr, .text = "default boom" }, .{ .stream = .stderr, .text = "1 passed" }, .{ .stream = .stderr, .text = "2 failed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc check accepts a default app's expect!", .body = .{ .command = .{ .args = &.{ "check", "--no-cache" }, .roc_file = "test/echo/effectful_expects.roc", .exit = .success } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc run never runs a default app's expect!", .body = .{ .command = .{ .args = &.{ "run", "--no-cache" }, .roc_file = "test/echo/effectful_expects.roc", .exit = .success, .stdout_exact = "hi" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test --pure=only runs a platformless file that has an expect!", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--pure=only" }, .roc_file = "test/cli/effectful_expect_no_platform/NoPlatform.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (1) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "a nested point keeps its field default through try propagation", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--jobs=1" }, .roc_file = "test/cli/point_default_through_try/Point.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (1) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "a rejected method receiver still evaluates its selected branch", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--jobs=1" }, .roc_file = "test/cli/RejectedJoinEffects.roc", .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "[dbg] \"chosen branch\"" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "[dbg] \"other branch\"" }, .{ .stream = .stderr, .text = "missing method" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test runs closures capturing their own opaque record (dev)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_12717_self_capturing_opaque.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (1) tests passed" }} } } },
@@ -3451,6 +3499,7 @@ const glue_cases = [_]CliCase{
     .{ .id = 0, .suite = .glue, .name = "issue 13569: glue aliases a one-tag union to its List or Box payload, not the element", .body = .{ .custom = .glue_one_tag_heap_payload_alias } },
     .{ .id = 0, .suite = .glue, .name = "glue regression: ZigGlue quotes bang record fields", .body = .{ .custom = .glue_zig_bang_record_fields } },
     .{ .id = 0, .suite = .glue, .name = "issue 11196: ZigGlue emits parseable Zig for tags named after Zig keywords", .body = .{ .custom = .glue_zig_keyword_tag_names } },
+    .{ .id = 0, .suite = .glue, .name = "issue 14006: ZigGlue refuses allocations larger than Roc supports", .body = .{ .custom = .glue_zig_allocation_limits } },
     .{ .id = 0, .suite = .glue, .name = "issue 9865: RustGlue does not panic for package nominal record API alias", .body = .{ .custom = .glue_package_nominal_api_alias } },
     .{ .id = 0, .suite = .glue, .name = "glue regression: nominal scalar field resolves canonical backing", .body = .{ .custom = .glue_nominal_canonical_field } },
     .{ .id = 0, .suite = .glue, .name = "glue regression: imported nominal record field keeps its own identity", .body = .{ .custom = .glue_imported_nominal_field } },
@@ -5017,6 +5066,14 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc check defaults ordinary CTFE to Boxy even with opt=speed", .body = .{ .command = .{ .args = &.{ "check", "--no-cache", "--opt=speed" }, .roc_file = "test/cli/CtfeSpecialization.roc", .env = &.{.{ .name = "ROC_TRACE_BOXY_WORK", .value = "1" }}, .exit = .success, .contains = if (build_options.dev_diagnostics) &.{.{ .stream = .stderr, .text = "boxy-work: compile-time program of CtfeSpecialization" }} else &.{} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check evaluates constants holding functions with the Boxy evaluator (specialize=no)", .body = .{ .command = .{ .args = &.{ "check", "--no-cache", "--specialize=no" }, .roc_file = "test/cli/BoxyStoredValues.roc", .env = &.{ .{ .name = "ROC_TRACE_BOXY_WORK", .value = "1" }, .{ .name = "ROC_CTFE_DEMAND_TRACE", .value = "1" } }, .exit = .success, .contains = if (build_options.dev_diagnostics) &.{.{ .stream = .stderr, .text = "boxy-work: function roots" }} else &.{}, .not_contains = &.{.{ .stream = .stderr, .text = "ctfe-demand" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl evaluates final stdin line without trailing newline", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "1 + 1", .contains = &.{.{ .stream = .stdout, .text = "2" }}, .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl runs an effectful expression and shows its value", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "echo!(\"hi\\n\")\n1 + 1\n", .exit = .success, .stdout_exact = "hi\n{}\n2.0\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl runs an effectful expression (specialize=yes)", .body = .{ .command = .{ .args = &.{ "repl", "--specialize=yes" }, .stdin = "echo!(\"hi\\n\")\n1 + 1\n", .exit = .success, .stdout_exact = "hi\n{}\n2.0\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl calls a defined effectful function", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "greet! = |name| echo!(\"hello ${name}\\n\")\ngreet!(\"x\")\nn = 5\n{\n    echo!(\"n is ${n.to_str()}\\n\")\n    n + 1\n}\n", .exit = .success, .stdout_exact = "assigned `greet!`\nhello x\n{}\nassigned `n`\nn is 5.0\n6.0\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl reports a crash in an effectful expression and keeps going", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "{\n    echo!(\"before\\n\")\n    crash \"stop here\"\n}\n1 + 1\n", .exit = .{ .code = 1 }, .stdout_exact = "before\n2.0\n", .contains = &.{.{ .stream = .stderr, .text = "stop here" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl shows dbg values from an effectful expression", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "{\n    dbg 7\n    echo!(\"z\\n\")\n}\n", .exit = .success, .stdout_exact = "z\n{}\n", .contains = &.{.{ .stream = .stderr, .text = "[dbg] 7.0" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl runs an effectful statement and shows no value", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "for x in [1, 2] { echo!(\"a\\n\") }\n", .exit = .success, .stdout_exact = "a\na\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl reports only the other errors of an effectful expression", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "echo!(undefined_name)\n", .exit = .{ .code = 1 }, .stdout_exact = "", .contains = &.{.{ .stream = .stderr, .text = "undefined_name" }}, .not_contains = &.{.{ .stream = .stderr, .text = "effect" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl rejects a definition that performs an effect", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "x = echo!(\"hi\\n\")\n", .exit = .{ .code = 1 }, .stdout_exact = "", .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl accepts unused loop over unconstrained empty list", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "unused = { for _ in [] {} }\n", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "assigned `unused`" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "postcheck invariant" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl materializes list iterator pattern from element provenance", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "unused = { for [x] in [] {} }\n", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "assigned `unused`" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "postcheck invariant" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl materializes nested record-rest iterator pattern", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "unused = { for [{ a, ..rest }] in [] {} }\n", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "assigned `unused`" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "record rest pattern must be lowered" }, .{ .stream = .stderr, .text = "postcheck invariant" }, .{ .stream = .stderr, .text = "panic" } } } } },
@@ -8350,6 +8407,7 @@ fn runCustomCase(
         .glue_one_tag_heap_payload_alias => customGlueOneTagHeapPayloadAlias(io, allocator, &env, &timer, timeout_ms),
         .glue_zig_bang_record_fields => customGlueZigBangRecordFieldNames(io, allocator, &env, &timer, timeout_ms),
         .glue_zig_keyword_tag_names => customGlueZigKeywordTagNames(io, allocator, &env, &timer, timeout_ms),
+        .glue_zig_allocation_limits => customGlueZigAllocationLimits(io, allocator, &env, &timer, timeout_ms),
         .glue_package_nominal_api_alias => customGluePackageNominalApiAlias(io, allocator, &env, &timer, timeout_ms),
         .glue_nominal_canonical_field => customGlueNominalCanonicalField(io, allocator, &env, &timer, timeout_ms),
         .glue_imported_nominal_field => customGlueImportedNominalField(io, allocator, &env, &timer, timeout_ms),
@@ -23198,6 +23256,7 @@ fn customGlueSymbolsZig(io: std.Io, allocator: Allocator, env: *const CaseEnv, t
         .{ .symbol = "value", .declarable = false },
         .{ .symbol = "u8", .declarable = false },
         .{ .symbol = "decrefListOfStr", .declarable = false },
+        .{ .symbol = "checkedAllocationSize", .declarable = false },
         .{ .symbol = "decref_box", .declarable = true },
         .{ .symbol = "Some", .declarable = true },
     });
@@ -24973,6 +25032,45 @@ fn customGlueZigKeywordTagNames(io: std.Io, allocator: Allocator, env: *const Ca
             "zig",   "build-obj", "-fno-emit-bin",                                      "-target",      target,
             "--dep", "abi",       "-Mroot=test/glue/zig_keyword_tags_compile_lock.zig", abi_module_arg,
         }, project_root_path, .{ .args = &.{} })) |failure| return failure;
+    }
+    return null;
+}
+
+/// Builds `test/glue/zig_allocation_limits.zig` against generated glue and runs
+/// each of its cases. Debug also checks the alignment of every pointer cast, and
+/// ReleaseFast is where unchecked size arithmetic wraps silently.
+fn customGlueZigAllocationLimits(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    const output_dir = createWorkSubdir(io, allocator, env, "glue-allocation-limits-out") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create glue output dir: {}", .{err});
+    if (runGlueCommandInEnv(io, allocator, env, timer, timeout_ms, "src/glue/src/ZigGlue.roc", output_dir)) |failure| return failure;
+    const abi_module_arg = std.fmt.allocPrint(allocator, "-Mabi={s}/roc_platform_abi.zig", .{output_dir}) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate generated Zig ABI module arg: {}", .{err});
+
+    for ([_][]const u8{ "Debug", "ReleaseFast" }) |optimize| {
+        const exe = std.fmt.allocPrint(allocator, "{s}/limits-{s}{s}", .{ output_dir, optimize, builtin.target.exeFileExt() }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate executable path: {}", .{err});
+        const emit_flag = std.fmt.allocPrint(allocator, "-femit-bin={s}", .{exe}) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate emit flag: {}", .{err});
+        if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{
+            "zig", "build-exe", "-O", optimize, "--dep", "abi", "-Mroot=test/glue/zig_allocation_limits.zig", abi_module_arg, emit_flag,
+        }, project_root_path, .{ .args = &.{} })) |failure| return failure;
+
+        for ([_][]const u8{
+            "ordinary",       "list_at_limit",  "list_over_limit", "list_bytes_wrap",            "list_zero_sized",
+            "str_over_limit", "box_over_limit", "box_wrap",        "erased_callable_over_limit", "erased_callable_wrap",
+        }) |case| {
+            if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{ exe, case }, project_root_path, .{
+                .args = &.{},
+                .contains = &.{.{ .stream = .stderr, .text = "PASS" }},
+            })) |failure| return failure;
+        }
+        // How a trap ends a process differs by OS. Any other ending prints FAIL.
+        if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{ exe, "crashed_returns" }, project_root_path, .{
+            .args = &.{},
+            .exit = .any,
+            .contains = &.{.{ .stream = .stderr, .text = "crash reported" }},
+            .not_contains = &.{.{ .stream = .stderr, .text = "FAIL" }},
+        })) |failure| return failure;
     }
     return null;
 }
