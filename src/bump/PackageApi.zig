@@ -46,12 +46,18 @@ pub const Item = struct {
     };
 
     pub const Alias = struct {
-        arity: u32,
+        /// The declaration's type parameters, in header order.
+        /// Normalization numbers them first, so every variable in `target`
+        /// is numbered by the parameter it is.
+        formals: []const TypeId,
         target: TypeId,
     };
 
     pub const Nominal = struct {
-        arity: u32,
+        /// The declaration's type parameters, in header order.
+        /// Normalization numbers them first, so every variable in `backing`
+        /// is numbered by the parameter it is.
+        formals: []const TypeId,
         is_opaque: bool,
         /// The declaration's tag list ends with `..`, so every match on it
         /// has a default branch and adding a tag breaks no consumer.
@@ -258,8 +264,14 @@ fn normalizeItem(self: *PackageApi, item: Item) std.mem.Allocator.Error!void {
 
     switch (item.kind) {
         .value => |ty| try self.normalizeType(ty, &state),
-        .alias => |alias| try self.normalizeType(alias.target, &state),
-        .nominal => |nominal| if (nominal.backing) |backing| try self.normalizeType(backing, &state),
+        .alias => |alias| {
+            for (alias.formals) |formal| try self.normalizeType(formal, &state);
+            try self.normalizeType(alias.target, &state);
+        },
+        .nominal => |nominal| {
+            for (nominal.formals) |formal| try self.normalizeType(formal, &state);
+            if (nominal.backing) |backing| try self.normalizeType(backing, &state);
+        },
     }
 }
 
@@ -325,12 +337,12 @@ pub fn writeItemSExpr(self: *const PackageApi, gpa: std.mem.Allocator, item: Ite
             try writer.writeAll(")");
         },
         .alias => |alias| {
-            try writer.print("(alias (arity {d}) ", .{alias.arity});
+            try writer.print("(alias (arity {d}) ", .{alias.formals.len});
             try self.writeTypeSExpr(alias.target, writer, &state);
             try writer.writeAll(")");
         },
         .nominal => |nominal| {
-            try writer.print("(nominal (arity {d})", .{nominal.arity});
+            try writer.print("(nominal (arity {d})", .{nominal.formals.len});
             if (nominal.non_exhaustive) try writer.writeAll(" (non-exhaustive)");
             if (nominal.is_opaque) {
                 std.debug.assert(nominal.backing == null);
@@ -348,17 +360,6 @@ pub fn writeItemSExpr(self: *const PackageApi, gpa: std.mem.Allocator, item: Ite
 const SExprState = struct {
     gpa: std.mem.Allocator,
     visited: *collections.DenseMapUnmanaged(TypeId, void),
-    /// When set, variables are written by their order of first appearance in
-    /// this output rather than by their normalized index, so two outputs that
-    /// leave out different parts of an item still number alike.
-    renumbered: ?*collections.DenseMapUnmanaged(TypeId, u32) = null,
-
-    fn variableIndex(self: *SExprState, id: TypeId, normalized: u32) std.mem.Allocator.Error!u32 {
-        const renumbered = self.renumbered orelse return normalized;
-        const gop = try renumbered.getOrPut(self.gpa, id);
-        if (!gop.found_existing) gop.value_ptr.* = @intCast(renumbered.count() - 1);
-        return gop.value_ptr.*;
-    }
 };
 
 /// The tags of a closed tag union backing, or null for any other type.
@@ -371,14 +372,12 @@ fn closedBackingTags(self: *const PackageApi, backing: TypeId) ?[]const Tag {
 }
 
 /// The canonical S-expression of the tags in `tags` whose names `keep` lists
-/// (every tag when `keep` is null), numbering variables by first appearance.
-/// Both lists are sorted by name.
+/// (every tag when `keep` is null), each variable numbered by the declaration
+/// parameter it is. Both lists are sorted by name.
 fn tagsCanonicalString(self: *const PackageApi, gpa: std.mem.Allocator, tags: []const Tag, keep: ?[]const Tag) std.mem.Allocator.Error![]u8 {
     var visited = collections.DenseMapUnmanaged(TypeId, void).empty;
     defer visited.deinit(gpa);
-    var renumbered = collections.DenseMapUnmanaged(TypeId, u32).empty;
-    defer renumbered.deinit(gpa);
-    var state = SExprState{ .gpa = gpa, .visited = &visited, .renumbered = &renumbered };
+    var state = SExprState{ .gpa = gpa, .visited = &visited };
     var out = std.Io.Writer.Allocating.init(gpa);
     defer out.deinit();
     const writer = &out.writer;
@@ -419,7 +418,7 @@ pub fn addsNonExhaustiveTags(
     };
     if (!old_nominal.non_exhaustive or !new_nominal.non_exhaustive) return false;
     if (old_nominal.is_opaque or new_nominal.is_opaque) return false;
-    if (old_nominal.arity != new_nominal.arity) return false;
+    if (old_nominal.formals.len != new_nominal.formals.len) return false;
     const old_tags = old.closedBackingTags(old_nominal.backing.?) orelse return false;
     const new_tags = new.closedBackingTags(new_nominal.backing.?) orelse return false;
     if (new_tags.len <= old_tags.len) return false;
@@ -445,12 +444,11 @@ fn writeTypeSExpr(self: *const PackageApi, id: TypeId, writer: *std.Io.Writer, s
             // finite even when a constraint's signature mentions the variable
             // it constrains.
             const gop = try state.visited.getOrPut(state.gpa, id);
-            const index = try state.variableIndex(id, variable.index);
             if (gop.found_existing or variable.constraints.len == 0) {
-                try writer.print("(var {d})", .{index});
+                try writer.print("(var {d})", .{variable.index});
                 return;
             }
-            try writer.print("(var {d}", .{index});
+            try writer.print("(var {d}", .{variable.index});
             for (variable.constraints) |constraint| {
                 try writer.writeAll(" (where \"");
                 try writeEscaped(writer, constraint.method);

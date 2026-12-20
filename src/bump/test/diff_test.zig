@@ -175,7 +175,7 @@ fn aliasApi(target_path: []const u8) std.mem.Allocator.Error!PackageApi {
     errdefer api.deinit();
     const target = try api.addType(.{ .named = .{ .origin = .builtin, .path = target_path, .args = &.{} } });
     const module = try api.addModule("M");
-    try api.addItem(module, .{ .path = "M", .kind = .{ .alias = .{ .arity = 0, .target = target } } });
+    try api.addItem(module, .{ .path = "M", .kind = .{ .alias = .{ .formals = &.{}, .target = target } } });
     return api;
 }
 
@@ -198,7 +198,7 @@ fn recordNominalApi(field_names: []const []const u8) std.mem.Allocator.Error!Pac
     }
     const backing = try api.addType(.{ .record = .{ .fields = fields, .ext = null } });
     const module = try api.addModule("M");
-    try api.addItem(module, .{ .path = "M", .kind = .{ .nominal = .{ .arity = 0, .is_opaque = false, .backing = backing } } });
+    try api.addItem(module, .{ .path = "M", .kind = .{ .nominal = .{ .formals = &.{}, .is_opaque = false, .backing = backing } } });
     return api;
 }
 
@@ -277,7 +277,7 @@ fn unionNominalApi(tag_names: []const []const u8) std.mem.Allocator.Error!Packag
     }
     const backing = try api.addType(.{ .tag_union = .{ .tags = tags, .ext = null } });
     const module = try api.addModule("M");
-    try api.addItem(module, .{ .path = "M", .kind = .{ .nominal = .{ .arity = 0, .is_opaque = false, .backing = backing } } });
+    try api.addItem(module, .{ .path = "M", .kind = .{ .nominal = .{ .formals = &.{}, .is_opaque = false, .backing = backing } } });
     return api;
 }
 
@@ -311,7 +311,7 @@ fn tagsNominalApi(tags_in: []const struct { []const u8, []const u8 }, non_exhaus
     const backing = try api.addType(.{ .tag_union = .{ .tags = tags, .ext = null } });
     const module = try api.addModule("M");
     try api.addItem(module, .{ .path = "M", .kind = .{ .nominal = .{
-        .arity = arity,
+        .formals = try api.allocator().dupe(TypeId, (&[_]TypeId{ a, b })[0..arity]),
         .is_opaque = false,
         .non_exhaustive = non_exhaustive,
         .backing = backing,
@@ -342,6 +342,24 @@ test "adding a tag before a generic tag of a non-exhaustive union backing is min
     defer new.deinit();
 
     try std.testing.expectEqual(Magnitude.minor, try diffMagnitude(&old, &new));
+}
+
+test "adding a tag while moving a payload to another parameter of a non-exhaustive union backing is major" {
+    var old = try tagsNominalApi(&.{.{ "A", "b" }}, true, 2);
+    defer old.deinit();
+    var new = try tagsNominalApi(&.{ .{ "A", "a" }, .{ "B", "b" } }, true, 2);
+    defer new.deinit();
+
+    try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
+}
+
+test "swapping the parameters two payloads use is major" {
+    var old = try tagsNominalApi(&.{ .{ "A", "a" }, .{ "B", "b" } }, false, 2);
+    defer old.deinit();
+    var new = try tagsNominalApi(&.{ .{ "A", "b" }, .{ "B", "a" } }, false, 2);
+    defer new.deinit();
+
+    try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
 }
 
 test "removing a tag from a non-exhaustive union backing is major" {
@@ -393,7 +411,7 @@ fn opaqueNominalApi() std.mem.Allocator.Error!PackageApi {
     var api = PackageApi.init(gpa);
     errdefer api.deinit();
     const module = try api.addModule("M");
-    try api.addItem(module, .{ .path = "M", .kind = .{ .nominal = .{ .arity = 0, .is_opaque = true, .backing = null } } });
+    try api.addItem(module, .{ .path = "M", .kind = .{ .nominal = .{ .formals = &.{}, .is_opaque = true, .backing = null } } });
     return api;
 }
 
@@ -422,7 +440,8 @@ test "changing nominal arity is major" {
     defer old.deinit();
     {
         const module = try old.addModule("M");
-        try old.addItem(module, .{ .path = "M", .kind = .{ .nominal = .{ .arity = 1, .is_opaque = true, .backing = null } } });
+        const formal = try old.addType(.{ .variable = .{} });
+        try old.addItem(module, .{ .path = "M", .kind = .{ .nominal = .{ .formals = try old.allocator().dupe(TypeId, &.{formal}), .is_opaque = true, .backing = null } } });
     }
     var new = try opaqueNominalApi(); // arity 0
     defer new.deinit();

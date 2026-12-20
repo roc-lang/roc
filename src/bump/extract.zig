@@ -470,8 +470,9 @@ const Extractor = struct {
         const payload = view.payload(root);
         if (payload == .alias) {
             const alias = payload.alias;
+            const formals = try self.convertFormals(view, names, alias.args, &memo);
             return .{ .alias = .{
-                .arity = @intCast(alias.args.len),
+                .formals = formals,
                 .target = try self.convertType(view, names, alias.backing, &memo),
             } };
         }
@@ -484,8 +485,16 @@ const Extractor = struct {
         else
             view.nominalBackingTemplateForPayload(nominal) orelse
                 return self.fail(.unpublished_public_type, "transparent exposed nominal type has no published declaration backing");
+        // A transparent backing names its declaration's formals; an opaque
+        // type has no published backing, so its own arguments stand in.
+        const formal_args = if (nominal.is_opaque)
+            nominal.args
+        else
+            (view.nominalDeclarationForPayload(nominal) orelse
+                return self.fail(.unpublished_public_type, "transparent exposed nominal type has no published declaration")).declaredFormalArgs(view);
+        const formals = try self.convertFormals(view, names, formal_args, &memo);
         return .{ .nominal = .{
-            .arity = @intCast(nominal.args.len),
+            .formals = formals,
             .is_opaque = nominal.is_opaque,
             .non_exhaustive = non_exhaustive,
             .backing = if (backing) |backing_ty|
@@ -496,6 +505,20 @@ const Extractor = struct {
     }
 
     const ConvertMemo = collections.DenseMapUnmanaged(CheckedTypeId, PackageApi.TypeId);
+
+    /// Convert a declaration's type parameters, in header order, through the
+    /// item's memo, so its body refers to the same variables.
+    fn convertFormals(
+        self: *Extractor,
+        view: *const CheckedTypeStoreView,
+        names: *const check.CanonicalNames.CanonicalNameStore,
+        args: []const CheckedTypeId,
+        memo: *ConvertMemo,
+    ) ExtractError![]const PackageApi.TypeId {
+        const formals = try self.api.allocator().alloc(PackageApi.TypeId, args.len);
+        for (args, formals) |arg, *formal| formal.* = try self.convertType(view, names, arg, memo);
+        return formals;
+    }
 
     /// Convert a checked type into the PackageApi arena. The memo is
     /// per-item: variable nodes must not be shared across items, because
