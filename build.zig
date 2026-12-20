@@ -7968,10 +7968,7 @@ fn addMainExe(
         const cross_is_wasm = cross_target.query.cpu_arch == .wasm32;
         const cross_is_macos = cross_target.query.os_tag == .macos;
         const cross_bundle_compiler_rt = !cross_is_wasm and !cross_is_macos;
-        // The default platform has process-entry code for x86_64 and
-        // aarch64 only (`LinuxArch` in src/default_platform/linux_runtime.zig),
-        // so arm32 targets embed none (`EmbeddedTargetObjects.forTarget`).
-        const cross_has_default_platform = !cross_is_wasm and cross_target.query.cpu_arch != .arm;
+        const cross_has_default_platform = !cross_is_wasm;
 
         // Build builtins object file for this target.
         // Non-extern (RocOps-ABI) object is not linked into executables; only
@@ -8114,6 +8111,7 @@ fn addMainExe(
             default_platform_runtime_obj.root_module.addImport("raw_pages", roc_modules.raw_pages);
             default_platform_runtime_obj.root_module.addImport("memory_fault", roc_modules.memory_fault);
             default_platform_runtime_obj.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
+            default_platform_runtime_obj.root_module.addImport("shim_io", createShimIoModule(b));
             default_platform_runtime_obj.root_module.addImport("static_pie", b.createModule(.{
                 .root_source_file = b.path("src/builtins/static_pie.zig"),
             }));
@@ -8211,6 +8209,7 @@ fn addMainExe(
             default_platform_executable_obj.root_module.addImport("raw_pages", roc_modules.raw_pages);
             default_platform_executable_obj.root_module.addImport("memory_fault", roc_modules.memory_fault);
             default_platform_executable_obj.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
+            default_platform_executable_obj.root_module.addImport("shim_io", createShimIoModule(b));
             default_platform_executable_obj.root_module.addImport("static_pie", b.createModule(.{
                 .root_source_file = b.path("src/builtins/static_pie.zig"),
             }));

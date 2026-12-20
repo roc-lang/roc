@@ -786,8 +786,7 @@ const EmbeddedTargetObjects = struct {
     /// The embedded objects for `requested`, compiled for its CPU contract
     /// (`dev_object_targets` in build.zig). A generic Linux target links its
     /// glibc twin's objects and a freestanding ELF target its musl twin's,
-    /// each of the same CPU level. The arm32 targets have no default platform:
-    /// it has process-entry code for x86_64 and aarch64 only.
+    /// each of the same CPU level.
     fn forTarget(requested: RocTarget) EmbeddedTargetObjects {
         return switch (requested) {
             inline .x64musl,
@@ -798,6 +797,8 @@ const EmbeddedTargetObjects = struct {
             .x64v1glibc,
             .arm64glibc,
             .arm64v1glibc,
+            .arm32musl,
+            .arm32linux,
             .x64freebsd,
             .x64v1freebsd,
             .x64netbsd,
@@ -818,7 +819,7 @@ const EmbeddedTargetObjects = struct {
             inline .x64openbsd,
             .x64v1openbsd,
             => |target| hostOnlyCross(target, .runtime_libc_stub_and_compiler_rt),
-            inline .wasm32, .wasm32v1, .arm32musl, .arm32linux => |target| hostOnlyCross(target, .none),
+            inline .wasm32, .wasm32v1 => |target| hostOnlyCross(target, .none),
             .x64linux => hostOnlyCross(.x64glibc, .runtime_and_compiler_rt),
             .x64v1linux => hostOnlyCross(.x64v1glibc, .runtime_and_compiler_rt),
             .arm64linux => hostOnlyCross(.arm64glibc, .runtime_and_compiler_rt),
@@ -5873,6 +5874,7 @@ fn defaultRunShimTarget(native: RocTarget) RocTarget {
         .arm64musl, .arm64glibc, .arm64linux => .arm64musl,
         .x64v1musl, .x64v1glibc, .x64v1linux => .x64v1musl,
         .arm64v1musl, .arm64v1glibc, .arm64v1linux => .arm64v1musl,
+        .arm32musl, .arm32linux => .arm32musl,
         .x64mac,
         .x64win,
         .x64mingw,
@@ -5892,8 +5894,6 @@ fn defaultRunShimTarget(native: RocTarget) RocTarget {
         .arm64mingw,
         .arm64v1win,
         .arm64v1mingw,
-        .arm32linux,
-        .arm32musl,
         .wasm32,
         .wasm32v1,
         => native,

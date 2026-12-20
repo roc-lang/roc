@@ -22521,7 +22521,7 @@ module a module with roots left to evaluate imports, which compile-time
 evaluation runs against (Compile-Time Evaluation Strategy). `roc check` and
 `roc run` with `--specialize=no` therefore leave identical cache contents for
 the same sources when the run lowers its whole program; a dev run of an app
-without a platform header builds it with a fast dev link and runs the
+without a platform header builds it as `roc build` does and runs the
 binary, so it adds what `roc build` adds, and `roc build`
 adds exactly the module objects still missing (`compile.boxy_object_cache`,
 the `boxy_object` family); a wasm build adds its target's units beside the
@@ -35096,6 +35096,11 @@ out, but qemu's Cortex-A9 has it.
   `arm32musl` with the dev backend, runs under qemu: its host reports
   whether the result slot of a 16-aligned record is 16-aligned, at several
   call depths.
+- Files without a platform header, built for `arm32musl` with the dev backend
+  against the default platform, run under qemu: one prints the arguments it
+  was started with, and one calls the float routines the compiler-rt carrier
+  supplies. The CLI tests build a hello-world file and the float file for
+  `arm32musl` and `arm32linux` on every host, and run them on an arm32 host.
 - `zig build run-test-cli -- --suite glue --glue-target arm32` runs the five
   glue platforms' Zig, Rust and C hosts, built for `arm32musl`, under qemu.
 - `zig build run-test-cli -- --cross-target=arm32musl --cross-opt=dev` builds
@@ -37689,6 +37694,12 @@ Because that startup also supplies no TLS, interpreter execution ownership on
 Linux without libc uses the kernel thread id directly, preserving concurrent
 host calls and same-thread reentrancy without accessing TLS.
 
+The Linux runtime's process entry exists for x86_64, aarch64 and arm32
+(`LinuxArch` in src/default_platform/linux_runtime.zig), and so does the
+entry a shared-memory run generates (`emitDefaultRunStartModuleAsm`). On
+x86_64 and arm32 each entry realigns the stack to 16 bytes before its first
+call.
+
 No code compiled into a platform archive or shim reads or writes a
 thread-local. The thread-local scope that names the current `RocOps` belongs to
 the compiler's in-process host alone: entering it from a platform build is a
@@ -38598,8 +38609,9 @@ compiler-owned Linux default platform applies relocations before initialization,
 without libc. macOS and Windows loaders relocate their images before startup.
 
 A `.boxy` dev `roc run` of an app without a platform header builds it
-against the synthetic default platform with a fast dev link and runs the
-binary, reusing every object `roc check` filed (Caching Under `.boxy`).
+against the synthetic default platform as `roc build` does, with a fast dev
+link where the target has one (not on arm32), and runs the binary, reusing
+every object `roc check` filed (Caching Under `.boxy`).
 
 **Unit images.** A `.boxy` unit's cache entry (`boxy_object_cache`) carries
 a unit image (`backend.dev.UnitImage`), beside its pieces only in the entry

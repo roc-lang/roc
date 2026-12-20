@@ -1155,6 +1155,29 @@ pub const MonoLlvmCodeGen = struct {
                 \\.size _start, .-_start
                 \\
             , .{ shim_symbols.roc_default_linux_relocate, shim_symbols.roc_default_runtime_init, shim_symbols.roc_shim_default_main }) catch return error.OutOfMemory;
+        } else if (self.target.cpu.arch == .arm) {
+            // Realigns the stack to 16 bytes, as the x86_64 entry does: the
+            // alignment every arm32 frame Roc generates keeps.
+            w.print(
+                \\.text
+                \\.globl _start
+                \\.type _start,%function
+                \\_start:
+                \\    mov r4, sp
+                \\    bic sp, sp, #15
+                \\    ldr r0, [r4]
+                \\    add r1, r4, #4
+                \\    bl {s}
+                \\    bl {s}
+                \\    ldr r0, [r4]
+                \\    add r1, r4, #4
+                \\    bl {s}
+                \\    mov r7, #248
+                \\    svc #0
+                \\    udf #0
+                \\.size _start, .-_start
+                \\
+            , .{ shim_symbols.roc_default_linux_relocate, shim_symbols.roc_default_runtime_init, shim_symbols.roc_shim_default_main }) catch return error.OutOfMemory;
         } else {
             return error.CompilationFailed;
         }
