@@ -8125,7 +8125,10 @@ fn discardUnreachedRootComptimeSites(
 /// reached a missing case, unless the root is a guarded root that failed and
 /// left its original expression to runtime, which decides the site
 /// statically again, exactly as if the root had not been selected. Every
-/// other site is decided by its checking mode.
+/// other site is decided by its checking mode. A match that misses the tags a
+/// non-exhaustive nominal type does not list is reported whatever evaluation
+/// found: no value decides those tags, which are missing because the type may
+/// gain them.
 pub fn finishPendingExhaustiveness(module: *const checked.CheckedModuleArtifact, store: *check.problem.Store) Allocator.Error!void {
     var retained: usize = 0;
     for (store.pending_static_exhaustiveness.items) |pending| {
@@ -8149,7 +8152,9 @@ pub fn finishPendingExhaustiveness(module: *const checked.CheckedModuleArtifact,
             .runtime_reachable => true,
             .compile_time_only, .not_pending => pending.mode == .static,
         } else pending.mode == .static;
-        if (decided_statically) _ = try store.appendProblem(pending.problem);
+        const misses_unlisted_tags = pending.problem == .non_exhaustive_match and
+            pending.problem.non_exhaustive_match.unlisted_tags_type.count != 0;
+        if (decided_statically or misses_unlisted_tags) _ = try store.appendProblem(pending.problem);
     }
     store.pending_static_exhaustiveness.items.len = retained;
 }
