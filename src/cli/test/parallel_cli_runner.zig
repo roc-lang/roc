@@ -1188,6 +1188,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .glue_c_tests,
         .glue_type_name_plan_tests,
         .glue_rust_tests,
+        .glue_zig_allocation_limits,
         .roc_test_skips_url_dependency_expects,
         .issue_12592_inference_reuse_current_tests,
         => .host_only,
