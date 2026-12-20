@@ -396,6 +396,70 @@ pub fn writeItemSExpr(self: *const PackageApi, gpa: std.mem.Allocator, item: Ite
     }
 }
 
+/// Whether `new_item` accepts every program `old_item`, a transparent
+/// non-exhaustive nominal type of `old`, accepted: both are transparent
+/// nominal types with the same parameters, every tag `old_item` lists is in
+/// `new_item` with the same payload, and `new_item` lists tags or is
+/// exhaustive. Every match on `old_item` has a default branch and only an
+/// open tag row could hold its values, so neither a tag it gains nor losing
+/// its `..` turns an accepted use into a rejected one (design.md
+/// "Non-Exhaustive Nominal Tag Unions").
+pub fn keepsNonExhaustiveTags(old: *const PackageApi, gpa: std.mem.Allocator, old_item: Item, new: *const PackageApi, new_item: Item) std.mem.Allocator.Error!bool {
+    const old_nominal = switch (old_item.kind) {
+        .nominal => |nominal| nominal,
+        .value, .alias => return false,
+    };
+    const new_nominal = switch (new_item.kind) {
+        .nominal => |nominal| nominal,
+        .value, .alias => return false,
+    };
+    if (!old_nominal.non_exhaustive or new_nominal.is_opaque) return false;
+    if (old_nominal.formals.len != new_nominal.formals.len) return false;
+    for (old_nominal.formals, new_nominal.formals) |old_formal, new_formal| {
+        if (!try sameCanonicalTypes(old, gpa, &.{old_formal}, new, &.{new_formal})) return false;
+    }
+    const old_tags = old.closedBackingTags(old_nominal.backing.?) orelse unreachable; // a non-exhaustive declaration's backing is the closed union of its listed tags
+    const new_tags = new.closedBackingTags(new_nominal.backing.?) orelse return false;
+    // Both lists are sorted by name.
+    var new_i: usize = 0;
+    for (old_tags) |old_tag| {
+        while (new_i < new_tags.len and std.mem.order(u8, new_tags[new_i].name, old_tag.name) == .lt) new_i += 1;
+        if (new_i == new_tags.len or !std.mem.eql(u8, new_tags[new_i].name, old_tag.name)) return false;
+        if (!try sameCanonicalTypes(old, gpa, old_tag.args, new, new_tags[new_i].args)) return false;
+        new_i += 1;
+    }
+    return true;
+}
+
+/// Whether `old_types` of `old` and `new_types` of `new` have the same
+/// canonical form, each sequence written as one walk.
+fn sameCanonicalTypes(old: *const PackageApi, gpa: std.mem.Allocator, old_types: []const TypeId, new: *const PackageApi, new_types: []const TypeId) std.mem.Allocator.Error!bool {
+    if (old_types.len != new_types.len) return false;
+    const old_text = try old.typesCanonicalString(gpa, old_types);
+    defer gpa.free(old_text);
+    const new_text = try new.typesCanonicalString(gpa, new_types);
+    defer gpa.free(new_text);
+    return std.mem.eql(u8, old_text, new_text);
+}
+
+/// Allocate the canonical S-expression string for a sequence of types
+/// written as one walk; caller frees.
+fn typesCanonicalString(self: *const PackageApi, gpa: std.mem.Allocator, ids: []const TypeId) std.mem.Allocator.Error![]u8 {
+    var visited = collections.DenseMapUnmanaged(TypeId, void).empty;
+    defer visited.deinit(gpa);
+    var state = SExprState{ .gpa = gpa, .visited = &visited };
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    for (ids) |id| {
+        self.writeTypeSExpr(id, &out.writer, &state) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WriteFailed => return error.OutOfMemory, // Allocating writer only fails on OOM.
+        };
+        out.writer.writeAll(" ") catch return error.OutOfMemory; // Allocating writer only fails on OOM.
+    }
+    return try out.toOwnedSlice();
+}
+
 const SExprState = struct {
     gpa: std.mem.Allocator,
     visited: *collections.DenseMapUnmanaged(TypeId, void),

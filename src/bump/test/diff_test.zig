@@ -319,7 +319,7 @@ fn tagsNominalApi(tags_in: []const struct { []const u8, []const u8 }, non_exhaus
     return api;
 }
 
-test "adding a tag to a non-exhaustive union backing is major" {
+test "adding a tag to a non-exhaustive union backing is minor" {
     var old = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, true, 0);
     defer old.deinit();
     var new = try tagsNominalApi(&.{ .{ "Blue", "" }, .{ "Green", "" }, .{ "Red", "" } }, true, 0);
@@ -329,12 +329,49 @@ test "adding a tag to a non-exhaustive union backing is major" {
     try new.normalize();
     var result = try diff_mod.diff(gpa, &old, &new);
     defer result.deinit();
-    // An unannotated consumer function can match on exactly these tags
-    // without a default branch and still accept this type's values.
-    try std.testing.expectEqual(Magnitude.major, result.magnitude);
+    // Every match on the type has a default branch, and only an open tag row
+    // can hold its values, so no consumer depends on its exact tags.
+    try std.testing.expectEqual(Magnitude.minor, result.magnitude);
     try std.testing.expectEqual(@as(usize, 1), result.changes.len);
+    try std.testing.expectEqual(Magnitude.minor, result.changes[0].magnitude);
     try std.testing.expectEqualStrings(":= [Green, Red, ..]", result.changes[0].old_rendered.?);
     try std.testing.expectEqualStrings(":= [Blue, Green, Red, ..]", result.changes[0].new_rendered.?);
+}
+
+test "adding a tag whose payload uses a parameter to a non-exhaustive union backing is minor" {
+    var old = try tagsNominalApi(&.{ .{ "A", "a" }, .{ "C", "" } }, true, 2);
+    defer old.deinit();
+    var new = try tagsNominalApi(&.{ .{ "A", "a" }, .{ "B", "b" }, .{ "C", "" } }, true, 2);
+    defer new.deinit();
+
+    try std.testing.expectEqual(Magnitude.minor, try diffMagnitude(&old, &new));
+}
+
+test "adding a tag while changing a listed tag's payload is major" {
+    var old = try tagsNominalApi(&.{ .{ "A", "a" }, .{ "C", "" } }, true, 1);
+    defer old.deinit();
+    var new = try tagsNominalApi(&.{ .{ "A", "Str" }, .{ "B", "" }, .{ "C", "" } }, true, 1);
+    defer new.deinit();
+
+    try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
+}
+
+test "adding a tag while adding a parameter is major" {
+    var old = try tagsNominalApi(&.{ .{ "A", "a" }, .{ "C", "" } }, true, 1);
+    defer old.deinit();
+    var new = try tagsNominalApi(&.{ .{ "A", "a" }, .{ "B", "b" }, .{ "C", "" } }, true, 2);
+    defer new.deinit();
+
+    try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
+}
+
+test "replacing a tag of a non-exhaustive union backing is major" {
+    var old = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, true, 0);
+    defer old.deinit();
+    var new = try tagsNominalApi(&.{ .{ "Blue", "" }, .{ "Red", "" } }, true, 0);
+    defer new.deinit();
+
+    try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
 }
 
 test "swapping the parameters two payloads use is major" {
@@ -381,10 +418,38 @@ test "declaring a union backing non-exhaustive is major" {
     try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
 }
 
-test "removing a union backing's .. is major" {
+test "removing a union backing's .. is minor" {
     var old = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, true, 0);
     defer old.deinit();
     var new = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, false, 0);
+    defer new.deinit();
+
+    // A consumer's default branches become redundant, which warns.
+    try std.testing.expectEqual(Magnitude.minor, try diffMagnitude(&old, &new));
+}
+
+test "removing a union backing's .. while adding a tag is minor" {
+    var old = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, true, 0);
+    defer old.deinit();
+    var new = try tagsNominalApi(&.{ .{ "Blue", "" }, .{ "Green", "" }, .{ "Red", "" } }, false, 0);
+    defer new.deinit();
+
+    try std.testing.expectEqual(Magnitude.minor, try diffMagnitude(&old, &new));
+}
+
+test "removing a union backing's .. while removing a tag is major" {
+    var old = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, true, 0);
+    defer old.deinit();
+    var new = try tagsNominalApi(&.{.{ "Red", "" }}, false, 0);
+    defer new.deinit();
+
+    try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
+}
+
+test "making a non-exhaustive union backing opaque is major" {
+    var old = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, true, 0);
+    defer old.deinit();
+    var new = try opaqueNominalApi();
     defer new.deinit();
 
     try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
