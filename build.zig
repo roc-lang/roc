@@ -85,7 +85,7 @@ const musl_cross_targets = [_]CrossTarget{
     .{
         .name = "arm32musl",
         .query = .{ .cpu_arch = .arm, .os_tag = .linux, .abi = .musleabihf },
-        .platforms = &.{ "int", "fx" },
+        .platforms = &.{ "int", "fx", "fx-open" },
         .zig_runtime = &.{ "libc.a", "libzigc.a" },
     },
 };

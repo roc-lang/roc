@@ -67,10 +67,6 @@ const targets_fx = [_]TargetInfo{
     .{ .name = "arm64v1musl", .requires_linux = false },
     .{ .name = "x64win", .requires_linux = false },
     .{ .name = "arm64win", .requires_linux = false },
-};
-
-/// `fx` alone of the platforms sharing `targets_fx` lists arm32.
-const targets_fx_with_arm32 = targets_fx ++ [_]TargetInfo{
     .{ .name = "arm32musl", .requires_linux = false },
 };
 
@@ -216,7 +212,7 @@ pub const platforms = [_]PlatformConfig{
     .{
         .name = "fx",
         .base_dir = "test/fx",
-        .targets = &targets_fx_with_arm32,
+        .targets = &targets_fx,
         .test_apps = .{ .spec_list = &fx_test_specs.io_spec_tests },
         .supports_native_exec = true,
         .supports_io_specs = true,
