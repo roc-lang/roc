@@ -285,6 +285,7 @@ pub fn findUnsourcedVariable(
     root: Var,
     context: anytype,
 ) Allocator.Error!?Var {
+    if (!try resultMentionsVariable(gpa, source, root)) return null;
     var view = TypeView.init(gpa, source);
     defer view.deinit();
     var mentioned: MentionedFormals = .{};
@@ -448,6 +449,54 @@ pub fn findUnsourcedVariable(
         if (!available.contains(.{ .scope = obligation.scope, .var_ = obligation.var_ })) return obligation.var_;
     }
     return null;
+}
+
+/// Whether the hosted signature's result mentions a type variable. Every
+/// obligation is a variable in the result, and a nominal's backing reaches the
+/// signature's variables only through the nominal's arguments, so this reads
+/// structure and nominal arguments alone and never opens a backing: a
+/// signature whose result mentions no variable owes nothing.
+fn resultMentionsVariable(gpa: Allocator, source: *const types.Store, root: Var) Allocator.Error!bool {
+    const signature = source.resolveVar(root);
+    const func = switch (signature.desc.content) {
+        .structure => |flat| switch (flat) {
+            .fn_pure, .fn_effectful, .fn_unbound => |func| func,
+            else => return false,
+        },
+        else => return false,
+    };
+    var pending: std.ArrayList(Var) = .empty;
+    defer pending.deinit(gpa);
+    var visited: std.AutoHashMapUnmanaged(Var, void) = .empty;
+    defer visited.deinit(gpa);
+    try pending.append(gpa, func.ret);
+    while (pending.pop()) |var_| {
+        const resolved = source.resolveVar(var_);
+        if ((try visited.getOrPut(gpa, resolved.var_)).found_existing) continue;
+        switch (resolved.desc.content) {
+            .flex, .rigid => return true,
+            .err, .field_presence => {},
+            .alias => |alias| try pending.append(gpa, source.getAliasBackingVar(alias)),
+            .structure => |flat| switch (flat) {
+                .fn_pure, .fn_effectful, .fn_unbound => |inner| {
+                    try pending.appendSlice(gpa, source.sliceVars(inner.args));
+                    try pending.append(gpa, inner.ret);
+                },
+                .nominal_type => |nominal| try pending.appendSlice(gpa, source.sliceNominalArgs(nominal)),
+                .record => |record| {
+                    for (source.getRecordFieldsSlice(record.fields).items(.presence)) |presence| try pending.append(gpa, presence.typeVar());
+                    try pending.append(gpa, record.ext);
+                },
+                .tuple => |tuple| try pending.appendSlice(gpa, source.sliceVars(tuple.elems)),
+                .tag_union => |tag_union| {
+                    for (source.getTagsSlice(tag_union.tags).items(.args)) |tag_args| try pending.appendSlice(gpa, source.sliceVars(tag_args));
+                    try pending.append(gpa, tag_union.ext);
+                },
+                .empty_record, .empty_tag_union => {},
+            },
+        }
+    }
+    return false;
 }
 
 fn at(position: Position, var_: Var) Position {
