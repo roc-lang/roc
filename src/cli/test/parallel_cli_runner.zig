@@ -1157,6 +1157,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .glue_one_tag_heap_payload_alias,
         .glue_zig_bang_record_fields,
         .glue_zig_keyword_tag_names,
+        .glue_zig_allocation_limits,
         .glue_package_nominal_api_alias,
         .glue_nominal_canonical_field,
         .glue_imported_nominal_field,
