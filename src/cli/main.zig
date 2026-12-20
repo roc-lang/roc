@@ -18420,6 +18420,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         runtime_config.target,
         &module_results,
         &total,
+        &source_modules,
     ) catch |err| {
         reporter.fail();
         return err;
@@ -18433,7 +18434,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     reporter.finish();
 
     if (args.repl) |repl| {
-        try renderReplResults(stdout, stderr, module_results.items, repl.kind);
+        try renderReplResults(stdout, stderr, module_results.items, repl);
         if (diag.errors > 0) return error.CompilationFailed;
         if (!total.allPassed()) return error.TestsFailed;
         return;
@@ -18501,24 +18502,30 @@ fn renderReplResults(
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
     module_results: []const CliModuleTestResult,
-    kind: cli_args.ReplInput.Kind,
+    repl: cli_args.ReplInput,
 ) ReportRenderError!void {
     for (module_results) |module_result| {
         for (module_result.results) |result| {
             var events = result.transcript;
             var value: ?[]const u8 = null;
-            if (result.result == .passed and events.len != 0 and events[events.len - 1].kind == .dbg) {
+            if (result.result == .passed and !result.inline_expect and events.len != 0 and events[events.len - 1].kind == .dbg) {
                 value = events[events.len - 1].payload;
                 events = events[0 .. events.len - 1];
             }
             try renderCliTestTranscriptEvents(stderr, stderr, events);
             if (value) |text| {
-                if (!(kind == .effectful and std.mem.eql(u8, text, "{}"))) try stdout.print("{s}\n", .{text});
+                if (!(repl.kind == .effectful and std.mem.eql(u8, text, "{}"))) try stdout.print("{s}\n", .{text});
             }
             if (result.result == .passed) continue;
             if (result.failure_detail) |detail| {
                 try stderr.writeAll(detail);
                 if (detail.len != 0 and detail[detail.len - 1] != '\n') try stderr.writeByte('\n');
+            } else {
+                // An `expect` statement the input ran, whose condition was
+                // false. The expect that holds the input itself ends in
+                // `Bool.True`.
+                const source = if (result.source_env) |env| env.getSourceAll() else repl.source;
+                try stderr.print("This expect failed:\n\n{s}\n", .{source[result.region.start.offset..result.region.end.offset]});
             }
         }
     }
@@ -18657,6 +18664,7 @@ fn runCliIsolatedTests(
     target_config: lir.CheckedPipeline.TargetConfig,
     module_results: *std.ArrayList(CliModuleTestResult),
     total: *CliTestRunSummary,
+    source_modules: *const CliTestSourceModuleMap,
 ) CliMainError!void {
     const temp_dir_path = createUniqueTempDir(ctx) catch |err| {
         return ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
@@ -18706,16 +18714,22 @@ fn runCliIsolatedTests(
     );
     const image_offset = @sizeOf(SharedMemoryAllocator.Header);
     const image_header: *const backend.RunImage.Header = @ptrCast(@alignCast(shm.base_ptr + image_offset));
+    // Every `expect` statement the image can run has a counter in each slot.
+    const slot_layout: ipc.isolated.Layout = .{
+        .event_capacity = ipc.isolated.default_event_capacity,
+        .expect_site_count = @intCast(program.lir_result.expect_sites.items.len),
+    };
     const control_region = try shm.allocator().alignedAlloc(
         u8,
         .of(ipc.isolated.Control),
-        ipc.isolated.regionSize(worker_count, ipc.isolated.default_event_capacity),
+        ipc.isolated.regionSize(worker_count, slot_layout),
     );
     @memset(control_region, 0);
     const control: *ipc.isolated.Control = @ptrCast(control_region.ptr);
     control.* = .{
         .slot_count = worker_count,
-        .event_capacity = ipc.isolated.default_event_capacity,
+        .event_capacity = slot_layout.event_capacity,
+        .expect_site_count = slot_layout.expect_site_count,
         .image_offset = image_offset,
         .image_end = image_header.image_size,
     };
@@ -18811,6 +18825,18 @@ fn runCliIsolatedTests(
             item.reusable = false;
             addCliTestResultToSummary(total, item.result);
             try results.append(ctx.gpa, item);
+
+            // The `expect` statements the root's process ran.
+            if (outcome.expect_counts.len == 0) continue;
+            const counts = try ctx.gpa.alloc(eval.Inspected.ExpectCounts, outcome.expect_counts.len);
+            defer ctx.gpa.free(counts);
+            for (counts, outcome.expect_counts) |*count, observed| count.* = .{ .passed = observed.passed, .failed = observed.failed };
+            const inline_start = results.items.len;
+            try appendInlineExpectResults(ctx, &program.lir_result.store, program.lir_result.expect_sites.items, counts, &results, total, source_modules);
+            for (results.items[inline_start..]) |*inline_item| {
+                inline_item.owner_order = root.root.order;
+                inline_item.reusable = false;
+            }
         }
         const owned_results = try results.toOwnedSlice(ctx.gpa);
         errdefer deinitCliTestResultItems(ctx.gpa, owned_results);

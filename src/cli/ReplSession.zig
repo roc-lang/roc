@@ -92,8 +92,8 @@ module_root: []const u8 = ".",
 program_runner: ?ProgramRunner = null,
 
 /// The text every program of the session begins with, when the session has a
-/// root module that brings packages or a platform (design.md "Isolated
-/// Effects"). Such a program is an app the package pipeline resolves, checks
+/// root module that brings packages or a platform (design.md "`roc repl`
+/// Sessions"). Such a program is an app the package pipeline resolves, checks
 /// and runs, so every input of the session goes to `program_runner`, which is
 /// then required. Owned by the session.
 root_program: ?[]u8 = null,

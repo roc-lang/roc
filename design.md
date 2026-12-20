@@ -35449,6 +35449,16 @@ process's termination, with no inference from output text:
 | `assigned` | any | failed: the host never called `roc_isolated_run` |
 | `runner_failed` | any | failed: the shim could not load the program |
 
+An `expect!` root is lowered as a test root, so every `expect` statement its
+image can run is an expect site with a dense id, exactly as for a pure test,
+and the generated code reports each execution through `roc_expect_observed`.
+In an isolated-effects process the shim resolves that symbol to a counter of
+its slot: the control block records the image's expect site count, and each
+slot holds one pair of pass and fail counts per site after its event bytes.
+The compiler command reads the counts when the process has exited and reports
+them through the same inline-expect results an in-process test produces, owned
+by the root whose process ran them.
+
 `dbg` and inline `expect` events are replayed in order from the slot. What the
 process wrote to stdout and stderr is part of a failing root's report and is
 printed immediately before it; a passing root's output is discarded. Results
