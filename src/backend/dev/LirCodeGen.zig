@@ -30204,7 +30204,8 @@ test "arm32 crashes when a zero-sized list grows past the target's longest list"
     try want.cmpRegReg(.r5, .r0);
     const code = cg.codegen.getCode();
     try std.testing.expect(std.mem.startsWith(u8, code, want.buf.items));
-    try std.testing.expectEqual(@backingInt(arm32.Condition.hi), code[want.buf.items.len + 3] >> 4);
+    const branch = std.mem.readInt(u32, code[want.buf.items.len..][0..4], .little);
+    try std.testing.expectEqual(@backingInt(arm32.Condition.hi), branch >> 28);
 }
 
 test "arm32 copies 8, 16 and 24-byte values with every byte loaded before any is stored" {
