@@ -5578,10 +5578,17 @@ The rules:
   refutable destructure is, including empirical validation of a top-level
   destructure by compile-time evaluation.
 - A match that misses the unlisted tags is reported even when a compile-time
-  root evaluated it without reaching a missing case
-  (`finishPendingExhaustiveness`): those tags are missing because the type may
-  gain them, which no value decides. A miss that evaluation does reach is
-  reported once, empirically, as for any other match.
+  root evaluated it without reaching a missing case, or a failed root never
+  reached it, or no evaluation runs at all
+  (`PendingStaticExhaustiveness.missesUnlistedTags`, read by
+  `finishPendingExhaustiveness`, `discardPendingStaticExhaustiveness`, and
+  `flushPendingStaticExhaustiveness`): those tags are missing because the type
+  may gain them, which no value decides. A miss that evaluation does reach is
+  reported once, empirically, as for any other match. Whether a match misses
+  them does not depend on how many missing patterns the report lists: past
+  `max_listed_missing`, the walk keeps going until it finds such a row or
+  checks every matrix, when a value of the scrutinee can hold a
+  non-exhaustive type (`CheckResult.unlisted_tags_type`).
 - For exhaustiveness and redundancy the type is always potentially inhabited,
   whatever its listed tags' payloads are, since a later version may add a tag
   with a value. So `Never := [..]` makes `Try(Str, Never)` need an `Err`

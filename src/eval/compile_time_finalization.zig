@@ -8152,9 +8152,7 @@ pub fn finishPendingExhaustiveness(module: *const checked.CheckedModuleArtifact,
             .runtime_reachable => true,
             .compile_time_only, .not_pending => pending.mode == .static,
         } else pending.mode == .static;
-        const misses_unlisted_tags = pending.problem == .non_exhaustive_match and
-            pending.problem.non_exhaustive_match.unlisted_tags_type.count != 0;
-        if (decided_statically or misses_unlisted_tags) _ = try store.appendProblem(pending.problem);
+        if (decided_statically or pending.missesUnlistedTags()) _ = try store.appendProblem(pending.problem);
     }
     store.pending_static_exhaustiveness.items.len = retained;
 }

@@ -281,6 +281,9 @@ unwrap = |single| {
 }
 ```
 
+Like any other pattern outside `match`, one of these is allowed on a value
+[computed at compile time](compile-time#patterns-on-compile-time-values) that turns out to match it.
+
 Apart from matching, the `..` changes nothing. Creating values,
 [compiler-derived methods](static-dispatch#compiler-derived-methods), and the
 [memory layout](#memory-layout) are all exactly the same as for the same declaration without

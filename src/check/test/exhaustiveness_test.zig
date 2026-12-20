@@ -1918,6 +1918,42 @@ test "non-exhaustive nominal - a nested position needs a default branch too" {
     try test_env.assertOneTypeProblemMsgContains("Non Exhaustive Match", "is declared non-exhaustive");
 }
 
+test "non-exhaustive nominal - unlisted tags are explained past the missing patterns a report lists" {
+    const source =
+        \\Letter := [A, B, C, D, E, F, G, H, I, J, K, L, ..]
+        \\
+        \\name : Letter -> Str
+        \\name = |letter| match letter {
+        \\    A => "a"
+        \\    B => "b"
+        \\    C => "c"
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeProblemMsgContains("Non Exhaustive Match", "is declared non-exhaustive");
+}
+
+test "non-exhaustive nominal - a nested type's unlisted tags are explained past the listed missing patterns" {
+    const source =
+        \\Origin := [ListMap, IterMap, ..]
+        \\
+        \\Letter := [A, B, C, D, E, F, G, H, I, J, K]
+        \\
+        \\name : (Letter, Origin) -> Str
+        \\name = |pair| match pair {
+        \\    (A, _) => "a"
+        \\    (K, ListMap) => "k list map"
+        \\    (K, IterMap) => "k iter map"
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeProblemMsgContains("Non Exhaustive Match", "is declared non-exhaustive");
+}
+
 test "non-exhaustive nominal - a match on a constructed value still needs a default branch" {
     const source =
         \\Origin := [ListMap, IterMap, ..]
