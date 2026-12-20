@@ -3235,6 +3235,9 @@ const ExhaustiveCtx = struct {
     stopped: bool = false,
     /// `reachOpenTails` by type root.
     reached: std.AutoHashMapUnmanaged(Var, []const ReachedTail) = .empty,
+    /// Whether the walk goes on past the listed rows to find
+    /// `unlisted_tags_type`.
+    finds_unlisted_tags: bool,
     /// The first non-exhaustive nominal type whose unlisted tags a missing
     /// row needs, found whether or not that row is listed.
     unlisted_tags_type: ?Ident.Idx = null,
@@ -3271,7 +3274,7 @@ const ExhaustiveCtx = struct {
         // Whether the match misses unlisted tags decides how it is reported,
         // so the walk goes on until it finds such a row or checks every
         // matrix.
-        if (ctx.found > max_listed_missing and ctx.unlisted_tags_type == null) {
+        if (ctx.finds_unlisted_tags and ctx.found > max_listed_missing and ctx.unlisted_tags_type == null) {
             if (ctx.reaches_unlisted_tags == null) ctx.reaches_unlisted_tags = try ctx.reachesUnlistedTags(ctx.scrutinee_type);
             if (ctx.reaches_unlisted_tags.?) return false;
         }
@@ -3912,6 +3915,9 @@ const WalkRun = struct {
                 .closed = closed,
                 .closed_list = try run.allocator.dupe(Var, closed_list),
                 .finds_open_tails = finds != .none,
+                // Only a walk whose rows a report can use says whether the
+                // match misses unlisted tags.
+                .finds_unlisted_tags = finds != .only,
             },
             .rows = &.{},
         };
