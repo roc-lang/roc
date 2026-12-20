@@ -429,7 +429,8 @@ test "a control block that overruns its mapping is rejected" {
 }
 
 test "a slot counts its expect sites apart from its neighbors" {
-    const layout: Layout = .{ .event_capacity = 13, .expect_site_count = 3 };
+    // An event capacity that leaves the counts needing padding.
+    const layout: Layout = .{ .event_capacity = 29, .expect_site_count = 3 };
     var storage: [regionSize(2, layout)]u8 align(@alignOf(Control)) = undefined;
     @memset(&storage, 0);
     const control: *Control = @ptrCast(&storage);
