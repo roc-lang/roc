@@ -1573,6 +1573,43 @@ fn writeWhereMethodBody(
             next_ctx = next_ctx.extend(tmp, self.types.str_id);
         },
     }
+    if (reader.intRangeAtMost(u8, 0, 2) == 0) {
+        // Keep the polymorphic `.boxy` `arg0` value live across a mutable
+        // `var` join/branch so ARC dismantle joins and `dyn.desc` slot
+        // lifetimes are exercised on type-erased values.
+        const tv0 = try self.types.makeTypeVar(0);
+        const dyn_sym = syms.fresh(.mutable_var);
+        try self.writeIndent(2);
+        try self.write("var ");
+        try self.writeSymbol(dyn_sym);
+        try self.write(" = if (");
+        if (where_kind == .is_eq or where_kind == .hash_eq) {
+            try self.writeSymbol(tmp);
+        } else {
+            try self.write("Str.is_empty(");
+            try self.writeSymbol(tmp);
+            try self.write(")");
+        }
+        try self.write(") (");
+        try self.writeSymbol(arg0);
+        try self.write(") else (");
+        try self.writeSymbol(arg0);
+        try self.write(")\n");
+        if (reader.boolean()) {
+            try self.writeIndent(2);
+            try self.write("if ");
+            try self.genExpr(self.types.bool_id, next_ctx, 0, visible_methods, reader, syms);
+            try self.write(" {\n");
+            try self.writeIndent(3);
+            try self.writeSymbol(dyn_sym);
+            try self.write(" = ");
+            try self.writeSymbol(arg0);
+            try self.write("\n");
+            try self.writeIndent(2);
+            try self.write("}\n");
+        }
+        next_ctx = next_ctx.extend(dyn_sym, tv0);
+    }
     try self.writeIndent(2);
     try self.genExpr(result_type, next_ctx, fuel, visible_methods, reader, syms);
     try self.write("\n");
@@ -2684,6 +2721,16 @@ fn writeReceiverMethodCall(self: *Self, result_type: TypeId, ctx: ExprContext, f
 
 /// Emit a data-driven builtin call selected from `Builtins.inventory`.
 fn writeBuiltinCall(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!bool {
+    if (self.types.get(result_type) == .list and !self.errors.hasBudget() and Builtins.has_list_sublist and reader.intRangeAtMost(u8, 0, 4) == 0) {
+        try self.write("List.sublist(");
+        try self.writeTypedExpr(result_type, ctx, fuel, visible_methods, reader, syms);
+        try self.write(", { start: ");
+        try self.writeSmallOrBoundaryU64(reader);
+        try self.write(", len: ");
+        try self.writeSmallOrBoundaryU64(reader);
+        try self.write(" })");
+        return true;
+    }
     const pool = self.modules[self.current_module].pool[0..self.modules[self.current_module].pool_len];
     const matched = (try Builtins.selectMatching(&self.types, result_type, ctx, pool, reader)) orelse return false;
 
@@ -3311,27 +3358,81 @@ fn writeMatchElimExpr(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: 
             return true;
         },
         .list => |elem| {
-            if (reader.boolean()) {
-                // `match List.get(list, idx) { Ok(v) => ..., Err(_) => ... }`
-                const ok_sym = syms.fresh(.value);
-                try self.write("match List.get(");
-                try self.writeTypedExpr(scrut_type, ctx, fuel, visible_methods, reader, syms);
-                try self.write(", ");
-                try Literals.writePrimitiveLiteral(&self.types, self.currentOutput(), self.allocator, reader, self.types.u64_id);
-                try self.write(") {\n");
-                try self.writeIndent(2);
-                try self.write("Ok(");
-                try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, ok_sym, elem);
-                try self.write(") => ");
-                try self.genExpr(result_type, ctx.extend(ok_sym, elem), fuel, visible_methods, reader, syms);
-                try self.write("\n");
-                try self.writeIndent(2);
-                try self.write("Err(_) => ");
-                try self.genExpr(result_type, ctx, fuel, visible_methods, reader, syms);
-                try self.write("\n");
-                try self.writeIndent(1);
-                try self.write("}");
-                return true;
+            switch (reader.intRangeAtMost(u8, 0, 4)) {
+                0 => {
+                    // `match List.get(list, idx) { Ok(v) => ..., Err(_) => ... }`
+                    const ok_sym = syms.fresh(.value);
+                    try self.write("match List.get(");
+                    try self.writeTypedExpr(scrut_type, ctx, fuel, visible_methods, reader, syms);
+                    try self.write(", ");
+                    try self.writeSmallOrBoundaryU64(reader);
+                    try self.write(") {\n");
+                    try self.writeIndent(2);
+                    try self.write("Ok(");
+                    try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, ok_sym, elem);
+                    try self.write(") => ");
+                    try self.genExpr(result_type, ctx.extend(ok_sym, elem), fuel, visible_methods, reader, syms);
+                    try self.write("\n");
+                    try self.writeIndent(2);
+                    try self.write("Err(_) => ");
+                    try self.genExpr(result_type, ctx, fuel, visible_methods, reader, syms);
+                    try self.write("\n");
+                    try self.writeIndent(1);
+                    try self.write("}");
+                    return true;
+                },
+                1 => if (Builtins.has_list_set and self.types.isInhabited(elem, ctx)) {
+                    // `match List.set(list, idx, val) { Ok(v) => ..., Err(_) => ... }`
+                    const ok_sym = syms.fresh(.value);
+                    try self.write("match List.set(");
+                    try self.writeTypedExpr(scrut_type, ctx, fuel, visible_methods, reader, syms);
+                    try self.write(", ");
+                    try self.writeSmallOrBoundaryU64(reader);
+                    try self.write(", ");
+                    try self.genExpr(elem, ctx, 0, visible_methods, reader, syms);
+                    try self.write(") {\n");
+                    try self.writeIndent(2);
+                    try self.write("Ok(");
+                    try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, ok_sym, scrut_type);
+                    try self.write(") => ");
+                    try self.genExpr(result_type, ctx.extend(ok_sym, scrut_type), fuel, visible_methods, reader, syms);
+                    try self.write("\n");
+                    try self.writeIndent(2);
+                    try self.write("Err(_) => ");
+                    try self.genExpr(result_type, ctx, fuel, visible_methods, reader, syms);
+                    try self.write("\n");
+                    try self.writeIndent(1);
+                    try self.write("}");
+                    return true;
+                },
+                2 => if (Builtins.has_list_update) {
+                    // `match List.update(list, idx, |item| ...) { Ok(v) => ..., Err(_) => ... }`
+                    const ok_sym = syms.fresh(.value);
+                    const item_sym = syms.fresh(.value);
+                    try self.write("match List.update(");
+                    try self.writeTypedExpr(scrut_type, ctx, fuel, visible_methods, reader, syms);
+                    try self.write(", ");
+                    try self.writeSmallOrBoundaryU64(reader);
+                    try self.write(", |");
+                    try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, item_sym, elem);
+                    try self.write("| ");
+                    try self.genExpr(elem, ctx.extend(item_sym, elem), 0, visible_methods, reader, syms);
+                    try self.write(") {\n");
+                    try self.writeIndent(2);
+                    try self.write("Ok(");
+                    try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, ok_sym, scrut_type);
+                    try self.write(") => ");
+                    try self.genExpr(result_type, ctx.extend(ok_sym, scrut_type), fuel, visible_methods, reader, syms);
+                    try self.write("\n");
+                    try self.writeIndent(2);
+                    try self.write("Err(_) => ");
+                    try self.genExpr(result_type, ctx, fuel, visible_methods, reader, syms);
+                    try self.write("\n");
+                    try self.writeIndent(1);
+                    try self.write("}");
+                    return true;
+                },
+                else => {},
             }
             const tail_sym = syms.fresh(.value);
             try self.write("match ");
@@ -4336,6 +4437,14 @@ fn recordTypeError(self: *Self, err: TypeError) void {
 
 pub fn writeType(self: *Self, typ: TypeId) std.mem.Allocator.Error!void {
     try self.types.writeTypeTo(self.currentOutput(), self.allocator, typ);
+}
+
+fn writeSmallOrBoundaryU64(self: *Self, reader: *FuzzReader) std.mem.Allocator.Error!void {
+    if (reader.boolean()) {
+        try self.currentOutput().print(self.allocator, "{d}.U64", .{reader.intRangeAtMost(u8, 0, 3)});
+    } else {
+        try Literals.writePrimitiveLiteral(&self.types, self.currentOutput(), self.allocator, reader, self.types.u64_id);
+    }
 }
 
 pub fn writeSymbol(self: *Self, symbol: Symbol) std.mem.Allocator.Error!void {
