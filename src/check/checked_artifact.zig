@@ -1179,6 +1179,11 @@ pub const RootRequestKind = enum(u8) {
     dev_expr,
     compile_time_constant,
     compile_time_callable,
+    /// A top-level `expect!`. It has the `test_expect` ABI and is run only
+    /// by `roc test`, in a process linked with the platform's
+    /// isolated-effects host; nothing evaluates it at compile time or in the
+    /// compiler's own process.
+    test_expect_effectful,
 };
 
 /// Public `RootAbi` declaration.
@@ -1275,11 +1280,16 @@ pub const RootRequestTable = struct {
     /// evaluation schedule consumed by checking finalization; temporary
     /// dependency edges used to compute it are not stored.
     compile_time_requests: collections.SafeList(RootRequest) = .{},
+    /// Every top-level `expect!` request, in request order. Publication
+    /// records them as it visits each request, so a consumer that needs only
+    /// these never scans `requests` for them.
+    effectful_expect_requests: collections.SafeList(RootRequest) = .{},
 
     pub const Serialized = extern struct {
         requests: SerializedSlice(RootRequest) = .{},
         runtime_requests: SerializedSlice(RootRequest) = .{},
         compile_time_requests: SerializedSlice(RootRequest) = .{},
+        effectful_expect_requests: SerializedSlice(RootRequest) = .{},
         const Serde = artifact_serialize.SliceStoreSerde(RootRequestTable, @This());
         pub const serialize = Serde.serialize;
         pub const deserialize = Serde.deserialize;
@@ -1395,7 +1405,7 @@ pub const RootRequestTable = struct {
                 .kind = switch (root.kind) {
                     .constant, .hoisted_constant, .hoisted_validation, .numeral_conversion, .quote_conversion, .interpolation_conversion, .literal_argument => .compile_time_constant,
                     .callable_binding => .compile_time_callable,
-                    .expect => .test_expect,
+                    .expect => if (root.effectful_expect) .test_expect_effectful else .test_expect,
                     .repl_expr => .repl_expr,
                 },
                 .source = root.source,
@@ -1483,12 +1493,13 @@ pub const RootRequestTable = struct {
         const compile_time_requests = try active_schedule.toOwnedSlice(allocator);
         errdefer allocator.free(compile_time_requests);
 
-        const runtime_requests = try collectRuntimeRootRequests(allocator, all_requests);
+        const subsets = try collectRootRequestSubsets(allocator, all_requests);
 
         return .{
             .requests = .fromOwnedSlice(all_requests),
-            .runtime_requests = .fromOwnedSlice(runtime_requests),
+            .runtime_requests = .fromOwnedSlice(subsets.runtime),
             .compile_time_requests = .fromOwnedSlice(compile_time_requests),
+            .effectful_expect_requests = .fromOwnedSlice(subsets.effectful_expects),
         };
     }
 
@@ -1529,19 +1540,31 @@ fn compileTimeRootIdForSourceAndRequestKind(
     return null;
 }
 
-fn collectRuntimeRootRequests(
+const RootRequestSubsets = struct {
+    runtime: []RootRequest,
+    effectful_expects: []RootRequest,
+};
+
+/// The subsets of `requests` a `RootRequestTable` stores beside them, both
+/// in request order.
+fn collectRootRequestSubsets(
     allocator: Allocator,
     requests: []const RootRequest,
-) Allocator.Error![]RootRequest {
+) Allocator.Error!RootRequestSubsets {
     var runtime_requests = std.ArrayList(RootRequest).empty;
     errdefer runtime_requests.deinit(allocator);
+    var effectful_expects = std.ArrayList(RootRequest).empty;
+    errdefer effectful_expects.deinit(allocator);
 
     for (requests) |request| {
+        if (request.kind == .test_expect_effectful) try effectful_expects.append(allocator, request);
         if (request.abi == .compile_time or request.requires_pairing) continue;
         try runtime_requests.append(allocator, request);
     }
 
-    return try runtime_requests.toOwnedSlice(allocator);
+    const runtime = try runtime_requests.toOwnedSlice(allocator);
+    errdefer allocator.free(runtime);
+    return .{ .runtime = runtime, .effectful_expects = try effectful_expects.toOwnedSlice(allocator) };
 }
 
 const CompileTimeRequestScheduleEntry = struct {
@@ -1576,7 +1599,7 @@ fn collectCompileTimeRootRequests(
     defer entries.deinit(allocator);
 
     for (requests) |request| {
-        if (request.abi != .compile_time and !(include_expects and request.abi == .test_expect)) continue;
+        if (request.abi != .compile_time and !(include_expects and request.kind == .test_expect)) continue;
         const root_id = compileTimeRootIdForRequest(compile_time_roots, request);
         var scheduled = request;
         // A root whose type mentions a platform's abstract type is evaluated
@@ -2428,7 +2451,7 @@ fn compileTimeRootKindMatchesRequest(
     return switch (root_kind) {
         .constant, .hoisted_constant, .hoisted_validation => request_kind == .compile_time_constant,
         .callable_binding => request_kind == .compile_time_callable,
-        .expect => request_kind == .test_expect,
+        .expect => request_kind == .test_expect or request_kind == .test_expect_effectful,
         .repl_expr => request_kind == .repl_expr,
         .numeral_conversion, .quote_conversion, .interpolation_conversion, .literal_argument => request_kind == .compile_time_constant,
     };
@@ -2439,8 +2462,10 @@ fn verifyRootRequestSubsets(root_requests: RootRequestTable) void {
 
     var runtime_index: usize = 0;
     var compile_time_count: usize = 0;
+    var effectful_expect_count: usize = 0;
 
     for (root_requests.requests.items()) |request| {
+        if (request.kind == .test_expect_effectful) effectful_expect_count += 1;
         if (request.requires_pairing) continue;
         if (request.abi == .compile_time) {
             if (!request.evaluation_complete) compile_time_count += 1;
@@ -2457,6 +2482,9 @@ fn verifyRootRequestSubsets(root_requests: RootRequestTable) void {
 
     if (runtime_index != root_requests.runtime_requests.items().len) {
         base.invariant("checked artifact invariant violated: runtime root request subset has extra entries", .{});
+    }
+    if (effectful_expect_count != root_requests.effectful_expect_requests.items().len) {
+        base.invariant("checked artifact invariant violated: effectful expect root request subset does not match the requests", .{});
     }
     if (compile_time_count != root_requests.compile_time_requests.items().len) {
         base.invariant("checked artifact invariant violated: compile-time root request subset has extra entries", .{});
@@ -25825,7 +25853,9 @@ pub fn pairCheckedPlatform(
         .const_value => {},
     };
     result.root_requests.requests = .fromOwnedSlice(try roots.toOwnedSlice(session));
-    result.root_requests.runtime_requests = .fromOwnedSlice(try collectRuntimeRootRequests(session, result.root_requests.requests.items()));
+    const subsets = try collectRootRequestSubsets(session, result.root_requests.requests.items());
+    result.root_requests.runtime_requests = .fromOwnedSlice(subsets.runtime);
+    result.root_requests.effectful_expect_requests = .fromOwnedSlice(subsets.effectful_expects);
     var schedule = std.ArrayList(RootRequest).empty;
     for (result.root_requests.requests.items()) |request| {
         // A paired platform may inherit a semantically completed value but
@@ -27032,6 +27062,9 @@ pub const CompileTimeRoot = struct {
     /// reads other constants, each one the writer completes too, so the
     /// writer completes the ones its own module holds first.
     reads_constants: bool = false,
+    /// For an `expect` root: the statement is an `expect!`, whose body may
+    /// run effects.
+    effectful_expect: bool = false,
 
     /// The payload available to this strategy. A completed function in the
     /// other strategy's representation is still pending for this producer.
@@ -27835,6 +27868,7 @@ pub const CompileTimeRootTable = struct {
                 module_index,
                 statement_idx,
                 stmt.body,
+                stmt.kind,
             );
         }
 
@@ -28060,6 +28094,7 @@ pub const CompileTimeRootTable = struct {
         guarded: bool = false,
         literal_argument: ?LiteralArgumentRoot = null,
         completion: CompileTimeRootCompletion = .evaluate,
+        effectful_expect: bool = false,
     };
 
     /// Collect one top-level `expect` as a test root. Expects evaluated inside
@@ -28072,6 +28107,7 @@ pub const CompileTimeRootTable = struct {
         module_index: *const ModuleIndex,
         statement_idx: CIR.Statement.Idx,
         body_expr: CIR.Expr.Idx,
+        kind: CIR.ExpectKind,
     ) Allocator.Error!void {
         try appendCompileTimeRoot(roots, allocator, .{
             .module_idx = module.moduleIndex(),
@@ -28081,6 +28117,7 @@ pub const CompileTimeRootTable = struct {
             .expr = reachedRootExpr(module_index, body_expr),
             .checked_type = try checkedTypeIdForVar(allocator, module, checked_types, ModuleEnv.varFrom(body_expr)),
             .payload = .expect,
+            .effectful_expect = kind == .effectful,
         });
     }
 
@@ -28110,6 +28147,7 @@ pub const CompileTimeRootTable = struct {
             .guarded = entry.guarded,
             .literal_argument = entry.literal_argument,
             .completion = entry.completion,
+            .effectful_expect = entry.effectful_expect,
         }) catch |err| {
             if (entry.hoisted_body) |body| hoist_roots.deinitBody(allocator, body);
             return err;
@@ -35114,7 +35152,7 @@ pub const CheckedModuleArtifact = struct {
             // POD inline `key`/`source_hash`/`module_identity` contribute 0. Fixed at
             // compile time, independent of stored data size. Bodies are the module's
             // CIR, so no body column contributes a pointer.
-            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 241);
+            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 242);
         }
 
         /// Every field but the inline POD `key`, `source_hash`, and
@@ -36501,6 +36539,7 @@ pub const CheckedModuleArtifact = struct {
                 }
             }
             if (request.kind == .test_expect or
+                request.kind == .test_expect_effectful or
                 request.kind == .compile_time_constant or
                 request.kind == .compile_time_callable)
             {
@@ -38389,6 +38428,7 @@ fn scanLoweringVisibleNames(module_env: *const ModuleEnv, visitor: anytype) Allo
             .diag_redundant_exposed,
             .diag_if_expr_without_else,
             .diag_break_outside_loop,
+            .diag_effectful_expect_not_top_level,
             .diag_infinite_loop_never_exits,
             .diag_trailing_try_suffix,
             .diag_return_outside_fn,
@@ -41537,8 +41577,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0xAD, 0x83, 0x4F, 0x6F, 0x54, 0xCC, 0x03, 0x7E, 0x6E, 0xFB, 0x57, 0xFF, 0x9C, 0xA5, 0x09, 0x78,
-        0xED, 0xE7, 0x3B, 0xA1, 0x7C, 0xE3, 0x87, 0x3A, 0x6E, 0x08, 0xDE, 0xFC, 0xA5, 0xD5, 0x08, 0xA4,
+        0xD1, 0xF3, 0x3F, 0xDF, 0xEC, 0xF8, 0xBD, 0x03, 0x21, 0x74, 0x41, 0x04, 0x8E, 0xFE, 0x29, 0xE7,
+        0xFD, 0x70, 0xB4, 0x44, 0x71, 0xCF, 0x54, 0x11, 0x59, 0x21, 0x95, 0x1D, 0x8B, 0x6E, 0x48, 0xDF,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }

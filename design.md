@@ -35247,7 +35247,8 @@ name, natural C ABI signature, ownership rule, or generated glue declaration.
 Every hosted lambda a module holds is one of its recorded hosted definitions
 (`ModuleEnv.hosted_defs`), and so has a row in the checked module's hosted
 procedure table: the platform declarations the hosted transform rewrote, and
-the `echo!` canonicalization gives a default app. That table is the only
+the `echo!` canonicalization gives a default app, whose host symbol is the
+default platform's `roc_default_echo_line`. That table is the only
 source of a hosted procedure's host symbol and dispatch slot, so a hosted
 lambda outside it could not be lowered. A default app compiled without its
 staged platform (as `roc test` compiles it) has no platform header in scope,
@@ -35278,6 +35279,255 @@ root requests such as `test` do not require an application entrypoint.
 Preparation uses only parser state and releases it before compilation. It does
 not allocate a type store, run an extra checking pass, or retain dependency ASTs.
 Checking remains responsible for validating implementations and entrypoint types.
+
+## Isolated Effects
+
+A top-level `expect!` is a test whose body may perform effects. It is the only
+construct that runs effects outside an application's entrypoints. `roc test`
+runs it with the machinery in this section, and `roc repl` runs an effectful
+input by writing it as one ("Effectful `roc repl` Inputs").
+
+### The `expect!` Root
+
+`expect!` is the effectful kind of the expect statement in the parse AST and
+in CIR; the kind is explicit data from the tokenizer onward and is never
+inferred from the body. Canonicalization accepts it only at the top level of a module and
+reports "Effectful Expect Not At Top Level" anywhere else. Checking gives its
+body the same `Bool` requirement and the same `?` treatment as a top-level
+`expect`, but in an effectful context, and records it as a root of kind
+`test_expect_effectful`.
+
+Publication writes the `expect!` requests of a module to
+`RootRequestTable.effectful_expect_requests` as it collects the module's other
+root request subsets, so a consumer that needs a module's `expect!`s reads
+that list instead of scanning every root.
+
+That root kind is never a compile-time root. Checking does not evaluate it,
+`roc check`, `roc build` and `roc run` never lower it, and no lowered program
+other than a `roc test` runtime program contains it. Its results are an
+observation of the outside world, so they are never written to a test outcome
+file ("Test outcome files") and a warm `roc test` runs every selected `expect!`
+again.
+
+`roc test --pure=<only|included|excluded>` selects which root kinds the test
+plan holds: `included` (the default) plans both, `only` plans `expect` roots
+alone, and `excluded` plans `expect!` roots alone. The selection is applied
+when the plan is built; roots it leaves out are checked and nothing else.
+
+### Isolated Hosts
+
+An `expect!` needs a host for its hosted calls and its memory, and it must not
+run the application. A platform that supports it therefore declares, in its
+`targets` header section, the link inputs of a second executable for each
+target, its *isolated-effects host*:
+
+- `isolated: { "a": "b", ... }` is one substitution map for the whole header.
+  A target whose `inputs` list contains the file `a` has an isolated link equal
+  to its `inputs` with `a` replaced by `b`.
+- `isolated_inputs: [...]` on a target is that target's whole isolated link and
+  takes precedence over the map.
+
+`TargetsConfig.fromAST` resolves both into `TargetLinkSpec.isolated()`, which is
+null for a target with neither. It rejects a substitution that names no input
+of any target it could apply to (one without its own `isolated_inputs`), a file substituted twice, a file replaced by itself, and
+anything that is not a file name, as "Invalid Isolated Inputs". A target
+supports isolated effects exactly when `isolated()` is non-null, and a platform
+supports them when any of its targets does
+(`TargetsConfig.supportsIsolatedEffects`).
+
+An isolated link is used by `roc test` alone. No build or run link reads the
+isolated files, so nothing in an isolated host reaches a program a user ships.
+
+The isolated host is an ordinary host in every respect except its process
+entry. It defines the same Host Symbol ABI symbols and the same hosted symbols.
+Its entry performs the platform's setup, calls `roc_isolated_run` exactly once,
+and tears down:
+
+```c
+bool roc_isolated_run(void);
+```
+
+The compiler defines `roc_isolated_run` in every isolated link. It takes no
+arguments and no callback: which root to run and where to record what happened
+are both found by the compiler's own code. It returns true when the root ran to
+its end and false when the Roc code crashed, in which case the root's
+allocations were abandoned and a leak-checking host must not check.
+
+### Which Host Runs An `expect!`
+
+`roc test` selects the host from explicit build data, in this order:
+
+1. The build has no platform root (a type module, a package, or a headerless
+   default app, which `roc test` does not stage with the echo platform): the
+   compiler's default platform is the host. Its link is the default startup
+   object, a generated object defining `roc_default_start_main` as a call of
+   `roc_isolated_run` that returns 0, and the default runtime inputs. The
+   synthetic `echo!` hosted lambda of a default app carries the default
+   platform's own symbol (`roc_default_echo_line`), so its hosted call resolves
+   against that host with no table.
+2. The build has a platform root with a target the host machine runs that
+   declares an isolated link: the first such target, in the order the default
+   `roc` command considers targets, is the host.
+3. The platform supports isolated effects, but on no target the host machine
+   runs: `roc test` reports `isolated_effects_unsupported` and runs no
+   `expect!`.
+4. The platform supports isolated effects for no target: every `expect!` in a
+   package the command tests is reported by checking as "Platform Cannot Run
+   Effectful Expects" (`BuildEnv.reportEffectfulExpectsWithoutIsolatedHost`),
+   by every command, since no command could ever run it. `roc test` plans no
+   `expect!` roots in that case.
+
+There is no fifth case and no attempt to run an `expect!` under a regular
+host.
+
+### The Test Process
+
+`roc test` lowers the selected `expect!` roots to dev machine code as one
+`RunImage`, whatever `--opt` the command was given: under `.lss` they are part
+of the command's shared test program, and under `.boxy` they are lowered
+through `lowerBoxyRuntime` as their own program. The isolated executable is the
+isolated host linked with the machine-code shim as `app`, the same shim a dev
+`roc run` links, and is cached under the same content-addressed scheme as a
+run shim, keyed additionally by the isolated inputs.
+
+The image and a control region are published in one shared-memory mapping
+(`src/ipc/isolated.zig`). The control region is a `Control` header followed by
+`slot_count` slots, where `slot_count` is the number of jobs the command runs
+at once, capped by the number of roots. A slot holds its state, the ordinal of
+the entrypoint to run, the `Bool` it returned, the source region of a failing
+`?`, whether a checked compilation error was reached, and a bounded event
+buffer of `dbg`, inline `expect` failure and crash records.
+
+Each slot has its own path to the executable in its own directory, with a coordination file beside it naming the mapping, its
+size, the control region's offset and the slot index. A process finds its coordination file from its own
+executable path, as a dev `roc run` does, so a slot is bound to a process by
+where the process was started from, with no argument, environment variable or
+inherited descriptor number the host would have to pass through. On Linux the
+slot's path is a hard link to the one linked executable, since a Linux process
+is told the path it was started from. Other systems may name any link of a
+file that has several, so there each slot's path is a copy.
+
+For each root, a worker thread owning a slot resets the slot with the root's
+ordinal (`Slot.assign`), starts the slot's executable with no stdin and with
+stdout and stderr writing to two files in the slot's directory
+(`Stdio.captured`), waits for it to exit, and only then reads the slot and
+the first mebibyte of each file. Files instead of pipes mean the wait ends
+when the process does, whatever it left running, and that a process never
+stalls on a full pipe.
+A slot is therefore never read and written at the same time and needs no
+synchronization beyond process exit.
+
+Inside the process, the shim's `roc_isolated_run`:
+
+1. maps the shared mapping, copies the image into private memory and relocates
+   it there, so concurrent processes never share writable image pages;
+2. resolves the image's imports by name against the process, exactly as a dev
+   run does;
+3. replaces the `dbg`, `expect_failed` and `crashed` entries of the `RocOps`
+   table, and the symbol-level diagnostics the builtins call
+   (`in_process_host.redirectSymbolDiagnostics`, and
+   `roc_desc_redirect_diagnostics` for the Boxy runtime's own copy when the
+   image links it), with recorders that write into the slot, leaving
+   allocation and hosted calls to the host;
+4. marks the slot `running`, saves a return point, and calls the root's
+   entrypoint;
+5. on a normal return stores the `Bool` and marks the slot `returned`; on a
+   crash the recorder marks it `crashed` and jumps back to the saved return
+   point, and `roc_isolated_run` returns false.
+
+`RocOps.crash`, `dbg` and `expectFailed` always dispatch through the table,
+including in code compiled into a platform archive, which is what lets step 3
+take effect for every caller. The host's `roc_dbg`, `roc_expect_failed` and
+`roc_crashed` are consequently not called in an isolated process on any host
+the compiler runs on; a target without a return-point implementation ends a
+crashed process through the host's `roc_crashed` after recording it, as does
+a crash on a host thread other than the one that called `roc_isolated_run`,
+which has no frame of that call to return to. The slot's final state is
+decided once, by whichever of the return and the first crash comes first.
+
+The last part of a slot's event buffer (`crashReserve`) takes crash records
+only, and a crash record that does not fit is cut to the space left instead
+of dropped, so no number of `dbg` events keeps a crash from being reported.
+
+A failing top-level expect body lowers to `expect_err`, whose builtin records
+the failing source region through `expectErrRegionRecorder` before crashing
+with the rendered values. In an isolated process that recorder writes the
+region into the slot, so `roc test` builds the same failure diagram
+("Expect Failure Diagrams") for an `expect!` as for an `expect`.
+
+### Reading The Verdict
+
+`isolated_run.Session.runOne` derives one verdict from the slot state and the
+process's termination, with no inference from output text:
+
+| Slot state | Process | Verdict |
+| --- | --- | --- |
+| `returned` | exited 0 | passed or failed, by the recorded `Bool` |
+| `returned` | anything else | failed: the host failed after the expect finished |
+| `crashed`, checked error recorded | any | compiler error |
+| `crashed`, `?` region recorded | any | failed, with the expect-failure diagram |
+| `crashed` | any | failed, with the crash message |
+| `running` | any | failed: the process ended before the expect finished |
+| `assigned` | any | failed: the host never called `roc_isolated_run` |
+| `runner_failed` | any | failed: the shim could not load the program |
+
+`dbg` and inline `expect` events are replayed in order from the slot. What the
+process wrote to stdout and stderr is part of a failing root's report and is
+printed immediately before it; a passing root's output is discarded. Results
+are reported per module in plan order after the pure results, independent of
+the order processes finished in.
+
+### Effectful `roc repl` Inputs
+
+`roc repl` evaluates each input as a compile-time root of a program made of
+the session's definitions. The command-line REPL gives its session an
+`EffectRunner`, and a session with one differs in two ways.
+
+Its program always has a `main!`: the user's, or `main! = |_args| Ok({})`
+appended to the definitions. A headerless program with a `main!` is a default
+app, so `echo!` is in scope in every input and the compiler's default platform
+is the program's host.
+
+When checking the input's program reports errors, the session classifies them
+from the problems checking recorded
+(`eval.Inspected.classifyParsedResourcesErrors`). If every error is the
+checker's `effectful_comptime_expression` problem, which checking reports for
+exactly the REPL expression root performing effects, the input is sound
+everywhere but in where it runs, and the session hands the runner a second
+program: the same definitions followed by one `expect!` whose body prints
+`Str.inspect` of the input's value with `echo!` (or, for a statement input,
+is just the statement) and ends in `Bool.True`. An input with any other
+error is rendered without the effect problem, since the other errors are
+what keep it from running. In a session with no runner (the playground) an
+effectful input stays the checking error.
+
+The runner writes that program to a file in a scratch directory and runs the
+`roc test` pipeline on it in the REPL's own process with `--pure=excluded`,
+resolving sibling imports from the REPL's directory. The `expect!` therefore
+runs exactly as in "The Test Process", in one isolated-effects process on the
+default host, with two presentation differences selected by
+`TestArgs.repl_effect_source_dir`: the process inherits the REPL's stdin,
+stdout and stderr (`Stdio.inherited`), so effects and the printed value appear
+as they happen, and instead of progress and a test summary the command prints
+the root's `dbg` values and, when it did not run to its end, why. A failure
+to run the input at all is reported and the session continues. Each run uses
+its own arena for the command's allocations, released with the input.
+
+Each effectful input is one fresh process, and definitions stay pure: a
+top-level definition that performs an effect is the same checking error in
+the REPL as in a module, so no effect's result is stored in the session and
+re-evaluating the definitions for a later input never repeats an effect.
+
+### Invariants
+
+- No path runs an `expect!` in the compiler's own process, at compile time, or
+  under a host that did not declare an isolated link.
+- No isolated input is read by a link other than `roc test`'s isolated link.
+- The shim never guesses which root to run or where to report: both come from
+  the slot its coordination file names. A process started any other way has
+  no such file, or one that names no slot, and `roc_isolated_run` crashes
+  instead of running anything.
+- One process runs one root. `roc_isolated_run` crashes if called twice.
 
 ## Build Outputs And The Targets Header
 
@@ -35653,12 +35903,19 @@ interpreter-internal structure (the dev-build translation shim and
 compiler-internal evaluation construct one); it is not part of any host ABI,
 and glue never emits it.
 
-Builtins compiled for a platform call the runtime symbols directly from the
-`RocOps` helper methods: the only table such a build carries is the
+Builtins compiled for a platform call the allocation symbols directly from
+the `RocOps` helper methods: the only table such a build carries is the
 symbol-backed adapter, whose entries forward to those symbols, so the
 dispatch would only add a load from a mutable global and an indirect call
 to every allocation. The dispatch stays in an in-process host, which enters
-a per-thread `RocOps` the symbols cannot name.
+a per-thread `RocOps` the symbols cannot name. `crash`, `dbg` and
+`expectFailed` dispatch through the table in every build. They are off the
+hot path, and the table is what an isolated-effects process replaces to
+record them ("Isolated Effects").
+
+An isolated-effects link additionally resolves `roc_isolated_run`, which the
+compiler defines and the platform's isolated host calls once. It is the only
+symbol a host calls that is not an entrypoint the platform declared.
 
 Generated Zig and Rust bindings provide a `RocHost` helper for host-owned
 allocation state. Its fields are exactly the `env` and callback prefix of

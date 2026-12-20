@@ -8417,6 +8417,7 @@ fn compileTimeRootForRequest(
         .platform_required_binding,
         .hosted_export,
         .test_expect,
+        .test_expect_effectful,
         .dev_expr,
         => finalizationInvariant("non compile-time request reached compile-time root lookup"),
     };
