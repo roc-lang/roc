@@ -1082,7 +1082,10 @@ test "raw .w64 lint allows only code for one instruction set" {
         \\    }) self.emit(.w64);
         \\}
         \\fn loweredEarlier(self: *Self) void {
-        \\    if (comptime isa == .arm32) return self.lowerNeon();
+        \\    switch (isa) {
+        \\        .arm32 => return self.lowerNeon(),
+        \\        .x86_64, .aarch64 => {},
+        \\    }
         \\    switch (isa) {
         \\        .arm32 => unreachable,
         \\        .x86_64 => return self.emit(.w32),
