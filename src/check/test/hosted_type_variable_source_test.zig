@@ -13,6 +13,11 @@ const helpers =
     \\    Holder(a) := { value : Box(a) }
     \\    Sink(a) := { put : Box((Box(a) -> {})) }
     \\    Wrapped(a) := { cap : Capability(a) }
+    \\    Tagged(x) : [Tagged(U64)]
+    \\    Aliased(a) := Tagged(a)
+    \\    Chain(a) := [End, Link(Box(Chain(a)))]
+    \\    Thunk(a) := { get : Box(({} -> Box(a))) }
+    \\    Loop(a) := { step : Box((Box(a) -> Box(a))) }
     \\
 ;
 
@@ -39,20 +44,31 @@ test "hosted type variables with a source are accepted" {
         "HostValue, Capability(a) => Box(a)",
         // A handle nested in another nominal still fixes `a`.
         "HostValue, Wrapped(a) => Box(a)",
+        // A parameter only an alias argument or a recursive use names is a
+        // handle's type parameter too.
+        "Aliased(a) => Box(a)",
+        "Chain(a) => Box(a)",
         // In both an argument and the result.
         "Box(a) => Box(a)",
         "Box(a), Str => Try(Box(a), [Missing])",
         // Only in arguments.
         "Box(a) => {}",
         "Box(a), Box(b) => Str",
-        // A callback's result flows to the host.
+        // A callback's result is the host's once it can call the callback.
         "Box(({} -> Box(a))) => Box(a)",
-        // A returned function's argument flows to the host.
+        "Box(({} -> Box(h))), Box((Box(h) -> Box(a))) => Box(a)",
+        // A callback the host cannot call is one it never calls.
+        "Box((Box(a) -> {})) => {}",
+        // A returned function can call a callback with its own argument.
+        "Box((Box(b) -> Box(a))) => Box((Box(b) -> Box(a)))",
+        // A returned function's argument is the host's inside it.
         "{} => Box((Box(a) -> {}))",
+        "{} => Box((Box(a) -> Box(a)))",
         // A returned sink is a function the host gives Roc to call.
         "{} => Sink(a)",
         // A nominal's backing places its argument's value.
         "Holder(a) => Box(a)",
+        "Thunk(a) => Box(a)",
         "List(Box(a)) => Box(a)",
         "Try(Box(a), Str) => Box(a)",
         "{ first : Box(a), rest : Str } => (Box(a), U64)",
@@ -69,12 +85,20 @@ test "hosted type variables without a source are rejected" {
         // A handle whose type does not mention `a` fixes nothing.
         "HostValue, CapabilityHandle => Box(a)",
         // A callback's argument is a value the host would have to supply.
-        "Box((Box(a) -> {})) => {}",
         "Box((Box(a) -> {})) => Box(a)",
+        // A callback the host can only call with a value it lacks gives it
+        // nothing.
+        "Box((Box(a) -> Box(a))) => Box(a)",
+        // A returned function's argument is the host's only inside it.
+        "{} => (Box((Box(a) -> {})), Box(a))",
         // A sink's backing takes `a` as a callback argument.
         "Sink(a) => Box(a)",
+        // A callback inside a nominal is still one the host has to call.
+        "Loop(a) => Box(a)",
         // Returning a typed handle claims a type the caller chose.
         "Str => Capability(a)",
+        "Str => Aliased(a)",
+        "Str => Chain(a)",
         // A returned function's result is a value the host supplies.
         "{} => Box(({} -> Box(a)))",
         // One sourced variable does not source another.

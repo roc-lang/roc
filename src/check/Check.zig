@@ -60819,14 +60819,19 @@ fn hostedWalkVisit(
     return false;
 }
 
-/// A type variable of a hosted signature that the host hands to Roc without
-/// ever receiving a value of it from Roc (see `hosted_sources.zig`).
+/// A type variable in a hosted signature's result that the host cannot obtain
+/// a value of from what Roc gives it (see `hosted_sources.zig`).
 fn hostedTypeVariableWithoutSource(self: *Self, var_: Var) std.mem.Allocator.Error!?Var {
     const Context = struct {
         check: *Self,
 
-        pub fn hasBacking(ctx: @This(), nominal: types_mod.NominalType) bool {
-            return ctx.check.nominalDeclBackingTemplate(nominal) != null;
+        pub fn holdsArguments(ctx: @This(), nominal: types_mod.NominalType) bool {
+            return ctx.check.nominalIsBuiltinDecl(nominal, .box) or ctx.check.nominalIsBuiltinDecl(nominal, .list);
+        }
+
+        pub fn declOf(ctx: @This(), nominal: types_mod.NominalType) ?types_mod.NominalDecl.Idx {
+            if (ctx.check.nominalDeclBackingTemplate(nominal) == null) return null;
+            return ctx.check.types.lookupNominalDecl(nominal).?;
         }
     };
     return try @import("hosted_sources.zig").findUnsourcedVariable(self.gpa, self.types, var_, Context{ .check = self });

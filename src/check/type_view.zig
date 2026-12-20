@@ -11,7 +11,6 @@
 const std = @import("std");
 const collections = @import("collections");
 const types = @import("types");
-const base = @import("base");
 const Var = types.Var;
 const Allocator = std.mem.Allocator;
 const Self = @This();
@@ -286,18 +285,6 @@ pub fn openNominalBacking(self: *Self, nominal: types.NominalType) Allocator.Err
     const backing = (try self.openDeclaredBacking(nominal)) orelse return null;
     if (argless) try self.argless_backings.put(self.gpa, nominalDeclarationKey(nominal), backing);
     return backing;
-}
-
-/// Which formals of `nominal`'s declaration its backing mentions, by formal
-/// index, or null for an invalid declaration. A formal is mentioned when the
-/// backing's structure reaches it, including as an argument of a nominal type
-/// the backing names; another declaration's backing is not read.
-pub fn backingMentionedFormals(self: *Self, nominal: types.NominalType) Allocator.Error!?[]const bool {
-    const declaration = self.source.lookupNominalDecl(nominal) orelse
-        base.invariant("type view asked for the formals of a missing nominal declaration", .{});
-    if (!self.source.getNominalDecl(declaration).isValid()) return null;
-    const dependencies = try self.ensureDependencies(declaration);
-    return dependencies.nodes.items[backing_dependency].source_formals;
 }
 
 /// The declaration key of an application: its origin module and declaring
