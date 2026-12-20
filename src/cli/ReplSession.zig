@@ -564,7 +564,6 @@ pub fn freeStatementSlicesWithAllocator(allocator: Allocator, slices: []const []
     allocator.free(slices);
 }
 
-/// Build module-level source for the current stored definitions.
 /// The session's own definitions as the user entered them.
 fn storedDefinitionsSource(self: *const ReplSession) Allocator.Error![]u8 {
     var out = std.ArrayList(u8).empty;
@@ -576,6 +575,8 @@ fn storedDefinitionsSource(self: *const ReplSession) Allocator.Error![]u8 {
     return out.toOwnedSlice(self.allocator);
 }
 
+/// Build module-level source for the current stored definitions, after the
+/// root program when the session has one.
 pub fn definitionsSource(self: *const ReplSession) Allocator.Error![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(self.allocator);

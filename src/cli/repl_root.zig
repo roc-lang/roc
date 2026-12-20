@@ -90,16 +90,13 @@ pub fn load(gpa: Allocator, source: []const u8, file_name: []const u8, reader: R
         .type_module, .default_app => {
             const stem = std.fs.path.stem(file_name);
             for (ast.store.statementSlice(file.statements)) |statement_idx| {
-                switch (ast.store.getStatement(statement_idx)) {
-                    .type_decl => |decl| {
-                        // A malformed type header declares no type, and the
-                        // file parsed without errors, so none is malformed.
-                        const type_header = ast.store.getTypeHeader(decl.header) catch continue;
-                        // A type module is named for the type it declares.
-                        if (std.mem.eql(u8, ast.resolve(type_header.name), stem)) return .{ .inputs = try importInput(gpa, file_name) };
-                    },
-                    else => {},
-                }
+                const statement = ast.store.getStatement(statement_idx);
+                if (statement != .type_decl) continue;
+                // A malformed type header declares no type, and the file
+                // parsed without errors, so none is malformed.
+                const type_header = ast.store.getTypeHeader(statement.type_decl.header) catch continue;
+                // A type module is named for the type it declares.
+                if (std.mem.eql(u8, ast.resolve(type_header.name), stem)) return .{ .inputs = try importInput(gpa, file_name) };
             }
             return .{ .inputs = try gpa.dupe(u8, source) };
         },
@@ -221,11 +218,10 @@ fn requiredFunctions(gpa: Allocator, ast: *AST, requires: AST.RequiresEntry.Span
 /// How many arguments the function type `anno` takes, or null when it is not
 /// a function type.
 fn functionArity(ast: *AST, anno: AST.TypeAnno.Idx) ?usize {
-    return switch (ast.store.getTypeAnno(anno)) {
-        .@"fn" => |function| function.args.span.len,
-        .parens => |parens| functionArity(ast, parens.anno),
-        else => null,
-    };
+    const type_anno = ast.store.getTypeAnno(anno);
+    if (type_anno == .parens) return functionArity(ast, type_anno.parens.anno);
+    if (type_anno != .@"fn") return null;
+    return type_anno.@"fn".args.span.len;
 }
 
 const NoFiles = struct {

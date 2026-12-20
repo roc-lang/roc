@@ -80,11 +80,35 @@ pub const ExpectErrRegion = struct {
 };
 
 /// How often one `expect` site of the program ran in a slot's process, by
-/// what its condition was.
+/// what its condition was. Each count is two words, because a 32-bit target
+/// has no 64-bit atomic to count with.
 pub const ExpectCounts = extern struct {
-    passed: u64 = 0,
-    failed: u64 = 0,
+    passed_low: u32 = 0,
+    passed_high: u32 = 0,
+    failed_low: u32 = 0,
+    failed_high: u32 = 0,
+
+    /// How often the site's condition held. For a slot whose child has
+    /// exited.
+    pub fn passed(self: ExpectCounts) u64 {
+        return (@as(u64, self.passed_high) << 32) | self.passed_low;
+    }
+
+    /// How often the site's condition was false. For a slot whose child has
+    /// exited.
+    pub fn failed(self: ExpectCounts) u64 {
+        return (@as(u64, self.failed_high) << 32) | self.failed_low;
+    }
 };
+
+/// Add one to the count whose words are `low` and `high`. Threads that count
+/// at once each carry into the high word exactly when their own increment
+/// wrapped the low one, so the words agree once every thread has finished.
+fn countOne(low: *u32, high: *u32) void {
+    if (@atomicRmw(u32, low, .Add, 1, .monotonic) == std.math.maxInt(u32)) {
+        _ = @atomicRmw(u32, high, .Add, 1, .monotonic);
+    }
+}
 
 /// The sizes a control block gives every one of its slots.
 pub const Layout = struct {
@@ -188,7 +212,7 @@ pub const Slot = extern struct {
     pub fn observeExpect(self: *Slot, layout: Layout, site: u32, passed: bool) void {
         if (site >= layout.expect_site_count) return;
         const counts = &self.expectCounts(layout)[site];
-        _ = @atomicRmw(u64, if (passed) &counts.passed else &counts.failed, .Add, 1, .monotonic);
+        if (passed) countOne(&counts.passed_low, &counts.passed_high) else countOne(&counts.failed_low, &counts.failed_high);
     }
 
     fn eventBytes(self: *Slot, capacity: u32) []u8 {
@@ -449,12 +473,18 @@ test "a slot counts its expect sites apart from its neighbors" {
     // A site the image does not have is not counted.
     second.observeExpect(layout, 3, true);
 
-    try std.testing.expectEqual(ExpectCounts{ .passed = 1, .failed = 2 }, first.expectCounts(layout)[2]);
+    try std.testing.expectEqual(@as(u64, 1), first.expectCounts(layout)[2].passed());
+    try std.testing.expectEqual(@as(u64, 2), first.expectCounts(layout)[2].failed());
     try std.testing.expectEqual(ExpectCounts{}, first.expectCounts(layout)[0]);
-    try std.testing.expectEqual(ExpectCounts{ .passed = 1 }, second.expectCounts(layout)[0]);
+    try std.testing.expectEqual(ExpectCounts{ .passed_low = 1 }, second.expectCounts(layout)[0]);
     try std.testing.expectEqual(ExpectCounts{}, second.expectCounts(layout)[2]);
     var events = first.events(layout.event_capacity);
     try std.testing.expectEqualStrings("12345678", events.next().?.payload);
+
+    // A count carries into its high word.
+    second.expectCounts(layout)[1].failed_low = std.math.maxInt(u32);
+    second.observeExpect(layout, 1, false);
+    try std.testing.expectEqual(@as(u64, 1) << 32, second.expectCounts(layout)[1].failed());
 
     // The next child of a slot starts from zero.
     first.assign(layout, 5);

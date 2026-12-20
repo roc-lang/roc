@@ -18830,7 +18830,7 @@ fn runCliIsolatedTests(
             if (outcome.expect_counts.len == 0) continue;
             const counts = try ctx.gpa.alloc(eval.Inspected.ExpectCounts, outcome.expect_counts.len);
             defer ctx.gpa.free(counts);
-            for (counts, outcome.expect_counts) |*count, observed| count.* = .{ .passed = observed.passed, .failed = observed.failed };
+            for (counts, outcome.expect_counts) |*count, observed| count.* = .{ .passed = observed.passed(), .failed = observed.failed() };
             const inline_start = results.items.len;
             try appendInlineExpectResults(ctx, &program.lir_result.store, program.lir_result.expect_sites.items, counts, &results, total, source_modules);
             for (results.items[inline_start..]) |*inline_item| {
