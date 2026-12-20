@@ -48,7 +48,7 @@ const Flow = enum { to_host, to_roc };
 /// part of.
 const VarSets = struct {
     sets: std.ArrayList([]const Var) = .empty,
-    index: std.StringHashMapUnmanaged(u32) = .empty,
+    index: std.HashMapUnmanaged([]const Var, u32, SetContext, std.hash_map.default_max_load_percentage) = .empty,
     scratch: std.ArrayList(Var) = .empty,
 
     fn deinit(self: *VarSets, gpa: Allocator) void {
@@ -59,12 +59,12 @@ const VarSets = struct {
     }
 
     fn intern(self: *VarSets, gpa: Allocator, sorted: []const Var) Allocator.Error!u32 {
-        if (self.index.get(std.mem.sliceAsBytes(sorted))) |id| return id;
+        if (self.index.get(sorted)) |id| return id;
         const owned = try gpa.dupe(Var, sorted);
         errdefer gpa.free(owned);
         try self.sets.ensureUnusedCapacity(gpa, 1);
         const id: u32 = @intCast(self.sets.items.len);
-        try self.index.put(gpa, std.mem.sliceAsBytes(owned), id);
+        try self.index.put(gpa, owned, id);
         self.sets.appendAssumeCapacity(owned);
         return id;
     }
@@ -129,6 +129,22 @@ const VarSets = struct {
     fn lessThan(_: void, a: Var, b: Var) bool {
         return @backingInt(a) < @backingInt(b);
     }
+
+    const SetContext = struct {
+        pub fn hash(_: SetContext, set: []const Var) u64 {
+            var hasher = std.hash.Wyhash.init(0);
+            for (set) |member| std.hash.autoHash(&hasher, member);
+            return hasher.final();
+        }
+
+        pub fn eql(_: SetContext, a: []const Var, b: []const Var) bool {
+            if (a.len != b.len) return false;
+            for (a, b) |left, right| {
+                if (left != right) return false;
+            }
+            return true;
+        }
+    };
 };
 
 /// A callback, at the scope where the host receives it.
