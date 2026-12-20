@@ -92,6 +92,7 @@ const DictSlot = struct {
 /// The generated codec workers of one derivation at one instantiation.
 pub const Family = struct {
     module: ModuleIndex,
+    owner_template: checked.OptionalCheckedProcedureTemplateId,
     /// The family's type variables (the derivation's), which every family
     /// worker takes as hidden descriptors.
     env: types.Env,
@@ -361,6 +362,7 @@ pub fn familyFor(program: *Program, module: ModuleIndex, id: DerivationId) Alloc
     const index: u32 = @intCast(state.families.items.len);
     try state.families.append(allocator, .{
         .module = module,
+        .owner_template = derivation.owner_template,
         .env = env,
         .kind = kind,
         .root = id,
@@ -2134,7 +2136,7 @@ const Gen = struct {
                 const instance = switch (node.instantiation) {
                     .alias => blk: {
                         if (b.module != self.fam().module) invariant("a generated codec piece is lowered outside its family's module");
-                        break :blk try b.aliasTargetInstance(node, callee, .{ .node = callable.node });
+                        break :blk try b.aliasTargetInstance(node, callee, .{ .node = .{ .owner_template = self.fam().owner_template, .id = callable.node } });
                     },
                     .derived_from_callable => |callable_ty| try b.callableDerivedInstance(callee, &.{}, try b.convert(callable_ty)),
                     .callable, .monomorphic => blk: {
@@ -2142,7 +2144,7 @@ const Gen = struct {
                             .resolved => table.nestedEvidence(node),
                             .from_callable, .through_alias => invariant("a generated codec call's evidence is not resolved"),
                         };
-                        break :blk try b.callInstanceAt(callee, subst, nested, callable.fn_ty, .{ .node = callable.node });
+                        break :blk try b.callInstanceAt(callee, subst, nested, callable.fn_ty, .{ .node = .{ .owner_template = self.fam().owner_template, .id = callable.node } });
                     },
                 };
                 defer b.allocator.free(instance.hidden);

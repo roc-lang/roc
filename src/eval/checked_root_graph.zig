@@ -459,7 +459,7 @@ pub const Walker = struct {
             .literal => null,
             .canonical => |template| .{ .module = module, .template = template },
             .requirement => |requirement| .{ .module = module, .template = requirement.template },
-            .node => |id| switch (artifact.static_dispatch_plans.evidenceNode(id).target.kind) {
+            .node => |n| switch (artifact.static_dispatch_plans.evidenceNode(n.id).target.kind) {
                 .procedure => |procedure| self.templateKey(procedure.template),
                 .callable_binding => |binding| blk: {
                     const binding_module = self.moduleOf(binding.module) orelse break :blk null;
@@ -467,8 +467,8 @@ pub const Walker = struct {
                 },
                 .local_proc, .structural => null,
             },
-            .use => |expr| blk: {
-                const ref_id = artifact.resolved_value_refs.lookupIdByExpr(expr) orelse break :blk null;
+            .use => |use| blk: {
+                const ref_id = artifact.resolved_value_refs.lookupIdByExpr(use.expr) orelse break :blk null;
                 break :blk switch (artifact.resolved_value_refs.ref(ref_id)) {
                     .top_level_const, .imported_const => |const_use| self.constWrapper(const_use),
                     .selected_hoisted_const => |selected| self.constWrapper(selected.const_use),
@@ -643,13 +643,13 @@ pub const Walker = struct {
         const artifact = self.modules[module];
         switch (edge) {
             .literal => {},
-            .node => |id| switch (artifact.static_dispatch_plans.evidenceNode(id).target.kind) {
+            .node => |n| switch (artifact.static_dispatch_plans.evidenceNode(n.id).target.kind) {
                 .procedure => |procedure| try self.pushTemplate(procedure.template),
                 .callable_binding => |binding| try self.readCallableBinding(binding),
                 .local_proc, .structural => {},
             },
-            .use => |expr| {
-                const ref_id = artifact.resolved_value_refs.lookupIdByExpr(expr) orelse return;
+            .use => |use| {
+                const ref_id = artifact.resolved_value_refs.lookupIdByExpr(use.expr) orelse return;
                 try self.walkRef(artifact.resolved_value_refs.ref(ref_id));
             },
             .requirement => |requirement| try self.pushTemplate(artifact.checked_procedure_templates.templateRef(artifact.key.digest(), requirement.template)),

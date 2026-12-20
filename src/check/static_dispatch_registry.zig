@@ -333,6 +333,7 @@ pub const ReferencedMethodTarget = union(enum) {
 pub const LocalMethodAlias = struct {
     lookup: CIR.Expr.Idx,
     dispatch_scope: ?DispatchScopeId = null,
+    owner_template: checked_ids.OptionalCheckedProcedureTemplateId = .none,
 };
 
 /// What resolving an (owner, method) pair against the checked method
@@ -1476,9 +1477,9 @@ pub const StaticDispatchCallPlan = struct {
 
 comptime {
     std.debug.assert(@sizeOf(StaticDispatchCallPlan) == 88);
-    std.debug.assert(@sizeOf(EvidenceNode) == 184);
+    std.debug.assert(@sizeOf(EvidenceNode) == 188);
     std.debug.assert(@sizeOf(EvidenceParamRecord) == 56);
-    std.debug.assert(@sizeOf(MethodRegistryEntry) == 176);
+    std.debug.assert(@sizeOf(MethodRegistryEntry) == 180);
 }
 
 /// Public `StaticDispatchPlanId` declaration.
@@ -1558,6 +1559,7 @@ pub const GeneratedCodecDerivation = struct {
     /// call. Lowering reads the selecting site's evidence for such a
     /// contract's forwarded calls; any other contract needs none.
     forwarded: bool = false,
+    owner_template: checked_ids.OptionalCheckedProcedureTemplateId = .none,
     source_constructor_ty: CheckedTypeId,
     source_runtime_ty: CheckedTypeId,
     source_shape_ty: CheckedTypeId,

@@ -43,6 +43,10 @@ pub const CheckedVarNameId = enum(u32) { _ };
 /// arithmetic is shared with transient columns so stores cannot drift into bespoke
 /// `_plus_one` / sentinel encodings.
 pub const OptionalId = collections.OptionalId;
+/// Inline optional `CheckedProcedureTemplateId` (defined here so
+/// `static_dispatch_registry.zig` can use it without importing
+/// `checked_artifact.zig`).
+pub const OptionalCheckedProcedureTemplateId = OptionalId(@import("canonical_names.zig").CheckedProcedureTemplateId);
 
 test "OptionalId round-trips none and some" {
     const Opt = OptionalId(CheckedVarNameId);

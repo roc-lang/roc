@@ -13005,10 +13005,7 @@ const Builder = struct {
         self.active_body_draft = &body_draft;
         defer self.active_body_draft = saved_body_draft;
         defer body_draft.deinit();
-        var ctx = try BodyContext.init(self.allocator, self, view, .{
-            .proc_base = undefined, // type-only context; type lowering does not read the owner template
-            .template = undefined, // type-only context; type lowering does not read the owner template
-        }, graph, &body_draft);
+        var ctx = try BodyContext.init(self.allocator, self, view, null, graph, &body_draft);
         defer ctx.deinit();
         if (nominal.args.len != mono_args.len) {
             Common.invariant("checked nominal type argument arity differed from monotype named argument arity");
@@ -15156,10 +15153,7 @@ const Builder = struct {
                     break :blk 0;
                 },
             };
-            var ctx = try BodyContext.init(self.allocator, self, pending.builtin_view, .{
-                .proc_base = undefined, // type-only context; building a representation reads no owner template
-                .template = undefined, // type-only context; building a representation reads no owner template
-            }, graph, body_draft);
+            var ctx = try BodyContext.init(self.allocator, self, pending.builtin_view, null, graph, body_draft);
             defer ctx.deinit();
             const args = try graph.arena().dupe(NodeId, named.args);
             const generated_backing = switch (pending.kind) {
@@ -24624,6 +24618,7 @@ const BodyContext = struct {
     /// created instead of through the draft hash table for every source node.
     source_file_id: ?u32,
     owner_template: names.ProcTemplate,
+    has_owner_template: bool = true,
     owner_context_fn_key: names.TypeDigest,
     /// The function node of the template specialization this body belongs to.
     owner_fn_node: ?NodeId = null,
@@ -25768,7 +25763,7 @@ const BodyContext = struct {
         allocator: Allocator,
         builder: *Builder,
         view: ModuleView,
-        owner_template: names.ProcTemplate,
+        owner_template: ?names.ProcTemplate,
         graph: *InstGraph,
         draft: *BodyDraftStore,
     ) Allocator.Error!BodyContext {
@@ -25782,7 +25777,7 @@ const BodyContext = struct {
         allocator: Allocator,
         builder: *Builder,
         view: ModuleView,
-        owner_template: names.ProcTemplate,
+        owner_template: ?names.ProcTemplate,
         graph: *InstGraph,
         draft: *BodyDraftStore,
     ) Allocator.Error!void {
@@ -25796,14 +25791,17 @@ const BodyContext = struct {
         allocator: Allocator,
         builder: *Builder,
         view: ModuleView,
-        owner_template: names.ProcTemplate,
+        owner_template: ?names.ProcTemplate,
         graph: *InstGraph,
         draft: *BodyDraftStore,
         source_file_id: ?u32,
     ) Allocator.Error!void {
         std.debug.assert(allocator.ptr == builder.allocator.ptr);
         builder.countBodyDiagnostic("body_contexts_created");
-        if (draft.sequencing_origin == null) draft.sequencing_origin = .{ .view = view, .owner_template = owner_template };
+        if (owner_template) |owner| {
+            if (draft.sequencing_origin == null) draft.sequencing_origin = .{ .view = view, .owner_template = owner };
+        }
+        const resolved_owner = owner_template orelse std.mem.zeroes(names.ProcTemplate);
         var binders = try BinderMap.init(allocator, view.bodies.nodeCount());
         errdefer binders.deinit();
         const instantiation = try TypeInstantiationContext.initPooled(builder, builder.allocateInstantiationScope(), view.key.bytes);
@@ -25812,7 +25810,8 @@ const BodyContext = struct {
             .builder = builder,
             .view = view,
             .source_file_id = source_file_id,
-            .owner_template = owner_template,
+            .owner_template = resolved_owner,
+            .has_owner_template = owner_template != null,
             .owner_context_fn_key = .{},
             .current_fn_key = .{},
             .comptime_exhaustiveness_context = .{},
@@ -25824,7 +25823,7 @@ const BodyContext = struct {
             .local_proc_contexts = LocalProcContexts.init(allocator),
             .graph = graph,
             .draft = draft,
-            .evidence = rootEvidence(owner_template, &.{}),
+            .evidence = rootEvidence(resolved_owner, &.{}),
             .instantiation = instantiation,
             .loop_contexts = .empty,
             .pattern_literal_guards = .empty,
@@ -51243,6 +51242,11 @@ const BodyContext = struct {
     /// `use_expr` instantiates: the use of the bound name for a
     /// destructuring scheme alias's lookup lowered at that use, and the
     /// lookup itself otherwise.
+    fn currentOwnerTemplate(self: *const BodyContext) checked.OptionalCheckedProcedureTemplateId {
+        if (!self.has_owner_template or self.in_default_expr) return .none;
+        return .some(self.owner_template.template);
+    }
+
     fn constUseEdgeExpr(self: *const BodyContext, use_expr: CIR.Expr.Idx) CIR.Expr.Idx {
         if (self.destructured_alias_use) |alias_use| if (alias_use.lookup == use_expr) return alias_use.use;
         return use_expr;
@@ -51259,7 +51263,7 @@ const BodyContext = struct {
         const edge = try self.evidenceForUseSiteAtNode(task.use_expr, task.expected_node);
         var evidence = try enterEvidenceScope(self.builder, self.evidence, scope_id, alias.expr, edge);
         const entry = try self.builder.evidence_arena.allocator().create(ScopeEntry);
-        entry.* = .{ .edge = .{ .use = task.use_expr }, .use_frame = self.evidence };
+        entry.* = .{ .edge = .{ .use = .{ .owner_template = self.currentOwnerTemplate(), .expr = task.use_expr } }, .use_frame = self.evidence };
         evidence.entered_by = entry;
         const scope = self.view.templates.dispatch_scopes.items()[@backingInt(scope_id)];
         const saved = try self.allocator.create(SchemeAliasSavedScope);
@@ -51548,7 +51552,7 @@ const BodyContext = struct {
                 callable_eval.template,
                 request_fn_node,
                 edge.vector,
-                .{ .use = site_expr },
+                .{ .use = .{ .owner_template = self.currentOwnerTemplate(), .expr = self.constUseEdgeExpr(site_expr) } },
                 .named,
             );
         }
@@ -51834,7 +51838,7 @@ const BodyContext = struct {
             .reserved => Common.invariant("reserved checked const template reached Monotype"),
             .eval_template => |eval| blk: {
                 try self.constrainTypeToMono(requested_ty, ty);
-                break :blk try self.lowerConstEvalTemplateUse(store_view, eval, const_use.const_ref, ty, null, null, use_evidence, .{ .use = self.constUseEdgeExpr(use_expr) });
+                break :blk try self.lowerConstEvalTemplateUse(store_view, eval, const_use.const_ref, ty, null, null, use_evidence, .{ .use = .{ .owner_template = self.currentOwnerTemplate(), .expr = self.constUseEdgeExpr(use_expr) } });
             },
             .unimplemented => |declaration| blk: {
                 try self.constrainTypeToMono(requested_ty, ty);
@@ -51899,7 +51903,7 @@ const BodyContext = struct {
                     null,
                     null,
                     use_evidence,
-                    .{ .use = self.constUseEdgeExpr(use_expr) },
+                    .{ .use = .{ .owner_template = self.currentOwnerTemplate(), .expr = self.constUseEdgeExpr(use_expr) } },
                 );
             },
             .unimplemented => |declaration| blk: {
@@ -73623,7 +73627,7 @@ const TestLowering = struct {
     /// allocates nothing an allocation-failure sweep would see dropped.
     fn bodyContext(self: *TestLowering, graph: *InstGraph) Allocator.Error!BodyContext {
         var ctx: BodyContext = undefined;
-        try BodyContext.initBodyStateInto(&ctx, self.builder.allocator, &self.builder, &self.view_data, std.mem.zeroes(names.ProcTemplate), graph, &self.draft, null);
+        try BodyContext.initBodyStateInto(&ctx, self.builder.allocator, &self.builder, &self.view_data, null, graph, &self.draft, null);
         return ctx;
     }
 };

@@ -5550,8 +5550,8 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
         /// that the edge of procedure alias lookup `lookup` reads: an
         /// importer dispatching through the alias reads them through the
         /// alias's scope (`Builder.aliasTargetInstance`).
-        fn literalRoots(self: @This(), module_index: ModuleIndex, lookup: ExprId) Allocator.Error!void {
-            for (self.program.module(module_index).view.checked_procedure_templates.literalEdgeArgs(.{ .use = lookup })) |source| switch (source) {
+        fn literalRoots(self: @This(), module_index: ModuleIndex, owner_template: checked.OptionalCheckedProcedureTemplateId, lookup: ExprId) Allocator.Error!void {
+            for (self.program.module(module_index).view.checked_procedure_templates.literalEdgeArgs(.{ .use = .{ .owner_template = owner_template, .expr = lookup } })) |source| switch (source) {
                 .root => |root| if (self.program.wrapper_by_root.get(.{ .module = module_index, .root = root })) |wrapper| try self.template(module_index, wrapper),
                 .forwarded, .unbound => {},
             };
@@ -5602,12 +5602,18 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
         for (view.view.exported_procedure_templates.templates) |exported| try visit.template(module_index, exported.template);
         for (view.view.exported_procedure_bindings.bindings) |exported| try visit.binding(module_index, exported.body);
         for (view.view.callable_eval_templates.templates) |callable| {
-            if (callable.forwarded_lookup.get()) |lookup| try visit.literalRoots(module_index, lookup);
+            if (callable.forwarded_lookup.get()) |lookup| {
+                const owner_template: checked.OptionalCheckedProcedureTemplateId = if (program.wrapper_by_root.get(.{ .module = module_index, .root = callable.root })) |wrapper|
+                    .some(wrapper.template)
+                else
+                    .none;
+                try visit.literalRoots(module_index, owner_template, lookup);
+            }
         }
         for (view.view.method_registry.entries.items()) |entry| {
             const target = entry.target orelse continue;
             if (target.alias) |alias| switch (alias.binding) {
-                .local => |local| try visit.literalRoots(module_index, local.lookup),
+                .local => |local| try visit.literalRoots(module_index, local.owner_template, local.lookup),
                 .top_level => {},
             };
             switch (target.kind) {

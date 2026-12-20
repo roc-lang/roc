@@ -1884,15 +1884,15 @@ const CompileTimeRequestScheduler = struct {
     fn collectLiteralEdgeDependencies(self: *CompileTimeRequestScheduler, edge: LiteralEdge) Allocator.Error!void {
         switch (edge) {
             .literal => {},
-            .node => |id| switch (self.static_dispatch_plans.evidenceNode(id).target.kind) {
+            .node => |node| switch (self.static_dispatch_plans.evidenceNode(node.id).target.kind) {
                 .procedure => |procedure| try self.collectTemplateDependencies(procedure.template),
                 .callable_binding => |binding| if (binding.module.eql(self.artifact_key.digest())) {
                     try self.addRootDependency(self.callable_eval_templates.get(binding.template).root);
                 },
                 .local_proc, .structural => {},
             },
-            .use => |expr| {
-                const ref_id = self.resolved_value_refs.lookupIdByExpr(expr) orelse return;
+            .use => |use| {
+                const ref_id = self.resolved_value_refs.lookupIdByExpr(use.expr) orelse return;
                 const template_ref = (try self.collectResolvedRefDependency(self.resolved_value_refs.ref(ref_id))) orelse return;
                 try self.collectTemplateDependencies(template_ref);
             },
@@ -2974,6 +2974,8 @@ pub const CheckedVarNameId = checked_ids.CheckedVarNameId;
 pub const OptionalModuleIdentityId = OptionalId(canonical.ModuleIdentityId);
 /// Inline optional `CheckedTypeId` used by undetermined record-field kinds.
 pub const OptionalCheckedTypeId = OptionalId(CheckedTypeId);
+/// Inline optional `CheckedProcedureTemplateId`.
+pub const OptionalCheckedProcedureTemplateId = checked_ids.OptionalCheckedProcedureTemplateId;
 /// Inline optional `CheckedVarNameId`.
 pub const OptionalVarNameId = OptionalId(CheckedVarNameId);
 
@@ -14254,6 +14256,9 @@ fn sealCheckedProcedureTemplateRefs(
     const scope_site_spans = try allocator.alloc(artifact_serialize.Span, templates.templates.items().len);
     errdefer allocator.free(scope_site_spans);
 
+    var value_ref_owner_templates = collections.DenseMap(CIR.Expr.Idx, canonical.CheckedProcedureTemplateId).init(allocator);
+    defer value_ref_owner_templates.deinit();
+
     for (templates.templates.items(), 0..) |*template, template_index| {
         collector.clear();
 
@@ -14349,6 +14354,9 @@ fn sealCheckedProcedureTemplateRefs(
         }
 
         template.resolved_value_refs = try artifact_serialize.appendSpan(ResolvedValueRefTableRef, ResolvedValueRefId, &value_ref_pool, allocator, collector.value_refs.items);
+        for (collector.value_refs.items) |ref_id| {
+            try value_ref_owner_templates.put(resolved_value_refs.get(ref_id).expr, template.template_id);
+        }
         template.static_dispatch_plans = try artifact_serialize.appendSpan(@TypeOf(template.static_dispatch_plans), static_dispatch.StaticDispatchPlanId, &dispatch_ref_pool, allocator, collector.dispatch_refs.items);
         const specialization_type_base: u32 = @intCast(specialization_type_pool.items.len);
         try specialization_type_pool.appendSlice(allocator, collector.specialization_types.items);
@@ -14430,7 +14438,7 @@ fn sealCheckedProcedureTemplateRefs(
     templates.specialization_interface_relations = .fromOwnedSlice(try specialization_relation_pool.toOwnedSlice(allocator));
     templates.specialization_interface_types = .fromOwnedSlice(try specialization_type_pool.toOwnedSlice(allocator));
     publishLocalProcedureDispatchScopes(resolved_value_refs, &collector.scope_by_checked_expr);
-    publishLocalMethodDispatchScopes(method_registry, &collector.scope_by_checked_expr);
+    publishLocalMethodDispatchScopes(method_registry, &collector.scope_by_checked_expr, &value_ref_owner_templates);
     template_iterator_refs.* = .{
         .spans = iterator_spans,
         .pool = try iterator_ref_pool.toOwnedSlice(allocator),
@@ -14471,11 +14479,15 @@ fn publishLocalProcedureDispatchScopes(
 fn publishLocalMethodDispatchScopes(
     method_registry: *static_dispatch.MethodRegistry,
     scope_by_checked_expr: *const collections.DenseMap(CIR.Expr.Idx, DispatchScopeId),
+    owner_by_checked_expr: *const collections.DenseMap(CIR.Expr.Idx, canonical.CheckedProcedureTemplateId),
 ) void {
     for (method_registry.entries.items()) |*entry| {
         const target = if (entry.target) |*target| target else continue;
         if (target.alias) |*alias| switch (alias.binding) {
-            .local => |*local| local.dispatch_scope = scope_by_checked_expr.get(local.lookup),
+            .local => |*local| {
+                local.dispatch_scope = scope_by_checked_expr.get(local.lookup);
+                local.owner_template = .of(owner_by_checked_expr.get(local.lookup));
+            },
             .top_level => {},
         };
         if (target.kind != .local_proc) continue;
@@ -15204,7 +15216,22 @@ const EvidencePass = struct {
     /// The solver root of the scheme a compile-time root evaluates: the
     /// hoisted root's source pattern or the constant's definition. Expression
     /// roots, expect bodies and platform-required bindings have no scheme.
-    fn rootSchemeVar(root: CompileTimeRoot) ?Var {
+    ///
+    /// A `.pattern_extraction` root (whether `.hoisted_constant` or
+    /// `.callable_binding`) carries a scheme for its `result_pattern` iff it
+    /// belongs to a top-level destructure whose `scrutinee_pattern` was
+    /// generalized as a binding scheme; body-hoisted local destructures and
+    /// weak top-level destructures never generalize (design.md "Value Bindings
+    /// Generalize By Expression").
+    fn rootSchemeVar(self: *const EvidencePass, root: CompileTimeRoot) ?Var {
+        if (root.hoisted_body) |body| {
+            if (body == .pattern_extraction) {
+                const extraction = body.pattern_extraction;
+                if (self.module_index.topLevelDef(extraction.scrutinee_pattern) == null) return null;
+                if (!self.module.moduleEnvConst().nodeIsBindingScheme(ModuleEnv.nodeIdxFrom(extraction.scrutinee_pattern))) return null;
+                return ModuleEnv.varFrom(extraction.result_pattern);
+            }
+        }
         if (root.source_pattern.get()) |source_pattern| return ModuleEnv.varFrom(source_pattern);
         return switch (root.source) {
             .def => |def_idx| ModuleEnv.varFrom(def_idx),
@@ -15222,7 +15249,7 @@ const EvidencePass = struct {
     ) ?Var {
         if (template_defs.get(@backingInt(template.template_id))) |scheme_var| return scheme_var;
         return switch (template.body) {
-            .entry_wrapper => |wrapper_id| rootSchemeVar(self.compile_time_roots.root(self.entry_wrappers.get(wrapper_id).root)),
+            .entry_wrapper => |wrapper_id| self.rootSchemeVar(self.compile_time_roots.root(self.entry_wrappers.get(wrapper_id).root)),
             .checked_body, .intrinsic_wrapper, .unimplemented => null,
         };
     }
@@ -15459,9 +15486,12 @@ const EvidencePass = struct {
         return switch (template.body) {
             .entry_wrapper => |wrapper_id| blk: {
                 const root = self.compile_time_roots.root(self.entry_wrappers.get(wrapper_id).root);
+                if (root.hoisted_body) |body| {
+                    if (body == .pattern_extraction) break :blk self.rootSchemeVar(root);
+                }
                 if (root.source_pattern.get()) |pattern| break :blk ModuleEnv.varFrom(pattern);
                 break :blk switch (root.kind) {
-                    .callable_binding, .constant => rootSchemeVar(root),
+                    .callable_binding, .constant => self.rootSchemeVar(root),
                     .hoisted_constant, .hoisted_validation, .numeral_conversion, .quote_conversion, .interpolation_conversion, .literal_argument, .expect, .repl_expr => null,
                 };
             },
@@ -20071,14 +20101,14 @@ pub const CheckedProcedureTemplateTable = struct {
     /// The literal arguments of `edge`, one per literal requirement of the scheme it
     /// instantiates, in literal requirement order; empty when the scheme has none.
     pub fn literalEdgeArgs(self: *const CheckedProcedureTemplateTable, edge: LiteralEdge) []const LiteralArgSource {
-        const entries: []const LiteralEdgeEntry, const key: u32 = switch (edge) {
-            .node => |id| .{ self.literal_node_edges.items(), @backingInt(id) },
-            .use => |expr| .{ self.literal_use_edges.items(), @backingInt(expr) },
+        const entries: []const LiteralEdgeEntry, const target: LiteralEdgeLookupKey = switch (edge) {
+            .node => |node| .{ self.literal_node_edges.items(), .{ .owner_template = node.owner_template, .key = @backingInt(node.id) } },
+            .use => |use| .{ self.literal_use_edges.items(), .{ .owner_template = use.owner_template, .key = @backingInt(use.expr) } },
             // The invocation's frame derives its literal arguments from its
             // types, as the platform's call does.
             .literal, .requirement, .canonical => return &.{},
         };
-        const found = artifact_serialize.binarySearchByKey(LiteralEdgeEntry, u32, entries, key, literalEdgeEntryOrder) orelse return &.{};
+        const found = artifact_serialize.binarySearchByKey(LiteralEdgeEntry, LiteralEdgeLookupKey, entries, target, literalEdgeEntryOrder) orelse return &.{};
         return self.literal_edge_args_pool.items()[found.args.start .. found.args.start + found.args.len];
     }
 
@@ -23448,7 +23478,7 @@ fn publishLiteralArgumentRoots(
     };
     const Collector = struct {
         allocator: Allocator,
-        plans: *const static_dispatch.StaticDispatchPlanTable,
+        plans: *static_dispatch.StaticDispatchPlanTable,
         resolved_value_refs: *const ResolvedValueRefTable,
         top_level_procedure_bindings: *const TopLevelProcedureBindingTable,
         import_views: CheckedImportViews,
@@ -23492,9 +23522,16 @@ fn publishLiteralArgumentRoots(
             if (!pair.found_existing) try self.edge_templates.items[seen.value_ptr.*].append(self.allocator, template);
         }
 
+        fn ownerTemplate(scope: ?ScopeKey) OptionalCheckedProcedureTemplateId {
+            const s = scope orelse return .none;
+            const t = s.template orelse return .none;
+            return .some(@fromBackingInt(t));
+        }
+
         /// The dispatch edges of `node_id` and of every node its evidence
         /// reaches.
         fn nodes(self: *@This(), node_id: static_dispatch.EvidenceNodeId, scope: ?ScopeKey, owner_expr: CIR.Expr.Idx) Allocator.Error!void {
+            const owner_template = ownerTemplate(scope);
             try self.stack.append(self.allocator, node_id);
             while (self.stack.pop()) |id| {
                 const node = self.plans.evidenceNode(id);
@@ -23505,14 +23542,14 @@ fn publishLiteralArgumentRoots(
                         // target's instantiation composes through the
                         // alias chain's forwarded lookups.
                         if (try self.aliasChainSubstitution(node)) |subst| try self.add(.{
-                            .key = .{ .node = id },
+                            .key = .{ .node = .{ .owner_template = owner_template, .id = id } },
                             .callee = .{ .template = procedure.template },
                             .subst = subst,
                             .scope = scope,
                             .owner_expr = owner_expr,
                         });
                     } else try self.add(.{
-                        .key = .{ .node = id },
+                        .key = .{ .node = .{ .owner_template = owner_template, .id = id } },
                         .callee = .{ .template = procedure.template },
                         .subst = self.plans.site_substitutions.items()[node.subst.start..][0..node.subst.len],
                         .scope = scope,
@@ -23524,7 +23561,7 @@ fn publishLiteralArgumentRoots(
                     // substitution (`Check.instantiateDispatchTargetMethodVar`).
                     .callable_binding => |binding| if (self.callableBindingWrapper(binding)) |wrapper| switch (node.instantiation) {
                         .callable => try self.add(.{
-                            .key = .{ .node = id },
+                            .key = .{ .node = .{ .owner_template = owner_template, .id = id } },
                             .callee = .{ .template = wrapper },
                             .subst = self.plans.site_substitutions.items()[node.subst.start..][0..node.subst.len],
                             .scope = scope,
@@ -23538,24 +23575,24 @@ fn publishLiteralArgumentRoots(
                     .local_proc, .structural => {},
                 }
                 switch (node.nested) {
-                    .resolved => try self.entries(self.plans.nestedEvidence(node)),
-                    .through_alias => try self.entries(self.plans.aliasScopeEvidence(node)),
+                    .resolved => try self.entries(self.plans.nestedEvidence(node), scope),
+                    .through_alias => try self.entries(self.plans.aliasScopeEvidence(node), scope),
                     .from_callable => {},
                 }
             }
         }
 
-        fn entries(self: *@This(), evidence: []const static_dispatch.CheckedEvidence) Allocator.Error!void {
+        fn entries(self: *@This(), evidence: []const static_dispatch.CheckedEvidence, scope: ?ScopeKey) Allocator.Error!void {
             for (evidence) |entry| {
                 switch (entry.resolution) {
                     .direct => |nested| try self.stack.append(self.allocator, nested),
-                    .structural => |structural| if (structural.generated_codec_derivation) |id| try self.derivationNodes(id),
+                    .structural => |structural| if (structural.generated_codec_derivation) |id| try self.derivationNodes(id, scope),
                     .constraint, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
                 }
                 const contracts = entry.callable_contracts;
                 for (self.plans.evidence_refs.items()[contracts.start..][0..contracts.len]) |contract| switch (contract.resolution) {
                     .direct => |nested| try self.stack.append(self.allocator, nested),
-                    .structural => |structural| if (structural.generated_codec_derivation) |id| try self.derivationNodes(id),
+                    .structural => |structural| if (structural.generated_codec_derivation) |id| try self.derivationNodes(id, scope),
                     .constraint, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
                 };
             }
@@ -23714,13 +23751,15 @@ fn publishLiteralArgumentRoots(
 
         /// The dispatch edges inside a generated codec: the method calls
         /// its body makes, through the codecs it nests.
-        fn derivationNodes(self: *@This(), first: static_dispatch.GeneratedCodecDerivationId) Allocator.Error!void {
+        fn derivationNodes(self: *@This(), first: static_dispatch.GeneratedCodecDerivationId, scope: ?ScopeKey) Allocator.Error!void {
+            const owner_template = ownerTemplate(scope);
             var pending: std.ArrayListUnmanaged(static_dispatch.GeneratedCodecDerivationId) = .empty;
             defer pending.deinit(self.allocator);
             try pending.append(self.allocator, first);
             while (pending.pop()) |id| {
                 if ((try self.visited_derivations.getOrPut(self.allocator, id)).found_existing) continue;
-                const derivation = self.plans.generated_codec_derivations.items()[@backingInt(id)];
+                const derivation = &self.plans.generated_codec_derivations.items()[@backingInt(id)];
+                derivation.owner_template = owner_template;
                 for (derivation.callsSlice(self.plans)) |call| switch (call.resolution) {
                     .callable => |node| try self.stack.append(self.allocator, node),
                     .structural => |nested| try pending.append(self.allocator, nested),
@@ -23734,7 +23773,7 @@ fn publishLiteralArgumentRoots(
         /// The dispatch edges inside the evidence recorded at `expr`.
         fn siteNodes(self: *@This(), expr: CIR.Expr.Idx, scope: ?ScopeKey) Allocator.Error!void {
             const evidence = self.plans.siteEvidence(expr) orelse return;
-            try self.entries(evidence);
+            try self.entries(evidence, scope);
             while (self.stack.pop()) |id| try self.nodes(id, scope, expr);
         }
 
@@ -23821,7 +23860,7 @@ fn publishLiteralArgumentRoots(
             if (self.destructured_lookups.contains(record.expr)) return;
             const instantiation = try self.useInstantiation(record) orelse return;
             try self.add(.{
-                .key = .{ .use = record.expr },
+                .key = .{ .use = .{ .owner_template = ownerTemplate(scope), .expr = record.expr } },
                 .callee = instantiation.callee,
                 .subst = instantiation.subst,
                 .scope = scope,
@@ -23866,7 +23905,7 @@ fn publishLiteralArgumentRoots(
         fn scopeSite(self: *@This(), site: CollectedScopeConstructionSite, scope: ?ScopeKey) Allocator.Error!void {
             try self.siteNodes(site.checked_expr, scope);
             try self.add(.{
-                .key = .{ .use = site.checked_expr },
+                .key = .{ .use = .{ .owner_template = ownerTemplate(scope), .expr = site.checked_expr } },
                 .callee = .{ .scope = site.scope },
                 .subst = self.plans.siteSubstitution(site.checked_expr) orelse &.{},
                 .scope = scope,
@@ -23955,7 +23994,7 @@ fn publishLiteralArgumentRoots(
                 // A generated codec's calls are edges of the scope that
                 // reaches the codec.
                 .structural => if (plan.generated_codec_derivation.get()) |id| {
-                    try collector.derivationNodes(id);
+                    try collector.derivationNodes(id, scope);
                     while (collector.stack.pop()) |node_id| try collector.nodes(node_id, scope, @fromBackingInt(@intCast(plan.node)));
                 },
                 .evidence_dependent, .checked_error, .@"unreachable", .direct_pending => {},
@@ -24250,8 +24289,8 @@ fn publishLiteralArgumentRoots(
                         if (base.dev_diagnostics.isSet(.trace_boxy_work)) {
                             const edge_id: u32 = switch (edge.key) {
                                 .literal => 0,
-                                .node => |id| @backingInt(id),
-                                .use => |use_expr| @backingInt(use_expr),
+                                .node => |node| @backingInt(node.id),
+                                .use => |use| @backingInt(use.expr),
                                 .requirement => |requirement| requirement.requires_idx,
                                 .canonical => |template| @backingInt(template),
                             };
@@ -24289,6 +24328,9 @@ fn publishLiteralArgumentRoots(
     {
         var pool = std.ArrayListUnmanaged(LiteralRequirement).empty;
         errdefer pool.deinit(allocator);
+        var value_ref_owner_templates = collections.DenseMap(CIR.Expr.Idx, canonical.CheckedProcedureTemplateId).init(allocator);
+        defer value_ref_owner_templates.deinit();
+
         for (templates.templates.items(), 0..) |*template, template_index| {
             const start: u32 = @intCast(pool.items.len);
             if (scope_states.getPtr(.{ .template = @intCast(template_index) })) |state| try pool.appendSlice(allocator, state.list.items);
@@ -24316,8 +24358,8 @@ fn publishLiteralArgumentRoots(
                 for (templates.templateLiteralRequirements(&template), 0..) |obligation, index| {
                     const edge_id: u32 = switch (obligation.edge) {
                         .literal => 0,
-                        .node => |id| @backingInt(id),
-                        .use => |use_expr| @backingInt(use_expr),
+                        .node => |node| @backingInt(node.id),
+                        .use => |use| @backingInt(use.expr),
                         .requirement => |requirement| requirement.requires_idx,
                         .canonical => |wrapper| @backingInt(wrapper),
                     };
@@ -24421,13 +24463,15 @@ fn publishLiteralArgumentRoots(
                     }
                 }
             }
+            const owner_template: OptionalCheckedProcedureTemplateId, const edge_key: u32 = switch (edge.key) {
+                .node => |node| .{ node.owner_template, @backingInt(node.id) },
+                .use => |use| .{ use.owner_template, @backingInt(use.expr) },
+                .literal => checkedArtifactInvariant("a literal obligation's own literal is no edge", .{}),
+                .requirement, .canonical => unreachable, // the loop skips requirement and canonical edges above
+            };
             const entry: LiteralEdgeEntry = .{
-                .key = switch (edge.key) {
-                    .node => |id| @backingInt(id),
-                    .use => |expr| @backingInt(expr),
-                    .literal => checkedArtifactInvariant("a literal obligation's own literal is no edge", .{}),
-                    .requirement, .canonical => unreachable, // the loop skips requirement and canonical edges above
-                },
+                .owner_template = owner_template,
+                .key = edge_key,
                 .args = .{ .start = start, .len = @intCast(pool.items.len - start) },
             };
             switch (edge.key) {
@@ -24493,7 +24537,15 @@ fn sliceContains(comptime T: type, items: []const T, value: T) bool {
     return false;
 }
 
+const LiteralEdgeLookupKey = struct {
+    owner_template: OptionalCheckedProcedureTemplateId,
+    key: u32,
+};
+
 fn literalEdgeEntryLessThan(_: void, a: LiteralEdgeEntry, b: LiteralEdgeEntry) bool {
+    const a_owner = @backingInt(a.owner_template);
+    const b_owner = @backingInt(b.owner_template);
+    if (a_owner != b_owner) return a_owner < b_owner;
     return a.key < b.key;
 }
 
@@ -24501,8 +24553,11 @@ fn comptimeRootIdLessThan(_: void, a: ComptimeRootId, b: ComptimeRootId) bool {
     return @backingInt(a) < @backingInt(b);
 }
 
-fn literalEdgeEntryOrder(entry: LiteralEdgeEntry, key: u32) std.math.Order {
-    return std.math.order(entry.key, key);
+fn literalEdgeEntryOrder(entry: LiteralEdgeEntry, target: LiteralEdgeLookupKey) std.math.Order {
+    const entry_owner = @backingInt(entry.owner_template);
+    const target_owner = @backingInt(target.owner_template);
+    if (entry_owner != target_owner) return std.math.order(entry_owner, target_owner);
+    return std.math.order(entry.key, target.key);
 }
 
 /// Whether a value of the closed type `ty` holds a function: a function
@@ -26871,8 +26926,14 @@ pub const LiteralArgumentKind = enum(u8) {
 /// the scope's body.
 pub const LiteralEdge = union(enum(u8)) {
     literal,
-    node: static_dispatch.EvidenceNodeId,
-    use: CIR.Expr.Idx,
+    node: struct {
+        owner_template: OptionalCheckedProcedureTemplateId,
+        id: static_dispatch.EvidenceNodeId,
+    },
+    use: struct {
+        owner_template: OptionalCheckedProcedureTemplateId,
+        expr: CIR.Expr.Idx,
+    },
     /// The platform's invocation of the app procedure that satisfies a
     /// requirement, which the app's checking instantiated
     /// (`PlatformRequirementSolution`).
@@ -26937,10 +26998,15 @@ pub const LiteralArgSource = union(enum(u8)) {
 /// literal requirement order: a range into
 /// `CheckedProcedureTemplateTable.literal_edge_args_pool`.
 pub const LiteralEdgeEntry = struct {
+    owner_template: OptionalCheckedProcedureTemplateId,
     /// The edge's evidence node or use expression, as `@backingInt`.
     key: u32,
     args: artifact_serialize.Span,
 };
+
+comptime {
+    std.debug.assert(@sizeOf(LiteralEdgeEntry) == 16);
+}
 
 /// What a `literal_argument` root converts: the literal requirement
 /// `callee_requirement` of the scheme this module's `edge` instantiates, at
@@ -41577,8 +41643,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0xD1, 0xF3, 0x3F, 0xDF, 0xEC, 0xF8, 0xBD, 0x03, 0x21, 0x74, 0x41, 0x04, 0x8E, 0xFE, 0x29, 0xE7,
-        0xFD, 0x70, 0xB4, 0x44, 0x71, 0xCF, 0x54, 0x11, 0x59, 0x21, 0x95, 0x1D, 0x8B, 0x6E, 0x48, 0xDF,
+        0x43, 0xEB, 0xCA, 0xE5, 0xF0, 0xC6, 0xF1, 0x67, 0xFA, 0xFE, 0x10, 0xA5, 0x31, 0x2F, 0x4F, 0x9E,
+        0x15, 0x3E, 0x03, 0x5B, 0x4F, 0x9F, 0xFE, 0xB5, 0xDC, 0x26, 0xC7, 0xF0, 0x54, 0x5B, 0x96, 0x2C,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }

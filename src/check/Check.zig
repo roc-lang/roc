@@ -31,6 +31,7 @@ const hoist_roots = @import("can").HoistRoots;
 const output_type_roots = @import("output_type_roots.zig");
 const dispatch_evidence = @import("dispatch_evidence.zig");
 const static_dispatch = @import("static_dispatch_registry.zig");
+const body_analyses = @import("body_analyses.zig");
 
 const CIR = can.CIR;
 const ModuleEnv = can.ModuleEnv;
@@ -34561,6 +34562,9 @@ const ExprCheckFrame = struct {
 
     fn generalize(self: *ExprCheckFrame, checker: *Self, env: *Env) std.mem.Allocator.Error!void {
         try checker.judgePendingAccessesAtBoundary(env);
+        if (self.binding_pattern) |pattern_idx| {
+            try checker.pinPendingRecordDestructFields(pattern_idx, self.expr_var, env);
+        }
         checker.unify_scratch.clearPersistentOpenings();
         try checker.linkDeferredUsesFrom(env.rank());
         if (self.generalizes_constant) try checker.keepRequirementVarsWeak(env, self.instantiation_dispatchers_start);
@@ -37464,12 +37468,15 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             if (self.rejected_value_annotations.contains(decl_stmt.pattern)) {
                 try self.markErroneousValueExpr(decl_stmt.expr);
             }
-            try self.recordHoistBindingCandidate(decl_stmt.pattern, decl_stmt.expr, decl.expectation.hoist_position);
+            const decl_pattern_kind = self.cir.store.patternKind(decl_stmt.pattern);
+            if (decl_pattern_kind == .assign or !(self.isBindingSchemeVar(decl_expr_var) and body_analyses.destructuresLookup(self.cir, decl_stmt.pattern, decl_stmt.expr))) {
+                try self.recordHoistBindingCandidate(decl_stmt.pattern, decl_stmt.expr, decl.expectation.hoist_position);
+            }
             if (self.erroneous_value_exprs.contains(decl_stmt.expr)) {
                 if (applied_annotation == null) try self.markErroneousValuePattern(decl_stmt.pattern);
                 // Destructuring an erroneous value binds nothing, so every
                 // name the pattern introduces is erroneous, annotated or not.
-                if (self.cir.store.patternKind(decl_stmt.pattern) != .assign) try self.markPatternBindingsErroneous(decl_stmt.pattern);
+                if (decl_pattern_kind != .assign) try self.markPatternBindingsErroneous(decl_stmt.pattern);
             } else if (!decl.decl_is_fn) {
                 try self.recordBinderSources(decl_stmt.pattern, decl_stmt.expr, applied_annotation != null);
             }
@@ -37480,7 +37487,6 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             // A record-destructure binding gets a dedicated context so the
             // report can suggest `field: _` or `..` when the pattern is too
             // narrow for the value (the pattern is the first/expected arg).
-            const decl_pattern_kind = self.cir.store.patternKind(decl_stmt.pattern);
             const decl_pattern_result = if (decl_pattern_kind == .record_destructure)
                 try self.unifyInContext(decl_pattern_var, decl_expr_var, env, .record_destructure)
             else
@@ -37492,19 +37498,30 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 try self.poisonPatternBindings(decl_stmt.pattern);
             }
 
+            // Populate `isBindingSchemeVar(decl_pattern_var)` before hoist
+            // provenance / validation selection so a local destructuring
+            // scheme alias (`bindsDestructuredSchemeAlias`) never also creates
+            // `.hoisted_constant` / `.pattern_validation` roots over the same
+            // lookup expression (`destructured_lookups` skips it).
+            try self.bindTypeSchemeVar(decl_expr_var, decl_pattern_var);
+            if (self.predeclared_local_annotations.get(decl_stmt.pattern)) |predeclared_annotation| {
+                try self.bindTypeSchemeVar(decl_expr_var, self.predeclaredSchemeVarForAnnotation(predeclared_annotation));
+            }
+            const is_destructured_scheme_alias = decl_pattern_kind != .assign and
+                self.isBindingSchemeVar(decl_pattern_var) and
+                body_analyses.destructuresLookup(self.cir, decl_stmt.pattern, decl_stmt.expr);
+
             if (decl_pattern_result.isEstablished()) {
                 if (decl_pattern_kind != .assign) {
                     try self.bindSchemeAliasDestructs(decl_expr_var, ModuleEnv.nodeIdxFrom(stmt_idx), env);
                 }
                 const needs_comptime_validation = try self.checkDestructureExhaustiveness(decl_stmt.pattern, decl_stmt.expr, decl_expr_var, env, stmt_region);
-                if (needs_comptime_validation) {
-                    try self.recordHoistPatternValidationCandidate(decl_stmt.pattern, decl_stmt.expr, decl.expectation.hoist_position);
+                if (!is_destructured_scheme_alias) {
+                    if (needs_comptime_validation) {
+                        try self.recordHoistPatternValidationCandidate(decl_stmt.pattern, decl_stmt.expr, decl.expectation.hoist_position);
+                    }
+                    try self.recordHoistPatternProvenance(decl_stmt.pattern, decl_stmt.expr, decl.expectation.hoist_position);
                 }
-                try self.recordHoistPatternProvenance(decl_stmt.pattern, decl_stmt.expr, decl.expectation.hoist_position);
-            }
-            try self.bindTypeSchemeVar(decl_expr_var, decl_pattern_var);
-            if (self.predeclared_local_annotations.get(decl_stmt.pattern)) |predeclared_annotation| {
-                try self.bindTypeSchemeVar(decl_expr_var, self.predeclaredSchemeVarForAnnotation(predeclared_annotation));
             }
 
             if (decl.decl_fn_frame) {
@@ -47044,6 +47061,134 @@ fn judgeRecordDestructBinds(self: *Self, env: *Env) std.mem.Allocator.Error!void
     // first.
     for (self.pending_record_destructs.items) |pending| {
         try self.pinReachableVarsAtRank(pending.binder_var, self.types.resolveVar(pending.presence_var).desc.rank, env);
+    }
+}
+
+/// Pin any field of `root_value` whose destructuring in `root_pattern` has an
+/// undetermined (`flex`) field kind owned by an enclosing scope (`rank <
+/// env.rank()`). Because `bindSchemeAliasDestructs` leaves undetermined
+/// destructures pending in `pending_record_destructs` until their owning
+/// boundary decides their kind, every use of the bound name shares one weak
+/// binder; pinning the field's value at that owner's rank before
+/// `generalizeRank` keeps it from generalizing out from under that shared
+/// binder.
+fn pinPendingRecordDestructFields(self: *Self, root_pattern: CIR.Pattern.Idx, root_value: Var, env: *Env) std.mem.Allocator.Error!void {
+    if (self.pending_record_destructs.items.len == 0) return;
+    if (self.cir.store.patternKind(root_pattern) == .assign) return;
+
+    const Pair = struct { pattern: CIR.Pattern.Idx, value: Var };
+    var work: std.ArrayList(Pair) = .empty;
+    defer work.deinit(self.gpa);
+    try work.append(self.gpa, .{ .pattern = root_pattern, .value = root_value });
+
+    while (work.pop()) |item| {
+        switch (self.cir.store.patternKind(item.pattern)) {
+            .assign,
+            .var_assign,
+            .underscore,
+            .runtime_error,
+            .num_literal,
+            .num_from_numeral_literal,
+            .small_dec_literal,
+            .dec_literal,
+            .frac_f32_literal,
+            .frac_f64_literal,
+            .str_literal,
+            .str_interpolation,
+            .nominal,
+            .nominal_external,
+            => {},
+            .as => {
+                const sub = self.cir.store.patternView(item.pattern).as.get(.pattern);
+                try work.append(self.gpa, .{ .pattern = sub, .value = item.value });
+            },
+            .tuple => {
+                const resolved = self.unwrapAliasResolvedVar(item.value);
+                if (resolved.desc.content != .structure or resolved.desc.content.structure != .tuple) continue;
+                const pat_elems = self.cir.store.slicePatterns(self.cir.store.patternView(item.pattern).tuple.get(.patterns));
+                const val_elems = self.types.sliceVars(resolved.desc.content.structure.tuple.elems);
+                if (pat_elems.len != val_elems.len) continue;
+                for (pat_elems, val_elems) |pat_elem, val_elem| {
+                    try work.append(self.gpa, .{ .pattern = pat_elem, .value = val_elem });
+                }
+            },
+            .applied_tag => {
+                const applied = self.cir.store.patternView(item.pattern).applied_tag.decode();
+                const pat_args = self.cir.store.slicePatterns(applied.args);
+                var current = item.value;
+                var guard = types_mod.debug.IterationGuard.init("pinPendingRecordDestructFields.tag");
+                while (true) {
+                    guard.tick();
+                    const resolved = self.unwrapAliasResolvedVar(current);
+                    if (resolved.desc.content != .structure or resolved.desc.content.structure != .tag_union) break;
+                    const tag_union = resolved.desc.content.structure.tag_union;
+                    const tags = self.types.getTagsSlice(tag_union.tags);
+                    var matched = false;
+                    for (tags.items(.name), tags.items(.args)) |tag_name, tag_args_range| {
+                        if (!tag_name.eql(applied.name)) continue;
+                        const tag_args = self.types.sliceVars(tag_args_range);
+                        if (tag_args.len == pat_args.len) {
+                            for (pat_args, tag_args) |pat_arg, tag_arg| {
+                                try work.append(self.gpa, .{ .pattern = pat_arg, .value = tag_arg });
+                            }
+                        }
+                        matched = true;
+                        break;
+                    }
+                    if (matched) break;
+                    current = tag_union.ext;
+                }
+            },
+            .record_destructure => {
+                const destructs = self.cir.store.sliceRecordDestructs(
+                    self.cir.store.patternView(item.pattern).record_destructure.get(.destructs),
+                );
+                for (destructs) |destruct_idx| {
+                    const destruct = self.cir.store.getRecordDestruct(destruct_idx);
+                    const sub_pat = switch (destruct.kind) {
+                        .Required, .SubPattern => |pat| pat,
+                        .Rest => continue,
+                    };
+                    var current = item.value;
+                    var guard = types_mod.debug.IterationGuard.init("pinPendingRecordDestructFields.record");
+                    while (true) {
+                        guard.tick();
+                        const resolved = self.unwrapAliasResolvedVar(current);
+                        if (resolved.desc.content != .structure or resolved.desc.content.structure != .record) break;
+                        const record = resolved.desc.content.structure.record;
+                        const fields = self.types.getRecordFieldsSlice(record.fields);
+                        var found = false;
+                        for (fields.items(.name), fields.items(.presence)) |field_name, presence| {
+                            if (!field_name.eql(destruct.label)) continue;
+                            switch (presence.decode()) {
+                                .required => |field_ty| try work.append(self.gpa, .{ .pattern = sub_pat, .value = field_ty }),
+                                .unknown => |unknown| {
+                                    const resolved_kind = self.types.resolveVar(unknown.presence);
+                                    switch (resolved_kind.desc.content) {
+                                        .flex => if (@backingInt(resolved_kind.desc.rank) < @backingInt(env.rank())) {
+                                            try self.pinReachableVarsAtRank(unknown.var_, resolved_kind.desc.rank, env);
+                                        } else {
+                                            try work.append(self.gpa, .{ .pattern = sub_pat, .value = unknown.var_ });
+                                        },
+                                        .field_presence => |fp| switch (fp) {
+                                            .required, .defaulted => try work.append(self.gpa, .{ .pattern = sub_pat, .value = unknown.var_ }),
+                                            .optional => {},
+                                        },
+                                        .rigid, .alias, .structure, .err => try work.append(self.gpa, .{ .pattern = sub_pat, .value = unknown.var_ }),
+                                    }
+                                },
+                            }
+                            found = true;
+                            break;
+                        }
+                        if (found) break;
+                        current = record.ext;
+                    }
+                }
+            },
+            .list => {},
+            .deferred_import_ref => base.invariant("compiler invariant violated: deferred import reference pattern reached checking", .{}),
+        }
     }
 }
 

@@ -248,3 +248,31 @@ test "destructured scheme alias: a name destructured out of a weak value's optio
     defer env.deinit();
     try env.assertHasTypeError("Type Mismatch");
 }
+
+test "destructured scheme alias: same-module record literal with undetermined field kind pins destructured binder weak" {
+    var env = try TestEnv.init("Test",
+        \\r = { a: B, b: 0 }
+        \\{ a, b } = r
+        \\f1 : [A, B]
+        \\f1 = a
+        \\f2 : [B, C]
+        \\f2 = a
+    );
+    defer env.deinit();
+    try env.assertHasTypeError("Type Mismatch");
+}
+
+test "destructured scheme alias: annotated same-module record with required field generalizes destructured binder" {
+    var env = try TestEnv.init("Test",
+        \\r : { a: [B], b: Dec }
+        \\r = { a: B, b: 0 }
+        \\{ a, b } = r
+        \\f1 : [A, B]
+        \\f1 = a
+        \\f2 : [B, C]
+        \\f2 = a
+        \\v = (f1, f2, b)
+    );
+    defer env.deinit();
+    try env.assertNoErrors();
+}
