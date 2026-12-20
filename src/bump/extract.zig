@@ -421,7 +421,8 @@ const Extractor = struct {
             const root = (try view.rootForKey(key)) orelse
                 return self.fail(.unpublished_public_type, "exposed type declaration has no published checked root");
 
-            const kind = try self.itemKindForTypeDecl(&view, names, root);
+            const non_exhaustive = stmt == .s_nominal_decl and stmt.s_nominal_decl.is_non_exhaustive;
+            const kind = try self.itemKindForTypeDecl(&view, names, root, non_exhaustive);
             try self.api.addItem(module_index, .{ .path = path, .kind = kind });
         }
 
@@ -455,11 +456,13 @@ const Extractor = struct {
 
     /// Build the item kind for an exposed type declaration from its published
     /// checked root, which must be an alias or nominal payload.
+    /// `non_exhaustive` is whether the declaration's tag list ends with `..`.
     fn itemKindForTypeDecl(
         self: *Extractor,
         view: *const CheckedTypeStoreView,
         names: *const check.CanonicalNames.CanonicalNameStore,
         root: CheckedTypeId,
+        non_exhaustive: bool,
     ) ExtractError!PackageApi.Item.Kind {
         var memo = ConvertMemo.empty;
         defer memo.deinit(self.gpa);
@@ -484,6 +487,7 @@ const Extractor = struct {
         return .{ .nominal = .{
             .arity = @intCast(nominal.args.len),
             .is_opaque = nominal.is_opaque,
+            .non_exhaustive = non_exhaustive,
             .backing = if (backing) |backing_ty|
                 try self.convertType(view, names, backing_ty, &memo)
             else

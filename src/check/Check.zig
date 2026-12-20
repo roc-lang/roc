@@ -26860,6 +26860,7 @@ fn registerLocalNominalDecl(
             .valid = true,
             .context_len = std.math.cast(u16, context.len) orelse return error.OutOfMemory,
             .padded = self.nominalDeclHasUnnamedFields(@fromBackingInt(decl_statement)),
+            .non_exhaustive = self.cir.store.statementView(@fromBackingInt(decl_statement)).s_nominal_decl.decode().is_non_exhaustive,
         },
     });
 }
@@ -40324,6 +40325,7 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
                     .condition_type = try self.problems.putExtraString(try self.snapshots.formatType(condition_snapshot)),
                     .missing_patterns = missing_patterns_range,
                     .unlisted_missing = result.unlisted_missing,
+                    .unlisted_tags_type = try self.unlistedTagsTypeDisplay(result.missing_patterns),
                 },
             });
         }
@@ -42205,11 +42207,21 @@ fn checkPatternExhaustiveness(
                 .value_type = try self.problems.putExtraString(try self.snapshots.formatType(value_snapshot)),
                 .missing_patterns = missing_patterns_range,
                 .unlisted_missing = result.unlisted_missing,
+                .unlisted_tags_type = try self.unlistedTagsTypeDisplay(result.missing_patterns),
             },
         });
         return true;
     }
     return false;
+}
+
+/// The display name of the non-exhaustive nominal type whose unlisted tags
+/// one of `missing_patterns` needs, for the report to explain; empty when
+/// none does.
+fn unlistedTagsTypeDisplay(self: *Self, missing_patterns: []const exhaustive.Pattern) Allocator.Error!problem.ExtraStringIdx {
+    const name = (try exhaustive.unlistedTagsTypeIn(self.gpa, missing_patterns)) orelse
+        return .{ .start = self.problems.extra_strings_backing.items.len, .count = 0 };
+    return try self.problems.putExtraString(self.cir.common.idents.getText(name));
 }
 
 /// Run exhaustiveness analysis on every recorded lambda/function parameter

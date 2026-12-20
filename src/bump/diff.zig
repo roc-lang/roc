@@ -2,7 +2,9 @@
 //! change list, following Elm's rules:
 //!
 //! - Added module -> MINOR. Removed module -> MAJOR.
-//! - Within a module: added item -> MINOR; changed or removed item -> MAJOR.
+//! - Within a module: added item -> MINOR; changed or removed item -> MAJOR,
+//!   except that adding tags to a non-exhaustive nominal tag union (one whose
+//!   tag list ends with `..`) and changing nothing else is MINOR.
 //! - Overall magnitude is the maximum across all changes; no changes -> PATCH.
 //!
 //! Item equality is byte-equality of canonical S-expressions (see
@@ -239,15 +241,19 @@ fn diffModule(
                 defer gpa.free(new_canonical);
 
                 if (!std.mem.eql(u8, old_canonical, new_canonical)) {
+                    const item_magnitude: Magnitude = if (try old.addsNonExhaustiveTags(gpa, old_items[old_i], new, new_items[new_i]))
+                        .minor
+                    else
+                        .major;
                     try changes.append(alloc, .{
-                        .magnitude = .major,
+                        .magnitude = item_magnitude,
                         .kind = .item_changed,
                         .module = module_name,
                         .path = try alloc.dupe(u8, new_items[new_i].path),
                         .old_rendered = try renderItem(gpa, alloc, old, old_items[old_i]),
                         .new_rendered = try renderItem(gpa, alloc, new, new_items[new_i]),
                     });
-                    magnitude = magnitude.combine(.major);
+                    magnitude = magnitude.combine(item_magnitude);
                 }
                 old_i += 1;
                 new_i += 1;

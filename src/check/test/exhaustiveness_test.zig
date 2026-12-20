@@ -1810,3 +1810,394 @@ test "exhaustive - a wildcard covering an inferred tail keeps it open" {
 
     try test_env.assertNoErrors();
 }
+
+// Non-Exhaustive Nominal Tag Unions
+//
+// A nominal declaration whose tag list ends with `..` may gain tags later, so
+// every match on it needs a default branch, a destructure of it is refutable,
+// and its default branch is never redundant. The type itself is unchanged.
+
+test "non-exhaustive nominal - a match listing every declared tag still needs a default branch" {
+    const source =
+        \\Origin := [ListMap, IterMap, ListSort, ..]
+        \\
+        \\name : Origin -> Str
+        \\name = |origin| match origin {
+        \\    ListMap => "list map"
+        \\    IterMap => "iter map"
+        \\    ListSort => "list sort"
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeProblemMsgContains("Non Exhaustive Match", "is declared non-exhaustive");
+}
+
+test "non-exhaustive nominal - a match missing a declared tag and the default lists both" {
+    const source =
+        \\Origin := [ListMap, IterMap, ..]
+        \\
+        \\name : Origin -> Str
+        \\name = |origin| match origin {
+        \\    ListMap => "list map"
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeProblemMsgContains("Non Exhaustive Match", "IterMap");
+    try test_env.assertOneTypeProblemMsgContains("Non Exhaustive Match", "is declared non-exhaustive");
+}
+
+test "non-exhaustive nominal - a default branch after every declared tag is not redundant" {
+    const source =
+        \\Origin := [ListMap, IterMap, ListSort, ..]
+        \\
+        \\name : Origin -> Str
+        \\name = |origin| match origin {
+        \\    ListMap => "list map"
+        \\    IterMap => "iter map"
+        \\    ListSort => "list sort"
+        \\    _ => "other"
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+}
+
+test "non-exhaustive nominal - a binding catch-all is a default branch" {
+    const source =
+        \\Origin := [ListMap, IterMap, ..]
+        \\
+        \\name : Origin -> Origin
+        \\name = |origin| match origin {
+        \\    ListMap => Origin.IterMap
+        \\    other => other
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+}
+
+test "non-exhaustive nominal - a branch after the default branch is redundant" {
+    const source =
+        \\Origin := [ListMap, IterMap, ..]
+        \\
+        \\name : Origin -> Str
+        \\name = |origin| match origin {
+        \\    _ => "any"
+        \\    ListMap => "list map"
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeWarning("Redundant Pattern");
+}
+
+test "non-exhaustive nominal - a nested position needs a default branch too" {
+    const source =
+        \\Origin := [ListMap, IterMap, ..]
+        \\
+        \\name : Try(Origin, Str) -> Str
+        \\name = |result| match result {
+        \\    Ok(ListMap) => "list map"
+        \\    Ok(IterMap) => "iter map"
+        \\    Err(_) => "error"
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeProblemMsgContains("Non Exhaustive Match", "Ok(_)");
+    try test_env.assertOneTypeProblemMsgContains("Non Exhaustive Match", "is declared non-exhaustive");
+}
+
+test "non-exhaustive nominal - a match on a constructed value still needs a default branch" {
+    const source =
+        \\Origin := [ListMap, IterMap, ..]
+        \\
+        \\result = match Origin.ListMap {
+        \\    ListMap => "list map"
+        \\    IterMap => "iter map"
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Non Exhaustive Match");
+}
+
+test "non-exhaustive nominal - a destructure naming the only declared tag is refutable" {
+    const source =
+        \\Single := [Only(U64), ..]
+        \\
+        \\unwrap : Single -> U64
+        \\unwrap = |single| {
+        \\    Only(n) = single
+        \\    n
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeProblemMsgContains("Non Exhaustive Destructure", "is declared non-exhaustive");
+}
+
+test "non-exhaustive nominal - a lambda parameter pattern is refutable" {
+    const source =
+        \\Single := [Only(U64), ..]
+        \\
+        \\unwrap : Single -> U64
+        \\unwrap = |Only(n)| n
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Non Exhaustive Destructure");
+}
+
+test "non-exhaustive nominal - a for pattern is refutable" {
+    const source =
+        \\Single := [Only(U64), ..]
+        \\
+        \\total : List(Single) -> U64
+        \\total = |items| {
+        \\    var $sum = 0
+        \\    for Only(n) in items {
+        \\        $sum = $sum + n
+        \\    }
+        \\    $sum
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Non Exhaustive Destructure");
+}
+
+test "non-exhaustive nominal - an opaque declaration needs a default branch in its own module" {
+    const source =
+        \\Origin :: [ListMap, IterMap, ..]
+        \\
+        \\name : Origin -> Str
+        \\name = |origin| match origin {
+        \\    ListMap => "list map"
+        \\    IterMap => "iter map"
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeProblemMsgContains("Non Exhaustive Match", "is declared non-exhaustive");
+}
+
+test "non-exhaustive nominal - a block-local declaration needs a default branch" {
+    const source =
+        \\name : U8 -> Str
+        \\name = |n| {
+        \\    Origin := [ListMap, IterMap, ..]
+        \\    origin = if n == 0 Origin.ListMap else Origin.IterMap
+        \\    match origin {
+        \\        ListMap => "list map"
+        \\        IterMap => "iter map"
+        \\    }
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeProblemMsgContains("Non Exhaustive Match", "is declared non-exhaustive");
+}
+
+test "non-exhaustive nominal - a declaration listing no tags has values" {
+    const source =
+        \\Never := [..]
+        \\
+        \\name : Try(Str, Never) -> Str
+        \\name = |result| match result {
+        \\    Ok(s) => s
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeProblemMsgContains("Non Exhaustive Match", "Err(_)");
+}
+
+test "non-exhaustive nominal - a branch for a declaration whose listed tags have no values is reachable" {
+    const source =
+        \\Never := [Impossible([]), ..]
+        \\
+        \\name : Try(Str, Never) -> Str
+        \\name = |result| match result {
+        \\    Ok(s) => s
+        \\    Err(_) => "error"
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+}
+
+test "non-exhaustive nominal - type is unchanged by the declaration's .." {
+    const source =
+        \\Origin := [ListMap, IterMap, ..]
+        \\
+        \\pick : Bool -> Origin
+        \\pick = |flag| if flag Origin.ListMap else IterMap
+        \\
+        \\result = [pick(True), Origin.IterMap]
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertLastDefType("List(Origin)");
+}
+
+test "non-exhaustive nominal - an imported type needs a default branch" {
+    const source_lib =
+        \\module [Origin]
+        \\
+        \\Origin := [ListMap, IterMap, ..]
+    ;
+    var lib_env = try TestEnv.init("Lib", source_lib);
+    defer lib_env.deinit();
+
+    const source_main =
+        \\import Lib exposing [Origin]
+        \\
+        \\name : Origin -> Str
+        \\name = |origin| match origin {
+        \\    ListMap => "list map"
+        \\    IterMap => "iter map"
+        \\}
+    ;
+    var main_env = try TestEnv.initWithImport("Main", source_main, "Lib", &lib_env);
+    defer main_env.deinit();
+
+    try main_env.assertOneTypeProblemMsgContains("Non Exhaustive Match", "is declared non-exhaustive");
+}
+
+test "non-exhaustive nominal - an imported type accepts a default branch after every tag" {
+    const source_lib =
+        \\module [Origin]
+        \\
+        \\Origin := [ListMap, IterMap, ..]
+    ;
+    var lib_env = try TestEnv.init("Lib", source_lib);
+    defer lib_env.deinit();
+
+    const source_main =
+        \\import Lib exposing [Origin]
+        \\
+        \\name : Origin -> Str
+        \\name = |origin| match origin {
+        \\    ListMap => "list map"
+        \\    IterMap => "iter map"
+        \\    _ => "other"
+        \\}
+    ;
+    var main_env = try TestEnv.initWithImport("Main", source_main, "Lib", &lib_env);
+    defer main_env.deinit();
+
+    try main_env.assertNoErrors();
+}
+
+test "non-exhaustive nominal - an imported type's destructure is refutable" {
+    const source_lib =
+        \\module [Single]
+        \\
+        \\Single := [Only(U64), ..]
+    ;
+    var lib_env = try TestEnv.init("Lib", source_lib);
+    defer lib_env.deinit();
+
+    const source_main =
+        \\import Lib exposing [Single]
+        \\
+        \\unwrap : Single -> U64
+        \\unwrap = |single| {
+        \\    Only(n) = single
+        \\    n
+        \\}
+    ;
+    var main_env = try TestEnv.initWithImport("Main", source_main, "Lib", &lib_env);
+    defer main_env.deinit();
+
+    try main_env.assertOneTypeError("Non Exhaustive Destructure");
+}
+
+test "non-exhaustive nominal - a declaration without .. is exhaustive with every tag" {
+    const source =
+        \\Origin := [ListMap, IterMap]
+        \\
+        \\name : Origin -> Str
+        \\name = |origin| match origin {
+        \\    ListMap => "list map"
+        \\    IterMap => "iter map"
+        \\}
+        \\
+        \\unwrap : [Only(U64)] -> U64
+        \\unwrap = |Only(n)| n
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+}
+
+test "non-exhaustive nominal - a declaration without .. makes a default after every tag redundant" {
+    const source =
+        \\Origin := [ListMap, IterMap]
+        \\
+        \\name : Origin -> Str
+        \\name = |origin| match origin {
+        \\    ListMap => "list map"
+        \\    IterMap => "iter map"
+        \\    _ => "other"
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeWarning("Redundant Pattern");
+}
+
+test "non-exhaustive nominal - a structural open annotation keeps its meaning" {
+    const source =
+        \\name : [ListMap, IterMap, ..] -> Str
+        \\name = |origin| match origin {
+        \\    ListMap => "list map"
+        \\    IterMap => "iter map"
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Non Exhaustive Match");
+    const rendered = try test_env.allocOneTypeProblemMsg("Non Exhaustive Match");
+    defer test_env.gpa.free(rendered);
+    try std.testing.expect(std.mem.find(u8, rendered, "non-exhaustive") == null);
+}
+
+test "non-exhaustive nominal - a default branch on a constructed value is not redundant" {
+    const source =
+        \\Origin := [ListMap, IterMap, ..]
+        \\
+        \\result = match Origin.ListMap {
+        \\    ListMap => "list map"
+        \\    _ => "other"
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+}

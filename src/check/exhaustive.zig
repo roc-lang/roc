@@ -457,6 +457,10 @@ pub const Union = struct {
     render_as: RenderAs,
     /// The inferred tail. All positions sharing it must agree on closure.
     flex_extension: ?Var = null,
+    /// The non-exhaustive nominal type whose declaration this union is the
+    /// backing of. Its last alternative stands for the tags the declaration
+    /// does not list.
+    non_exhaustive_nominal: ?Ident.Idx = null,
 };
 
 /// Information about a single constructor
@@ -1038,6 +1042,40 @@ const UnionResult = union(enum) {
     not_a_union,
 };
 
+/// The name of the first non-exhaustive nominal type, in pattern order, whose
+/// unlisted tags one of `patterns` needs: such a missing pattern is what makes
+/// a match or destructure that names every declared tag still not exhaustive.
+pub fn unlistedTagsTypeIn(allocator: std.mem.Allocator, patterns: []const Pattern) Allocator.Error!?Ident.Idx {
+    var pending: std.ArrayList(*const Pattern) = .empty;
+    defer pending.deinit(allocator);
+    var remaining = patterns.len;
+    while (remaining > 0) {
+        remaining -= 1;
+        try pending.append(allocator, &patterns[remaining]);
+    }
+    while (pending.pop()) |pattern| switch (pattern.*) {
+        .ctor => |ctor| {
+            if (ctor.union_info.non_exhaustive_nominal) |name| {
+                if (ctor.tag_id.toInt() == ctor.union_info.alternatives.len - 1) return name;
+            }
+            var arg = ctor.args.len;
+            while (arg > 0) {
+                arg -= 1;
+                try pending.append(allocator, &ctor.args[arg]);
+            }
+        },
+        .list => |list| {
+            var element = list.elements.len;
+            while (element > 0) {
+                element -= 1;
+                try pending.append(allocator, &list.elements[element]);
+            }
+        },
+        .anything, .literal => {},
+    };
+    return null;
+}
+
 /// Extract union information from a type variable.
 /// Filters out uninhabited constructors at construction time.
 /// The explicit declaration-backed opening operation (issue #9983) for
@@ -1066,7 +1104,7 @@ fn getUnionFromType(
 
     // Try to unwrap as a tag union
     if (content.unwrapTagUnion()) |tag_union| {
-        return try buildUnionFromTagUnion(allocator, type_store, tag_union);
+        return try buildUnionFromTagUnion(allocator, type_store, tag_union, false);
     }
 
     // Try to follow aliases and other type wrappers
@@ -1083,12 +1121,15 @@ fn getUnionFromType(
         .structure => |flat_type| {
             switch (flat_type) {
                 .tag_union => |tag_union| {
-                    return try buildUnionFromTagUnion(allocator, type_store, tag_union);
+                    return try buildUnionFromTagUnion(allocator, type_store, tag_union, false);
                 },
                 // Nominal types (like Try, Result) are user-defined types that wrap other types
                 // We need to unwrap them to find the underlying tag union
                 .nominal_type => |nominal| {
                     const backing_var = (try openNominalBacking(type_store, builtin_idents, resolved.var_, nominal)) orelse return .not_a_union;
+                    if (declaresUnlistedTags(type_store, nominal)) {
+                        return .{ .success = try nonExhaustiveBackingUnion(allocator, type_store, backing_var, nominal) };
+                    }
                     return getUnionFromType(allocator, type_store, builtin_idents, backing_var);
                 },
                 .record,
@@ -1108,6 +1149,57 @@ fn getUnionFromType(
     return .not_a_union;
 }
 
+/// Whether `nominal`'s declaration ends its tag list with `..`: a value of
+/// the type may have a tag the declaration does not list, so every match on
+/// it needs a branch for such a tag, and the type always has a value.
+fn declaresUnlistedTags(type_store: *const TypeStore, nominal: types.NominalType) bool {
+    const declaration = type_store.source.lookupNominalDecl(nominal) orelse return false;
+    return type_store.source.getNominalDecl(declaration).flags.non_exhaustive;
+}
+
+/// The constructor family of a non-exhaustive nominal type: the tags its
+/// backing lists, then one alternative for every tag it does not list. The
+/// backing is the closed union of the listed tags, written in the declaration
+/// as a tag union.
+fn nonExhaustiveBackingUnion(
+    allocator: std.mem.Allocator,
+    type_store: *TypeStore,
+    backing_var: Var,
+    nominal: types.NominalType,
+) error{OutOfMemory}!Union {
+    const backing = try resolveType(type_store, backing_var);
+    var union_info: Union = switch (backing.desc.content) {
+        .structure => |flat| switch (flat) {
+            .tag_union => |tag_union| switch (try buildUnionFromTagUnion(allocator, type_store, tag_union, true)) {
+                .success => |info| info,
+                .not_a_union => unreachable, // buildUnionFromTagUnion always succeeds
+            },
+            .empty_tag_union => .{
+                .alternatives = try unlistedTagsAlternatives(allocator, &.{}),
+                .render_as = .tag,
+            },
+            .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record => unreachable, // a non-exhaustive declaration's backing is a tag union
+        },
+        .flex, .rigid, .alias, .field_presence, .err => unreachable, // a non-exhaustive declaration's backing is a tag union
+    };
+    union_info.non_exhaustive_nominal = nominal.ident.ident_idx;
+    return union_info;
+}
+
+/// `listed` followed by the one alternative that stands for every tag a union
+/// does not list.
+fn unlistedTagsAlternatives(allocator: std.mem.Allocator, listed: []const CtorInfo) error{OutOfMemory}![]CtorInfo {
+    const alternatives = try allocator.alloc(CtorInfo, listed.len + 1);
+    @memcpy(alternatives[0..listed.len], listed);
+    alternatives[listed.len] = .{
+        .name = .{ .tag = Ident.Idx.NONE },
+        .tag_id = @fromBackingInt(@intCast(listed.len)),
+        .arity = 0,
+        .tag_args = .none,
+    };
+    return alternatives;
+}
+
 /// Build a Union structure from a TagUnion type.
 /// Includes all constructors so patterns can be matched.
 /// Inhabitedness checking is done separately via isSketchedPatternInhabited.
@@ -1115,10 +1207,13 @@ fn getUnionFromType(
 /// IMPORTANT: This function follows extension chains to gather ALL tags.
 /// Tag unions from unification may have tags split across the main union
 /// and its extension chain (e.g., [Normal, ..ext] where ext = [HasEmpty, ..]).
+/// With `unlisted_tags`, the union is a non-exhaustive declaration's closed
+/// backing, and gets the open alternative its closed row does not.
 fn buildUnionFromTagUnion(
     allocator: std.mem.Allocator,
     type_store: *TypeStore,
     tag_union: types.TagUnion,
+    unlisted_tags: bool,
 ) error{OutOfMemory}!UnionResult {
     // Gather all tags by following the extension chain
     var all_tags: std.ArrayList(GatheredTag) = .empty;
@@ -1211,6 +1306,9 @@ fn buildUnionFromTagUnion(
             },
         }
     }
+
+    std.debug.assert(!(unlisted_tags and is_open)); // a declaration's backing row is closed
+    if (unlisted_tags) is_open = true;
 
     // Allocate alternatives (add one extra for open unions)
     const num_alts = all_tags.items.len + @as(usize, if (is_open) 1 else 0);
@@ -1658,6 +1756,8 @@ const InhabitedGraph = struct {
                     try self.edge(index, row);
                 },
                 .nominal_type => |nominal| {
+                    // A value may have a tag the declaration does not list.
+                    if (declaresUnlistedTags(self.store, nominal)) return;
                     if (self.argless_answers != null and self.store.sliceNominalArgs(nominal).len == 0) {
                         if (self.argless_answers.?.get(TypeView.nominalDeclarationKey(nominal), self.mode)) |answer| {
                             if (comptime builtin.mode == .debug) {
@@ -1854,6 +1954,8 @@ fn collectCtorPayloadBlockersHelp(
                 seen,
             ),
             .nominal_type => |nominal| {
+                // Always inhabited, so nothing in it blocks a constructor.
+                if (declaresUnlistedTags(type_store, nominal)) return;
                 const backing_var = (try openNominalBacking(type_store, builtin_idents, resolved.var_, nominal)) orelse return;
                 try collectCtorPayloadBlockersHelp(
                     type_store,
@@ -3295,6 +3397,9 @@ const ExhaustiveCtx = struct {
             const node_index: u32 = @intCast(next);
             const restricted = if (next == 0) root_constructed else null;
             var current = nodes.items[next].var_;
+            // The nominal type whose backing `current` is, when its
+            // declaration is non-exhaustive.
+            var unlisted_tags_of: ?types.NominalType = null;
             expand: while (true) {
                 const resolved = try resolveType(store, current);
                 switch (resolved.desc.content) {
@@ -3310,9 +3415,12 @@ const ExhaustiveCtx = struct {
                                 break :expand;
                             }
                             current = (try openNominalBacking(store, idents, resolved.var_, nominal)) orelse break :expand;
+                            unlisted_tags_of = if (declaresUnlistedTags(store, nominal)) nominal else null;
                         },
                         .tag_union => |tag_union| {
-                            const union_info = switch (try buildUnionFromTagUnion(allocator, store, tag_union)) {
+                            const union_info = if (unlisted_tags_of) |nominal|
+                                try nonExhaustiveBackingUnion(allocator, store, resolved.var_, nominal)
+                            else switch (try buildUnionFromTagUnion(allocator, store, tag_union, false)) {
                                 .success => |info| info,
                                 .not_a_union => break :expand,
                             };
@@ -3855,9 +3963,11 @@ fn exhaustiveEnter(
             } else false;
             // A value with another tag in an inference tail's place exists
             // unless the walk treats the tail as closed; the scrutinee's
-            // constructed tags exclude one at the root.
+            // constructed tags exclude one at the root. A tag a
+            // non-exhaustive declaration does not list is never excluded:
+            // the declaration may add it whatever the scrutinee constructs.
             const tail_closed = if (union_info.flex_extension) |flex| ctx.closed.contains(resolveRoot(type_store, flex)) else false;
-            const omit_open = has_open_synthetic and (close_open_extension or tail_closed);
+            const omit_open = has_open_synthetic and union_info.non_exhaustive_nominal == null and (close_open_extension or tail_closed);
             const frame: ExhaustiveCtorsFrame = .{
                 .matrix = if (union_info.render_as == .tag) try matrix.indexTags() else matrix,
                 .column_types = column_types,
@@ -4451,7 +4561,7 @@ fn usefulEnter(
                         var any_missing_inhabited = false;
                         for (ctor_info.union_info.alternatives) |alt| {
                             if (!ctor_info.found_set.contains(alt.tag_id)) {
-                                if (close_open_extension) {
+                                if (close_open_extension and ctor_info.union_info.non_exhaustive_nominal == null) {
                                     const is_open_synthetic = switch (alt.name) {
                                         .tag => |tag| tag.isNone(),
                                         .opaque_type => false,

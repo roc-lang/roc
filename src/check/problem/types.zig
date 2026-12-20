@@ -1019,6 +1019,9 @@ pub const NonExhaustiveMatch = struct {
     missing_patterns: MissingPatternsRange,
     /// The missing patterns `missing_patterns` leaves out.
     unlisted_missing: UnlistedMissingPatterns,
+    /// The name of a non-exhaustive nominal type whose unlisted tags a
+    /// missing pattern needs; empty when no missing pattern needs one.
+    unlisted_tags_type: ExtraStringIdx,
     /// This was discovered by compile-time evaluation taking the generated miss branch.
     empirical: bool = false,
 };
@@ -1032,6 +1035,9 @@ pub const NonExhaustiveDestructure = struct {
     missing_patterns: MissingPatternsRange,
     /// The missing patterns `missing_patterns` leaves out.
     unlisted_missing: UnlistedMissingPatterns,
+    /// The name of a non-exhaustive nominal type whose unlisted tags a
+    /// missing pattern needs; empty when no missing pattern needs one.
+    unlisted_tags_type: ExtraStringIdx,
     /// This was discovered by compile-time evaluation taking the generated miss branch.
     empirical: bool = false,
 };

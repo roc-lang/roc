@@ -2681,6 +2681,7 @@ fn placeholderTypeDeclStatement(
             .header = header_idx,
             .anno = .placeholder,
             .is_opaque = type_decl.kind == .@"opaque",
+            .is_non_exhaustive = false,
         } },
         .where_alias => Statement{ .s_where_alias_decl = .{
             .header = header_idx,
@@ -2872,6 +2873,7 @@ fn registerTypeDecl(
     // Set while canonicalizing a where alias body, which needs the receiver and
     // the header's parameters in scope.
     var where_alias_clauses = CIR.WhereClause.Span.empty;
+    var nominal_non_exhaustive = false;
     const anno_idx = maybe_cycle_anno orelse blk: {
         // Enter a new scope for type parameters
         const type_var_scope = self.scopeEnterTypeVar();
@@ -2919,7 +2921,11 @@ fn registerTypeDecl(
 
         break :blk switch (type_decl.kind) {
             .alias => try self.canonicalizeTypeAnno(type_decl.anno, .type_decl_anno),
-            .nominal, .@"opaque" => try self.canonicalizeNominalBackingAnno(type_decl.anno, .top_level),
+            .nominal, .@"opaque" => nb: {
+                const backing = try self.canonicalizeNominalBackingAnno(type_decl.anno, .top_level);
+                nominal_non_exhaustive = backing.non_exhaustive;
+                break :nb backing.anno;
+            },
             .where_alias => wa_blk: {
                 const receiver = where_alias_receiver orelse unreachable; // set above for this kind
                 where_alias_clauses = try self.canonicalizeWhereAliasClauses(type_decl, final_header_idx, receiver);
@@ -2954,6 +2960,7 @@ fn registerTypeDecl(
                         .header = final_header_idx,
                         .anno = anno_idx,
                         .is_opaque = type_decl.kind == .@"opaque",
+                        .is_non_exhaustive = nominal_non_exhaustive,
                     },
                 };
             },
@@ -3402,6 +3409,7 @@ fn ensureParserTypeDeclBinding(
                 .header = header_idx,
                 .anno = .placeholder,
                 .is_opaque = kind == .@"opaque",
+                .is_non_exhaustive = false,
             } },
             .where_alias => Statement{ .s_where_alias_decl = .{
                 .header = header_idx,
@@ -11740,6 +11748,7 @@ fn canonicalizeBlockTypeDeclStatement(
     };
 
     var where_alias_clauses = CIR.WhereClause.Span.empty;
+    var nominal_non_exhaustive = false;
     const anno_idx = blk: {
         const type_var_scope = self.scopeEnterTypeVar();
         defer self.scopeExitTypeVar(type_var_scope);
@@ -11762,7 +11771,11 @@ fn canonicalizeBlockTypeDeclStatement(
             // Block statements are this function's only route, so this call
             // site is the explicit "block-local" signal for the default
             // restriction (see NominalDeclScope).
-            .nominal, .@"opaque" => try self.canonicalizeNominalBackingAnno(type_decl.anno, .block_local),
+            .nominal, .@"opaque" => nb: {
+                const backing = try self.canonicalizeNominalBackingAnno(type_decl.anno, .block_local);
+                nominal_non_exhaustive = backing.non_exhaustive;
+                break :nb backing.anno;
+            },
             .where_alias => wa_blk: {
                 const receiver = where_alias_receiver orelse unreachable; // set above for this kind
                 where_alias_clauses = try self.canonicalizeWhereAliasClauses(type_decl, header_idx, receiver);
@@ -11783,6 +11796,7 @@ fn canonicalizeBlockTypeDeclStatement(
                 .header = header_idx,
                 .anno = anno_idx,
                 .is_opaque = type_decl.kind == .@"opaque",
+                .is_non_exhaustive = nominal_non_exhaustive,
             },
         },
         .where_alias => .{
@@ -19517,6 +19531,9 @@ const TypeAnnoCtx = struct {
     /// top-level declarations. Only meaningful when `nominal_backing_anno`
     /// is set.
     nominal_decl_is_block_local: bool = false,
+    /// Set when `nominal_backing_anno` is a tag union whose tag list ends
+    /// with `..`, declaring the nominal type non-exhaustive.
+    nominal_backing_non_exhaustive: bool = false,
 
     const TypeAnnoCtxType = enum(u2) {
         /// Regular type declarations - no new type vars can be introduced
@@ -19571,7 +19588,14 @@ const NominalDeclScope = enum { top_level, block_local };
 /// that backing record. Used in place of `canonicalizeTypeAnno(.type_decl_anno)`
 /// for nominal/opaque declarations (aliases keep the plain entry point so they
 /// reject unnamed fields).
-fn canonicalizeNominalBackingAnno(self: *Self, anno_idx: AST.TypeAnno.Idx, decl_scope: NominalDeclScope) std.mem.Allocator.Error!TypeAnno.Idx {
+/// A nominal declaration's canonicalized backing, and whether the backing's
+/// tag list ends with `..`.
+const NominalBacking = struct {
+    anno: TypeAnno.Idx,
+    non_exhaustive: bool,
+};
+
+fn canonicalizeNominalBackingAnno(self: *Self, anno_idx: AST.TypeAnno.Idx, decl_scope: NominalDeclScope) std.mem.Allocator.Error!NominalBacking {
     // The backing record may be wrapped in parentheses (e.g. `Foo := ({ ... })`).
     // The kernel descends through parens and compares each record against the
     // backing AST index, so point the comparison at the unwrapped node it will
@@ -19585,7 +19609,8 @@ fn canonicalizeNominalBackingAnno(self: *Self, anno_idx: AST.TypeAnno.Idx, decl_
         } else break;
     }
     var ctx = TypeAnnoCtx.initNominalBacking(backing_anno, decl_scope);
-    return runTypeAnnoKernel(self, anno_idx, &ctx);
+    const anno = try runTypeAnnoKernel(self, anno_idx, &ctx);
+    return .{ .anno = anno, .non_exhaustive = ctx.nominal_backing_non_exhaustive };
 }
 
 const TypeAnnoKernelLabel = enum {
@@ -19970,6 +19995,14 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                                     } }, open_region);
                                 },
                                 .type_decl_anno => {
+                                    // The `..` ending a nominal declaration's
+                                    // own backing union declares the type
+                                    // non-exhaustive. The backing is then
+                                    // the closed union of the listed tags.
+                                    if (type_anno_ctx.nominal_backing_anno == current_idx) {
+                                        type_anno_ctx.nominal_backing_non_exhaustive = true;
+                                        break :blk null;
+                                    }
                                     last = try self.env.pushMalformed(TypeAnno.Idx, Diagnostic{
                                         .open_ext_not_allowed_in_type_decl = .{
                                             .region = open_region,
@@ -19988,7 +20021,9 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                             break :blk null;
                         },
                     };
-                    if (tag_union.ext == .named or (tag_union.ext == .open and type_anno_ctx.type == .type_decl_anno)) {
+                    if (tag_union.ext == .named or
+                        (tag_union.ext == .open and type_anno_ctx.type == .type_decl_anno and type_anno_ctx.nominal_backing_anno != current_idx))
+                    {
                         continue :typeannokernel_loop .dispatch;
                     }
                     try stacks.push(.tag_union_tags_next, frame_allocator, .{
