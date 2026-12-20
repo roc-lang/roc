@@ -124,6 +124,7 @@ pub const Problem = union(enum) {
     hosted_unboxed_function: HostedUnboxedFunction,
     hosted_function_not_effectful: HostedFunctionNotEffectful,
     hosted_type_variable_not_boxed: HostedTypeVariableNotBoxed,
+    hosted_type_variable_without_source: HostedTypeVariableWithoutSource,
     host_boundary_open_row: HostBoundaryOpenRow,
     host_boundary_optional_field: HostBoundaryOptionalField,
     polymorphic_provided_function: PolymorphicProvidedFunction,
@@ -219,6 +220,15 @@ pub const HostedFunctionNotEffectful = struct {
 /// variables may appear only where the host sees a pointer: inside a `Box`.
 pub const HostedTypeVariableNotBoxed = struct {
     region: base.Region,
+};
+
+/// The host never learns which type a caller chose for a hosted declaration's
+/// type variable, so it can hand Roc a value whose type mentions that variable
+/// only if Roc handed it one too. `variable` names the rejected variable when
+/// the annotation gave it a name.
+pub const HostedTypeVariableWithoutSource = struct {
+    region: base.Region,
+    variable: ?Ident.Idx,
 };
 
 /// Host-bound types must not contain open record or tag-union rows.

@@ -363,6 +363,12 @@ fn testPlatformExtraHostSources(platform_dir: []const u8) []const []const u8 {
     return &.{};
 }
 
+/// Whether the platform declares isolated-effects inputs, which are a second
+/// host archive rooted at its `host_isolated.zig`.
+fn testPlatformHasIsolatedHost(platform_dir: []const u8) bool {
+    return std.mem.eql(u8, platform_dir, "fx-open");
+}
+
 fn testPlatformUsesStackHandler(platform_dir: []const u8) bool {
     return std.mem.eql(u8, platform_dir, "fx") or std.mem.eql(u8, platform_dir, "fx-open");
 }
@@ -1628,6 +1634,36 @@ fn buildAndCopyTestPlatformHostLib(
             if (baseline_target_name) |name| {
                 test_fixtures.copy(copy_step, unwinder, b.pathJoin(&.{ "test", platform_dir, "platform/targets", name, "libunwind.a" }));
             }
+        }
+    }
+    if (testPlatformHasIsolatedHost(platform_dir)) {
+        const isolated_filename = if (target.result.os.tag == .windows) "isolated_host.lib" else "isolated_libhost.a";
+        const isolated_host_path = b.pathJoin(&.{ "test", platform_dir, "platform/host_isolated.zig" });
+        const isolated_targets = [_]?struct { name: []const u8, target: ResolvedTarget }{
+            .{ .name = target_name, .target = target },
+            if (baseline_target_name) |name| .{
+                .name = name,
+                .target = b.resolveTargetQuery(roc_target.RocTarget.fromString(name).?.llvmTargetQuery()),
+            } else null,
+        };
+        for (isolated_targets) |maybe_isolated| {
+            const isolated = maybe_isolated orelse continue;
+            const isolated_lib = createTestPlatformHostLib(
+                b,
+                b.fmt("test_platform_{s}_isolated_host_{s}", .{ platform_dir, isolated.name }),
+                isolated_host_path,
+                isolated.target,
+                host_optimize,
+                roc_modules,
+                strip,
+                omit_frame_pointer,
+                options,
+            );
+            const isolated_archive = if (target.result.os.tag == .windows)
+                isolated_lib.getEmittedBin()
+            else
+                FixArchivePaddingStep.create(b, isolated_lib.getEmittedBin());
+            test_fixtures.copy(copy_step, isolated_archive, b.pathJoin(&.{ "test", platform_dir, "platform/targets", isolated.name, isolated_filename }));
         }
     }
     if (baseline_archive_path) |path| {
@@ -6399,6 +6435,7 @@ fn addMachineCodeShimLib(
     while (eval_imports.next()) |entry| shim_eval.addImport(entry.key_ptr.*, entry.value_ptr.*);
     machine_code_shim_lib.root_module.addImport("eval", shim_eval);
     machine_code_shim_lib.root_module.addImport("ipc", roc_modules.ipc);
+    machine_code_shim_lib.root_module.addImport("sljmp", roc_modules.sljmp);
     machine_code_shim_lib.root_module.addImport("lir", roc_modules.lir);
     machine_code_shim_lib.root_module.addImport("vendor_parse_float", roc_modules.vendor_parse_float);
     machine_code_shim_lib.root_module.addImport("vendor_ryu", roc_modules.vendor_ryu);
