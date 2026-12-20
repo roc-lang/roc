@@ -1992,6 +1992,24 @@ pub const tests = [_]TestCase{
         .source = "List.len(List.repeat(0.U64, 2305843009213693953))",
         .expected = .{ .crash = {} },
     },
+    // Empty records take no memory, so doubling reaches the longest list on
+    // every target: 2^31 - 1 items on a 32-bit one, 2^63 - 1 on a 64-bit one.
+    // A length that wrapped instead would never crash.
+    .{
+        .name = "low_level - doubling a list of empty records past the longest list crashes",
+        .source =
+        \\{
+        \\    var $list = [{}]
+        \\    var $doublings = 0
+        \\    while $doublings < 64 {
+        \\        $list = $list.concat($list)
+        \\        $doublings = $doublings + 1
+        \\    }
+        \\    $list.len()
+        \\}
+        ,
+        .expected = .{ .crash = {} },
+    },
     // wasm32-only boundaries: these fit a 64-bit address space, so native
     // backends would really allocate them.
     .{
