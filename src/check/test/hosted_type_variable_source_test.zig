@@ -117,3 +117,32 @@ test "hosted type variable without a source names the variable" {
     const problem = env.checker.problems.problems.items[0].hosted_type_variable_without_source;
     try std.testing.expectEqualStrings("seed", env.module_env.getIdent(problem.variable.?));
 }
+
+test "hosted type variable without a source is found through an aliased signature" {
+    var env = try TestEnv.initHosted("Effect",
+        \\Effect := [].{
+        \\    Taker(a) : () => Box(a)
+        \\    take! : Taker(a)
+        \\}
+    );
+    defer env.deinit();
+    try env.assertOneTypeError("Hosted Type Variable Has No Source");
+}
+
+test "a hosted declaration another hosted rule rejects gets only that error" {
+    for ([_]struct { signature: []const u8, title: []const u8 }{
+        .{ .signature = "Str => a", .title = "Hosted Type Variable Must Be Boxed" },
+        .{ .signature = "Str => [A, ..]", .title = "Host Boundary Requires Closed Rows" },
+    }) |case| {
+        const source = try std.fmt.allocPrint(std.testing.allocator,
+            \\Effect := [].{{
+            \\    call! : {s}
+            \\}}
+        , .{case.signature});
+        defer std.testing.allocator.free(source);
+        var env = try TestEnv.initHosted("Effect", source);
+        defer env.deinit();
+        errdefer std.debug.print("hosted case: {s}\n", .{case.signature});
+        try env.assertOneTypeError(case.title);
+    }
+}

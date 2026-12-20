@@ -5715,7 +5715,7 @@ pub const ReportBuilder = struct {
 
     fn buildHostedTypeVariableWithoutSourceReport(self: *Self, data: HostedTypeVariableWithoutSource) Allocator.Error!Report {
         const explanation = [_]D{
-            D.bytes("This hosted function's result mentions that variable, but nothing Roc gives the host does: no argument mentions it, or the only one that does is the result of a callback the host cannot call without already having such a value. Every caller chooses the variable's type, and the host cannot know which type was chosen, so it has no value of that type to give. Take an argument whose type fixes the variable, like a"),
+            D.bytes("The host has to be able to build every value this hosted function gives back from the values Roc gives it, using an argument's value directly, a parameter of a function the host returns, or the result of a callback it can call because it has everything that callback needs. Nothing Roc gives the host supplies a value of this type where the result needs one. Every caller chooses the variable's type, and the host cannot know which type was chosen, so it has no value of that type to give. Take an argument whose type fixes the variable, like a"),
             D.bytes("Box(a)").withAnnotation(.inline_code),
             D.bytes("or a typed handle such as"),
             D.bytes("Capability(a)").withAnnotation(.inline_code),
@@ -5723,12 +5723,14 @@ pub const ReportBuilder = struct {
         };
         if (data.variable) |variable| {
             return self.buildHighlightedRegionReport("Hosted Type Variable Has No Source", "The host has no way to obtain a value of this type variable's type.", .runtime_error, data.region, &([_]D{
-                D.bytes("The type variable"),
+                D.bytes("The result of this hosted function mentions the type variable"),
                 D.ident(variable).withAnnotation(.inline_code),
-                D.bytes("has no source."),
+                D.bytes("."),
             } ++ explanation));
         }
-        return self.buildHighlightedRegionReport("Hosted Type Variable Has No Source", "The host has no way to obtain a value of this type variable's type.", .runtime_error, data.region, &explanation);
+        return self.buildHighlightedRegionReport("Hosted Type Variable Has No Source", "The host has no way to obtain a value of this type variable's type.", .runtime_error, data.region, &([_]D{
+            D.bytes("The result of this hosted function mentions a type variable."),
+        } ++ explanation));
     }
 
     fn buildPolymorphicProvidedFunctionReport(self: *Self, data: problem_mod.PolymorphicProvidedFunction) Allocator.Error!Report {

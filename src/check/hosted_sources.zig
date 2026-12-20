@@ -179,7 +179,11 @@ const MentionedFormals = struct {
             for (computing.values()) |marks| gpa.free(marks);
             computing.deinit(gpa);
         }
-        try computing.put(gpa, declaration, try falseMarks(gpa, source, declaration));
+        {
+            const marks = try falseMarks(gpa, source, declaration);
+            errdefer gpa.free(marks);
+            try computing.put(gpa, declaration, marks);
+        }
         var pending: std.ArrayList(Var) = .empty;
         defer pending.deinit(gpa);
         var visited: std.AutoHashMapUnmanaged(Var, void) = .empty;
@@ -216,12 +220,10 @@ const MentionedFormals = struct {
                             },
                             .record => |record| {
                                 for (source.getRecordFieldsSlice(record.fields).items(.presence)) |presence| try pending.append(gpa, presence.typeVar());
-                                try pending.append(gpa, record.ext);
                             },
                             .tuple => |tuple| try pending.appendSlice(gpa, source.sliceVars(tuple.elems)),
                             .tag_union => |tag_union| {
                                 for (source.getTagsSlice(tag_union.tags).items(.args)) |tag_args| try pending.appendSlice(gpa, source.sliceVars(tag_args));
-                                try pending.append(gpa, tag_union.ext);
                             },
                             .empty_record, .empty_tag_union => {},
                             .nominal_type => |nominal| {
@@ -388,7 +390,6 @@ pub fn findUnsourcedVariable(
                 .record => |record| {
                     for (view.getRecordFieldsSlice(record.fields).items(.presence)) |presence|
                         try pending.append(gpa, at(position, presence.typeVar()));
-                    try pending.append(gpa, at(position, record.ext));
                 },
                 .tuple => |tuple| {
                     for (view.sliceVars(tuple.elems)) |elem| try pending.append(gpa, at(position, elem));
@@ -397,7 +398,6 @@ pub fn findUnsourcedVariable(
                     for (view.getTagsSlice(tag_union.tags).items(.args)) |tag_args| {
                         for (view.sliceVars(tag_args)) |arg| try pending.append(gpa, at(position, arg));
                     }
-                    try pending.append(gpa, at(position, tag_union.ext));
                 },
                 .empty_record, .empty_tag_union => {},
             },
@@ -457,7 +457,7 @@ pub fn findUnsourcedVariable(
 /// structure and nominal arguments alone and never opens a backing: a
 /// signature whose result mentions no variable owes nothing.
 fn resultMentionsVariable(gpa: Allocator, source: *const types.Store, root: Var) Allocator.Error!bool {
-    const signature = source.resolveVar(root);
+    const signature = source.resolveThroughAliases(root);
     const func = switch (signature.desc.content) {
         .structure => |flat| switch (flat) {
             .fn_pure, .fn_effectful, .fn_unbound => |func| func,
@@ -485,12 +485,10 @@ fn resultMentionsVariable(gpa: Allocator, source: *const types.Store, root: Var)
                 .nominal_type => |nominal| try pending.appendSlice(gpa, source.sliceNominalArgs(nominal)),
                 .record => |record| {
                     for (source.getRecordFieldsSlice(record.fields).items(.presence)) |presence| try pending.append(gpa, presence.typeVar());
-                    try pending.append(gpa, record.ext);
                 },
                 .tuple => |tuple| try pending.appendSlice(gpa, source.sliceVars(tuple.elems)),
                 .tag_union => |tag_union| {
                     for (source.getTagsSlice(tag_union.tags).items(.args)) |tag_args| try pending.appendSlice(gpa, source.sliceVars(tag_args));
-                    try pending.append(gpa, tag_union.ext);
                 },
                 .empty_record, .empty_tag_union => {},
             },

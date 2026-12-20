@@ -35849,8 +35849,9 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                     // No extern has this ABI. Uses must follow annotation-error
                     // recovery rather than reaching host layout construction.
                     self.cir.store.markAnnotationErroneous(annotation_idx);
-                }
-                if (try self.hostedTypeVariableWithoutSource(annotation_var)) |variable| {
+                } else if (try self.hostedTypeVariableWithoutSource(annotation_var)) |variable| {
+                    // A variable outside every `Box` is reported above; the
+                    // source rule is about declarations that rule accepts.
                     const variable_content = self.types.resolveVar(variable).desc.content;
                     _ = try self.problems.appendProblem(.{ .hosted_type_variable_without_source = .{
                         .region = self.cir.store.getAnnotationRegion(annotation_idx),

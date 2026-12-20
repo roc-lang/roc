@@ -36298,8 +36298,10 @@ Box(a)` is rejected (the host would need an `a` to get one), `{} => Box((Box(a)
 argument exists only once Roc calls it). A variable that appears only in a
 callback's arguments is no obligation: the host never has to call that
 callback, so it never has to supply that value. Record fields, tuple elements,
-every alternative of a tag union, and row tails keep their container's
-direction; an alternative of the result is part of what the host may give, so
+and every alternative of a tag union keep their container's direction (a row
+tail is no position: the open-row rule above rejects any open row at the
+boundary, and a declaration with a variable outside every `Box` gets only that
+error); an alternative of the result is part of what the host may give, so
 `Str => Try(Box(a), [Missing])` is rejected even though the host could always
 answer `Missing`.
 
