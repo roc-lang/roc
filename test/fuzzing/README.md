@@ -89,15 +89,29 @@ input, or `run-test-fuzz-corpus` fails.
 
 `src/parse/roc.dict` is an AFL++ dictionary of every Roc keyword and
 operator/punctuation token, plus string, interpolation and comment delimiters,
-for the raw-byte targets:
+for the raw-byte Roc targets (`tokenize`, `parse`, `canonicalize`):
 
 ```sh
 afl-fuzz -x src/parse/roc.dict -i test/fuzzing/corpus/parse -o /tmp/parse-out -- zig-out/bin/fuzz-parse
+afl-fuzz -x src/parse/roc.dict -i test/fuzzing/corpus/canonicalize -o /tmp/canonicalize-out -- zig-out/bin/fuzz-canonicalize
 ```
 
 It lives beside the tokenizer so `src/parse/test/fuzz_dict_test.zig` can embed
 it; `zig build run-test-zig-module-parse` fails when a keyword or fixed-spelling
 token in `src/parse/tokenize.zig` has no entry.
+
+## Campaign seeding tips
+
+- **Cross-stage corpus seeding**: Harvesting minimized non-crashing queue
+  inputs across stages significantly increases deep-stage discovery (for
+  example, seeding `fuzz-canonicalize` from `fuzz-parse` / `fuzz-format` queues
+  with `-x src/parse/roc.dict`, and seeding `fuzz-check-syntax` from
+  `fuzz-typecheck` / `fuzz-build` queues).
+- **Compact seeds for slow differential targets**: AFL++ calibrates each seed
+  roughly 8 times during dry run. Keep seed directories for slow multi-step
+  targets (`fuzz-eval-debug`, `fuzz-build-incremental-debug`) compact (around
+  10–15 high-diversity inputs) so dry-run calibration does not consume the
+  fuzzing window.
 
 ## Compiler configuration
 

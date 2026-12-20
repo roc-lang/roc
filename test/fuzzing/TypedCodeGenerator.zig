@@ -2370,7 +2370,7 @@ fn writeBuiltinCall(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: u8
     for (0..emit_len) |i| {
         if (i > 0) try self.write(", ");
         const ptyp = matched.param_types[i];
-        if (matched.param_needs_typed_expr[i] and !self.types.containsTypeVar(ptyp)) {
+        if (matched.param_needs_typed_expr[i]) {
             try self.writeTypedExpr(ptyp, ctx, fuel, visible_methods, reader, syms);
         } else {
             try self.genExpr(ptyp, ctx, fuel, visible_methods, reader, syms);
@@ -2417,6 +2417,7 @@ pub fn writeTypedExpr(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visi
             try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, sym, typ);
             return;
         }
+        if (try self.writeTypedDictOrSet(typ, ctx, fuel, visible_methods, reader, syms)) return;
         try self.genExpr(typ, ctx, fuel, visible_methods, reader, syms);
         return;
     }
@@ -2434,10 +2435,48 @@ pub fn writeTypedExpr(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visi
                 return;
             }
         }
+        if (try self.writeTypedDictOrSet(typ, ctx, fuel, visible_methods, reader, syms)) return;
         try self.genExpr(typ, ctx, fuel, visible_methods, reader, syms);
         return;
     }
     try self.writeTypedBlockExpr(typ, ctx, fuel, visible_methods, reader, syms);
+}
+
+/// Emit a `Dict` or `Set` in an unconstrained argument position when the outer
+/// container cannot be ascribed as a whole (because of a `type_var` or open row
+/// in another type argument, e.g. `Dict.values(Dict.single(key, val))` where
+/// `val` has a `type_var`). Ascribes the key/element directly via
+/// `writeTypedExpr` when it can be pinned concretely or via an in-scope symbol;
+/// otherwise emits `Dict.empty()` / `Set.empty()` so `to_hash` never sees an
+/// unconstrained key/element type.
+fn writeTypedDictOrSet(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!bool {
+    switch (self.types.get(typ)) {
+        .dict => |d| {
+            const key_pinnable = (!self.types.containsTypeVar(d.key) and !self.types.containsOpenRow(d.key)) or ctx.firstOfType(d.key) != null;
+            if (key_pinnable and self.types.isHashableEq(d.key) and self.types.isInhabited(d.key, ctx) and self.types.isInhabited(d.value, ctx) and reader.boolean()) {
+                try self.write("Dict.single(");
+                try self.writeTypedExpr(d.key, ctx, fuel, visible_methods, reader, syms);
+                try self.write(", ");
+                try self.writeTypedExpr(d.value, ctx, fuel, visible_methods, reader, syms);
+                try self.write(")");
+            } else {
+                try self.write("Dict.empty()");
+            }
+            return true;
+        },
+        .set => |elem| {
+            const elem_pinnable = (!self.types.containsTypeVar(elem) and !self.types.containsOpenRow(elem)) or ctx.firstOfType(elem) != null;
+            if (elem_pinnable and self.types.isHashableEq(elem) and self.types.isInhabited(elem, ctx) and reader.boolean()) {
+                try self.write("Set.single(");
+                try self.writeTypedExpr(elem, ctx, fuel, visible_methods, reader, syms);
+                try self.write(")");
+            } else {
+                try self.write("Set.empty()");
+            }
+            return true;
+        },
+        else => return false,
+    }
 }
 
 fn writeTypedBlockExpr(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {

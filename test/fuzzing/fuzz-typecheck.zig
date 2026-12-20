@@ -68,6 +68,7 @@ pub fn zig_fuzz_test_inner(buf: [*]u8, len: isize, debug: bool) void {
     const fuzz_io = std.Io.Threaded.global_single_threaded.io();
     const tmp_root = "/tmp/roc-fuzz-typecheck";
     const abs_paths = FuzzHarness.writeGeneratedFiles(gpa, fuzz_io, tmp_root, generated_files) catch @panic("failed to write generated typecheck fuzz source");
+    defer FuzzHarness.cleanGeneratedDirs(fuzz_io, tmp_root);
     defer FuzzHarness.freeGeneratedPaths(gpa, abs_paths);
 
     const cwd = std.Io.Dir.cwd().realPathFileAlloc(fuzz_io, ".", gpa) catch @panic("failed to resolve cwd");
