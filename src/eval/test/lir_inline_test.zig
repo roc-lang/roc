@@ -10073,6 +10073,7 @@ test "spec constr keeps a same-binder scalar distinct from a substituted aggrega
         .args = try mono.addTypedLocalSpan(&.{.{ .local = pair_local, .ty = pair_ty }}),
         .body = .{ .roc = worker_body },
         .ret = pair_ty,
+        .decl_loc = base.SourceLoc.none,
     });
 
     const lit_a = try mono.addExpr(.{ .ty = u32_ty, .data = .{ .int_lit = .{ .bytes = @bitCast(@as(u128, 3)), .kind = .u128 } } });
@@ -10087,6 +10088,7 @@ test "spec constr keeps a same-binder scalar distinct from a substituted aggrega
         .args = MonoAst.Span(MonoAst.TypedLocal).empty(),
         .body = .{ .roc = caller_body },
         .ret = pair_ty,
+        .decl_loc = base.SourceLoc.none,
     });
 
     var lifted = try postcheck.MonotypeLifted.Lift.run(allocator, mono);
@@ -12198,6 +12200,9 @@ fn mainFieldReadTakes(allocator: Allocator, lowered: *const lir.CheckedPipeline.
         for (stmts) |stmt_id| {
             const stmt = store.getCFStmtImmediate(stmt_id);
             if (stmt.* != .assign_ref or stmt.assign_ref.op.kind != .field) continue;
+            // Residual field releases inserted by ARC dismantle (such as early
+            // field-death releases of unread fields) are not source field reads.
+            if (store.stmtOriginKind(stmt_id).isArcInserted()) continue;
             const taken = store.stmtRowOrDefault(stmt.assign_ref.extra).take_kind == .take;
             const tag = layouts.getLayout(store.getLocal(stmt.assign_ref.target).layout_idx).tag;
             if (tag == .struct_) counts.struct_takes += @intFromBool(taken);
@@ -14574,12 +14579,14 @@ test "stored codec restore emits the same Monotype shape from Phase B" {
     // equal format errors propagate without generated row-injection branches.
     // Exact counts pin the complete sealed body, including its reservations,
     // so later changes cannot silently drop or duplicate generated operations.
+    // Checked-cursor codec lowering routes stored restore through the root
+    // `parse-shape-helper` def (+1 def, +5 exprs, +3 locals vs direct inline).
     const allocator = std.testing.allocator;
     const stats = try structuralJsonMonotypeStatsForSource(allocator, stored_parser_gate_source);
     try std.testing.expectEqual(@as(usize, 11), stats.functions);
-    try std.testing.expectEqual(@as(usize, 12), stats.definitions);
-    try std.testing.expectEqual(@as(usize, 519), stats.expressions);
-    try std.testing.expectEqual(@as(usize, 110), stats.locals);
+    try std.testing.expectEqual(@as(usize, 13), stats.definitions);
+    try std.testing.expectEqual(@as(usize, 510), stats.expressions);
+    try std.testing.expectEqual(@as(usize, 126), stats.locals);
     try std.testing.expectEqual(@as(u64, 16), stats.template_misses);
     try std.testing.expectEqual(@as(u64, 0), stats.nested_misses);
 }
@@ -14701,12 +14708,14 @@ test "stored parser restore lowers a shape with an optional field" {
     // Optional fields add presence handling but no second missing_field
     // specialization. This shares the required-record gate's method counts
     // while pinning the optional field's complete generated operations.
+    // Checked-cursor codec lowering routes stored restore through the root
+    // `parse-shape-helper` def (+1 def, +7 exprs, +4 locals vs direct inline).
     const allocator = std.testing.allocator;
     const stats = try structuralJsonMonotypeStatsForSource(allocator, stored_parser_optional_gate_source);
     try std.testing.expectEqual(@as(usize, 11), stats.functions);
-    try std.testing.expectEqual(@as(usize, 12), stats.definitions);
-    try std.testing.expectEqual(@as(usize, 657), stats.expressions);
-    try std.testing.expectEqual(@as(usize, 130), stats.locals);
+    try std.testing.expectEqual(@as(usize, 13), stats.definitions);
+    try std.testing.expectEqual(@as(usize, 622), stats.expressions);
+    try std.testing.expectEqual(@as(usize, 149), stats.locals);
     try std.testing.expectEqual(@as(u64, 16), stats.template_misses);
     try std.testing.expectEqual(@as(u64, 0), stats.nested_misses);
 }
@@ -14716,18 +14725,20 @@ test "stored encoder_for restore lowers a shape with an optional field" {
     // The container and scalar format methods must share their List.append,
     // list_append_unsafe, and list_reserve_for_append specializations;
     // an enclosing codec contract must not split those ordinary helpers.
+    // Checked-cursor codec lowering routes encoder roots through `.helper_call`
+    // (`+2` defs, `+22` exprs, `+12` locals for encoder_for_value + restore).
     const allocator = std.testing.allocator;
     const stats = try structuralJsonMonotypeStatsForSource(allocator, stored_encoder_optional_gate_source);
     // Pin specialization, not expression/local bookkeeping within a worker.
     try std.testing.expectEqual(@as(usize, 23), stats.functions);
-    try std.testing.expectEqual(@as(usize, 16), stats.definitions);
+    try std.testing.expectEqual(@as(usize, 18), stats.definitions);
     // Each of the two restored Values keeps its source static-data candidate,
     // active-binding reservation, and deferred-use reservation. These six
     // graph slots do not add helper workers; the counts above and below pin
     // sharing. A restored Value is its stored image, one static datum.
-    try std.testing.expectEqual(@as(usize, 206), stats.expressions);
+    try std.testing.expectEqual(@as(usize, 228), stats.expressions);
     try std.testing.expectEqual(@as(usize, 6), stats.static_candidates);
-    try std.testing.expectEqual(@as(usize, 71), stats.locals);
+    try std.testing.expectEqual(@as(usize, 83), stats.locals);
     try std.testing.expectEqual(@as(u64, 18), stats.template_misses);
     try std.testing.expectEqual(@as(u64, 1), stats.nested_misses);
 }
@@ -16416,6 +16427,130 @@ test "issue 13560: curried lambdas solve in linear work" {
     }
 }
 
+/// A chain of `count` first-order `I64 -> I64` functions, each calling the
+/// one before it once and the first one `calls` more times, with `main`
+/// calling the last one twice. `main` is evaluated at compile time, so every
+/// function makes a constant number of calls that reach the chain.
+fn firstOrderChainSource(allocator: std.mem.Allocator, count: usize, calls: usize) std.mem.Allocator.Error![]u8 {
+    var source: std.ArrayList(u8) = .empty;
+    errdefer source.deinit(allocator);
+    for (0..count) |index| {
+        const head = try std.fmt.allocPrint(allocator, "f{d} : I64 -> I64\nf{d} = |x| ", .{ index, index });
+        defer allocator.free(head);
+        try source.appendSlice(allocator, head);
+        if (index == 0) {
+            try source.appendSlice(allocator, "x + 1");
+        } else {
+            const previous = try std.fmt.allocPrint(allocator, "f{d}(x) * 2", .{index - 1});
+            defer allocator.free(previous);
+            try source.appendSlice(allocator, previous);
+            for (0..calls) |call| {
+                const term = try std.fmt.allocPrint(allocator, " + f0(x + {d})", .{call});
+                defer allocator.free(term);
+                try source.appendSlice(allocator, term);
+            }
+        }
+        try source.appendSlice(allocator, "\n\n");
+    }
+    const main = try std.fmt.allocPrint(allocator, "main : I64\nmain = f{d}(3) + f{d}(4)\n", .{ count - 1, count - 1 });
+    defer allocator.free(main);
+    try source.appendSlice(allocator, main);
+    return try source.toOwnedSlice(allocator);
+}
+
+/// What solving a first-order program made: its types, its scheme nodes,
+/// and the instantiations references made beyond each binding group's own
+/// identity row.
+const FirstOrderSolve = struct {
+    types: usize,
+    scheme_nodes: usize,
+    reference_instantiations: usize,
+};
+
+fn firstOrderSolve(solved: *const postcheck.LambdaSolved.Ast.Program) TestError!FirstOrderSolve {
+    return .{
+        .types = solved.types.varCount(),
+        .scheme_nodes = solved.poly.scheme_nodes.items.len,
+        .reference_instantiations = solved.poly.instantiations.items.len - solved.binding_groups.count(),
+    };
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13498
+// A function with no function type in its signature or anywhere in its body,
+// that no function value names, needs no lambda-set solving (design.md
+// "First-Order Functions"): Lambda Solved leaves its body unsolved, gives it
+// no scheme, and instantiates nothing where it is called. Solving such a
+// program then makes no scheme nodes and no instantiations however many calls
+// it has, and the same number of solved types however much body each
+// function has.
+test "issue 13498: pure first-order functions bypass lambda-set solving" {
+    for ([_]usize{ 4, 16 }) |count| {
+        var sizes: [2]FirstOrderSolve = undefined;
+        for ([_]usize{ 2, 8 }, &sizes) |calls, *out| {
+            const source = try firstOrderChainSource(std.testing.allocator, count, calls);
+            defer std.testing.allocator.free(source);
+            out.* = try inspectSolved(source, FirstOrderSolve, firstOrderSolve, .none);
+            try std.testing.expectEqual(@as(usize, 0), out.scheme_nodes);
+            try std.testing.expectEqual(@as(usize, 0), out.reference_instantiations);
+        }
+        try std.testing.expectEqual(sizes[0].types, sizes[1].types);
+    }
+}
+
+// design.md "First-Order Functions": a function whose signature holds no
+// function type still has its body solved when that body builds a closure or
+// calls a higher-order function, when a function value names it, or when one
+// of its tag rows is joined into a wider row. Every other first-order
+// function, tag unions included, is left unsolved, and the program computes
+// the same values either way.
+test "issue 13498: first-order bypass keeps closures, function values and row joins" {
+    try expectOptimizedDbgEvents(
+        \\double : I64 -> I64
+        \\double = |x| x * 2
+        \\
+        \\with_closure : I64 -> I64
+        \\with_closure = |n| List.fold(List.map([n, n + 1], |v| v + n), 0, |acc, v| acc + v)
+        \\
+        \\apply : (I64 -> I64), I64 -> I64
+        \\apply = |f, x| f(x)
+        \\
+        \\Size : [Small, Big(I64)]
+        \\
+        \\classify : I64 -> Size
+        \\classify = |n| if n > 10 { Big(n) } else { Small }
+        \\
+        \\size_value : Size -> I64
+        \\size_value = |size|
+        \\    match size {
+        \\        Small => 0
+        \\        Big(n) => n
+        \\    }
+        \\
+        \\widen : I64 -> [Huge, Small, Big(I64)]
+        \\widen = |n| if n > 100 { Huge } else { classify(n) }
+        \\
+        \\widened_value : I64 -> I64
+        \\widened_value = |n|
+        \\    match widen(n) {
+        \\        Huge => 1000
+        \\        Small => 0
+        \\        Big(k) => k
+        \\    }
+        \\
+        \\main : I64
+        \\main = {
+        \\    dbg double(3)
+        \\    dbg with_closure(2)
+        \\    dbg apply(double, 5)
+        \\    dbg size_value(classify(20))
+        \\    dbg size_value(classify(1))
+        \\    dbg widened_value(500)
+        \\    dbg widened_value(50)
+        \\    0
+        \\}
+    , &.{ "6", "9", "10", "20", "0", "1000", "50" });
+}
+
 /// How the instances of a definer group classify the references its bodies
 /// make to one callee group (`Instances.referenceEnv`).
 const NamedInstances = struct {
@@ -16558,6 +16693,8 @@ test "lambda set instances: identity members read the instance of their own grou
 // Call-pattern cloning leaves every original function unreferenced: each
 // generalized group is instantiated nowhere, its identity row is its only
 // instance, and its members read its own types in the global environment.
+// The first-order `inc` and `double` are left unsolved and have no scheme
+// (design.md "First-Order Functions"), so `apply` is the generalized group.
 test "lambda set instances: a generalized group nothing instantiated reads its own types" {
     const observed = try inspectSolved(poly_functions ++
         \\main : I64
@@ -16568,8 +16705,8 @@ test "lambda set instances: a generalized group nothing instantiated reads its o
         \\}
     , IdentityReadings, identityReadings, .wrappers);
     try std.testing.expectEqual(IdentityReadings{
-        .generalized_groups = 3,
-        .uninstantiated_groups = 3,
+        .generalized_groups = 1,
+        .uninstantiated_groups = 1,
         .own_further_readings = 0,
         .other_further_readings = 0,
     }, observed);
@@ -16594,7 +16731,7 @@ test "lambda set generalization: mutually recursive capturing closures" {
         \\    dbg total
         \\    total
         \\}
-    , "122", .{ .multi_member_sets = 0, .instance_fns = 2, .instances = 6 });
+    , "122", .{ .multi_member_sets = 0, .instance_fns = 2, .instances = 4 });
 }
 
 // The definer joins the captured local's set with another closure after the
@@ -16613,7 +16750,7 @@ test "lambda set generalization: a capture stays tied to the local its definer j
         \\    dbg total
         \\    total
         \\}
-    , "34", .{ .multi_member_sets = 1, .instance_fns = 1, .instances = 10 });
+    , "34", .{ .multi_member_sets = 1, .instance_fns = 0, .instances = 2 });
 }
 
 // A closure that captures a callable escapes its definer and is called
@@ -17816,4 +17953,47 @@ test "LLVM unwind tables cover every generated function without changing its ins
         // The attribute adds unwind metadata only.
         try std.testing.expectEqualSlices(u8, without_tables.code, with_tables.code);
     }
+}
+
+test "List.keep_if over a unique seamless slice keeps its list_owned_unique query check-free" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\main : U64 -> List(Str)
+        \\main = |n| {
+        \\    var $strs = List.with_capacity(n + 4)
+        \\    for i in (0.U64).until(n + 4) {
+        \\        word = if i % 2 == 0 "drop" else "keep"
+        \\        $strs = $strs.append("${word} heap string ${i.to_str()} padded out to stay on the heap")
+        \\    }
+        \\    swapped = $strs.drop_first(1).swap(0, 0) ?? []
+        \\    swapped.keep_if(|s| s.starts_with("keep"))
+        \\}
+    ;
+
+    var lowered = try lowerModuleWithOptions(allocator, source, .wrappers, .{
+        .tag_reachability = true,
+        .prove_ranges = true,
+    });
+    defer lowered.deinit(allocator);
+
+    const store = &lowered.lowered.lir_result.store;
+    var checked: usize = 0;
+    var check_free: usize = 0;
+    for (0..store.procSpecCount()) |index| {
+        const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+        const body = store.getProcSpecImmediate(proc_id).body.get() orelse continue;
+        var stmts = try lir.BodyClone.ReachableStmts.init(store, body);
+        defer stmts.deinit();
+        while (try stmts.next()) |stmt_id| {
+            const stmt = store.getCFStmtImmediate(stmt_id);
+            if (stmt.* != .assign_low_level or stmt.assign_low_level.op != .list_owned_unique) continue;
+            if (store.stmtRowOrDefault(stmt.assign_low_level.extra).unique_args == 0) {
+                checked += 1;
+            } else {
+                check_free += 1;
+            }
+        }
+    }
+    try std.testing.expect(check_free >= 1);
+    try std.testing.expectEqual(@as(usize, 0), checked);
 }

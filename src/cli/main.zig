@@ -83,6 +83,7 @@ var debug_threaded_io_instance: std.Io.Threaded = .init_single_threaded;
 pub const std_options_debug_threaded_io: *std.Io.Threaded = &debug_threaded_io_instance;
 
 const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const shim_symbols = @import("builtins").shim_symbols;
 const Sha256Rounds = @import("builtins").sha256.Rounds;
 const Utf8Kernel = @import("builtins").utf8.Kernel;
@@ -120,6 +121,7 @@ const echo_platform = @import("echo_platform");
 const lsp = @import("lsp");
 const ansi_term = @import("ansi_term.zig");
 const progress = @import("progress.zig");
+const docs_server = @import("docs_server.zig");
 const watch_mod = if (builtin.target.cpu.arch == .wasm32) struct {
     pub const WatchEvent = struct { path: []const u8 };
     pub const WatchCallbackWithContext = *const fn (context: ?*anyopaque, event: WatchEvent) void;
@@ -164,6 +166,7 @@ const install_store = @import("install.zig");
 const host_symbols = @import("host_symbols.zig");
 const link_artifacts = @import("link_artifacts.zig");
 const test_outcome_file = @import("test_outcome_file.zig");
+const expect_diagram = @import("expect_diagram.zig");
 const roc_target = @import("target.zig");
 const target_selection = @import("target_selection.zig");
 pub const targets_validator = @import("targets_validator.zig");
@@ -185,6 +188,7 @@ comptime {
         std.testing.refAllDecls(@import("loc.zig"));
         std.testing.refAllDecls(default_app);
         std.testing.refAllDecls(progress);
+        std.testing.refAllDecls(docs_server);
         std.testing.refAllDecls(targets_validator);
         std.testing.refAllDecls(target_selection);
         std.testing.refAllDecls(platform_validation);
@@ -192,6 +196,7 @@ comptime {
         std.testing.refAllDecls(cli_problem);
         std.testing.refAllDecls(link_artifacts);
         std.testing.refAllDecls(test_outcome_file);
+        std.testing.refAllDecls(expect_diagram);
         std.testing.refAllDecls(@import("builder.zig"));
         std.testing.refAllDecls(@import("host_symbols.zig"));
         std.testing.refAllDecls(host_prelink);
@@ -298,7 +303,7 @@ fn initCliBuildEnv(ctx: *CliCtx, opts: CliBuildEnvOptions) InitCliBuildEnvError!
     var build_env = try BuildEnv.init(ctx.gpa, mode, thread_count, roc_target.host_cpu.nativeTarget(), cwd, ctx.io.std_io, opts.specialization_strategy);
     errdefer build_env.deinit();
 
-    build_env.compiler_version = build_options.compiler_compatibility_id;
+    build_env.compiler_version = compiler_identity.compiler_compatibility_id;
     build_env.source_pin_version = @import("compiler_version").compiler_version;
     build_env.detailed_monotype_diagnostics = opts.timings;
     build_env.resolution_config = opts.resolution_config;
@@ -395,6 +400,7 @@ const CliMainError =
     RocTestError ||
     WatchCommandError ||
     std.Thread.SpawnError ||
+    docs_server.ServeError ||
     std.process.SpawnError ||
     std.process.Child.WaitError ||
     std.process.RunError ||
@@ -596,6 +602,30 @@ fn embeddedBoxyUnits() compile.boxy_embedded_units.Units {
     return .{ .table = table[0..linked.roc_embedded_boxy_units_len] };
 }
 
+/// Whether this compiler binary was built by `zig build roc-debug` with
+/// embedded target objects for the host OS and architecture only.
+const host_only_targets = if (builtin.is_test) false else @import("config").host_only;
+
+fn checkTargetAvailableForBuild(
+    stderr: *std.Io.Writer,
+    target: RocTarget,
+    host_only: bool,
+) error{ UnsupportedTarget, WriteFailed }!void {
+    if (!host_only or target.matchesHostOsAndArch()) return;
+    try stderr.print(
+        "Error: target `{s}` is not available: this compiler was built by `zig build roc-debug` without cross-compilation targets; use `zig build roc`.\n",
+        .{@tagName(target)},
+    );
+    return error.UnsupportedTarget;
+}
+
+fn requireTargetAvailableInBuild(
+    ctx: *CliCtx,
+    target: RocTarget,
+) error{ UnsupportedTarget, WriteFailed }!void {
+    return checkTargetAvailableForBuild(ctx.io.stderr(), target, host_only_targets);
+}
+
 /// The link inputs embedded in `roc` for one target. Cross-compilation
 /// inputs live under `targets/<name>/` in the embedded assets; a target
 /// without its own builtins uses the native ones.
@@ -724,6 +754,20 @@ const EmbeddedTargetObjects = struct {
         return objects;
     }
 
+    fn hostOnlyCross(comptime target: RocTarget, comptime default_platform: DefaultPlatform) EmbeddedTargetObjects {
+        if (comptime !host_only_targets or target.matchesHostOsAndArch()) {
+            return comptime cross(target, default_platform);
+        }
+        unreachable; // host-only compiler rejects non-host targets before reading embedded target objects
+    }
+
+    fn hostOnlyElfAlias(comptime musl_target: RocTarget, comptime default_platform: DefaultPlatform) EmbeddedTargetObjects {
+        if (comptime !host_only_targets or musl_target.matchesHostOsAndArch()) {
+            return comptime elfAlias(cross(musl_target, default_platform));
+        }
+        unreachable; // host-only compiler rejects non-host targets before reading embedded target objects
+    }
+
     /// The embedded objects for `requested`, compiled for its CPU contract
     /// (`dev_object_targets` in build.zig). A generic Linux target links its
     /// glibc twin's objects and a freestanding ELF target its musl twin's,
@@ -743,7 +787,7 @@ const EmbeddedTargetObjects = struct {
             .x64v1freebsd,
             .x64netbsd,
             .x64v1netbsd,
-            => |target| comptime cross(target, .runtime_and_compiler_rt),
+            => |target| hostOnlyCross(target, .runtime_and_compiler_rt),
             inline .x64mac,
             .x64v1mac,
             .arm64mac,
@@ -755,17 +799,17 @@ const EmbeddedTargetObjects = struct {
             .arm64v1win,
             .arm64mingw,
             .arm64v1mingw,
-            => |target| comptime cross(target, .runtime),
+            => |target| hostOnlyCross(target, .runtime),
             inline .x64openbsd,
             .x64v1openbsd,
-            => |target| comptime cross(target, .runtime_libc_stub_and_compiler_rt),
-            inline .wasm32, .wasm32v1 => |target| comptime cross(target, .none),
-            .x64linux => comptime cross(.x64glibc, .runtime_and_compiler_rt),
-            .x64v1linux => comptime cross(.x64v1glibc, .runtime_and_compiler_rt),
-            .arm64linux => comptime cross(.arm64glibc, .runtime_and_compiler_rt),
-            .arm64v1linux => comptime cross(.arm64v1glibc, .runtime_and_compiler_rt),
-            .x64elf => comptime elfAlias(cross(.x64musl, .runtime_and_compiler_rt)),
-            .x64v1elf => comptime elfAlias(cross(.x64v1musl, .runtime_and_compiler_rt)),
+            => |target| hostOnlyCross(target, .runtime_libc_stub_and_compiler_rt),
+            inline .wasm32, .wasm32v1 => |target| hostOnlyCross(target, .none),
+            .x64linux => hostOnlyCross(.x64glibc, .runtime_and_compiler_rt),
+            .x64v1linux => hostOnlyCross(.x64v1glibc, .runtime_and_compiler_rt),
+            .arm64linux => hostOnlyCross(.arm64glibc, .runtime_and_compiler_rt),
+            .arm64v1linux => hostOnlyCross(.arm64v1glibc, .runtime_and_compiler_rt),
+            .x64elf => hostOnlyElfAlias(.x64musl, .runtime_and_compiler_rt),
+            .x64v1elf => hostOnlyElfAlias(.x64v1musl, .runtime_and_compiler_rt),
             .arm32linux, .arm32musl => native,
         };
     }
@@ -783,6 +827,9 @@ const EmbeddedTargetObjects = struct {
 const WasmCompilerRtObject = struct {
     fn forTarget(target: RocTarget) []const u8 {
         if (builtin.is_test) return &[_]u8{};
+        if (comptime host_only_targets) {
+            unreachable; // host-only compiler rejects wasm targets before reading embedded wasm compiler-rt
+        }
         std.debug.assert(target == .wasm32 or target == .wasm32v1);
         if (target == .wasm32v1) return @import("embedded_assets").file("targets/wasm32v1/roc_compiler_rt.o");
         return @import("embedded_assets").file("targets/wasm32/roc_compiler_rt.o");
@@ -2439,7 +2486,7 @@ const ShimHostExeCacheInputs = struct {
 fn shimHostExeCacheDigest(inputs: ShimHostExeCacheInputs) [32]u8 {
     var hasher = base.Sha256.init(.{});
     updateHashBytes(&hasher, "roc-run-shim-host-cache-v3");
-    updateHashBytes(&hasher, build_options.compiler_compatibility_id);
+    updateHashBytes(&hasher, compiler_identity.compiler_compatibility_id);
     updateHashBytes(&hasher, @tagName(inputs.shim_kind));
     updateHashBytes(&hasher, @tagName(inputs.target));
     updateHashBool(&hasher, inputs.debug);
@@ -3424,6 +3471,8 @@ fn rocRunDefaultAppSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, staged
         );
         return error.UnsupportedTarget;
     }
+
+    try requireTargetAvailableInBuild(ctx, selected_target);
 
     if (EmbeddedTargetObjects.forTarget(selected_target).default_runtime == null) {
         return rejectRunTargetNotExecutable(ctx, selected_target);
@@ -5942,6 +5991,7 @@ fn rocInternalHotReloadDev(ctx: *CliCtx, raw_args: []const []const u8) CliMainEr
         try ctx.io.stderr().print("Error: invalid internal hot-reload target: {s}\n", .{args.target});
         return error.InvalidTarget;
     };
+    try requireTargetAvailableInBuild(ctx, selected_target);
 
     const page_size = try SharedMemoryAllocator.getSystemPageSize();
     const handle = try ipc.coordination.parseHandle(args.shm_handle);
@@ -8493,8 +8543,38 @@ test "default app output keeps the target's default extension" {
     try testing.expectEqualStrings("out/app", try buildFinalOutputPath(&ctx, explicit, explicit_base, .exe, .x64win));
 }
 
+test "host-only target guard allows host targets and rejects cross targets explicitly" {
+    const testing = std.testing;
+    var stderr_buf: [512]u8 = undefined;
+    var stderr_writer = std.Io.Writer.fixed(&stderr_buf);
+
+    // Host target is allowed under both full and host-only builds.
+    const native = RocTarget.detectNative();
+    try checkTargetAvailableForBuild(&stderr_writer, native, false);
+    try checkTargetAvailableForBuild(&stderr_writer, native, true);
+    if (native.baselineCpuTarget()) |baseline| {
+        try checkTargetAvailableForBuild(&stderr_writer, baseline, true);
+    }
+    try testing.expectEqualStrings("", stderr_writer.buffered());
+
+    // Non-host targets are allowed in full builds and rejected explicitly in host-only builds.
+    try checkTargetAvailableForBuild(&stderr_writer, .wasm32, false);
+    try testing.expectEqualStrings("", stderr_writer.buffered());
+    try testing.expectError(error.UnsupportedTarget, checkTargetAvailableForBuild(&stderr_writer, .wasm32, true));
+    try testing.expectEqualStrings(
+        "Error: target `wasm32` is not available: this compiler was built by `zig build roc-debug` without cross-compilation targets; use `zig build roc`.\n",
+        stderr_writer.buffered(),
+    );
+}
+
 fn rocBuildDefaultApp(ctx: *CliCtx, args: cli_args.BuildArgs, staged: *default_app.Staged) CliMainError!BuildResult {
     defer staged.deinit(ctx.gpa);
+
+    if (args.target) |target_str| {
+        if (RocTarget.fromString(target_str)) |requested| {
+            try requireTargetAvailableInBuild(ctx, requested);
+        }
+    }
 
     const temp_dir = createUniqueTempDir(ctx) catch |err| {
         return ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
@@ -8547,22 +8627,30 @@ fn writeDefaultWindowsRuntime(ctx: *CliCtx, platform_dir: []const u8, args: cli_
     const is_x64 = target.toCpuArch() == .x86_64;
     std.debug.assert(is_x64 or target.toCpuArch() == .aarch64);
     switch (abi) {
-        .mingw => inline for (echo_platform.mingw_runtime.files) |filename| {
-            const bytes = if (builtin.is_test) "" else if (is_x64)
-                @import("embedded_assets").file("targets/x64mingw/" ++ filename)
-            else
-                @import("embedded_assets").file("targets/arm64mingw/" ++ filename);
-            const path = try std.fs.path.join(ctx.arena, &.{ target_dir, filename });
-            try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = path, .data = bytes });
-        },
-        .msvc => inline for (echo_platform.msvc_runtime.files) |filename| {
-            const bytes = if (builtin.is_test) "" else if (is_x64)
-                @import("embedded_assets").file("targets/x64win/" ++ filename)
-            else
-                @import("embedded_assets").file("targets/arm64win/" ++ filename);
-            const path = try std.fs.path.join(ctx.arena, &.{ target_dir, filename });
-            try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = path, .data = bytes });
-        },
+        .mingw => if (comptime !host_only_targets or builtin.target.os.tag == .windows) {
+            inline for (echo_platform.mingw_runtime.files) |filename| {
+                const bytes = if (builtin.is_test) "" else if (comptime host_only_targets)
+                    @import("embedded_assets").file((if (builtin.target.cpu.arch == .x86_64) "targets/x64mingw/" else "targets/arm64mingw/") ++ filename)
+                else if (is_x64)
+                    @import("embedded_assets").file("targets/x64mingw/" ++ filename)
+                else
+                    @import("embedded_assets").file("targets/arm64mingw/" ++ filename);
+                const path = try std.fs.path.join(ctx.arena, &.{ target_dir, filename });
+                try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = path, .data = bytes });
+            }
+        } else unreachable, // host-only compiler rejects non-host Windows targets before staging runtime files
+        .msvc => if (comptime !host_only_targets or builtin.target.os.tag == .windows) {
+            inline for (echo_platform.msvc_runtime.files) |filename| {
+                const bytes = if (builtin.is_test) "" else if (comptime host_only_targets)
+                    @import("embedded_assets").file((if (builtin.target.cpu.arch == .x86_64) "targets/x64win/" else "targets/arm64win/") ++ filename)
+                else if (is_x64)
+                    @import("embedded_assets").file("targets/x64win/" ++ filename)
+                else
+                    @import("embedded_assets").file("targets/arm64win/" ++ filename);
+                const path = try std.fs.path.join(ctx.arena, &.{ target_dir, filename });
+                try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = path, .data = bytes });
+            }
+        } else unreachable, // host-only compiler rejects non-host Windows targets before staging runtime files
     }
 }
 
@@ -8646,8 +8734,14 @@ fn selectBuildPlatformTarget(
     platform_source: ?[]const u8,
     target_arg: ?[]const u8,
 ) (Allocator.Error || error{ InvalidTarget, MissingWasmExports, UnsupportedTarget, WriteFailed })!target_selection.SelectedTarget {
+    if (target_arg) |target_str| {
+        if (RocTarget.fromString(target_str)) |requested| {
+            try requireTargetAvailableInBuild(ctx, requested);
+        }
+    }
     return switch (target_selection.selectBuildTarget(targets_config, target_arg, roc_target.host_cpu.level())) {
         .selected => |selected| blk: {
+            try requireTargetAvailableInBuild(ctx, selected.target);
             try requireLinkedWasmExports(ctx, selected, platform_source);
             break :blk selected;
         },
@@ -8736,7 +8830,10 @@ fn selectRunPlatformTarget(
     target_arg: ?[]const u8,
 ) error{ InvalidTarget, UnsupportedTarget, WriteFailed }!target_selection.SelectedTarget {
     return switch (target_selection.selectRunTarget(targets_config, target_arg, roc_target.host_cpu.level())) {
-        .selected => |selected| selected,
+        .selected => |selected| blk: {
+            try requireTargetAvailableInBuild(ctx, selected.target);
+            break :blk selected;
+        },
         .invalid_target => |target_str| {
             const result = platform_validation.targets_validator.ValidationResult{
                 .invalid_target = .{ .target_str = target_str },
@@ -13325,6 +13422,11 @@ const CliTestResultItem = struct {
     transcript: []const CliTestTranscriptEvent = &.{},
     failure_detail: ?[]const u8,
     failure_detail_visibility: CliTestFailureDetailVisibility = .always,
+    /// The diagram of a failed top-level expect's intermediate values, drawn
+    /// in place of its source excerpt and `failure_detail`. Built from the
+    /// current checked module and the execution's `failure_detail`, so a
+    /// reused outcome has it too.
+    diagram: ?expect_diagram.Diagram = null,
 };
 
 const CliModuleTestResult = struct {
@@ -13548,6 +13650,7 @@ const CliTestPlan = struct {
 fn deinitCliTestResultItemPayload(allocator: Allocator, result: CliTestResultItem) void {
     deinitCliTestTranscriptEvents(allocator, result.transcript);
     if (result.failure_detail) |message| allocator.free(message);
+    if (result.diagram) |diagram| diagram.deinit(allocator);
 }
 
 fn deinitCliTestResultItemPayloads(allocator: Allocator, results: []const CliTestResultItem) void {
@@ -13796,7 +13899,7 @@ const cli_test_outcome_scope = "test outcomes";
 fn cliTestOutcomeFileKey(artifact: *const check.CheckedArtifact.CheckedModuleArtifact, strategy: base.SpecializationStrategy, opt: cli_args.OptLevel) [32]u8 {
     const inputs = test_outcome_file.Inputs{
         .artifact_key = artifact.key.bytes,
-        .compiler = build_options.compiler_compatibility_id,
+        .compiler = compiler_identity.compiler_compatibility_id,
         .target = @tagName(RocTarget.detectNative()),
         .strategy = @tagName(strategy),
         .opt = @tagName(opt),
@@ -13899,10 +14002,16 @@ fn appendReusedCliTestOutcome(
         .message => |message| try ctx.gpa.dupe(u8, message),
     };
     errdefer if (failure_detail) |message| ctx.gpa.free(message);
+    const result_region = if (outcome.region) |region| base.Region.from_raw_offsets(region.start, region.end) else testRootRegion(env, root.source);
+    const diagram = if (outcome.detail == .message and !outcome.passed)
+        try expectFailureDiagram(ctx.gpa, env, root, result_region, failure_detail.?)
+    else
+        null;
     own.appendAssumeCapacity(.{
         .result = if (outcome.passed) .passed else .failed,
         .order = root.order,
-        .region = if (outcome.region) |region| base.Region.from_raw_offsets(region.start, region.end) else testRootRegion(env, root.source),
+        .region = result_region,
+        .diagram = diagram,
         .detail_origin = switch (outcome.detail) {
             .none => .none,
             .source => .source,
@@ -14281,6 +14390,21 @@ fn buildExpectFailureDetail(
     return .{
         .message = try message.toOwnedSlice(allocator),
         .visibility = .always,
+    };
+}
+
+/// The diagram of a top-level expect that failed at `failure_region` with
+/// `message`, when the failure is a diagrammed one (`expect_diagram.plan`).
+fn expectFailureDiagram(
+    allocator: Allocator,
+    env: *const ModuleEnv,
+    root: check.CheckedArtifact.RootRequest,
+    failure_region: base.Region,
+    message: []const u8,
+) Allocator.Error!?expect_diagram.Diagram {
+    return switch (root.source) {
+        .statement => |statement| try expect_diagram.plan(allocator, env, statement, failure_region, message),
+        .def, .expr, .required_binding, .hoisted, .literal, .literal_argument => null,
     };
 }
 
@@ -14717,10 +14841,12 @@ fn copyCliTestResultItem(
     else
         null;
     errdefer if (failure_detail) |message| allocator.free(message);
+    const diagram = if (result.diagram) |diagram| try diagram.clone(allocator) else null;
 
     var copied = result;
     copied.transcript = transcript;
     copied.failure_detail = failure_detail;
+    copied.diagram = diagram;
     return copied;
 }
 
@@ -14916,10 +15042,22 @@ fn runInterpreterTestRoots(
                         break :blk message;
                     },
                 };
+                const diagram = switch (err) {
+                    error.ExpectErr => try expectFailureDiagram(ctx.gpa, run.env, run.root, failure_region, message),
+                    error.Crash,
+                    error.DivisionByZero,
+                    error.InvalidHostedFunctionSignature,
+                    error.OutOfMemory,
+                    error.RuntimeError,
+                    error.UnsupportedHostedFunction,
+                    => null,
+                };
+                errdefer if (diagram) |owned| owned.deinit(ctx.gpa);
                 try results.append(ctx.gpa, .{
                     .result = .failed,
                     .order = run.root.order,
                     .region = failure_region,
+                    .diagram = diagram,
                     .detail_origin = if (failure_detail == null) .none else .execution,
                     .reusable = switch (err) {
                         error.OutOfMemory => false,
@@ -15169,10 +15307,12 @@ fn cliTestResultItemFromEval(
             // whose Err failed the expect.
             const message = try ctx.gpa.dupe(u8, failure.message);
             errdefer ctx.gpa.free(message);
+            const failure_region = base.Region.from_raw_offsets(failure.region_start, failure.region_end);
             return .{
                 .result = .failed,
                 .order = run.root.order,
-                .region = base.Region.from_raw_offsets(failure.region_start, failure.region_end),
+                .region = failure_region,
+                .diagram = try expectFailureDiagram(ctx.gpa, run.env, run.root, failure_region, message),
                 .detail_origin = .execution,
                 .transcript = transcript,
                 .failure_detail = message,
@@ -18809,7 +18949,7 @@ fn renderCliTestResultEntry(
             try stdout_body.print("{s}PASS{s}: {f}:{}\n", .{ green, reset, base.bidi.Display{ .bytes = display_path }, region_info.start_line_idx + 1 });
         },
         .failed => {
-            const region_info = source_env.calcRegionInfo(entry.result.region);
+            const region_info = source_env.calcRegionInfo(if (entry.result.diagram) |diagram| diagram.statement else entry.result.region);
             try printTestProblem(
                 allocator,
                 stderr_body,
@@ -18822,6 +18962,7 @@ fn renderCliTestResultEntry(
                 entry.result.failure_detail_visibility,
                 verbose,
                 report_config,
+                entry.result.diagram,
             );
         },
         .compiler_error => {
@@ -18841,6 +18982,7 @@ fn renderCliTestResultEntry(
                 entry.result.failure_detail_visibility,
                 verbose,
                 report_config,
+                null,
             );
         },
     }
@@ -18930,6 +19072,7 @@ fn printTestProblem(
     failure_detail_visibility: CliTestFailureDetailVisibility,
     verbose: bool,
     report_config: reporting.ReportingConfig,
+    diagram: ?expect_diagram.Diagram,
 ) ReportRenderError!void {
     const src = env.getSourceAll();
 
@@ -18962,15 +19105,28 @@ fn printTestProblem(
     var report = try reporting.Report.init(allocator, label, headline, severity, .build);
     defer report.deinit();
 
-    try report.addSourceContext(region_info, path, src, env.getLineStartsAll());
+    if (diagram) |known| {
+        // The diagram shows the expect's source itself, so the report's
+        // location is all the excerpt would add.
+        try report.setFilePosition(path, .{ .line = region_info.start_line_idx + 1, .column = region_info.start_col_idx + 1 });
+        try report.document.startAnnotation(.code_block);
+        try expect_diagram.render(allocator, &report.document, src, known, report_config.getMaxLineWidth());
+        try report.document.endAnnotation();
+        if (known.detail) |detail| {
+            try report.document.addLineBreak();
+            try report.addErrorMessage(detail);
+        }
+    } else {
+        try report.addSourceContext(region_info, path, src, env.getLineStartsAll());
 
-    const should_print_detail = switch (failure_detail_visibility) {
-        .always => true,
-        .verbose_only => verbose,
-    };
-    if (should_print_detail) {
-        if (failure_detail) |msg| {
-            if (severity.isError()) try report.addErrorMessage(msg) else try report.addWarningMessage(msg);
+        const should_print_detail = switch (failure_detail_visibility) {
+            .always => true,
+            .verbose_only => verbose,
+        };
+        if (should_print_detail) {
+            if (failure_detail) |msg| {
+                if (severity.isError()) try report.addErrorMessage(msg) else try report.addWarningMessage(msg);
+            }
         }
     }
 
@@ -21901,155 +22057,42 @@ fn printVerboseStats(writer: anytype, result: *const CheckResult) void {
     }
 }
 
-/// Start an HTTP server to serve the generated documentation.
-///
-/// Single-threaded blocking accept loop on 127.0.0.1:8080. GET-only.
-/// Files are streamed up to a 10 MB cap; anything larger returns 500.
-fn serveDocumentation(ctx: *CliCtx, docs_dir: []const u8) CliMainError!void {
-    const stdout = ctx.io.stdout();
-    const io = ctx.io.std_io;
-
-    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 8080);
-    var server = try address.listen(io, .{ .reuse_address = true });
-    defer server.deinit(io);
-
-    stdout.print("Visit http://localhost:8080 to view the docs at ./{s}/\n", .{docs_dir}) catch {};
-    stdout.print("Press Ctrl+C to stop the server\n", .{}) catch {};
-    ctx.io.flush();
-
-    while (true) {
-        const stream = server.accept(io) catch |err| {
-            ctx.io.stderr().print("Error accepting connection: {}\n", .{err}) catch {};
-            ctx.io.flush();
-            continue;
-        };
-        handleConnection(ctx, stream, docs_dir) catch |err| {
-            ctx.io.stderr().print("Error handling connection: {}\n", .{err}) catch {};
-            ctx.io.flush();
-        };
-    }
-}
-
-/// Handle a single HTTP connection. Closes the stream before returning.
-fn handleConnection(ctx: *CliCtx, stream: std.Io.net.Stream, docs_dir: []const u8) CliMainError!void {
-    const io = ctx.io.std_io;
-    defer stream.close(io);
-
-    var read_buffer: [4096]u8 = undefined;
-    var conn_reader = stream.reader(io, &read_buffer);
-
-    // Read whatever the client has sent so far (we only care about the
-    // request line; the body of a GET is empty).
-    var request_buf: [4096]u8 = undefined;
-    var slices = [_][]u8{request_buf[0..]};
-    const bytes_read = std.Io.Reader.readVec(&conn_reader.interface, &slices) catch |err| switch (err) {
-        error.EndOfStream => 0,
-        error.ReadFailed => return conn_reader.err orelse error.Unexpected,
-    };
-    if (bytes_read == 0) return;
-
-    const request = request_buf[0..bytes_read];
-
-    // Parse the request line: "METHOD PATH HTTP/x.y\r\n..."
-    var lines = std.mem.splitSequence(u8, request, "\r\n");
-    const request_line = lines.next() orelse return;
-
-    var parts = std.mem.splitSequence(u8, request_line, " ");
-    const method = parts.next() orelse return;
-    const path = parts.next() orelse return;
-
-    if (!std.mem.eql(u8, method, "GET")) {
-        try sendResponse(io, stream, "405 Method Not Allowed", "text/plain", "Method Not Allowed");
-        return;
-    }
-
-    // Resolve the URL path to a filesystem path under docs_dir.
-    const file_path = try resolveFilePath(ctx.gpa, docs_dir, path);
-    defer ctx.gpa.free(file_path);
-
-    // Read the file (10 MB cap per response).
-    const file_content = std.Io.Dir.cwd().readFileAlloc(io, file_path, ctx.gpa, .limited(10 * 1024 * 1024)) catch |err| {
-        switch (base.read_file_failure.kind(err)) {
-            .file_not_found => try sendResponse(io, stream, "404 Not Found", "text/plain", "File Not Found"),
-            .out_of_memory, .other => try sendResponse(io, stream, "500 Internal Server Error", "text/plain", "Internal Server Error"),
+/// Writes `text` with each control character (which could otherwise move the
+/// cursor or restyle the terminal) written as a `\xNN` escape, and each
+/// bidirectional control (which could reorder the text around it) spelled out.
+fn writeWithControlsEscaped(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const byte = text[i];
+        if (byte < 0x20 or byte == 0x7f) {
+            try w.writeAll(text[start..i]);
+            try w.print("\\x{x:0>2}", .{byte});
+            i += 1;
+            start = i;
+        } else if (base.bidi.at(text[i..])) |control| {
+            try w.writeAll(text[start..i]);
+            try w.writeAll(control.visible);
+            i += control.utf8.len;
+            start = i;
+        } else {
+            i += 1;
         }
-        return;
-    };
-    defer ctx.gpa.free(file_content);
-
-    const content_type = getContentType(file_path);
-    try sendResponse(io, stream, "200 OK", content_type, file_content);
+    }
+    try w.writeAll(text[start..]);
 }
 
-/// Resolve the URL path against `docs_dir`, expanding directory paths to
-/// their `index.html`. Caller owns the returned slice.
-fn resolveFilePath(gpa: Allocator, docs_dir: []const u8, url_path: []const u8) Allocator.Error![]const u8 {
-    const clean_path = if (url_path.len > 0 and url_path[0] == '/')
-        url_path[1..]
-    else
-        url_path;
-
-    // Empty or trailing-slash paths serve the directory's index.html.
-    if (clean_path.len == 0 or clean_path[clean_path.len - 1] == '/') {
-        return try std.fmt.allocPrint(gpa, "{s}/{s}index.html", .{ docs_dir, clean_path });
-    }
-
-    // If the last path component has an extension, serve it directly;
-    // otherwise treat the path as a directory and serve its index.html.
-    const last_slash = std.mem.findScalarLast(u8, clean_path, '/') orelse 0;
-    const last_component = clean_path[last_slash..];
-    const has_extension = std.mem.findScalar(u8, last_component, '.') != null;
-
-    if (has_extension) {
-        return try std.fmt.allocPrint(gpa, "{s}/{s}", .{ docs_dir, clean_path });
-    } else {
-        return try std.fmt.allocPrint(gpa, "{s}/{s}/index.html", .{ docs_dir, clean_path });
-    }
+test "writeWithControlsEscaped makes terminal and bidirectional controls visible" {
+    var aw = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer aw.deinit();
+    try writeWithControlsEscaped(&aw.writer, "java\x1b[31mscript:\u{202e}x\x7f");
+    try std.testing.expectEqualStrings("java\\x1b[31mscript:<U+202E RLO>x\\x7f", aw.written());
 }
 
-/// Map a file extension to its HTTP Content-Type.
-fn getContentType(file_path: []const u8) []const u8 {
-    if (std.mem.endsWith(u8, file_path, ".html")) {
-        return "text/html; charset=utf-8";
-    } else if (std.mem.endsWith(u8, file_path, ".css")) {
-        return "text/css";
-    } else if (std.mem.endsWith(u8, file_path, ".js")) {
-        return "application/javascript";
-    } else if (std.mem.endsWith(u8, file_path, ".json")) {
-        return "application/json";
-    } else if (std.mem.endsWith(u8, file_path, ".png")) {
-        return "image/png";
-    } else if (std.mem.endsWith(u8, file_path, ".jpg") or std.mem.endsWith(u8, file_path, ".jpeg")) {
-        return "image/jpeg";
-    } else if (std.mem.endsWith(u8, file_path, ".svg")) {
-        return "image/svg+xml";
-    } else {
-        return "text/plain";
-    }
-}
-
-/// Send a full HTTP/1.1 response (headers + body) over a stream.
-fn sendResponse(
-    io: std.Io,
-    stream: std.Io.net.Stream,
-    status: []const u8,
-    content_type: []const u8,
-    body: []const u8,
-) (Allocator.Error || error{WriteFailed})!void {
-    var write_buffer: [4096]u8 = undefined;
-    var stream_writer = stream.writer(io, &write_buffer);
-    const w = &stream_writer.interface;
-
-    try w.print(
-        "HTTP/1.1 {s}\r\n" ++
-            "Content-Type: {s}\r\n" ++
-            "Content-Length: {d}\r\n" ++
-            "Connection: close\r\n" ++
-            "\r\n",
-        .{ status, content_type, body.len },
-    );
-    try w.writeAll(body);
-    try w.flush();
+/// Serves the generated documentation over HTTP until the process is stopped.
+fn serveDocumentation(ctx: *CliCtx, docs_dir: []const u8, port: u16) CliMainError!void {
+    var errors: docs_server.ErrorLog = .{ .writer = ctx.io.stderr() };
+    try docs_server.serve(ctx.gpa, ctx.io.std_io, docs_dir, port, ctx.io.stdout(), &errors);
 }
 
 fn rocBump(ctx: *CliCtx, args_in: cli_args.BumpArgs) CliMainError!void {
@@ -22834,7 +22877,7 @@ fn rocDocs(ctx: *CliCtx, args_in: cli_args.DocsArgs) CliMainError!void {
         try configureDocsSearch(ctx, args_in);
         ctx.io.stdout().print("\nGenerated docs for the builtins\n", .{}) catch {};
         if (args_in.serve) {
-            try serveDocumentation(ctx, args_in.output);
+            try serveDocumentation(ctx, args_in.output, args_in.port);
         }
         return;
     }
@@ -22919,7 +22962,7 @@ fn rocDocs(ctx: *CliCtx, args_in: cli_args.DocsArgs) CliMainError!void {
 
     // Start HTTP server if --serve flag is enabled
     if (args.serve) {
-        try serveDocumentation(ctx, args.output);
+        try serveDocumentation(ctx, args.output, args.port);
     }
 }
 
@@ -23145,9 +23188,32 @@ fn writeDocsSite(
         }
         broken_links.deinit(ctx.gpa);
     }
-    render_html.renderPackageDocs(ctx.gpa, ctx.io.std_io, &package_docs, base_output_dir, &broken_links, if (langref) |*lr| lr else null) catch |err| {
+    var disallowed_links: std.ArrayListUnmanaged(render_html.DisallowedLink) = .empty;
+    defer {
+        for (disallowed_links.items) |link| ctx.gpa.free(link.url);
+        disallowed_links.deinit(ctx.gpa);
+    }
+    render_html.renderPackageDocs(ctx.gpa, ctx.io.std_io, &package_docs, base_output_dir, &broken_links, &disallowed_links, if (langref) |*lr| lr else null) catch |err| {
         return err;
     };
+
+    if (disallowed_links.items.len > 0) {
+        const stderr = ctx.io.stderr();
+        const report_config = ctx.reportConfig(.stderr);
+        try stderr.print("Warning: {d} doc link(s) were rendered as plain text, because their URL scheme is not http, https, or mailto:\n", .{disallowed_links.items.len});
+        for (disallowed_links.items) |link| {
+            const path = if (link.source_path.len > 0) link.source_path else link.source_module;
+            const display_path = try reporting.displayPath(ctx.gpa, path, report_config.source_path_base);
+            defer ctx.gpa.free(display_path);
+            if (link.source_line > 0) {
+                try stderr.print("  {s}:{d}: ", .{ display_path, link.source_line });
+            } else {
+                try stderr.print("  {s}: ", .{display_path});
+            }
+            try writeWithControlsEscaped(stderr, link.url);
+            try stderr.writeAll("\n");
+        }
+    }
 
     if (broken_links.items.len > 0) {
         // Report while the link data is alive, through the writer the CLI
