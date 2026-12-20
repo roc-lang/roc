@@ -6309,7 +6309,10 @@ fn linkAflFuzzExe(
     });
     exe.root_module.addObject(fuzz_obj);
     exe.root_module.addObjectFile(afl_compiler_rt);
-    if (needs_llvm) llvm_support.add(exe);
+    if (needs_llvm) {
+        llvm_support.addLink(exe);
+        exe.bundle_ubsan_rt = true;
+    }
 
     return exe.getEmittedBin();
 }
@@ -7917,7 +7920,7 @@ const LlvmSupport = struct {
     llvm_compile_module: *std.Build.Module,
     zstd: *Dependency,
 
-    fn add(self: LlvmSupport, step: *Step.Compile) void {
+    fn addLink(self: LlvmSupport, step: *Step.Compile) void {
         const llvm_paths = llvmPaths(self.b, self.target, self.dependency_source);
         if (self.b.graph.host.result.os.tag == .windows) {
             if (windows_llvm_link_chain) |previous| step.step.dependOn(previous);
@@ -7926,8 +7929,12 @@ const LlvmSupport = struct {
         step.root_module.addLibraryPath(llvm_paths.lib);
         step.root_module.addIncludePath(llvm_paths.include);
         addStaticLlvmOptionsToModule(self.b, step.root_module, llvm_paths.include);
-        step.root_module.addImport("llvm_codegen", self.llvm_codegen_module);
         step.root_module.linkLibrary(self.zstd.artifact("zstd"));
+    }
+
+    fn add(self: LlvmSupport, step: *Step.Compile) void {
+        self.addLink(step);
+        step.root_module.addImport("llvm_codegen", self.llvm_codegen_module);
         step.root_module.addImport("llvm_compile", self.llvm_compile_module);
     }
 };
