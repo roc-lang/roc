@@ -39027,7 +39027,13 @@ handling, which walks frame pointers (see "Compile-Time Constants").
 
 The native objects Roc's own build compiles for programs are built with
 LLVM and asynchronous unwind tables: the builtins object, the Boxy runtime
-object, the machine-code shim and the interpreter shim. Zig's self-hosted
+object, the machine-code shim and the interpreter shim. For 32-bit Arm they
+are built for the EABI hard-float environment (`musleabihf`, `gnueabihf`), as
+every LLVM compilation for a Roc target is (`RocTarget.llvmTargetQuery`).
+LLVM writes EHABI32 unwind steps only for an EABI environment; built for plain
+`musl` or `gnu`, every function's entry has none, so an unwinder that reaches
+one, such as an exception thrown from `roc_crashed` after `crash "text"`,
+returns to the same frame forever. Zig's self-hosted
 backend omits `.eh_frame` from a stripped object, so those objects never use
 it. The interpreter's hosted-call trampoline is assembly, and states its
 frame with CFI directives, or SEH directives on Windows.

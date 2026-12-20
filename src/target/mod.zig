@@ -949,9 +949,13 @@ pub const RocTarget = enum {
         var query = std.Target.Query{
             .cpu_arch = self.toCpuArch(),
             .os_tag = self.toOsTag(),
+            // 32-bit Arm names the EABI hard-float environment, as its
+            // triple does. LLVM writes the unwind steps that C++ exceptions
+            // and Rust panics read on that architecture only for an EABI
+            // environment (`Triple::isTargetEHABICompatible`).
             .abi = switch (self.family()) {
-                .linux_static => .musl,
-                .linux_dynamic => .gnu,
+                .linux_static => if (self.toCpuArch() == .arm) .musleabihf else .musl,
+                .linux_dynamic => if (self.toCpuArch() == .arm) .gnueabihf else .gnu,
                 .windows_msvc => .msvc,
                 .windows_mingw => .gnu,
                 .macos, .bsd, .elf, .wasm => .none,
@@ -1169,6 +1173,15 @@ test "Windows targets preserve their C runtime ABI in their query and triple" {
         try std.testing.expectEqual(case.abi, case.target.windowsAbi().?);
         try std.testing.expectEqual(case.zig_abi, case.target.llvmTargetQuery().abi.?);
         try std.testing.expectEqualStrings(case.triple, case.target.toTriple());
+    }
+}
+
+test "a Linux target's LLVM query names the environment its triple names" {
+    for (std.enums.values(RocTarget)) |target| {
+        if (!target.isStatic() and !target.isDynamic()) continue;
+        const triple = target.toTriple();
+        const environment = triple[std.mem.findScalarLast(u8, triple, '-').? + 1 ..];
+        try std.testing.expectEqualStrings(environment, @tagName(target.llvmTargetQuery().abi.?));
     }
 }
 

@@ -412,10 +412,11 @@ const cases = [_]Case{
     },
 };
 
-/// Programs that recurse until a subtraction overflows, which calls
-/// `roc_crashed` from the program's own code, with no builtin in between. So
-/// `expected` is what the C++ host prints once it has caught the exception its
-/// `roc_crashed` throws. The programs differ in the frames it crosses.
+/// Programs that crash, so `expected` is what the C++ host prints once it has
+/// caught the exception its `roc_crashed` throws. Most recurse until a
+/// subtraction overflows, which calls `roc_crashed` from the program's own
+/// code; they differ in the frames the exception crosses. `crash "text"`
+/// calls it through the builtins, whose frames the exception crosses too.
 const crash_cases = [_]Case{
     .{
         .name = "an exception crosses a chain of calls",
@@ -452,7 +453,21 @@ const crash_cases = [_]Case{
         ,
         .expected = "caught Integer subtraction overflowed, registers kept",
     },
+    .{
+        .name = "an exception crosses the builtins from crash",
+        .source =
+        \\{
+        \\    count = |n| if n == 0.U32 { crash "bottom" } else { 1.U32 + count(n - 1) }
+        \\    count(3)
+        \\}
+        ,
+        .expected = "caught bottom, registers kept",
+    },
 };
+
+/// How long an executable may run under qemu. An unwinder that loops never
+/// returns, so a case past this fails instead of stopping the run.
+const run_timeout_seconds = 120;
 
 /// Operand pairs for `u128_mul_high`: the extremes, where every UMAAL in the
 /// product is at its 64-bit limit or adds nothing, single words, and mixed
@@ -878,7 +893,11 @@ fn linkAndRun(gpa: Allocator, io: Io, paths: Paths, mode: Mode, host: Host, labe
 
     // cortex-a9 sits on the arm32 CPU floor (`CpuLevel`): an instruction
     // above it, such as an integer divide or VFPv4, raises SIGILL.
-    const result = try std.process.run(gpa, io, .{ .argv = &.{ "qemu-arm-static", "-cpu", "cortex-a9", exe_path } });
+    const deadline = (Io.Timeout{ .duration = .{ .raw = .fromSeconds(run_timeout_seconds), .clock = .awake } }).toDeadline(io);
+    const result = std.process.run(gpa, io, .{ .argv = &.{ "qemu-arm-static", "-cpu", "cortex-a9", exe_path }, .timeout = deadline }) catch |err| switch (err) {
+        error.Timeout => return report.fail("FAIL {s}: still running after {d} s, so it was stopped", .{ label, run_timeout_seconds }),
+        else => return err,
+    };
     if (result.term != .exited or result.term.exited != 0) {
         return report.fail("FAIL {s}: the program ended with {any}:\n{s}", .{ label, result.term, result.stderr });
     }

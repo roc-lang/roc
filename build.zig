@@ -5212,11 +5212,7 @@ pub fn build(b: *std.Build) void {
     // floor too. The step needs qemu, so it stays out of the check list; CI
     // runs it in the arm32 lane.
     {
-        // arm32musl's CPU floor, with the hard-float musl ABI Zig provides
-        // libc for.
-        var arm32_query = roc_target.RocTarget.arm32musl.llvmTargetQuery();
-        arm32_query.abi = .musleabihf;
-        const arm32_target = b.resolveTargetQuery(arm32_query);
+        const arm32_target = b.resolveTargetQuery(roc_target.RocTarget.arm32musl.llvmTargetQuery());
         const arm32_stack_overflow_test_helper = addStackOverflowTestHelper(b, roc_modules, arm32_target, optimize);
         const arm32_stack_overflow_test_options = b.addOptions();
         arm32_stack_overflow_test_options.addOptionPath("helper_path", arm32_stack_overflow_test_helper.getEmittedBin());
