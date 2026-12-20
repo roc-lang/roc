@@ -82,3 +82,4 @@ expect ry == 0
 expect z_local == 0
 expect z_local_tags == (B, B, 0)
 expect read_pure({}) == A
+expect! read_eff!({}) == A

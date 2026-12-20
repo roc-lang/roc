@@ -276,3 +276,45 @@ test "destructured scheme alias: annotated same-module record with required fiel
     defer env.deinit();
     try env.assertNoErrors();
 }
+
+test "destructured scheme alias: nominal-wrapped same-module record literal with undetermined field kind pins destructured binder weak" {
+    var env = try TestEnv.init("Test",
+        \\Boxed(t) := t
+        \\boxed = Boxed.({ a: B, b: 0 })
+        \\Boxed.({ a, b }) = boxed
+        \\f1 : [A, B]
+        \\f1 = a
+        \\f2 : [B, C]
+        \\f2 = a
+        \\v = b
+    );
+    defer env.deinit();
+    try env.assertHasTypeError("Type Mismatch");
+}
+
+test "destructured scheme alias: nominal-wrapped same-module record literal checks cleanly at one closed type" {
+    var env = try TestEnv.init("Test",
+        \\Boxed(t) := { wrapped: t }
+        \\boxed = Boxed.{ wrapped: { a: B, b: 0 } }
+        \\Boxed.{ wrapped: { a, b } } = boxed
+        \\expect a == B and b == 0
+    );
+    defer env.deinit();
+    try env.assertNoErrors();
+}
+
+test "destructured scheme alias: annotated nominal-wrapped record with required field generalizes destructured binder" {
+    var env = try TestEnv.init("Test",
+        \\Boxed(t) := t
+        \\boxed : Boxed({ a: [B], b: Dec })
+        \\boxed = Boxed.({ a: B, b: 0 })
+        \\Boxed.({ a, b }) = boxed
+        \\f1 : [A, B]
+        \\f1 = a
+        \\f2 : [B, C]
+        \\f2 = a
+        \\v = (f1, f2, b)
+    );
+    defer env.deinit();
+    try env.assertNoErrors();
+}

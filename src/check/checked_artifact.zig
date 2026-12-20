@@ -24328,8 +24328,6 @@ fn publishLiteralArgumentRoots(
     {
         var pool = std.ArrayListUnmanaged(LiteralRequirement).empty;
         errdefer pool.deinit(allocator);
-        var value_ref_owner_templates = collections.DenseMap(CIR.Expr.Idx, canonical.CheckedProcedureTemplateId).init(allocator);
-        defer value_ref_owner_templates.deinit();
 
         for (templates.templates.items(), 0..) |*template, template_index| {
             const start: u32 = @intCast(pool.items.len);

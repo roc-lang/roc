@@ -17511,6 +17511,29 @@ The kind rules:
   side (a weak value's name used at two types, for a tuple pattern, a
   record pattern and an optional field, and a misuse reported at the use
   alone).
+
+  When a declaration whose right-hand side generalizes (`isValueAlias` or
+  `topLevelConstantGeneralizes`) destructures a record field whose field kind
+  in that right-hand side value is still undetermined (`flex`) and owned by an
+  enclosing scope (`rank < env.rank()`, such as a same-module polymorphic
+  record literal whose literal field kinds stay weak until module
+  finalization), `bindSchemeAliasDestructs` leaves that binder in
+  `pending_record_destructs` until its owning boundary decides its kind. Every
+  use of that binder therefore shares one weak variable, so before
+  `generalizeRank` runs at the right-hand side's boundary,
+  `Check.pinPendingRecordDestructFields` walks the declaration pattern
+  alongside its right-hand side value (descending through aliases, tuples,
+  tags, lists, records, and nominal pattern wrappers via
+  `Check.pinPendingRecordDestructVarPair`) and pins every such undetermined
+  field's value and reachable classes at that `presence_var`'s rank
+  (`Check.pinReachableVarsAtRank`). That upholds the same rank-pinning
+  invariant as `judgeRecordDestructBinds`, keeping the field's variables from
+  generalizing out from under the shared weak binder without prematurely
+  committing the field's kind. `destructured_scheme_alias_test.zig` pins both
+  sides: the rejected same-module undetermined-kind record and nominal-wrapped
+  record destructures used at two types, and the accepted annotated
+  required-field record and nominal-wrapped record destructures generalized
+  across two types.
   Binding a destructure can also ground a deferred static-dispatch receiver
   without adding an ordinary equality constraint. Every literal-defaulting
   boundary therefore begins with a ROUND-ZERO constraint quiescence: ordinary
@@ -18736,6 +18759,24 @@ Other solved-graph mutations:
   `Try(payload, [MissingField])` is created generalized
   (`Store.freshFromContentWithRank`) before that unification. It writes
   nothing else outside unification and introduces no redirect rule.
+- `pinPendingRecordDestructFields` / `pinPendingRecordDestructVarPair`—policy:
+  Field Kinds, scheme alias destructure binding (above). Before
+  `generalizeRank` runs on a binding right-hand side whose pattern holds
+  pending record destructures, a structural walk of the declaration pattern
+  alongside its right-hand side value (`as`, `tuple`, `applied_tag`, `list`,
+  `record_destructure`, and `nominal` / `nominal_external` pattern arguments)
+  reads each matched record field's `presence_var`: where that field kind is
+  still `flex` at a lower rank (`rank < env.rank()`), it pins the field's
+  value and reachable classes at the owning `presence_var`'s rank via
+  `pinReachableVarsAtRank` (`setDescRank` via `pinVarAtRank`, the same
+  pre-generalization rank-pinning primitive `keepRequirementVarsWeak` and
+  `judgeRecordDestructBinds` use). It never alters a generalized class,
+  content, equivalence link, or dispatch plan, and introduces no redirect
+  rule. Pinned on both sides in `src/check/test/destructured_scheme_alias_test.zig`:
+  rejected same-module undetermined-kind record and nominal-wrapped record
+  destructures used at two types, and accepted annotated same-module
+  required-field record and nominal-wrapped record destructures used at two
+  types.
 - `groundUnquantifiedLiteralParameters`—policy: Unquantified Literal Type
   Parameters Default To `[]` (above). An ordinary `unify` of each
   unconstrained, unreached variable of a custom literal's type with a fresh

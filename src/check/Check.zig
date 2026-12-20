@@ -47095,9 +47095,8 @@ fn pinPendingRecordDestructFields(self: *Self, root_pattern: CIR.Pattern.Idx, ro
             .frac_f64_literal,
             .str_literal,
             .str_interpolation,
-            .nominal,
-            .nominal_external,
             => {},
+            .nominal, .nominal_external => try self.pinPendingRecordDestructVarPair(ModuleEnv.varFrom(item.pattern), item.value, env),
             .as => {
                 const sub = self.cir.store.patternView(item.pattern).as.get(.pattern);
                 try work.append(self.gpa, .{ .pattern = sub, .value = item.value });
@@ -47186,8 +47185,151 @@ fn pinPendingRecordDestructFields(self: *Self, root_pattern: CIR.Pattern.Idx, ro
                     }
                 }
             },
-            .list => {},
+            .list => {
+                const list = self.cir.store.patternView(item.pattern).list.decode();
+                const resolved = self.unwrapAliasResolvedVar(item.value);
+                if (resolved.desc.content == .structure and resolved.desc.content.structure == .nominal_type) {
+                    const list_args = self.types.sliceNominalArgs(resolved.desc.content.structure.nominal_type);
+                    if (list_args.len == 1) {
+                        for (self.cir.store.slicePatterns(list.patterns)) |elem_pat| {
+                            try work.append(self.gpa, .{ .pattern = elem_pat, .value = list_args[0] });
+                        }
+                    }
+                }
+                if (list.rest_info) |rest| {
+                    if (rest.pattern) |rest_pat| try work.append(self.gpa, .{ .pattern = rest_pat, .value = item.value });
+                }
+            },
             .deferred_import_ref => base.invariant("compiler invariant violated: deferred import reference pattern reached checking", .{}),
+        }
+    }
+}
+
+/// Walk parallel `(pattern_var, value_var)` type graphs for a nominal pattern
+/// wrapper (`.nominal` / `.nominal_external`), where `checkPattern` has
+/// already opened the declaration and unified the backing pattern into the
+/// nominal pattern's type arguments. Pins any destructured record field whose
+/// field kind in the RHS value is still `flex` at `rank < env.rank()`.
+fn pinPendingRecordDestructVarPair(self: *Self, root_pat_var: Var, root_val_var: Var, env: *Env) std.mem.Allocator.Error!void {
+    const Pair = struct { pat: Var, val: Var };
+    var work: std.ArrayList(Pair) = .empty;
+    defer work.deinit(self.gpa);
+    var seen: std.AutoHashMapUnmanaged(Pair, void) = .empty;
+    defer seen.deinit(self.gpa);
+    try work.append(self.gpa, .{ .pat = root_pat_var, .val = root_val_var });
+
+    while (work.pop()) |item| {
+        const pat_resolved = self.unwrapAliasResolvedVar(item.pat);
+        const val_resolved = self.unwrapAliasResolvedVar(item.val);
+        if ((try seen.getOrPut(self.gpa, .{ .pat = pat_resolved.var_, .val = val_resolved.var_ })).found_existing) continue;
+        if (pat_resolved.desc.content != .structure or val_resolved.desc.content != .structure) continue;
+        switch (pat_resolved.desc.content.structure) {
+            .tuple => |pat_tuple| {
+                if (val_resolved.desc.content.structure != .tuple) continue;
+                const pat_elems = self.types.sliceVars(pat_tuple.elems);
+                const val_elems = self.types.sliceVars(val_resolved.desc.content.structure.tuple.elems);
+                if (pat_elems.len != val_elems.len) continue;
+                for (pat_elems, val_elems) |pat_elem, val_elem| {
+                    try work.append(self.gpa, .{ .pat = pat_elem, .val = val_elem });
+                }
+            },
+            .nominal_type => |pat_nom| {
+                if (val_resolved.desc.content.structure != .nominal_type) continue;
+                const val_nom = val_resolved.desc.content.structure.nominal_type;
+                if (pat_nom.origin_module != val_nom.origin_module or
+                    pat_nom.sourceDeclOptional() != val_nom.sourceDeclOptional()) continue;
+                const pat_args = self.types.sliceNominalArgs(pat_nom);
+                const val_args = self.types.sliceNominalArgs(val_nom);
+                if (pat_args.len != val_args.len) continue;
+                for (pat_args, val_args) |pat_arg, val_arg| {
+                    try work.append(self.gpa, .{ .pat = pat_arg, .val = val_arg });
+                }
+            },
+            .tag_union => |pat_union| {
+                const pat_tags = self.types.getTagsSlice(pat_union.tags);
+                for (pat_tags.items(.name), pat_tags.items(.args)) |pat_name, pat_args_range| {
+                    const pat_args = self.types.sliceVars(pat_args_range);
+                    var current = val_resolved.var_;
+                    var guard = types_mod.debug.IterationGuard.init("pinPendingRecordDestructVarPair.tag");
+                    while (true) {
+                        guard.tick();
+                        const resolved = self.unwrapAliasResolvedVar(current);
+                        if (resolved.desc.content != .structure or resolved.desc.content.structure != .tag_union) break;
+                        const val_union = resolved.desc.content.structure.tag_union;
+                        const val_tags = self.types.getTagsSlice(val_union.tags);
+                        var matched = false;
+                        for (val_tags.items(.name), val_tags.items(.args)) |val_name, val_args_range| {
+                            if (!val_name.eql(pat_name)) continue;
+                            const val_args = self.types.sliceVars(val_args_range);
+                            if (val_args.len == pat_args.len) {
+                                for (pat_args, val_args) |pat_arg, val_arg| {
+                                    try work.append(self.gpa, .{ .pat = pat_arg, .val = val_arg });
+                                }
+                            }
+                            matched = true;
+                            break;
+                        }
+                        if (matched) break;
+                        current = val_union.ext;
+                    }
+                }
+            },
+            .record => |pat_record| {
+                var pat_current = pat_record;
+                var pat_guard = types_mod.debug.IterationGuard.init("pinPendingRecordDestructVarPair.pat_record");
+                while (true) {
+                    pat_guard.tick();
+                    const pat_fields = self.types.getRecordFieldsSlice(pat_current.fields);
+                    for (pat_fields.items(.name), pat_fields.items(.presence)) |pat_name, pat_presence| {
+                        const sub_pat_var = switch (pat_presence.decode()) {
+                            .unknown => |unknown| unknown.var_,
+                            .required => |ty| ty,
+                        };
+                        var val_current = val_resolved.var_;
+                        var val_guard = types_mod.debug.IterationGuard.init("pinPendingRecordDestructVarPair.val_record");
+                        while (true) {
+                            val_guard.tick();
+                            const resolved = self.unwrapAliasResolvedVar(val_current);
+                            if (resolved.desc.content != .structure or resolved.desc.content.structure != .record) break;
+                            const val_record = resolved.desc.content.structure.record;
+                            const val_fields = self.types.getRecordFieldsSlice(val_record.fields);
+                            var found = false;
+                            for (val_fields.items(.name), val_fields.items(.presence)) |val_name, val_presence| {
+                                if (!val_name.eql(pat_name)) continue;
+                                switch (val_presence.decode()) {
+                                    .required => |field_ty| try work.append(self.gpa, .{ .pat = sub_pat_var, .val = field_ty }),
+                                    .unknown => |unknown| {
+                                        const resolved_kind = self.types.resolveVar(unknown.presence);
+                                        switch (resolved_kind.desc.content) {
+                                            .flex => if (@backingInt(resolved_kind.desc.rank) < @backingInt(env.rank())) {
+                                                try self.pinReachableVarsAtRank(unknown.var_, resolved_kind.desc.rank, env);
+                                            } else {
+                                                try work.append(self.gpa, .{ .pat = sub_pat_var, .val = unknown.var_ });
+                                            },
+                                            .field_presence => |fp| switch (fp) {
+                                                .required, .defaulted => try work.append(self.gpa, .{ .pat = sub_pat_var, .val = unknown.var_ }),
+                                                .optional => {},
+                                            },
+                                            .rigid, .alias, .structure, .err => try work.append(self.gpa, .{ .pat = sub_pat_var, .val = unknown.var_ }),
+                                        }
+                                    },
+                                }
+                                found = true;
+                                break;
+                            }
+                            if (found) break;
+                            val_current = val_record.ext;
+                        }
+                    }
+                    const ext_resolved = self.unwrapAliasResolvedVar(pat_current.ext);
+                    if (ext_resolved.desc.content == .structure and ext_resolved.desc.content.structure == .record) {
+                        pat_current = ext_resolved.desc.content.structure.record;
+                    } else {
+                        break;
+                    }
+                }
+            },
+            .empty_record, .empty_tag_union, .fn_pure, .fn_effectful, .fn_unbound => {},
         }
     }
 }
