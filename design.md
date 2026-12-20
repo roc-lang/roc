@@ -5548,13 +5548,67 @@ nothing else. Canonicalization records it as `s_nominal_decl.is_non_exhaustive`
 and canonicalizes the backing as the closed union of the listed tags; the
 checker copies it into `NominalDecl.Flags.non_exhaustive` when it registers
 the declaration, and the flag travels with the declaration everywhere a
-declaration goes (import copying, the checked-module cache, builtins). Types,
-unification, construction, layouts, derived behavior, and every post-check
-stage are exactly those of the same declaration without the `..`: the type has
-no row variable and is not open in the row sense. Only exhaustiveness analysis,
-the reports it produces, docs, and `roc bump` read the flag.
+declaration goes (import copying, the checked-module cache, builtins). The
+type has no row variable and is not open in the row sense. Construction,
+layouts, derived behavior, and every post-check stage are exactly those of the
+same declaration without the `..`. Unification, exhaustiveness analysis, the
+reports they produce, docs, and `roc bump` read the flag.
+
+The invariant the flag exists for: no program that is accepted against the
+declaration stops being accepted when the declaration gains a tag, except
+through a change that would break it for any type (a consumer defining a
+same-named tag with a different payload, for example, is rejected before the
+tag is added too). Every rule below follows from it.
 
 The rules:
+
+- A value of the type may become a plain tag union only through a row that
+  is still open. When unification relates the type to an anonymous tag
+  union (`Unifier.liftIntoNonExhaustive`, reached from
+  `unifyTagUnionWithNominal` when the declaration's flag is set), the
+  anonymous row's tail, through segments and aliases, must be a flex
+  variable (`tagRowEndsOpen`). A row that ends any other way is refused,
+  whatever its tags: a row a match, a pattern, or inference closed has
+  exactly the tags its consumer handles, and a consumer that handles exactly
+  today's tags would reject tomorrow's. The refusal is
+  `RecordTailRefusal.closed_tags_non_exhaustive`, whose report names the
+  type, explains its `..`, and says the consumer needs a default branch.
+  Rows an annotation wrote are refused earlier, as for every nominal type.
+- An open row's tags must be tags the declaration lists, with the same
+  payloads, and its tail becomes the listed tags it lacks followed by an
+  _unlisted-tags tail_: a fresh empty tag union carrying
+  `DescriptorFlags.unlisted_tags_tail`. Unification does this by relating the
+  anonymous row to `[listed tags | unlisted-tags tail]`, so the declaration's
+  own backing is never touched. The unlisted-tags tail stands for every tag
+  the declaration does not list yet. Unification relates it only to a flex
+  variable or to another unlisted-tags tail, never to the empty tag union,
+  so no relation closes, extends, or commits it, and a row ending in it never
+  lifts into a nominal type again (`tagRowLiftable` refuses it as it refuses
+  every committed closed row). Exhaustiveness treats it as a rigid tail, an
+  open alternative no match closes (`buildUnionFromTagUnion`, and an
+  inhabited row in `InhabitedGraph`), so a match on any row ending in it
+  needs a default branch. Every post-check stage reads it as the empty tag
+  union it is, so layouts are exactly those of the listed tags.
+- This is not a solver-mutating rewrite: no probe decides it. Unification
+  reads the declaration's flag and relates the two types by the rule above,
+  as it relates any two types, and the result is order-independent: the
+  refusal depends only on the anonymous row's tail, and the relation to
+  `[listed | tail]` is ordinary row unification.
+- Why the invariant holds: a program accepted before the tag was added
+  relates the type only to open rows whose tags are listed tags, and listed
+  tags stay listed. Each such row's tail held the missing listed tags and an
+  unlisted-tags tail before, and holds those plus the new tag after. An
+  unlisted-tags tail relates only to flex variables and other unlisted-tags
+  tails, so nothing that accepted the first tail rejects the second: an open
+  row on the other side extends, and a closed one was refused already. Two
+  lifts into one row cannot happen, since the first leaves the row ending in
+  an unlisted-tags tail and the second is refused, so two declarations never
+  have to agree on a tag set. A match on the type or on any row ending in an
+  unlisted-tags tail already has a default branch, which still covers the
+  new tag.
+- Because the tail closing a lifted row is never a plain empty tag union,
+  the exact listed tags never leak through a row variable that a lift
+  shares with another row.
 
 - The flag applies to the `..` that ends the declaration's own top-level
   backing union, through parentheses (`Foo := ([A, ..])`), for transparent
@@ -5598,17 +5652,25 @@ The rules:
   (`unlisted_tags_type` on the match and destructure problems, carried through
   the deferred evaluation diagnostics).
 
-`roc bump` records the flag of a transparent declaration in the package API,
-so adding or removing its `..` is a major change; an opaque declaration's flag
-is invisible to consumers and not recorded. Adding a tag to a non-exhaustive
-declaration is major, as for any nominal type: unification is unchanged, so a
-consumer function whose match infers exactly the declared tags as a closed
-structural row (with no default branch) accepts values of the type until it
-gains a tag. Docs render the backing with its `..`.
+`roc bump` records the flag of a transparent declaration in the package API;
+an opaque declaration's flag is invisible to consumers and not recorded. A
+change to a transparent non-exhaustive declaration is minor when the new
+declaration is transparent with the same parameters and lists every tag the
+old one listed with the same payload (`PackageApi.keepsNonExhaustiveTags`):
+it may add tags, and it may drop its `..`, since by the invariant above no
+accepted consumer depends on the exact tags, and with the `..` gone a
+consumer's default branches only become redundant, which warns. Adding a
+`..` is major, since every consumer's match without a default branch stops
+being accepted, and so is every other change. Docs render the backing with
+its `..`.
 The rejected and accepted sides are pinned in
-`src/check/test/exhaustiveness_test.zig` (local, imported, opaque, block-local,
-nested, destructures, parameters, `for`, constructed scrutinees, and the
-unaffected exhaustive and structural cases),
+`src/check/test/non_exhaustive_nominal_rows_test.zig` (each route a value
+takes into a plain tag union: unannotated matches, `List.map` callbacks,
+record fields, tag payloads, aliases, closed annotations, lambda parameter
+patterns, returned values, constructions, and imported types and
+functions), `src/check/test/exhaustiveness_test.zig` (local, imported,
+opaque, block-local, nested, destructures, parameters, `for`, constructed
+scrutinees, and the unaffected exhaustive and structural cases),
 `src/canonicalize/test/type_decl_stmt_test.zig` (which forms keep the
 diagnostic), `src/bump/test/diff_test.zig`, the snapshots
 `test/snapshots/nominal_non_exhaustive.md`,
@@ -7318,7 +7380,10 @@ ends in the empty tag union that opening minted
 (`DescriptorFlags.nominal_backing_structure`), and lifts like an uncommitted
 one: the declaration fixes its own row, not the anonymous one. Derivation closings
 (`closeTagRowsForDerivation`, derived codecs and `map`) decide a derived
-plan against the exact closed row and commit it.
+plan against the exact closed row and commit it. A row a non-exhaustive
+nominal type's value lifted ends in an unlisted-tags tail instead, which is
+neither uncommitted nor committed and never lifts (Non-Exhaustive Nominal Tag
+Unions).
 
 The tail is an empty tag union, so it is closed for every purpose:
 exhaustiveness, widening, row joins, and rendering all read `[]`, and no
