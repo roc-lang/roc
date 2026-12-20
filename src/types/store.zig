@@ -4540,6 +4540,11 @@ pub const Store = struct {
         flags.uncommitted_tag_tail = merged_kind == .empty_tag_union and
             (a_flags.uncommitted_tag_tail or b_flags.uncommitted_tag_tail) and
             !committedEmptyTagUnion(a_word) and !committedEmptyTagUnion(b_word);
+        // An unlisted-tags tail relates only to a flex or to another such
+        // tail, so the class stays one.
+        flags.unlisted_tags_tail = merged_kind == .empty_tag_union and
+            (a_flags.unlisted_tags_tail or b_flags.unlisted_tags_tail);
+        std.debug.assert(!flags.unlisted_tags_tail or (!flags.uncommitted_tag_tail and !flags.annotation_tag_union));
         // A defaulting decision about one side is a decision about the merged
         // class: the default it committed is the type both sides now share.
         flags.default_decided = a_flags.default_decided or

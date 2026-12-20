@@ -190,7 +190,15 @@ pub const DescriptorFlags = packed struct(u16) {
     /// This class occurs as a tag row's suffix, including when another
     /// position of a scheme names the same variable as an ordinary value.
     requires_tag_row: bool = false,
-    _padding: u1 = 0,
+    /// An empty tag union that ends the rest of a row a non-exhaustive
+    /// nominal type absorbed: it stands for the tags the type's declaration
+    /// does not list yet (design.md "Non-Exhaustive Nominal Tag Unions").
+    /// It has no tags, so every post-check stage reads it as the empty tag
+    /// union, but checking never closes, extends, or lifts a row ending in
+    /// it, it relates only to an empty tag union with the same mark, and a
+    /// match on such a row needs a default branch. Copies carry it and a
+    /// merge keeps it.
+    unlisted_tags_tail: bool = false,
 
     /// The flags a copy of this class carries: those that describe its type.
     /// The others record what happened to this class itself—a rejection, a
@@ -210,6 +218,7 @@ pub const DescriptorFlags = packed struct(u16) {
             .annotation_tag_union = self.annotation_tag_union,
             .uncommitted_tag_tail = self.uncommitted_tag_tail,
             .requires_tag_row = self.requires_tag_row,
+            .unlisted_tags_tail = self.unlisted_tags_tail,
         };
     }
 
@@ -234,10 +243,12 @@ pub const DescriptorFlags = packed struct(u16) {
             flags.compared_plain = false;
             flags.annotation_tag_union = false;
             flags.uncommitted_tag_tail = false;
+            flags.unlisted_tags_tail = false;
         } else {
             flags.uncommitted_record_tail = false;
             flags.uncommitted_copy = false;
             flags.record_pattern_tail = false;
+            if (kind != .empty_tag_union) flags.unlisted_tags_tail = false;
         }
         return flags;
     }
@@ -255,7 +266,8 @@ pub const DescriptorFlags = packed struct(u16) {
     /// flex (`Descriptor.FlagBits`).
     pub fn nonFlexOnly(self: DescriptorFlags) bool {
         return self.host_fixed_row or self.compared_plain or
-            self.annotation_tag_union or self.uncommitted_tag_tail;
+            self.annotation_tag_union or self.uncommitted_tag_tail or
+            self.unlisted_tags_tail;
     }
 };
 
@@ -388,7 +400,9 @@ pub const Descriptor = struct {
             };
         };
 
-        /// The bits every kind but a flex has.
+        /// The bits every kind but a flex has. An unlisted-tags tail is
+        /// never annotated and never uncommitted, so it is stored as both of
+        /// those marks at once, a pair no other class holds.
         pub const OtherBits = packed struct(u5) {
             host_fixed_row: bool = false,
             compared_plain: bool = false,
@@ -401,6 +415,7 @@ pub const Descriptor = struct {
         /// A flag with no bit on `kind` must be false.
         pub fn pack(kind: ContentKind, flags: DescriptorFlags, literal: Flex.Literal) FlagBits {
             std.debug.assert(kind == .flex or !flags.flexOnly());
+            std.debug.assert(!flags.unlisted_tags_tail or (kind == .empty_tag_union and !flags.annotation_tag_union and !flags.uncommitted_tag_tail));
             std.debug.assert(kind != .flex or !flags.nonFlexOnly());
             return .{
                 .frozen = flags.frozen,
@@ -416,8 +431,8 @@ pub const Descriptor = struct {
                 }) else @bitCast(OtherBits{
                     .host_fixed_row = flags.host_fixed_row,
                     .compared_plain = flags.compared_plain,
-                    .annotation_tag_union = flags.annotation_tag_union,
-                    .uncommitted_tag_tail = flags.uncommitted_tag_tail,
+                    .annotation_tag_union = flags.annotation_tag_union or flags.unlisted_tags_tail,
+                    .uncommitted_tag_tail = flags.uncommitted_tag_tail or flags.unlisted_tags_tail,
                     .requires_tag_row = flags.requires_tag_row,
                 }),
             };
@@ -444,8 +459,10 @@ pub const Descriptor = struct {
                 const other = self.otherBits();
                 flags.host_fixed_row = other.host_fixed_row;
                 flags.compared_plain = other.compared_plain;
-                flags.annotation_tag_union = other.annotation_tag_union;
-                flags.uncommitted_tag_tail = other.uncommitted_tag_tail;
+                const unlisted = other.annotation_tag_union and other.uncommitted_tag_tail;
+                flags.annotation_tag_union = other.annotation_tag_union and !unlisted;
+                flags.uncommitted_tag_tail = other.uncommitted_tag_tail and !unlisted;
+                flags.unlisted_tags_tail = unlisted;
                 flags.requires_tag_row = other.requires_tag_row;
             }
             return flags;
@@ -2099,28 +2116,37 @@ pub const Polarity = enum {
 pub const polarity_var_text = "#polarity";
 
 /// Which kinds a descriptor flag has a bit on (`Descriptor.FlagBits`).
-const FlagDomain = enum { every_kind, flex_only, non_flex_only };
+const FlagDomain = enum {
+    every_kind,
+    flex_only,
+    non_flex_only,
+    /// An empty tag union, never with an annotated or uncommitted mark.
+    unlisted_tail,
+
+    fn applies(domain: FlagDomain, kind: ContentKind) bool {
+        return switch (domain) {
+            .every_kind => true,
+            .flex_only => kind == .flex,
+            .non_flex_only => kind != .flex,
+            .unlisted_tail => kind == .empty_tag_union,
+        };
+    }
+};
 
 fn flagDomain(comptime flag: std.meta.FieldEnum(DescriptorFlags)) FlagDomain {
     return switch (flag) {
         .frozen, .static_dispatch_rejected, .default_decided, .nominal_backing_structure, .bounded_row_ext, .deferred_callable, .annotation_tag_ext, .requires_tag_row => .every_kind,
         .uncommitted_record_tail, .uncommitted_copy, .record_pattern_tail => .flex_only,
         .host_fixed_row, .compared_plain, .annotation_tag_union, .uncommitted_tag_tail => .non_flex_only,
-        ._padding => unreachable, // the padding is no flag
+        .unlisted_tags_tail => .unlisted_tail,
     };
 }
 
 test "a descriptor word keeps each flag alone on every kind it applies to" {
     inline for (@typeInfo(DescriptorFlags).@"struct".field_names) |field_name| {
-        if (comptime std.mem.eql(u8, field_name, "_padding")) continue;
         const flag = @field(std.meta.FieldEnum(DescriptorFlags), field_name);
         for (std.enums.values(ContentKind)) |kind| {
-            const applies = switch (flagDomain(flag)) {
-                .every_kind => true,
-                .flex_only => kind == .flex,
-                .non_flex_only => kind != .flex,
-            };
-            if (!applies) continue;
+            if (!flagDomain(flag).applies(kind)) continue;
             const base_flags: DescriptorFlags = .{ .uncommitted_record_tail = flag == .uncommitted_copy or flag == .record_pattern_tail };
             var flags = base_flags;
             @field(flags, field_name) = true;
@@ -2145,14 +2171,8 @@ test "a descriptor word keeps every flag its kind holds at once" {
     for (std.enums.values(ContentKind)) |kind| {
         var all: DescriptorFlags = .{};
         inline for (@typeInfo(DescriptorFlags).@"struct".field_names) |field_name| {
-            if (comptime std.mem.eql(u8, field_name, "_padding")) continue;
             const flag = @field(std.meta.FieldEnum(DescriptorFlags), field_name);
-            const applies = switch (flagDomain(flag)) {
-                .every_kind => true,
-                .flex_only => kind == .flex,
-                .non_flex_only => kind != .flex,
-            };
-            if (applies) @field(all, field_name) = true;
+            if (flagDomain(flag).applies(kind) and flag != .unlisted_tags_tail) @field(all, field_name) = true;
         }
         // A flex cannot be both a record tail and a tag tail.
         if (kind == .flex) all.requires_tag_row = false;
@@ -2163,12 +2183,22 @@ test "a descriptor word keeps every flag its kind holds at once" {
         try std.testing.expectEqual(Rank.deepest, word.rank);
         try std.testing.expect(!word.marked());
     }
+    // An unlisted-tags tail holds every flag but the two marks it is stored
+    // as.
+    var unlisted: DescriptorFlags = .{};
+    inline for (@typeInfo(DescriptorFlags).@"struct".field_names) |field_name| {
+        const flag = @field(std.meta.FieldEnum(DescriptorFlags), field_name);
+        if (flagDomain(flag).applies(.empty_tag_union)) @field(unlisted, field_name) = true;
+    }
+    unlisted.annotation_tag_union = false;
+    unlisted.uncommitted_tag_tail = false;
+    const word = Descriptor.Word.init(.empty_tag_union, unlisted, .none, Rank.deepest);
+    try std.testing.expectEqual(unlisted, word.flags());
 }
 
 test "a write's flags keep only those the new kind holds" {
     var flags: DescriptorFlags = .{};
     inline for (@typeInfo(DescriptorFlags).@"struct".field_names) |field_name| {
-        if (comptime std.mem.eql(u8, field_name, "_padding")) continue;
         @field(flags, field_name) = true;
     }
     const on_flex = flags.forKind(.flex);
@@ -2180,5 +2210,6 @@ test "a write's flags keep only those the new kind holds" {
         try std.testing.expect(!on_kind.flexOnly());
         try std.testing.expect(on_kind.host_fixed_row and on_kind.compared_plain and
             on_kind.annotation_tag_union and on_kind.uncommitted_tag_tail);
+        try std.testing.expectEqual(kind == .empty_tag_union, on_kind.unlisted_tags_tail);
     }
 }

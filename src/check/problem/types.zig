@@ -762,6 +762,11 @@ pub const RecordTailRefusal = union(enum) {
     plain_record: PlainRow,
     /// A nominal type over a tag union met a committed plain tag union.
     plain_tag_union: PlainRow,
+    /// A non-exhaustive nominal type met a tag union whose row a match or
+    /// pattern closed: the union has exactly the tags its branches handle,
+    /// and the type may gain others (design.md "Non-Exhaustive Nominal Tag
+    /// Unions"). The payload is the nominal type.
+    closed_tags_non_exhaustive: Ident.Idx,
 
     /// Which refusal this is.
     pub const Kind = std.meta.Tag(RecordTailRefusal);
@@ -812,7 +817,7 @@ pub const RecordTailRefusal = union(enum) {
         return switch (self) {
             .padded_nominal => |padded| padded.taken_apart,
             .added_field => |added| added.taken_apart,
-            .compared_plain, .compared_plain_tags, .plain_record, .plain_tag_union => false,
+            .compared_plain, .compared_plain_tags, .plain_record, .plain_tag_union, .closed_tags_non_exhaustive => false,
         };
     }
 };
