@@ -5509,7 +5509,7 @@ pub const Builder = struct {
                 const callee = try self.program.templateRefScope(procedure.template);
                 const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
                 return switch (node.instantiation) {
-                    .alias => try self.enterLiteralAliasTarget(node, callee),
+                    .alias => try self.enterLiteralAliasTarget(node, callee, self.edgeOwnerTemplate(edge)),
                     .monomorphic, .callable, .derived_from_callable => switch (node.nested) {
                         .resolved => try self.enterSubstitutedWorkerFrame(callee, subst, table.nestedEvidence(node), edge, switch (node.instantiation) {
                             .callable, .derived_from_callable => |callable| .{ .function = callable },
@@ -5646,6 +5646,7 @@ pub const Builder = struct {
         var requirements = self.ownScopeRequirements(callee, &.{});
         requirements.env = env;
         var dictionaries = try self.deferredDictionaries(evidence, requirements, target.dictionary_params.len);
+        dictionaries.owner_template = self.edgeOwnerTemplate(edge);
         dictionaries.declaring = callee;
         dictionaries.callable = callable;
         dictionaries.substitution = subst;
@@ -5671,15 +5672,17 @@ pub const Builder = struct {
 
     /// A dispatch through an exact alias retains every lexical evidence frame,
     /// but substitutes none of the aliases' unrelated type arguments.
-    fn enterLiteralAliasTarget(self: *Builder, node: static_dispatch.EvidenceNode, callee: WorkerId) Allocator.Error![]const checked.LiteralRequirement {
+    fn enterLiteralAliasTarget(self: *Builder, node: static_dispatch.EvidenceNode, callee: WorkerId, caller_owner_template: checked.OptionalCheckedProcedureTemplateId) Allocator.Error![]const checked.LiteralRequirement {
         const table = self.view.view.static_dispatch_plans;
         var alias_step = self.aliasTargetFirstStep(node);
         var subst: []const checked.CheckedTypeId = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
         var evidence = table.aliasScopeEvidence(node);
+        var evidence_owner_template = caller_owner_template;
         while (true) {
             const env = try types.LazySubstitution.init(self.program.arena.allocator(), alias_step.module, alias_step.vars, subst, self.module, self.env, .{ .module = alias_step.module, .vars = &.{}, .bound = &.{} });
             const context: ParamContext = .{ .module = alias_step.module, .params = alias_step.params, .env = env };
             var dictionaries = try self.deferredDictionaries(evidence, context, alias_step.params.len);
+            dictionaries.owner_template = evidence_owner_template;
             dictionaries.covered = true;
             self.module = alias_step.module;
             self.view = self.program.module(alias_step.module);
@@ -5695,6 +5698,7 @@ pub const Builder = struct {
             const lookup = alias_step.lookup;
             subst = self.siteSubstitution(lookup);
             evidence = self.view.view.static_dispatch_plans.siteEvidence(lookup) orelse &.{};
+            evidence_owner_template = alias_step.owner_template;
             const ref_id = self.view.view.resolved_value_refs.lookupIdByExpr(lookup) orelse invariant("an alias's forwarded lookup has no resolved reference");
             const ref = self.view.view.resolved_value_refs.ref(ref_id);
             switch (ref) {
@@ -5723,7 +5727,8 @@ pub const Builder = struct {
         const evidence = self.view.view.static_dispatch_plans.siteEvidence(site) orelse &.{};
         const env = try types.LazySubstitution.init(self.program.arena.allocator(), alias_step.module, alias_step.vars, self.siteSubstitution(site), self.module, self.env, .{ .module = alias_step.module, .vars = &.{}, .bound = &.{} });
         const requirements: ParamContext = .{ .module = alias_step.module, .params = alias_step.params, .env = env };
-        const deferred_dicts = try self.deferredDictionaries(evidence, requirements, alias_step.params.len);
+        var deferred_dicts = try self.deferredDictionaries(evidence, requirements, alias_step.params.len);
+        deferred_dicts.owner_template = self.edgeOwnerTemplate(edge);
         const args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.edgeForLiteralArgs(edge));
         if (args.len != alias_step.literal_requirements.len) invariant("an alias's use has no literal arguments for its literal_requirements");
         const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env, .owner_template = self.edgeOwnerTemplate(edge) } };
@@ -5755,7 +5760,8 @@ pub const Builder = struct {
             .env = try types.LazySubstitution.init(arena, self.module, scheme.scheme_vars, subst, self.module, self.env, self.env),
         };
         const evidence = self.view.view.static_dispatch_plans.siteEvidence(site) orelse &.{};
-        const deferred_dicts = try self.deferredDictionaries(evidence, context, scheme.dictionaries.len);
+        var deferred_dicts = try self.deferredDictionaries(evidence, context, scheme.dictionaries.len);
+        deferred_dicts.owner_template = self.edgeOwnerTemplate(edge);
         const args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.edgeForLiteralArgs(edge));
         if (args.len != scheme.literal_requirements.len) invariant("a local scope's site has no literal arguments for its literal_requirements");
         const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env, .owner_template = self.edgeOwnerTemplate(edge) } };

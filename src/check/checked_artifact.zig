@@ -15228,7 +15228,7 @@ const EvidencePass = struct {
             if (body == .pattern_extraction) {
                 const extraction = body.pattern_extraction;
                 if (self.module_index.topLevelDef(extraction.scrutinee_pattern) == null) return null;
-                if (!self.module.moduleEnvConst().nodeIsBindingScheme(ModuleEnv.nodeIdxFrom(extraction.scrutinee_pattern))) return null;
+                if (root.kind != .callable_binding and !self.module.moduleEnvConst().nodeIsBindingScheme(ModuleEnv.nodeIdxFrom(extraction.scrutinee_pattern))) return null;
                 return ModuleEnv.varFrom(extraction.result_pattern);
             }
         }
