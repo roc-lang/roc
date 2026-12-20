@@ -18215,15 +18215,20 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         // The REPL shows an input's warnings no more than it shows a pure
         // input's.
         if (args.repl != null and !report.severity.isError()) continue;
-        if (args.repl != null) {
-            // The session wrote the `expect!` this report shows; the user
-            // wrote only the input inside it.
-            if (report.lacks_isolated_effects_host) |platform_path| {
-                try ctx.addProblem(.{ .repl_effects_unsupported = .{
-                    .platform_path = try ctx.arena.dupe(u8, platform_path),
-                    .target = null,
-                } });
-                continue;
+        if (args.repl) |repl| {
+            // The session wrote the `expect!` that holds the input; the user
+            // wrote only the input inside it. An `expect!` before the input
+            // is the root module's own.
+            if (report.lacks_isolated_effects_host) |lack| {
+                // The program's own module is reported under the name the
+                // session gave it.
+                if (std.mem.eql(u8, module.abs_path, repl.shown_name) and lack.expect_offset >= repl.input_offset) {
+                    try ctx.addProblem(.{ .repl_effects_unsupported = .{
+                        .platform_path = try ctx.arena.dupe(u8, lack.platform_path),
+                        .target = null,
+                    } });
+                    continue;
+                }
             }
         }
         reporting.renderReportToTerminal(report, stderr, reporting.ColorUtils.getPaletteForConfig(ctx.reportConfig(.stderr)), ctx.reportConfig(.stderr)) catch {};
@@ -19949,10 +19954,6 @@ fn rocRepl(ctx: *CliCtx, repl_args: cli_args.ReplArgs) CliMainError!void {
     }
 }
 
-/// Checks and runs the programs of a `roc repl` session through the
-/// `roc test` pipeline (design.md "Isolated Effects"): a pure input in the
-/// compiler's own process, an effectful one in an isolated-effects process
-/// that shares the REPL's terminal.
 /// Reads the files a root module's header names, for `repl_root.load`.
 const ReplRootReader = struct {
     ctx: *CliCtx,
@@ -19969,6 +19970,10 @@ const ReplRootReader = struct {
     }
 };
 
+/// Checks and runs the programs of a `roc repl` session through the
+/// `roc test` pipeline (design.md "`roc repl` Sessions"): a pure input in the
+/// compiler's own process, an effectful one in an isolated-effects process
+/// that shares the REPL's terminal.
 const ReplProgramRunner = struct {
     ctx: *CliCtx,
     mode: ReplMode,
