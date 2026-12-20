@@ -53,13 +53,13 @@ const targets_with_glibc = [_]TargetInfo{
     .{ .name = "arm64glibc", .requires_linux = true },
 };
 
-/// `int` alone of the glibc platforms lists the arm32 targets.
+/// `int` alone of the platforms sharing `targets_with_glibc` lists arm32.
 const targets_with_glibc_and_arm32 = targets_with_glibc ++ [_]TargetInfo{
     .{ .name = "arm32musl", .requires_linux = false },
     .{ .name = "arm32linux", .requires_linux = true },
 };
 
-/// Targets for fx platforms (musl + Windows)
+/// Targets for fx platforms (musl + Windows, and glibc for arm32 only)
 const targets_fx = [_]TargetInfo{
     .{ .name = "x64musl", .requires_linux = false },
     .{ .name = "x64v1musl", .requires_linux = false },
@@ -68,6 +68,7 @@ const targets_fx = [_]TargetInfo{
     .{ .name = "x64win", .requires_linux = false },
     .{ .name = "arm64win", .requires_linux = false },
     .{ .name = "arm32musl", .requires_linux = false },
+    .{ .name = "arm32linux", .requires_linux = true },
 };
 
 /// Fx-open platform test apps - test effectful apps with open union errors and List(Str) args
