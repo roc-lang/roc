@@ -386,6 +386,16 @@ pub fn selectMatching(
 
     for (inventory, 0..) |item, idx| {
         if (item.sig.effectful and !ctx.effectful) continue;
+        // `Try.ok_or` / `Try.err_or` infer their result type across an unconstrained
+        // `Try` side; when `result_type` contains an optional record field and another
+        // match/if branch emits `r3: _`, Roc can infer a narrower closed record on
+        // the sibling branch and reject the `Try.*_or` branch with Type Mismatch.
+        if (std.mem.eql(u8, item.sig.owner, "Try") and
+            (std.mem.eql(u8, item.sig.name, "ok_or") or std.mem.eql(u8, item.sig.name, "err_or")) and
+            types.containsOptionalField(result_type))
+        {
+            continue;
+        }
         var subst: SigSubst = @splat(null);
         if (!matchSigNode(&item.sig, item.sig.result, types, result_type, &subst)) continue;
         if (!checkConstraints(types, item, subst)) continue;

@@ -2189,7 +2189,11 @@ fn writeIntroForm(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_
         .dict => |d| {
             if (self.types.isHashableEq(d.key) and self.types.isInhabited(d.key, ctx) and self.types.isInhabited(d.value, ctx) and reader.boolean()) {
                 try self.write("Dict.single(");
-                try self.genExpr(d.key, ctx, fuel, visible_methods, reader, syms);
+                if (self.types.get(d.key) == .dict or self.types.get(d.key) == .set) {
+                    try self.writeTypedExpr(d.key, ctx, fuel, visible_methods, reader, syms);
+                } else {
+                    try self.genExpr(d.key, ctx, fuel, visible_methods, reader, syms);
+                }
                 try self.write(", ");
                 try self.genExpr(d.value, ctx, fuel, visible_methods, reader, syms);
                 try self.write(")");
@@ -2200,7 +2204,11 @@ fn writeIntroForm(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_
         .set => |elem| {
             if (self.types.isHashableEq(elem) and self.types.isInhabited(elem, ctx) and reader.boolean()) {
                 try self.write("Set.single(");
-                try self.genExpr(elem, ctx, fuel, visible_methods, reader, syms);
+                if (self.types.get(elem) == .dict or self.types.get(elem) == .set) {
+                    try self.writeTypedExpr(elem, ctx, fuel, visible_methods, reader, syms);
+                } else {
+                    try self.genExpr(elem, ctx, fuel, visible_methods, reader, syms);
+                }
                 try self.write(")");
             } else {
                 try self.write("Set.empty()");
@@ -2234,7 +2242,7 @@ fn writeIntroForm(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_
                 try self.writeSymbol(field.name);
                 try self.write(": ");
                 if (field.optional) {
-                    try self.writeOptionalFieldValue(field.typ, ctx, fuel, visible_methods, reader, syms);
+                    try self.writeOptionalFieldValue(field.typ, ctx, fuel, visible_methods, reader, syms, false);
                 } else {
                     try self.writeRequiredFieldValue(field.typ, ctx, fuel, visible_methods, reader, syms);
                 }
@@ -2293,7 +2301,7 @@ fn writeIntroForm(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_
                             if (wrote > 0) try self.write(", ");
                             try self.writeSymbol(field.name);
                             try self.write(": ");
-                            try self.writeOptionalFieldValue(ftyp, ctx, fuel, visible_methods, reader, syms);
+                            try self.writeOptionalFieldValue(ftyp, ctx, fuel, visible_methods, reader, syms, true);
                             wrote += 1;
                         } else {
                             if (wrote > 0) try self.write(", ");
@@ -2403,7 +2411,7 @@ fn writeRecordUpdateExpr(
     try self.writeSymbol(field.name);
     try self.write(": ");
     if (field.optional) {
-        try self.writeOptionalFieldValue(ftyp, ctx, fuel, visible_methods, reader, syms);
+        try self.writeOptionalFieldValue(ftyp, ctx, fuel, visible_methods, reader, syms, true);
     } else {
         try self.writeRequiredFieldValue(ftyp, ctx, fuel, visible_methods, reader, syms);
     }
@@ -2416,7 +2424,7 @@ fn writeRecordUpdateExpr(
         try self.writeSymbol(field2.name);
         try self.write(": ");
         if (field2.optional) {
-            try self.writeOptionalFieldValue(ftyp2, ctx, fuel, visible_methods, reader, syms);
+            try self.writeOptionalFieldValue(ftyp2, ctx, fuel, visible_methods, reader, syms, true);
         } else {
             try self.writeRequiredFieldValue(ftyp2, ctx, fuel, visible_methods, reader, syms);
         }
@@ -2433,8 +2441,8 @@ fn writeRequiredFieldValue(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8,
     try self.genExpr(typ, ctx, fuel, visible_methods, reader, syms);
 }
 
-fn writeOptionalFieldValue(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
-    if (!self.types.isInhabited(typ, ctx) or reader.boolean()) {
+fn writeOptionalFieldValue(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen, allow_unset: bool) std.mem.Allocator.Error!void {
+    if (!self.types.isInhabited(typ, ctx) or (allow_unset and reader.boolean())) {
         try self.write("_");
         return;
     }
@@ -2787,25 +2795,29 @@ pub fn writeTypedExpr(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visi
     if (fuel > 0 and reader.boolean()) {
         if (try self.writeAssociatedMethodCall(typ, ctx, fuel - 1, visible_methods, reader, syms, true)) return;
     }
-    if (self.types.containsTypeVar(typ)) {
+    if (self.types.containsTypeVar(typ) or self.types.containsOpenRow(typ)) {
         if (ctx.firstOfType(typ)) |sym| {
             try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, sym, typ);
             return;
         }
-        if (try self.writeTypedDictOrSet(typ, ctx, fuel, visible_methods, reader, syms)) return;
-        try self.genExpr(typ, ctx, fuel, visible_methods, reader, syms);
-        return;
-    }
-    if (self.types.containsOpenRow(typ)) {
-        // Non-function local bindings cannot be annotated with an open row (`..`)
-        // in Roc (`Value Is Not Polymorphic`). For `Try(ok, open_err)`, ascribe
-        // the `ok` payload directly inside `Ok(...)` so `ok` is concrete while
-        // the error row remains open!
+        // Non-function local bindings cannot be annotated with free type variables
+        // or open rows (`..`) in Roc (`Value Is Not Polymorphic`). For `Try(ok, err)`,
+        // ascribe whichever payload side is concrete/closed directly inside `Ok(...)`
+        // or `Err(...)` so nested collections like `Dict.single(Dict.empty(), ...)`
+        // still receive a concrete type annotation.
         if (self.types.get(typ) == .try_type) {
             const tr = self.types.get(typ).try_type;
-            if (!self.types.containsOpenRow(tr.ok) and self.types.isInhabited(tr.ok, ctx)) {
+            const ok_concrete = !self.types.containsTypeVar(tr.ok) and !self.types.containsOpenRow(tr.ok) and self.types.isInhabited(tr.ok, ctx);
+            const err_concrete = !self.types.containsTypeVar(tr.err) and !self.types.containsOpenRow(tr.err) and self.types.isInhabited(tr.err, ctx);
+            if (ok_concrete and (!err_concrete or reader.boolean())) {
                 try self.write("Ok(");
                 try self.writeTypedExpr(tr.ok, ctx, fuel, visible_methods, reader, syms);
+                try self.write(")");
+                return;
+            }
+            if (err_concrete) {
+                try self.write("Err(");
+                try self.writeTypedExpr(tr.err, ctx, fuel, visible_methods, reader, syms);
                 try self.write(")");
                 return;
             }
@@ -4246,7 +4258,7 @@ fn writeFaultyRecordLiteral(
         try self.writeSymbol(field.name);
         try self.write(": ");
         if (field.optional) {
-            try self.writeOptionalFieldValue(ftyp, ctx, fuel, visible_methods, reader, syms);
+            try self.writeOptionalFieldValue(ftyp, ctx, fuel, visible_methods, reader, syms, qual_def != null);
         } else {
             try self.writeRequiredFieldValue(ftyp, ctx, fuel, visible_methods, reader, syms);
         }

@@ -554,6 +554,42 @@ pub const TypeTable = struct {
         };
     }
 
+    /// Whether `id` structurally contains an optional record field anywhere inside.
+    pub fn containsOptionalField(self: *const TypeTable, id: TypeId) bool {
+        return switch (self.get(id)) {
+            .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .empty_record, .type_var => false,
+            .list => |t| self.containsOptionalField(t),
+            .box_type => |t| self.containsOptionalField(t),
+            .set => |t| self.containsOptionalField(t),
+            .try_type => |tr| self.containsOptionalField(tr.ok) or self.containsOptionalField(tr.err),
+            .dict => |d| self.containsOptionalField(d.key) or self.containsOptionalField(d.value),
+            .tuple => |r| {
+                for (self.typesOf(r)) |t| if (self.containsOptionalField(t)) return true;
+                return false;
+            },
+            .record => |rec| {
+                for (self.fieldsOf(rec.fields)) |f| {
+                    if (f.optional or self.containsOptionalField(f.typ)) return true;
+                }
+                return false;
+            },
+            .tag_union => |tu| {
+                for (self.tagsOf(tu.tags)) |tag| {
+                    for (self.typesOf(tag.payloads)) |p| if (self.containsOptionalField(p)) return true;
+                }
+                return false;
+            },
+            .nominal => |n| {
+                for (self.typesOf(n.type_args)) |a| if (self.containsOptionalField(a)) return true;
+                return false;
+            },
+            .func => |f| {
+                for (self.typesOf(f.params)) |p| if (self.containsOptionalField(p)) return true;
+                return self.containsOptionalField(f.result);
+            },
+        };
+    }
+
     /// Whether `caller_module` may construct, destructure, field-access, or
     /// pattern-match `def_id` (always true for `:=`, or inside `def.module`
     /// for `::`).
