@@ -36297,7 +36297,7 @@ Box(a)` is rejected (the host would need an `a` to get one), `{} => Box((Box(a)
 `{} => (Box((Box(a) -> {})), Box(a))` is rejected (the returned function's
 argument exists only once Roc calls it). A variable that appears only in a
 callback's arguments is no obligation: the host never has to call that
-callback, so it never has to supply that value. Record fields, tuple elements,
+callback, so it never has to supply that value. Record fields, tuple items,
 and every alternative of a tag union keep their container's direction (a row
 tail is no position: the open-row rule above rejects any open row at the
 boundary, and a declaration with a variable outside every `Box` gets only that

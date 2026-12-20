@@ -461,9 +461,9 @@ fn resultMentionsVariable(gpa: Allocator, source: *const types.Store, root: Var)
     const func = switch (signature.desc.content) {
         .structure => |flat| switch (flat) {
             .fn_pure, .fn_effectful, .fn_unbound => |func| func,
-            else => return false,
+            .record, .tuple, .nominal_type, .empty_record, .tag_union, .empty_tag_union => return false,
         },
-        else => return false,
+        .flex, .rigid, .alias, .field_presence, .err => return false,
     };
     var pending: std.ArrayList(Var) = .empty;
     defer pending.deinit(gpa);

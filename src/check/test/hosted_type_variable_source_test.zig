@@ -21,7 +21,7 @@ const helpers =
     \\
 ;
 
-fn checkHosted(signature: []const u8, valid: bool) !void {
+fn checkHosted(signature: []const u8, valid: bool) TestEnv.TestEnvError!void {
     const source = try std.fmt.allocPrint(std.testing.allocator,
         \\Effect := [].{{
         \\{s}    call! : {s}
