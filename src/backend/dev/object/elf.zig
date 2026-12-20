@@ -14,6 +14,7 @@ const relocation_mod = @import("../Relocation.zig");
 const FunctionRelocationKind = relocation_mod.FunctionRelocationKind;
 const DataRelocationKind = relocation_mod.DataRelocationKind;
 const object = @import("mod.zig");
+const arm_exidx = @import("arm_exidx.zig");
 const DebugReloc = object.DebugReloc;
 const UnitImage = @import("../UnitImage.zig");
 const gnu_property = @import("gnu_property.zig");
@@ -53,10 +54,12 @@ const ELF = struct {
     const SHF_ALLOC = 0x2;
     const SHF_EXECINSTR = 0x4;
     const SHF_INFO_LINK = 0x40;
+    const SHF_LINK_ORDER = 0x80;
 
     // Symbol binding
     const STB_LOCAL = 0;
     const STB_GLOBAL = 1;
+    const STB_WEAK = 2;
 
     // Symbol type
     const STT_NOTYPE = 0;
@@ -86,13 +89,16 @@ const ELF = struct {
     const R_AARCH64_CALL26 = 283;
 
     // arm32 relocation types (AAELF32)
+    const R_ARM_NONE = 0;
     const R_ARM_ABS32 = 2;
     const R_ARM_REL32 = 3;
     const R_ARM_CALL = 28;
+    const R_ARM_PREL31 = 42;
     const R_ARM_MOVW_PREL_NC = 45;
     const R_ARM_MOVT_PREL = 46;
 
-    // arm32 section type
+    // arm32 section types
+    const SHT_ARM_EXIDX = 0x70000001;
     const SHT_ARM_ATTRIBUTES = 0x70000003;
 
     // arm32 header flags: EABI version 5, hard-float procedure call standard
@@ -459,6 +465,10 @@ pub const ElfWriter = struct {
     /// Target Identification").
     branch_target_identification: bool = false,
 
+    /// An arm32 object's unwind tables, borrowed until write completes; null
+    /// when it has no functions, and on every other architecture.
+    arm_unwind: ?arm_exidx.Tables = null,
+
     // String tables
     shstrtab: std.ArrayList(u8),
 
@@ -515,6 +525,12 @@ pub const ElfWriter = struct {
 
     pub fn setRodata(self: *Self, rodata: UnitImage.PiecedBytes) void {
         self.rodata = rodata;
+    }
+
+    /// Borrow an arm32 object's unwind tables until write completes.
+    pub fn setArmUnwind(self: *Self, tables: arm_exidx.Tables) void {
+        std.debug.assert(self.arch == .arm32);
+        self.arm_unwind = tables;
     }
 
     /// Add a symbol to the object file
@@ -685,15 +701,26 @@ pub const ElfWriter = struct {
         const SHIDX_DEBUG_INFO = 10;
         const SHIDX_BSS = 13;
         const SHIDX_EH_FRAME = 14;
-        // The sections every architecture has, the null section included. A
-        // section only one architecture has follows them, so they keep the
+        // The sections every architecture has, the null section included. The
+        // sections only one architecture has follow them, so they keep the
         // same indices on every architecture: `.note.gnu.property` when an
-        // AArch64 object declares a property, `.ARM.attributes` on arm32.
+        // AArch64 object declares a property, `.ARM.attributes` and then the
+        // unwind tables on arm32.
         const common_sections = 17;
+        const SHIDX_ARM_EXIDX = 18;
+        const SHIDX_ARM_EXTAB = 20;
         const attributes = self.arch.armAttributes();
         const mapping_symbol = self.arch.textMappingSymbol();
         std.debug.assert(attributes == null or !self.branch_target_identification);
-        const num_sections: u16 = if (attributes != null or self.branch_target_identification) common_sections + 1 else common_sections;
+        const unwind = self.arm_unwind;
+        const num_sections: u16 = if (self.branch_target_identification)
+            common_sections + 1
+        else if (attributes == null)
+            common_sections
+        else if (unwind == null)
+            common_sections + 1
+        else
+            SHIDX_ARM_EXTAB + 1;
 
         // Add section names to shstrtab
         const shname_text = try self.addString(&self.shstrtab, ".text");
@@ -718,18 +745,25 @@ pub const ElfWriter = struct {
         const shname_gnu_stack = try self.addString(&self.shstrtab, ".note.GNU-stack");
         const shname_gnu_property: u32 = if (self.branch_target_identification) try self.addString(&self.shstrtab, gnu_property.section_name) else 0;
         const shname_arm_attributes = if (attributes == null) 0 else try self.addString(&self.shstrtab, ".ARM.attributes");
+        const shname_arm_exidx = if (unwind == null) 0 else try self.addString(&self.shstrtab, ".ARM.exidx");
+        const shname_reloc_arm_exidx = if (unwind == null) 0 else try self.addString(&self.shstrtab, C.reloc_section_prefix ++ ".ARM.exidx");
+        const shname_arm_extab = if (unwind == null) 0 else try self.addString(&self.shstrtab, ".ARM.extab");
 
         const debug_target_sections = [_]u16{ SHIDX_TEXT, SHIDX_DEBUG_LINE, SHIDX_DEBUG_ABBREV };
         // The null symbol, the section symbols, the mapping symbol if any,
-        // then the writer's symbols.
-        const WRITER_SYMBOL_OFFSET: u32 = @as(u32, 1 + debug_target_sections.len) + @intFromBool(mapping_symbol != null);
+        // the handling table's section symbol if any, then the writer's
+        // symbols, and last the personality routine if any.
+        const extab_symbol: u32 = @as(u32, 1 + debug_target_sections.len) + @intFromBool(mapping_symbol != null);
+        const WRITER_SYMBOL_OFFSET: u32 = extab_symbol + @intFromBool(unwind != null);
+        const personality_symbol: u32 = WRITER_SYMBOL_OFFSET + @as(u32, @intCast(self.symbols.items.len));
         var num_locals: u32 = WRITER_SYMBOL_OFFSET;
-        const symtab_size = (self.symbols.items.len + WRITER_SYMBOL_OFFSET) * @sizeOf(C.Sym);
+        const symtab_size = (@as(usize, personality_symbol) + @intFromBool(unwind != null)) * @sizeOf(C.Sym);
         // The string table starts with a null byte, then the mapping
         // symbol's name if any.
         const writer_names_offset: u32 = if (mapping_symbol) |name| @intCast(1 + name.len + 1) else 1;
         var string_bytes: usize = writer_names_offset;
         for (self.symbols.items) |symbol| string_bytes += symbol.name.len + 1;
+        if (unwind != null) string_bytes += arm_exidx.personality_routine.len + 1;
         const reloc_text_size = self.text_relocs.items.len * @sizeOf(C.Reloc);
         const reloc_rodata_size = self.rodata_relocs.items.len * @sizeOf(C.Reloc);
         const reloc_debug_line_size = self.debug.line_relocs.len * @sizeOf(C.Reloc);
@@ -783,6 +817,13 @@ pub const ElfWriter = struct {
         offset = gnu_property_offset + gnu_property_size;
         const arm_attributes_offset = offset;
         if (attributes) |bytes| offset += bytes.len;
+        const arm_exidx_offset = alignUp(offset, 4);
+        // One record for each word of the index that holds an address, and
+        // the one that names the personality routine.
+        const reloc_arm_exidx_size = if (unwind) |tables| (tables.relocs.len + 1) * @sizeOf(C.Reloc) else 0;
+        const reloc_arm_exidx_offset = if (unwind) |tables| alignUp(arm_exidx_offset + tables.exidx.len, C.table_align) else 0;
+        const arm_extab_offset = reloc_arm_exidx_offset + reloc_arm_exidx_size;
+        if (unwind) |tables| offset = arm_extab_offset + tables.extab.len;
 
         const shdr_offset = alignUp(offset, C.table_align);
 
@@ -868,6 +909,17 @@ pub const ElfWriter = struct {
             });
             output.appendSliceAssumeCapacity(std.mem.asBytes(&elf_sym));
         }
+        if (unwind != null) {
+            const section_sym = C.sym(.{
+                .name = 0,
+                .info = (ELF.STB_LOCAL << 4) | ELF.STT_SECTION,
+                .other = 0,
+                .shndx = SHIDX_ARM_EXTAB,
+                .value = 0,
+                .size = 0,
+            });
+            output.appendSliceAssumeCapacity(std.mem.asBytes(&section_sym));
+        }
 
         // Count local symbols (for sh_info)
 
@@ -904,6 +956,21 @@ pub const ElfWriter = struct {
                 num_locals += 1;
             }
         }
+        if (unwind != null) {
+            // Weak, so a host that has no unwinder still links: GNU ld and
+            // gold reject an undefined strong symbol even where only
+            // R_ARM_NONE names it. An unwinder defines the routine beside the
+            // code that calls it, so a program that has one has both.
+            const personality_sym = C.sym(.{
+                .name = name_offset,
+                .info = (ELF.STB_WEAK << 4) | ELF.STT_NOTYPE,
+                .other = ELF.STV_DEFAULT,
+                .shndx = ELF.SHN_UNDEF,
+                .value = 0,
+                .size = 0,
+            });
+            output.appendSliceAssumeCapacity(std.mem.asBytes(&personality_sym));
+        }
 
         // strtab (no padding needed)
         output.appendAssumeCapacity(0);
@@ -913,6 +980,10 @@ pub const ElfWriter = struct {
         }
         for (self.symbols.items) |sym| {
             output.appendSliceAssumeCapacity(sym.name);
+            output.appendAssumeCapacity(0);
+        }
+        if (unwind != null) {
+            output.appendSliceAssumeCapacity(arm_exidx.personality_routine);
             output.appendAssumeCapacity(0);
         }
 
@@ -949,6 +1020,25 @@ pub const ElfWriter = struct {
             output.appendSliceAssumeCapacity(&gnu_property.bti_note);
         }
         if (attributes) |bytes| output.appendSliceAssumeCapacity(bytes);
+        if (unwind) |tables| {
+            // The index's words hold their addends as `build` wrote them.
+            padTo(output, arm_exidx_offset);
+            output.appendSliceAssumeCapacity(tables.exidx);
+            padTo(output, reloc_arm_exidx_offset);
+            // EHABI32 asks for this record, which changes no bytes, to tell
+            // the linker which personality routine the tables need.
+            const personality_reloc = C.reloc(0, personality_symbol, ELF.R_ARM_NONE, 0);
+            output.appendSliceAssumeCapacity(std.mem.asBytes(&personality_reloc));
+            for (tables.relocs) |rel| {
+                const target_symbol: u32 = switch (rel.target) {
+                    .text => text_section_symbol,
+                    .extab => extab_symbol,
+                };
+                const elf_reloc = C.reloc(rel.offset, target_symbol, ELF.R_ARM_PREL31, 0);
+                output.appendSliceAssumeCapacity(std.mem.asBytes(&elf_reloc));
+            }
+            output.appendSliceAssumeCapacity(tables.extab);
+        }
 
         // Pad to section headers
         padTo(output, shdr_offset);
@@ -1015,6 +1105,18 @@ pub const ElfWriter = struct {
 
         // 17: .ARM.attributes
         if (attributes) |bytes| appendShdr(C, output, .{ .name = shname_arm_attributes, .type = ELF.SHT_ARM_ATTRIBUTES, .offset = arm_attributes_offset, .size = bytes.len, .addralign = 1 });
+
+        if (unwind) |tables| {
+            // 18: .ARM.exidx, whose link and SHF_LINK_ORDER keep its entries
+            // in the order of the code they describe.
+            appendShdr(C, output, .{ .name = shname_arm_exidx, .type = ELF.SHT_ARM_EXIDX, .flags = ELF.SHF_ALLOC | ELF.SHF_LINK_ORDER, .offset = arm_exidx_offset, .size = tables.exidx.len, .link = SHIDX_TEXT, .addralign = 4 });
+
+            // 19: relocations for .ARM.exidx
+            appendShdr(C, output, .{ .name = shname_reloc_arm_exidx, .type = C.reloc_section_type, .flags = ELF.SHF_INFO_LINK, .offset = reloc_arm_exidx_offset, .size = reloc_arm_exidx_size, .link = SHIDX_SYMTAB, .info = SHIDX_ARM_EXIDX, .addralign = C.table_align, .entsize = @sizeOf(C.Reloc) });
+
+            // 20: .ARM.extab
+            appendShdr(C, output, .{ .name = shname_arm_extab, .type = ELF.SHT_PROGBITS, .flags = ELF.SHF_ALLOC, .offset = arm_extab_offset, .size = tables.extab.len, .addralign = 4 });
+        }
         std.debug.assert(output.items.len == object_size);
     }
 
@@ -1732,6 +1834,60 @@ test "arm32 object is EABI5 hard-float, marks .text as A32 and states its attrib
     const attributes = r.shdr(17);
     try std.testing.expectEqual(@as(u32, 0x70000003), @backingInt(attributes.type)); // SHT_ARM_ATTRIBUTES
     try std.testing.expectEqualSlices(u8, arm_attributes, r.contents(17));
+}
+
+test "an arm32 object's unwind tables sit after its other sections and name their targets" {
+    const gpa = std.testing.allocator;
+    const functions = [_]arm_exidx.Function{
+        .{ .start = 0, .end = 16, .callee_saved_mask = 0 },
+        .{ .start = 16, .end = 32, .callee_saved_mask = 1 << 4 },
+    };
+    const code: [32]u8 = @splat(0);
+    var tables = try arm_exidx.build(gpa, &functions, code.len);
+    defer tables.deinit(gpa);
+    var writer = try ElfWriter.init(gpa, .arm32, .none);
+    defer writer.deinit();
+    writer.setCode(&code);
+    writer.setArmUnwind(tables);
+    _ = try writer.addSymbol(.{ .name = "local_fn", .section = .text, .offset = 0, .size = 16, .is_global = false, .is_function = true });
+    _ = try writer.addExternalSymbol("puts");
+    var output = std.ArrayList(u8).empty;
+    defer output.deinit(gpa);
+    try writer.write(&output);
+    const r = SampleReader(.arm32).init(output.items);
+
+    try std.testing.expectEqual(@as(u16, 21), r.ehdr.shnum);
+    try std.testing.expectEqualStrings(".ARM.attributes", r.name(17));
+    try std.testing.expectEqualStrings(".ARM.exidx", r.name(18));
+    try std.testing.expectEqualStrings(".rel.ARM.exidx", r.name(19));
+    try std.testing.expectEqualStrings(".ARM.extab", r.name(20));
+    try std.testing.expectEqualSlices(u8, tables.exidx, r.contents(18));
+    try std.testing.expectEqualSlices(u8, tables.extab, r.contents(20));
+    const index = r.shdr(18);
+    try std.testing.expectEqual(@as(u32, ELF.SHT_ARM_EXIDX), @backingInt(index.type));
+    try std.testing.expectEqual(@as(u32, ELF.SHF_ALLOC | ELF.SHF_LINK_ORDER), @as(u32, @bitCast(index.flags)));
+    // The index's link is the code it describes.
+    try std.testing.expectEqual(@as(u32, 1), index.link);
+    try std.testing.expectEqual(@as(u32, 18), r.shdr(19).info);
+
+    // Symbols: null, text, two debug sections, `$a`, the handling table,
+    // `local_fn`, `puts`, then the personality routine.
+    try std.testing.expectEqual(@as(u32, 7), r.shdr(5).info);
+    const personality: u32 = 8;
+    try std.testing.expectEqual(@as(usize, (personality + 1) * 16), r.contents(5).len);
+    try std.testing.expectEqualStrings(arm_exidx.personality_routine, r.symName(personality));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 0, ELF.STB_WEAK << 4, 0, 0, 0 }, r.contents(5)[personality * 16 + 4 ..][0..12]);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 0, ELF.STT_SECTION, 0, 20, 0 }, r.contents(5)[5 * 16 + 4 ..][0..12]);
+
+    // The dependency on the routine, then each entry's two addresses.
+    const expected = [_]Elf32_Rel{
+        .{ .r_offset = 0, .r_info = personality << 8 | ELF.R_ARM_NONE },
+        .{ .r_offset = 0, .r_info = 1 << 8 | ELF.R_ARM_PREL31 },
+        .{ .r_offset = 4, .r_info = 5 << 8 | ELF.R_ARM_PREL31 },
+        .{ .r_offset = 8, .r_info = 1 << 8 | ELF.R_ARM_PREL31 },
+        .{ .r_offset = 12, .r_info = 5 << 8 | ELF.R_ARM_PREL31 },
+    };
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&expected), r.contents(19));
 }
 
 test "arm32 DWARF fields hold their addends, since REL records have none" {

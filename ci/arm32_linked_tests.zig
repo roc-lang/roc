@@ -21,6 +21,11 @@
 //! `Str`. Their expected text is the product's high half, worked out on the
 //! host in 256 bits.
 //!
+//! The crash cases link a C++ host instead, through `zig c++`. Its
+//! `roc_crashed` throws an exception that its `main` catches, so the case's
+//! unwind tables (src/backend/dev/object/arm_exidx.zig) take LLVM's unwinder
+//! out of every Roc frame in between, with `main`'s registers as they were.
+//!
 //! It also runs the executable the arm32 link smoke tool linked
 //! (ci/arm32_link_smoke.zig), whatever the filter, and compares what it
 //! prints with the smoke's `expected_stdout`.
@@ -407,6 +412,48 @@ const cases = [_]Case{
     },
 };
 
+/// Programs that recurse until a subtraction overflows, which calls
+/// `roc_crashed` from the program's own code, with no builtin in between. So
+/// `expected` is what the C++ host prints once it has caught the exception its
+/// `roc_crashed` throws. The programs differ in the frames it crosses.
+const crash_cases = [_]Case{
+    .{
+        .name = "an exception crosses a chain of calls",
+        .source =
+        \\{
+        \\    count = |n| 1.U32 + count(n - 1.U32)
+        \\    count(20)
+        \\}
+        ,
+        .expected = "caught Integer subtraction overflowed, registers kept",
+    },
+    .{
+        .name = "an exception crosses frames that save many registers",
+        .source =
+        \\{
+        \\    mix = |a, b, c, d, n| a * b // c + mix(b, c, d, a, n - 1.U64) * d
+        \\    mix(1.U64, 2, 3, 4, 10)
+        \\}
+        ,
+        .expected = "caught Integer subtraction overflowed, registers kept",
+    },
+    .{
+        .name = "an exception crosses a frame of more than a page",
+        .source =
+        \\{
+        \\    r = { a: 1.U128, b: 2.U128, c: 3.U128, d: 4.U128, e: 5.U128, f: 6.U128, g: 7.U128, h: 8.U128 }
+        \\    s = { a: r, b: r, c: r, d: r, e: r, f: r, g: r, h: r }
+        \\    wide = |n, t| {
+        \\        below = wide(n - 1.U128, { a: t.b, b: t.c, c: t.d, d: t.e, e: t.f, f: t.g, g: t.h, h: { ..t.a, a: n } })
+        \\        { ..below, b: t.a, c: { ..below.c, d: n } }
+        \\    }
+        \\    wide(3, s).h.a
+        \\}
+        ,
+        .expected = "caught Integer subtraction overflowed, registers kept",
+    },
+};
+
 /// Operand pairs for `u128_mul_high`: the extremes, where every UMAAL in the
 /// product is at its 64-bit limit or adds nothing, single words, and mixed
 /// values.
@@ -429,7 +476,8 @@ const mul_high_cases = [_][2]u128{
 /// The C host: the allocator and failure functions the builtins call, and a
 /// `main` that calls the case and prints the `Str` it returns. The allocator
 /// puts a guard page right after each block of 64 KiB or more, so a read
-/// past such a block faults.
+/// past such a block faults. `CRASH_HOST` leaves `roc_crashed` and `main` to
+/// `crash_host_cpp`.
 const host_c =
     \\#include <stddef.h>
     \\#include <stdint.h>
@@ -525,6 +573,7 @@ const host_c =
     \\    fprintf(stderr, "expect failed: %.*s\n", (int)len, (const char *)bytes);
     \\}
     \\
+    \\#ifndef CRASH_HOST
     \\void roc_crashed(const uint8_t *bytes, size_t len) {
     \\    fprintf(stderr, "crashed: %.*s\n", (int)len, (const char *)bytes);
     \\    exit(2);
@@ -541,6 +590,53 @@ const host_c =
     \\        len = bytes[sizeof(RocStr) - 1] & 0x7f;
     \\    }
     \\    fwrite(bytes, 1, len, stdout);
+    \\    return 0;
+    \\}
+    \\#endif
+    \\
+;
+
+/// The rest of the host for a case that crashes. `main` keeps seven values in
+/// registers across the call, which the unwinder must put back as it leaves
+/// the Roc frames that saved and reused them.
+const crash_host_cpp =
+    \\#include <stddef.h>
+    \\#include <stdint.h>
+    \\#include <stdio.h>
+    \\
+    \\struct RocStr {
+    \\    uint8_t *bytes;
+    \\    size_t capacity_or_alloc_ptr;
+    \\    size_t length;
+    \\};
+    \\
+    \\struct Crash {
+    \\    const uint8_t *bytes;
+    \\    size_t len;
+    \\};
+    \\
+    \\extern "C" RocStr roc_linked_case(void);
+    \\
+    \\extern "C" void roc_crashed(const uint8_t *bytes, size_t len) {
+    \\    throw Crash{bytes, len};
+    \\}
+    \\
+    \\/* The compiler cannot tell what this returns, so it must keep it. */
+    \\static inline uint32_t opaque(uint32_t value) {
+    \\    __asm__ volatile("" : "+r"(value));
+    \\    return value;
+    \\}
+    \\
+    \\int main(void) {
+    \\    uint32_t a = opaque(1), b = opaque(2), c = opaque(3), d = opaque(4), e = opaque(5), f = opaque(6), g = opaque(7);
+    \\    try {
+    \\        roc_linked_case();
+    \\    } catch (const Crash &crash) {
+    \\        bool kept = a == 1 && b == 2 && c == 3 && d == 4 && e == 5 && f == 6 && g == 7;
+    \\        printf("caught %.*s, registers %s", (int)crash.len, (const char *)crash.bytes, kept ? "kept" : "lost");
+    \\        return 0;
+    \\    }
+    \\    printf("nothing was thrown");
     \\    return 0;
     \\}
     \\
@@ -629,7 +725,11 @@ const Paths = struct {
     boxy_runtime_obj: []const u8,
     work_dir: []const u8,
     host_path: []const u8,
+    crash_host_path: []const u8,
 };
+
+/// What an executable is linked with besides the case's object.
+const Host = enum { c, cpp_catching_crashes };
 
 fn run(gpa: Allocator, io: Io, init: std.process.Init, report: Report) !void {
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, gpa);
@@ -651,7 +751,9 @@ fn run(gpa: Allocator, io: Io, init: std.process.Init, report: Report) !void {
     try cwd.createDirPath(io, work_dir);
     const host_path = try std.fs.path.join(gpa, &.{ work_dir, "host.c" });
     try cwd.writeFile(io, .{ .sub_path = host_path, .data = host_c });
-    const paths: Paths = .{ .zig_exe = zig_exe, .builtins_obj = builtins_obj, .boxy_runtime_obj = boxy_runtime_obj, .work_dir = work_dir, .host_path = host_path };
+    const crash_host_path = try std.fs.path.join(gpa, &.{ work_dir, "crash_host.cpp" });
+    try cwd.writeFile(io, .{ .sub_path = crash_host_path, .data = crash_host_cpp });
+    const paths: Paths = .{ .zig_exe = zig_exe, .builtins_obj = builtins_obj, .boxy_runtime_obj = boxy_runtime_obj, .work_dir = work_dir, .host_path = host_path, .crash_host_path = crash_host_path };
 
     var ran: usize = 0;
     var failed: usize = 0;
@@ -669,14 +771,19 @@ fn run(gpa: Allocator, io: Io, init: std.process.Init, report: Report) !void {
             try keepExpected(gpa, io, paths, writer, "link smoke", "link-smoke", link_smoke.expected_stdout);
         },
     }
-    for (cases, 0..) |case, index| {
-        if (filter) |wanted| if (std.mem.find(u8, case.name, wanted) == null) continue;
-        for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
-            ran += 1;
-            runCase(gpa, io, paths, mode, case, index, strategy, report) catch |err| switch (err) {
-                error.Reported => failed += 1,
-                else => return err,
-            };
+    for ([_]Suite{
+        .{ .cases = &cases, .stem = "case", .host = .c },
+        .{ .cases = &crash_cases, .stem = "crash", .host = .cpp_catching_crashes },
+    }) |suite| {
+        for (suite.cases, 0..) |case, index| {
+            if (filter) |wanted| if (std.mem.find(u8, case.name, wanted) == null) continue;
+            for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
+                ran += 1;
+                runCase(gpa, io, paths, mode, suite, case, index, strategy, report) catch |err| switch (err) {
+                    error.Reported => failed += 1,
+                    else => return err,
+                };
+            }
         }
     }
     for (mul_high_cases, 0..) |operands, index| {
@@ -720,15 +827,22 @@ fn runLinkSmoke(gpa: Allocator, io: Io, exe_path: []const u8, report: Report) !v
     }
 }
 
-fn runCase(gpa: Allocator, io: Io, paths: Paths, mode: Mode, case: Case, index: usize, strategy: base.SpecializationStrategy, report: Report) !void {
+/// Cases that share a host, and the start of their executables' names.
+const Suite = struct {
+    cases: []const Case,
+    stem: []const u8,
+    host: Host,
+};
+
+fn runCase(gpa: Allocator, io: Io, paths: Paths, mode: Mode, suite: Suite, case: Case, index: usize, strategy: base.SpecializationStrategy, report: Report) !void {
     const label = try std.fmt.allocPrint(gpa, "{s} [{t}]", .{ case.name, strategy });
     const object = compileCase(gpa, io, case, strategy) catch |err| switch (err) {
         error.LowLevelMissing => return report.fail("FAIL {s}: the lowered program has no {t}", .{ label, case.lowers_to.? }),
         else => return report.fail("FAIL {s}: compiling failed: {s}", .{ label, @errorName(err) }),
     };
 
-    const stem = try std.fmt.allocPrint(gpa, "case{d}-{t}", .{ index, strategy });
-    return linkAndRun(gpa, io, paths, mode, label, stem, object, case.expected, report);
+    const stem = try std.fmt.allocPrint(gpa, "{s}{d}-{t}", .{ suite.stem, index, strategy });
+    return linkAndRun(gpa, io, paths, mode, suite.host, label, stem, object, case.expected, report);
 }
 
 fn runMulHighCase(gpa: Allocator, io: Io, paths: Paths, mode: Mode, label: []const u8, operands: [2]u128, index: usize, report: Report) !void {
@@ -736,19 +850,25 @@ fn runMulHighCase(gpa: Allocator, io: Io, paths: Paths, mode: Mode, label: []con
     const high: u128 = @truncate(std.math.mulWide(u128, operands[0], operands[1]) >> 128);
     const expected = try std.fmt.allocPrint(gpa, "{d}", .{high});
     const stem = try std.fmt.allocPrint(gpa, "mul-high{d}", .{index});
-    return linkAndRun(gpa, io, paths, mode, label, stem, object, expected, report);
+    return linkAndRun(gpa, io, paths, mode, .c, label, stem, object, expected, report);
 }
 
-/// Link `object` with the host. Then run it under qemu and compare what it
+/// Link `object` with `host`. Then run it under qemu and compare what it
 /// prints with `expected`, or keep it for `run.sh` to run.
-fn linkAndRun(gpa: Allocator, io: Io, paths: Paths, mode: Mode, label: []const u8, stem: []const u8, object: []const u8, expected: []const u8, report: Report) !void {
+fn linkAndRun(gpa: Allocator, io: Io, paths: Paths, mode: Mode, host: Host, label: []const u8, stem: []const u8, object: []const u8, expected: []const u8, report: Report) !void {
     const cwd = Io.Dir.cwd();
     const obj_path = try std.fmt.allocPrint(gpa, "{s}/{s}.o", .{ paths.work_dir, stem });
     const exe_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ paths.work_dir, stem });
     try cwd.writeFile(io, .{ .sub_path = obj_path, .data = object });
 
+    const target_args = [_][]const u8{ "-target", "arm-linux-musleabihf", "-static" };
+    const object_args = [_][]const u8{ obj_path, paths.builtins_obj, paths.boxy_runtime_obj, "-o", exe_path };
     const link = try std.process.run(gpa, io, .{
-        .argv = &.{ paths.zig_exe, "cc", "-target", "arm-linux-musleabihf", "-static", paths.host_path, obj_path, paths.builtins_obj, paths.boxy_runtime_obj, "-o", exe_path },
+        .argv = switch (host) {
+            .c => &([_][]const u8{ paths.zig_exe, "cc" } ++ target_args ++ [_][]const u8{paths.host_path} ++ object_args),
+            // Optimized, so `main` keeps its values in registers.
+            .cpp_catching_crashes => &([_][]const u8{ paths.zig_exe, "c++" } ++ target_args ++ [_][]const u8{ "-O1", "-DCRASH_HOST", paths.host_path, paths.crash_host_path } ++ object_args),
+        },
     });
     if (link.term != .exited or link.term.exited != 0) return report.fail("FAIL {s}: linking failed:\n{s}", .{ label, link.stderr });
     switch (mode) {
