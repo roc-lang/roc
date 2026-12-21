@@ -7772,28 +7772,18 @@ pub const Coordinator = struct {
     /// diagnostics show their spans.
     fn addSourceRegionToReport(
         report: *Report,
-        scratch: Allocator,
         source: *const base.CommonEnv,
         region: base.Region,
         filename: []const u8,
     ) Allocator.Error!void {
-        const stored_line_starts = source.line_starts.items();
-        const line_starts = if (stored_line_starts.len != 0)
-            stored_line_starts
-        else
-            (try base.RegionInfo.findLineStarts(scratch, source.source)).items();
-        const region_info = base.RegionInfo.position(
-            source.source,
-            line_starts,
-            region.start.offset,
-            region.end.offset,
-        ) catch coordinatorInvariant("an import's region lies outside its module's source", .{});
+        const region_info = source.getRegionInfo(region) catch
+            coordinatorInvariant("an import's region lies outside its module's source", .{});
         try report.document.addSourceRegion(
             region_info,
             .error_highlight,
             filename,
             source.source,
-            line_starts,
+            source.line_starts.items(),
         );
     }
 
@@ -7833,7 +7823,6 @@ pub const Coordinator = struct {
             try appendReportOwned(worker_alloc, reports, report);
             try addSourceRegionToReport(
                 &reports.items[reports.items.len - 1],
-                scratch,
                 source,
                 local_import.region,
                 task.path,
@@ -8020,12 +8009,10 @@ pub const Coordinator = struct {
                 coordinatorInvariant("a canonicalized cache entry's common store fails validation", .{});
         const common = serialized.common.deserializeInto(@intFromPtr(bodies.env_body.ptr), source);
 
-        if (record.diagnostics.len != 0) {
-            for (0..record.diagnostics.len) |i| {
-                const resolved = record.diagnostic(i);
-                const rep = try AST.resolvedDiagnosticToReport(resolved, &common, worker_alloc, task.path);
-                try appendReportOwned(worker_alloc, &stage.reports, rep);
-            }
+        for (0..record.diagnostics.len) |i| {
+            const resolved = record.diagnostic(i);
+            const rep = try AST.resolvedDiagnosticToReport(resolved, &common, worker_alloc, task.path);
+            try appendReportOwned(worker_alloc, &stage.reports, rep);
         }
 
         for (0..record.local_imports.len) |i| {

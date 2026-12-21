@@ -97,13 +97,13 @@ fn escapeAboveWorkspaceIsReportedAtImport() integration_spec.SpecError!void {
     defer tmp.cleanup();
 
     const escaping_source =
-        \
-        \import ../../Outside
-        \
-        \Noise :: {}.{
-        \    value = 1
-        \}
-        \
+        \\
+        \\import ../../Outside
+        \\
+        \\Noise :: {}.{
+        \\    value = 1
+        \\}
+        \\
     ;
     try tmp.dir.createDirPath(test_env.io, "Sound");
     try tmp.dir.writeFile(test_env.io, .{ .sub_path = "Sound/Noise.roc", .data = escaping_source });

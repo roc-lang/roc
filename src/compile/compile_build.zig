@@ -616,10 +616,6 @@ pub const BuildEnv = struct {
         self.entry_closure_only = enabled;
     }
 
-    pub fn setWorkspaceSourceRoot(self: *BuildEnv, source_root: []const u8) void {
-        self.workspace_source_root = source_root;
-    }
-
     pub fn setRootSourceDirOverride(self: *BuildEnv, source_dir: []const u8) void {
         self.root_source_dir_override = source_dir;
     }

@@ -115,7 +115,7 @@ pub const BuildSession = struct {
     /// a symlinked workspace folder is inside it.
     const WorkspaceRoot = struct {
         /// The resolved workspace folder, or null without a workspace.
-        source_root: ?[]const u8,
+        source_root: ?[:0]const u8,
         /// The folder's `main.roc`, preferred as the package-alias root. The
         /// final `main.roc` component is kept as written: the package's
         /// source root is the workspace folder even when `main.roc` itself
