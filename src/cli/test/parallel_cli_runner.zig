@@ -22547,6 +22547,12 @@ fn runGlueRuntimeCase(
     const expects_rust_refusal = rustGlueRefusesArm32Vectors(runtime.language, runtime.target, runtime.platform.name);
     const rust_host_expectation: CommandCase = if (expects_rust_refusal) rust_glue_arm32_vector_refusal else .{ .args = &.{} };
 
+    // Zig 0.17 passes some struct arguments off the C ABI on 32-bit Arm (Zig
+    // issue 37018), so ZigGlue's output refuses those functions there with a
+    // compile error. Such a case passes when its host's compile stops with it.
+    const expects_zig_refusal = zigGlueRefusesArm32StructArgs(runtime.language, runtime.target, runtime.platform.name);
+    const zig_host_expectation: CommandCase = if (expects_zig_refusal) zig_glue_arm32_struct_args_refusal else .{ .args = &.{} };
+
     // Zig 0.17 rejects `@Vector` fields in `extern struct`/`extern union`
     // (compiler commit 6d2c8349c5), so ZigGlue cannot declare the vector
     // aggregates layout-probe exchanges with its host on any target. Roc's
@@ -22675,7 +22681,7 @@ fn runGlueRuntimeCase(
         .native, .arm32 => blk: {
             const target = native_target.?;
             break :blk switch (runtime.language) {
-                .zig => compileGlueRuntimeZigHost(io, allocator, &env, &timer, timeout_ms, target, host_path, host_o_path, host_lib_path),
+                .zig => compileGlueRuntimeZigHost(io, allocator, &env, &timer, timeout_ms, target, host_path, host_o_path, host_lib_path, zig_host_expectation),
                 .rust => compileGlueRuntimeRustHost(io, allocator, &env, &timer, timeout_ms, target, host_path, host_lib_path, rust_host_expectation),
                 .c => compileGlueRuntimeCHost(io, allocator, &env, &timer, timeout_ms, target, platform_dir, host_path, host_o_path, host_lib_path),
             };
@@ -22689,7 +22695,7 @@ fn runGlueRuntimeCase(
     if (compile_failure) |failure| {
         return addPreservedWorkDirMessage(allocator, failure, env.dirs.work_dir);
     }
-    if (expects_rust_refusal) {
+    if (expects_rust_refusal or expects_zig_refusal) {
         util.cleanupTestWorkDir(io, env.dirs.work_dir);
         const elapsed = timer.read();
         return .{ .status = .pass, .phase = .build, .duration_ns = elapsed, .build_ns = elapsed };
@@ -22762,6 +22768,19 @@ const rust_glue_arm32_vector_refusal = CommandCase{
     .args = &.{},
     .exit = .failure,
     .contains = &.{.{ .stream = .stderr, .text = "this platform exchanges SIMD vectors with Roc, and stable Rust has no NEON vector types on 32-bit Arm (core::arch::arm is unstable)" }},
+};
+
+/// Whether ZigGlue's output refuses to compile for the case: on 32-bit Arm,
+/// Zig 0.17 would pass app-model's `Msg` to `roc_update` off the C ABI.
+fn zigGlueRefusesArm32StructArgs(language: GlueLanguage, target: GlueRuntimeTarget, platform_name: []const u8) bool {
+    return language == .zig and target == .arm32 and std.mem.eql(u8, platform_name, "app-model");
+}
+
+/// What the Zig host's compile prints when ZigGlue refuses the platform.
+const zig_glue_arm32_struct_args_refusal = CommandCase{
+    .args = &.{},
+    .exit = .failure,
+    .contains = &.{.{ .stream = .stderr, .text = "roc_update (update_for_host!): Zig 0.17 cannot call this Roc function on 32-bit Arm." }},
 };
 
 fn zigCompilerMislowersLayoutProbeAbi(roc_target_name: []const u8) bool {
@@ -22972,6 +22991,7 @@ fn compileGlueRuntimeZigHost(
     host_path: []const u8,
     host_o_path: []const u8,
     host_lib_path: []const u8,
+    expectation: CommandCase,
 ) ?TestResult {
     const emit_flag = std.fmt.allocPrint(allocator, "-femit-bin={s}", .{host_o_path}) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate glue runtime Zig emit flag: {}", .{err});
@@ -23005,7 +23025,8 @@ fn compileGlueRuntimeZigHost(
         allocator_module_arg,
         io_module_arg,
         emit_flag,
-    }, project_root_path, .{ .args = &.{} })) |failure| return failure;
+    }, project_root_path, expectation)) |failure| return failure;
+    if (expectation.exit == .failure) return null;
 
     if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{
         "zig",

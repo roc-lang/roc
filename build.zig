@@ -3520,6 +3520,7 @@ pub fn build(b: *std.Build) void {
         _ = glue_inputs.addCopyDirectory(b.path("test/fx/platform"), "test/fx/platform", .{ .include_extensions = &.{".roc"} });
         _ = glue_inputs.addCopyDirectory(b.path("test/glue/layout-probe"), "test/glue/layout-probe", .{ .include_extensions = &.{".roc"} });
         _ = glue_inputs.addCopyDirectory(b.path("test/glue/tag-union-layouts"), "test/glue/tag-union-layouts", .{ .include_extensions = &.{".roc"} });
+        _ = glue_inputs.addCopyDirectory(b.path("test/glue/arm32-zig-struct-args"), "test/glue/arm32-zig-struct-args", .{ .include_extensions = &.{".roc"} });
         const glue_root = glue_inputs.getDirectory();
         // Every `roc glue` run here follows `build_roc_step`, for the reason
         // given at `addWasmStaticLibAppBuild`: a run hashes `roc` by its
@@ -3541,6 +3542,13 @@ pub fn build(b: *std.Build) void {
         run_zig_union_layouts.addFileArg(glue_root.path(b, "src/glue/src/ZigGlue.roc"));
         const zig_union_layouts_dir = run_zig_union_layouts.addOutputDirectoryArg("glue-zig-union-layouts");
         run_zig_union_layouts.addFileArg(glue_root.path(b, "test/glue/tag-union-layouts/main.roc"));
+
+        const run_zig_struct_args = b.addRunArtifact(roc_exe);
+        run_zig_struct_args.step.dependOn(build_roc_step);
+        run_zig_struct_args.addArgs(&.{ "glue", "--no-cache" });
+        run_zig_struct_args.addFileArg(glue_root.path(b, "src/glue/src/ZigGlue.roc"));
+        const zig_struct_args_dir = run_zig_struct_args.addOutputDirectoryArg("glue-zig-arm32-struct-args");
+        run_zig_struct_args.addFileArg(glue_root.path(b, "test/glue/arm32-zig-struct-args/main.roc"));
 
         const lock_targets = [_]struct { name: []const u8, target: std.Build.ResolvedTarget }{
             .{ .name = "x64_linux", .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl }) },
@@ -3579,6 +3587,44 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = zig_union_layouts_dir.path(b, "roc_platform_abi.zig"),
             });
             build_check_glue_abi_step.dependOn(&union_lock_obj.step);
+
+            const struct_args_lock_obj = b.addObject(.{
+                .name = b.fmt("glue_zig_arm32_struct_args_{s}", .{lock_target.name}),
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("test/glue/arm32-zig-struct-args/compile_lock.zig"),
+                    .target = lock_target.target,
+                    .optimize = optimize,
+                }),
+            });
+            struct_args_lock_obj.root_module.addAnonymousImport("glue_abi", .{
+                .root_source_file = zig_struct_args_dir.path(b, "roc_platform_abi.zig"),
+            });
+            build_check_glue_abi_step.dependOn(&struct_args_lock_obj.step);
+        }
+
+        // Zig 0.17 passes some struct arguments off the C ABI on 32-bit Arm,
+        // and the generated Zig refuses them there. Each of these compiles
+        // must stop with the refusal for the symbol it names. They are
+        // commands, so they belong to the run step.
+        const struct_args_refusals = [_]struct { root: []const u8, message: []const u8 }{
+            .{ .root = "test/glue/arm32-zig-struct-args/compile_error_hosted.zig", .message = "roc_greet (Calls.greet!): Zig 0.17 cannot implement this hosted function on 32-bit Arm." },
+            .{ .root = "test/glue/arm32-zig-struct-args/compile_error_provided.zig", .message = "roc_named_result (named_result): Zig 0.17 cannot call this Roc function on 32-bit Arm." },
+        };
+        // The expects in ZigGlue.roc pin where each argument lands both ways.
+        const run_zig_glue_expects = b.addRunArtifact(roc_exe);
+        run_zig_glue_expects.step.dependOn(build_roc_step);
+        run_zig_glue_expects.addArgs(&.{ "test", "--opt=interpreter" });
+        run_zig_glue_expects.addFileArg(glue_root.path(b, "src/glue/src/ZigGlue.roc"));
+        run_zig_glue_expects.expectExitCode(0);
+        run_check_glue_abi_step.dependOn(&run_zig_glue_expects.step);
+
+        for (struct_args_refusals) |refusal| {
+            const compile_refusal = b.addSystemCommand(&.{ "zig", "build-obj", "-fno-emit-bin", "-target", "arm-linux-musleabihf", "-mcpu=generic+v7a+vfp3+neon", "--dep", "glue_abi" });
+            compile_refusal.addPrefixedFileArg("-Mroot=", b.path(refusal.root));
+            compile_refusal.addPrefixedFileArg("-Mglue_abi=", zig_struct_args_dir.path(b, "roc_platform_abi.zig"));
+            compile_refusal.expectExitCode(1);
+            compile_refusal.addCheck(.{ .expect_stderr_match = refusal.message });
+            run_check_glue_abi_step.dependOn(&compile_refusal.step);
         }
 
         const run_c_glue_abi = b.addRunArtifact(roc_exe);

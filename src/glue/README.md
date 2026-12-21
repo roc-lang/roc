@@ -370,6 +370,44 @@ runtime symbol signatures and the helper-only `RocHost` callback prefix.
 `RocHost` deliberately excludes interpreter-only hosted dispatch tables and is
 never passed across compiled Roc entrypoints.
 
+## Zig Hosts on 32-bit Arm
+
+Zig 0.17 passes some struct arguments off the C ABI on 32-bit Arm
+([Zig issue 37018](https://github.com/ziglang/zig/issues/37018)). The struct:
+
+- is at most 64 bytes long and aligned to at most 4 bytes;
+- has a member wider than 4 bytes: a nested struct such as a `Str`, a
+  padding array, or a tag union's payload bytes;
+- is not a float aggregate.
+
+Zig passes it as if it were 8-byte aligned and a multiple of 8 bytes long, as
+`[N x i64]`. AAPCS32, which Roc follows, does not. So in Zig the struct starts
+at an even core register or an 8-aligned stack slot, and the arguments after
+it move by its rounded-up size. Whether any argument lands somewhere else
+depends on the whole signature. For example, `{ name : Str }` lands alike at
+r0 with nothing after it, but not at r1 after a result pointer. Results are
+not affected. Zig gets it wrong both as the callee (a hosted function) and as
+the caller (a provided function).
+
+ZigGlue places every argument of each hosted and provided function both ways,
+from the layouts it receives, and marks the functions where some argument
+lands elsewhere. On 32-bit Arm, the generated file then refuses them with a
+compile error that names the function, the arguments and what to do:
+
+- An affected hosted function fails to compile in any Zig host of the
+  platform. The host writes it in C and lists its symbol in
+  `pub const roc_hosted_outside_zig = .{ ... };` in its root source file.
+  `test/fx/platform/host_greeting.c` shows such a C function; that host is
+  written by hand, without generated glue, so it needs no list.
+- An affected provided function is a compile error only where Zig code refers
+  to it, so a host that calls it from C builds.
+- Passing the value in a `Box` in the Roc signature avoids the problem.
+
+Other targets compile exactly as before. `test/glue/arm32-zig-struct-args`
+holds affected signatures next to near misses: `run-check-glue-abi` compiles
+its glue for every lock target and checks that both refusals fire on 32-bit
+Arm.
+
 ## Glue platform marshalling
 
 Glue generators carry their frozen constants in the same relocatable object as
@@ -446,6 +484,7 @@ language-specific.
 | Erased callable invocation from the host | Generated callable wrapper APIs for args buffer, return buffer, capture pointer, host context, and owned result handling | `glue command with CGlue generates expected C header`, `glue regression: RustGlue succeeds on fx platform`, `glue command generated Zig compiles with zig build-obj`, and `glue regression: ZigGlue decrefs non-refcounted boxed payloads with payload alignment` cover generated callable payload, capture, call, and drop APIs. |
 | Stored Roc closures and dev hot-reload image lifetime | Retain/release helpers for callable boxes and documented per-thread host-state requirements for later invocation | `glue command with CGlue generates expected C header` covers boxed callable store/call signatures; `glue regression: ZigGlue decrefs non-refcounted boxed payloads with payload alignment` checks retained callable final decref; `roc --watch hot reloads app-provided Model through Box` covers image lifetime outside the glue suite. |
 | Natural C ABI target differences, including sret, aggregate returns, wasm32, and pointer width | Generated extern signatures and compile-time layout assertions per target language | Full `glue runtime:` matrix compiles/links/runs native and wasm32 hosts for CGlue/ZigGlue/RustGlue; `glue runtime: type-catalog` covers `Dec`, `I128`, `U128`, records, unions, and aggregate returns; C exact-header and compile checks catch stale C ABI signatures. |
+| Zig 0.17 passing a 4-aligned struct with a member wider than 4 bytes off the C ABI on 32-bit Arm (Zig issue 37018) | ZigGlue refuses each affected hosted or provided function on 32-bit Arm with a compile error, and leaves every other function and target unchanged | `run-check-glue-abi` compiles `test/glue/arm32-zig-struct-args` glue, with affected signatures and near misses, for every lock target, and checks both refusals fire on 32-bit Arm; the `ZigGlue.roc` expects pin the placement rule. |
 | Native 128-bit vector ABI, including SysV SSE/SSEUP, Win64 indirect arguments, AAPCS64 Q-register placement, memory-class multi-vector aggregates, wasm `v128`, mixed aggregates, and register exhaustion | Distinct generated vector leaf types, C-layout aggregates, exact assertions, and extern declarations that use the target C ABI directly | `glue runtime: layout-probe` calls every vector and aggregate shape in both directions from generated C/Zig/Rust hosts; `run-check-glue-abi` compile-locks generated C and Zig across x86-64/AArch64 Linux/macOS/Windows plus wasm and Rust across native+wasm. |
 | Compiler-emitted layout facts: field order, offsets, discriminants, size, alignment, zero-sized values, and Bool representation | Glue consumers must use emitted `AbiLayout` metadata and generated assertions rather than reconstructing layout | `glue runtime: layout-probe`, `glue runtime: duplicate-tags`, and `glue runtime: type-catalog` cover emitted layout facts across all languages/targets; `glue command generated Zig compiles with zig build-obj` checks field offsets and compile-time layout assertions. `glue regression: a zero-sized value is no parameter, result, or struct member in any generator` covers zero-sized arguments, results, record fields and tag payloads, and `glue runtime: layout-probe` passes a record with a zero-sized field in both directions. |
 | Nominal vs structural records and explicit padding fields | Generated records with concrete committed fields plus explicit padding and per-target size, alignment, field-offset, and padding assertions | `glue runtime: type-catalog` covers nominal and structural records; `glue runtime: layout-probe` covers padded/boxed/vector layouts; `glue regression: ZigGlue quotes bang record fields` covers field names that require escaping. |

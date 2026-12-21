@@ -18,6 +18,11 @@ const std = @import("std");
 const builtins = @import("builtins");
 const abi = @import("glue_abi");
 
+/// The fx platform's hosted functions Zig 0.17 cannot implement on 32-bit Arm
+/// (Zig issue 37018); without this list the generated file refuses to
+/// compile there. This lock implements no hosted function.
+pub const roc_hosted_outside_zig = .{ "roc_host_get_greeting", "roc_padded_check_spaced" };
+
 const RocOps = builtins.host_abi.RocOps;
 const extern_host = builtins.host_abi.ExternHostFns;
 const erased_callable = builtins.erased_callable;
