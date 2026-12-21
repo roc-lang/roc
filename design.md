@@ -35817,9 +35817,9 @@ pointer and would wrap to 0. The platform header is held to those rules where
 it is read (`TargetsConfig.fromAST` for a literal, `resolveCheckedConstants`
 for a named constant), so `roc check` reports a size outside them as `roc
 build` does, and the `--wasm-memory` and `--wasm-stack-size` flags that
-override it take their accepted values from the same rules. Every size
-a link receives is therefore one both the composed link and wasm-ld can express, so neither
-re-validates a size's form: a link reports only what depends on the program,
+override it take their accepted values from the same rules. Every size a
+link receives is therefore one both the composed link and wasm-ld can express,
+so neither re-validates a size's form: a link reports only what depends on the program,
 which is a configured size the laid-out program does not fit. Both links
 report that as the same `wasm_memory_layout` problem; the wasm-ld link reads
 the needed size from wasm-ld's diagnostic, since only the linker lays the
