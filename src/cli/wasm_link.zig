@@ -139,9 +139,9 @@ pub const MemoryProblem = struct {
 /// too large for any configuration; in every other case the configuration
 /// decided the maximum: the platform's, or the stack size of a stack-first
 /// layout.
-pub fn maximumMemoryProblem(layout: linker.WasmStackLayout, configured: ?u64, declared: u64, needed: u64) MemoryProblem {
+pub fn maximumMemoryProblem(stack_layout: linker.WasmStackLayout, configured: ?u64, declared: u64, needed: u64) MemoryProblem {
     return .{
-        .what = if (configured == null and layout == .data_first) .memory_too_large else .maximum_memory_too_small,
+        .what = if (configured == null and stack_layout == .data_first) .memory_too_large else .maximum_memory_too_small,
         .needed = needed,
         .configured = declared,
     };

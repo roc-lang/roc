@@ -149,8 +149,8 @@ pub fn stackFirstMaximumMemory(stack_size: u64) u64 {
 /// largest its layout allows. Every module declares one, so a program that
 /// does not fit is a reported error rather than a 4 GiB memory, whose end no
 /// 32-bit pointer holds.
-pub fn declaredMaximumMemory(layout: WasmStackLayout, configured: ?u64, stack_size: u64) u64 {
-    return configured orelse switch (layout) {
+pub fn declaredMaximumMemory(stack_layout: WasmStackLayout, configured: ?u64, stack_size: u64) u64 {
+    return configured orelse switch (stack_layout) {
         .stack_first => stackFirstMaximumMemory(stack_size),
         .data_first => roc_target.wasm_memory.limit,
     };
