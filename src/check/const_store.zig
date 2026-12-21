@@ -968,7 +968,7 @@ pub const ConstTypeStore = struct {
                     for (self.tagSpan(tags)) |tag| {
                         hashIdentityText(&hasher, type_names.tagLabelText(tag.name));
                         const payloads = self.typeSpan(tag.payloads);
-                        hasher.update(std.mem.asBytes(&payloads.len));
+                        hasher.update(std.mem.asBytes(&@as(u64, payloads.len)));
                         try pending.appendSlice(allocator, payloads);
                     }
                 },
@@ -978,7 +978,7 @@ pub const ConstTypeStore = struct {
                     const decl: u32 = if (named.def.source_decl.get()) |decl| decl + 1 else 0;
                     hasher.update(std.mem.asBytes(&decl));
                     const args = self.typeSpan(named.args);
-                    hasher.update(std.mem.asBytes(&args.len));
+                    hasher.update(std.mem.asBytes(&@as(u64, args.len)));
                     try pending.appendSlice(allocator, args);
                 },
             }
@@ -2697,6 +2697,46 @@ test "an image's digest covers its type: equal bytes at unions with other tag na
     try std.testing.expect(!std.meta.eql(try digest(&types, &type_names, ab), try digest(&types, &type_names, cd)));
     try std.testing.expect(!std.meta.eql(try digest(&types, &type_names, nominals[0]), try digest(&types, &type_names, nominals[1])));
     try std.testing.expect(!std.meta.eql(try digest(&types, &type_names, nominals[0]), try digest(&types, &type_names, u8_ty)));
+}
+
+test "a stored type's identity counts tag payloads and type arguments in 64 bits on every host" {
+    const gpa = std.testing.allocator;
+    var type_names = names.NameStore.init(gpa);
+    defer type_names.deinit();
+    var types = ConstTypeStore.init(gpa);
+    defer types.deinit();
+    const module: [32]u8 = @splat(0x11);
+    const u8_ty = try types.append(.{ .primitive = .u8 });
+    const nominal = try types.append(.{ .named = .{
+        .named_type = .{ .module = .{} },
+        .def = .{ .module = try type_names.internModuleIdentity(&module), .type_name = try type_names.internTypeName("Celsius") },
+        .kind = .nominal,
+        .args = try types.appendTypeSpan(&.{u8_ty}),
+        .backing = .some(.{ .ty = u8_ty, .use = .inspectable }),
+    } });
+    const tag = try type_names.internTagLabel("Warm");
+    const root = try types.append(.{ .tag_union = try types.appendTagSpan(&.{
+        .{ .name = tag, .checked_name = tag, .payloads = try types.appendTypeSpan(&.{nominal}) },
+    }) });
+
+    // Object symbols are named by this digest, so a count hashed at the
+    // host's pointer width would make the output depend on the host.
+    var expected = base.Sha256.init(.{});
+    expected.update("roc.const.type.v1");
+    expected.update("tag_union\x00");
+    expected.update(std.mem.asBytes(&@as(u32, 1)));
+    expected.update(std.mem.asBytes(&@as(u64, "Warm".len)));
+    expected.update("Warm");
+    expected.update(std.mem.asBytes(&@as(u64, 1)));
+    expected.update("named\x00");
+    expected.update(&types.get(nominal).named.named_type.module.bytes);
+    expected.update(std.mem.asBytes(&@as(u64, "Celsius".len)));
+    expected.update("Celsius");
+    expected.update(std.mem.asBytes(&@as(u32, 0)));
+    expected.update(std.mem.asBytes(&@as(u64, 1)));
+    expected.update("primitive\x00");
+    expected.update("u8");
+    try std.testing.expectEqual(expected.finalResult(), try types.identityDigest(gpa, &type_names, root));
 }
 
 test "ConstTypeStore: one translation copies each shared type once and the copies survive serialization" {
