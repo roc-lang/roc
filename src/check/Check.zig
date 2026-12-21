@@ -16365,11 +16365,15 @@ const FreshRank = enum { current, target };
 /// Unify `target_var` against freshly-built `content`. When `target_var` is a
 /// root flex placeholder we mutate its descriptor in place (the common case),
 /// saving a typeslot and a full unification run.
-fn isUnconstrainedFlex(content: types_mod.Content) bool {
-    return switch (content) {
+fn isUnconstrainedFlex(desc: types_mod.Descriptor) bool {
+    return switch (desc.content) {
         // A deferred literal's marker stands for its conversion (design.md
-        // "Deferred Literal Conversion"), which unification checks.
-        .flex => |flex| flex.constraints.isEmpty() and flex.literal == .none,
+        // "Deferred Literal Conversion"), and a row's kind requirement or an
+        // uncommitted record tail stands for what the row may become; the
+        // unifier checks both.
+        .flex => |flex| flex.constraints.isEmpty() and flex.literal == .none and
+            !desc.flags.requires_tag_row and !desc.flags.requires_record_row and
+            !desc.flags.uncommitted_record_tail,
         .rigid, .alias, .structure, .field_presence, .err => false,
     };
 }
@@ -16387,7 +16391,7 @@ fn unifyWithFresh(
     const resolved_target = self.types.resolveVar(target_var);
     switch (rank_policy) {
         .current => {
-            if (resolved_target.is_root and resolved_target.desc.rank == env.rank() and isUnconstrainedFlex(resolved_target.desc.content)) {
+            if (resolved_target.is_root and resolved_target.desc.rank == env.rank() and isUnconstrainedFlex(resolved_target.desc)) {
                 // The vast majority of the time, we call unify with on a placeholder
                 // CIR var. In this case, we can safely replace the type descriptor
                 // directly, saving a typeslot and unifcation run. A flex that
@@ -16410,7 +16414,7 @@ fn unifyWithFresh(
             _ = try self.unify(target_var, fresh_var, env);
         },
         .target => {
-            if (resolved_target.is_root and isUnconstrainedFlex(resolved_target.desc.content)) {
+            if (resolved_target.is_root and isUnconstrainedFlex(resolved_target.desc)) {
                 var desc = resolved_target.desc;
                 desc.content = content;
                 desc.flags = desc.flags.forKind(types_mod.types.ContentKind.of(content));
@@ -31232,6 +31236,11 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
             return annoGenChild(anno_args[arg_index], arg_ctx, arg_polarity);
         }
 
+        if (!try self.requireRecordRowArguments(state.positions, anno_arg_vars, env, anno_region)) {
+            try self.markErroneous(anno_var);
+            return anno_gen_done;
+        }
+
         // Both external forms need the same resolved reference; only how
         // the owning module is named differs, so resolve it once.
         const external_resolution: ?ExternalType = switch (a.base) {
@@ -31763,6 +31772,7 @@ fn stepRecordAnnoGen(self: *Self, frame: *AnnoGenFrame, rec: std.meta.fieldInfo(
         ModuleEnv.varFrom(ext_anno_idx)
     else
         try self.freshFromContent(.{ .structure = .empty_record }, env, anno_region);
+    try self.types.requireRecordRow(ext_var);
 
     // Create the type for the anno in the store
     try self.unifyWith(
@@ -31822,6 +31832,55 @@ fn whereAliasLocalDecl(self: *Self, alias_anno_idx: CIR.TypeAnno.Idx) ?CIR.State
         .s_runtime_error,
         => null,
     };
+}
+
+/// Require every argument an application passes for a formal its declaration
+/// writes after a record's `..` to be a record row (design.md "Record Row
+/// Variables"), returning whether they all are. The formal's positions answer
+/// for the whole declaration however its generation is ordered, so a recursive
+/// reference and an alias naming a nominal type not yet generated are held to
+/// the same rule.
+fn requireRecordRowArguments(
+    self: *Self,
+    positions: ApplicationPositions,
+    anno_arg_vars: []const Var,
+    env: *Env,
+    region: Region,
+) Allocator.Error!bool {
+    var all_rows = true;
+    for (anno_arg_vars, 0..) |arg_var, index| {
+        const formal = positions.at(index) orelse continue;
+        if (!formal.record_row) continue;
+        var current = arg_var;
+        var guard = types_mod.debug.IterationGuard.init("requireRecordRowArguments");
+        while (true) {
+            guard.tick();
+            switch (self.types.resolveVar(current).desc.content) {
+                .alias => |alias| {
+                    current = self.types.getAliasBackingVar(alias);
+                    continue;
+                },
+                .flex, .rigid => try self.types.requireRecordRow(current),
+                .structure => |flat_type| switch (flat_type) {
+                    .record, .empty_record => {},
+                    .tuple,
+                    .nominal_type,
+                    .fn_pure,
+                    .fn_effectful,
+                    .fn_unbound,
+                    .tag_union,
+                    .empty_tag_union,
+                    => {
+                        try self.reportInvalidAliasRow(.record, arg_var, env, region);
+                        all_rows = false;
+                    },
+                },
+                .field_presence, .err => {},
+            }
+            break;
+        }
+    }
+    return all_rows;
 }
 
 fn validateAliasRows(self: *Self, var_: Var, env: *Env, region: Region) Allocator.Error!bool {
@@ -32159,6 +32218,7 @@ fn stepRecordRow(self: *Self, frame: *RecordRowFrame, env: *Env, region: Region)
                             },
                         },
                         .flex, .rigid => {
+                            try self.types.requireRecordRow(current);
                             frame.open_tail = resolved.var_;
                             return .finished;
                         },
@@ -32996,11 +33056,15 @@ fn stepPatternCheck(
                     },
                     .Rest => {
                         // If this pattern is rest pattern:
-                        // eg { name, ...rest }
+                        // eg { name, ..rest }
                         //               ^^^^
                         //
-                        // Then capture this as the ext var
+                        // Then capture this as the ext var. The binder's
+                        // type is the record's extension, so it must stay a
+                        // record row whatever its uses relate it to
+                        // (design.md "Record Row Variables").
                         _ = try self.unify(destruct_var, field_pattern_var, env);
+                        try self.types.requireRecordRow(field_pattern_var);
                         state.mb_ext_var = field_pattern_var;
                     },
                 }
@@ -59081,6 +59145,10 @@ fn deferredRelationsAlreadySettled(self: *Self, deferred: DeferredConstraintChec
     if (constraints.len == 0) return false;
     const concrete_receiver = self.types.resolveVar(deferred.var_).desc.content == .structure;
     for (constraints) |constraint| {
+        // A requirement a row holds was settled only by being held there; a
+        // queued one is the row asking for it to be decided (design.md
+        // "Methods On Open Rows").
+        if (constraint.receiver == .open_row_value) return false;
         const failure_expr = self.settled_static_dispatch_failure_exprs.get(constraint.fn_var) orelse return false;
         if (failure_expr != self.settledRelationFailureExpr(deferred, constraint)) return false;
         const generated_codec = constraint.fn_name.eql(self.cir.idents.parser_for) or
