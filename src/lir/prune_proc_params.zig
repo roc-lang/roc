@@ -469,6 +469,11 @@ const DefCollector = struct {
         }
         const stmt = pass.store.getCFStmt(@fromBackingInt(self.stmt));
         def.* = if (pureNext(stmt) != null and !PruneJoinParams.readCanFailIn(pass.guarded_reads, stmt)) self.stmt else other_def;
+        // A local an earlier solve already made live has had its
+        // definitions' reads propagated; this one joins them now.
+        if (def.* == self.stmt and pass.live.isSet(@backingInt(local))) {
+            try BodyClone.tryForEachStmtRead(pass.store, stmt, pass, Pass.markLive);
+        }
     }
 };
 
