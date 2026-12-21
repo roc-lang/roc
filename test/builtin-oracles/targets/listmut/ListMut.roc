@@ -296,6 +296,12 @@ ListMut :: {}.{
 		if stats.allocs + stats.reallocs > (if (info.unit) 0 else contract.calls) {
 			return ExtraCalls
 		}
+		ownership(info, contract, stats)
+	}
+
+	## Relaxing a call ceiling must never hide a simultaneous ownership fault.
+	ownership : Info, Contract, Star.Stats -> Fault
+	ownership = |info, contract, stats| {
 		drop = contract.released + contract.discarded
 		out = ones(contract.out_block and !info.unit)
 		lingering = contract.lingering
@@ -464,31 +470,26 @@ ListMut :: {}.{
 		_ => Bool.True
 	}
 
-	require : Fault, Str, Star.Stats => {}
+	require : Fault, Str, Star.Stats -> {}
 	require = |fault, label, stats| {
-		match fault {
-			Correct => {}
-			ExtraCalls => OraclePolicy.check_lss(|{}| crash "${label}: ${Str.inspect(fault)} with ${Str.inspect(stats)}")
-			_ => crash "${label}: ${Str.inspect(fault)} with ${Str.inspect(stats)}"
+		if fault != Correct {
+			crash "${label}: ${Str.inspect(fault)} with ${Str.inspect(stats)}"
 		}
 	}
 
-	## Policy-aware wrapper around `footprint`: under `.boxy` lowering,
-	## the closure passed to `Star.measure!` is allocated by the caller
-	## (`entry_live_allocs` includes +1) and freed inside `Star.measure!`
-	## (`deallocs` includes +1). Adjust only for that single freed closure
-	## when `require` checks a real measurement, keeping `footprint` pure
-	## for `footprint_mutants!`.
+	## Boxy allocates the measurement closure before the window and frees
+	## it inside. Remove that contribution before judging ownership, not
+	## in response to a failed check: a leak could cancel out the free.
+	operation_stats : Star.Stats -> Star.Stats
+	operation_stats = |stats| {
+		closure = OraclePolicy.when_boxy(1.U64, 0)
+		{ ..stats, entry_live_allocs: stats.entry_live_allocs - closure, deallocs: stats.deallocs - closure }
+	}
+
 	footprint_for_policy : Info, Contract, Star.Stats -> Fault
-	footprint_for_policy = |info, contract, stats| {
-		verdict = footprint(info, contract, stats)
-		boxy_verdict =
-			if (verdict == OverFreed or verdict == FreedRetained) and stats.entry_live_allocs > 0 and stats.deallocs > 0 {
-				footprint(info, contract, { ..stats, entry_live_allocs: stats.entry_live_allocs - 1, deallocs: stats.deallocs - 1 })
-			} else {
-				verdict
-			}
-		OraclePolicy.when_boxy(boxy_verdict, verdict)
+	footprint_for_policy = |info, contract, raw_stats| {
+		stats = operation_stats(raw_stats)
+		OraclePolicy.when_lss(footprint(info, contract, stats), ownership(info, contract, stats))
 	}
 
 	## Compare a list with fresh elements made from model values.
@@ -561,13 +562,7 @@ ListMut :: {}.{
 	## Exercise the footprint mutants on one real, accepted measurement.
 	footprint_mutants! : Info, Contract, Star.Stats => {}
 	footprint_mutants! = |info, contract, raw_stats| {
-		boxy_adjusted =
-			if raw_stats.entry_live_allocs > 0 and raw_stats.deallocs > 0 {
-				{ ..raw_stats, entry_live_allocs: raw_stats.entry_live_allocs - 1, deallocs: raw_stats.deallocs - 1 }
-			} else {
-				raw_stats
-			}
-		stats = OraclePolicy.when_boxy(boxy_adjusted, raw_stats)
+		stats = operation_stats(raw_stats)
 		match info.storage {
 			Whole => {
 				if contract.calls == 0 or info.unit {
@@ -577,14 +572,18 @@ ListMut :: {}.{
 					Star.mark!("mutant:copied unique")
 				}
 				if contract.released > 0 and contract.lingering == 0 and stats.deallocs > 0 {
-					if footprint(info, contract, kept_alive(stats)) != Leaked {
+					if ownership(info, contract, kept_alive(stats)) != Leaked {
 						crash "a released element kept alive went undetected"
 					}
 					Star.mark!("mutant:kept released element")
 				}
 			}
 			Aliased if !info.unit and stats.exit_live_allocs > 0 => {
-				if footprint(info, contract, freed_early(stats)) != FreedRetained {
+				both = { ..raw_stats, reallocs: contract.calls + 1 }
+				if footprint_for_policy(info, contract, both) != OraclePolicy.when_lss(ExtraCalls, ReallocShared) {
+					crash "a shared reallocation over budget went undetected"
+				}
+				if ownership(info, contract, freed_early(stats)) != FreedRetained {
 					crash "freeing an element another reference holds went undetected"
 				}
 				Star.mark!("mutant:freed retained element")

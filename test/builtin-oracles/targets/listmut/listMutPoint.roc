@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import ListMut
+import OraclePolicy
 
 ## Point writes and reads: `List.set`, `replace`, `update` and `swap`, which
 ## write in place when the list is unique, and `get`, `subscript`,
@@ -154,7 +155,11 @@ step! = |{ shape, op }, values, carried, kind| {
 			# nothing inside it.
 			witness = (kind.make)(if (i < n) ListMut.at_or_crash(values, i) else v)
 			transform = |item| if (i < n and item == witness) fresh else crash "update applied its function to the wrong element"
-			{ value, stats } = Star.measure!("update", || list.update(i, transform))
+			{ value, stats: measured } = Star.measure!("update", || list.update(i, transform))
+			# Boxy creates and consumes the capturing transform inside
+			# the measurement, in addition to the measurement closure.
+			callback = OraclePolicy.when_boxy(1.U64, 0)
+			stats = { ..measured, allocs: measured.allocs - callback, deallocs: measured.deallocs - callback }
 			ListMut.check_content([witness], [if (i < n) ListMut.at_or_crash(values, i) else v], kind, "update witness")
 			if i < n {
 				result = value ?? crash "update rejected an index inside the list"

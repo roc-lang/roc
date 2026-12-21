@@ -105,10 +105,10 @@ prepended! : ListMut.Info, List(U64), U64, List(a), Star.Stats, ListMut.Kind(a),
 prepended! = |info, values, v, value, stats, kind, label| {
 	n = values.len()
 	expected = [v].concat(values)
-	# A unique slice prepends into the slot before its window, releasing
-	# the hidden element that held it.
+	# Reusing a slice releases the element in the overwritten slot.
+	# Replacement already counts that element in the whole hidden prefix.
 	{ calls, released } = match info.storage {
-		Window({ before, .. }) => { calls: 0, released: before }
+		Window({ before, .. }) => { calls: 0, released: if (stats.allocs == 0) before else 0 }
 		_ => { calls: if (has_room(info)) 0 else 1, released: 0 }
 	}
 	contract = { calls, released, discarded: 0, out_block: value.capacity() > 0, lingering: 0 }
