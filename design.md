@@ -6019,7 +6019,8 @@ bodies; Debug builds check all of them, as "Cache storage" describes):
 - the parse-stage record: the module's tokenizer and parser diagnostics, each
   reduced to the stage, tag, byte region, and found-token tag its report
   renders from, plus the parser's own import inventory (each local import's
-  spelling, base, and parent count, and each package-qualified import name).
+  spelling, base, parent count, and byte region, and each package-qualified
+  import name).
   The parse stage produces these source-local records in the AST rather than in
   the env, and a hit has no AST, so they are stored as an extern header over
   lists of fixed-size records and one name-byte list, read in place; Debug
@@ -6035,8 +6036,8 @@ against its own task inputs on a hit exactly as it does on a miss.
 
 The parse task probes this cache after reading and digesting the source and
 before parsing. A hit first reads the parse-stage record, renders its reports (a
-diagnostic's report reads only the source and the line starts of the env's
-common store), and delivers them with the
+diagnostic's report, like the report of an import that escapes the package
+root, reads only the source and the line starts of the env's common store), and delivers them with the
 discovered imports as a `cached_parse` result. It then loads the env in place
 with a writable type store ("Loading environments in place"); the drain patches
 nodes in place and appends nodes, diagnostics, identifiers, string literals,
@@ -16217,8 +16218,7 @@ cycle's variables becomes `.err` after every report has its snapshot. That
 `.err` is the report's recovery only, which is incomplete wherever lowering
 instantiates a type reaching it (Every Rejection Is Explicit Recovery), so
 the code holding the cycle is retired as well
-(`retireCodeReachingRejectedCycles`). No binding's type reaches the cycle,
-so that code is one region of a single expression: every expression whose
+(`retireCodeReachingRejectedCycles`): every expression whose
 own type, or whose call or dispatch type, reaches the rejected variable is
 an erroneous value; an expression whose types do not but that reads a
 child whose own type does (a `match` its scrutinee and branch patterns, a
@@ -16249,6 +16249,16 @@ then; it is rejected now at the expression that owns it, with no report of
 its own (`Check.retireDispatchesOfRejectedDefs`), exactly as a dispatch to an
 imported definition whose type is an error is rejected at selection. A use by
 name is retired by the erroneous-use sweep the same way.
+
+A variable a binding root's rejection makes `.err` belongs to a class other
+code shares. In `d = Dict.empty().update(1.I64, |value| { before =
+value.ok_or(0) before + 1 })` the cycle is reported at `before`, yet the
+lambda's parameter, the call, `d`, and every value later derived from `d` hold
+the same class. The code reaching it is therefore retired by the same
+`retireCodeReachingRejectedCycles` pass. Pinned by
+`test/snapshots/infinite_type_use_of_rejected_constant.md`,
+`test/snapshots/infinite_type_local_binding_in_constant.md`, and
+`src/compile/test/issue_13640_test.zig`.
 
 Normalization needs no metadata on type variables and adds no work where no
 label repeats: detection rides on the unifier's gather, the key writer's row
@@ -19138,6 +19148,10 @@ Other solved-graph mutations:
   for immediate rejection while the expression frame owns the result;
   deferred rejection follows the expression replacement described under Module
   Completion Boundary and never poisons either shared solved class.
+- `rejectSettledInfiniteTypes` (its own and `checkForInfiniteType`'s
+  `setVarContent(.err)`)—mechanism: diagnostic recovery after an infinite or
+  anonymously recursive type is reported. It breaks each cycle the settled walk
+  found. An error-free program has no cycle, so nothing runs.
 - `retireCallLikeExprWithErroneousOperands` / statement-owned iterator plan
   recovery (`markErroneous`, `markStaticDispatchFnRejected`, and the explicit
   `call_operand_type_error_exprs` table)—mechanism: Erroneous Call Operand Retirement
@@ -36198,15 +36212,24 @@ remain host imports, but the linker must not treat a missing declared export as
 such an import or silently discard it.
 
 A wasm target's `minimum_memory`, `maximum_memory` and `initial_stack_size`
-are sizes `roc_target.wasm_memory` accepts: whole pages from one page to 4 GiB
-for the two memory sizes, and a multiple of the stack alignment below 4 GiB
-for the stack. The platform header is held to those rules where it is read
-(`TargetsConfig.fromAST` for a literal, `resolveCheckedConstants` for a named
-constant), and the `--wasm-memory` and `--wasm-stack-size` flags that override
-it take their accepted values from the same rules. Every size a link receives
-is therefore one both the composed link and wasm-ld can express, so neither
-re-validates a size's form: a link reports only what depends on the program,
-which is a configured size the laid-out program does not fit. Both links
+are sizes `roc_target.wasm_memory` accepts: whole pages from one page to one
+page short of 4 GiB for the two memory sizes, and a multiple of the stack
+alignment below 4 GiB for the stack. A memory of exactly 4 GiB is rejected
+because the address just past its end, `__heap_end`, does not fit in a 32-bit
+pointer and would wrap to 0. The platform header is held to those rules where
+it is read (`TargetsConfig.fromAST` for a literal, `resolveCheckedConstants`
+for a named constant), so `roc check` reports a size outside them as `roc
+build` does, and the `--wasm-memory` and `--wasm-stack-size` flags that
+override it take their accepted values from the same rules. Every size a
+link receives is therefore one both the composed link and wasm-ld can express,
+so neither re-validates a size's form: a link reports only what depends on the program,
+which is a configured size the laid-out program does not fit. Every linked
+module declares a maximum memory (`linker.declaredMaximumMemory`): the
+platform's, or else the largest its stack layout allows, which is one page
+short of 4 GiB with a `global_base`. A program that would need a full 4 GiB is
+therefore reported like any other that does not fit, whichever linker lays it
+out; an `Archive` composed for the platform's own linker reports static data
+that ends past the largest memory the same way. Both links
 report that as the same `wasm_memory_layout` problem; the wasm-ld link reads
 the needed size from wasm-ld's diagnostic, since only the linker lays the
 program out.

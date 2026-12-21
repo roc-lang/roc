@@ -43,7 +43,6 @@ pub const Error = Allocator.Error || lir.CheckedPipeline.LowerResourceError || s
     WasmExecFailed,
     TypeCheckError,
     ParseError,
-    CorruptEmbeddedBuiltins,
     Crash,
     RuntimeError,
     DivisionByZero,
