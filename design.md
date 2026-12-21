@@ -23128,6 +23128,21 @@ structure without mutable field-presence or representation evidence is interned
 directly as Monotype content, without retaining intermediate active snapshots.
 Capture records each settled type once: classes holding the same settled type,
 whichever checked occurrence each was reached through, become one leaf.
+A request capture likewise records equal open structure once: a list, box,
+tuple, record or tag union that carries no evidence of its own takes the id of
+an earlier captured node with the same content over the same captured
+components. Requests that differ only in which equal copies their graph joined
+therefore share one input identity, so each recursive call of a generic
+function, whose checked type is its own copy of the function's type, joins the
+expansion already in progress. Three kinds of node keep their own ids: a
+variable or field-presence cell, which equals only itself; a function or named
+type; and an owned occurrence, a row's tail or a nominal's backing, whose class
+the graph marks when it writes the owner's content. The pins are the monotype
+capture tests "interface request identity gives structurally equal open classes
+one id", "interface request keeps a nominal's backing apart from an equal
+public value", "interface request keeps a row's tail apart from an equal
+public value" and "interface request finds equal structure without comparing
+every type over one variable", and the growth test in `src/compile/test/issue_13806_test.zig`.
 This capture does not finalize the surrounding graph or apply variable defaults.
 Settled leaves retain only their interned identities; storage for open structure
 and producer evidence is proportional to the open portion of the interface.
