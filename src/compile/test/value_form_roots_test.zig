@@ -10,7 +10,7 @@
 
 const std = @import("std");
 const base = @import("base");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const check = @import("check");
 const eval = @import("eval");
 const roc_target = @import("roc_target");
@@ -424,7 +424,7 @@ fn checkApp(allocator: std.mem.Allocator, source: []const u8, imports: []const S
         1,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         CoreCtx.os(allocator, allocator, io),
         strategy,

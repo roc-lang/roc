@@ -304,6 +304,12 @@ test "HTTP header parsing platform derives structural parser without runtime all
     defer allocator.free(overflow_request_count);
     try runServerAndCheckResponse(allocator, output_path, overflow_request_count, invalid_request_count_response);
 
+    for ([_][]const u8{ "2_7", "+1", "-0", "0x1", "1e2" }) |invalid_literal| {
+        const invalid_request_count = try buildInvalidRequestCountRequest(allocator, invalid_literal);
+        defer allocator.free(invalid_request_count);
+        try runServerAndCheckResponse(allocator, output_path, invalid_request_count, invalid_request_count_response);
+    }
+
     const empty_content_length = try buildInvalidContentLengthRequest(allocator, "");
     defer allocator.free(empty_content_length);
     try runServerAndCheckRequestFailure(allocator, output_path, empty_content_length, "BadContentLength");
