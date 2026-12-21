@@ -463,9 +463,10 @@ pub const WorkerKey = union(enum) {
     /// The erased entry of a method bound to a computed callable
     /// (`MethodTargetKind.callable_binding`): it takes the method's
     /// arguments as its argument record, restores the binding's function
-    /// value, and calls it. A dictionary or descriptor holds this entry, so
-    /// composing one never evaluates the binding's root (design.md
-    /// "Procedure Aliases").
+    /// value, and calls it. Its type table is the binding's entry
+    /// wrapper's, at the instance the composing dictionary names. A
+    /// dictionary or descriptor holds this entry, so composing one never
+    /// evaluates the binding's root (design.md "Procedure Aliases").
     callable_eval_entry: CallableEvalBinding,
     /// The static row conversion of `module` from the closed type `from` to
     /// the closed type `to`, whose rows widen `from`'s along the coercion's
@@ -950,9 +951,10 @@ pub const RequirementResolution = union(enum) {
     crash: CrashDictionary,
     /// The dictionary a body's scope holds for scope variable `index`.
     scope_variable: u32,
-    /// The erased entry of a method bound to a computed callable
-    /// (`WorkerKey.callable_eval_entry`), composed with no captures.
-    callable_eval: WorkerId,
+    /// A method bound to a computed callable: its binding's entry wrapper,
+    /// whose own requirements remain, and the erased entry calling the
+    /// wrapper's value (`WorkerKey.callable_eval_entry`).
+    callable_eval: struct { wrapper: WorkerId, entry: WorkerId },
     /// A derived codec or map, which checking selects with its plan at the
     /// dispatch it serves: a requirement resolved from a type alone only
     /// names it.
@@ -980,6 +982,8 @@ pub const DictionaryNode = struct {
 
     pub const Target = struct {
         target: WorkerId,
+        /// The dictionary's code: the target's method entry when null.
+        entry: ?WorkerId = null,
         instance: TargetInstance,
         /// The node of each of `instance.requirements`.
         children: []const u32,
@@ -1042,6 +1046,9 @@ pub const Program = struct {
     static_descs: StaticDescs,
     workers: std.ArrayList(Worker) = .empty,
     worker_ids: std.AutoHashMapUnmanaged(WorkerKey, WorkerId) = .empty,
+    /// Different roots can store the same value at the same type. In a
+    /// module unit those restores name one procedure, not one per root.
+    restores_by_identity: std.AutoHashMapUnmanaged(LIR.ProcIdentity, WorkerId) = .empty,
     worklist: std.ArrayList(WorkerId) = .empty,
     /// The step slots loops hand to slot variants, whose capacities are
     /// filled in once every worker is lowered (`fillStepSlots`).
@@ -1890,6 +1897,7 @@ pub const Program = struct {
         self.modules.deinit();
         self.workers.deinit(self.allocator);
         self.worker_ids.deinit(self.allocator);
+        self.restores_by_identity.deinit(self.allocator);
         self.scope_owner_tables.deinit(self.allocator);
         self.scope_envs.deinit(self.allocator);
         self.worklist.deinit(self.allocator);
@@ -1956,14 +1964,45 @@ pub const Program = struct {
     pub fn callableEvalEntryWorker(self: *Program, module_index: ModuleIndex, binding: CallableEvalBinding) Allocator.Error!WorkerId {
         const key: WorkerKey = .{ .callable_eval_entry = binding };
         if (self.worker_ids.get(key)) |existing| return existing;
-        const template = self.module(binding.module).view.callable_eval_templates.templates[@backingInt(binding.template)];
-        const fn_ty = try self.converter().convert(binding.module, template.checked_fn_root, .{ .module = binding.module, .vars = &.{}, .bound = &.{} });
-        const function = switch (self.store.get(fn_ty)) {
+        // The entry is the binding's value over its entry wrapper's scheme:
+        // its type table holds the wrapper's inputs, which the dictionary
+        // composing it supplies at the dispatch's instantiation.
+        const wrapper = self.worker(try self.callableEvalWrapperScope(binding)).*;
+        const function = switch (self.store.get(wrapper.ret)) {
             .function => |function| function,
             .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .variable => invariant("a method bound to a computed callable has no function type"),
         };
         const params = try self.arena.allocator().dupe(TypeId, self.store.span(function.args));
-        return try self.addErasedWorker(key, module_index, &.{}, params, function.ret, "boxy.callable_eval_entry");
+        const id = try self.addErasedWorker(key, module_index, wrapper.scheme_vars, params, function.ret, "boxy.callable_eval_entry");
+        // The entry runs in its wrapper's scopes, whose descriptors,
+        // dictionaries, and literal arguments it captures.
+        const entry = self.worker(id);
+        entry.dict_scopes = wrapper.dict_scopes;
+        entry.dict_scope_params = wrapper.dict_scope_params;
+        entry.literal_scopes = wrapper.literal_scopes;
+        return id;
+    }
+
+    /// The entry wrapper worker of callable-eval binding `binding`, the
+    /// procedure computing the binding's value, as a scope: queued for
+    /// lowering only when something calls it (`templateWorker`).
+    pub fn callableEvalWrapperScope(self: *Program, binding: CallableEvalBinding) Allocator.Error!WorkerId {
+        const ref = self.callableEvalWrapperRef(binding);
+        return try self.templateScope(self.moduleByKey(.{ .bytes = ref.artifact.bytes }).index, ref.template);
+    }
+
+    /// The worker `callableEvalWrapperScope` made for `binding`'s entry
+    /// wrapper, which exists once the binding's entry does.
+    pub fn callableEvalWrapperId(self: *const Program, binding: CallableEvalBinding) WorkerId {
+        const ref = self.callableEvalWrapperRef(binding);
+        const key: WorkerKey = .{ .template = .{ .module = self.moduleByKey(.{ .bytes = ref.artifact.bytes }).index, .template = ref.template } };
+        return self.worker_ids.get(key) orelse invariant("a computed callable's entry exists without its wrapper's worker");
+    }
+
+    fn callableEvalWrapperRef(self: *const Program, binding: CallableEvalBinding) checked_names.ProcedureTemplateRef {
+        const root = self.module(binding.module).view.callable_eval_templates.templates[@backingInt(binding.template)].root;
+        return self.wrapper_by_root.get(.{ .module = binding.module, .root = root }) orelse
+            invariant("a callable-eval binding's root has no entry wrapper");
     }
 
     pub fn moduleByIdx(self: *const Program, idx: u32) *const types.ModuleView {
@@ -3639,11 +3678,15 @@ pub const Program = struct {
                         continue;
                     },
                     // The entry restores the value when called, so the
-                    // descriptor holds the entry: composing a descriptor
-                    // never evaluates the binding's root.
+                    // descriptor holds the entry at the wrapper's instance
+                    // the override's interface relates: composing a
+                    // descriptor never evaluates the binding's root.
                     .callable_binding => |binding| {
-                        const entry = try self.callableEvalEntryWorker(nominal.decl.module, self.callableEvalBinding(binding));
-                        slot.* = .{ .procedure = .{ .entry = entry, .target = entry, .bound = &.{}, .dicts = &.{} } };
+                        const eval = self.callableEvalBinding(binding);
+                        const entry = try self.callableEvalEntryWorker(nominal.decl.module, eval);
+                        const wrapper = self.callableEvalWrapperId(eval);
+                        const instance = try self.instantiateTarget(wrapper, try self.entryFormal(entry), try self.overrideInterface(method_index, nominal_ty));
+                        slot.* = .{ .procedure = .{ .entry = entry, .target = wrapper, .bound = instance.bound, .dicts = instance.requirements } };
                         continue;
                     },
                 };
@@ -3782,7 +3825,7 @@ pub const Program = struct {
         defer walk.frames.deinit(self.allocator);
         switch (root) {
             .requirement => |requirement| try walk.visit(requirement),
-            .target => |target| try walk.enter(null, target.target, target.instance),
+            .target => |target| try walk.enter(null, target.target, null, target.instance),
         }
         while (walk.frames.items.len > 0) {
             const frame = &walk.frames.items[walk.frames.items.len - 1];
@@ -3837,12 +3880,15 @@ pub const Program = struct {
         fn visit(self: *DictionaryWalk, requirement: DictRequirement) Allocator.Error!void {
             const resolution = try self.program.resolveRequirement(requirement);
             switch (resolution) {
-                .target => |target| try self.enter(requirement, target, try self.program.targetAt(target, requirement.callable)),
-                .structural, .crash, .scope_variable, .derived, .callable_eval => _ = try self.add(.{ .requirement = requirement, .kind = .{ .resolved = resolution } }),
+                .target => |target| try self.enter(requirement, target, null, try self.program.targetAt(target, requirement.callable)),
+                // The wrapper's value is the method: the wrapper takes the
+                // instantiation relating the entry's type to the callable.
+                .callable_eval => |eval| try self.enter(requirement, eval.wrapper, eval.entry, try self.program.instantiateTarget(eval.wrapper, try self.program.entryFormal(eval.entry), requirement.callable)),
+                .structural, .crash, .scope_variable, .derived => _ = try self.add(.{ .requirement = requirement, .kind = .{ .resolved = resolution } }),
             }
         }
 
-        fn enter(self: *DictionaryWalk, requirement: ?DictRequirement, target: WorkerId, instance: TargetInstance) Allocator.Error!void {
+        fn enter(self: *DictionaryWalk, requirement: ?DictRequirement, target: WorkerId, entry: ?WorkerId, instance: TargetInstance) Allocator.Error!void {
             for (self.frames.items) |frame| {
                 const on_path = &self.nodes.items[frame.node].kind.target;
                 if (on_path.target != target or !std.mem.eql(TypeId, on_path.instance.bound, instance.bound)) continue;
@@ -3852,12 +3898,32 @@ pub const Program = struct {
             }
             const node = try self.add(.{ .requirement = requirement, .kind = .{ .target = .{
                 .target = target,
+                .entry = entry,
                 .instance = instance,
                 .children = &.{},
             } } });
             try self.frames.append(self.program.allocator, .{ .node = node });
         }
     };
+
+    /// The function type of a dictionary entry, over its target's scheme
+    /// variables: the method its dictionary is.
+    pub fn entryFormal(self: *Program, entry: WorkerId) Allocator.Error!TypeId {
+        const entry_worker = self.worker(entry).*;
+        return try self.store.intern(.{ .function = .{ .args = entry_worker.params, .ret = entry_worker.ret, .effectful = false } });
+    }
+
+    /// The erased entry of the dictionary a requirement tree's target node
+    /// builds.
+    pub fn targetEntry(self: *Program, target: DictionaryNode.Target) Allocator.Error!WorkerId {
+        return target.entry orelse try self.methodEntryWorker(target.target);
+    }
+
+    /// The function type of the dictionary a requirement tree's target node
+    /// builds, over the target's scheme variables.
+    pub fn targetFormal(self: *Program, target: DictionaryNode.Target) Allocator.Error!TypeId {
+        return try self.entryFormal(target.entry orelse target.target);
+    }
 
     /// `target` instantiated at the callable `callable` its requirement
     /// names (`instantiateTarget`).
@@ -4020,7 +4086,10 @@ pub const Program = struct {
                 .target => |target| switch (target.kind) {
                     .procedure => |procedure| return .{ .target = try self.templateRefWorker(procedure.template) },
                     .structural => |kind| return structuralResolution(kind, requirement.dispatcher),
-                    .callable_binding => |binding| return .{ .callable_eval = try self.callableEvalEntryWorker(requirement.module, self.callableEvalBinding(binding)) },
+                    .callable_binding => |binding| {
+                        const entry = try self.callableEvalEntryWorker(requirement.module, self.callableEvalBinding(binding));
+                        return .{ .callable_eval = .{ .wrapper = self.callableEvalWrapperId(self.callableEvalBinding(binding)), .entry = entry } };
+                    },
                     .local_proc => invariant("a method a local procedure implements belongs to a type declared in a function body, which no type-resolved requirement outside that body names"),
                 },
             };
@@ -4116,6 +4185,7 @@ pub const Program = struct {
     pub fn adapterWorker(self: *Program, outer: WorkerId, from: TypeId, to: TypeId) Allocator.Error!WorkerId {
         const key: WorkerKey = .{ .adapter = .{ .outer = outer, .from = from, .to = to } };
         if (self.worker_ids.get(key)) |existing| return existing;
+
         const outer_worker = self.worker(outer).*;
         const signature = switch (self.store.get(to)) {
             .function => |function| function,
@@ -4487,6 +4557,14 @@ pub const Program = struct {
         if (self.worker_ids.get(key)) |existing| return existing;
         const id: WorkerId = @fromBackingInt(@intCast(self.workers.items.len));
         const identity = try self.generatedWorkerIdentity(key, module_index, @backingInt(id), &.{ty});
+        if (self.moduleUnit() != null) {
+            const entry = try self.restores_by_identity.getOrPut(self.allocator, identity);
+            if (entry.found_existing) {
+                try self.worker_ids.put(self.allocator, key, entry.value_ptr.*);
+                return entry.value_ptr.*;
+            }
+            entry.value_ptr.* = id;
+        }
         return try self.addErasedWorkerWithIdentity(key, module_index, &.{}, &.{}, ty, identity, .isolated);
     }
 
@@ -5157,7 +5235,10 @@ pub const Program = struct {
             .adapter, .default => Tables.InputLayout.flat(.{ .descs = @intCast(target.scheme_vars.len) }),
             .method_entry => |entry_target| self.inputLayout(entry_target),
             .structural, .structural_map => Tables.InputLayout.flat(.{ .descs = target.structural_descs }),
-            .literal_thunk, .root_slot, .root_restore, .root, .static_data, .inline_literal, .crash_dictionary, .convert, .callable_eval_entry => .{},
+            // The entry's table is its binding's entry wrapper's
+            // (`callableEvalEntryWorker`), which exists once the entry does.
+            .callable_eval_entry => |binding| self.inputLayout(self.callableEvalWrapperId(binding)),
+            .literal_thunk, .root_slot, .root_restore, .root, .static_data, .inline_literal, .crash_dictionary, .convert => .{},
         };
     }
 

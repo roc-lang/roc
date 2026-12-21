@@ -932,7 +932,7 @@ pub const StaticDescs = struct {
         for (tree, 0..) |node, position| {
             switch (node.kind) {
                 .target => |target| {
-                    entries[position] = if (position == 0 and root_entry != null) root_entry.? else try program_.methodEntryWorker(target.target);
+                    entries[position] = if (position == 0 and root_entry != null) root_entry.? else try program_.targetEntry(target);
                     const entry = program_.worker(entries[position]).*;
                     modules[position] = entry.module;
                     for (target.children) |child| modules[child] = entry.module;
@@ -962,11 +962,7 @@ pub const StaticDescs = struct {
                     },
                     .derived => types.invariant("a closed requirement tree names a derived codec or map, which checking records with its plan at the dispatch it serves"),
                     .scope_variable => types.invariant("a closed requirement tree names a scope variable"),
-                    .callable_eval => |entry| {
-                        self.extra_nodes += 1;
-                        nodes[position] = try self.staticCallableOf(owner, 16 + self.extra_nodes, program_.worker(entry).proc, &.{});
-                    },
-                    .target => types.invariant("a dictionary's target requirement is not a resolved node"),
+                    .target, .callable_eval => types.invariant("a dictionary's target requirement is not a resolved node"),
                 },
                 .back_edge => |head| nodes[position] = nodes[head],
             }
@@ -985,9 +981,7 @@ pub const StaticDescs = struct {
                 .back_edge => |head| tree[head].kind.target,
                 .resolved => continue,
             };
-            const target_worker = program_.worker(target.target).*;
-            const own_fn = try program_.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
-            const own_ty = try program_.substitute(self.allocator, own_fn, target.instance.bound);
+            const own_ty = try program_.substitute(self.allocator, try program_.targetFormal(target), target.instance.bound);
             switch (try program_.storageDifference(own_ty, requirement.callable)) {
                 .none => {},
                 .function => {

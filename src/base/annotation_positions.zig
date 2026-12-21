@@ -14,27 +14,42 @@ pub const Positions = packed struct(u8) {
     same: bool = false,
     /// An occurrence stands at the reference's flipped polarity.
     opposite: bool = false,
-    padding: u5 = 0,
+    /// An occurrence is the whole body of a transparent declaration, so an
+    /// argument substituted for it stands exactly where the reference does.
+    whole_body: bool = false,
+    /// An occurrence stands after a record's `..`, so an argument substituted
+    /// for it must be a record row.
+    record_row: bool = false,
+    padding: u3 = 0,
 
     fn join(self: Positions, other: Positions) Positions {
         return @bitCast(@as(u8, @bitCast(self)) | @as(u8, @bitCast(other)));
-    }
-
-    fn hasSide(self: Positions) bool {
-        return self.same or self.opposite;
     }
 
     fn swap(self: Positions) Positions {
         return .{ .used = self.used, .same = self.opposite, .opposite = self.same };
     }
 
+    /// The sides alone, for a child that stands inside the type at this
+    /// position rather than being it.
+    fn nested(self: Positions) Positions {
+        return .{ .used = self.used, .same = self.same, .opposite = self.opposite };
+    }
+
     /// Where an argument substituted for this formal stands, given where the
     /// reference itself stands.
     fn compose(self: Positions, reference: Positions) Positions {
         var result: Positions = .{};
-        if (self.same) result = result.join(reference);
-        if (self.opposite) result = result.join(reference.swap());
+        if (self.same) result = result.join(reference.nested());
+        if (self.opposite) result = result.join(reference.nested().swap());
+        result.whole_body = self.whole_body and reference.whole_body;
+        result.record_row = self.record_row or (self.whole_body and reference.record_row);
         return result;
+    }
+
+    /// Whether two formals give their arguments the same polarities.
+    pub fn sameSides(self: Positions, other: Positions) bool {
+        return self.used == other.used and self.same == other.same and self.opposite == other.opposite;
     }
 
     /// Whether the declaration body never names this formal.
@@ -77,13 +92,20 @@ pub fn Solver(comptime Adapter: type) type {
             leaf,
             invalid,
             formal: usize,
+            /// A parenthesized annotation, which stands where its contents do.
+            group: Adapter.Annotation,
             children: []const Adapter.Annotation,
+            /// A record's field types, and the annotation after its `..`.
+            record: struct { fields: []const Adapter.Annotation, ext: ?Adapter.Annotation },
             function: struct { args: []const Adapter.Annotation, ret: Adapter.Annotation },
             apply: struct { reference: Reference, args: []const Adapter.Annotation },
         };
         const Declaration = struct {
             key: Adapter.Key,
             body: Adapter.Annotation,
+            /// Whether a reference stands for the body itself: an alias, but
+            /// not a nominal type.
+            transparent: bool,
             positions: []Positions,
             /// Declarations whose bodies reference this one, so they are
             /// re-solved whenever its positions grow.
@@ -120,7 +142,7 @@ pub fn Solver(comptime Adapter: type) type {
             @memset(positions, .{});
             const index = self.declarations.items.len;
             try self.by_declaration.put(self.allocator, key, index);
-            try self.declarations.append(self.allocator, .{ .key = key, .body = declaration.body, .positions = positions });
+            try self.declarations.append(self.allocator, .{ .key = key, .body = declaration.body, .transparent = declaration.transparent, .positions = positions });
             return index;
         }
 
@@ -135,16 +157,15 @@ pub fn Solver(comptime Adapter: type) type {
         /// Walk one declaration body. Discovery records usedness and the
         /// declarations each body references; solving joins every
         /// occurrence's position into the formal's equation and reports
-        /// whether the declaration's positions grew.
+        /// whether the declaration's positions grew. An argument whose formal
+        /// has no side is still walked: it adds no side, and an application
+        /// written there makes the same demands on its record rows.
         fn evaluate(self: *Self, index: usize, phase: Phase) Allocator.Error!bool {
             const key = self.declarations.items[index].key;
             var changed = false;
             self.pending.clearRetainingCapacity();
-            try self.push(self.declarations.items[index].body, .{ .same = true });
+            try self.push(self.declarations.items[index].body, .{ .same = true, .whole_body = self.declarations.items[index].transparent });
             while (self.pending.pop()) |item| {
-                // Below an argument whose formal has no side yet, nothing
-                // occurs; discovery still visits it for usedness.
-                if (phase == .solve and !item.positions.hasSide()) continue;
                 switch (try self.adapter.node(key, item.annotation)) {
                     .formal => |formal| {
                         const positions = self.declarations.items[index].positions;
@@ -156,13 +177,23 @@ pub fn Solver(comptime Adapter: type) type {
                         changed = changed or @as(u8, @bitCast(old)) != @as(u8, @bitCast(joined));
                         positions[formal] = joined;
                     },
-                    .children => |children| try self.pushSlice(children, item.positions),
+                    .group => |inner| try self.push(inner, item.positions),
+                    .children => |children| try self.pushSlice(children, item.positions.nested()),
+                    .record => |record| {
+                        const inside = item.positions.nested();
+                        try self.pushSlice(record.fields, inside);
+                        if (record.ext) |ext| {
+                            var row = inside;
+                            row.record_row = true;
+                            try self.push(ext, row);
+                        }
+                    },
                     .function => |func| {
-                        try self.pushSlice(func.args, item.positions.swap());
-                        try self.push(func.ret, item.positions);
+                        try self.pushSlice(func.args, item.positions.nested().swap());
+                        try self.push(func.ret, item.positions.nested());
                     },
                     .apply => |apply| switch (apply.reference) {
-                        .builtin => try self.pushSlice(apply.args, item.positions),
+                        .builtin => try self.pushSlice(apply.args, item.positions.nested()),
                         .invalid => self.invalid = true,
                         .declaration => |target_key| {
                             const target_index = (try self.register(target_key)) orelse {
@@ -185,7 +216,7 @@ pub fn Solver(comptime Adapter: type) type {
                                 // reference's argument storage at the
                                 // reference's own position. Usedness is
                                 // complete before solving begins.
-                                const argument_positions = if (phase == .discover or target.isUnused()) item.positions else target.compose(item.positions);
+                                const argument_positions = if (phase == .discover or target.isUnused()) item.positions.nested() else target.compose(item.positions);
                                 try self.push(arg, argument_positions);
                             }
                         },
@@ -214,8 +245,8 @@ pub fn Solver(comptime Adapter: type) type {
             }
             if (self.invalid) return;
             // Least fixed point: positions only grow, each formal has two
-            // sides, and a declaration is re-solved only when one it
-            // references grew.
+            // sides and two row facts to gain, and a declaration is re-solved
+            // only when one it references grew.
             for (0..self.declarations.items.len) |decl_index| try self.enqueue(decl_index);
             while (self.worklist.pop()) |decl_index| {
                 self.declarations.items[decl_index].queued = false;
