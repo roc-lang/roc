@@ -215,13 +215,13 @@ test "hosted declarations the platform header omits report in module order, then
         rest = name[end..];
     }
     try std.testing.expectEqualStrings(
-        \\Zoo.walk!
-        \\Zoo.feed!
-        \\Zoo.call!
-        \\Art.paint!
-        \\Art.carve!
-        \\Art.trace!
-        \\Art.blend!
+        \\Zoo.walk
+        \\Zoo.feed
+        \\Zoo.call
+        \\Art.paint
+        \\Art.carve
+        \\Art.trace
+        \\Art.blend
         \\
     , reported.written());
 }
