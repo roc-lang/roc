@@ -32,7 +32,7 @@ const MkSafeMultiList = collections.SafeMultiList;
 test {
     // If your changes caused this number to go down, great! Please update it to the lower number.
     // If it went up, please make sure your changes are absolutely required!
-    // A rank counts nested generalization scopes in 14 bits. Source nesting
+    // A rank counts nested generalization scopes in 13 bits. Source nesting
     // scopes deeper than `Rank.deepest` is reported as a problem, and the
     // scopes past it are checked without being generalized
     // (`VarPool.pushRank`).
@@ -351,7 +351,7 @@ pub const Descriptor = struct {
     /// marker, and the other kinds' empty-tag-union, host-row and
     /// annotated-union marks. A flag that has no bit on a kind is false on
     /// it: setting it there is a compiler bug (`pack`).
-    pub const FlagBits = packed struct(u12) {
+    pub const FlagBits = packed struct(u13) {
         frozen: bool = false,
         static_dispatch_rejected: bool = false,
         default_decided: bool = false,
@@ -359,6 +359,8 @@ pub const Descriptor = struct {
         bounded_row_ext: bool = false,
         deferred_callable: bool = false,
         annotation_tag_ext: bool = false,
+        /// Only ever set on an empty tag union.
+        unlisted_tags_tail: bool = false,
         /// `FlexBits` on a flex, `OtherBits` on every other kind.
         by_kind: u5 = 0,
 
@@ -400,9 +402,7 @@ pub const Descriptor = struct {
             };
         };
 
-        /// The bits every kind but a flex has. An unlisted-tags tail is
-        /// never annotated and never uncommitted, so it is stored as both of
-        /// those marks at once, a pair no other class holds.
+        /// The bits every kind but a flex has.
         pub const OtherBits = packed struct(u5) {
             host_fixed_row: bool = false,
             compared_plain: bool = false,
@@ -416,9 +416,6 @@ pub const Descriptor = struct {
         pub fn pack(kind: ContentKind, flags: DescriptorFlags, literal: Flex.Literal) FlagBits {
             std.debug.assert(kind == .flex or !flags.flexOnly());
             std.debug.assert(!flags.unlisted_tags_tail or (kind == .empty_tag_union and !flags.annotation_tag_union and !flags.uncommitted_tag_tail));
-            // An annotation's union is committed, so the pair that stores an
-            // unlisted-tags tail means nothing else.
-            std.debug.assert(!(flags.annotation_tag_union and flags.uncommitted_tag_tail));
             std.debug.assert(kind != .flex or !flags.nonFlexOnly());
             return .{
                 .frozen = flags.frozen,
@@ -428,14 +425,15 @@ pub const Descriptor = struct {
                 .bounded_row_ext = flags.bounded_row_ext,
                 .deferred_callable = flags.deferred_callable,
                 .annotation_tag_ext = flags.annotation_tag_ext,
+                .unlisted_tags_tail = flags.unlisted_tags_tail,
                 .by_kind = if (kind == .flex) @bitCast(FlexBits{
                     .tail = FlexBits.Tail.of(flags),
                     .literal = literal,
                 }) else @bitCast(OtherBits{
                     .host_fixed_row = flags.host_fixed_row,
                     .compared_plain = flags.compared_plain,
-                    .annotation_tag_union = flags.annotation_tag_union or flags.unlisted_tags_tail,
-                    .uncommitted_tag_tail = flags.uncommitted_tag_tail or flags.unlisted_tags_tail,
+                    .annotation_tag_union = flags.annotation_tag_union,
+                    .uncommitted_tag_tail = flags.uncommitted_tag_tail,
                     .requires_tag_row = flags.requires_tag_row,
                 }),
             };
@@ -451,6 +449,7 @@ pub const Descriptor = struct {
                 .bounded_row_ext = self.bounded_row_ext,
                 .deferred_callable = self.deferred_callable,
                 .annotation_tag_ext = self.annotation_tag_ext,
+                .unlisted_tags_tail = self.unlisted_tags_tail,
             };
             if (kind == .flex) {
                 const flex = self.flexBits();
@@ -462,10 +461,8 @@ pub const Descriptor = struct {
                 const other = self.otherBits();
                 flags.host_fixed_row = other.host_fixed_row;
                 flags.compared_plain = other.compared_plain;
-                const unlisted = other.annotation_tag_union and other.uncommitted_tag_tail;
-                flags.annotation_tag_union = other.annotation_tag_union and !unlisted;
-                flags.uncommitted_tag_tail = other.uncommitted_tag_tail and !unlisted;
-                flags.unlisted_tags_tail = unlisted;
+                flags.annotation_tag_union = other.annotation_tag_union;
+                flags.uncommitted_tag_tail = other.uncommitted_tag_tail;
                 flags.requires_tag_row = other.requires_tag_row;
             }
             return flags;
@@ -814,7 +811,7 @@ pub const ContentKind = enum(u4) {
 ///
 /// Keeping track of ranks makes type inference faster.
 ///
-pub const Rank = enum(u14) {
+pub const Rank = enum(u13) {
     /// When the corresponding type is generic, like in `List.len`.
     generalized = 0,
     outermost = 1,
@@ -823,7 +820,7 @@ pub const Rank = enum(u14) {
     /// own (`VarPool.pushRank`): the scope is checked at this rank and not
     /// generalized, after the module reports that its definitions nest too
     /// deeply.
-    deepest = std.math.maxInt(u14),
+    deepest = std.math.maxInt(u13),
     _,
 
     /// Get the lowest rank
@@ -2171,9 +2168,7 @@ test "a descriptor word keeps each flag alone on every kind it applies to" {
 }
 
 test "a descriptor word keeps every flag its kind holds at once" {
-    // An annotation's union is never uncommitted, so each word holds one of
-    // the two.
-    for ([_]bool{ false, true }) |annotated| for (std.enums.values(ContentKind)) |kind| {
+    for (std.enums.values(ContentKind)) |kind| {
         var all: DescriptorFlags = .{};
         inline for (@typeInfo(DescriptorFlags).@"struct".field_names) |field_name| {
             const flag = @field(std.meta.FieldEnum(DescriptorFlags), field_name);
@@ -2181,16 +2176,15 @@ test "a descriptor word keeps every flag its kind holds at once" {
         }
         // A flex cannot be both a record tail and a tag tail.
         if (kind == .flex) all.requires_tag_row = false;
-        if (annotated) all.uncommitted_tag_tail = false else all.annotation_tag_union = false;
         const literal: Flex.Literal = if (kind == .flex) .quote else .none;
         const word = Descriptor.Word.init(kind, all, literal, Rank.deepest);
         try std.testing.expectEqual(all, word.flags());
         try std.testing.expectEqual(literal, word.literal());
         try std.testing.expectEqual(Rank.deepest, word.rank);
         try std.testing.expect(!word.marked());
-    };
-    // An unlisted-tags tail holds every flag but the two marks it is stored
-    // as.
+    }
+    // An unlisted-tags tail holds every flag but the annotated and
+    // uncommitted marks, which no such tail has.
     var unlisted: DescriptorFlags = .{};
     inline for (@typeInfo(DescriptorFlags).@"struct".field_names) |field_name| {
         const flag = @field(std.meta.FieldEnum(DescriptorFlags), field_name);
