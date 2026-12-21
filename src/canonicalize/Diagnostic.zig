@@ -475,6 +475,11 @@ pub const Diagnostic = union(enum) {
     break_outside_loop: struct {
         region: Region,
     },
+    /// An `expect!` written anywhere but the top level of a module or of a
+    /// module-visible associated block.
+    effectful_expect_not_top_level: struct {
+        region: Region,
+    },
     infinite_loop_never_exits: struct {
         region: Region,
     },
@@ -631,6 +636,7 @@ pub const Diagnostic = union(enum) {
             .type_var_starting_with_dollar => |d| d.region,
             .underscore_in_type_declaration => |d| d.region,
             .break_outside_loop => |d| d.region,
+            .effectful_expect_not_top_level => |d| d.region,
             .infinite_loop_never_exits => |d| d.region,
             .trailing_try_suffix => |d| d.region,
             .return_outside_fn => |d| d.region,
