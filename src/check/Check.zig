@@ -20265,8 +20265,9 @@ fn rejectTopLevelDestructure(self: *Self, def: CIR.Def, diagnostic: CIR.Diagnost
 }
 
 /// Record a top-level value that always crashes and is unannotated, or
-/// annotated only erroneously. Its name binds nothing, and a selected root of its own evaluates its right-hand side for
-/// its effects, up to where it crashes, and archives nothing.
+/// annotated only erroneously. Its name binds nothing, and a selected root of
+/// its own evaluates its right-hand side for its effects, up to where it
+/// crashes, and archives nothing.
 fn recordValuelessTopLevelValue(self: *Self, def: CIR.Def) Allocator.Error!void {
     try self.markErroneousValuePattern(def.pattern);
     try self.selected_hoisted_roots.append(self.gpa, .{
@@ -37868,8 +37869,6 @@ const IteratorLoopExpr = struct {
 /// still awaits `rejectTopLevelDestructure`.
 const DestructureRetirement = enum { pending, retired };
 
-/// A `for` loop whose iterable a later judgment may still reject (see
-/// `late_rejectable_for_loops`).
 /// A consumer of one operand's value that `late_rejectable_operand_consumers`
 /// records.
 const LateRejectableOperandConsumer = union(enum) {
@@ -37879,6 +37878,8 @@ const LateRejectableOperandConsumer = union(enum) {
     statement: struct { statement: CIR.Statement.Idx, operand: CIR.Expr.Idx },
 };
 
+/// A `for` loop whose iterable a later judgment may still reject (see
+/// `late_rejectable_for_loops`).
 const LateRejectableForLoop = struct {
     owner: union(enum) {
         statement: CIR.Statement.Idx,
