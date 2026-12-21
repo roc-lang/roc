@@ -4914,6 +4914,13 @@ directly inside an `expect` to a var declared outside it reports
 In CIR, the statement form is an `s_reassign` of the var's pattern to the
 method call, and the value form is an `e_block` holding an `s_reassign` of the
 tuple pattern `(#var_update_N, $x)` followed by a lookup of `#var_update_N`.
+When the value form is the whole right side of an unannotated `name = ...`,
+`Can` instead emits the `s_reassign` of `(name, $x)` that
+`(name, $x) = $x.f(args)` produces, with no block, temporary, or lookup. This
+is by far the most common place for the value form, and the block costs the
+checker real work for every call (in a ReleaseFast compiler, about 18,000
+instructions per call in `roc check`). With an annotation, the declaration
+keeps the block form so that the annotation applies to `name`.
 `s_reassign` records which source form produced it (`ReassignForm`:
 `assignment`, `var_update_statement`, or `var_update_expression`). Only error
 reporting reads it: when the method's result does not fit, the checker reports

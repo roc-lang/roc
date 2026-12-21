@@ -11845,13 +11845,19 @@ fn scheduleVarUpdateRejected(
     syntax: VarUpdateCallSyntax,
     rejection: VarUpdateRejection,
     sink: ?VarUpdateStatementSink,
+    as_child: bool,
 ) std.mem.Allocator.Error!void {
-    try stacks.push(.finish_var_update_rejected, frame_allocator, .{
+    const finish: ExprFinishVarUpdateRejectedWork = .{
         .rejection = rejection,
         .sink = sink,
         .region = syntax.region,
         .discarded = self.varUpdateDiscardedChildren(syntax, true),
-    });
+    };
+    if (as_child) {
+        try stacks.pushChild(.finish_var_update_rejected, frame_allocator, finish);
+    } else {
+        try stacks.push(.finish_var_update_rejected, frame_allocator, finish);
+    }
     try self.scheduleVarUpdateDiscardedChildren(stacks, frame_allocator, syntax, true);
 }
 
@@ -11864,19 +11870,38 @@ fn scheduleVarUpdateCallExpr(
     frame_allocator: std.mem.Allocator,
     syntax: VarUpdateCallSyntax,
 ) std.mem.Allocator.Error!void {
-    switch (try self.resolveVarUpdateTarget(syntax.call.target)) {
+    try self.scheduleResolvedVarUpdateCallExpr(stacks, frame_allocator, syntax, try self.resolveVarUpdateTarget(syntax.call.target), false);
+}
+
+/// Schedules a var update call used as an expression whose target is already
+/// resolved. `as_child` stores the result as a child of the work pushed
+/// before it.
+fn scheduleResolvedVarUpdateCallExpr(
+    self: *Self,
+    stacks: *ExprKernelWork,
+    frame_allocator: std.mem.Allocator,
+    syntax: VarUpdateCallSyntax,
+    target: VarUpdateTarget,
+    as_child: bool,
+) std.mem.Allocator.Error!void {
+    switch (target) {
         .write => |pattern_idx| {
-            try stacks.push(.finish_var_update_call_expr, frame_allocator, .{
+            const finish: ExprFinishVarUpdateCallExprWork = .{
                 .pattern_idx = pattern_idx,
                 .region = syntax.region,
-            });
+            };
+            if (as_child) {
+                try stacks.pushChild(.finish_var_update_call_expr, frame_allocator, finish);
+            } else {
+                try stacks.push(.finish_var_update_call_expr, frame_allocator, finish);
+            }
             try self.scheduleVarUpdateMethodCall(stacks, frame_allocator, syntax);
         },
         .rejected_write => |rejected| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = switch (rejected.rejection) {
             .across_function_boundary, .in_expect => |diagnostic| diagnostic,
-        } }, null),
-        .not_var => |diagnostic| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = diagnostic }, null),
-        .unbound => |ident| try self.scheduleVarUpdateUnboundTarget(stacks, frame_allocator, syntax, ident, false),
+        } }, null, as_child),
+        .not_var => |diagnostic| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = diagnostic }, null, as_child),
+        .unbound => |ident| try self.scheduleVarUpdateUnboundTarget(stacks, frame_allocator, syntax, ident, as_child),
     }
 }
 
@@ -11927,8 +11952,8 @@ fn scheduleVarUpdateStatement(
         .rejected_write => |rejected| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .write_statement = .{
             .pattern_idx = rejected.pattern_idx,
             .rejection = rejected.rejection,
-        } }, sink),
-        .not_var => |diagnostic| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = diagnostic }, sink),
+        } }, sink, false),
+        .not_var => |diagnostic| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = diagnostic }, sink, false),
         .unbound => |ident| {
             switch (sink) {
                 .block => |b| try stacks.push(.finish_block_expr_stmt, frame_allocator, .{
@@ -12072,7 +12097,7 @@ fn scheduleBlockDeclContinuation(
     }
     self.scratch_reassign_targets.clearFrom(reassign_targets_start);
 
-    try stacks.push(.finish_block_decl_stmt, frame_allocator, .{
+    var finish: ExprFinishBlockDeclStmtWork = .{
         .block = block,
         .next = next,
         .region = region,
@@ -12084,7 +12109,31 @@ fn scheduleBlockDeclContinuation(
         .saved_current_local_def_ident = saved_current_local_def_ident,
         .saved_current_local_def_index = saved_current_local_def_index,
         .type_var_scope = type_var_scope,
-    });
+    };
+
+    // `name = $x->f(args)` is `(name, $x) = $x.f(args)`: the pair is
+    // destructured into the name directly, with no block around the call
+    // (design.md "Var Update Calls").
+    const plain_name = ast_decl_pattern == .ident and !pattern_reused_existing_var and mb_validated_anno == null;
+    if (plain_name) {
+        if (self.varUpdateCallSyntax(d.body)) |syntax| {
+            const target = try self.resolveVarUpdateTarget(syntax.call.target);
+            switch (target) {
+                .write => |var_pattern| {
+                    finish.var_update_var = var_pattern;
+                    try stacks.push(.finish_block_decl_stmt, frame_allocator, finish);
+                    try self.scheduleVarUpdateMethodCall(stacks, frame_allocator, syntax);
+                },
+                .rejected_write, .not_var, .unbound => {
+                    try stacks.push(.finish_block_decl_stmt, frame_allocator, finish);
+                    try self.scheduleResolvedVarUpdateCallExpr(stacks, frame_allocator, syntax, target, true);
+                },
+            }
+            return;
+        }
+    }
+
+    try stacks.push(.finish_block_decl_stmt, frame_allocator, finish);
     try stacks.push(.parse, frame_allocator, .{ .idx = d.body, .target = .scratch });
 }
 
@@ -14675,7 +14724,19 @@ fn runExprKernel(
             const result_start = child_slots.items.len - 1;
             const expr = child_slots.items[result_start].expr;
             self.debugAssertLocalFunctionDeclRecorded(state.ast_stmt_idx, state.pattern_idx, expr.idx);
-            const stmt_idx = if (state.pattern_reused_existing_var)
+            const stmt_idx = if (state.var_update_var) |var_pattern| blk: {
+                const patterns_top = self.env.store.scratchPatternTop();
+                try self.env.store.addScratchPattern(state.pattern_idx);
+                try self.env.store.addScratchPattern(var_pattern);
+                const pair_pattern = try self.env.addPattern(Pattern{ .tuple = .{
+                    .patterns = try self.env.store.patternSpanFrom(patterns_top),
+                } }, state.region);
+                break :blk try self.env.addStatement(Statement{ .s_reassign = .{
+                    .pattern_idx = pair_pattern,
+                    .expr = expr.idx,
+                    .form = .var_update_expression,
+                } }, state.region);
+            } else if (state.pattern_reused_existing_var)
                 try self.env.addStatement(Statement{ .s_reassign = .{
                     .pattern_idx = state.pattern_idx,
                     .expr = expr.idx,
@@ -18557,6 +18618,9 @@ const ExprFinishBlockDeclStmtWork = struct {
     saved_current_local_def_ident: ?Ident.Idx,
     saved_current_local_def_index: ?u32,
     type_var_scope: ?TypeVarScopeIdx,
+    /// The `var` a body written as `$x->f(args)` updates. The statement then
+    /// destructures the method's pair into the declared name and the var.
+    var_update_var: ?Pattern.Idx = null,
 };
 
 const ExprBlockWhileAfterCondWork = struct {
