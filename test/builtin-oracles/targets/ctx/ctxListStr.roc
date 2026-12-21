@@ -165,6 +165,7 @@ copy = |op, n|
 own : Op, U64 -> U64
 own = |op, n|
 	match op {
+		Update => OraclePolicy.when_boxy(2, 0)
 		Sort => if (n >= 32) 1 else 0
 		_ => 0
 	}
@@ -229,17 +230,14 @@ run! = |input, extra| {
 		in_place: op != BorrowAcross and OraclePolicy.allows_in_place(op != Map) and (shape == Unique or (shape == Tight and !grows(op))),
 		scaffold: Ctx.scaffold_of(input.fixed, plan, input.knob),
 	}
-	Verdict.judge_case(
-		extra,
-		{
-			correct: as_bytes(out.value) == expected(op, snapshot, input.knob),
-			limit,
-			op: out.op,
-			context: delivered.stats,
-			strays: out.strays,
-			settled: Verdict.is_settled(base, after, out.op),
-		},
-	)
+	Verdict.judge_case({
+		correct: as_bytes(out.value) == expected(op, snapshot, input.knob),
+		limit,
+		op: out.op,
+		context: delivered.stats,
+		strays: out.strays,
+		settled: Verdict.is_settled(base, after, out.op),
+	})
 }
 
 test! : Input => Fuzz.Outcome

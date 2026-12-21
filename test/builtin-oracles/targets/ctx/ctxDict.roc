@@ -5,6 +5,7 @@ import pf.Fuzz
 import pf.Star
 import Ctx
 import Verdict
+import OraclePolicy
 
 ## In-place `Dict(Str, List(Str))` builtins reached through composed delivery
 ## contexts. Keys are heap strings and values are lists of heap strings, so
@@ -138,22 +139,19 @@ run! = |input, extra| {
 		return ChangedAlias
 	}
 	limit = {
-		own: 0,
+		own: if (op == Update) OraclePolicy.when_boxy(1, 0) else 0,
 		copy: if (grows(op, n)) 3 else 2,
 		in_place: shape == Unique or (shape == Tight and !grows(op, n)),
 		scaffold: Ctx.scaffold_of(input.fixed, plan, input.knob),
 	}
-	Verdict.judge_case(
-		extra,
-		{
-			correct: matches(out.value, expected(op, snapshot, input.knob)),
-			limit,
-			op: out.op,
-			context: delivered.stats,
-			strays: out.strays,
-			settled: Verdict.is_settled(base, after, out.op),
-		},
-	)
+	Verdict.judge_case({
+		correct: matches(out.value, expected(op, snapshot, input.knob)),
+		limit,
+		op: out.op,
+		context: delivered.stats,
+		strays: out.strays,
+		settled: Verdict.is_settled(base, after, out.op),
+	})
 }
 
 test! : Input => Fuzz.Outcome

@@ -105,17 +105,14 @@ run! = |input, extra| {
 		in_place: shape == Unique or (shape == Tight and !grows),
 		scaffold: Ctx.scaffold_of(input.fixed, plan, input.knob),
 	}
-	Verdict.judge_case(
-		extra,
-		{
-			correct: matches(out.value, expected(op, n, input.knob)),
-			limit,
-			op: out.op,
-			context: delivered.stats,
-			strays: out.strays,
-			settled: Verdict.is_settled(base, after, out.op),
-		},
-	)
+	Verdict.judge_case({
+		correct: matches(out.value, expected(op, n, input.knob)),
+		limit,
+		op: out.op,
+		context: delivered.stats,
+		strays: out.strays,
+		settled: Verdict.is_settled(base, after, out.op),
+	})
 }
 
 test! : Input => Fuzz.Outcome

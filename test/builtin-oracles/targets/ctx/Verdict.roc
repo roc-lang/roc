@@ -43,44 +43,26 @@ Verdict :: {}.{
 	## statement, and the whole route's allocations. A copy forced by an alias
 	## the route keeps also leaves the live count off after the statement, so
 	## the operation's own allocations are judged first.
-	judge : Observed -> Report
-	judge = |o| {
+	judge_case : Observed -> Report
+	judge_case = |o| {
 		ceiling = o.limit.own + (if (o.limit.in_place) 0 else o.limit.copy)
+		# A removal can free more allocations than a copy costs.
+		# Check the copy itself, not just the net live-count change.
+		over = o.op.allocs + o.op.reallocs > ceiling
 		if !o.correct {
 			Wrong
-		} else if o.op.allocs + o.op.reallocs > ceiling or (o.limit.in_place and o.op.exit_live_allocs > o.op.entry_live_allocs) {
+		} else if OraclePolicy.lss_violated(over)
+			or (o.limit.in_place and (over or o.op.exit_live_allocs + OraclePolicy.when_boxy(1, 0) > o.op.entry_live_allocs)) {
 			Copied
 		} else if o.strays != 0 {
 			Late
 		} else if !o.settled {
 			Unsettled
-		} else if o.context.allocs + o.context.reallocs > o.limit.scaffold + ceiling {
+		} else if OraclePolicy.lss_violated(o.context.allocs + o.context.reallocs > o.limit.scaffold + ceiling) {
 			OverBudget
 		} else {
 			Correct
 		}
-	}
-
-	## Policy-aware wrapper for real deliveries: preserves correctness, late-drop
-	## checkpoints, and settled live-count checks even when LSS call/byte ceilings
-	## are disabled (e.g. under `--opt=dev`, `--opt=size`, or `--specialize=no`),
-	## while mutant witness runs (`extra != []`) always use the strict `judge`.
-	judge_case : List(Ctx.Step), Observed -> Report
-	judge_case = |extra, o| {
-		_ = extra
-		relaxed =
-			if !o.correct {
-				Wrong
-			} else if o.limit.in_place and o.op.exit_live_allocs + OraclePolicy.when_boxy(1, 0) > o.op.entry_live_allocs {
-				Copied
-			} else if o.strays != 0 {
-				Late
-			} else if !o.settled {
-				Unsettled
-			} else {
-				Correct
-			}
-		OraclePolicy.when_lss(judge(o), relaxed)
 	}
 
 	is_settled : U64, U64, Star.Stats -> Bool
@@ -91,15 +73,12 @@ Verdict :: {}.{
 	}
 
 	check_late! : ({} => Report) => {}
-	check_late! = |probe!|
-		OraclePolicy.check_non_boxy!(
-			|{}| {
-				if probe!({}) != Late {
-					crash "a temporary released one statement late went undetected"
-				}
-				Star.mark!("mutant:late drop")
-			},
-		)
+	check_late! = |probe!| {
+		if probe!({}) != Late {
+			crash "a temporary released one statement late went undetected"
+		}
+		Star.mark!("mutant:late drop")
+	}
 
 	require : Report => {}
 	require = |report|
@@ -144,9 +123,7 @@ Verdict :: {}.{
 			.concat(["depth 4"])
 
 	mutant_goals : List(Str)
-	mutant_goals =
-		["mutant:leaked alias", "mutant:alias write", "mutant:skipped op"]
-			.concat(OraclePolicy.when_boxy([], ["mutant:late drop"]))
+	mutant_goals = ["mutant:leaked alias", "mutant:alias write", "mutant:skipped op", "mutant:late drop"]
 
 	## Generate the plan bytes, static selector, operation, shape, knob and
 	## the subject's description.

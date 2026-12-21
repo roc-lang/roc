@@ -173,7 +173,7 @@ DictProbe :: {}.{
 		}
 		Star.mark!("mutant:rebuilt table")
 		if len > 0 {
-			if write_cost(0, room, before, len - 1, len) != Short {
+			if write_cost(traffic + 3, room, before, len - 1, len) != Short {
 				crash "a capacity below the length went undetected"
 			}
 		}
@@ -207,10 +207,10 @@ DictProbe :: {}.{
 
 	write_cost : U64, Bool, U64, U64, U64 -> WriteCost
 	write_cost = |traffic, room, before, after, len|
-		if traffic > 2 {
-			Copied
-		} else if after < len {
+		if after < len {
 			Short
+		} else if traffic > 2 {
+			Copied
 		} else if room and traffic == 0 and after != before {
 			Grew
 		} else {
