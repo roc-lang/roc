@@ -200,6 +200,9 @@ pub const Solution = struct {
     /// Pure list descriptor aliases with no allocation-dependent uses.
     /// Their saved representation survives independently of the buffer.
     representation_alias: std.bit_set.DynamicBitSetUnmanaged,
+    /// Concrete struct field reads yielding a closed list whose every use
+    /// reads only its saved list descriptor representation.
+    representation_list_field: std.bit_set.DynamicBitSetUnmanaged,
     /// Owned leader anchoring each local's liveness; the local itself when
     /// the binding is owned or is a borrowed parameter.
     leader: []u32,
@@ -221,6 +224,11 @@ pub const Solution = struct {
     /// lender chains down to the anchors. Take solving leaves such a local's
     /// value whole, so the merged borrow's anchors stay the solved ones.
     merge_lender: std.bit_set.DynamicBitSetUnmanaged = .{},
+    /// Immediate lenders of borrowed merged borrows (`join_param` and
+    /// `borrow_many`), as ranges of `merge_source_items`; absent for every
+    /// other local.
+    merge_sources: std.AutoHashMapUnmanaged(u32, SourceRange) = .empty,
+    merge_source_items: []LIR.LocalId = &.{},
     /// Solved ownership signature per proc.
     sigs: []arc_sig.RcSig,
     /// Flat complete outcome rows referenced by `RcSig.outcomes`.
@@ -313,12 +321,15 @@ pub const Solution = struct {
         self.borrowed.deinit(self.allocator);
         self.borrowed_call_result.deinit(self.allocator);
         self.representation_alias.deinit(self.allocator);
+        self.representation_list_field.deinit(self.allocator);
         self.allocator.free(self.leader);
         self.allocator.free(self.alias_source);
         self.allocator.free(self.borrow_source);
         self.extra_anchors.deinit(self.allocator);
         self.allocator.free(self.extra_anchor_items);
         self.merge_lender.deinit(self.allocator);
+        self.merge_sources.deinit(self.allocator);
+        self.allocator.free(self.merge_source_items);
         self.allocator.free(self.sigs);
         self.allocator.free(self.outcomes);
         self.allocator.free(self.ret_conditions);
@@ -379,6 +390,28 @@ pub const Solution = struct {
     pub fn isRepresentationAlias(self: *const Solution, local: LIR.LocalId) bool {
         const index = @backingInt(local);
         return index < self.representation_alias.capacity() and self.representation_alias.isSet(index);
+    }
+
+    pub fn isRepresentationListField(self: *const Solution, local: LIR.LocalId) bool {
+        const index = @backingInt(local);
+        return index < self.representation_list_field.capacity() and self.representation_list_field.isSet(index);
+    }
+
+    /// The binding whose representation `local` copies: `local` itself when
+    /// it is no representation alias, otherwise the first local down its
+    /// chain of representation aliases that is not one. A representation
+    /// alias holds the same bytes, including the same residual shell.
+    pub fn representationSourceOf(self: *const Solution, local: LIR.LocalId) LIR.LocalId {
+        var cursor = local;
+        var steps: usize = 0;
+        while (self.isRepresentationAlias(cursor)) {
+            const source = self.alias_source[@backingInt(cursor)].get() orelse
+                solveInvariant("ARC representation alias has no alias source");
+            cursor = @fromBackingInt(@intCast(source));
+            steps += 1;
+            if (steps > self.alias_source.len) solveInvariant("ARC alias-source chain contained a cycle");
+        }
+        return cursor;
     }
 
     /// True when RC statements touching this local's value must use atomic
@@ -525,6 +558,11 @@ pub const Solution = struct {
         return @fromBackingInt(source);
     }
 
+    pub fn mergeSourcesOf(self: *const Solution, local: LIR.LocalId) []const LIR.LocalId {
+        const range = self.merge_sources.get(@backingInt(local)) orelse return &.{};
+        return self.merge_source_items[range.start..][0..range.len];
+    }
+
     /// Adopts the reads dismantle materialized as local aliases of their
     /// committed representative (`alias` -> `representative`), so the borrow
     /// facts describe the rewritten store: a borrowed alias borrows through
@@ -544,7 +582,7 @@ pub const Solution = struct {
         while (iter.next()) |entry| {
             const alias = @backingInt(entry.key_ptr.*);
             const representative = @backingInt(entry.value_ptr.*);
-            if (!self.borrowed.isSet(alias) or self.representation_alias.isSet(alias)) continue;
+            if (!self.borrowed.isSet(alias) or self.representation_alias.isSet(alias) or self.representation_list_field.isSet(alias)) continue;
             self.borrow_source[alias] = .some(representative);
             self.alias_source[alias] = .some(representative);
             if (self.leader[alias] != self.leader[representative]) try left_groups.append(allocator, self.leader[alias]);
@@ -810,6 +848,19 @@ pub fn computeLocalContainsRefcounted(
     return contains;
 }
 
+/// A field read that yields no refcounted data, out of a concrete struct,
+/// copies bytes of the struct's inline representation only. Like a
+/// representation-only low-level operand, it needs neither the struct's
+/// units nor those of the place the struct borrows from. The certifier
+/// admits the same reads (`isInlineProductRepresentation`). A dynamic
+/// product's field reads stay ordinary reads: releasing the product reads
+/// its descriptor local, so its release may not move above that binding.
+pub fn readsOnlyInlineRepresentation(store: *const LirStore, layouts: *const layout_mod.Store, op: LIR.RefOp, target: LIR.LocalId) bool {
+    if (op.kind != .field) return false;
+    if (layouts.layoutContainsRefcounted(layouts.getLayout(store.getLocal(target).layout_idx))) return false;
+    return layouts.getLayout(store.getLocal(op.source).layout_idx).tag == .struct_;
+}
+
 /// Whether each local can lead to a counted allocation: it holds one, or it is
 /// the address of memory that does. Host visibility flows through exactly
 /// these; an address itself is never counted.
@@ -955,6 +1006,9 @@ const UniqueFact = union(enum) {
     consume: struct { local: LIR.LocalId, stmt: LIR.CFStmtId },
     destroy: LIR.LocalId,
     read: LIR.LocalId,
+    /// A `.field` read out of a concrete struct yielding a closed list:
+    /// records a read of `source` iff `target` has allocation-dependent uses.
+    field_repr: struct { target: LIR.LocalId, source: LIR.LocalId },
 };
 
 const UniqueJoinIncoming = struct {
@@ -1369,8 +1423,8 @@ pub fn solveWithOptions(
     // simple worklist reaches the same least fixpoint without rescanning any
     // procedure body.
     try collectAll(&solver);
-    var representation_aliases = try solveRepresentationAliases(&solver, layouts);
-    defer representation_aliases.deinit(allocator);
+    var representation_info = try solveRepresentationAliases(&solver, layouts);
+    defer representation_info.deinit(allocator);
     var param_graph = try ParamModeGraph.init(&solver);
     defer param_graph.deinit(allocator);
     try solveParameterModes(&solver, &param_graph);
@@ -1467,6 +1521,8 @@ pub fn solveWithOptions(
         errdefer borrowed_call_result.deinit(allocator);
         var representation_alias = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
         errdefer representation_alias.deinit(allocator);
+        var representation_list_field = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
+        errdefer representation_list_field.deinit(allocator);
         const leader = try allocator.alloc(u32, local_count);
         errdefer allocator.free(leader);
         // Every borrowed local with a lender and every pure alias records its
@@ -1497,8 +1553,14 @@ pub fn solveWithOptions(
                 }
             }
             leader[local_index] = domain.localAt(binding.leader[arc_index]);
-            if (representation_aliases.isSet(arc_index)) {
+            if (representation_info.aliases.isSet(arc_index)) {
                 representation_alias.set(local_index);
+                borrowed.set(local_index);
+                leader[local_index] = local_index;
+                borrow_source[local_index] = .none;
+            }
+            if (representation_info.list_fields.isSet(arc_index)) {
+                representation_list_field.set(local_index);
                 borrowed.set(local_index);
                 leader[local_index] = local_index;
                 borrow_source[local_index] = .none;
@@ -1524,13 +1586,44 @@ pub fn solveWithOptions(
         for (binding.extra_items.items, extra_anchor_items) |anchor, *item| item.* = @fromBackingInt(domain.localAt(anchor));
         var extras_iter = binding.extras.iterator();
         while (extras_iter.next()) |entry| {
-            if (representation_aliases.isSet(entry.key_ptr.*)) continue;
+            if (representation_info.aliases.isSet(entry.key_ptr.*) or representation_info.list_fields.isSet(entry.key_ptr.*)) continue;
             extra_anchors.putAssumeCapacity(domain.localAt(entry.key_ptr.*), entry.value_ptr.*);
         }
         var merge_lender = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
         errdefer merge_lender.deinit(allocator);
         var merge_iter = binding.merge_lender.iterator(.{});
         while (merge_iter.next()) |arc_index| merge_lender.set(domain.localAt(@intCast(arc_index)));
+
+        var merge_sources: std.AutoHashMapUnmanaged(u32, SourceRange) = .empty;
+        errdefer merge_sources.deinit(allocator);
+        var merge_source_items_list = std.ArrayList(LIR.LocalId).empty;
+        errdefer merge_source_items_list.deinit(allocator);
+        {
+            var raw_sources = std.ArrayList(u32).empty;
+            defer raw_sources.deinit(allocator);
+            var merges = binding.borrowed.iterator(.{});
+            while (merges.next()) |index| {
+                const arc_index: u32 = @intCast(index);
+                if (representation_info.aliases.isSet(arc_index) or representation_info.list_fields.isSet(arc_index)) continue;
+                if (paramIsBorrowed(&solver, arc_index)) continue;
+                if (!solver.join_param.isSet(arc_index) and solver.defs[arc_index] != .borrow_many) continue;
+                raw_sources.clearRetainingCapacity();
+                _ = try appendBorrowSources(&solver, arc_index, &raw_sources);
+                if (raw_sources.items.len == 0) continue;
+                std.mem.sort(u32, raw_sources.items, {}, std.sort.asc(u32));
+                const start: u32 = @intCast(merge_source_items_list.items.len);
+                var prev: ?u32 = null;
+                for (raw_sources.items) |src| {
+                    if (prev != null and prev.? == src) continue;
+                    prev = src;
+                    try merge_source_items_list.append(allocator, @fromBackingInt(domain.localAt(src)));
+                }
+                const len: u32 = @intCast(merge_source_items_list.items.len - start);
+                try merge_sources.put(allocator, domain.localAt(arc_index), .{ .start = start, .len = len });
+            }
+        }
+        const merge_source_items = try merge_source_items_list.toOwnedSlice(allocator);
+        errdefer allocator.free(merge_source_items);
 
         const available_outcome_spans = try allocator.alloc(arc_sig.OutcomeSpan, proc_count);
         errdefer allocator.free(available_outcome_spans);
@@ -1543,12 +1636,15 @@ pub fn solveWithOptions(
             .borrowed = borrowed,
             .borrowed_call_result = borrowed_call_result,
             .representation_alias = representation_alias,
+            .representation_list_field = representation_list_field,
             .leader = leader,
             .alias_source = alias_source,
             .borrow_source = borrow_source,
             .extra_anchors = extra_anchors,
             .extra_anchor_items = extra_anchor_items,
             .merge_lender = merge_lender,
+            .merge_sources = merge_sources,
+            .merge_source_items = merge_source_items,
             .sigs = solver.sigs,
             .outcomes = &.{},
             .available_outcome_spans = available_outcome_spans,
@@ -2495,14 +2591,32 @@ fn appendPublishedOutcomes(
 
 /// Allocation demand over the already-lifted occurrence inventory. Each local
 /// enters the worklist once, and pure alias edges are followed once. Only
-/// independently copied list descriptors qualify; projections still require
-/// their container at the read, and call/join boundaries keep their contracts.
-fn solveRepresentationAliases(solver: *const Solver, layouts: *const layout_mod.Store) SolveError!std.bit_set.DynamicBitSetUnmanaged {
+/// independently copied list descriptors and struct representations qualify:
+/// a struct alias read only for fields holding no refcounted data
+/// (`readsOnlyInlineRepresentation`) records no allocation demand. Other
+/// projections still require their container at the read, and call/join
+/// boundaries keep their contracts.
+const RepresentationAnalysis = struct {
+    aliases: std.bit_set.DynamicBitSetUnmanaged,
+    list_fields: std.bit_set.DynamicBitSetUnmanaged,
+
+    fn deinit(self: *RepresentationAnalysis, allocator: Allocator) void {
+        self.aliases.deinit(allocator);
+        self.list_fields.deinit(allocator);
+    }
+};
+
+fn solveRepresentationAliases(solver: *const Solver, layouts: *const layout_mod.Store) SolveError!RepresentationAnalysis {
     const allocator = solver.allocator;
     const domain = solver.domain;
     const count = domain.arc_to_local.len;
     var aliases = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, count);
     errdefer aliases.deinit(allocator);
+    var list_fields = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, count);
+    errdefer list_fields.deinit(allocator);
+    const field_sources = try allocator.alloc(OptionalU32, count);
+    defer allocator.free(field_sources);
+    @memset(field_sources, .none);
     var required = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, count);
     defer required.deinit(allocator);
     var work = std.ArrayList(u32).empty;
@@ -2514,7 +2628,22 @@ fn solveRepresentationAliases(solver: *const Solver, layouts: *const layout_mod.
         const source_layout = layouts.getLayout(solver.store.getLocal(@fromBackingInt(@intCast(domain.localAt(source)))).layout_idx);
         if ((target_layout.tag == .list or target_layout.tag == .list_of_zst) and
             (source_layout.tag == .list or source_layout.tag == .list_of_zst)) aliases.set(target);
+        // A struct alias whose every use reads only fields holding no
+        // refcounted data, or closed list fields whose own uses are
+        // representation-only, copies the struct's inline bytes and needs none
+        // of its units.
+        if (target_layout.tag == .struct_ and source_layout.tag == .struct_) aliases.set(target);
     }
+    for (solver.unique_facts.items) |fact| switch (fact) {
+        .field_repr => |repr| {
+            const target = domain.indexOf(repr.target) orelse continue;
+            if (solver.defs[target] != .borrow_capable or solver.join_param.isSet(target)) continue;
+            const source = domain.indexOf(repr.source) orelse continue;
+            list_fields.set(target);
+            field_sources[target] = .some(source);
+        },
+        .alias, .join_target, .join_incoming, .consume, .destroy, .read => {},
+    };
     const Seed = struct {
         fn add(s: *const Solver, bits: *std.bit_set.DynamicBitSetUnmanaged, queue: *std.ArrayList(u32), local: LIR.LocalId) SolveError!void {
             const index = s.domain.indexOf(local) orelse return;
@@ -2530,6 +2659,10 @@ fn solveRepresentationAliases(solver: *const Solver, layouts: *const layout_mod.
             const target = domain.indexOf(alias.target);
             if (target == null or !aliases.isSet(target.?)) try Seed.add(solver, &required, &work, alias.source);
         },
+        .field_repr => |repr| {
+            const target = domain.indexOf(repr.target);
+            if (target == null or !list_fields.isSet(target.?)) try Seed.add(solver, &required, &work, repr.source);
+        },
         .join_incoming => |incoming| try Seed.add(solver, &required, &work, incoming.source),
     };
     for (solver.unique_calls.items) |call| {
@@ -2537,12 +2670,17 @@ fn solveRepresentationAliases(solver: *const Solver, layouts: *const layout_mod.
         for (0..GuardedList.borrowLen(args)) |index| try Seed.add(solver, &required, &work, GuardedList.at(args, index));
     }
     while (work.pop()) |target| {
-        if (!aliases.isSet(target)) continue;
-        if (solver.alias_source[target].get()) |source| try Seed.add(solver, &required, &work, @fromBackingInt(@intCast(domain.localAt(source))));
+        if (aliases.isSet(target)) {
+            if (solver.alias_source[target].get()) |source| try Seed.add(solver, &required, &work, @fromBackingInt(@intCast(domain.localAt(source))));
+        }
+        if (list_fields.isSet(target)) {
+            if (field_sources[target].get()) |source| try Seed.add(solver, &required, &work, @fromBackingInt(@intCast(domain.localAt(source))));
+        }
     }
     required.toggleAll();
     aliases.setIntersection(required);
-    return aliases;
+    list_fields.setIntersection(required);
+    return .{ .aliases = aliases, .list_fields = list_fields };
 }
 
 const BindingResult = struct {
@@ -4547,9 +4685,19 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
                     try liftVisibilityLink(solver, assign.target, assign.op.source);
                     try solver.unique_facts.append(allocator, .{ .alias = .{ .target = assign.target, .source = assign.op.source, .stmt = current } });
                 },
-                inline .field, .tag_payload, .tag_payload_struct => {
+                inline .field, .tag_payload, .tag_payload_struct => |kind| {
                     try liftVisibilityLink(solver, assign.target, assign.op.source);
-                    try solver.unique_facts.append(allocator, .{ .read = assign.op.source });
+                    if (!readsOnlyInlineRepresentation(store, solver.layouts, assign.op, assign.target)) {
+                        const target_tag = solver.layouts.getLayout(store.getLocal(assign.target).layout_idx).tag;
+                        if (kind == .field and
+                            solver.layouts.getLayout(store.getLocal(assign.op.source).layout_idx).tag == .struct_ and
+                            (target_tag == .list or target_tag == .list_of_zst))
+                        {
+                            try solver.unique_facts.append(allocator, .{ .field_repr = .{ .target = assign.target, .source = assign.op.source } });
+                        } else {
+                            try solver.unique_facts.append(allocator, .{ .read = assign.op.source });
+                        }
+                    }
                 },
                 .discriminant => {
                     try solver.unique_facts.append(allocator, .{ .read = assign.op.source });
@@ -5543,6 +5691,21 @@ pub const Uniqueness = struct {
         self.consumed.deinit(allocator);
     }
 
+    /// Resolves the condition mask under which a runtime uniqueness check
+    /// reading `start` is born unique and undestroyed, following `read_source`
+    /// through any read-only view chain (matching `Solution.isUniqueThroughViewsUnder`).
+    fn checkCondition(self: *const Uniqueness, start: u32) ?arc_sig.ParamMask {
+        var cursor = start;
+        var steps: usize = 0;
+        while (true) {
+            if (self.destroyed.isSet(cursor)) return null;
+            if (self.born_unique.isSet(cursor)) return self.conds[cursor];
+            cursor = self.read_source[cursor].get() orelse return null;
+            steps += 1;
+            if (steps > self.read_source.len) solveInvariant("ARC uniqueness read-source chain contained a cycle");
+        }
+    }
+
     /// A copy owning no storage of this verdict.
     fn clone(self: *const Uniqueness, allocator: Allocator) Allocator.Error!Uniqueness {
         return .{
@@ -5734,13 +5897,91 @@ const OwnershipPlaces = struct {
         return members.row(self.group_of[index]);
     }
 
-    /// Whether some member of the local's place is used after `stmt`.
-    fn usedAfter(self: *const OwnershipPlaces, order: *UseOrder, index_to_local: []const u32, stmt: u32, index: u32) SolveError!bool {
-        var single: [1]u32 = undefined;
-        for (self.membersOf(index, &single)) |member| {
-            if (try order.usesAfter(stmt, @fromBackingInt(@intCast(index_to_local[member])))) return true;
+    /// Resolves `out_used[i]` for whether some member of `indices[i]`'s place
+    /// is used after `stmts[i]`, batching multi-member groups to avoid
+    /// O(members * queries) scans.
+    fn batchUsedAfter(
+        self: *const OwnershipPlaces,
+        allocator: Allocator,
+        order: *UseOrder,
+        index_to_local: []const u32,
+        indices: []const u32,
+        stmts: []const u32,
+        out_used: []bool,
+    ) SolveError!void {
+        std.debug.assert(indices.len == stmts.len and stmts.len == out_used.len);
+        const members = self.members orelse {
+            for (indices, stmts, out_used) |index, stmt, *used| {
+                used.* = try order.usesAfter(stmt, @fromBackingInt(@intCast(index_to_local[index])));
+            }
+            return;
+        };
+
+        const counts = try allocator.alloc(u32, index_to_local.len);
+        defer allocator.free(counts);
+        @memset(counts, 0);
+
+        var multi_count: usize = 0;
+        var active_groups = std.ArrayList(u32).empty;
+        defer active_groups.deinit(allocator);
+        for (indices, stmts, out_used) |index, stmt, *used| {
+            const group = self.group_of[index];
+            const row = members.row(group);
+            if (row.len <= 1) {
+                used.* = if (row.len == 1)
+                    try order.usesAfter(stmt, @fromBackingInt(@intCast(index_to_local[row[0]])))
+                else
+                    false;
+                continue;
+            }
+            if (counts[group] == 0) try active_groups.append(allocator, group);
+            counts[group] += 1;
+            multi_count += 1;
         }
-        return false;
+        if (multi_count == 0) return;
+
+        const offsets = try allocator.alloc(u32, index_to_local.len + 1);
+        defer allocator.free(offsets);
+        offsets[0] = 0;
+        for (0..index_to_local.len) |g| offsets[g + 1] = offsets[g] + counts[g];
+        const fill = try allocator.dupe(u32, offsets[0..index_to_local.len]);
+        defer allocator.free(fill);
+
+        const q_stmts = try allocator.alloc(u32, multi_count);
+        defer allocator.free(q_stmts);
+        const q_out_idx = try allocator.alloc(u32, multi_count);
+        defer allocator.free(q_out_idx);
+        for (indices, stmts, 0..) |index, stmt, orig_idx| {
+            const group = self.group_of[index];
+            if (members.row(group).len <= 1) continue;
+            const pos = fill[group];
+            fill[group] += 1;
+            q_stmts[pos] = stmt;
+            q_out_idx[pos] = @intCast(orig_idx);
+        }
+
+        var group_locals = std.ArrayList(LIR.LocalId).empty;
+        defer group_locals.deinit(allocator);
+        var group_used = std.ArrayList(bool).empty;
+        defer group_used.deinit(allocator);
+
+        for (active_groups.items) |group| {
+            const row = members.row(group);
+            group_locals.clearRetainingCapacity();
+            try group_locals.ensureTotalCapacity(allocator, row.len);
+            for (row) |member| {
+                group_locals.appendAssumeCapacity(@fromBackingInt(@intCast(index_to_local[member])));
+            }
+            const start = offsets[group];
+            const end = offsets[group + 1];
+            const g_stmts = q_stmts[start..end];
+            const g_out_idx = q_out_idx[start..end];
+            try group_used.resize(allocator, g_stmts.len);
+            try order.anyUsedAfterBatch(allocator, group_locals.items, g_stmts, group_used.items);
+            for (g_out_idx, group_used.items) |orig_idx, used| {
+                out_used[orig_idx] = used;
+            }
+        }
     }
 
     /// One check per member of the source's place other than the target,
@@ -6840,8 +7081,7 @@ const UniquenessComponentTask = struct {
                 for (0..@min(GuardedList.borrowLen(args), 64)) |position| {
                     if ((effect.may_runtime_uniqueness_check_args & (@as(u64, 1) << @as(u6, @intCast(position)))) == 0) continue;
                     const dense = self.domain.indexOf(GuardedList.at(args, position)) orelse continue;
-                    if (!uniqueness.born_unique.isSet(dense) or uniqueness.destroyed.isSet(dense)) continue;
-                    seeds |= uniqueness.conds[dense];
+                    seeds |= uniqueness.checkCondition(dense) orelse continue;
                 }
             } else if (node.* == .assign_call) {
                 // A value carried from a parameter into a callee position the
@@ -7290,8 +7530,7 @@ fn settleUniquenessOracle(
                         if ((check_mask & (@as(u64, 1) << @as(u6, @intCast(position)))) == 0) continue;
                         const raw = @backingInt(GuardedList.at(args, position));
                         if (raw >= rc_local.len or !rc_local[raw]) continue;
-                        if (!uniqueness.born_unique.isSet(raw) or uniqueness.destroyed.isSet(raw)) continue;
-                        seed_scratch[proc_index] |= uniqueness.conds[raw];
+                        seed_scratch[proc_index] |= uniqueness.checkCondition(raw) orelse continue;
                     }
                 } else if (node.* == .assign_call) {
                     const assign = node.assign_call;
@@ -8260,24 +8499,46 @@ fn computeUniquenessDetailed(
             return a.source < b.source;
         }
     }.lessThan);
-    for (field_stores.items) |edge| {
-        if (try places.usedAfter(order, index_to_local, edge.stmt, edge.source)) continue;
-        try live_stores.append(allocator, edge);
-    }
     // A call carries an argument's unit into the callee only when the call
     // is the argument's last use; otherwise the callee holds a retained
     // copy and the row's part of the result has a second holder.
     var live_calls = std.ArrayList(CallEdge).empty;
     defer live_calls.deinit(allocator);
-    for (call_edges.items) |edge| {
-        var live = true;
-        for (call_args.items[edge.args_start..][0..edge.args_len]) |arg| {
-            if (try places.usedAfter(order, index_to_local, edge.stmt, arg)) {
-                live = false;
-                break;
+    {
+        var call_arg_count: usize = 0;
+        for (call_edges.items) |edge| call_arg_count += edge.args_len;
+        const total_queries = field_stores.items.len + call_arg_count;
+        const q_indices = try allocator.alloc(u32, total_queries);
+        defer allocator.free(q_indices);
+        const q_stmts = try allocator.alloc(u32, total_queries);
+        defer allocator.free(q_stmts);
+        const q_used = try allocator.alloc(bool, total_queries);
+        defer allocator.free(q_used);
+        for (field_stores.items, 0..) |edge, i| {
+            q_indices[i] = edge.source;
+            q_stmts[i] = edge.stmt;
+        }
+        var write_pos = field_stores.items.len;
+        for (call_edges.items) |edge| {
+            for (call_args.items[edge.args_start..][0..edge.args_len]) |arg| {
+                q_indices[write_pos] = arg;
+                q_stmts[write_pos] = edge.stmt;
+                write_pos += 1;
             }
         }
-        if (live) try live_calls.append(allocator, edge);
+        try places.batchUsedAfter(allocator, order, index_to_local, q_indices, q_stmts, q_used);
+        for (field_stores.items, q_used[0..field_stores.items.len]) |edge, used| {
+            if (!used) try live_stores.append(allocator, edge);
+        }
+        var read_pos = field_stores.items.len;
+        for (call_edges.items) |edge| {
+            var live = true;
+            for (0..edge.args_len) |j| {
+                if (q_used[read_pos + j]) live = false;
+            }
+            read_pos += edge.args_len;
+            if (live) try live_calls.append(allocator, edge);
+        }
     }
     // A take inherits the field's uniqueness unless a copy of the
     // container or of the field, holding its own unit, can reach it: a
@@ -8796,8 +9057,9 @@ test "uniqueness workspace reuses topology and exact use queries across signatur
         // Re-querying all recorded edges must not walk a single predecessor.
         workspace.order.marked_local = .none;
         const visits = workspace.order.backward_visits;
-        for (workspace.use_answers.entries.items) |entry| {
-            try testing.expectEqual(entry.answer, try workspace.order.usesAfter(@backingInt(entry.stmt), entry.local));
+        var answer_iter = workspace.use_answers.answers.iterator();
+        while (answer_iter.next()) |entry| {
+            try testing.expectEqual(entry.value_ptr.*, try workspace.order.usesAfter(@backingInt(entry.key_ptr.stmt), entry.key_ptr.local));
         }
         try testing.expectEqual(visits, workspace.order.backward_visits);
     }

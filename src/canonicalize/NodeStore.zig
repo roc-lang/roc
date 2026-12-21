@@ -451,6 +451,7 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "crash_expects_string", .tag = .diag_crash_expects_string, .payload = null, .names = &.{} },
     .{ .cir = "f64_pattern_literal", .tag = .diag_f64_pattern_literal, .payload = null, .names = &.{} },
     .{ .cir = "break_outside_loop", .tag = .diag_break_outside_loop, .payload = null, .names = &.{} },
+    .{ .cir = "effectful_expect_not_top_level", .tag = .diag_effectful_expect_not_top_level, .payload = null, .names = &.{} },
     .{ .cir = "infinite_loop_never_exits", .tag = .diag_infinite_loop_never_exits, .payload = null, .names = &.{} },
     .{ .cir = "trailing_try_suffix", .tag = .diag_trailing_try_suffix, .payload = null, .names = &.{} },
     .{ .cir = "redundant_return", .tag = .diag_redundant_return, .payload = null, .names = &.{} },
@@ -1110,6 +1111,7 @@ const DiagnosticNodeTag = enum {
     diag_type_var_starting_with_dollar,
     diag_underscore_in_type_declaration,
     diag_break_outside_loop,
+    diag_effectful_expect_not_top_level,
     diag_infinite_loop_never_exits,
     diag_trailing_try_suffix,
     diag_return_outside_fn,
@@ -1622,7 +1624,7 @@ pub fn deinit(store: *NodeStore) void {
 /// when adding/removing variants from ModuleEnv unions. Update these when modifying the unions.
 ///
 /// Count of the diagnostic nodes in the ModuleEnv
-pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 97;
+pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 98;
 /// Count of the expression nodes in the ModuleEnv
 pub const MODULEENV_EXPR_NODE_COUNT = 59;
 /// Count of the statement nodes in the ModuleEnv
@@ -2095,9 +2097,10 @@ inline fn statementVariant(store: *const NodeStore, _: Node.Idx, comptime tag: S
             };
         },
         .statement_expect => {
-            const p = payload.statement_single_expr;
+            const p = payload.statement_expect;
             return .{
-                .body = @fromBackingInt(@intCast(p.expr)),
+                .body = @fromBackingInt(@intCast(p.body)),
+                .kind = @fromBackingInt(@intCast(p.kind)),
             };
         },
         .statement_import => {
@@ -3255,6 +3258,23 @@ pub fn replaceStatementWithRuntimeError(
     try store.replaceSourceNodeWithRuntimeError(@fromBackingInt(@backingInt(stmt_idx)), diagnostic_idx, evaluated);
 }
 
+/// Replaces the declaration of a capture slot the checker rejected
+/// (design.md "Expect Failure Diagrams") with the expression statement
+/// `expr_idx`. The declaration is synthesized, so no source node is kept.
+pub fn replaceExpectSlotDeclWithExprStatement(
+    store: *NodeStore,
+    stmt_idx: CIR.Statement.Idx,
+    expr_idx: CIR.Expr.Idx,
+) void {
+    const node_idx: Node.Idx = @fromBackingInt(@backingInt(stmt_idx));
+    std.debug.assert(store.nodes.get(node_idx).tag == .statement_var);
+    var node = Node.init(.statement_expr);
+    node.setPayload(.{ .statement_single_expr = .{
+        .expr = @backingInt(expr_idx),
+    } });
+    store.nodes.set(node_idx, node);
+}
+
 /// Replace a rejected literal leaf while retaining the surrounding definition
 /// pattern and its binder identities. Retire the leaf's evidence atomically.
 /// The pattern as written stays readable through `getSourcePattern`.
@@ -3864,8 +3884,9 @@ fn makeStatementNode(store: *NodeStore, statement: CIR.Statement) Allocator.Erro
         },
         .s_expect => |s| {
             node.tag = .statement_expect;
-            node.setPayload(.{ .statement_single_expr = .{
-                .expr = @backingInt(s.body),
+            node.setPayload(.{ .statement_expect = .{
+                .body = @backingInt(s.body),
+                .kind = @backingInt(s.kind),
             } });
         },
         .s_import => |s| {
@@ -5975,6 +5996,7 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
         .underscore_in_type_declaration,
         .type_var_starting_with_dollar,
         .break_outside_loop,
+        .effectful_expect_not_top_level,
         .infinite_loop_never_exits,
         .trailing_try_suffix,
         .redundant_return,
@@ -6163,6 +6185,7 @@ pub fn getDiagnostic(store: *const NodeStore, diagnostic: CIR.Diagnostic.Idx) CI
         .diag_type_var_starting_with_dollar,
         .diag_underscore_in_type_declaration,
         .diag_break_outside_loop,
+        .diag_effectful_expect_not_top_level,
         .diag_infinite_loop_never_exits,
         .diag_trailing_try_suffix,
         .diag_return_outside_fn,
