@@ -7390,9 +7390,9 @@ ends in the empty tag union that opening minted
 one: the declaration fixes its own row, not the anonymous one. Derivation closings
 (`closeTagRowsForDerivation`, derived codecs and `map`) decide a derived
 plan against the exact closed row and commit it. A row a non-exhaustive
-nominal type's value lifted ends in an unlisted-tags tail instead, which is
-neither uncommitted nor committed and never lifts (Non-Exhaustive Nominal Tag
-Unions).
+nominal type's value lifted ends in that declaration's unlisted-tags tail
+instead, which is neither uncommitted nor committed and lifts only into that
+declaration (Non-Exhaustive Nominal Tag Unions).
 
 The tail is an empty tag union, so it is closed for every purpose:
 exhaustiveness, widening, row joins, and rendering all read `[]`, and no
