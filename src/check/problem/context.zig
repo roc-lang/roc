@@ -118,6 +118,9 @@ pub const Context = union(enum) {
     early_return,
     /// Statement expression (should be {})
     statement_value,
+    /// The reassignment a var update call desugars to (design.md "Var
+    /// Update Calls")
+    var_update_call: VarUpdateCallContext,
     /// Nominal type constructor (tag, record, tuple, or value)
     nominal_constructor: NominalConstructorContext,
     /// Function arguments bound by same type variable have incompatible types
@@ -311,6 +314,22 @@ pub const Context = union(enum) {
     };
 
     /// Context for a `?` early return that does not match the function body
+    /// A var update call `$x->f(args)` whose method's result does not fit
+    /// the reassignment it desugars to.
+    pub const VarUpdateCallContext = struct {
+        /// How the call is written, which decides its reassignment.
+        form: Form,
+        /// The `var` binding the call updates.
+        var_ident: Ident.Idx,
+
+        pub const Form = enum(u8) {
+            /// Written as a statement: `$x = $x.f(args)`.
+            statement,
+            /// Used as a value: `(returned, $x) = $x.f(args)`.
+            expression,
+        };
+    };
+
     pub const TryReturnContext = struct {
         /// Host declaration reached through the operand's unchanged forwarding
         /// path, interned in the reporting module. Diagnostic-only provenance.

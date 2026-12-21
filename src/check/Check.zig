@@ -9854,6 +9854,7 @@ fn contextShowsValueAsStr(context: problem.Context) bool {
         .try_operator_value,
         .early_return,
         .statement_value,
+        .var_update_call,
         .nominal_constructor,
         .fn_args_bound_var,
         .platform_requirement,
@@ -37635,7 +37636,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 reassign_pattern_var,
                 reassign_expr_var,
                 env,
-                .none,
+                self.reassignContext(reassign.pattern_idx, reassign.form),
                 .construction,
             );
 
@@ -37709,10 +37710,11 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             // rejection owns the diagnostic and retires the expression and
             // the statement without poisoning that class.
             const empty_rec = try self.freshFromContent(.{ .structure = .empty_record }, env, stmt_region);
-            if (try self.discardedVarUpdate(expr.expr, empty_rec)) |var_ident| {
+            if (try self.discardedVarUpdate(expr.expr, empty_rec)) |update| {
                 _ = try self.problems.appendProblem(.{ .discarded_var_update = .{
                     .expr_region = self.cir.store.getExprRegion(expr.expr),
-                    .var_ident = var_ident,
+                    .method_name_region = update.method_name_region,
+                    .var_ident = update.var_ident,
                 } });
                 _ = try self.unify(stmt_var, empty_rec, env);
                 return .done;
@@ -37823,12 +37825,42 @@ const ForLoopCheck = struct {
 /// binding, discards an updated copy of it. The statement is accepted with a
 /// warning, and its value is discarded. Returns the binding's name when the
 /// rule applies.
-fn discardedVarUpdate(self: *Self, expr_idx: CIR.Expr.Idx, empty_rec: Var) std.mem.Allocator.Error!?Ident.Idx {
+/// The context a mismatch in a reassignment to `pattern_idx` is reported in,
+/// which follows the syntax the reassignment was written in.
+fn reassignContext(self: *const Self, pattern_idx: CIR.Pattern.Idx, form: CIR.Statement.ReassignForm) problem.Context {
+    const store = &self.cir.store;
+    return switch (form) {
+        .assignment => .none,
+        .var_update_statement => .{ .var_update_call = .{
+            .form = .statement,
+            .var_ident = (store.patternAs(pattern_idx, .var_assign) orelse unreachable).ident, // a var update statement reassigns its `var` pattern itself
+        } },
+        .var_update_expression => blk: {
+            // A var update call used as a value reassigns the pair
+            // `(returned, $x)`.
+            const pair = store.patternAs(pattern_idx, .tuple) orelse unreachable; // a var update expression's pattern is its result pair
+            const updated = store.slicePatterns(pair.patterns)[1];
+            break :blk .{ .var_update_call = .{
+                .form = .expression,
+                .var_ident = (store.patternAs(updated, .var_assign) orelse unreachable).ident, // the pair's second element is the updated `var`
+            } };
+        },
+    };
+}
+
+/// A discarded updated copy of a `var`: the binding and the method that
+/// produced the copy.
+const DiscardedUpdate = struct {
+    var_ident: Ident.Idx,
+    method_name_region: base.Region,
+};
+
+fn discardedVarUpdate(self: *Self, expr_idx: CIR.Expr.Idx, empty_rec: Var) std.mem.Allocator.Error!?DiscardedUpdate {
     const expr = self.cir.store.getExpr(expr_idx);
-    const receiver = if (expr == .e_method_call)
-        expr.e_method_call.receiver
+    const receiver, const method_name_region = if (expr == .e_method_call)
+        .{ expr.e_method_call.receiver, expr.e_method_call.method_name_region }
     else if (expr == .e_dispatch_call and expr.e_dispatch_call.surface_origin == .method_call)
-        expr.e_dispatch_call.receiver
+        .{ expr.e_dispatch_call.receiver, expr.e_dispatch_call.method_name_region }
     else
         return null;
     const receiver_expr = self.cir.store.exprAs(receiver, .e_lookup_local) orelse return null;
@@ -37838,7 +37870,7 @@ fn discardedVarUpdate(self: *Self, expr_idx: CIR.Expr.Idx, empty_rec: Var) std.m
     const expr_var = ModuleEnv.varFrom(expr_idx);
     if (try self.probeCanUseAs(empty_rec, expr_var)) return null;
     if (!try self.probeCanUseAs(ModuleEnv.varFrom(binding), expr_var)) return null;
-    return binding_pattern.ident;
+    return .{ .var_ident = binding_pattern.ident, .method_name_region = method_name_region };
 }
 
 /// Whether `actual_var` could be used where `expected_var` is expected, decided
