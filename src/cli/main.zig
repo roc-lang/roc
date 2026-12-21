@@ -217,6 +217,7 @@ comptime {
         std.testing.refAllDecls(@import("ReplLine.zig"));
         std.testing.refAllDecls(@import("ReplSession.zig"));
         std.testing.refAllDecls(isolated_run);
+        std.testing.refAllDecls(repl_root);
         std.testing.refAllDecls(@import("macho/DyldExportStrip.zig"));
         std.testing.refAllDecls(@import("macho/DwarfSplice.zig"));
     }
@@ -235,6 +236,7 @@ const wasm_host_image = @import("wasm_host_image.zig");
 const run_image_link = @import("run_image_link.zig");
 const unit_walk = @import("unit_walk.zig");
 const isolated_run = @import("isolated_run.zig");
+const repl_root = @import("repl_root.zig");
 const builder = @import("builder.zig");
 const llvm_codegen = @import("llvm_codegen");
 
@@ -274,6 +276,9 @@ const CliBuildEnvOptions = struct {
     resolution_config: compile.package_resolution.Config = .{},
     track_watch_inputs: bool = false,
     source_dir_override: ?[]const u8 = null,
+    /// Resolve the root header's relative package and platform paths against
+    /// this directory instead of the root file's own.
+    dependency_dir_override: ?[]const u8 = null,
     post_check_publication_mode: compile.build.PostCheckPublicationMode = .executable_artifacts,
     runtime_lowering: ?compile.build.RuntimeLoweringConfig = null,
     /// The command's compile-time and runtime strategy
@@ -316,6 +321,9 @@ fn initCliBuildEnv(ctx: *CliCtx, opts: CliBuildEnvOptions) InitCliBuildEnvError!
     if (opts.runtime_lowering) |config| build_env.setRuntimeLowering(config);
     if (opts.source_dir_override) |source_dir| {
         build_env.setRootSourceDirOverride(source_dir);
+    }
+    if (opts.dependency_dir_override) |dependency_dir| {
+        build_env.setRootDependencyDirOverride(dependency_dir);
     }
     if (opts.root_source_url) |url| {
         build_env.setRootUrl(url) catch |err| switch (err) {
@@ -13840,8 +13848,10 @@ fn summarizeTestResults(results: []const CliTestResultItem) CliTestRunSummary {
 
 fn collectTestRootRequests(
     allocator: std.mem.Allocator,
+    module: BuildEnv.CompiledModuleInfo,
     artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
     selection: cli_args.PureSelection,
+    repl: ?cli_args.ReplInput,
 ) Allocator.Error![]check.CheckedArtifact.RootRequest {
     var roots = std.ArrayList(check.CheckedArtifact.RootRequest).empty;
     errdefer roots.deinit(allocator);
@@ -13849,10 +13859,20 @@ fn collectTestRootRequests(
 
     for (artifact.root_requests.requests.items()) |root| {
         if (root.kind != .test_expect or root.requires_pairing) continue;
+        if (!replRunsExpect(repl, module, testRootRegion(module.semantic.env, root.source))) continue;
         try roots.append(allocator, root);
     }
 
     return try roots.toOwnedSlice(allocator);
+}
+
+/// Whether the command runs the top-level expect at `region` of `module`.
+/// Every command but `roc repl` runs each one it selects. A `roc repl`
+/// program runs the expect that holds its input and none of the expects of
+/// the root module or of the packages it loads.
+fn replRunsExpect(repl: ?cli_args.ReplInput, module: BuildEnv.CompiledModuleInfo, region: base.Region) bool {
+    const input = repl orelse return true;
+    return std.mem.eql(u8, module.source, input.source) and region.start.offset >= input.input_offset;
 }
 
 /// Whether `selection` runs a top-level expect of this kind.
@@ -13887,6 +13907,7 @@ fn buildCliTestPlan(
     modules: []const BuildEnv.CompiledModuleInfo,
     module_results: *std.ArrayList(CliModuleTestResult),
     selection: cli_args.PureSelection,
+    repl: ?cli_args.ReplInput,
 ) Allocator.Error!CliTestPlan {
     var planned_modules = std.ArrayList(CliTestPlanModule).empty;
     var entries = std.ArrayList(CliTestPlanEntry).empty;
@@ -13910,7 +13931,7 @@ fn buildCliTestPlan(
             .fetched, .compiler_owned => continue,
         }
         const artifact = module.semantic.checked_artifact orelse continue;
-        const test_roots = try collectTestRootRequests(ctx.gpa, artifact, selection);
+        const test_roots = try collectTestRootRequests(ctx.gpa, module, artifact, selection, repl);
         errdefer ctx.gpa.free(test_roots);
 
         // An expect's condition is a `Bool`, so its root is ineligible only
@@ -13923,6 +13944,7 @@ fn buildCliTestPlan(
         for (artifact.compile_time_roots.roots.items()) |root| {
             if (root.kind != .expect or root.request_eligibility != .ineligible) continue;
             if (!(if (root.effectful_expect) selection.runsEffectful() else selection.runsPure())) continue;
+            if (!replRunsExpect(repl, module, testRootRegion(module.semantic.env, root.source))) continue;
             try checking_results.append(ctx.gpa, .{
                 .result = .compiler_error,
                 .order = @backingInt(root.id),
@@ -13934,6 +13956,7 @@ fn buildCliTestPlan(
         // value the platform `requires` has nothing to read and cannot run.
         for (artifact.root_requests.requests.items()) |root| {
             if (!pureSelectionRunsRootKind(selection, root.kind)) continue;
+            if (!replRunsExpect(repl, module, testRootRegion(module.semantic.env, root.source))) continue;
             if (!root.requires_pairing) {
                 if (root.kind == .test_expect_effectful) {
                     runs_effectful_root = true;
@@ -17973,9 +17996,9 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     const stdout = ctx.io.stdout();
     const stderr = ctx.io.stderr();
 
-    // An effectful REPL input shares the terminal with the command, which
-    // therefore draws no progress over it.
-    var reporter = if (args.repl_effect_source_dir != null)
+    // A REPL input shares the terminal with the command, which therefore
+    // draws no progress over it.
+    var reporter = if (args.repl != null)
         progress.Reporter.init(.{
             .std_io = ctx.io.std_io,
             .writer = ctx.io.stderr(),
@@ -18005,10 +18028,16 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         // artifacts: the app/platform entrypoint pairing is not part of what
         // running the root file's `expect`s needs.
         .post_check_publication_mode = .none,
-        .source_dir_override = args.repl_effect_source_dir,
+        .source_dir_override = if (args.repl) |repl| repl.source_dir else null,
+        .dependency_dir_override = if (args.repl) |repl| repl.source_dir else null,
     });
     defer build_env.deinit();
     build_env.defer_post_check = true;
+    if (args.repl) |repl| {
+        const shown = repl.source[repl.shown_offset..];
+        const lines_before: u32 = @intCast(std.mem.countScalar(u8, repl.source[0..repl.shown_offset], '\n'));
+        build_env.setRootReportSourceMapping(repl.shown_name, shown, repl.shown_offset, lines_before);
+    }
 
     // `roc test` runs the file's top-level `expect`s and nothing else, so the
     // file needs no entrypoint: a headerless file that is neither a type module
@@ -18076,7 +18105,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         module_results.deinit(ctx.gpa);
     }
 
-    var test_plan = try buildCliTestPlan(ctx, modules, &module_results, args.pure);
+    var test_plan = try buildCliTestPlan(ctx, modules, &module_results, args.pure, args.repl);
     defer test_plan.deinit(ctx.gpa);
 
     // Top-level `expect!`s run after the pure expects, each in a process
@@ -18084,7 +18113,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     // cannot run them is reported before anything runs.
     const collected_isolated_roots: []const CliIsolatedTestRoot = test_plan.isolated_roots;
     const isolated_link: ?IsolatedTestLink = if (collected_isolated_roots.len != 0)
-        requireIsolatedTestLink(ctx, &build_env) catch |err| {
+        requireIsolatedTestLink(ctx, &build_env, args.repl != null) catch |err| {
             reporter.fail();
             return err;
         }
@@ -18168,11 +18197,40 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     const command_diagnostics = try build_env.drainReports();
     defer build_env.freeDrainedReports(command_diagnostics);
     var diag = BuildEnv.RenderDiagnosticsResult{ .errors = 0, .warnings = 0 };
+    var effectful_expect_errors: usize = 0;
     for (command_diagnostics) |module| for (module.reports) |*report| {
         if (report.severity.isError()) diag.errors += 1 else diag.warnings += 1;
+        if (report.severity.isError() and report.expect_performs_effects) effectful_expect_errors += 1;
+    };
+    if (args.repl) |repl| {
+        // The input is sound everywhere but in where it runs, so the session
+        // runs it in an `expect!` instead and there is nothing to report.
+        if (repl.kind == .pure and diag.errors != 0 and diag.errors == effectful_expect_errors) {
+            repl.performs_effects.* = true;
+            reporter.fail();
+            return error.CompilationFailed;
+        }
+    }
+    for (command_diagnostics) |module| for (module.reports) |*report| {
         // The REPL shows an input's warnings no more than it shows a pure
         // input's.
-        if (args.repl_effect_source_dir != null and !report.severity.isError()) continue;
+        if (args.repl != null and !report.severity.isError()) continue;
+        if (args.repl) |repl| {
+            // The session wrote the `expect!` that holds the input; the user
+            // wrote only the input inside it. An `expect!` before the input
+            // is the root module's own.
+            if (report.lacks_isolated_effects_host) |lack| {
+                // The program's own module is reported under the name the
+                // session gave it.
+                if (std.mem.eql(u8, module.abs_path, repl.shown_name) and lack.expect_offset >= repl.input_offset) {
+                    try ctx.addProblem(.{ .repl_effects_unsupported = .{
+                        .platform_path = try ctx.arena.dupe(u8, lack.platform_path),
+                        .target = null,
+                    } });
+                    continue;
+                }
+            }
+        }
         reporting.renderReportToTerminal(report, stderr, reporting.ColorUtils.getPaletteForConfig(ctx.reportConfig(.stderr)), ctx.reportConfig(.stderr)) catch {};
     };
     reporter.recordCounters("Test outcome admission", &.{
@@ -18362,6 +18420,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         runtime_config.target,
         &module_results,
         &total,
+        &source_modules,
     ) catch |err| {
         reporter.fail();
         return err;
@@ -18374,8 +18433,8 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     if (test_mode == .dev) recordDevTestExecution(&reporter, &dev_timing);
     reporter.finish();
 
-    if (args.repl_effect_source_dir != null) {
-        try renderReplEffectResults(stderr, module_results.items);
+    if (args.repl) |repl| {
+        try renderReplResults(stdout, stderr, module_results.items, repl);
         if (diag.errors > 0) return error.CompilationFailed;
         if (!total.allPassed()) return error.TestsFailed;
         return;
@@ -18430,17 +18489,43 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     return error.TestsFailed;
 }
 
-/// Report what an effectful `roc repl` input did besides writing to the
-/// terminal it shares with the REPL: its `dbg` values, and why it stopped
-/// when it did not run to its end.
-fn renderReplEffectResults(stderr: *std.Io.Writer, module_results: []const CliModuleTestResult) ReportRenderError!void {
+/// Report what a `roc repl` input did besides what it wrote itself to the
+/// terminal it shares with the REPL: its `dbg` values, then its own value,
+/// or why it stopped when it did not run to its end.
+///
+/// The expect that holds an expression input reports the expression's value
+/// as its last `dbg` (`ReplSession.expressionExpect`), so the last `dbg` of a
+/// root that ran to its end is the value and the ones before it are the
+/// input's own. An effectful input whose value is the empty record ran for
+/// its effects, and its value is not shown.
+fn renderReplResults(
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+    module_results: []const CliModuleTestResult,
+    repl: cli_args.ReplInput,
+) ReportRenderError!void {
     for (module_results) |module_result| {
         for (module_result.results) |result| {
-            try renderCliTestTranscriptEvents(stderr, stderr, result.transcript);
+            var events = result.transcript;
+            var value: ?[]const u8 = null;
+            if (result.result == .passed and !result.inline_expect and events.len != 0 and events[events.len - 1].kind == .dbg) {
+                value = events[events.len - 1].payload;
+                events = events[0 .. events.len - 1];
+            }
+            try renderCliTestTranscriptEvents(stderr, stderr, events);
+            if (value) |text| {
+                if (!(repl.kind == .effectful and std.mem.eql(u8, text, "{}"))) try stdout.print("{s}\n", .{text});
+            }
             if (result.result == .passed) continue;
             if (result.failure_detail) |detail| {
                 try stderr.writeAll(detail);
                 if (detail.len != 0 and detail[detail.len - 1] != '\n') try stderr.writeByte('\n');
+            } else {
+                // An `expect` statement the input ran, whose condition was
+                // false. The expect that holds the input itself ends in
+                // `Bool.True`.
+                const source = if (result.source_env) |env| env.getSourceAll() else repl.source;
+                try stderr.print("This expect failed:\n\n{s}\n", .{source[result.region.start.offset..result.region.end.offset]});
             }
         }
     }
@@ -18470,15 +18555,17 @@ const IsolatedTestLink = union(enum) {
 /// The isolated-effects link `roc test` runs this machine's `expect!`s
 /// with. Null when the platform declares none for any target, which checking
 /// reports at each `expect!`. Otherwise a missing link is reported here.
-fn requireIsolatedTestLink(ctx: *CliCtx, build_env: *BuildEnv) CliMainError!?IsolatedTestLink {
+fn requireIsolatedTestLink(ctx: *CliCtx, build_env: *BuildEnv, repl: bool) CliMainError!?IsolatedTestLink {
     const root_file = build_env.getPlatformRootFile() orelse return .default_platform;
     const config = build_env.getPlatformTargetsConfig() orelse return null;
     if (!config.supportsIsolatedEffects()) return null;
-    const spec = target_selection.selectIsolatedTarget(config, roc_target.host_cpu.level()) orelse
-        return ctx.fail(.{ .isolated_effects_unsupported = .{
-            .platform_path = root_file,
-            .target = @tagName(roc_target.host_cpu.nativeTarget()),
-        } });
+    const spec = target_selection.selectIsolatedTarget(config, roc_target.host_cpu.level()) orelse {
+        const target = @tagName(roc_target.host_cpu.nativeTarget());
+        return ctx.fail(if (repl)
+            .{ .repl_effects_unsupported = .{ .platform_path = root_file, .target = target } }
+        else
+            .{ .isolated_effects_unsupported = .{ .platform_path = root_file, .target = target } });
+    };
     build_env.validateIsolatedTargetFiles(spec) catch |err| {
         _ = try build_env.renderDiagnostics(ctx.io.stderr(), ctx.reportConfig(.stderr));
         return err;
@@ -18577,6 +18664,7 @@ fn runCliIsolatedTests(
     target_config: lir.CheckedPipeline.TargetConfig,
     module_results: *std.ArrayList(CliModuleTestResult),
     total: *CliTestRunSummary,
+    source_modules: *const CliTestSourceModuleMap,
 ) CliMainError!void {
     const temp_dir_path = createUniqueTempDir(ctx) catch |err| {
         return ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
@@ -18626,16 +18714,22 @@ fn runCliIsolatedTests(
     );
     const image_offset = @sizeOf(SharedMemoryAllocator.Header);
     const image_header: *const backend.RunImage.Header = @ptrCast(@alignCast(shm.base_ptr + image_offset));
+    // Every `expect` statement the image can run has a counter in each slot.
+    const slot_layout: ipc.isolated.Layout = .{
+        .event_capacity = ipc.isolated.default_event_capacity,
+        .expect_site_count = @intCast(program.lir_result.expect_sites.items.len),
+    };
     const control_region = try shm.allocator().alignedAlloc(
         u8,
         .of(ipc.isolated.Control),
-        ipc.isolated.regionSize(worker_count, ipc.isolated.default_event_capacity),
+        ipc.isolated.regionSize(worker_count, slot_layout),
     );
     @memset(control_region, 0);
     const control: *ipc.isolated.Control = @ptrCast(control_region.ptr);
     control.* = .{
         .slot_count = worker_count,
-        .event_capacity = ipc.isolated.default_event_capacity,
+        .event_capacity = slot_layout.event_capacity,
+        .expect_site_count = slot_layout.expect_site_count,
         .image_offset = image_offset,
         .image_end = image_header.image_size,
     };
@@ -18710,7 +18804,7 @@ fn runCliIsolatedTests(
     const outcomes = try ctx.gpa.alloc(isolated_run.Outcome, roots.len);
     defer ctx.gpa.free(outcomes);
     // A REPL input is interactive: its process shares the terminal.
-    try session.run(ordinals, outcomes, if (args.repl_effect_source_dir != null) .inherited else .captured);
+    try session.run(ordinals, outcomes, if (args.repl != null) .inherited else .captured);
     defer for (outcomes) |*outcome| outcome.deinit(ctx.gpa);
 
     // The roots are in module order, so each module's results are a run.
@@ -18731,6 +18825,18 @@ fn runCliIsolatedTests(
             item.reusable = false;
             addCliTestResultToSummary(total, item.result);
             try results.append(ctx.gpa, item);
+
+            // The `expect` statements the root's process ran.
+            if (outcome.expect_counts.len == 0) continue;
+            const counts = try ctx.gpa.alloc(eval.Inspected.ExpectCounts, outcome.expect_counts.len);
+            defer ctx.gpa.free(counts);
+            for (counts, outcome.expect_counts) |*count, observed| count.* = .{ .passed = observed.passed(), .failed = observed.failed() };
+            const inline_start = results.items.len;
+            try appendInlineExpectResults(ctx, &program.lir_result.store, program.lir_result.expect_sites.items, counts, &results, total, source_modules);
+            for (results.items[inline_start..]) |*inline_item| {
+                inline_item.owner_order = root.root.order;
+                inline_item.reusable = false;
+            }
         }
         const owned_results = try results.toOwnedSlice(ctx.gpa);
         errdefer deinitCliTestResultItems(ctx.gpa, owned_results);
@@ -19757,8 +19863,45 @@ fn rocRepl(ctx: *CliCtx, repl_args: cli_args.ReplArgs) CliMainError!void {
     );
     defer session.deinit();
 
-    var effect_runner: ReplEffectRunner = .{ .ctx = ctx, .mode = mode };
-    session.effect_runner = .{ .context = &effect_runner, .run = ReplEffectRunner.run };
+    var program_runner: ReplProgramRunner = .{ .ctx = ctx, .mode = mode, .opt = repl_args.opt, .source_dir = "." };
+    session.program_runner = .{ .context = &program_runner, .run = ReplProgramRunner.run };
+
+    // The session's root module: the file named on the command line, or
+    // `main.roc` when the working directory has one, or none.
+    const root_path: ?[]const u8 = repl_args.path orelse default: {
+        std.Io.Dir.cwd().access(ctx.io.std_io, cli_args.default_roc_file, .{}) catch break :default null;
+        break :default cli_args.default_roc_file;
+    };
+    if (root_path) |path| {
+        const source = std.Io.Dir.cwd().readFileAlloc(ctx.io.std_io, path, ctx.arena, .unlimited) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.FileNotFound => return ctx.fail(.{ .file_not_found = .{ .path = path } }),
+            else => return ctx.fail(.{ .file_read_failed = .{ .path = path, .err = err } }),
+        };
+        const source_dir = std.fs.path.dirname(path) orelse ".";
+        program_runner.source_dir = source_dir;
+        session.module_root = source_dir;
+        var root_reader: ReplRootReader = .{ .ctx = ctx, .source_dir = source_dir };
+        const root = try repl_root.load(ctx.gpa, source, std.fs.path.basename(path), .{ .context = &root_reader, .read = ReplRootReader.read });
+        switch (root) {
+            .rejected => |why| {
+                defer ctx.gpa.free(why);
+                try ctx.io.stderr().print("{s} {s}\n", .{ path, why });
+                return error.CliError;
+            },
+            .program => |program| {
+                // The session owns the text from here.
+                session.root_program = program;
+                // The root module's own problems are reported once, here,
+                // not with every input.
+                if (!try session.rootProgramChecks(report_config, path)) return error.CliError;
+            },
+            .inputs => |inputs| {
+                defer ctx.gpa.free(inputs);
+                if (!try loadReplRootInputs(ctx, &session, inputs, report_config)) return error.CliError;
+            },
+        }
+    }
 
     if (mode == .interactive) {
         try stdout.writeAll(if (use_color) REPL_WELCOME_COLOR else REPL_WELCOME_PLAIN);
@@ -19837,29 +19980,54 @@ fn rocRepl(ctx: *CliCtx, repl_args: cli_args.ReplArgs) CliMainError!void {
     }
 }
 
-/// Runs an effectful `roc repl` input the way `roc test` runs an `expect!`:
-/// in an isolated-effects process on the compiler's default host, sharing
-/// the REPL's terminal (design.md "Isolated Effects").
-const ReplEffectRunner = struct {
+/// Reads the files a root module's header names, for `repl_root.load`.
+const ReplRootReader = struct {
+    ctx: *CliCtx,
+    source_dir: []const u8,
+
+    fn read(context: *anyopaque, gpa: Allocator, relative_path: []const u8) Allocator.Error!?[]u8 {
+        const self: *ReplRootReader = @ptrCast(@alignCast(context));
+        const path = try std.fs.path.join(gpa, &.{ self.source_dir, relative_path });
+        defer gpa.free(path);
+        return std.Io.Dir.cwd().readFileAlloc(self.ctx.io.std_io, path, gpa, .unlimited) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+    }
+};
+
+/// Checks and runs the programs of a `roc repl` session through the
+/// `roc test` pipeline (design.md "`roc repl` Sessions"): a pure input in the
+/// compiler's own process, an effectful one in an isolated-effects process
+/// that shares the REPL's terminal.
+const ReplProgramRunner = struct {
     ctx: *CliCtx,
     mode: ReplMode,
-    fn run(context: *anyopaque, source: []const u8) ReplSession.ReplStepError!ReplSession.StepResult {
-        const self: *ReplEffectRunner = @ptrCast(@alignCast(context));
+    /// What runs the inputs that perform no effects.
+    opt: cli_args.OptLevel,
+    /// The directory the session's programs resolve sibling imports and
+    /// relative package paths from.
+    source_dir: []const u8,
+
+    fn run(context: *anyopaque, program: ReplSession.ProgramRunner.Program) ReplSession.ReplStepError!ReplSession.ProgramRunner.Outcome {
+        const self: *ReplProgramRunner = @ptrCast(@alignCast(context));
         const ctx = self.ctx;
-        // Everything one input's run allocates for the command is released
-        // with the input, so a long session does not grow with every effect.
+        // Everything one program's run allocates for the command is released
+        // with it, so a long session does not grow with every input.
         var input_arena = std.heap.ArenaAllocator.init(ctx.gpa);
         defer input_arena.deinit();
         const session_arena = ctx.arena;
         ctx.arena = input_arena.allocator();
         defer ctx.arena = session_arena;
 
-        self.runSource(source) catch |err| {
+        var performs_effects = false;
+        self.runProgram(program, &performs_effects) catch |err| {
+            if (performs_effects) return .performs_effects;
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 // Both were reported where they were found.
                 error.CompilationFailed, error.TestsFailed => {},
-                // The input could not be run. Say why, and keep the session.
+                // The program could not be run. Say why, and keep the session.
                 else => if (!ctx.hasProblems()) {
                     ctx.addProblemIgnoreError(.{ .unreported_error = .{ .err_name = @errorName(err) } });
                 },
@@ -19869,12 +20037,12 @@ const ReplEffectRunner = struct {
                 error.WriteFailed => {},
             };
             ctx.clear();
-            return .{ .diagnostic = try ctx.gpa.alloc(u8, 0) };
+            return .failed;
         };
-        return .none;
+        return .done;
     }
 
-    fn runSource(self: *ReplEffectRunner, source: []const u8) CliMainError!void {
+    fn runProgram(self: *ReplProgramRunner, program: ReplSession.ProgramRunner.Program, performs_effects: *bool) CliMainError!void {
         const ctx = self.ctx;
         const dir = try createUniqueTempDir(ctx);
         defer {
@@ -19882,15 +20050,15 @@ const ReplEffectRunner = struct {
             releaseScratchDir(ctx, dir);
         }
         const path = try std.fs.path.join(ctx.arena, &.{ dir, "repl.roc" });
-        try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = path, .data = source });
+        try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = path, .data = program.source });
 
         // What the REPL has printed so far precedes what the input prints.
         ctx.io.flush();
 
         // The interactive REPL ignores SIGINT, and an ignored signal stays
-        // ignored in a child process. A handler does not, so Ctrl-C stops the
-        // input and leaves the REPL running.
-        const restore_sigint = self.mode == .interactive and builtin.os.tag != .windows;
+        // ignored in a child process. A handler does not, so Ctrl-C stops an
+        // effectful input and leaves the REPL running.
+        const restore_sigint = program.kind == .effectful and self.mode == .interactive and builtin.os.tag != .windows;
         var previous_sigint: std.posix.Sigaction = undefined;
         if (restore_sigint) {
             const handle_sigint = std.posix.Sigaction{
@@ -19904,13 +20072,61 @@ const ReplEffectRunner = struct {
 
         try rocTest(ctx, .{
             .path = path,
-            .pure = .excluded,
-            .repl_effect_source_dir = ".",
+            .opt = self.opt,
+            .pure = switch (program.kind) {
+                .definitions, .pure => .only,
+                .effectful => .excluded,
+            },
+            .repl = .{
+                .source_dir = self.source_dir,
+                .source = program.source,
+                .input_offset = program.input_offset,
+                .shown_name = program.shown_name,
+                .shown_offset = program.shown_offset,
+                .kind = switch (program.kind) {
+                    .definitions => .definitions,
+                    .pure => .pure,
+                    .effectful => .effectful,
+                },
+                .performs_effects = performs_effects,
+            },
         }, "roc");
     }
 
     fn ignoreSignal(_: std.posix.SIG) callconv(.c) void {}
 };
+
+/// Give a session the definitions of its root module, which it takes as
+/// inputs without answering them. Returns whether every one was accepted;
+/// the ones that were not have been reported.
+fn loadReplRootInputs(
+    ctx: *CliCtx,
+    session: *ReplSession,
+    inputs: []const u8,
+    report_config: reporting.ReportingConfig,
+) CliMainError!bool {
+    const stderr = ctx.io.stderr();
+    const statements = try session.splitInputIntoStatements(inputs);
+    defer session.freeStatementSlices(statements);
+
+    var accepted = true;
+    for (statements) |statement| {
+        const result = try session.stepLanguageWithConfig(statement, report_config);
+        defer result.deinit(ctx.gpa);
+        switch (result) {
+            .expression, .definition, .statement, .none => {},
+            .diagnostic => |diagnostic| {
+                accepted = false;
+                if (diagnostic.message.len > 0) try stderr.print("{s}\n", .{diagnostic.message});
+            },
+            .runtime_crash => |message| {
+                accepted = false;
+                try stderr.print("This Roc code crashed with: \"{f}\"\n", .{std.zig.fmtString(message)});
+            },
+        }
+    }
+    return accepted;
+}
 
 fn processReplInput(
     ctx: *CliCtx,
