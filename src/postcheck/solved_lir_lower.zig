@@ -522,9 +522,30 @@ comptime {
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(LayoutRequest) == 68);
 }
 
+/// A static-data candidate demanded at one lowered type. The same
+/// candidate is demanded at a different type under each instance whose
+/// representation of it differs (a lambda set's members, for one), so the
+/// type is part of the demand.
 const StaticInitializerRequest = struct {
     static_data: Common.StaticDataId,
-    layout_idx: layout.Idx,
+    ty: Type.TypeId,
+};
+
+/// A static-data candidate together with the concrete representation it is
+/// demanded at. As for `ComptimeRootKey`, the structural digest selects the
+/// candidate slot and exact representation equivalence confirms it: one
+/// layout can serve distinct representations, such as two lambda sets of the
+/// same size whose members differ, so the layout cannot decide sharing.
+const StaticInitializerKey = struct {
+    static_data: Common.StaticDataId,
+    ty: check.CanonicalNames.TypeDigest,
+};
+
+/// The slot holding one static-data candidate at one representation, and
+/// the exact type it was committed at.
+const StaticInitializerSlot = struct {
+    ty: Type.TypeId,
+    slot: LIR.StaticDataId,
 };
 
 const ComptimeValueRequest = struct {
@@ -928,6 +949,9 @@ const Lowerer = struct {
     const_mono_type_map: collections.DenseMap(MonoType.TypeId, const_store.ConstTypeId),
     callable_source_fn_map: collections.DenseMap(Type.TypeId, Ref),
     static_initializer_map: std.AutoHashMap(StaticInitializerRequest, LIR.StaticDataId),
+    /// The one slot holding each static-data candidate at each concrete
+    /// representation it is demanded at.
+    static_initializer_slots: std.AutoHashMap(StaticInitializerKey, StaticInitializerSlot),
     /// The static-data slot holding each capture-free erased callable, by
     /// its procedure: one slot per procedure in the program.
     static_callable_map: collections.DenseMap(LIR.LirProcSpecId, LIR.StaticDataId),
@@ -1389,6 +1413,7 @@ const Lowerer = struct {
             .const_mono_type_map = collections.DenseMap(MonoType.TypeId, const_store.ConstTypeId).init(allocator),
             .callable_source_fn_map = collections.DenseMap(Type.TypeId, Ref).init(allocator),
             .static_initializer_map = std.AutoHashMap(StaticInitializerRequest, LIR.StaticDataId).init(allocator),
+            .static_initializer_slots = std.AutoHashMap(StaticInitializerKey, StaticInitializerSlot).init(allocator),
             .static_callable_map = collections.DenseMap(LIR.LirProcSpecId, LIR.StaticDataId).init(allocator),
             .comptime_value_map = std.AutoHashMap(ComptimeValueRequest, LIR.StaticDataId).init(allocator),
             .comptime_root_slots = std.AutoHashMap(ComptimeRootKey, ComptimeRootSlot).init(allocator),
@@ -1529,6 +1554,7 @@ const Lowerer = struct {
         self.deinitPackedPlans();
         self.static_initializer_queue.deinit(self.allocator);
         self.static_initializer_map.deinit();
+        self.static_initializer_slots.deinit();
         self.static_callable_map.deinit();
         self.comptime_value_map.deinit();
         self.comptime_read_shares_root.deinit(self.allocator);
@@ -1675,6 +1701,7 @@ const Lowerer = struct {
         self.packed_plans = collections.DenseMap(layout.Idx, lir_core.PackedData.Plan).init(self.allocator);
         self.packed_literals = std.AutoHashMap(PackedLiteralKey, LIR.ListLiteral).init(self.allocator);
         self.static_initializer_map = std.AutoHashMap(StaticInitializerRequest, LIR.StaticDataId).init(self.allocator);
+        self.static_initializer_slots = std.AutoHashMap(StaticInitializerKey, StaticInitializerSlot).init(self.allocator);
         self.static_callable_map = collections.DenseMap(LIR.LirProcSpecId, LIR.StaticDataId).init(self.allocator);
         self.comptime_value_map = std.AutoHashMap(ComptimeValueRequest, LIR.StaticDataId).init(self.allocator);
         self.comptime_read_shares_root = .empty;
@@ -5879,13 +5906,15 @@ const Lowerer = struct {
     /// Identity of a static-initializer procedure. These procedures exist only
     /// so target static-data materialization can run a value's construction;
     /// they are never emitted by a runtime backend, so their identity names
-    /// the value's layout and static-data slot within this program.
-    fn staticInitializerIdentity(self: *Lowerer, request: StaticInitializerRequest) std.mem.Allocator.Error!LIR.ProcIdentity {
+    /// the value's layout, its static-data candidate within this program, and
+    /// the representation the candidate is built at.
+    fn staticInitializerIdentity(self: *Lowerer, key: StaticInitializerKey, layout_idx: layout.Idx) std.mem.Allocator.Error!LIR.ProcIdentity {
         var hasher = base.TypeDigestHasher.init();
-        hasher.update("roc.proc.static-initializer.v1");
-        hasher.update(&try self.result.layouts.contentDigest(request.layout_idx));
-        const slot: u32 = @backingInt(request.static_data);
+        hasher.update("roc.proc.static-initializer.v2");
+        hasher.update(&try self.result.layouts.contentDigest(layout_idx));
+        const slot: u32 = @backingInt(key.static_data);
         hasher.update(&[_]u8{ @truncate(slot), @truncate(slot >> 8), @truncate(slot >> 16), @truncate(slot >> 24) });
+        hasher.update(&key.ty.bytes);
         return .{ .bytes = hasher.finalResult() };
     }
 
@@ -5897,14 +5926,36 @@ const Lowerer = struct {
     ) Common.LowerError!LIR.StaticDataId {
         const request = StaticInitializerRequest{
             .static_data = candidate.static_data,
-            .layout_idx = layout_idx,
+            .ty = ty,
         };
         if (self.worker_callback) {
             return self.static_initializer_map.get(request) orelse
                 self.missingWorkerPreparation("Solved-LIR worker referenced unprepared static data");
         }
-        const gop = try self.static_initializer_map.getOrPut(request);
-        if (gop.found_existing) return gop.value_ptr.*;
+        if (self.static_initializer_map.get(request)) |existing| return existing;
+        const key = StaticInitializerKey{
+            .static_data = candidate.static_data,
+            .ty = try self.types.typeDigest(&self.solved.lifted.names, ty),
+        };
+        if (self.static_initializer_slots.get(key)) |existing| {
+            // The digest selects the candidate; equivalence decides. Sharing
+            // a slot is sharing a representation, so it happens only when the
+            // two types are exactly equivalent as representations, private
+            // backings and callable members included.
+            var visited = std.AutoHashMap(u64, void).init(self.allocator);
+            defer visited.deinit();
+            if (!try self.representationTypesEquivalent(ty, existing.ty, &visited)) {
+                Common.invariant("one static data digest named two distinct representations");
+            }
+            if (self.result.static_data_values.items[@backingInt(existing.slot)].layout_idx != layout_idx) {
+                Common.invariant("one static data representation committed two layouts");
+            }
+            try self.static_initializer_map.put(request, existing.slot);
+            return existing.slot;
+        }
+        const result_id: LIR.StaticDataId = @fromBackingInt(@intCast(@as(u32, @intCast(self.result.static_data_values.items.len))));
+        try self.static_initializer_map.put(request, result_id);
+        try self.static_initializer_slots.put(key, .{ .ty = ty, .slot = result_id });
         const runtime_expr = switch (candidate.value) {
             .runtime => |runtime| runtime,
             .stored => {
@@ -5916,31 +5967,31 @@ const Lowerer = struct {
                     .stored_image => |image| .{ image.module, image.node },
                     .inline_literal => Common.invariant("a stored list's static data request named a value-form expression"),
                 };
-                const result_id: LIR.StaticDataId = @fromBackingInt(@intCast(@as(u32, @intCast(self.result.static_data_values.items.len))));
+                const plan = try self.constPlanOfType(ty);
+                std.debug.assert(self.result.static_data_values.items.len == @backingInt(result_id));
                 try self.result.static_data_values.append(self.allocator, .{
                     .initializer = .none,
                     .layout_idx = layout_idx,
                     .stored = .{
                         .module = module,
                         .node = node,
-                        .plan = try self.constPlanOfType(ty),
+                        .plan = plan,
                     },
                 });
-                gop.value_ptr.* = result_id;
                 return result_id;
             },
         };
 
         const proc = try self.result.store.addProcSpec(.{
             .name = lirSymbol(self.symbols.fresh()),
-            .identity = try self.staticInitializerIdentity(request),
+            .identity = try self.staticInitializerIdentity(key, layout_idx),
             .args = LIR.LocalSpan.empty(),
             .body = .none,
             .ret_layout = layout_idx,
             .abi = .roc,
             .is_static_initializer = true,
         }, self.solved.lifted.exprLoc(runtime_expr));
-        const result_id: LIR.StaticDataId = @fromBackingInt(@intCast(@as(u32, @intCast(self.result.static_data_values.items.len))));
+        std.debug.assert(self.result.static_data_values.items.len == @backingInt(result_id));
         try self.result.static_data_values.append(self.allocator, .{
             .initializer = .some(proc),
             .layout_idx = layout_idx,
@@ -5951,7 +6002,6 @@ const Lowerer = struct {
             .ty = ty,
             .proc = proc,
         });
-        gop.value_ptr.* = result_id;
         return result_id;
     }
 
