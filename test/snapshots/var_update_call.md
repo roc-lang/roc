@@ -48,9 +48,9 @@ UpperIdent,OpColonEqual,OpenCurly,LowerIdent,OpColon,UpperIdent,CloseCurly,Dot,O
 LowerIdent,OpColon,UpperIdent,OpArrow,OpenRound,UpperIdent,Comma,UpperIdent,CloseRound,
 LowerIdent,OpAssign,OpBar,OpenCurly,LowerIdent,CloseCurly,OpBar,OpenRound,NoSpaceOpenRound,LowerIdent,OpPercent,Int,CloseRound,NoSpaceDotLowerIdent,NoSpaceOpenRound,CloseRound,Comma,OpenCurly,LowerIdent,OpColon,LowerIdent,OpPlus,Int,CloseCurly,CloseRound,
 LowerIdent,OpColon,UpperIdent,OpArrow,UpperIdent,NoSpaceOpenRound,NoSpaceOpenRound,UpperIdent,Comma,UpperIdent,CloseRound,Comma,OpenSquare,UpperIdent,CloseSquare,CloseRound,
-LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,KwIf,LowerIdent,NoSpaceDotLowerIdent,OpGreaterThan,Int,UpperIdent,NoSpaceOpenRound,UpperIdent,CloseRound,KwElse,UpperIdent,NoSpaceOpenRound,LowerIdent,NoSpaceDotLowerIdent,NoSpaceOpenRound,CloseRound,CloseRound,
+LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,KwIf,OpenRound,LowerIdent,NoSpaceDotLowerIdent,OpGreaterThan,Int,CloseRound,UpperIdent,NoSpaceOpenRound,UpperIdent,CloseRound,KwElse,UpperIdent,NoSpaceOpenRound,LowerIdent,NoSpaceDotLowerIdent,NoSpaceOpenRound,CloseRound,CloseRound,
 LowerIdent,OpColon,UpperIdent,Comma,UpperIdent,OpArrow,UpperIdent,NoSpaceOpenRound,UpperIdent,Comma,OpenSquare,UpperIdent,CloseSquare,CloseRound,
-LowerIdent,OpAssign,OpBar,OpenCurly,LowerIdent,CloseCurly,Comma,LowerIdent,OpBar,KwIf,LowerIdent,OpGreaterThan,Int,UpperIdent,NoSpaceOpenRound,UpperIdent,CloseRound,KwElse,UpperIdent,NoSpaceOpenRound,OpenCurly,LowerIdent,OpColon,LowerIdent,OpPlus,LowerIdent,CloseCurly,CloseRound,
+LowerIdent,OpAssign,OpBar,OpenCurly,LowerIdent,CloseCurly,Comma,LowerIdent,OpBar,KwIf,OpenRound,LowerIdent,OpGreaterThan,Int,CloseRound,UpperIdent,NoSpaceOpenRound,UpperIdent,CloseRound,KwElse,UpperIdent,NoSpaceOpenRound,OpenCurly,LowerIdent,OpColon,LowerIdent,OpPlus,LowerIdent,CloseCurly,CloseRound,
 CloseCurly,
 LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,UpperIdent,CloseRound,OpArrow,UpperIdent,NoSpaceOpenRound,UpperIdent,CloseRound,
 LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,OpenCurly,
@@ -128,12 +128,13 @@ EndOfFile,
 						(args
 							(p-ident (raw "seed")))
 						(e-if-then-else
-							(e-binop (op ">")
-								(e-field-access
-									(receiver
-										(e-ident (raw "seed")))
-									(segment (mode "required") (field "state")))
-								(e-int (raw "100")))
+							(e-tuple
+								(e-binop (op ">")
+									(e-field-access
+										(receiver
+											(e-ident (raw "seed")))
+										(segment (mode "required") (field "state")))
+									(e-int (raw "100"))))
 							(e-apply
 								(e-tag (raw "Err"))
 								(e-tag (raw "Exhausted")))
@@ -161,9 +162,10 @@ EndOfFile,
 								(field (name "state") (rest false)))
 							(p-ident (raw "steps")))
 						(e-if-then-else
-							(e-binop (op ">")
-								(e-ident (raw "state"))
-								(e-int (raw "100")))
+							(e-tuple
+								(e-binop (op ">")
+									(e-ident (raw "state"))
+									(e-int (raw "100"))))
 							(e-apply
 								(e-tag (raw "Err"))
 								(e-tag (raw "Exhausted")))
@@ -273,38 +275,7 @@ EndOfFile,
 ~~~
 # FORMATTED
 ~~~roc
-Seed := { state : U64 }.{
-	u8 : Seed -> (U8, Seed)
-	u8 = |{ state }| ((state % 256).to_u8_wrap(), { state: state + 1 })
-
-	checked_u8 : Seed -> Try((U8, Seed), [Exhausted])
-	checked_u8 = |seed| if (seed.state > 100) Err(Exhausted) else Ok(seed.u8())
-
-	skip : Seed, U64 -> Try(Seed, [Exhausted])
-	skip = |{ state }, steps| if (state > 100) Err(Exhausted) else Ok({ state: state + steps })
-}
-
-collect : List(U64) -> List(U64)
-collect = |items| {
-	var $kept = []
-	for item in items {
-		$kept->append(item)
-	}
-	if List.len($kept) > 2 {
-		$kept->drop_first(1)
-	}
-	$kept
-}
-
-draw : Seed -> Try(U8, [Exhausted])
-draw = |seed| {
-	var $seed = seed
-	$seed->skip(3)?
-	first = $seed->u8()
-	second = $seed->checked_u8()?
-	third = $seed->checked_u8() ? |_| Exhausted
-	Ok(first + second + third)
-}
+NO CHANGE
 ~~~
 # CANONICALIZE
 ~~~clojure
