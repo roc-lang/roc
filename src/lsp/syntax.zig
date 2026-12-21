@@ -3341,7 +3341,7 @@ pub const SyntaxChecker = struct {
                     resolved_module_name = resolveModuleAlias(module_env, module_name);
                 }
                 // Get completions from the specified module
-                try builder.addModuleMemberCompletions(env, resolved_module_name, module_env_opt);
+                try builder.addModuleMemberCompletions(env, build.absolute_path, resolved_module_name, module_env_opt);
 
                 // A name can be both a module and a nominal type, whose tags
                 // are members too.

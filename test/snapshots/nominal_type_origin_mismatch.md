@@ -117,7 +117,7 @@ main =
 	(d-let
 		(p-assign (ident "main"))
 		(e-runtime-error (tag "erroneous_value_expr")))
-	(s-import (mod "Data")
+	(s-import (mod "Data") (alias "Data")
 		(exposes
 			(exposed (name "Person") (wildcard false)))))
 ~~~
