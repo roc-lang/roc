@@ -61,9 +61,8 @@ test "issue 13849: a list literal of interpolated strings gives its elements no 
     for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
         const short = try slotsAt(short_literal, strategy);
         const long = try slotsAt(long_literal, strategy);
-        // Each element still has the slots of its literal pieces, which live
-        // only until its concatenation.
-        const added = long_literal - short_literal;
-        std.debug.print("{t}: {d} to {d}, {d} per element\n", .{ strategy, short, long, (long - short) / added });
+        // The two literal pieces around each interpolation have slots, which
+        // live only until the concatenation. The element itself has none.
+        try std.testing.expectEqual(2 * (long_literal - short_literal), long - short);
     }
 }
