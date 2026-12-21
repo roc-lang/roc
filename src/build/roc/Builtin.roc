@@ -6026,6 +6026,10 @@ Builtin :: [].{
 
 		## Find the minimum item in a list, or `Err(ListWasEmpty)` if the list is empty.
 		## Works for any type that implements `min`.
+		## For floating-point items, ignores `NaN` unless every item is `NaN`.
+		## ```roc
+		## expect F64.is_float_eq(List.min([1.0.F64, F64.nan, 2.0]).ok_or(F64.nan), 1.0)
+		## ```
 		min : List(a) -> Try(a, [ListWasEmpty])
 			where [a.min : a, a -> a]
 		min = |list|
@@ -6045,6 +6049,10 @@ Builtin :: [].{
 
 		## Find the maximum item in a list, or `Err(ListWasEmpty)` if the list is empty.
 		## Works for any type that implements `max`.
+		## For floating-point items, ignores `NaN` unless every item is `NaN`.
+		## ```roc
+		## expect F64.is_float_eq(List.max([2.0.F64, F64.nan, 1.0]).ok_or(F64.nan), 2.0)
+		## ```
 		max : List(a) -> Try(a, [ListWasEmpty])
 			where [a.max : a, a -> a]
 		max = |list|
@@ -18221,30 +18229,68 @@ Builtin :: [].{
 			is_lte : F32, F32 -> Bool
 
 			## Returns the greater of two [F32] values.
+			##
+			## If exactly one argument is `NaN`, returns the other argument.
+			## If both are `NaN`, returns `NaN`.
+			## For zeros of opposite signs, returns `0.0`.
 			## ```roc
 			## expect F32.is_float_eq(F32.max(5, 3), 5)
 			##
 			## expect F32.is_float_eq(F32.max(-3, -1), -1)
+			## expect F32.is_float_eq(F32.max(F32.nan, -1), -1)
+			## expect F32.is_float_eq(F32.max(-1, F32.nan), -1)
+			## expect F32.is_nan(F32.max(F32.nan, F32.nan))
+			## expect F32.to_bits(F32.max(0.0, -0.0)) == F32.to_bits(0.0)
+			## expect F32.to_bits(F32.max(-0.0, 0.0)) == F32.to_bits(0.0)
+			## expect F32.to_bits(F32.max(-0.0, -0.0)) == F32.to_bits(-0.0)
 			## ```
 			max : F32, F32 -> F32
 			max = |a, b|
-				if (a > b)
+				if a > b {
 					a
-				else
+				} else if a < b {
 					b
+				} else if F32.is_nan(a) {
+					b
+				} else if F32.is_nan(b) {
+					a
+				} else {
+					# Equal values have identical bits except for signed zeros.
+					# Keep the sign bit only if both zeros are negative.
+					F32.from_bits(F32.to_bits(a).bitwise_and(F32.to_bits(b)))
+				}
 
 			## Returns the smaller of two [F32] values.
+			##
+			## If exactly one argument is `NaN`, returns the other argument.
+			## If both are `NaN`, returns `NaN`.
+			## For zeros of opposite signs, returns `-0.0`.
 			## ```roc
 			## expect F32.is_float_eq(F32.min(5, 3), 3)
 			##
 			## expect F32.is_float_eq(F32.min(-3, -1), -3)
+			## expect F32.is_float_eq(F32.min(F32.nan, -1), -1)
+			## expect F32.is_float_eq(F32.min(-1, F32.nan), -1)
+			## expect F32.is_nan(F32.min(F32.nan, F32.nan))
+			## expect F32.to_bits(F32.min(0.0, -0.0)) == F32.to_bits(-0.0)
+			## expect F32.to_bits(F32.min(-0.0, 0.0)) == F32.to_bits(-0.0)
+			## expect F32.to_bits(F32.min(0.0, 0.0)) == F32.to_bits(0.0)
 			## ```
 			min : F32, F32 -> F32
 			min = |a, b|
-				if (a < b)
+				if a < b {
 					a
-				else
+				} else if a > b {
 					b
+				} else if F32.is_nan(a) {
+					b
+				} else if F32.is_nan(b) {
+					a
+				} else {
+					# Equal values have identical bits except for signed zeros.
+					# Keep the sign bit only if either zero is negative.
+					F32.from_bits(F32.to_bits(a).bitwise_or(F32.to_bits(b)))
+				}
 
 			## Negate an [F32]. Flips the sign bit, so negating `0.0` produces
 			## `-0.0` and negating `NaN` produces `NaN`.
@@ -19265,30 +19311,68 @@ Builtin :: [].{
 			is_lte : F64, F64 -> Bool
 
 			## Returns the greater of two [F64] values.
+			##
+			## If exactly one argument is `NaN`, returns the other argument.
+			## If both are `NaN`, returns `NaN`.
+			## For zeros of opposite signs, returns `0.0`.
 			## ```roc
 			## expect F64.is_float_eq(F64.max(5, 3), 5)
 			##
 			## expect F64.is_float_eq(F64.max(-3, -1), -1)
+			## expect F64.is_float_eq(F64.max(F64.nan, -1), -1)
+			## expect F64.is_float_eq(F64.max(-1, F64.nan), -1)
+			## expect F64.is_nan(F64.max(F64.nan, F64.nan))
+			## expect F64.to_bits(F64.max(0.0, -0.0)) == F64.to_bits(0.0)
+			## expect F64.to_bits(F64.max(-0.0, 0.0)) == F64.to_bits(0.0)
+			## expect F64.to_bits(F64.max(-0.0, -0.0)) == F64.to_bits(-0.0)
 			## ```
 			max : F64, F64 -> F64
 			max = |a, b|
-				if (a > b)
+				if a > b {
 					a
-				else
+				} else if a < b {
 					b
+				} else if F64.is_nan(a) {
+					b
+				} else if F64.is_nan(b) {
+					a
+				} else {
+					# Equal values have identical bits except for signed zeros.
+					# Keep the sign bit only if both zeros are negative.
+					F64.from_bits(F64.to_bits(a).bitwise_and(F64.to_bits(b)))
+				}
 
 			## Returns the smaller of two [F64] values.
+			##
+			## If exactly one argument is `NaN`, returns the other argument.
+			## If both are `NaN`, returns `NaN`.
+			## For zeros of opposite signs, returns `-0.0`.
 			## ```roc
 			## expect F64.is_float_eq(F64.min(5, 3), 3)
 			##
 			## expect F64.is_float_eq(F64.min(-3, -1), -3)
+			## expect F64.is_float_eq(F64.min(F64.nan, -1), -1)
+			## expect F64.is_float_eq(F64.min(-1, F64.nan), -1)
+			## expect F64.is_nan(F64.min(F64.nan, F64.nan))
+			## expect F64.to_bits(F64.min(0.0, -0.0)) == F64.to_bits(-0.0)
+			## expect F64.to_bits(F64.min(-0.0, 0.0)) == F64.to_bits(-0.0)
+			## expect F64.to_bits(F64.min(0.0, 0.0)) == F64.to_bits(0.0)
 			## ```
 			min : F64, F64 -> F64
 			min = |a, b|
-				if (a < b)
+				if a < b {
 					a
-				else
+				} else if a > b {
 					b
+				} else if F64.is_nan(a) {
+					b
+				} else if F64.is_nan(b) {
+					a
+				} else {
+					# Equal values have identical bits except for signed zeros.
+					# Keep the sign bit only if either zero is negative.
+					F64.from_bits(F64.to_bits(a).bitwise_or(F64.to_bits(b)))
+				}
 
 			## Negate an [F64]. Flips the sign bit, so negating `0.0` produces
 			## `-0.0` and negating `NaN` produces `NaN`.

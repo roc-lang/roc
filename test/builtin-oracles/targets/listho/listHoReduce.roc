@@ -13,10 +13,11 @@ import ListHoProbe
 ## type's lowest and highest values. List.min and List.max are documented as
 ## working for any type with `min` and `max`; Builtin.roc folds them from the
 ## first item with `best.min(item)`. For floats that fold is pinned here as
-## written: the accumulator is kept only when it is strictly smaller (for
-## max, strictly larger), so a NaN item replaces the accumulator, the next
-## item replaces a NaN accumulator, and a tie between -0.0 and 0.0 keeps the
-## later item. Results are compared bit for bit, with every NaN equal.
+## written: strict comparisons first, the NaN branches second and a bitwise
+## OR/AND on ties, so a NaN item or accumulator is replaced by the other
+## operand (as IEEE minNum does), and a tie between -0.0 and 0.0 keeps -0.0
+## for min and +0.0 for max. Results are compared bit for bit, with every NaN
+## equal.
 ##
 ## sum's documented contract is checked with Tally, whose `plus` is neither
 ## commutative nor associative and whose `default` is distinctive: `default`
@@ -137,15 +138,75 @@ bits_of = |result, bits| match result {
 	Err(e) => Err(e)
 }
 
+## The pinned F64 steps, mirroring `F64.min` and `F64.max` as Builtin.roc
+## writes them: strict comparisons first, the NaN branches second, and a
+## bitwise OR/AND so a tie keeps -0.0 for min and +0.0 for max.
+min64 : F64, F64 -> F64
+min64 = |best, item|
+	if best < item {
+		best
+	} else if best > item {
+		item
+	} else if best.is_nan() {
+		item
+	} else if item.is_nan() {
+		best
+	} else {
+		F64.from_bits(best.to_bits().bitwise_or(item.to_bits()))
+	}
+
+max64 : F64, F64 -> F64
+max64 = |best, item|
+	if best > item {
+		best
+	} else if best < item {
+		item
+	} else if best.is_nan() {
+		item
+	} else if item.is_nan() {
+		best
+	} else {
+		F64.from_bits(best.to_bits().bitwise_and(item.to_bits()))
+	}
+
+## The same steps for F32.
+min32 : F32, F32 -> F32
+min32 = |best, item|
+	if best < item {
+		best
+	} else if best > item {
+		item
+	} else if best.is_nan() {
+		item
+	} else if item.is_nan() {
+		best
+	} else {
+		F32.from_bits(best.to_bits().bitwise_or(item.to_bits()))
+	}
+
+max32 : F32, F32 -> F32
+max32 = |best, item|
+	if best > item {
+		best
+	} else if best < item {
+		item
+	} else if best.is_nan() {
+		item
+	} else if item.is_nan() {
+		best
+	} else {
+		F32.from_bits(best.to_bits().bitwise_and(item.to_bits()))
+	}
+
 ## Bytes 250 to 254 give NaN, infinity, negative infinity, -0.0 and 0.0;
 ## 0 and 255 give the lowest and highest finite values.
-floats! : Str, List(U8), (U8 -> t), (t -> U64), (t, t -> t), (t, t -> Bool) => {}
+floats! : Str, List(U8), (U8 -> t), (t -> U64), (t, t -> t), (t, t -> t), (t, t -> t) => {}
 	where [t.plus : t, t -> t, t.default : () -> t, t.min : t, t -> t, t.max : t, t -> t, t.is_eq : t, t -> Bool]
-floats! = |label, keys, make, bits, add, less| {
+floats! = |label, keys, make, bits, add, min_step, max_step| {
 	items = values(keys, make)
 	total = bits(fold_first(items, add) ?? make(254))
-	least = bits_of(fold_first(items, |best, item| if (less(best, item)) best else item), bits)
-	most = bits_of(fold_first(items, |best, item| if (less(item, best)) best else item), bits)
+	least = bits_of(fold_first(items, min_step), bits)
+	most = bits_of(fold_first(items, max_step), bits)
 	for shape in ListHoProbe.shapes {
 		float_run!("sum ${label}", keys, shape, make, bits, |xs| bits(xs.sum()), total)
 		float_run!("min ${label}", keys, shape, make, bits, |xs| bits_of(xs.min(), bits), least)
@@ -268,12 +329,13 @@ witnesses! = |{ keys }| {
 		Star.mark!("mutant:empty min default")
 	}
 	if holds(keys, 250) and keys.len() >= 2 {
-		# Skipping NaN, as IEEE minNum does, differs from the pinned fold.
+		# A NaN item replacing the accumulator, as the old fold did, differs
+		# from the pinned minNum-style fold.
 		floats = values(keys, f64_of)
-		pinned = bits_of(fold_first(floats, |best, item| if (best < item) best else item), canonical64)
-		skipping = bits_of(fold_first(floats, |best, item| if (best.is_nan()) item else if (item.is_nan() or best < item) best else item), canonical64)
-		if pinned != skipping {
-			Star.mark!("mutant:NaN skipped")
+		pinned = bits_of(fold_first(floats, min64), canonical64)
+		replacing = bits_of(fold_first(floats, |best, item| if (best < item) best else item), canonical64)
+		if pinned != replacing {
+			Star.mark!("mutant:NaN replaces")
 		}
 	}
 }
@@ -307,8 +369,8 @@ test! = |input| {
 	ints!("U128", keys, |k| k.to_u128().shl_wrap(110), |k| if (k == 255) U128.highest else k.to_u128().shl_wrap(110), U128.to_i128_wrap, |x| x.to_i128_wrap().bitwise_xor(I128.lowest))
 	ints!("I128", keys, |k| (k.to_i128() - 128).shl_wrap(110), |k| if (k == 0) I128.lowest else if (k == 255) I128.highest else (k.to_i128() - 128).shl_wrap(110), |x| x, |x| x)
 	ints!("Dec", keys, dec_small, dec_extreme, Dec.to_attos, Dec.to_attos)
-	floats!("F64", keys, f64_of, canonical64, |a, b| a + b, |a, b| a < b)
-	floats!("F32", keys, f32_of, canonical32, |a, b| a + b, |a, b| a < b)
+	floats!("F64", keys, f64_of, canonical64, |a, b| a + b, min64, max64)
+	floats!("F32", keys, f32_of, canonical32, |a, b| a + b, min32, max32)
 	tally!(keys)
 	ListHoProbe.settled!(base, || "sum, min and max")
 	if holds(keys, 0) and holds(keys, 255) {
@@ -362,7 +424,7 @@ property = Fuzz.target_with!({
 	"mutant:right fold",
 	"mutant:min as max",
 	"mutant:empty min default",
-	"mutant:NaN skipped",
+	"mutant:NaN replaces",
 ])
 
 numbers : U64 -> List(U64)
