@@ -9478,8 +9478,6 @@ const Pass = struct {
             .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits => try self.modelUnsignedArith(stmt, s, args, arg_count, .bit_count),
             .num_abs_diff => try self.modelUnsignedArith(stmt, s, args, arg_count, .abs_diff),
             .str_is_eq,
-            .str_is_eq_static_small,
-            .str_static_small_word_eq,
             .str_static_small_word_caseless_eq,
             .str_concat,
             .str_append,

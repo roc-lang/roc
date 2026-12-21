@@ -457,6 +457,10 @@ pub const Union = struct {
     render_as: RenderAs,
     /// The inferred tail. All positions sharing it must agree on closure.
     flex_extension: ?Var = null,
+    /// The non-exhaustive nominal type whose declaration this union is the
+    /// backing of. Its last alternative stands for the tags the declaration
+    /// does not list.
+    non_exhaustive_nominal: ?Ident.Idx = null,
 };
 
 /// Information about a single constructor
@@ -1066,7 +1070,7 @@ fn getUnionFromType(
 
     // Try to unwrap as a tag union
     if (content.unwrapTagUnion()) |tag_union| {
-        return try buildUnionFromTagUnion(allocator, type_store, tag_union);
+        return try buildUnionFromTagUnion(allocator, type_store, tag_union, false);
     }
 
     // Try to follow aliases and other type wrappers
@@ -1083,12 +1087,15 @@ fn getUnionFromType(
         .structure => |flat_type| {
             switch (flat_type) {
                 .tag_union => |tag_union| {
-                    return try buildUnionFromTagUnion(allocator, type_store, tag_union);
+                    return try buildUnionFromTagUnion(allocator, type_store, tag_union, false);
                 },
                 // Nominal types (like Try, Result) are user-defined types that wrap other types
                 // We need to unwrap them to find the underlying tag union
                 .nominal_type => |nominal| {
                     const backing_var = (try openNominalBacking(type_store, builtin_idents, resolved.var_, nominal)) orelse return .not_a_union;
+                    if (declaresUnlistedTags(type_store, nominal)) {
+                        return try nonExhaustiveBackingUnion(allocator, type_store, backing_var, nominal);
+                    }
                     return getUnionFromType(allocator, type_store, builtin_idents, backing_var);
                 },
                 .record,
@@ -1108,6 +1115,65 @@ fn getUnionFromType(
     return .not_a_union;
 }
 
+/// Whether `nominal`'s declaration ends its tag list with `..`: a value of
+/// the type may have a tag the declaration does not list, so every match on
+/// it needs a branch for such a tag, and the type always has a value.
+fn declaresUnlistedTags(type_store: *const TypeStore, nominal: types.NominalType) bool {
+    // Only a declaration can end its tag list with `..`, and an application
+    // without a source declaration (hand-built in tests) has none.
+    if (!nominal.sourceDecl().present) return false;
+    const declaration = type_store.source.lookupNominalDecl(nominal) orelse
+        exhaustiveInvariant("a nominal application's source declaration is not in its type store", .{});
+    return type_store.source.getNominalDecl(declaration).flags.non_exhaustive;
+}
+
+/// The constructor family of a non-exhaustive nominal type: the tags its
+/// backing lists, then one alternative for every tag it does not list. The
+/// declaration writes the backing as a tag union; like any other type, one
+/// checking rejected is not a union.
+fn nonExhaustiveBackingUnion(
+    allocator: std.mem.Allocator,
+    type_store: *TypeStore,
+    backing_var: Var,
+    nominal: types.NominalType,
+) error{OutOfMemory}!UnionResult {
+    var current = backing_var;
+    var union_info: Union = while (true) {
+        const backing = try resolveType(type_store, current);
+        switch (backing.desc.content) {
+            .alias => |alias| current = type_store.getAliasBackingVar(alias),
+            .structure => |flat| switch (flat) {
+                .tag_union => |tag_union| switch (try buildUnionFromTagUnion(allocator, type_store, tag_union, true)) {
+                    .success => |info| break info,
+                    .not_a_union => unreachable, // buildUnionFromTagUnion always succeeds
+                },
+                .empty_tag_union => break .{
+                    .alternatives = try unlistedTagsAlternatives(allocator, &.{}),
+                    .render_as = .tag,
+                },
+                .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record => return .not_a_union,
+            },
+            .flex, .rigid, .field_presence, .err => return .not_a_union,
+        }
+    };
+    union_info.non_exhaustive_nominal = nominal.ident.ident_idx;
+    return .{ .success = union_info };
+}
+
+/// `listed` followed by the one alternative that stands for every tag a union
+/// does not list.
+fn unlistedTagsAlternatives(allocator: std.mem.Allocator, listed: []const CtorInfo) error{OutOfMemory}![]CtorInfo {
+    const alternatives = try allocator.alloc(CtorInfo, listed.len + 1);
+    @memcpy(alternatives[0..listed.len], listed);
+    alternatives[listed.len] = .{
+        .name = .{ .tag = Ident.Idx.NONE },
+        .tag_id = @fromBackingInt(@intCast(listed.len)),
+        .arity = 0,
+        .tag_args = .none,
+    };
+    return alternatives;
+}
+
 /// Build a Union structure from a TagUnion type.
 /// Includes all constructors so patterns can be matched.
 /// Inhabitedness checking is done separately via isSketchedPatternInhabited.
@@ -1115,10 +1181,13 @@ fn getUnionFromType(
 /// IMPORTANT: This function follows extension chains to gather ALL tags.
 /// Tag unions from unification may have tags split across the main union
 /// and its extension chain (e.g., [Normal, ..ext] where ext = [HasEmpty, ..]).
+/// With `unlisted_tags`, the union is a non-exhaustive declaration's closed
+/// backing, and gets the open alternative its closed row does not.
 fn buildUnionFromTagUnion(
     allocator: std.mem.Allocator,
     type_store: *TypeStore,
     tag_union: types.TagUnion,
+    unlisted_tags: bool,
 ) error{OutOfMemory}!UnionResult {
     // Gather all tags by following the extension chain
     var all_tags: std.ArrayList(GatheredTag) = .empty;
@@ -1211,6 +1280,9 @@ fn buildUnionFromTagUnion(
             },
         }
     }
+
+    std.debug.assert(!(unlisted_tags and is_open)); // a declaration's backing row is closed
+    if (unlisted_tags) is_open = true;
 
     // Allocate alternatives (add one extra for open unions)
     const num_alts = all_tags.items.len + @as(usize, if (is_open) 1 else 0);
@@ -1658,6 +1730,8 @@ const InhabitedGraph = struct {
                     try self.edge(index, row);
                 },
                 .nominal_type => |nominal| {
+                    // A value may have a tag the declaration does not list.
+                    if (declaresUnlistedTags(self.store, nominal)) return;
                     if (self.argless_answers != null and self.store.sliceNominalArgs(nominal).len == 0) {
                         if (self.argless_answers.?.get(TypeView.nominalDeclarationKey(nominal), self.mode)) |answer| {
                             if (comptime builtin.mode == .debug) {
@@ -1854,6 +1928,8 @@ fn collectCtorPayloadBlockersHelp(
                 seen,
             ),
             .nominal_type => |nominal| {
+                // Always inhabited, so nothing in it blocks a constructor.
+                if (declaresUnlistedTags(type_store, nominal)) return;
                 const backing_var = (try openNominalBacking(type_store, builtin_idents, resolved.var_, nominal)) orelse return;
                 try collectCtorPayloadBlockersHelp(
                     type_store,
@@ -3163,6 +3239,15 @@ const ExhaustiveCtx = struct {
     stopped: bool = false,
     /// `reachOpenTails` by type root.
     reached: std.AutoHashMapUnmanaged(Var, []const ReachedTail) = .empty,
+    /// Whether the walk goes on past the listed rows to find
+    /// `unlisted_tags_type`.
+    finds_unlisted_tags: bool,
+    /// The first non-exhaustive nominal type whose unlisted tags a missing
+    /// row needs, found whether or not that row is listed.
+    unlisted_tags_type: ?Ident.Idx = null,
+    /// Whether a value of the scrutinee can hold a non-exhaustive nominal
+    /// type, computed once the walk has more rows than it lists.
+    reaches_unlisted_tags: ?bool = null,
 
     /// Whether `type_var` has a value with this walk's tails closed.
     fn inhabited(ctx: *const ExhaustiveCtx, type_var: Var) Allocator.Error!bool {
@@ -3190,6 +3275,13 @@ const ExhaustiveCtx = struct {
     /// Whether the rest of the walk can change nothing the check reports.
     /// Past the listed rows, only tails not found yet matter.
     fn shouldStop(ctx: *ExhaustiveCtx) PatternResolveError!bool {
+        // Whether the match misses unlisted tags decides how it is reported,
+        // so the walk goes on until it finds such a row or checks every
+        // matrix.
+        if (ctx.finds_unlisted_tags and ctx.found > max_listed_missing and ctx.unlisted_tags_type == null) {
+            if (ctx.reaches_unlisted_tags == null) ctx.reaches_unlisted_tags = try ctx.reachesUnlistedTags(ctx.scrutinee_type);
+            if (ctx.reaches_unlisted_tags.?) return false;
+        }
         if (!ctx.finds_open_tails) {
             if (ctx.found > max_listed_missing) ctx.stopped = true;
             return ctx.stopped;
@@ -3263,6 +3355,78 @@ const ExhaustiveCtx = struct {
         return rows.items;
     }
 
+    /// Whether some value of `type_var` holds a value of a non-exhaustive
+    /// nominal type, following the same payloads, list items, record fields
+    /// and tuple elements `reachOpenTails` does.
+    fn reachesUnlistedTags(ctx: *ExhaustiveCtx, type_var: Var) PatternResolveError!bool {
+        const allocator = ctx.allocator;
+        const store = ctx.type_store;
+        const idents = ctx.builtin_idents;
+        var pending: std.ArrayListUnmanaged(Var) = .empty;
+        defer pending.deinit(allocator);
+        var visited: collections.DenseMapUnmanaged(Var, void) = .empty;
+        defer visited.deinit(allocator);
+        try pending.append(allocator, resolveRoot(store, type_var));
+        try visited.put(allocator, pending.items[0], {});
+        while (pending.pop()) |next| {
+            var current = next;
+            expand: while (true) {
+                const resolved = try resolveType(store, current);
+                switch (resolved.desc.content) {
+                    .alias => |alias| current = store.getAliasBackingVar(alias),
+                    .flex, .rigid, .field_presence, .err => break :expand,
+                    .structure => |flat| switch (flat) {
+                        .nominal_type => |nominal| {
+                            if (idents.isBuiltinListType(nominal)) {
+                                const args = store.sliceNominalArgs(nominal);
+                                if (args.len == 1 and try ctx.inhabited(args[0])) try pushReachVar(allocator, store, &pending, &visited, args[0]);
+                                break :expand;
+                            }
+                            // Only a backing the walk can open splits into its tags.
+                            current = (try openNominalBacking(store, idents, resolved.var_, nominal)) orelse break :expand;
+                            if (declaresUnlistedTags(store, nominal)) return true;
+                        },
+                        .tag_union => |tag_union| {
+                            const union_info = switch (try buildUnionFromTagUnion(allocator, store, tag_union, false)) {
+                                .success => |info| info,
+                                .not_a_union => break :expand,
+                            };
+                            for (union_info.alternatives) |alt| {
+                                if (!try ctx.argsInhabited(alt.tagArgs())) continue;
+                                for (0..alt.arity) |arg| try pushReachVar(allocator, store, &pending, &visited, alt.tag_args.get(store, arg));
+                            }
+                            break :expand;
+                        },
+                        .record => {
+                            var row_var = resolved.var_;
+                            var seen_rows: collections.DenseMapUnmanaged(Var, void) = .empty;
+                            defer seen_rows.deinit(allocator);
+                            while (true) {
+                                const row_resolved = try resolveType(store, row_var);
+                                if ((try seen_rows.getOrPut(allocator, row_resolved.var_)).found_existing) break;
+                                const row = recordRowStep(store, row_resolved.desc.content);
+                                if (row.fields) |fields| {
+                                    for (0..fields.count) |offset| {
+                                        const field_type = store.getRecordFieldAt(fields, @intCast(offset)).presence.typeVar();
+                                        if (try ctx.inhabited(field_type)) try pushReachVar(allocator, store, &pending, &visited, field_type);
+                                    }
+                                }
+                                row_var = row.next orelse break;
+                            }
+                            break :expand;
+                        },
+                        .tuple => |tuple| {
+                            for (0..tuple.elems.count) |offset| try pushReachVar(allocator, store, &pending, &visited, store.getVarAt(tuple.elems, @intCast(offset)));
+                            break :expand;
+                        },
+                        .empty_record, .empty_tag_union, .fn_pure, .fn_effectful, .fn_unbound => break :expand,
+                    },
+                }
+            }
+        }
+        return false;
+    }
+
     /// Every inference tail some value of `type_var` has another tag in
     /// place of, each with the shortest such value. A value goes into a tag's
     /// payload only when every payload type is inhabited, into a list only
@@ -3295,6 +3459,9 @@ const ExhaustiveCtx = struct {
             const node_index: u32 = @intCast(next);
             const restricted = if (next == 0) root_constructed else null;
             var current = nodes.items[next].var_;
+            // The nominal type whose backing `current` is, when its
+            // declaration is non-exhaustive.
+            var unlisted_tags_of: ?types.NominalType = null;
             expand: while (true) {
                 const resolved = try resolveType(store, current);
                 switch (resolved.desc.content) {
@@ -3310,9 +3477,14 @@ const ExhaustiveCtx = struct {
                                 break :expand;
                             }
                             current = (try openNominalBacking(store, idents, resolved.var_, nominal)) orelse break :expand;
+                            unlisted_tags_of = if (declaresUnlistedTags(store, nominal)) nominal else null;
                         },
                         .tag_union => |tag_union| {
-                            const union_info = switch (try buildUnionFromTagUnion(allocator, store, tag_union)) {
+                            const union_result = if (unlisted_tags_of) |nominal|
+                                try nonExhaustiveBackingUnion(allocator, store, resolved.var_, nominal)
+                            else
+                                try buildUnionFromTagUnion(allocator, store, tag_union, false);
+                            const union_info = switch (union_result) {
                                 .success => |info| info,
                                 .not_a_union => break :expand,
                             };
@@ -3384,6 +3556,18 @@ const ExhaustiveCtx = struct {
         return tails.items;
     }
 };
+
+fn pushReachVar(
+    allocator: std.mem.Allocator,
+    store: *TypeStore,
+    pending: *std.ArrayListUnmanaged(Var),
+    visited: *collections.DenseMapUnmanaged(Var, void),
+    var_: Var,
+) Allocator.Error!void {
+    const root = resolveRoot(store, var_);
+    if ((try visited.getOrPut(allocator, root)).found_existing) return;
+    try pending.append(allocator, root);
+}
 
 fn pushReachNode(
     allocator: std.mem.Allocator,
@@ -3612,6 +3796,9 @@ const Coverage = struct {
     /// For each of `closed_tails`, at the same index: a missing row with
     /// another tag in the tail's place.
     closed_rows: []const []const Pattern,
+    /// The first non-exhaustive nominal type whose unlisted tags a missing
+    /// row needs, listed or not.
+    unlisted_tags_type: ?Ident.Idx,
 };
 
 /// Check whether a sketched pattern matrix is exhaustive. Patterns are
@@ -3735,6 +3922,9 @@ const WalkRun = struct {
                 .closed = closed,
                 .closed_list = try run.allocator.dupe(Var, closed_list),
                 .finds_open_tails = finds != .none,
+                // Only a walk whose rows a report can use says whether the
+                // match misses unlisted tags.
+                .finds_unlisted_tags = finds != .only,
             },
             .rows = &.{},
         };
@@ -3761,6 +3951,7 @@ fn coverage(walk: *const ExhaustiveCtx, rows: MissingRows, closed_tails: []const
         .complete = !walk.stopped,
         .closed_tails = closed_tails,
         .closed_rows = closed_rows,
+        .unlisted_tags_type = walk.unlisted_tags_type,
     };
 }
 
@@ -3855,9 +4046,11 @@ fn exhaustiveEnter(
             } else false;
             // A value with another tag in an inference tail's place exists
             // unless the walk treats the tail as closed; the scrutinee's
-            // constructed tags exclude one at the root.
+            // constructed tags exclude one at the root. A tag a
+            // non-exhaustive declaration does not list is never excluded:
+            // the declaration may add it whatever the scrutinee constructs.
             const tail_closed = if (union_info.flex_extension) |flex| ctx.closed.contains(resolveRoot(type_store, flex)) else false;
-            const omit_open = has_open_synthetic and (close_open_extension or tail_closed);
+            const omit_open = has_open_synthetic and union_info.non_exhaustive_nominal == null and (close_open_extension or tail_closed);
             const frame: ExhaustiveCtorsFrame = .{
                 .matrix = if (union_info.render_as == .tag) try matrix.indexTags() else matrix,
                 .column_types = column_types,
@@ -3937,6 +4130,9 @@ fn exhaustiveResume(
                         if (!try missing_pattern.isInhabitedWithKnownEmpty(store, ctors.column_types.builtin_idents, ctx.closed_list)) {
                             exhaustiveInvariant("a missing row of an inhabited constructor is uninhabited", .{});
                         }
+                    }
+                    if (missing.witness == null and ctx.unlisted_tags_type == null and alt.tag_id.toInt() == ctors.union_info.alternatives.len - 1) {
+                        ctx.unlisted_tags_type = ctors.union_info.non_exhaustive_nominal;
                     }
                     var row = missing;
                     row.patterns = try missingRowWithHead(allocator, missing_pattern, split.rest);
@@ -4451,7 +4647,7 @@ fn usefulEnter(
                         var any_missing_inhabited = false;
                         for (ctor_info.union_info.alternatives) |alt| {
                             if (!ctor_info.found_set.contains(alt.tag_id)) {
-                                if (close_open_extension) {
+                                if (close_open_extension and ctor_info.union_info.non_exhaustive_nominal == null) {
                                     const is_open_synthetic = switch (alt.name) {
                                         .tag => |tag| tag.isNone(),
                                         .opaque_type => false,
@@ -4677,6 +4873,10 @@ pub const CheckResult = struct {
     missing_patterns: []const Pattern,
     /// The missing patterns `missing_patterns` leaves out.
     unlisted_missing: problem.UnlistedMissingPatterns,
+    /// The first non-exhaustive nominal type whose unlisted tags a missing
+    /// pattern needs, whether or not `missing_patterns` lists that pattern:
+    /// such a miss needs a branch no value can reach yet.
+    unlisted_tags_type: ?Ident.Idx,
     /// Redundant rows (covered by previous patterns), in source order
     redundant_rows: []const UselessRow,
     /// Unmatchable rows (patterns on uninhabited types), in source order
@@ -4787,6 +4987,7 @@ fn finishCoverage(arena_alloc: Allocator, type_store: *TypeStore, builtin_idents
             .{ .counted = found.found - max_listed_missing }
         else
             .uncounted,
+        .unlisted_tags_type = found.unlisted_tags_type,
         .redundant_rows = redundancy.redundant_rows,
         .unmatchable_rows = redundancy.unmatchable_rows,
         .ext_vars_to_close = closed.tails,
@@ -5083,6 +5284,7 @@ fn resultAllocationFailureCase(gpa: Allocator) (Allocator.Error || Ident.Error |
         .is_exhaustive = false,
         .missing_patterns = missing,
         .unlisted_missing = .none,
+        .unlisted_tags_type = null,
         .redundant_rows = try arena_alloc.dupe(UselessRow, &.{.{ .branch_index = 1, .pattern = @fromBackingInt(1) }}),
         .unmatchable_rows = try arena_alloc.dupe(UselessRow, &.{.{ .branch_index = 2, .pattern = @fromBackingInt(2) }}),
         .ext_vars_to_close = try arena_alloc.dupe(Var, &vars),
