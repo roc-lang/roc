@@ -20,6 +20,7 @@ const RangeProve = @import("range_prove.zig");
 const ReturnSlot = @import("return_slot.zig");
 const ErasedOwner = @import("erased_owner.zig");
 const StrAppend = @import("str_append.zig");
+const ConstantOperands = @import("constant_operands.zig");
 
 /// Completed compile-time scalar roots a forked continuation lowers as literals.
 pub const CompletedScalarValues = postcheck.ComptimeScalarValues.CompletedScalarValues;
@@ -193,6 +194,9 @@ pub const WorkMetrics = struct {
     monotype_runs: u32 = 0,
     solved_runs: u32 = 0,
     lir_continuations: u32 = 0,
+    /// Whole-occurrence comparisons lambda-set instance discovery made
+    /// (`LambdaSolved.Instances.Census.instance_comparisons`).
+    lambda_instance_comparisons: usize = 0,
     /// What the range prover's work on the lowered procedures cost.
     range_prove: RangeProve.WorkStats = .{},
 };
@@ -252,10 +256,9 @@ pub const TargetConfig = struct {
     /// consumers drop them and the rest keep them and skip the analysis.
     immortal_string_literals: bool = false,
     /// Direct-call inlining scope for SpecConstr's value-aware clones.
-    /// Optimized builds use `.all_calls`; dev builds use `.no_calls`
-    /// so post-check time and emitted program size stay bounded. Consulted
-    /// only when `inline_mode` is not `.none`, since that is what gates
-    /// SpecConstr itself.
+    /// Optimized builds use `.all_calls`. Consulted only when `inline_mode`
+    /// runs SpecConstr; `.wrappers_and_source_single_use` requires
+    /// `.no_calls` (`specConstrCloneInlining`).
     spec_constr_clone_inlining: SpecConstrCloneInlining = .all_calls,
     inline_expects: InlineExpectMode = .run,
     /// Whether ARC may consume a dead Box lender while unboxing.
@@ -268,9 +271,9 @@ pub const TargetConfig = struct {
     zero_dict_seed: bool = false,
     /// Allow `List.map` and `List.update` to reuse a unique input list's
     /// allocation. Map additionally requires interchangeable input and output
-    /// element layouts. Optimized builds enable this; dev builds and
-    /// compile-time evaluation leave it off so the in-place branches are
-    /// dropped during lowering.
+    /// element layouts. Every `.boxy` build and optimized `.lss` builds enable
+    /// this; unoptimized `.lss` builds leave it off so the in-place branches
+    /// are dropped during lowering.
     list_in_place_map: bool = false,
     /// Record each platform entrypoint's host boundary digest in its root
     /// metadata. Only consumers that compare host interfaces across hot
@@ -900,10 +903,10 @@ pub const codegen_step_count = @typeInfo(CodegenStep).@"enum".field_names.len;
 /// A step of the specializing (`.lss`) stages that detailed timing
 /// itemizes.
 pub const LssStep = enum {
-    /// Lambda-set solving's analysis solve, which finds row-joined types.
-    lambda_analysis_solve,
+    /// Finding the row-joined types from the program's join edges.
+    lambda_row_joins,
     lambda_solver_setup,
-    /// The real lambda-set solve and its finishing passes.
+    /// The lambda-set solve and its finishing passes.
     lambda_solve,
 };
 
@@ -934,6 +937,9 @@ pub const PassStep = enum {
     erased_owner,
     return_slot,
     str_append,
+    /// Lowering 128-bit division by constants and Dec multiplication by
+    /// literals to multiplies and shifts.
+    constant_operands,
     tag_reachability,
     /// Dropping procedures and data nothing references, before ARC.
     reachable_procs_before_arc,
@@ -1474,6 +1480,23 @@ pub const InlineMode = postcheck.SolvedInline.Mode;
 pub const SpecConstrCloneInlining = postcheck.MonotypeLifted.SpecConstr.CloneInlining;
 pub const InlineExpectMode = postcheck.SolvedLirLower.InlineExpectMode;
 
+/// SpecConstr's clone-inlining scope under `target`'s inline mode, or null
+/// when that mode runs no SpecConstr. `.wrappers_and_source_single_use`
+/// inlines a body at its module's one source call, which every program lowers
+/// once per specialization of the function holding it; a SpecConstr clone
+/// that inlined that function at several calls in one body would copy the
+/// call, so a consumer selecting that mode selects `.no_calls`.
+fn specConstrCloneInlining(target: TargetConfig) ?SpecConstrCloneInlining {
+    return switch (target.inline_mode) {
+        .none, .procedures => null,
+        .wrappers => target.spec_constr_clone_inlining,
+        .wrappers_and_source_single_use => switch (target.spec_constr_clone_inlining) {
+            .no_calls => .no_calls,
+            .all_calls => base.invariant("source single-use inlining requires SpecConstr clone inlining `.no_calls`", .{}),
+        },
+    };
+}
+
 /// One consumer's explicit share of a shared producer program: the producer
 /// root positions it is responsible for, and whether it materializes the
 /// producer's layout, static-data and runtime-schema requests.
@@ -2002,10 +2025,10 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
         .executor = target.post_check_executor,
         .metrics_out = spec_constr_metrics,
     };
-    var procedure_usage = if (target.inline_mode != .none and target.inline_mode != .procedures) blk: {
+    var procedure_usage = if (specConstrCloneInlining(target)) |clone_inlining| blk: {
         var spec_constr_timing_scope = PipelineStageScope.begin(target.timing, .spec_constr);
         defer spec_constr_timing_scope.end();
-        const usage = try postcheck.MonotypeLifted.SpecConstr.runAndCollectProcedureUsageWithOptions(allocator, &lifted, target.spec_constr_clone_inlining, spec_constr_options);
+        const usage = try postcheck.MonotypeLifted.SpecConstr.runAndCollectProcedureUsageWithOptions(allocator, &lifted, clone_inlining, spec_constr_options);
         spec_constr_timing_scope.end();
         break :blk usage;
     } else postcheck.MonotypeLifted.SpecConstr.OwnedProcedureUsage.empty(allocator);
@@ -2026,12 +2049,13 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
     var solved = try postcheck.LambdaSolved.Solve.runTimed(allocator, lifted_input, if (solve_detail) |*detail| detail else null);
     if (solve_detail) |detail| {
         const timing = target.timing.?;
-        timing.lss_steps_ns[@backingInt(LssStep.lambda_analysis_solve)].add(detail.analysis_ns);
+        timing.lss_steps_ns[@backingInt(LssStep.lambda_row_joins)].add(detail.row_joins_ns);
         timing.lss_steps_ns[@backingInt(LssStep.lambda_solver_setup)].add(detail.setup_ns);
         timing.lss_steps_ns[@backingInt(LssStep.lambda_solve)].add(detail.solve_ns);
     }
     errdefer solved.deinit();
     lambda_solve_timing_scope.end();
+    if (target.work_metrics) |metrics| metrics.lambda_instance_comparisons += solved.instances.census.instance_comparisons;
 
     var inline_plan_timing_scope = PipelineStageScope.begin(target.timing, .inline_plan);
     defer inline_plan_timing_scope.end();
@@ -2295,13 +2319,10 @@ const PendingSegment = struct {
         self.len += 1;
     }
 
-    fn flush(self: *PendingSegment, allocator: Allocator, result: *LirProgram.Result, target: TargetConfig, timing: ?*ProcPasses.Timing) Allocator.Error!void {
-        return self.flushGuarded(allocator, result, target, timing, null);
-    }
-
-    /// Flush a segment whose `prune_join_params` phase keeps the reads of
-    /// `guarded_reads` (`ProcPasses.runSegmentTimed`).
-    fn flushGuarded(self: *PendingSegment, allocator: Allocator, result: *LirProgram.Result, target: TargetConfig, timing: ?*ProcPasses.Timing, guarded_reads: ?*const std.DynamicBitSetUnmanaged) Allocator.Error!void {
+    /// Run the gathered phases as one segment; its `prune_join_params`
+    /// phase, if any, keeps the reads of `guarded_reads`
+    /// (`ProcPasses.runSegmentTimed`).
+    fn flush(self: *PendingSegment, allocator: Allocator, result: *LirProgram.Result, target: TargetConfig, timing: ?*ProcPasses.Timing, guarded_reads: ?*const std.DynamicBitSetUnmanaged) Allocator.Error!void {
         const len = self.len;
         self.len = 0;
         try runProcedureSegment(allocator, result, target, self.phases[0..len], timing, guarded_reads);
@@ -2333,8 +2354,15 @@ fn finishLoweredOutput(
     defer if (proc_pass_detail) |*detail| target.timing.?.addProcPasses(detail);
     const pass_timing: ?*ProcPasses.Timing = if (proc_pass_detail) |*detail| detail else null;
     // Consecutive fusible phases share one task per procedure
-    // (`PendingSegment`); each other phase ends the segment before it.
+    // (`PendingSegment`); loop append promotion ends the segment before it.
     var segment: PendingSegment = .{};
+    // A read of a compile-time value whose evaluation can fail is guarded
+    // after ARC, so pruning keeps it even when nothing reads its value. The
+    // slots are a function of the program's static data alone, which no
+    // procedure-local phase changes.
+    var segment_guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
+    defer if (segment_guarded_reads) |*set| set.deinit(allocator);
+    const guarded: ?*const std.DynamicBitSetUnmanaged = if (segment_guarded_reads) |*set| set else null;
     // Branch expectations are read off the lowered switches before any
     // rewrite reshapes them.
     if (target.reads_branch_expectations) segment.add(.branch_expectation);
@@ -2347,42 +2375,25 @@ fn finishLoweredOutput(
     // sites in `.wrappers`, whose `Try` results the caller matches
     // immediately, every inlined call that returns a tag, and a flag loop's
     // merge join under either strategy, whose header switches on the flag.
-    if (target.fuse_tag_cases) {
-        try segment.flush(allocator, &lowered.lir_result, pass_target, pass_timing);
-        PassDump.program(&lowered.lir_result, "after_trmc_segment");
-        try runProcedurePass(allocator, &lowered.lir_result, pass_target, .tag_fusion, pass_timing);
-        PassDump.program(&lowered.lir_result, "after_tag_fusion");
-    }
+    if (target.fuse_tag_cases) segment.add(.tag_fusion);
     // Every mode: a join parameter nothing reads still keeps its written
     // value alive past any consuming call on the entry path. Scalarization
     // first gives each variable carried out of a construct with its result
     // its own parameter, so pruning can remove it.
     segment.add(.scalarize);
     segment.add(.prune_join_params);
-    {
-        // A read of a compile-time value whose evaluation can fail is guarded
-        // after ARC, so pruning keeps it even when nothing reads its value.
-        // The slots are a function of the program's static data alone, which
-        // no phase of the segment changes.
-        var guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
-        defer if (guarded_reads) |*set| set.deinit(allocator);
-        // Loop append promotion reads the bodies of the procedures a loop
-        // calls, so it runs after every procedure's earlier phases committed.
-        try segment.flushGuarded(allocator, &lowered.lir_result, pass_target, pass_timing, if (guarded_reads) |*set| set else null);
-        PassDump.program(&lowered.lir_result, "after_scalarize_prune");
-    }
+    // Loop append promotion reads the bodies of the procedures a loop calls,
+    // so it runs after every procedure's earlier phases committed.
     if (target.promote_loop_appends.enabled()) {
+        try segment.flush(allocator, &lowered.lir_result, pass_target, pass_timing, guarded);
+        PassDump.program(&lowered.lir_result, "after_prune_segment");
         try runProcedurePass(allocator, &lowered.lir_result, pass_target, .loop_append, pass_timing);
         PassDump.program(&lowered.lir_result, "after_loop_append");
     }
-    if (target.prove_ranges) {
-        try runProcedurePass(allocator, &lowered.lir_result, pass_target, .range, pass_timing);
-        PassDump.program(&lowered.lir_result, "after_range");
-    }
-    if (target.reuse_boxes) {
-        try runProcedurePass(allocator, &lowered.lir_result, pass_target, .box_reuse, pass_timing);
-        PassDump.program(&lowered.lir_result, "after_box_reuse");
-    }
+    if (target.prove_ranges) segment.add(.range);
+    if (target.reuse_boxes) segment.add(.box_reuse);
+    try segment.flush(allocator, &lowered.lir_result, pass_target, pass_timing, guarded);
+    PassDump.program(&lowered.lir_result, "after_proc_passes");
     // No procedure-local rewrite runs after this, and the steps below append
     // and replace rows without recording body chunks.
     lowered.lir_result.store.releaseBodyChunks();
@@ -2394,6 +2405,10 @@ fn finishLoweredOutput(
     try StrAppend.run(&lowered.lir_result.store, &lowered.lir_result.layouts);
     str_append_scope.end();
     PassDump.program(&lowered.lir_result, "after_str_append");
+    var constant_operands_scope = PassStepScope.begin(target.timing, .constant_operands);
+    try ConstantOperands.run(&lowered.lir_result.store);
+    constant_operands_scope.end();
+    PassDump.program(&lowered.lir_result, "after_constant_operands");
     if (target.tag_reachability) {
         var tag_reachability_scope = PassStepScope.begin(target.timing, .tag_reachability);
         try TagReachability.run(&lowered.lir_result);

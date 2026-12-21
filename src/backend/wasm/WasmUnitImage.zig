@@ -33,6 +33,10 @@
 //!
 //! This file depends on `std` alone.
 const std = @import("std");
+/// Whether reading an image checks that this compiler wrote it: Debug builds
+/// only, as `base.checks_cache_contents` says (design.md "Cache storage").
+/// This file depends on `std` alone, so it states the same rule itself.
+const checks_contents = @import("builtin").mode == .debug;
 const Allocator = std.mem.Allocator;
 
 const magic = "RBWU".*;
@@ -328,7 +332,8 @@ comptime {
     std.debug.assert(@sizeOf(Site) == 16);
 }
 
-/// Why bytes are not an image this compiler wrote.
+/// Why bytes are not an image this compiler wrote, which only Debug builds
+/// check.
 pub const ReadError = error{InvalidImage};
 
 /// Read access to an encoded image, borrowing its bytes.
@@ -336,10 +341,22 @@ pub const View = struct {
     bytes: []align(alignment.toByteUnits()) const u8,
     header: Header,
 
-    /// Read `bytes` as an image, checking every table and every index it
-    /// holds, so a reader can trust each one: bytes that do not pass are
-    /// not an image this compiler wrote.
+    /// Whether `bytes` is as long as the image's header says it was
+    /// written: the one check a release build makes of an image filed
+    /// unframed as a prelinked host (design.md "Cache storage").
+    pub fn lengthMatches(bytes: []align(alignment.toByteUnits()) const u8) bool {
+        if (bytes.len < @sizeOf(Header)) return false;
+        return std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]).total_size == bytes.len;
+    }
+
+    /// View `bytes`, which only this compiler writes. Debug builds check
+    /// every table and every index it holds (design.md "Cache storage").
     pub fn init(bytes: []align(alignment.toByteUnits()) const u8) ReadError!View {
+        if (checks_contents) try check(bytes);
+        return .{ .bytes = bytes, .header = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]) };
+    }
+
+    fn check(bytes: []align(alignment.toByteUnits()) const u8) ReadError!void {
         if (bytes.len < @sizeOf(Header)) return error.InvalidImage;
         const header = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]);
         if (!std.mem.eql(u8, &header.magic, &magic)) return error.InvalidImage;
@@ -365,7 +382,6 @@ pub const View = struct {
         if (header.strings_size == 0 or bytes[header.strings_offset] != 0 or bytes[header.strings_offset + header.strings_size - 1] != 0) return error.InvalidImage;
         const view: View = .{ .bytes = bytes, .header = header };
         try view.validate();
-        return view;
     }
 
     fn validate(self: View) ReadError!void {
@@ -1132,7 +1148,8 @@ test "a wasm unit image reads back what it was built from" {
     try std.testing.expect(!std.mem.eql(u8, &zeroed, &(try View.init(other)).digest()));
 }
 
-test "bytes that are not a wasm unit image are rejected" {
+test "Debug builds reject bytes that are not a wasm unit image" {
+    if (!checks_contents) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const bodies = testBodies();
     var tables: TestTables = undefined;

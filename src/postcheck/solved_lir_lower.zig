@@ -424,7 +424,6 @@ const FnSpecContext = struct {
 const FnEntry = struct {
     spec: FnSpec,
     symbol: Common.Symbol,
-    source: ?Mono.FnTemplate,
     args: Type.Span,
     ret: Type.TypeId,
     capture_arg_ty: collections.OptionalId(Type.TypeId),
@@ -440,7 +439,7 @@ const FnEntry = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(FnEntry) == 552);
+    std.debug.assert(@sizeOf(FnEntry) == 84);
 }
 
 const LoweredFnBody = struct {
@@ -1251,20 +1250,26 @@ const Lowerer = struct {
         target: LIR.LocalId,
     };
 
-    /// The join a value form's branches write `target` and jump to. `declared`
-    /// is true when an enclosing value-position join already declares it, and
-    /// false when the form must declare it around its own branches.
-    const ValueJoin = struct {
-        id: LIR.JoinPointId,
-        declared: bool,
+    /// Where a value form's branches deliver `target`.
+    const ValueJoin = union(enum) {
+        /// A join the form declares around its own branches, which write
+        /// `target` and jump to it.
+        own: LIR.JoinPointId,
+        /// A join an enclosing value-position form already declares for the
+        /// same target, which the branches write and jump to.
+        enclosing: LIR.JoinPointId,
+        /// The form's continuation returns `target`, so each branch writes
+        /// `target` and returns it, as an early `return` would. No join
+        /// stands between a branch and the procedure's caller.
+        returns,
     };
 
     /// The destination of a `return` inside an inlined call's body: the
-    /// call's result local and the value join its continuation sits behind.
+    /// call's result local and where the call's continuation receives it.
     const InlineReturn = struct {
         target: LIR.LocalId,
         ty: Type.TypeId,
-        join_id: LIR.JoinPointId,
+        done: ValueJoin,
         /// Whether the call's result was the enclosing procedure's return
         /// target when the call was entered.
         forwards_return: bool,
@@ -1831,7 +1836,7 @@ const Lowerer = struct {
 
     /// Whether an inline scope's lifted function names its template by site.
     fn inlineSourceIsSite(self: *const Lowerer, source_symbol: Common.Symbol) bool {
-        const template = self.solved.lifted.getFn(self.sourceFnForSymbol(source_symbol)).source orelse return false;
+        const template = self.solved.lifted.fnSource(self.sourceFnForSymbol(source_symbol)) orelse return false;
         return template.site_identity != null;
     }
 
@@ -1884,14 +1889,14 @@ const Lowerer = struct {
     fn addKnownCallInlineScope(
         self: *Lowerer,
         where: LowerSite,
+        source_fn_id: Lifted.FnId,
         source_fn: Lifted.Fn,
-        body_expr: Lifted.ExprId,
     ) Common.LowerError!LIR.InlineScopeId {
         return try self.result.store.addInlineScope(.{
             .source_identity = self.inlineSourceIdentity(source_fn.symbol),
             .copies_site_code = self.inlineSourceIsSite(source_fn.symbol),
             .source_name = try self.lowerInlineScopeSourceName(source_fn.symbol),
-            .source_loc = self.solved.lifted.exprLoc(body_expr),
+            .source_loc = self.solved.lifted.fnIdentity(source_fn_id).decl_loc,
             .call_site = where.loc,
             .parent = where.inline_scope,
         });
@@ -3234,7 +3239,8 @@ const Lowerer = struct {
         if (arg_tys.len != lifted_args.len) Common.invariant("direct Lambda Mono function arity changed after Lambda Solved");
 
         const identity = try self.procIdentity(spec, entry);
-        const code_key = if (self.site_code_keys) procCodeKey(source_fn.source, identity) else null;
+        const source_template = self.solved.lifted.fnSource(spec.source);
+        const code_key = if (self.site_code_keys) procCodeKey(source_template, identity) else null;
         if (self.procs_by_identity.get(identity)) |owner| {
             // Another specialization interned this procedure. Share its proc;
             // the owner's reach-queue entry lowers the body once, whether the
@@ -3272,7 +3278,7 @@ const Lowerer = struct {
         }
 
         const proc_loc: base.SourceLoc = switch (source_fn.body) {
-            .roc => |body_id| self.solved.lifted.exprLoc(body_id),
+            .roc => self.solved.lifted.fnIdentity(spec.source).decl_loc,
             .hosted => base.SourceLoc.none,
         };
         const args_span = try self.result.store.addLocalSpan(arg_locals);
@@ -3297,7 +3303,7 @@ const Lowerer = struct {
             .ret_layout = ret_layout,
             .erased_capture_arg = if (spec.abi == .erased) .some(arg_locals[lifted_args.len]) else .none,
             .abi = if (spec.abi == .erased) .erased_callable else .roc,
-            .hosted = .of(try self.hostedProcForSource(source_fn.source)),
+            .hosted = .of(try self.hostedProcForSource(source_template)),
             .code_key = code_key,
             .stack_probe = self.stackProbeForProc(args_span, LIR.LocalSpan.empty(), ret_layout),
         }, proc_loc);
@@ -4102,11 +4108,9 @@ const Lowerer = struct {
                     .finite => task.spec.capture_ty.get(),
                     .erased => try self.erasedCapturePtrType(),
                 };
-                const source_fn = self.solved.lifted.getFn(task.source);
                 self.fn_entries.items[@backingInt(task.fn_id)] = .{
                     .spec = task.spec,
                     .symbol = task.symbol,
-                    .source = source_fn.source,
                     .args = try self.types.addSpan(task.arg_tys.items),
                     .ret = ret_ty,
                     .capture_arg_ty = .of(capture_arg_ty),
@@ -6107,7 +6111,7 @@ const Lowerer = struct {
     fn fnTemplateForFn(self: *Lowerer, fn_id: Type.FnId) Mono.FnTemplate {
         const raw = @backingInt(fn_id);
         if (raw >= self.fn_entries.items.len) Common.invariant("function result referenced a missing function");
-        return self.fn_entries.items[raw].source orelse
+        return self.solved.lifted.fnSource(self.fn_entries.items[raw].spec.source) orelse
             Common.invariant("function result referenced a generated function without checked source identity");
     }
 
@@ -6874,23 +6878,28 @@ const Lowerer = struct {
         return .{ .expr = .{ .parent = parent, .target = target, .expr = expr, .ty = ty, .next = next } };
     }
 
-    /// Lowers one branch of an `if`/`match` value join whose parameter is
-    /// `target`; `jump` is the branch's jump to that join. A struct result
-    /// holding refcounted fields is computed into a branch-local and written
-    /// to the parameter by an explicit `initialize_join_param`, the definition
-    /// form that lets ARC take the fields of the dying joined record instead
-    /// of retaining each one and releasing the record whole.
-    fn valueJoinBranchTask(
+    /// Where a branch computes its value, and the statement that follows
+    /// that computation.
+    const BranchWrite = struct { target: LIR.LocalId, next: LIR.CFStmtId };
+
+    /// Where one branch of a value join whose parameter is `target` computes
+    /// its value, and the statement that follows that computation; `jump` is
+    /// the branch's jump to the join. A struct result holding refcounted
+    /// fields is computed into a branch-local and written to the parameter by
+    /// an explicit `initialize_join_param`, the definition form that lets ARC
+    /// take the fields of the dying joined record instead of retaining each
+    /// one and releasing the record whole. Any other result is computed
+    /// straight into the parameter.
+    fn valueJoinBranchWrite(
         self: *Lowerer,
         where: LowerSite,
         target: LIR.LocalId,
-        body: Lifted.ExprId,
         result_ty: Type.TypeId,
         jump: LIR.CFStmtId,
-    ) Common.LowerError!LowerTask {
+    ) Common.LowerError!BranchWrite {
         const target_layout = self.result.layouts.getLayout(self.result.store.getLocal(target).layout_idx);
         if (target_layout.tag != .struct_ or !self.result.layouts.layoutContainsRefcounted(target_layout)) {
-            return exprTask(where, target, body, result_ty, jump);
+            return .{ .target = target, .next = jump };
         }
         const branch_value = try self.addTemp(result_ty);
         self.noteErasedOwnerDefinition(target, null);
@@ -6900,7 +6909,7 @@ const Lowerer = struct {
             .mode = .initialize_join_param,
             .next = jump,
         } }, where.glue());
-        return exprTask(where, branch_value, body, result_ty, initialize);
+        return .{ .target = branch_value, .next = initialize };
     }
 
     /// Lowers one branch of an `if`/`match` whose result goes to `target`.
@@ -6916,21 +6925,68 @@ const Lowerer = struct {
         body: Lifted.ExprId,
         result_ty: Type.TypeId,
         joined: bool,
-        done: LIR.JoinPointId,
+        done: ValueJoin,
         next: LIR.CFStmtId,
     ) Common.LowerError!LowerTask {
         if (try self.exprDiverges(body)) return exprTask(where, target, body, result_ty, next);
         if (!joined) Common.invariant("a value join branch fell through to a join its lowering did not declare");
-        return try self.valueJoinBranchTask(where, target, body, result_ty, try self.joinJump(where, done));
+        return try self.valueDeliveryTask(where, target, body, result_ty, done);
     }
 
-    /// The join a value form delivers `target` through when its continuation
-    /// is `next`. A continuation that jumps to the consumer of a value-position
-    /// join for the same target already is that form's join, so the form's
-    /// branches arrive at the consumer themselves. Any other form declares its
-    /// own join.
+    /// Lowers `body` into `target` and delivers it through `done`: a jump to
+    /// its join, or a return of `target` when the continuation returns it.
+    fn valueDeliveryTask(
+        self: *Lowerer,
+        where: LowerSite,
+        target: LIR.LocalId,
+        body: Lifted.ExprId,
+        result_ty: Type.TypeId,
+        done: ValueJoin,
+    ) Common.LowerError!LowerTask {
+        const branch = try self.valueDeliveryWrite(where, target, result_ty, done);
+        return exprTask(where, branch.target, body, result_ty, branch.next);
+    }
+
+    /// Where a branch delivering through `done` computes its value, and the
+    /// statement that follows that computation: the branch's write of the
+    /// join parameter `target` (see `valueJoinBranchWrite`), or a return of
+    /// `target` when the continuation returns it.
+    fn valueDeliveryWrite(
+        self: *Lowerer,
+        where: LowerSite,
+        target: LIR.LocalId,
+        result_ty: Type.TypeId,
+        done: ValueJoin,
+    ) Common.LowerError!BranchWrite {
+        return switch (done) {
+            .own, .enclosing => |id| try self.valueJoinBranchWrite(where, target, result_ty, try self.joinJump(where, id)),
+            .returns => .{ .target = target, .next = try self.returnOf(where, target) },
+        };
+    }
+
+    /// The statement a branch of a form delivering through `done` ends with
+    /// after writing `target`.
+    fn valueArrival(self: *Lowerer, where: LowerSite, done: ValueJoin, target: LIR.LocalId) Common.LowerError!LIR.CFStmtId {
+        return switch (done) {
+            .own, .enclosing => |id| try self.joinJump(where, id),
+            .returns => try self.returnOf(where, target),
+        };
+    }
+
+    fn returnOf(self: *Lowerer, where: LowerSite, target: LIR.LocalId) Common.LowerError!LIR.CFStmtId {
+        return try self.result.store.addCFStmt(.{ .ret = .{ .value = target } }, where.glue());
+    }
+
+    /// Where a value form delivers `target` when its continuation is `next`.
+    /// A continuation that returns `target` makes each branch return it, so
+    /// no branch's value is copied through a join before it is returned. A
+    /// continuation that jumps to the consumer of a value-position join for
+    /// the same target already is that form's join, so the form's branches
+    /// arrive at the consumer themselves. Any other form declares its own
+    /// join.
     fn valueJoinFor(self: *Lowerer, next: LIR.CFStmtId, target: LIR.LocalId) ValueJoin {
         const stmt = self.result.store.getCFStmtImmediate(next);
+        if (stmt.* == .ret and stmt.ret.value == target) return .returns;
         if (stmt.* == .jump) {
             // Each consumer's join is minted after every consumer below it was
             // pushed, so the stack ascends by join id.
@@ -6943,16 +6999,16 @@ const Lowerer = struct {
                 const found = @backingInt(consumers[mid].join_id);
                 if (found == wanted) {
                     if (consumers[mid].target != target) break;
-                    return .{ .id = consumers[mid].join_id, .declared = true };
+                    return .{ .enclosing = consumers[mid].join_id };
                 }
                 if (found < wanted) low = mid + 1 else high = mid;
             }
         }
-        return .{ .id = self.freshJoinPointId(), .declared = false };
+        return .{ .own = self.freshJoinPointId() };
     }
 
-    /// Wrap `remainder` in the value join a form delivers through, unless an
-    /// enclosing value-position join has already declared it.
+    /// Wrap `remainder` in the value join a form delivers through, when the
+    /// form declares its own.
     fn declareValueJoin(
         self: *Lowerer,
         where: LowerSite,
@@ -6961,9 +7017,12 @@ const Lowerer = struct {
         next: LIR.CFStmtId,
         remainder: LIR.CFStmtId,
     ) Common.LowerError!LIR.CFStmtId {
-        if (done.declared) return remainder;
+        const id = switch (done) {
+            .own => |id| id,
+            .enclosing, .returns => return remainder,
+        };
         return try self.result.store.addCFStmt(.{ .join = .{
-            .id = done.id,
+            .id = id,
             .params = try self.result.store.addLocalSpan(&[_]LIR.LocalId{target}),
             .body = next,
             .remainder = remainder,
@@ -6972,10 +7031,14 @@ const Lowerer = struct {
 
     /// Make the join a value form declares the consumer its branches see, so a
     /// form that ends a branch arrives at it too. Returns whether the join was
-    /// pushed; a join an enclosing form declared is already on the stack.
+    /// pushed; a join an enclosing form declared is already on the stack, and
+    /// a form whose branches return has no join.
     fn enterValueJoin(self: *Lowerer, done: ValueJoin, target: LIR.LocalId) Common.LowerError!bool {
-        if (done.declared) return false;
-        try self.pushValueConsumer(.{ .join_id = done.id, .target = target });
+        const id = switch (done) {
+            .own => |id| id,
+            .enclosing, .returns => return false,
+        };
+        try self.pushValueConsumer(.{ .join_id = id, .target = target });
         return true;
     }
 
@@ -8834,7 +8897,7 @@ const Lowerer = struct {
         // The callee body's lifted inline scopes are rebased under the known
         // call's scope, whose call site is this call.
         var callee_parent = task.where;
-        callee_parent.outer = try self.addKnownCallInlineScope(task.where, source_fn, task.body_expr);
+        callee_parent.outer = try self.addKnownCallInlineScope(task.where, spec.source, source_fn);
         callee_parent.owner = callee_spec_fn;
         // The callee's body reads its types under the callee's instance.
         task.saved_env = self.type_env;
@@ -8855,11 +8918,11 @@ const Lowerer = struct {
         self.inline_return = .{
             .target = task.target,
             .ty = ret_ty,
-            .join_id = done.id,
+            .done = done,
             .forwards_return = self.current_return_target == task.target,
             .repeatable_depth = self.return_forwarding_repeatable_depth,
         };
-        return .{ .call = try self.valueBranchTask(callee_parent, task.target, task.body_expr, ret_ty, true, done.id, task.next) };
+        return .{ .call = try self.valueBranchTask(callee_parent, task.target, task.body_expr, ret_ty, true, done, task.next) };
     }
 
     /// No binding created while emitting the callee escapes its body.
@@ -8999,8 +9062,10 @@ const Lowerer = struct {
             frame.index -= 1;
             const variant = task.variants[frame.index];
             const variant_index: layout.VariantIndex = @intCast(frame.index);
-            const branch_done = try self.joinJump(task.where, task.done.id);
-            return .{ .call = try self.callableVariantCallTask(task.where, task.target, task.result_ty, task.callee, variant, variant_index, task.args, task.prelowered, branch_done) };
+            // Each variant's call is a branch delivering through the call's
+            // value join, or returning when the call's continuation returns.
+            const branch = try self.valueDeliveryWrite(task.where, task.target, task.result_ty, task.done);
+            return .{ .call = try self.callableVariantCallTask(task.where, branch.target, task.result_ty, task.callee, variant, variant_index, task.args, task.prelowered, branch.next) };
         }
         frame.cursor = 2;
         const dispatch = try self.callableVariantDispatch(task.where, task.callee, task.bodies);
@@ -9511,7 +9576,7 @@ const Lowerer = struct {
             };
         }
         const built = try MT.build(arena, ctx, scrutinee_ty, mt_branches);
-        const emitter = try MT.Emitter.begin(arena, ctx, built, scrutinee_local, done.id);
+        const emitter = try MT.Emitter.begin(arena, ctx, built, scrutinee_local);
         const consumer_pushed = joined and try self.enterValueJoin(done, target);
         return .{ .tail = .{ .match_ = .{
             .where = where,
@@ -9534,7 +9599,7 @@ const Lowerer = struct {
             // Emitting the decision tree; `input` answers its request.
             0 => switch (try task.emitter.advance(input)) {
                 .request => |request| switch (request) {
-                    .body => |body| return .{ .call = try self.valueBranchTask(task.where, task.target, body.body, task.result_ty, task.joined, body.done, task.next) },
+                    .body => |body| return .{ .call = try self.valueBranchTask(task.where, task.target, body, task.result_ty, task.joined, task.done, task.next) },
                     .bindings => |bindings| {
                         const stmts = self.solved.lifted.stmtSpan(bindings.bindings);
                         const items = try self.allocator.alloc(ChainItem, stmts.len);
@@ -9573,7 +9638,7 @@ const Lowerer = struct {
                 frame.index = GuardedList.borrowLen(branches);
                 frame.cursor = 1;
                 if (task.joined) task.consumer_pushed = try self.enterValueJoin(task.done, task.target);
-                return .{ .call = try self.valueBranchTask(task.where, task.target, task.final_else, task.result_ty, task.joined, task.done.id, task.next) };
+                return .{ .call = try self.valueBranchTask(task.where, task.target, task.final_else, task.result_ty, task.joined, task.done, task.next) };
             },
             // A lowered branch body; lower its condition before the switch.
             2 => {
@@ -9590,7 +9655,7 @@ const Lowerer = struct {
             frame.index -= 1;
             const branch = GuardedList.at(self.solved.lifted.ifBranchSpan(task.branches), frame.index);
             frame.cursor = 2;
-            return .{ .call = try self.valueBranchTask(task.where, task.target, branch.body, task.result_ty, task.joined, task.done.id, task.next) };
+            return .{ .call = try self.valueBranchTask(task.where, task.target, branch.body, task.result_ty, task.joined, task.done, task.next) };
         }
         self.leaveValueJoin(&task.consumer_pushed);
         if (!task.joined) return .{ .ret = task.current };
@@ -9604,7 +9669,7 @@ const Lowerer = struct {
             0 => {
                 self.noteErasedOwnerAmbiguous(task.target);
                 task.done = self.valueJoinFor(task.next, task.target);
-                task.branch_done = try self.joinJump(task.where, task.done.id);
+                task.branch_done = try self.valueArrival(task.where, task.done, task.target);
                 frame.cursor = 1;
                 return .{ .call = exprTask(task.where, task.target, payload_switch.initialized, null, task.branch_done) };
             },
@@ -9837,7 +9902,7 @@ const Lowerer = struct {
                 destination.target
             else
                 null;
-            const delivered = try self.valueJoinBranchTask(where, destination.target, ret.value, destination.ty, try self.joinJump(where, destination.join_id));
+            const delivered = try self.valueDeliveryTask(where, destination.target, ret.value, destination.ty, destination.done);
             return .{ .tail = .{ .scoped = .{
                 .saved_return_target = saved_return_target,
                 .child = delivered.expr,
@@ -10051,10 +10116,7 @@ const Lowerer = struct {
                 if (!(try self.exprDiverges(join_point.body)) or !(try self.exprDiverges(join_point.remainder))) {
                     const consumer = self.valueJoinFor(task.next, task.target);
                     task.consumer = consumer;
-                    if (!consumer.declared) {
-                        try self.pushValueConsumer(.{ .join_id = consumer.id, .target = task.target });
-                        task.consumer_pushed = true;
-                    }
+                    task.consumer_pushed = try self.enterValueJoin(consumer, task.target);
                 }
                 return .{ .call = try self.joinPointArrivalTask(task, join_point.body) };
             },
@@ -10100,7 +10162,7 @@ const Lowerer = struct {
     fn joinPointArrivalTask(self: *Lowerer, task: *const JoinPointTask, expr: Lifted.ExprId) Common.LowerError!LowerTask {
         if (try self.exprDiverges(expr)) return exprTask(task.where, task.target, expr, task.result_ty, task.next);
         const consumer = task.consumer orelse Common.invariant("a value-position join delivered a value it declared no consumer for");
-        return try self.valueJoinBranchTask(task.where, task.target, expr, task.result_ty, try self.joinJump(task.where, consumer.id));
+        return try self.valueDeliveryTask(task.where, task.target, expr, task.result_ty, consumer);
     }
 
     /// Remove the join point's lowerer state. Idempotent.
@@ -11671,7 +11733,7 @@ const Lowerer = struct {
             return try self.l.patternMatchFailed(self.where);
         }
 
-        pub fn lirLocalForOcc(self: *const MatchTreeCtx, _: match_tree.Step, ty: Type.TypeId, _: ?LIR.LocalId) Common.LowerError!LIR.LocalId {
+        pub fn lirLocalForOcc(self: *const MatchTreeCtx, _: match_tree.Step, ty: Type.TypeId) Common.LowerError!LIR.LocalId {
             return try self.l.addTemp(ty);
         }
 
@@ -13879,6 +13941,15 @@ const Lowerer = struct {
                     .tag_union, .callable, .callable_to_erased => unreachable, // fields boundaries are built only for record, tuple, and capture_record kinds
                 };
                 if (task.kind == .tuple and target_len != self.types.span(task.source_span).len) Common.invariant("tuple boundary saw different arities");
+                // A record or tuple whose fields are all zero-sized has a
+                // zero-sized layout, and so does any source converting into
+                // it: there is no field to convert.
+                if (self.isZstLocal(task.target)) {
+                    if (!self.isZstLocal(task.source)) {
+                        Common.invariant("fields boundary tried to store non-zero-sized source into zero-sized target");
+                    }
+                    return .{ .ret = try self.assignZst(where, task.target, task.next) };
+                }
                 frame.locals = try self.allocator.alloc(LIR.LocalId, target_len);
                 for (frame.locals, 0..) |*local, i| local.* = try self.addLocalForLayout(self.localFieldLayout(task.target, @intCast(i)));
                 frame.current = try self.result.store.addCFStmt(.{ .assign_struct = .{
@@ -15895,7 +15966,6 @@ fn constFnTemplateForFn(self: *Lowerer, fn_id: Type.FnId) std.mem.Allocator.Erro
     const evidence_frames = try self.allocator.dupe(check.ConstStore.ConstFnEvidenceFrame, lifted.const_fn_evidence_frames[template.const_evidence_frames.start..][0..template.const_evidence_frames.len]);
     return .{
         .frozen_fn = .of(if (template.frozen_fn.get()) |id| @backingInt(id) else null),
-        .frozen_worker = template.frozen_worker,
         .frozen_context = .{
             .abi = switch (spec.abi) {
                 .finite => .finite,
@@ -16030,7 +16100,6 @@ test "shared procedure scheduling preserves exact specialization demand" {
                     .return_reuse = .none,
                 },
                 .symbol = lowerer.symbols.fresh(),
-                .source = null,
                 .args = .empty(),
                 .ret = direct_ty,
                 .capture_arg_ty = .none,

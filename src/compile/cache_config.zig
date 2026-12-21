@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const CoreCtx = @import("ctx").CoreCtx;
 
 const Allocator = std.mem.Allocator;
@@ -68,9 +68,6 @@ fn cacheOs(os: std.Target.Os.Tag) CacheOs {
 
 /// Cache configuration constants
 pub const Constants = struct {
-    /// Maximum cache file size (256MB)
-    pub const MAX_CACHE_SIZE = 256 * 1024 * 1024;
-
     /// Cache format version. Folded into the module-cache version hash, so bump
     /// this whenever the serialized layout changes in a way the automatic
     /// top-level-field hash can't see (e.g. a node-payload layout edit).
@@ -453,18 +450,24 @@ pub const Constants = struct {
     /// sealed store keeps only the descriptors and pool entries its classes
     /// reach.
     /// 213: whole-file literal nodes name their file dependency.
-    pub const CACHE_VERSION = 213;
+    /// 215: an access with nothing after its dot is a runtime error that
+    /// evaluates its receiver.
+    /// 216: each module records the capture slots of its top-level expects'
+    /// final expressions.
+    /// 217: generated codec calls record their explicit dict key route.
+    /// 218: each expect statement records whether it is an `expect` or an
+    /// `expect!`.
+    /// 219: nominal declarations record whether their tag list ends with `..`.
+    pub const CACHE_VERSION = 219;
 };
 
 /// Configuration for the Roc cache system.
 ///
-/// This struct controls cache behavior including storage location,
-/// size limits, and cleanup policies.
+/// This struct controls whether the cache is used, where it is stored, and
+/// whether its statistics are printed.
 pub const CacheConfig = struct {
     enabled: bool = true,
     cache_dir: ?[]const u8 = null, // null = use default
-    max_size_mb: u32 = 1024, // 1GB default
-    max_age_days: u32 = 30, // 30 days default
     verbose: bool = false, // Print cache statistics
     roc_ctx: CoreCtx = undefined,
 
@@ -479,41 +482,27 @@ pub const CacheConfig = struct {
     pub fn getDefaultCacheDir(self: Self, allocator: Allocator) (Allocator.Error || error{NoHomeDirectory})![]u8 {
         // ROC_CACHE_DIR selects the cache root ahead of platform defaults.
         // Useful for test isolation and CI on any OS.
-        if (self.roc_ctx.getEnvVar("ROC_CACHE_DIR", allocator)) |roc_dir| {
-            return roc_dir;
-        } else |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.EnvironmentVariableMissing => {},
-        }
+        if (try nonEmptyEnvVar(self.roc_ctx, allocator, "ROC_CACHE_DIR")) |roc_dir| return roc_dir;
+
         // Respect XDG_CACHE_HOME if set
-        if (self.roc_ctx.getEnvVar("XDG_CACHE_HOME", allocator)) |xdg_cache| {
+        if (try nonEmptyEnvVar(self.roc_ctx, allocator, "XDG_CACHE_HOME")) |xdg_cache| {
             defer allocator.free(xdg_cache);
             return std.fs.path.join(allocator, &[_][]const u8{ xdg_cache, getCacheDirName() });
-        } else |err| {
-            switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.EnvironmentVariableMissing => {},
-            }
-            // Fall back to platform defaults
-            const home_env = switch (cacheOs(builtin.target.os.tag)) {
-                .windows => "APPDATA",
-                .macos, .other => "HOME",
-            };
-
-            const home_dir = self.roc_ctx.getEnvVar(home_env, allocator) catch |home_err| switch (home_err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.EnvironmentVariableMissing => return error.NoHomeDirectory,
-            };
-            defer allocator.free(home_dir);
-
-            const cache_path = switch (cacheOs(builtin.target.os.tag)) {
-                .macos => try std.fs.path.join(allocator, &[_][]const u8{ home_dir, "Library", "Caches", getCacheDirName() }),
-                .windows => try std.fs.path.join(allocator, &[_][]const u8{ home_dir, getCacheDirName() }),
-                .other => try std.fs.path.join(allocator, &[_][]const u8{ home_dir, ".cache", getCacheDirName() }),
-            };
-
-            return cache_path;
         }
+
+        // Fall back to platform defaults
+        const home_env = switch (cacheOs(builtin.target.os.tag)) {
+            .windows => "APPDATA",
+            .macos, .other => "HOME",
+        };
+        const home_dir = (try nonEmptyEnvVar(self.roc_ctx, allocator, home_env)) orelse return error.NoHomeDirectory;
+        defer allocator.free(home_dir);
+
+        return switch (cacheOs(builtin.target.os.tag)) {
+            .macos => std.fs.path.join(allocator, &[_][]const u8{ home_dir, "Library", "Caches", getCacheDirName() }),
+            .windows => std.fs.path.join(allocator, &[_][]const u8{ home_dir, getCacheDirName() }),
+            .other => std.fs.path.join(allocator, &[_][]const u8{ home_dir, ".cache", getCacheDirName() }),
+        };
     }
 
     /// Get the effective cache directory, using default if none specified.
@@ -581,10 +570,11 @@ pub const CacheConfig = struct {
     }
 };
 
-/// Statistics tracking for cache operations.
-///
-/// This struct tracks cache performance metrics that can be
-/// displayed with the --verbose flag.
+/// Per-cache counters of a `CacheManager`'s hits, misses, invalidations and
+/// stores, which tests read. Only compilers that track them (see
+/// `CacheManager.tracks_stats`) keep them. They are shared between the
+/// coordinator and worker threads, so they are only ever recorded through the
+/// manager's `record*For` methods, which hold its stats mutex.
 pub const CacheStats = struct {
     /// Checked-module cache counters. These keep their original meaning: they
     /// count only checked-artifact entries.
@@ -610,21 +600,6 @@ pub const CacheStats = struct {
     /// Which cache an operation belongs to. Every recording call names one, so
     /// no counter is shared between caches.
     pub const Kind = enum { checked, canonicalized };
-
-    /// Record a cache miss.
-    pub fn recordMiss(self: *Self) void {
-        self.recordMissFor(.checked);
-    }
-
-    /// Record a cache invalidation.
-    pub fn recordInvalidation(self: *Self) void {
-        self.recordInvalidationFor(.checked);
-    }
-
-    /// Record a failed cache store.
-    pub fn recordStoreFailure(self: *Self) void {
-        self.recordStoreFailureFor(.checked);
-    }
 
     /// Record a cache hit for one cache.
     pub fn recordHitFor(self: *Self, kind: Kind, bytes_read: u64) void {
@@ -695,5 +670,38 @@ pub fn getCacheDirName() []const u8 {
 /// caches and delete them, so the prefix also preserves concurrent-version use.
 /// The directory spelling does not change semantic compatibility or cache keys.
 pub fn getCompilerVersionDir(allocator: Allocator) Allocator.Error![]u8 {
-    return std.fmt.allocPrint(allocator, "compat-{s}", .{build_options.compiler_compatibility_id});
+    return std.fmt.allocPrint(allocator, "compat-{s}", .{compiler_identity.compiler_compatibility_id});
+}
+
+/// An environment variable's value, or null when it is unset or empty. An
+/// empty value counts as unset (as the XDG spec says), since joining it would
+/// put the cache in whatever directory the compiler runs from.
+pub fn nonEmptyEnvVar(ctx: CoreCtx, allocator: Allocator, key: []const u8) Allocator.Error!?[]u8 {
+    const value = ctx.getEnvVar(key, allocator) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EnvironmentVariableMissing => return null,
+    };
+    if (value.len == 0) {
+        allocator.free(value);
+        return null;
+    }
+    return value;
+}
+
+/// Environment for the empty-variable cache test: every cache variable is set
+/// but empty, except HOME.
+fn emptyCacheEnvVar(_: ?*anyopaque, _: std.Io, key: []const u8, allocator: Allocator) CoreCtx.GetEnvVarError![]u8 {
+    if (std.mem.eql(u8, key, "HOME")) return allocator.dupe(u8, "/home/user");
+    return allocator.dupe(u8, "");
+}
+
+test "getDefaultCacheDir treats empty environment variables as unset" {
+    if (comptime cacheOs(builtin.target.os.tag) != .other) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = CoreCtx.testing(std.testing.allocator, arena.allocator());
+    ctx.vtable.getEnvVar = &emptyCacheEnvVar;
+    const config = CacheConfig{ .roc_ctx = ctx };
+    const dir = try config.getDefaultCacheDir(arena.allocator());
+    try std.testing.expectEqualStrings("/home/user/.cache/roc", dir);
 }

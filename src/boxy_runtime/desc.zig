@@ -268,6 +268,18 @@ pub const TypeDesc = extern struct {
         return self.flags.contains_refcounted;
     }
 
+    /// Whether a list of `self` items and a list of `other` items can share
+    /// one allocation, the rule `layout.Store.listItemsInterchangeableAt`
+    /// applies to committed layouts: the same item stride, the same allocation
+    /// alignment, and the same refcounted-items header shape. A list of
+    /// zero-sized items has no allocation to share.
+    pub fn listItemsInterchangeable(self: *const TypeDesc, other: *const TypeDesc) bool {
+        return self.size != 0 and
+            self.size == other.size and
+            @max(pointer_size, self.alignment) == @max(pointer_size, other.alignment) and
+            self.flags.contains_refcounted == other.flags.contains_refcounted;
+    }
+
     /// Read a tag union value's discriminant.
     pub fn readDiscriminant(self: *const TypeDesc, value: [*]const u8) u32 {
         std.debug.assert(self.kind == .tag_union or self.kind == .bool);
@@ -408,6 +420,13 @@ pub const AdaptKind = enum(u8) {
     /// The two sides describe different kinds of value; reaching it is a
     /// compiler bug.
     mismatch,
+    /// A recursion box `from` whose destination stores its payload inline:
+    /// the payload converted by `child`, from `from.child` to `to`.
+    unbox,
+    /// A value whose destination is the recursion box `to`: a box of its
+    /// own holding the value converted by `child`, from `from` to
+    /// `to.child`.
+    rebox,
 };
 
 /// One node of a coercion plan: how a value `from` describes is rebuilt as

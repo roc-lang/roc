@@ -106,6 +106,7 @@ const ExprNodeTag = enum {
     field_access,
     method_call,
     tuple_access,
+    incomplete_access,
     arrow_call,
     arrow_method_call,
     lambda,
@@ -754,7 +755,7 @@ const statement_shapes = .{
     .expr = .{ .expr, .{ .expr = .lhs } },
     .crash = .{ .crash, .{ .expr = .lhs } },
     .dbg = .{ .dbg, .{ .expr = .lhs } },
-    .expect = .{ .expect, .{ .body = .lhs } },
+    .expect = .{ .expect, .{ .body = .lhs, .kind = .rhs } },
     .@"return" = .{ .@"return", .{ .expr = .lhs } },
     .@"break" = .{ .@"break", .{} },
     .malformed = .{ .malformed, .{ .reason = .lhs } },
@@ -993,6 +994,7 @@ const expr_shapes = .{
     .record_updater = .{ .record_update, .{ .token = .main_token } },
     .method_call = .{ .method_call, .{ .receiver = .lhs, .method_token = .main_token, .args = .rhs_extra_span } },
     .tuple_access = .{ .tuple_access, .{ .expr = .lhs, .elem_token = .main_token } },
+    .incomplete_access = .{ .incomplete_access, .{ .expr = .lhs } },
     .bin_op = .{ .bin_op, .{ .left = .lhs, .right = .rhs, .operator = .main_token } },
     .suffix_single_question = .{ .suffix_single_question, .{ .operator = .main_token, .expr = .lhs } },
     .unary_op = .{ .unary_op, .{ .operator = .main_token, .expr = .lhs } },
@@ -1018,7 +1020,7 @@ pub fn addExpr(store: *NodeStore, expr: AST.Expr) std.mem.Allocator.Error!AST.Ex
         .region = AST.TokenizedRegion.empty(),
     };
     switch (expr) {
-        inline .int, .frac, .typed_int, .typed_frac, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .tuple, .lambda, .apply, .record_updater, .method_call, .tuple_access, .bin_op, .suffix_single_question, .unary_op, .if_without_else, .match, .dbg, .crash, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block => |v, variant| node = try store.slotNode(@field(expr_shapes, @tagName(variant)), v),
+        inline .int, .frac, .typed_int, .typed_frac, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .tuple, .lambda, .apply, .record_updater, .method_call, .tuple_access, .incomplete_access, .bin_op, .suffix_single_question, .unary_op, .if_without_else, .match, .dbg, .crash, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block => |v, variant| node = try store.slotNode(@field(expr_shapes, @tagName(variant)), v),
         .tag => |e| {
             node.tag = .tag;
             node.region = e.region;
@@ -1827,7 +1829,7 @@ pub fn getExpr(store: *const NodeStore, expr_idx: AST.Expr.Idx) AST.Expr {
     const tag = narrowNodeTag(ExprNodeTag, node.tag) orelse
         base.invariant("Expected a valid expr tag, got {s}", .{@tagName(node.tag)});
     switch (tag) {
-        inline .int, .frac, .typed_int, .typed_frac, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .lambda, .apply, .record_update, .method_call, .tuple_access, .bin_op, .suffix_single_question, .unary_op, .if_without_else, .match, .dbg, .crash, .nominal_record, .nominal_apply, .ellipsis, .break_expr, .return_expr, .block, .malformed => |t| return store.slotValue(AST.Expr, expr_shapes, t, node),
+        inline .int, .frac, .typed_int, .typed_frac, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .lambda, .apply, .record_update, .method_call, .tuple_access, .incomplete_access, .bin_op, .suffix_single_question, .unary_op, .if_without_else, .match, .dbg, .crash, .nominal_record, .nominal_apply, .ellipsis, .break_expr, .return_expr, .block, .malformed => |t| return store.slotValue(AST.Expr, expr_shapes, t, node),
         .single_quote => {
             return .{ .single_quote = .{
                 .token = node.main_token,
@@ -2593,6 +2595,7 @@ pub fn collectRedundantReturns(store: *const NodeStore, tokens: *const Tokenized
             .field_access,
             .method_call,
             .tuple_access,
+            .incomplete_access,
             .arrow_call,
             .arrow_method_call,
             .lambda,
@@ -2699,6 +2702,7 @@ pub fn collectRedundantReturns(store: *const NodeStore, tokens: *const Tokenized
             .field_access,
             .method_call,
             .tuple_access,
+            .incomplete_access,
             .arrow_call,
             .bin_op,
             .suffix_single_question,

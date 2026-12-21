@@ -570,9 +570,11 @@ test "check type - record - opt - field supplied with wrong type" {
         \\```
         \\                                       ^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U8
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
     );
@@ -1615,9 +1617,11 @@ test "check type - list literal with annotated elem type rejects wrong element" 
         \\```
         \\         ^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U8
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
     );
@@ -3387,9 +3391,11 @@ test "check type - def - wrong arg" {
         \\```
         \\                     ^^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U8
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -3628,9 +3634,11 @@ test "check type - def - call with mismatch arg" {
         \\```
         \\                      ^^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U8
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -4361,9 +4369,11 @@ test "check type - if else - different branch types 1" {
         \\```
         \\            ^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U8
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -4611,9 +4621,11 @@ test "check type - match - diff cond types 1" {
         \\```
         \\        ^^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    [True]
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -4661,9 +4673,11 @@ test "check type - match alternative binders reject incompatible types" {
         \\```
         \\                               ^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U8
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -4995,9 +5009,11 @@ test "check type - record - update - fail - field mismatch" {
         \\```
         \\               ^^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U8
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
     );
@@ -5020,9 +5036,11 @@ test "check type - record - update - fail - field mismatch 2" {
         \\```
         \\               ^^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    Dec
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
     );
@@ -5074,9 +5092,11 @@ test "check type - record - update - fail 2" {
         \\```
         \\                           ^^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U8
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
     );
@@ -8408,9 +8428,11 @@ test "check type - early return - fail" {
         \\```
         \\           ^^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    List(_a)
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -8434,9 +8456,11 @@ test "check type - early return - ? - fail" {
         \\```
         \\                 ^^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    Bool
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -8495,9 +8519,11 @@ test "check type - self recursive function - fibonacci - fail" {
         \\```
         \\        ^^^^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U8
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,

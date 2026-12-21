@@ -473,7 +473,9 @@ NAME NOT IN SCOPE - associated_items_comprehensive.md:431:15:431:28
 			(annotated symbol-unqualified "innerItem")
 			(reflow " in this scope."))
 		(document
-			(reflow "Is it misspelled, or is there an import missing?")
+			(reflow "Did you mean ")
+			(annotated symbol-unqualified "outerItem")
+			(reflow "?")
 			(line-break)
 			(line-break)
 			(source-region (file "associated_items_comprehensive.md") (start 361 17) (end 361 26) (annotation error) (line-text "    badAccess = innerItem  # ERROR: 'innerItem' not in scope here"))))

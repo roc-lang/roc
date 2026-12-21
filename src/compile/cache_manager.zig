@@ -6,6 +6,7 @@
 //! that already have a published cache key.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const ctx_mod = @import("ctx");
 const threading = @import("threading.zig");
 
@@ -23,12 +24,18 @@ pub const CacheManager = struct {
     config: CacheConfig,
     roc_ctx: CoreCtx = undefined,
     allocator: Allocator,
-    stats: CacheStats,
+    /// Per-cache counters that only tests read. Release compilers neither
+    /// count them nor take `stats_mutex` for them.
+    stats: if (tracks_stats) CacheStats else void = if (tracks_stats) .{} else {},
+    /// Canonicalized-module cache entries written, which `--verbose` reports.
+    /// Worker threads write entries, so this is atomic rather than locked.
+    canonicalized_stores: std.atomic.Value(u32) = .init(0),
     store_failure_warning_emitted: bool = false,
-    /// Guards the manager's own mutable state (`stats` and the one-shot store
-    /// failure warning). The canonicalized-module cache is read and written from
-    /// compiler worker threads, so every recording path goes through here while
-    /// the file work itself stays outside the lock.
+    /// Guards the manager's own mutable state (`stats`, the one-shot store
+    /// failure warning, and verbose log lines). Both caches are read and
+    /// written from compiler worker threads as well as the coordinator, so
+    /// every recording path goes through here while the file work itself
+    /// stays outside the lock.
     stats_mutex: threading.Mutex = .init,
     /// The store every read and write of this manager goes through,
     /// opened on first use and closed by `deinit`.
@@ -36,6 +43,10 @@ pub const CacheManager = struct {
     store_mutex: threading.Mutex = .init,
 
     const Self = @This();
+
+    /// Whether this compiler keeps `stats`: test builds and Debug builds do,
+    /// release compilers do not.
+    pub const tracks_stats = builtin.is_test or builtin.mode == .debug;
 
     /// Which cache an operation belongs to; each has its own counters.
     pub const Kind = CacheStats.Kind;
@@ -66,7 +77,6 @@ pub const CacheManager = struct {
             .config = cfg,
             .roc_ctx = roc_ctx,
             .allocator = allocator,
-            .stats = CacheStats{},
         };
     }
 
@@ -103,7 +113,7 @@ pub const CacheManager = struct {
 
     /// Record one cache's failed store.
     pub fn recordStoreFailureFor(self: *Self, kind: Kind) void {
-        {
+        if (comptime tracks_stats) {
             self.stats_mutex.lockUncancelable(self.roc_ctx.std_io);
             defer self.stats_mutex.unlock(self.roc_ctx.std_io);
             self.stats.recordStoreFailureFor(kind);
@@ -113,6 +123,7 @@ pub const CacheManager = struct {
 
     /// Record one cache's hit.
     pub fn recordHitFor(self: *Self, kind: Kind, bytes_read: u64) void {
+        if (comptime !tracks_stats) return;
         self.stats_mutex.lockUncancelable(self.roc_ctx.std_io);
         defer self.stats_mutex.unlock(self.roc_ctx.std_io);
         self.stats.recordHitFor(kind, bytes_read);
@@ -120,6 +131,7 @@ pub const CacheManager = struct {
 
     /// Record one cache's miss.
     pub fn recordMissFor(self: *Self, kind: Kind) void {
+        if (comptime !tracks_stats) return;
         self.stats_mutex.lockUncancelable(self.roc_ctx.std_io);
         defer self.stats_mutex.unlock(self.roc_ctx.std_io);
         self.stats.recordMissFor(kind);
@@ -127,6 +139,7 @@ pub const CacheManager = struct {
 
     /// Record one cache's invalidation.
     pub fn recordInvalidationFor(self: *Self, kind: Kind) void {
+        if (comptime !tracks_stats) return;
         self.stats_mutex.lockUncancelable(self.roc_ctx.std_io);
         defer self.stats_mutex.unlock(self.roc_ctx.std_io);
         self.stats.recordInvalidationFor(kind);
@@ -134,6 +147,8 @@ pub const CacheManager = struct {
 
     /// Record one cache's successful store.
     pub fn recordStoreFor(self: *Self, kind: Kind, bytes_written: u64) void {
+        if (kind == .canonicalized) _ = self.canonicalized_stores.fetchAdd(1, .monotonic);
+        if (comptime !tracks_stats) return;
         self.stats_mutex.lockUncancelable(self.roc_ctx.std_io);
         defer self.stats_mutex.unlock(self.roc_ctx.std_io);
         self.stats.recordStoreFor(kind, bytes_written);
@@ -142,7 +157,7 @@ pub const CacheManager = struct {
     /// Keep each producer's scope in the direct file identity.
     pub fn identity(family: artifacts.Family, key: [32]u8, scope: []const u8) artifacts.Identity {
         return .{
-            .namespace = artifacts.hashBytes(@import("build_options").compiler_compatibility_id),
+            .namespace = artifacts.hashBytes(@import("compiler_identity").compiler_compatibility_id),
             .family = family,
             .group = artifacts.hashBytes(scope),
             .key = key,
@@ -314,7 +329,8 @@ pub const CacheManager = struct {
         return .{ .bytes = bytes, .stamp = artifact.stamp() };
     }
 
-    /// Discard a loaded entry that is corrupt: count it as an invalidation of
+    /// Discard a loaded entry that is not the length it records (design.md
+    /// "Cache storage"): count it as an invalidation of
     /// `kind`, say why under `--verbose`, and delete its file unless another
     /// writer has replaced it since it was loaded (`artifacts.Store.discard`),
     /// so no later build reads it again.

@@ -220,8 +220,8 @@ pub const Availability = enum {
 /// `RocModules.addAll`, the unit-test steps, and MiniCI's module jobs all
 /// read, each in `ModuleType` declaration order.
 pub const ModuleInfo = struct {
-    /// The module's root source file. Null only for `build_options`, whose
-    /// source the build generates.
+    /// The module's root source file. Null only for generated option/identity
+    /// modules (`build_options`, `compiler_identity`).
     root: ?[]const u8,
     /// The compiler modules it imports, each under its own name.
     deps: []const ModuleType = &.{},
@@ -251,6 +251,7 @@ pub const ModuleType = enum {
     builtins,
     ctx,
     build_options,
+    compiler_identity,
     layout_shape,
     layout,
     static_data,
@@ -346,6 +347,11 @@ pub const ModuleType = enum {
             .build_options => .{
                 .root = null,
                 .tests = .{ .no_tests = "generated constants" },
+            },
+            .compiler_identity => .{
+                .root = null,
+                .tests = .{ .no_tests = "generated constants" },
+                .available = .dependents_only,
             },
             // The std-only shape arithmetic and field order the layout store
             // and the Boxy runtime share.
@@ -446,7 +452,7 @@ pub const ModuleType = enum {
             },
             .echo_platform => .{
                 .root = "src/echo_platform/mod.zig",
-                .deps = &.{ .builtins, .roc_args },
+                .deps = &.{ .builtins, .roc_args, .host_alloc },
                 .tests = .{ .unit = .{} },
             },
             .docs => .{
@@ -461,13 +467,13 @@ pub const ModuleType = enum {
             },
             .glue => .{
                 .root = "src/glue/mod.zig",
-                .deps = &.{ .base, .collections, .parse, .compile, .can, .check, .reporting, .echo_platform, .builtins, .roc_target, .types, .layout, .backend, .eval, .lir, .build_options, .boxy_runtime },
+                .deps = &.{ .base, .collections, .parse, .compile, .can, .check, .reporting, .echo_platform, .builtins, .roc_target, .types, .layout, .backend, .eval, .lir, .build_options, .compiler_identity, .boxy_runtime, .unbundle },
                 .extra_imports = &.{"compiler_platform_sources"},
                 .tests = .{ .unit = .{ .aggregators = &.{"glue tests"} } },
             },
             .compile => .{
                 .root = "src/compile/mod.zig",
-                .deps = &.{ .tracy, .build_options, .ctx, .builtins, .collections, .base, .types, .parse, .can, .check, .reporting, .layout, .static_data, .eval, .unbundle, .roc_target, .backend, .lir, .symbol, .sljmp },
+                .deps = &.{ .tracy, .build_options, .compiler_identity, .ctx, .builtins, .collections, .base, .types, .parse, .can, .check, .reporting, .layout, .static_data, .eval, .unbundle, .roc_target, .backend, .lir, .symbol, .sljmp },
                 .extra_imports = &.{"compiler_platform_sources"},
                 .tests = .{ .unit = .{ .aggregators = &.{"compile tests"} } },
             },
@@ -484,7 +490,7 @@ pub const ModuleType = enum {
             },
             .lsp => .{
                 .root = "src/lsp/mod.zig",
-                .deps = &.{ .collections, .compile, .reporting, .build_options, .ctx, .base, .parse, .can, .types, .fmt, .eval, .roc_target },
+                .deps = &.{ .collections, .compile, .reporting, .build_options, .compiler_identity, .ctx, .base, .parse, .can, .types, .fmt, .eval, .roc_target },
                 .tests = .{ .unit = .{} },
                 .available = .native,
             },
@@ -603,6 +609,7 @@ pub const RocModules = struct {
     tracy: *Module,
     ctx: *Module,
     build_options: *Module,
+    compiler_identity: *Module,
     layout_shape: *Module,
     layout: *Module,
     static_data: *Module,
@@ -685,10 +692,17 @@ pub const RocModules = struct {
         return module;
     }
 
-    pub fn create(b: *Build, build_options_step: *Step.Options, zstd: ?*Dependency) RocModules {
+    pub fn create(b: *Build, build_options_step: *Step.Options, compiler_identity_root: Build.LazyPath, zstd: ?*Dependency) RocModules {
         var self: RocModules = undefined;
         inline for (comptime std.enums.values(ModuleType)) |module_type| {
-            const root = if (comptime module_type.info().root) |path| b.path(path) else build_options_step.getOutput();
+            const root = if (comptime module_type.info().root) |path|
+                b.path(path)
+            else if (comptime module_type == .build_options)
+                build_options_step.getOutput()
+            else if (comptime module_type == .compiler_identity)
+                compiler_identity_root
+            else
+                @compileError("unexpected generated root for module `" ++ @tagName(module_type) ++ "`");
             @field(self, @tagName(module_type)) = b.addModule(@tagName(module_type), .{
                 .root_source_file = root,
                 .no_builtin = if (comptime module_type.info().no_builtin) true else null,

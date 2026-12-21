@@ -102,6 +102,10 @@ pub fn load(gpa: Allocator, io: std.Io, dir_path: []const u8) LoadError!LangRef 
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.name, ".md")) continue;
+        // Hidden files are not articles. This also guarantees every slug is a
+        // non-empty name other than `.` and `..`, so it is safe to use as the
+        // article's output directory.
+        if (entry.name[0] == '.') continue;
 
         const full_path = try std.fs.path.join(gpa, &.{ dir_path, entry.name });
         defer gpa.free(full_path);
@@ -218,8 +222,7 @@ fn computeOrder(gpa: Allocator, raw: []const Article) Allocator.Error![]usize {
 fn linkTargetSlug(target: []const u8) ?[]const u8 {
     if (target.len == 0) return null;
     if (target[0] == '#' or target[0] == '/') return null;
-    if (std.mem.find(u8, target, "://") != null) return null;
-    if (std.mem.startsWith(u8, target, "mailto:")) return null;
+    if (linkUrlScheme(target) != .none) return null;
 
     var path = target;
     if (std.mem.findScalar(u8, path, '#')) |hash| path = path[0..hash];
@@ -293,26 +296,45 @@ pub const DocCommentRefs = struct {
     ctx: *const anyopaque,
     /// Called for a `[` that did not parse as a `[label](url)` link. Returns
     /// the index just past the reference it rendered, or null to leave the
-    /// bracket as literal text.
-    render: *const fn (ctx: *const anyopaque, w: Writer, text: []const u8, start: usize) RenderError!?usize,
+    /// bracket as literal text. `linked` is false inside a heading, which is
+    /// itself a link to its own anchor and so cannot contain another link:
+    /// the reference then renders as its label alone.
+    render: *const fn (ctx: *const anyopaque, w: Writer, text: []const u8, start: usize, linked: bool) RenderError!?usize,
+};
+
+/// Receives every link whose URL has a disallowed scheme (such as
+/// `javascript:`). Such a link renders as its label alone, so the caller
+/// collects them to warn that the link was dropped.
+pub const DisallowedLinks = struct {
+    ctx: *const anyopaque,
+    /// `line` is the 0-based index of the source line the link starts on,
+    /// within the Markdown passed to the render function.
+    report: *const fn (ctx: *const anyopaque, url: []const u8, line: u32) Allocator.Error!void,
 };
 
 const RenderCtx = struct {
     w: Writer,
     gpa: Allocator,
     articles: []const Article,
-    /// Assigns each heading its anchor id. Null for doc comments, whose
-    /// headings get no ids.
-    slugger: ?*Slugger,
+    /// Assigns each heading its anchor id. Shared by everything rendered onto
+    /// one page, so ids stay unique across the page.
+    slugger: *Slugger,
+    /// Prepended (with a `-` separator) to every auto-generated heading id.
+    /// A doc comment's headings are scoped to the entry it documents, so the
+    /// same heading text under two entries gets two stable ids.
+    heading_id_prefix: []const u8 = "",
+    /// True while rendering a heading's text, which is wrapped in a link to
+    /// the heading's own anchor. HTML forbids nested links, so links inside
+    /// the heading render as their label alone.
+    in_heading_link: bool = false,
     /// Written before every block-level element, so the generated HTML nests
     /// under whatever chrome the caller has already opened.
     block_indent: []const u8 = "            ",
     /// Non-null when rendering a Roc doc comment rather than a langref
     /// article. Besides supplying the shorthand-reference hook, it selects the
     /// doc-comment behavior for the two constructs the flavors disagree on:
-    /// link URLs pass through unrewritten, and headings get no `id` (a module
-    /// page's anchors belong to the doc entries, and the same heading text
-    /// recurs across entries).
+    /// link URLs pass through unrewritten, and a level-1 heading is not taken
+    /// as the page title.
     doc_comment: ?DocCommentRefs = null,
     /// Relative path from the current page to the `langref/` directory, used to
     /// build links to other articles. Empty for the README landing page (served
@@ -322,6 +344,36 @@ const RenderCtx = struct {
     /// Set once the first level-1 heading is skipped (it is rendered as the
     /// page title by `renderArticleBody`).
     h1_consumed: bool = false,
+    /// `renderInline`'s stack of open links and emphasis, kept here so its
+    /// capacity is reused across every inline run of the document.
+    inline_frames: std.ArrayList(InlineFrame) = .empty,
+    /// `renderInline`'s bracket matches, kept here for the same reason.
+    brackets: BracketMatches = .{},
+    /// Where to report links whose URL has a disallowed scheme, if anywhere.
+    disallowed_links: ?DisallowedLinks = null,
+    /// The Markdown being rendered. Every inline run starts on one of its
+    /// lines, which is how a disallowed link's source line is found.
+    source: []const u8 = "",
+    /// The source line of the most recently reported disallowed link.
+    /// Blocks render in source order, so counting lines onward from here
+    /// keeps the total counting linear in the source's length.
+    line_cursor: LineCursor = .{},
+
+    fn deinit(self: *RenderCtx) void {
+        self.inline_frames.deinit(self.gpa);
+        self.brackets.deinit(self.gpa);
+    }
+
+    /// The 0-based index of the source line containing `byte`, a pointer
+    /// into `source`.
+    fn sourceLine(self: *RenderCtx, byte: [*]const u8) u32 {
+        const offset = @intFromPtr(byte) - @intFromPtr(self.source.ptr);
+        std.debug.assert(offset <= self.source.len);
+        if (offset < self.line_cursor.offset) self.line_cursor = .{};
+        self.line_cursor.line += @intCast(std.mem.countScalar(u8, self.source[self.line_cursor.offset..offset], '\n'));
+        self.line_cursor.offset = offset;
+        return self.line_cursor.line;
+    }
 
     /// Writes the block indent followed by `rest`, which carries both the
     /// extra spaces of any nesting inside another block element and the
@@ -356,18 +408,22 @@ pub fn renderTitleInline(
         .articles = articles,
         .slugger = &slugger,
     };
-    try renderInline(&rctx, article.title);
+    defer rctx.deinit();
+    try renderInline(&rctx, article.title, article.title.ptr);
 }
 
 /// Renders an article's body—everything that goes inside `.main-content`:
 /// an `<h1 class="module-name">` title followed by a `<section>` with the
-/// converted Markdown.
+/// converted Markdown. Links whose URL has a disallowed scheme are reported to
+/// `disallowed_links` when it is non-null, with lines counted in
+/// `article.markdown`.
 pub fn renderArticleBody(
     w: Writer,
     gpa: Allocator,
     articles: []const Article,
     article: *const Article,
     langref_base: []const u8,
+    disallowed_links: ?DisallowedLinks,
 ) RenderError!void {
     var slugger = Slugger.init(gpa);
     defer slugger.deinit();
@@ -379,12 +435,17 @@ pub fn renderArticleBody(
         .slugger = &slugger,
         .langref_base = langref_base,
     };
+    defer rctx.deinit();
 
     // Page title (rendered from the first `# ` heading; the heading itself is
-    // skipped while rendering the body so it is not duplicated).
+    // skipped while rendering the body so it is not duplicated). The title is
+    // its own copy of the heading, so the heading's links are reported when
+    // the body skips it rather than here.
     try w.writeAll("        <h1 class=\"module-name langref-title\">");
-    try renderInline(&rctx, article.title);
+    try renderInline(&rctx, article.title, article.title.ptr);
     try w.writeAll("</h1>\n");
+    rctx.disallowed_links = disallowed_links;
+    rctx.source = article.markdown;
 
     var lines = std.ArrayList([]const u8).empty;
     defer lines.deinit(gpa);
@@ -399,13 +460,18 @@ pub fn renderArticleBody(
 /// with the `##` prefixes already stripped). Unlike `renderArticleBody` this
 /// emits no page chrome of its own—just the converted blocks, each prefixed
 /// with `block_indent`—because the caller has already opened the element the
-/// doc comment belongs to.
+/// doc comment belongs to. Links whose URL has a disallowed scheme are
+/// reported to `disallowed_links` when it is non-null, with lines counted in
+/// `doc`.
 pub fn renderDocComment(
     w: Writer,
     gpa: Allocator,
     doc: []const u8,
     block_indent: []const u8,
     refs: DocCommentRefs,
+    slugger: *Slugger,
+    heading_id_prefix: []const u8,
+    disallowed_links: ?DisallowedLinks,
 ) RenderError!void {
     var lines = std.ArrayList([]const u8).empty;
     defer lines.deinit(gpa);
@@ -415,10 +481,14 @@ pub fn renderDocComment(
         .w = w,
         .gpa = gpa,
         .articles = &.{},
-        .slugger = null,
+        .slugger = slugger,
+        .heading_id_prefix = heading_id_prefix,
         .block_indent = block_indent,
         .doc_comment = refs,
+        .disallowed_links = disallowed_links,
+        .source = doc,
     };
+    defer rctx.deinit();
     try renderBlocks(&rctx, lines.items);
 }
 
@@ -436,9 +506,41 @@ fn splitLines(gpa: Allocator, text: []const u8, out: *std.ArrayList([]const u8))
     }
 }
 
-fn renderBlocks(rctx: *RenderCtx, lines: []const []const u8) RenderError!void {
+/// Renders a sequence of block-level elements.
+///
+/// A blockquote's content is rendered in place, without recursion: `outer`
+/// holds where to resume each enclosing sequence, so nesting depth costs heap
+/// rather than stack.
+fn renderBlocks(rctx: *RenderCtx, top_lines: []const []const u8) RenderError!void {
+    const Resume = struct {
+        lines: []const []const u8,
+        /// The line after the blockquote.
+        next: usize,
+    };
+    var outer = std.ArrayList(Resume).empty;
+    // The sequence being rendered: `top_lines`, or the content of the
+    // innermost open blockquote (its lines with the `>` markers stripped),
+    // which this function owns.
+    var lines = top_lines;
+    defer {
+        // Only an error leaves blockquotes open here.
+        if (outer.items.len > 0) {
+            rctx.gpa.free(lines);
+            for (outer.items[1..]) |frame| rctx.gpa.free(frame.lines);
+        }
+        outer.deinit(rctx.gpa);
+    }
+
     var i: usize = 0;
-    while (i < lines.len) {
+    while (true) {
+        if (i >= lines.len) {
+            const enclosing = outer.pop() orelse break;
+            rctx.gpa.free(lines);
+            lines = enclosing.lines;
+            i = enclosing.next;
+            try rctx.indent("</blockquote>\n");
+            continue;
+        }
         const line = lines[i];
 
         if (isBlank(line)) {
@@ -463,6 +565,7 @@ fn renderBlocks(rctx: *RenderCtx, lines: []const []const u8) RenderError!void {
             // line of its own, so its `# ` headings all render here.
             if (h.level == 1 and rctx.doc_comment == null and !rctx.h1_consumed) {
                 rctx.h1_consumed = true;
+                if (rctx.disallowed_links != null) try reportHeadingLinks(rctx, h.text);
                 i += 1;
                 continue;
             }
@@ -471,11 +574,18 @@ fn renderBlocks(rctx: *RenderCtx, lines: []const []const u8) RenderError!void {
             continue;
         }
 
-        // Blockquote.
+        // Blockquote: open it and continue with its content.
         if (isBlockquote(line)) {
             const start = i;
             while (i < lines.len and isBlockquote(lines[i])) : (i += 1) {}
-            try renderBlockquote(rctx, lines[start..i]);
+            const inner = try blockquoteContent(rctx.gpa, lines[start..i]);
+            {
+                errdefer rctx.gpa.free(inner);
+                try outer.append(rctx.gpa, .{ .lines = lines, .next = i });
+            }
+            lines = inner;
+            i = 0;
+            try rctx.indent("<blockquote>\n");
             continue;
         }
 
@@ -490,7 +600,7 @@ fn renderBlocks(rctx: *RenderCtx, lines: []const []const u8) RenderError!void {
 
         // List.
         if (listItemInfo(line) != null) {
-            i = try renderList(rctx, lines, i, indentOf(line));
+            i = try renderList(rctx, lines, i);
             continue;
         }
 
@@ -504,6 +614,16 @@ fn renderBlocks(rctx: *RenderCtx, lines: []const []const u8) RenderError!void {
             continue;
         }
     }
+}
+
+/// Reports the disallowed links in the text of a heading that is not rendered
+/// in place (an article's title heading), by rendering it to nowhere.
+fn reportHeadingLinks(rctx: *RenderCtx, text: []const u8) RenderError!void {
+    var discarding = std.Io.Writer.Discarding.init(&.{});
+    const w = rctx.w;
+    defer rctx.w = w;
+    rctx.w = &discarding.writer;
+    try renderInline(rctx, text, text.ptr);
 }
 
 /// Whether the line at `i` begins a block that should interrupt a paragraph.
@@ -527,7 +647,7 @@ fn renderParagraph(rctx: *RenderCtx, lines: []const []const u8) RenderError!void
         try buf.appendSlice(rctx.gpa, std.mem.trim(u8, ln, " \t"));
     }
     try rctx.indent("<p>");
-    try renderInline(rctx, buf.items);
+    try renderInline(rctx, buf.items, lines[0].ptr);
     try rctx.w.writeAll("</p>\n");
 }
 
@@ -535,33 +655,35 @@ fn renderHeading(rctx: *RenderCtx, level: u8, text: []const u8, explicit_id: ?[]
     const w = rctx.w;
     const tag: [2]u8 = .{ 'h', '0' + level };
 
+    // An explicit `{#id}` attribute wins; otherwise derive a GitHub-style slug
+    // from the heading text. Either way the id is recorded with the slugger so
+    // later auto-generated slugs don't collide with it.
+    var owned_slug: ?[]u8 = null;
+    defer if (owned_slug) |slug| rctx.gpa.free(slug);
+    const id: []const u8 = if (explicit_id) |eid| blk: {
+        try rctx.slugger.reserve(eid);
+        break :blk eid;
+    } else blk: {
+        const plain = try plainText(rctx.gpa, text);
+        defer rctx.gpa.free(plain);
+        const slug = try rctx.slugger.makePrefixedSlug(rctx.heading_id_prefix, plain);
+        owned_slug = slug;
+        break :blk slug;
+    };
+
+    // Every heading links to its own anchor, so readers can copy a deep link
+    // to any section.
     try rctx.indent("<");
     try w.writeAll(&tag);
-    if (rctx.doc_comment == null) {
-        // An explicit `{#id}` attribute wins; otherwise derive a GitHub-style
-        // slug from the heading text. Either way the id is recorded with the
-        // slugger so later auto-generated slugs don't collide with it.
-        const slugger = rctx.slugger.?;
-        var owned_slug: ?[]u8 = null;
-        defer if (owned_slug) |s| rctx.gpa.free(s);
-        const id: []const u8 = if (explicit_id) |eid| blk: {
-            try slugger.reserve(eid);
-            break :blk eid;
-        } else blk: {
-            const plain = try plainText(rctx.gpa, text);
-            defer rctx.gpa.free(plain);
-            const slug = try slugger.makeSlug(plain);
-            owned_slug = slug;
-            break :blk slug;
-        };
-
-        try w.writeAll(" id=\"");
-        try reporting.writeEscapedHtml(w, id);
-        try w.writeAll("\"");
-    }
-    try w.writeAll(">");
-    try renderInline(rctx, text);
-    try w.writeAll("</");
+    try w.writeAll(" id=\"");
+    try reporting.writeEscapedHtml(w, id);
+    try w.writeAll("\"><a href=\"#");
+    try reporting.writeEscapedHtml(w, id);
+    try w.writeAll("\" class=\"heading-link\">");
+    rctx.in_heading_link = true;
+    defer rctx.in_heading_link = false;
+    try renderInline(rctx, text, text.ptr);
+    try w.writeAll("</a></");
     try w.writeAll(&tag);
     try w.writeAll(">\n");
 }
@@ -576,19 +698,17 @@ fn renderCodeBlock(rctx: *RenderCtx, lines: []const []const u8) RenderError!void
     try w.writeAll("</code></pre>\n");
 }
 
-fn renderBlockquote(rctx: *RenderCtx, lines: []const []const u8) RenderError!void {
-    var inner = std.ArrayList([]const u8).empty;
-    defer inner.deinit(rctx.gpa);
-    for (lines) |ln| {
+/// Returns a blockquote's lines with their `>` marker (and one following
+/// space) removed. Caller owns the returned slice.
+fn blockquoteContent(gpa: Allocator, lines: []const []const u8) Allocator.Error![]const []const u8 {
+    const inner = try gpa.alloc([]const u8, lines.len);
+    for (lines, inner) |ln, *content_line| {
         const t = std.mem.trimStart(u8, ln, " ");
         var content = t[1..]; // drop '>'
         if (content.len > 0 and content[0] == ' ') content = content[1..];
-        try inner.append(rctx.gpa, content);
+        content_line.* = content;
     }
-
-    try rctx.indent("<blockquote>\n");
-    try renderBlocks(rctx, inner.items);
-    try rctx.indent("</blockquote>\n");
+    return inner;
 }
 
 fn renderTable(rctx: *RenderCtx, lines: []const []const u8) RenderError!void {
@@ -640,7 +760,7 @@ fn renderTableCells(
         if (at_end or (trimmed[i] == '|' and !in_code)) {
             const cell = std.mem.trim(u8, trimmed[start..i], " \t");
             try w.writeAll("<" ++ cell_tag ++ ">");
-            try renderInline(rctx, cell);
+            try renderInline(rctx, cell, cell.ptr);
             try w.writeAll("</" ++ cell_tag ++ ">");
             cells += 1;
             start = i + 1;
@@ -653,66 +773,98 @@ fn renderTableCells(
     return cells;
 }
 
-/// Renders a list starting at `lines[start]` whose items are indented by
-/// `list_indent` spaces. Returns the index of the first line after the list.
-fn renderList(rctx: *RenderCtx, lines: []const []const u8, start: usize, list_indent: usize) RenderError!usize {
+/// Renders the list starting at `lines[start]`, including any lists nested
+/// in its items. Returns the index of the first line after it.
+///
+/// Nested lists are rendered in place, without recursion: `outer` holds the
+/// enclosing lists, so nesting depth costs heap rather than stack.
+fn renderList(rctx: *RenderCtx, lines: []const []const u8, start: usize) RenderError!usize {
     const w = rctx.w;
-    const first = listItemInfo(lines[start]).?;
-    const ordered = first.ordered;
+    const List = struct {
+        /// How many spaces this list's items are indented by.
+        indent: usize,
+        ordered: bool,
+    };
+    var outer = std.ArrayList(List).empty;
+    defer outer.deinit(rctx.gpa);
 
-    try rctx.indent(if (ordered) "<ol>\n" else "<ul>\n");
+    const first = listItemInfo(lines[start]).?;
+    var list: List = .{ .indent = first.indent, .ordered = first.ordered };
+    try rctx.indent(if (list.ordered) "<ol>\n" else "<ul>\n");
 
     var i = start;
-    while (i < lines.len) {
-        if (isBlank(lines[i])) {
-            // A blank line continues the list only if a following line is part
-            // of it (same-level item or deeper-indented content).
-            const j = nextNonBlank(lines, i + 1) orelse break;
-            if (indentOf(lines[j]) < list_indent) break;
-            if (listItemInfo(lines[j]) == null and indentOf(lines[j]) <= list_indent) break;
-            i = j;
+    // Whether an item of `list` is open, so the lines that follow may belong
+    // to it.
+    var in_item = false;
+    while (true) {
+        if (!in_item) {
+            if (nextListItem(lines, &i, list.indent, list.ordered)) |info| {
+                try rctx.indent("    <li>");
+                try renderInline(rctx, lines[i][info.content_start..], lines[i].ptr);
+                i += 1;
+                in_item = true;
+            } else {
+                try rctx.indent(if (list.ordered) "</ol>\n" else "</ul>\n");
+                // Back in the enclosing list's item, if there is one.
+                list = outer.pop() orelse return i;
+                in_item = true;
+            }
             continue;
         }
 
-        const info = listItemInfo(lines[i]) orelse break;
-        if (info.indent < list_indent) break;
-        if (info.indent > list_indent) break; // defensive; nested lists handled below
-        if (info.ordered != ordered) break; // a different list type starts a new list
-
-        try rctx.indent("    <li>");
-        try renderInline(rctx, lines[i][info.content_start..]);
-        i += 1;
-
-        // Gather any content belonging to this item: nested lists or
-        // continuation lines, all indented deeper than `list_indent`.
-        while (i < lines.len) {
+        // Gather the content belonging to the open item: nested lists or
+        // continuation lines, all indented deeper than the list.
+        const nested: ?ListItem = while (i < lines.len) {
             if (isBlank(lines[i])) {
-                const j = nextNonBlank(lines, i + 1) orelse break;
-                if (indentOf(lines[j]) <= list_indent) break;
+                const j = nextNonBlank(lines, i + 1) orelse break null;
+                if (indentOf(lines[j]) <= list.indent) break null;
                 i = j;
                 continue;
             }
             const child = listItemInfo(lines[i]);
-            if (child != null and child.?.indent > list_indent) {
-                try w.writeAll("\n");
-                i = try renderList(rctx, lines, i, child.?.indent);
-                continue;
-            }
-            if (child == null and indentOf(lines[i]) > list_indent) {
+            if (child) |c| {
+                if (c.indent > list.indent) break c;
+            } else if (indentOf(lines[i]) > list.indent) {
                 // Continuation text for the current item.
                 try w.writeAll(" ");
-                try renderInline(rctx, std.mem.trimStart(u8, lines[i], " "));
+                try renderInline(rctx, std.mem.trimStart(u8, lines[i], " "), lines[i].ptr);
                 i += 1;
                 continue;
             }
-            break;
+            break null;
+        } else null;
+
+        if (nested) |child| {
+            try w.writeAll("\n");
+            try rctx.indent(if (child.ordered) "<ol>\n" else "<ul>\n");
+            try outer.append(rctx.gpa, list);
+            list = .{ .indent = child.indent, .ordered = child.ordered };
+        } else {
+            try w.writeAll("</li>\n");
         }
-
-        try w.writeAll("</li>\n");
+        in_item = false;
     }
+}
 
-    try rctx.indent(if (ordered) "</ol>\n" else "</ul>\n");
-    return i;
+/// Finds the next item of a list whose items are indented by `list_indent`,
+/// starting at `i.*`. A blank line continues the list only if a following line
+/// is part of it (a same-level item or deeper-indented content). On success
+/// `i.*` is the item's line; otherwise it is the first line after the list.
+fn nextListItem(lines: []const []const u8, i: *usize, list_indent: usize, ordered: bool) ?ListItem {
+    while (i.* < lines.len) {
+        if (isBlank(lines[i.*])) {
+            const j = nextNonBlank(lines, i.* + 1) orelse return null;
+            if (indentOf(lines[j]) < list_indent) return null;
+            if (listItemInfo(lines[j]) == null and indentOf(lines[j]) <= list_indent) return null;
+            i.* = j;
+            continue;
+        }
+        const info = listItemInfo(lines[i.*]) orelse return null;
+        if (info.indent != list_indent) return null;
+        if (info.ordered != ordered) return null; // a different list type starts a new list
+        return info;
+    }
+    return null;
 }
 
 fn nextNonBlank(lines: []const []const u8, from: usize) ?usize {
@@ -723,20 +875,53 @@ fn nextNonBlank(lines: []const []const u8, from: usize) ?usize {
 
 // Inline rendering
 
+/// A position in the source together with the 0-based index of its line.
+const LineCursor = struct { offset: usize = 0, line: u32 = 0 };
+
 /// Renders inline Markdown: `code` spans, **strong**/_em_ emphasis, and
 /// `[label](url)` links (with relative links rewritten to article pages).
-fn renderInline(rctx: *RenderCtx, text: []const u8) RenderError!void {
+///
+/// A link label or emphasized run is rendered in place, without recursion:
+/// `rctx.inline_frames` holds one entry per enclosing construct, so nesting
+/// depth costs heap rather than stack.
+///
+/// `origin` points into `rctx.source` somewhere on the line `text` starts
+/// on. Each line break in `text` is a line break in the source (a paragraph
+/// joins its source lines with them), which is how a disallowed link's
+/// source line is found. It is only read when disallowed links are reported.
+fn renderInline(rctx: *RenderCtx, text: []const u8, origin: [*]const u8) RenderError!void {
     const w = rctx.w;
+    const open = &rctx.inline_frames;
+    std.debug.assert(open.items.len == 0);
+    // An error can leave frames open; the next run starts empty regardless.
+    defer open.clearRetainingCapacity();
+    try rctx.brackets.compute(rctx.gpa, text);
+
+    // Rendering is confined to `text[0..limit]`, the innermost open
+    // construct's content.
+    var limit = text.len;
     var i: usize = 0;
     var plain_start: usize = 0;
-    while (i < text.len) {
-        const c = text[i];
-        switch (c) {
+    // Line breaks in `text` before the last disallowed link reported. Links
+    // are reached in order of position, so this only ever counts onward.
+    var run_cursor: LineCursor = .{};
+    while (true) {
+        if (i >= limit) {
+            try reporting.writeEscapedHtml(w, text[plain_start..limit]);
+            const frame = open.pop() orelse break;
+            try w.writeAll(frame.close);
+            i = frame.resume_at;
+            plain_start = i;
+            limit = if (open.getLastOrNull()) |outer| outer.content_end else text.len;
+            continue;
+        }
+        const scope = text[0..limit];
+        switch (scope[i]) {
             '\\' => {
                 // Backslash escapes the next ASCII punctuation char.
-                if (i + 1 < text.len and isAsciiPunct(text[i + 1])) {
-                    try reporting.writeEscapedHtml(w, text[plain_start..i]);
-                    try reporting.writeEscapedHtml(w, text[i + 1 .. i + 2]);
+                if (i + 1 < scope.len and isAsciiPunct(scope[i + 1])) {
+                    try reporting.writeEscapedHtml(w, scope[plain_start..i]);
+                    try reporting.writeEscapedHtml(w, scope[i + 1 .. i + 2]);
                     i += 2;
                     plain_start = i;
                 } else {
@@ -744,8 +929,8 @@ fn renderInline(rctx: *RenderCtx, text: []const u8) RenderError!void {
                 }
             },
             '`' => {
-                if (parseCodeSpan(text, i)) |span| {
-                    try reporting.writeEscapedHtml(w, text[plain_start..i]);
+                if (parseCodeSpan(scope, i)) |span| {
+                    try reporting.writeEscapedHtml(w, scope[plain_start..i]);
                     try w.writeAll("<code>");
                     try reporting.writeEscapedHtml(w, span.content);
                     try w.writeAll("</code>");
@@ -756,22 +941,38 @@ fn renderInline(rctx: *RenderCtx, text: []const u8) RenderError!void {
                 }
             },
             '[' => {
-                if (parseLink(text, i)) |link| {
-                    try reporting.writeEscapedHtml(w, text[plain_start..i]);
-                    try w.writeAll("<a href=\"");
-                    try writeLinkHref(rctx, link.url);
-                    try w.writeAll("\">");
-                    try renderInline(rctx, link.label);
-                    try w.writeAll("</a>");
-                    i = link.end;
+                if (rctx.brackets.parseLink(scope, i)) |link| {
+                    try reporting.writeEscapedHtml(w, scope[plain_start..i]);
+                    // A link inside a heading (which is itself a link to its
+                    // own anchor) or whose URL has a disallowed scheme (such
+                    // as `javascript:`) renders as its label alone.
+                    const disallowed = linkUrlScheme(link.url) == .disallowed;
+                    if (disallowed) if (rctx.disallowed_links) |sink| {
+                        run_cursor.line += @intCast(std.mem.countScalar(u8, text[run_cursor.offset..i], '\n'));
+                        run_cursor.offset = i;
+                        try sink.report(sink.ctx, link.url, rctx.sourceLine(origin) + run_cursor.line);
+                    };
+                    const linked = !rctx.in_heading_link and !disallowed;
+                    if (linked) {
+                        try w.writeAll("<a href=\"");
+                        try writeLinkHref(rctx, link.url);
+                        try w.writeAll("\">");
+                    }
+                    try open.append(rctx.gpa, .{
+                        .content_end = link.label_end,
+                        .resume_at = link.end,
+                        .close = if (linked) "</a>" else "",
+                    });
+                    i = link.label_start;
                     plain_start = i;
+                    limit = link.label_end;
                 } else if (rctx.doc_comment) |refs| {
                     // The hook writes as it goes, so flush the pending plain
                     // text first. Resuming from `plain_start = i` leaves the
                     // `[` itself for the next flush when the hook declines.
-                    try reporting.writeEscapedHtml(w, text[plain_start..i]);
+                    try reporting.writeEscapedHtml(w, scope[plain_start..i]);
                     plain_start = i;
-                    if (try refs.render(refs.ctx, w, text, i)) |end| {
+                    if (try refs.render(refs.ctx, w, scope, i, !rctx.in_heading_link)) |end| {
                         i = end;
                         plain_start = i;
                     } else {
@@ -782,13 +983,17 @@ fn renderInline(rctx: *RenderCtx, text: []const u8) RenderError!void {
                 }
             },
             '*', '_' => {
-                if (parseEmphasis(text, i)) |emph| {
-                    try reporting.writeEscapedHtml(w, text[plain_start..i]);
+                if (parseEmphasis(scope, i)) |emph| {
+                    try reporting.writeEscapedHtml(w, scope[plain_start..i]);
                     try w.writeAll(if (emph.strong) "<strong>" else "<em>");
-                    try renderInline(rctx, emph.content);
-                    try w.writeAll(if (emph.strong) "</strong>" else "</em>");
-                    i = emph.end;
+                    try open.append(rctx.gpa, .{
+                        .content_end = emph.content_end,
+                        .resume_at = emph.end,
+                        .close = if (emph.strong) "</strong>" else "</em>",
+                    });
+                    i = emph.content_start;
                     plain_start = i;
+                    limit = emph.content_end;
                 } else {
                     i += 1;
                 }
@@ -796,8 +1001,18 @@ fn renderInline(rctx: *RenderCtx, text: []const u8) RenderError!void {
             else => i += 1,
         }
     }
-    try reporting.writeEscapedHtml(w, text[plain_start..]);
 }
+
+/// A link label or emphasized run that inline rendering is inside of.
+const InlineFrame = struct {
+    /// Where the construct's content ends.
+    content_end: usize,
+    /// Where rendering continues once the content is done: just past the
+    /// construct's closing markup.
+    resume_at: usize,
+    /// The HTML that closes the construct.
+    close: []const u8,
+};
 
 const CodeSpan = struct { content: []const u8, end: usize };
 
@@ -829,48 +1044,75 @@ fn parseCodeSpan(text: []const u8, start: usize) ?CodeSpan {
     return null;
 }
 
-const Link = struct { label: []const u8, url: []const u8, end: usize };
+const Link = struct { label_start: usize, label_end: usize, url: []const u8, end: usize };
 
-/// Parses a `[label](url)` link starting at `[`. Returns null when the pattern
-/// does not match (caller treats `[` as literal).
-fn parseLink(text: []const u8, start: usize) ?Link {
-    var j = start + 1;
-    var depth: usize = 0;
-    while (j < text.len) : (j += 1) {
-        const ch = text[j];
-        if (ch == '\n') return null;
-        if (ch == '[') {
-            depth += 1;
-        } else if (ch == ']') {
-            if (depth == 0) break;
-            depth -= 1;
+/// For every `[` and `(` of an inline run, the `]` or `)` that closes it.
+///
+/// A `[label](url)` link's label ends at the `]` that balances its `[`, and its
+/// URL at the `)` that balances the `(` after that; brackets and parentheses
+/// are balanced independently, and neither crosses a line break. Matching them
+/// all in one pass up front lets each link parse in constant time, where
+/// scanning forward from every `[` would take time quadratic in the length of
+/// a line full of nested or unclosed brackets.
+const BracketMatches = struct {
+    /// Indexed by position in the run; meaningful only at a `[` or `(`.
+    closer: std.ArrayList(usize) = .empty,
+    open_brackets: std.ArrayList(usize) = .empty,
+    open_parens: std.ArrayList(usize) = .empty,
+
+    const unmatched = std.math.maxInt(usize);
+
+    fn deinit(self: *BracketMatches, gpa: Allocator) void {
+        self.closer.deinit(gpa);
+        self.open_brackets.deinit(gpa);
+        self.open_parens.deinit(gpa);
+    }
+
+    fn compute(self: *BracketMatches, gpa: Allocator, text: []const u8) Allocator.Error!void {
+        self.closer.clearRetainingCapacity();
+        self.open_brackets.clearRetainingCapacity();
+        self.open_parens.clearRetainingCapacity();
+        try self.closer.appendNTimes(gpa, unmatched, text.len);
+        for (text, 0..) |c, i| {
+            switch (c) {
+                '\n' => {
+                    self.open_brackets.clearRetainingCapacity();
+                    self.open_parens.clearRetainingCapacity();
+                },
+                '[' => try self.open_brackets.append(gpa, i),
+                '(' => try self.open_parens.append(gpa, i),
+                ']' => if (self.open_brackets.pop()) |open| {
+                    self.closer.items[open] = i;
+                },
+                ')' => if (self.open_parens.pop()) |open| {
+                    self.closer.items[open] = i;
+                },
+                else => {},
+            }
         }
     }
-    if (j >= text.len) return null;
-    const label_end = j;
-    if (label_end + 1 >= text.len or text[label_end + 1] != '(') return null;
 
-    var k = label_end + 2;
-    var paren_depth: usize = 0;
-    while (k < text.len) : (k += 1) {
-        const ch = text[k];
-        if (ch == '\n') return null;
-        if (ch == '(') {
-            paren_depth += 1;
-        } else if (ch == ')') {
-            if (paren_depth == 0) break;
-            paren_depth -= 1;
-        }
+    /// Parses a `[label](url)` link starting at the `[` at `start`, within
+    /// `scope`, a prefix of the run the matches were computed for. Returns null
+    /// when the pattern does not match (caller treats `[` as literal).
+    fn parseLink(self: *const BracketMatches, scope: []const u8, start: usize) ?Link {
+        std.debug.assert(scope[start] == '[');
+        const label_end = self.closer.items[start];
+        if (label_end >= scope.len) return null;
+        const url_start = label_end + 1;
+        if (url_start >= scope.len or scope[url_start] != '(') return null;
+        const url_end = self.closer.items[url_start];
+        if (url_end >= scope.len) return null;
+        return .{
+            .label_start = start + 1,
+            .label_end = label_end,
+            .url = scope[url_start + 1 .. url_end],
+            .end = url_end + 1,
+        };
     }
-    if (k >= text.len) return null;
-    return .{
-        .label = text[start + 1 .. label_end],
-        .url = text[label_end + 2 .. k],
-        .end = k + 1,
-    };
-}
+};
 
-const Emphasis = struct { content: []const u8, strong: bool, end: usize };
+const Emphasis = struct { content_start: usize, content_end: usize, strong: bool, end: usize };
 
 /// Parses `*em*`, `_em_`, `**strong**`, or `__strong__` starting at `start`.
 /// Uses simplified CommonMark flanking rules so intraword underscores
@@ -898,7 +1140,8 @@ fn parseEmphasis(text: []const u8, start: usize) ?Emphasis {
                 const after = i + marker_len;
                 if (!(delim == '_' and after < text.len and isAsciiAlnum(text[after]))) {
                     return .{
-                        .content = text[content_start..i],
+                        .content_start = content_start,
+                        .content_end = i,
                         .strong = strong,
                         .end = i + marker_len,
                     };
@@ -925,12 +1168,9 @@ fn writeLinkHref(rctx: *RenderCtx, url: []const u8) RenderError!void {
         return;
     }
 
-    // Anchors, absolute paths, and external/scheme URLs pass through unchanged.
-    if (url[0] == '#' or url[0] == '/') {
-        try reporting.writeEscapedHtml(w, url);
-        return;
-    }
-    if (std.mem.find(u8, url, "://") != null or std.mem.startsWith(u8, url, "mailto:")) {
+    // Anchors, absolute paths, and URLs with a scheme pass through unchanged.
+    // (`renderInline` links only URLs whose scheme is allowed.)
+    if (url[0] == '#' or url[0] == '/' or linkUrlScheme(url) != .none) {
         try reporting.writeEscapedHtml(w, url);
         return;
     }
@@ -977,6 +1217,54 @@ fn writeLinkHref(rctx: *RenderCtx, url: []const u8) RenderError!void {
     try reporting.writeEscapedHtml(w, anchor);
 }
 
+const LinkUrlScheme = enum {
+    /// A relative URL: a path, a `?query` or a `#fragment`.
+    none,
+    /// `http:`, `https:` or `mailto:`.
+    allowed,
+    /// Any other scheme, including the script-capable `javascript:`,
+    /// `vbscript:` and `data:`.
+    disallowed,
+};
+
+/// Classifies a link URL by the scheme a browser would find in it. Only
+/// relative URLs and allowed schemes may be written into an `href`.
+///
+/// This follows the WHATWG URL parser, which is what decides the scheme of an
+/// `href`: it strips leading C0 controls and spaces, removes ASCII tabs and
+/// newlines anywhere, and then reads a scheme as an ASCII letter followed by
+/// letters, digits, `+`, `-` or `.`, ending at a `:`. Anything else before the
+/// first `:` makes the URL relative.
+fn linkUrlScheme(url: []const u8) LinkUrlScheme {
+    const allowed = [_][]const u8{ "http", "https", "mailto" };
+    const longest_allowed = 6;
+
+    var scheme_buf: [longest_allowed]u8 = undefined;
+    var scheme_len: usize = 0;
+    var started = false;
+    for (url) |c| {
+        if (!started and c <= 0x20) continue;
+        if (c == '\t' or c == '\n' or c == '\r') continue;
+        if (c == ':') {
+            if (!started) return .none;
+            if (scheme_len > longest_allowed) return .disallowed;
+            for (allowed) |scheme| {
+                if (std.ascii.eqlIgnoreCase(scheme_buf[0..scheme_len], scheme)) return .allowed;
+            }
+            return .disallowed;
+        }
+        const is_scheme_char = if (started)
+            isAsciiAlnum(c) or c == '+' or c == '-' or c == '.'
+        else
+            std.ascii.isAlphabetic(c);
+        if (!is_scheme_char) return .none;
+        started = true;
+        if (scheme_len < longest_allowed) scheme_buf[scheme_len] = c;
+        scheme_len += 1;
+    }
+    return .none;
+}
+
 /// Maps a link's slug to another article's slug. Used where the langref refers
 /// to a topic by a name that does not have its own page, so the link should
 /// land on the page that actually covers it.
@@ -995,16 +1283,35 @@ fn resolveSlugAlias(slug: []const u8) []const u8 {
 
 /// Produces the plain-text content of an inline Markdown string (formatting
 /// markers removed, link labels kept). Caller owns the returned slice.
+///
+/// Like `renderInline`, it walks link labels and emphasized runs in place
+/// rather than recursing: `resume_stack` holds, for each enclosing construct,
+/// where its content ends and where to continue after it.
 fn plainText(gpa: Allocator, text: []const u8) Allocator.Error![]u8 {
+    const Frame = struct { content_end: usize, resume_at: usize };
+    var resume_stack = std.ArrayList(Frame).empty;
+    defer resume_stack.deinit(gpa);
+    var brackets: BracketMatches = .{};
+    defer brackets.deinit(gpa);
+    try brackets.compute(gpa, text);
+
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(gpa);
+    var limit = text.len;
     var i: usize = 0;
-    while (i < text.len) {
-        const c = text[i];
+    while (true) {
+        if (i >= limit) {
+            const frame = resume_stack.pop() orelse break;
+            i = frame.resume_at;
+            limit = if (resume_stack.getLastOrNull()) |outer| outer.content_end else text.len;
+            continue;
+        }
+        const scope = text[0..limit];
+        const c = scope[i];
         switch (c) {
             '\\' => {
-                if (i + 1 < text.len and isAsciiPunct(text[i + 1])) {
-                    try out.append(gpa, text[i + 1]);
+                if (i + 1 < scope.len and isAsciiPunct(scope[i + 1])) {
+                    try out.append(gpa, scope[i + 1]);
                     i += 2;
                 } else {
                     try out.append(gpa, c);
@@ -1012,7 +1319,7 @@ fn plainText(gpa: Allocator, text: []const u8) Allocator.Error![]u8 {
                 }
             },
             '`' => {
-                if (parseCodeSpan(text, i)) |span| {
+                if (parseCodeSpan(scope, i)) |span| {
                     try out.appendSlice(gpa, span.content);
                     i = span.end;
                 } else {
@@ -1020,21 +1327,19 @@ fn plainText(gpa: Allocator, text: []const u8) Allocator.Error![]u8 {
                 }
             },
             '[' => {
-                if (parseLink(text, i)) |link| {
-                    const inner = try plainText(gpa, link.label);
-                    defer gpa.free(inner);
-                    try out.appendSlice(gpa, inner);
-                    i = link.end;
+                if (brackets.parseLink(scope, i)) |link| {
+                    try resume_stack.append(gpa, .{ .content_end = link.label_end, .resume_at = link.end });
+                    i = link.label_start;
+                    limit = link.label_end;
                 } else {
                     i += 1;
                 }
             },
             '*', '_' => {
-                if (parseEmphasis(text, i)) |emph| {
-                    const inner = try plainText(gpa, emph.content);
-                    defer gpa.free(inner);
-                    try out.appendSlice(gpa, inner);
-                    i = emph.end;
+                if (parseEmphasis(scope, i)) |emph| {
+                    try resume_stack.append(gpa, .{ .content_end = emph.content_end, .resume_at = emph.end });
+                    i = emph.content_start;
+                    limit = emph.content_end;
                 } else {
                     try out.append(gpa, c);
                     i += 1;
@@ -1155,15 +1460,15 @@ fn listItemInfo(line: []const u8) ?ListItem {
 
 /// Generates GitHub-style heading anchor slugs, appending `-1`, `-2`, … to
 /// disambiguate repeated slugs within a single document.
-const Slugger = struct {
+pub const Slugger = struct {
     gpa: Allocator,
     occurrences: std.StringHashMapUnmanaged(u32) = .empty,
 
-    fn init(gpa: Allocator) Slugger {
+    pub fn init(gpa: Allocator) Slugger {
         return .{ .gpa = gpa };
     }
 
-    fn deinit(self: *Slugger) void {
+    pub fn deinit(self: *Slugger) void {
         var it = self.occurrences.keyIterator();
         while (it.next()) |key| {
             self.gpa.free(key.*);
@@ -1173,7 +1478,17 @@ const Slugger = struct {
 
     /// Returns an owned slug for `plain`. Caller frees.
     fn makeSlug(self: *Slugger, plain: []const u8) Allocator.Error![]u8 {
-        const base = try slugify(self.gpa, plain);
+        return self.makePrefixedSlug("", plain);
+    }
+
+    /// Returns an owned slug for `plain`, preceded by `prefix` and a `-` when
+    /// `prefix` is non-empty. The prefix is used verbatim. Caller frees.
+    fn makePrefixedSlug(self: *Slugger, prefix: []const u8, plain: []const u8) Allocator.Error![]u8 {
+        const slug = try slugify(self.gpa, plain);
+        const base = if (prefix.len == 0) slug else blk: {
+            defer self.gpa.free(slug);
+            break :blk try std.fmt.allocPrint(self.gpa, "{s}-{s}", .{ prefix, slug });
+        };
         defer self.gpa.free(base);
 
         var result = try self.gpa.dupe(u8, base);
@@ -1203,9 +1518,10 @@ const Slugger = struct {
         return result;
     }
 
-    /// Records an author-provided explicit id as seen, so a later
+    /// Records an id as taken (an author-provided explicit id, or an id the
+    /// page assigns to something other than a heading), so a later
     /// auto-generated slug that would match it gets disambiguated instead.
-    fn reserve(self: *Slugger, id: []const u8) Allocator.Error!void {
+    pub fn reserve(self: *Slugger, id: []const u8) Allocator.Error!void {
         const gop = try self.occurrences.getOrPut(self.gpa, id);
         if (!gop.found_existing) {
             gop.key_ptr.* = try self.gpa.dupe(u8, id);
@@ -1272,14 +1588,31 @@ fn expectInline(gpa: Allocator, text: []const u8, expected: []const u8) (RenderE
         .articles = &[_]Article{},
         .slugger = &slugger,
     };
-    try renderInline(&rctx, text);
+    defer rctx.deinit();
+    try renderInline(&rctx, text, text.ptr);
     try testing.expectEqualStrings(expected, aw.written());
+}
+
+fn renderInlineForTest(gpa: Allocator, text: []const u8) RenderError![]u8 {
+    var aw = std.Io.Writer.Allocating.init(gpa);
+    errdefer aw.deinit();
+    var slugger = Slugger.init(gpa);
+    defer slugger.deinit();
+    var rctx = RenderCtx{
+        .w = &aw.writer,
+        .gpa = gpa,
+        .articles = &[_]Article{},
+        .slugger = &slugger,
+    };
+    defer rctx.deinit();
+    try renderInline(&rctx, text, text.ptr);
+    return aw.toOwnedSlice();
 }
 
 fn expectBody(gpa: Allocator, article: *const Article, needle: []const u8) (RenderError || error{NeedleNotFound})!void {
     var aw = std.Io.Writer.Allocating.init(gpa);
     defer aw.deinit();
-    try renderArticleBody(&aw.writer, gpa, &[_]Article{}, article, "");
+    try renderArticleBody(&aw.writer, gpa, &[_]Article{}, article, "", null);
     if (std.mem.find(u8, aw.written(), needle) == null) {
         std.debug.print("expected body to contain:\n{s}\n--- actual ---\n{s}\n", .{ needle, aw.written() });
         return error.NeedleNotFound;
@@ -1367,7 +1700,7 @@ test "renderArticleBody produces titled, anchored output" {
         .is_index = false,
     };
     try expectBody(gpa, &article, "<h1 class=\"module-name langref-title\">Title</h1>");
-    try expectBody(gpa, &article, "<h2 id=\"a-section\">A Section</h2>");
+    try expectBody(gpa, &article, "<h2 id=\"a-section\"><a href=\"#a-section\" class=\"heading-link\">A Section</a></h2>");
     try expectBody(gpa, &article, "<em>world</em>");
     try expectBody(gpa, &article, "<li>one</li>");
     // The first H1 is rendered as the page title, not duplicated in the body.
@@ -1391,7 +1724,7 @@ test "renderArticleBody resolves cross-article links against langref_base" {
     {
         var aw = std.Io.Writer.Allocating.init(gpa);
         defer aw.deinit();
-        try renderArticleBody(&aw.writer, gpa, &[_]Article{}, &article, "");
+        try renderArticleBody(&aw.writer, gpa, &[_]Article{}, &article, "", null);
         try testing.expect(std.mem.find(u8, aw.written(), "href=\"expressions/#value\"") != null);
         try testing.expect(std.mem.find(u8, aw.written(), "href=\"./\"") != null);
     }
@@ -1401,7 +1734,7 @@ test "renderArticleBody resolves cross-article links against langref_base" {
     {
         var aw = std.Io.Writer.Allocating.init(gpa);
         defer aw.deinit();
-        try renderArticleBody(&aw.writer, gpa, &[_]Article{}, &article, "../");
+        try renderArticleBody(&aw.writer, gpa, &[_]Article{}, &article, "../", null);
         try testing.expect(std.mem.find(u8, aw.written(), "href=\"../expressions/#value\"") != null);
         try testing.expect(std.mem.find(u8, aw.written(), "href=\"../\"") != null);
     }
@@ -1423,7 +1756,7 @@ test "renderArticleBody honors explicit heading ids and hides the attribute" {
     // ...and the `{#values}` attribute is not rendered as visible text.
     var aw = std.Io.Writer.Allocating.init(gpa);
     defer aw.deinit();
-    try renderArticleBody(&aw.writer, gpa, &[_]Article{}, &article, "");
+    try renderArticleBody(&aw.writer, gpa, &[_]Article{}, &article, "", null);
     try testing.expect(std.mem.find(u8, aw.written(), "{#values}") == null);
 }
 
@@ -1484,26 +1817,32 @@ test "renderArticleBody renders a pipe table" {
 /// Stands in for `render_html.zig`'s shorthand-ref hook: renders `[Label]` as
 /// a bare link so the doc-comment tests can check that block constructs reach
 /// the hook, without pulling in a whole `RenderContext`.
-fn testShorthandRef(_: *const anyopaque, w: Writer, text: []const u8, start: usize) RenderError!?usize {
+fn testShorthandRef(_: *const anyopaque, w: Writer, text: []const u8, start: usize, linked: bool) RenderError!?usize {
     const close = std.mem.findScalarPos(u8, text, start, ']') orelse return null;
     const label = text[start + 1 .. close];
     if (label.len == 0 or std.mem.findScalar(u8, label, ' ') != null) return null;
-    try w.writeAll("<a href=\"#");
+    if (linked) {
+        try w.writeAll("<a href=\"#");
+        try reporting.writeEscapedHtml(w, label);
+        try w.writeAll("\">");
+    }
+    try w.writeAll("<code>");
     try reporting.writeEscapedHtml(w, label);
-    try w.writeAll("\"><code>");
-    try reporting.writeEscapedHtml(w, label);
-    try w.writeAll("</code></a>");
+    try w.writeAll("</code>");
+    if (linked) try w.writeAll("</a>");
     return close + 1;
 }
 
 fn renderDocCommentForTest(gpa: Allocator, doc: []const u8) Allocator.Error![]u8 {
     var aw = std.Io.Writer.Allocating.init(gpa);
     errdefer aw.deinit();
+    var slugger = Slugger.init(gpa);
+    defer slugger.deinit();
     renderDocComment(&aw.writer, gpa, doc, "", .{
         .ctx = undefined, // testShorthandRef needs no context
 
         .render = testShorthandRef,
-    }) catch |err| switch (err) {
+    }, &slugger, "List.map", null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.WriteFailed => unreachable, // Allocating writer only fails on OOM
     };
@@ -1529,17 +1868,27 @@ test "renderDocComment converts ATX headings" {
         \\It allocates once.
     ;
     try expectDocComment(gpa, doc, "<p>Run the given function on each item.</p>");
-    try expectDocComment(gpa, doc, "<h2>Performance Details</h2>");
+    // A doc comment's heading ids are scoped to the entry it documents, since
+    // the same heading text recurs across a module's entries.
+    try expectDocComment(gpa, doc, "<h2 id=\"List.map-performance-details\"><a href=\"#List.map-performance-details\" class=\"heading-link\">Performance Details</a></h2>");
     try expectDocComment(gpa, doc, "<p>It allocates once.</p>");
 
-    // Doc-comment headings carry no id: a module page's anchors belong to its
-    // doc entries, and the same heading text recurs across them.
-    const html = try renderDocCommentForTest(gpa, doc);
-    defer gpa.free(html);
-    try testing.expect(std.mem.find(u8, html, "id=") == null);
-
     // A level-1 heading is not swallowed as a title the way an article's is.
-    try expectDocComment(gpa, "# Top\n\nbody\n", "<h1>Top</h1>");
+    try expectDocComment(gpa, "# Top\n\nbody\n", "<h1 id=\"List.map-top\"><a href=\"#List.map-top\" class=\"heading-link\">Top</a></h1>");
+}
+
+test "links inside a heading render as their label, since the heading is itself a link" {
+    const gpa = testing.allocator;
+    const md =
+        "# T\n\n## See [records](records.md) Here\n";
+    const article = Article{
+        .slug = "t",
+        .title = "T",
+        .source_path = "",
+        .markdown = md,
+        .is_index = false,
+    };
+    try expectBody(gpa, &article, "<h2 id=\"see-records-here\"><a href=\"#see-records-here\" class=\"heading-link\">See records Here</a></h2>");
 }
 
 test "renderDocComment converts the rest of the Markdown block set" {
@@ -1562,11 +1911,295 @@ test "renderDocComment passes link URLs through and hands brackets to the hook" 
 
     // Shorthand refs reach the hook from inside every block construct, not
     // just paragraphs.
-    try expectDocComment(gpa, "## See [List.keep_if]\n", "<h2>See <a href=\"#List.keep_if\"><code>List.keep_if</code></a></h2>");
+    // Inside a heading, which links to its own anchor, the hook renders the
+    // label without a link of its own.
+    try expectDocComment(gpa, "## See [List.keep_if]\n", "class=\"heading-link\">See <code>List.keep_if</code></a></h2>");
     try expectDocComment(gpa, "- see [Str.reserve]\n", "<li>see <a href=\"#Str.reserve\"><code>Str.reserve</code></a></li>");
 
     // A bracket the hook declines stays literal text.
     try expectDocComment(gpa, "An [unclosed bracket.\n", "<p>An [unclosed bracket.</p>");
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13454
+// A link whose URL uses a script-capable scheme (`javascript:`, `data:`,
+// `vbscript:`, in any letter case) must never reach an `href`, in doc comments
+// or langref articles; clicking such a link would run attacker-chosen script.
+test "Markdown links never emit a script-capable URL scheme into href" {
+    const gpa = testing.allocator;
+    const urls = [_][]const u8{
+        "javascript:alert(1)",
+        "JavaScript:alert(1)",
+        "javascript://%0aalert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "vbscript:msgbox(1)",
+    };
+    const forbidden = [_][]const u8{ "href=\"javascript:", "href=\"data:", "href=\"vbscript:" };
+
+    for (urls) |url| {
+        const doc = try std.fmt.allocPrint(gpa, "Click [here]({s}).\n", .{url});
+        defer gpa.free(doc);
+
+        const doc_html = try renderDocCommentForTest(gpa, doc);
+        defer gpa.free(doc_html);
+        const inline_html = try renderInlineForTest(gpa, doc);
+        defer gpa.free(inline_html);
+
+        for ([_][]const u8{ doc_html, inline_html }) |html| {
+            const lower = try std.ascii.allocLowerString(gpa, html);
+            defer gpa.free(lower);
+            for (forbidden) |needle| {
+                testing.expect(std.mem.find(u8, lower, needle) == null) catch |err| {
+                    std.debug.print("unsafe href for URL {s}:\n{s}\n", .{ url, html });
+                    return err;
+                };
+            }
+        }
+    }
+}
+
+test "a link with a disallowed URL scheme renders as its label alone" {
+    const gpa = testing.allocator;
+    try expectDocComment(gpa, "Click [here](javascript:alert(1)).\n", "<p>Click here.</p>");
+    try expectDocComment(gpa, "Click [**here**](vbscript:x).\n", "<p>Click <strong>here</strong>.</p>");
+    // Browsers ignore leading controls and spaces and drop tabs and newlines
+    // anywhere before reading the scheme.
+    try expectDocComment(gpa, "Click [here](\x01 java\tscript:alert(1)).\n", "<p>Click here.</p>");
+    try expectInline(gpa, "[here](javascript://%0aalert(1))", "here");
+    try expectInline(gpa, "[here](data:text/html,x)", "here");
+
+    // Allowed schemes and relative URLs still link.
+    try expectDocComment(gpa, "[a](https://roc-lang.org)\n", "<a href=\"https://roc-lang.org\">a</a>");
+    try expectDocComment(gpa, "[a](HTTP://roc-lang.org)\n", "<a href=\"HTTP://roc-lang.org\">a</a>");
+    try expectDocComment(gpa, "[a](mailto:x@y.z)\n", "<a href=\"mailto:x@y.z\">a</a>");
+    try expectDocComment(gpa, "[a](docs/a:b)\n", "<a href=\"docs/a:b\">a</a>");
+    try expectInline(gpa, "[a](https://roc-lang.org)", "<a href=\"https://roc-lang.org\">a</a>");
+}
+
+/// Writes each disallowed link a render reports to `out`, as `<line>: <url>`.
+const CollectedLinks = struct {
+    out: *std.Io.Writer,
+
+    fn sink(self: *const CollectedLinks) DisallowedLinks {
+        return .{ .ctx = self, .report = report };
+    }
+
+    fn report(ctx: *const anyopaque, url: []const u8, line: u32) Allocator.Error!void {
+        const self: *const CollectedLinks = @ptrCast(@alignCast(ctx));
+        self.out.print("{d}: {s}\n", .{ line, url }) catch return error.OutOfMemory; // an Allocating writer only fails on OOM
+    }
+};
+
+test "a doc comment reports each disallowed link with the source line it starts on" {
+    const gpa = testing.allocator;
+    var reported = std.Io.Writer.Allocating.init(gpa);
+    defer reported.deinit();
+    const collected = CollectedLinks{ .out = &reported.writer };
+    var slugger = Slugger.init(gpa);
+    defer slugger.deinit();
+    var html = std.Io.Writer.Allocating.init(gpa);
+    defer html.deinit();
+
+    const doc =
+        \\A [fine](https://roc-lang.org) link and a [bad](javascript:a) one,
+        \\then a soft-wrapped [second](vbscript:b) and [third](data:c).
+        \\
+        \\```
+        \\[in code](javascript:not-a-link)
+        \\```
+        \\
+        \\## A [heading](javascript:d)
+        \\
+        \\- item [e](javascript:e)
+        \\
+        \\> quoted [f](javascript:f)
+        \\
+        \\| a | b |
+        \\| - | - |
+        \\| [g](javascript:g) | `[h](javascript:h)` |
+        \\
+    ;
+    try renderDocComment(&html.writer, gpa, doc, "", .{
+        .ctx = undefined, // testShorthandRef needs no context
+        .render = testShorthandRef,
+    }, &slugger, "x", collected.sink());
+    try testing.expectEqualStrings(
+        \\0: javascript:a
+        \\1: vbscript:b
+        \\1: data:c
+        \\7: javascript:d
+        \\9: javascript:e
+        \\11: javascript:f
+        \\15: javascript:g
+        \\
+    , reported.written());
+}
+
+test "an article reports a disallowed link in its title heading once" {
+    const gpa = testing.allocator;
+    var reported = std.Io.Writer.Allocating.init(gpa);
+    defer reported.deinit();
+    const collected = CollectedLinks{ .out = &reported.writer };
+    var html = std.Io.Writer.Allocating.init(gpa);
+    defer html.deinit();
+
+    const markdown =
+        \\Intro line.
+        \\
+        \\# Title [t](javascript:t)
+        \\
+        \\Body [b](javascript:b).
+        \\
+    ;
+    const article = Article{
+        .slug = "a",
+        .title = "Title [t](javascript:t)",
+        .source_path = "a.md",
+        .markdown = markdown,
+        .is_index = false,
+    };
+    try renderArticleBody(&html.writer, gpa, &[_]Article{}, &article, "", collected.sink());
+    try testing.expectEqualStrings(
+        \\2: javascript:t
+        \\4: javascript:b
+        \\
+    , reported.written());
+    // The skipped title heading renders nothing into the page body.
+    try testing.expect(std.mem.find(u8, html.written(), "<h1 id=") == null);
+}
+
+test "linkUrlScheme reads the scheme the way a browser does" {
+    try testing.expectEqual(LinkUrlScheme.none, linkUrlScheme("types.md#nominal"));
+    try testing.expectEqual(LinkUrlScheme.none, linkUrlScheme("#values"));
+    try testing.expectEqual(LinkUrlScheme.none, linkUrlScheme("/Str"));
+    try testing.expectEqual(LinkUrlScheme.none, linkUrlScheme("a/b:c"));
+    try testing.expectEqual(LinkUrlScheme.none, linkUrlScheme("?q=a:b"));
+    try testing.expectEqual(LinkUrlScheme.none, linkUrlScheme("1http:x"));
+    try testing.expectEqual(LinkUrlScheme.none, linkUrlScheme(":x"));
+    try testing.expectEqual(LinkUrlScheme.allowed, linkUrlScheme("http://x"));
+    try testing.expectEqual(LinkUrlScheme.allowed, linkUrlScheme("HttpS://x"));
+    try testing.expectEqual(LinkUrlScheme.allowed, linkUrlScheme("mailto:a@b"));
+    try testing.expectEqual(LinkUrlScheme.allowed, linkUrlScheme(" \x00ht\ttp:x"));
+    try testing.expectEqual(LinkUrlScheme.disallowed, linkUrlScheme("javascript:x"));
+    try testing.expectEqual(LinkUrlScheme.disallowed, linkUrlScheme("\x0bjava\nscript:x"));
+    try testing.expectEqual(LinkUrlScheme.disallowed, linkUrlScheme("httpsx:x"));
+    try testing.expectEqual(LinkUrlScheme.disallowed, linkUrlScheme("data:x"));
+    try testing.expectEqual(LinkUrlScheme.disallowed, linkUrlScheme("x-y.z+w:x"));
+}
+
+test "renderDocComment nests lists and blockquotes" {
+    const gpa = testing.allocator;
+    try expectDocComment(
+        gpa,
+        "- a\n  - b\n    1. c\n  - d\n- e\n",
+        "<ul>\n    <li>a\n<ul>\n    <li>b\n<ol>\n    <li>c</li>\n</ol>\n</li>\n    <li>d</li>\n</ul>\n</li>\n    <li>e</li>\n</ul>\n",
+    );
+    try expectDocComment(
+        gpa,
+        "> outer\n> > inner\n> back\n",
+        "<blockquote>\n<p>outer</p>\n<blockquote>\n<p>inner</p>\n</blockquote>\n<p>back</p>\n</blockquote>\n",
+    );
+}
+
+const DeepNestingTestError = RenderError || std.Thread.SpawnError || error{ TestUnexpectedResult, TestExpectedEqual };
+
+/// Runs `func` on a thread whose stack is far too small for rendering that
+/// recursed once per level of the deeply nested inputs below.
+fn runOnSmallStack(comptime func: fn () DeepNestingTestError!void) DeepNestingTestError!void {
+    const Runner = struct {
+        fn run(result: *DeepNestingTestError!void) void {
+            result.* = func();
+        }
+    };
+    var result: DeepNestingTestError!void = {};
+    const thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, Runner.run, .{&result});
+    thread.join();
+    return result;
+}
+
+const deep_nesting = 10_000;
+
+fn renderDeeplyNestedBlockquotes() DeepNestingTestError!void {
+    const gpa = testing.allocator;
+    var doc = std.ArrayList(u8).empty;
+    defer doc.deinit(gpa);
+    try doc.appendNTimes(gpa, '>', deep_nesting);
+    try doc.appendSlice(gpa, " deep\n");
+
+    const html = try renderDocCommentForTest(gpa, doc.items);
+    defer gpa.free(html);
+    try testing.expectEqual(deep_nesting, std.mem.count(u8, html, "<blockquote>"));
+    try testing.expectEqual(deep_nesting, std.mem.count(u8, html, "</blockquote>"));
+    try testing.expect(std.mem.find(u8, html, "<p>deep</p>") != null);
+}
+
+fn renderDeeplyNestedLists() DeepNestingTestError!void {
+    const gpa = testing.allocator;
+    // Each level needs its own, deeper-indented line, so the input grows with
+    // the square of the depth; a shallower nest still overflows recursion.
+    const depth = 2_000;
+    var doc = std.ArrayList(u8).empty;
+    defer doc.deinit(gpa);
+    for (0..depth) |level| {
+        try doc.appendNTimes(gpa, ' ', level);
+        try doc.appendSlice(gpa, "- x\n");
+    }
+
+    const html = try renderDocCommentForTest(gpa, doc.items);
+    defer gpa.free(html);
+    try testing.expectEqual(depth, std.mem.count(u8, html, "<ul>"));
+    try testing.expectEqual(depth, std.mem.count(u8, html, "</ul>"));
+    try testing.expectEqual(depth, std.mem.count(u8, html, "</li>"));
+}
+
+fn renderDeeplyNestedInlines() DeepNestingTestError!void {
+    const gpa = testing.allocator;
+    var doc = std.ArrayList(u8).empty;
+    defer doc.deinit(gpa);
+    try doc.appendNTimes(gpa, '[', deep_nesting);
+    try doc.appendSlice(gpa, "x");
+    for (0..deep_nesting) |_| try doc.appendSlice(gpa, "](u)");
+    try doc.appendSlice(gpa, " and **y**");
+
+    const html = try renderInlineForTest(gpa, doc.items);
+    defer gpa.free(html);
+    try testing.expectEqual(deep_nesting, std.mem.count(u8, html, "<a href=\"u/\">"));
+    try testing.expectEqual(deep_nesting, std.mem.count(u8, html, "</a>"));
+    try testing.expect(std.mem.find(u8, html, "<a href=\"u/\">x</a></a>") != null);
+    try testing.expect(std.mem.endsWith(u8, html, "</a></a> and <strong>y</strong>"));
+
+    const plain = try plainText(gpa, doc.items);
+    defer gpa.free(plain);
+    try testing.expectEqualStrings("x and y", plain);
+}
+
+test "deeply nested blockquotes render without exhausting the stack" {
+    try runOnSmallStack(renderDeeplyNestedBlockquotes);
+}
+
+test "deeply nested lists render without exhausting the stack" {
+    try runOnSmallStack(renderDeeplyNestedLists);
+}
+
+test "deeply nested links render without exhausting the stack" {
+    try runOnSmallStack(renderDeeplyNestedInlines);
+}
+
+test "load skips hidden files, whose names would not be safe article slugs" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "README.md", "types.md", ".md", "..md", "...md", ".notes.md" }) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "# Title\n" });
+    }
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+
+    var langref = try load(gpa, io, dir_path);
+    defer langref.deinit();
+    try testing.expectEqual(@as(usize, 2), langref.articles.len);
+    try testing.expectEqualStrings("README", langref.articles[0].slug);
+    try testing.expectEqualStrings("types", langref.articles[1].slug);
 }
 
 test "bidi controls render as visible text in documentation" {
@@ -1581,4 +2214,57 @@ test "bidi controls render as visible text in documentation" {
     const start = output.written().len;
     try reporting.writeEscapedHtml(&output.writer, "שלום مرحبا");
     try std.testing.expectEqualStrings("שלום مرحبا", output.written()[start..]);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13743
+// Every h2–h6 section heading in a langref article must link to its own
+// anchor, not only the ones the Markdown source wraps in `[…](#id)` by hand.
+test "renderArticleBody links every section heading to its own anchor" {
+    const gpa = testing.allocator;
+    const md =
+        "# Numbers\n\n" ++
+        "## Number Literals\n\nbody\n\n" ++
+        "### Type Suffixes\n\nbody\n\n" ++
+        "#### Top-level `expect`\n\nbody\n\n" ++
+        "##### Performance\n\nbody\n\n" ++
+        "###### Deep Heading\n\nbody\n";
+    const article = Article{
+        .slug = "numbers",
+        .title = "Numbers",
+        .source_path = "",
+        .markdown = md,
+        .is_index = false,
+    };
+
+    var aw = std.Io.Writer.Allocating.init(gpa);
+    defer aw.deinit();
+    try renderArticleBody(&aw.writer, gpa, &[_]Article{}, &article, "", null);
+    const html = aw.written();
+
+    var headings_seen: usize = 0;
+    var level: u8 = '2';
+    while (level <= '6') : (level += 1) {
+        const open = [_]u8{ '<', 'h', level };
+        const close = [_]u8{ '<', '/', 'h', level, '>' };
+        const start = std.mem.find(u8, html, &open) orelse {
+            std.debug.print("no <h{c}> in:\n{s}\n", .{ level, html });
+            return error.TestUnexpectedResult;
+        };
+        const end = start + (std.mem.find(u8, html[start..], &close) orelse return error.TestUnexpectedResult);
+        const heading = html[start..end];
+
+        const id_attr = "id=\"";
+        const id_start = (std.mem.find(u8, heading, id_attr) orelse return error.TestUnexpectedResult) + id_attr.len;
+        const id_len = std.mem.findScalar(u8, heading[id_start..], '"') orelse return error.TestUnexpectedResult;
+        const id = heading[id_start..][0..id_len];
+
+        const href = try std.fmt.allocPrint(gpa, "href=\"#{s}\"", .{id});
+        defer gpa.free(href);
+        if (std.mem.find(u8, heading, href) == null) {
+            std.debug.print("heading is not a link to its own anchor (#{s}):\n{s}</h{c}>\n", .{ id, heading, level });
+            return error.TestUnexpectedResult;
+        }
+        headings_seen += 1;
+    }
+    try testing.expectEqual(@as(usize, 5), headings_seen);
 }
