@@ -14,7 +14,7 @@ const std = @import("std");
 pub const MAGIC: u32 = 0x4943_4F52;
 
 /// Version of the control block and slot layout.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 /// Bytes each slot holds for recorded events.
 pub const default_event_capacity: u32 = 256 * 1024;
@@ -35,10 +35,19 @@ pub const Control = extern struct {
     slot_count: u32,
     /// Bytes of event storage that follow each `Slot` header.
     event_capacity: u32,
+    /// How many `expect` sites the program image has. Each slot counts the
+    /// executions of every one.
+    expect_site_count: u32 = 0,
+    reserved: u32 = 0,
     /// Offset of the program image from the start of the shared mapping.
     image_offset: u64,
     /// End of the program image, as an offset from the start of the mapping.
     image_end: u64,
+
+    /// The sizes of each of this block's slots.
+    pub fn layout(self: *const Control) Layout {
+        return .{ .event_capacity = self.event_capacity, .expect_site_count = self.expect_site_count };
+    }
 };
 
 /// How far the child got in running its entrypoint.
@@ -70,7 +79,49 @@ pub const ExpectErrRegion = struct {
     end: u32,
 };
 
-/// Header of one slot. `event_capacity` bytes of event records follow it.
+/// How often one `expect` site of the program ran in a slot's process, by
+/// what its condition was. Each count is two words, because a 32-bit target
+/// has no 64-bit atomic to count with.
+pub const ExpectCounts = extern struct {
+    passed_low: u32 = 0,
+    passed_high: u32 = 0,
+    failed_low: u32 = 0,
+    failed_high: u32 = 0,
+
+    /// How often the site's condition held. For a slot whose child has
+    /// exited.
+    pub fn passed(self: ExpectCounts) u64 {
+        return (@as(u64, self.passed_high) << 32) | self.passed_low;
+    }
+
+    /// How often the site's condition was false. For a slot whose child has
+    /// exited.
+    pub fn failed(self: ExpectCounts) u64 {
+        return (@as(u64, self.failed_high) << 32) | self.failed_low;
+    }
+};
+
+/// Add one to the count whose words are `low` and `high`. Threads that count
+/// at once each carry into the high word exactly when their own increment
+/// wrapped the low one, so the words agree once every thread has finished.
+fn countOne(low: *u32, high: *u32) void {
+    if (@atomicRmw(u32, low, .Add, 1, .monotonic) == std.math.maxInt(u32)) {
+        _ = @atomicRmw(u32, high, .Add, 1, .monotonic);
+    }
+}
+
+/// The sizes a control block gives every one of its slots.
+pub const Layout = struct {
+    event_capacity: u32,
+    expect_site_count: u32,
+
+    fn countsOffset(self: Layout) usize {
+        return std.mem.alignForward(usize, @sizeOf(Slot) + @as(usize, self.event_capacity), @alignOf(ExpectCounts));
+    }
+};
+
+/// Header of one slot. `event_capacity` bytes of event records follow it,
+/// and then one `ExpectCounts` for each `expect` site of the program.
 pub const Slot = extern struct {
     /// The entrypoint ordinal the parent assigned.
     ordinal: u32,
@@ -92,9 +143,11 @@ pub const Slot = extern struct {
     /// Prepare the slot for a child that runs `ordinal`. An unfinished event
     /// record is recognized by its zero bytes, so the records of the slot's
     /// previous child are cleared.
-    pub fn assign(self: *Slot, capacity: u32, ordinal: u32) void {
+    pub fn assign(self: *Slot, layout: Layout, ordinal: u32) void {
+        const capacity = layout.event_capacity;
         const used = @min(self.events_len, capacity);
         @memset(self.eventBytes(capacity)[0..used], 0);
+        @memset(self.expectCounts(layout), .{});
         self.* = .{
             .ordinal = ordinal,
             .state = @backingInt(State.assigned),
@@ -143,6 +196,23 @@ pub const Slot = extern struct {
 
     pub fn getState(self: *const Slot) ?State {
         return std.enums.fromInt(State, @atomicLoad(u32, &self.state, .acquire));
+    }
+
+    /// The slot's count of each `expect` site. A slot whose child is running
+    /// is written through `observeExpect` only.
+    pub fn expectCounts(self: *Slot, layout: Layout) []ExpectCounts {
+        const base: [*]u8 = @ptrCast(self);
+        const counts: [*]ExpectCounts = @ptrCast(@alignCast(base + layout.countsOffset()));
+        return counts[0..layout.expect_site_count];
+    }
+
+    /// Count one execution of the `expect` at `site`. Safe to call from
+    /// several threads of the child at once. A site the program image does
+    /// not have is not counted.
+    pub fn observeExpect(self: *Slot, layout: Layout, site: u32, passed: bool) void {
+        if (site >= layout.expect_site_count) return;
+        const counts = &self.expectCounts(layout)[site];
+        if (passed) countOne(&counts.passed_low, &counts.passed_high) else countOne(&counts.failed_low, &counts.failed_high);
     }
 
     fn eventBytes(self: *Slot, capacity: u32) []u8 {
@@ -224,24 +294,28 @@ pub const EventIterator = struct {
 };
 
 /// Bytes one slot occupies, header included.
-pub fn slotSize(event_capacity: u32) usize {
-    return std.mem.alignForward(usize, @sizeOf(Slot) + @as(usize, event_capacity), @alignOf(Slot));
+pub fn slotSize(layout: Layout) usize {
+    return std.mem.alignForward(usize, layout.countsOffset() + @as(usize, layout.expect_site_count) * @sizeOf(ExpectCounts), slot_alignment);
 }
 
+/// Every slot starts where an `ExpectCounts` may, so the counts that follow
+/// its events are aligned however many slots precede it.
+const slot_alignment = @max(@alignOf(Slot), @alignOf(ExpectCounts));
+
 /// Bytes the control block and all its slots occupy.
-pub fn regionSize(slot_count: u32, event_capacity: u32) usize {
-    return controlSize() + @as(usize, slot_count) * slotSize(event_capacity);
+pub fn regionSize(slot_count: u32, layout: Layout) usize {
+    return controlSize() + @as(usize, slot_count) * slotSize(layout);
 }
 
 fn controlSize() usize {
-    return std.mem.alignForward(usize, @sizeOf(Control), @alignOf(Slot));
+    return std.mem.alignForward(usize, @sizeOf(Control), slot_alignment);
 }
 
 /// The slot at `index` of the control block at `control`.
 pub fn slotAt(control: *Control, index: u32) *Slot {
     std.debug.assert(index < control.slot_count);
     const base: [*]u8 = @ptrCast(control);
-    return @ptrCast(@alignCast(base + controlSize() + @as(usize, index) * slotSize(control.event_capacity)));
+    return @ptrCast(@alignCast(base + controlSize() + @as(usize, index) * slotSize(control.layout())));
 }
 
 /// The control block at `offset` of a mapping, when the mapping holds a
@@ -251,7 +325,7 @@ pub fn controlAt(mapping: []align(1) u8, offset: usize) ?*Control {
     if (!std.mem.isAligned(@intFromPtr(mapping.ptr) + offset, @alignOf(Control))) return null;
     const control: *Control = @ptrCast(@alignCast(mapping.ptr + offset));
     if (control.magic != MAGIC or control.format_version != FORMAT_VERSION) return null;
-    const region = std.math.mul(usize, control.slot_count, slotSize(control.event_capacity)) catch return null;
+    const region = std.math.mul(usize, control.slot_count, slotSize(control.layout())) catch return null;
     if (region > mapping.len - offset - controlSize()) return null;
     if (control.image_offset > control.image_end or control.image_end > mapping.len) return null;
     return control;
@@ -259,14 +333,14 @@ pub fn controlAt(mapping: []align(1) u8, offset: usize) ?*Control {
 
 test "slot records events and reads them back in order" {
     const capacity = 128;
-    var storage: [regionSize(2, capacity)]u8 align(@alignOf(Control)) = undefined;
+    var storage: [regionSize(2, .{ .event_capacity = capacity, .expect_site_count = 0 })]u8 align(@alignOf(Control)) = undefined;
     @memset(&storage, 0);
     const control: *Control = @ptrCast(&storage);
     control.* = .{ .slot_count = 2, .event_capacity = capacity, .image_offset = 0, .image_end = 0 };
     try std.testing.expect(controlAt(&storage, 0) == control);
 
     const slot = slotAt(control, 1);
-    slot.assign(capacity, 7);
+    slot.assign(control.layout(), 7);
     try std.testing.expectEqual(State.assigned, slot.getState().?);
     slot.record(capacity, .dbg, "one");
     slot.record(capacity, .expect_failed, "");
@@ -286,12 +360,12 @@ test "slot records events and reads them back in order" {
 
 test "an event that does not fit is dropped and marks the slot truncated" {
     const capacity = 16;
-    var storage: [regionSize(1, capacity)]u8 align(@alignOf(Control)) = undefined;
+    var storage: [regionSize(1, .{ .event_capacity = capacity, .expect_site_count = 0 })]u8 align(@alignOf(Control)) = undefined;
     @memset(&storage, 0);
     const control: *Control = @ptrCast(&storage);
     control.* = .{ .slot_count = 1, .event_capacity = capacity, .image_offset = 0, .image_end = 0 };
     const slot = slotAt(control, 0);
-    slot.assign(capacity, 0);
+    slot.assign(control.layout(), 0);
     slot.record(capacity, .dbg, "fits");
     slot.record(capacity, .dbg, "this one is too long to fit");
     var iterator = slot.events(capacity);
@@ -302,12 +376,12 @@ test "an event that does not fit is dropped and marks the slot truncated" {
 
 test "a crash is recorded after other events have filled their share" {
     const capacity = 64;
-    var storage: [regionSize(1, capacity)]u8 align(@alignOf(Control)) = undefined;
+    var storage: [regionSize(1, .{ .event_capacity = capacity, .expect_site_count = 0 })]u8 align(@alignOf(Control)) = undefined;
     @memset(&storage, 0);
     const control: *Control = @ptrCast(&storage);
     control.* = .{ .slot_count = 1, .event_capacity = capacity, .image_offset = 0, .image_end = 0 };
     const slot = slotAt(control, 0);
-    slot.assign(capacity, 0);
+    slot.assign(control.layout(), 0);
     var dbg_count: usize = 0;
     while (slot.events_truncated == 0) : (dbg_count += 1) slot.record(capacity, .dbg, "0123456789");
     // A crash message longer than what is left is cut, not dropped.
@@ -328,17 +402,17 @@ test "a crash is recorded after other events have filled their share" {
 
 test "a reused slot shows nothing of its previous child" {
     const capacity = 64;
-    var storage: [regionSize(1, capacity)]u8 align(@alignOf(Control)) = undefined;
+    var storage: [regionSize(1, .{ .event_capacity = capacity, .expect_site_count = 0 })]u8 align(@alignOf(Control)) = undefined;
     @memset(&storage, 0);
     const control: *Control = @ptrCast(&storage);
     control.* = .{ .slot_count = 1, .event_capacity = capacity, .image_offset = 0, .image_end = 0 };
     const slot = slotAt(control, 0);
-    slot.assign(capacity, 0);
+    slot.assign(control.layout(), 0);
     slot.record(capacity, .dbg, "from the first child");
     slot.recordCheckedError();
     slot.setState(.crashed);
 
-    slot.assign(capacity, 1);
+    slot.assign(control.layout(), 1);
     try std.testing.expectEqual(State.assigned, slot.getState().?);
     try std.testing.expect(!slot.reachedCheckedError());
     // A record the second child claimed and never finished reads as
@@ -350,12 +424,12 @@ test "a reused slot shows nothing of its previous child" {
 
 test "nothing is read past a record its writer never finished" {
     const capacity = 64;
-    var storage: [regionSize(1, capacity)]u8 align(@alignOf(Control)) = undefined;
+    var storage: [regionSize(1, .{ .event_capacity = capacity, .expect_site_count = 0 })]u8 align(@alignOf(Control)) = undefined;
     @memset(&storage, 0);
     const control: *Control = @ptrCast(&storage);
     control.* = .{ .slot_count = 1, .event_capacity = capacity, .image_offset = 0, .image_end = 0 };
     const slot = slotAt(control, 0);
-    slot.assign(capacity, 0);
+    slot.assign(control.layout(), 0);
     slot.record(capacity, .dbg, "one");
     const unfinished_start = slot.events_len;
     slot.record(capacity, .dbg, "two");
@@ -368,7 +442,7 @@ test "nothing is read past a record its writer never finished" {
 }
 
 test "a control block that overruns its mapping is rejected" {
-    var storage: [regionSize(1, 16)]u8 align(@alignOf(Control)) = undefined;
+    var storage: [regionSize(1, .{ .event_capacity = 16, .expect_site_count = 0 })]u8 align(@alignOf(Control)) = undefined;
     @memset(&storage, 0);
     const control: *Control = @ptrCast(&storage);
     control.* = .{ .slot_count = 2, .event_capacity = 16, .image_offset = 0, .image_end = 0 };
@@ -376,4 +450,43 @@ test "a control block that overruns its mapping is rejected" {
     control.slot_count = 1;
     try std.testing.expect(controlAt(&storage, 0) != null);
     try std.testing.expect(controlAt(&storage, storage.len) == null);
+}
+
+test "a slot counts its expect sites apart from its neighbors" {
+    // An event capacity that leaves the counts needing padding.
+    const layout: Layout = .{ .event_capacity = 29, .expect_site_count = 3 };
+    var storage: [regionSize(2, layout)]u8 align(@alignOf(Control)) = undefined;
+    @memset(&storage, 0);
+    const control: *Control = @ptrCast(&storage);
+    control.* = .{ .slot_count = 2, .event_capacity = layout.event_capacity, .expect_site_count = layout.expect_site_count, .image_offset = 0, .image_end = 0 };
+    try std.testing.expect(controlAt(&storage, 0) == control);
+
+    const first = slotAt(control, 0);
+    const second = slotAt(control, 1);
+    first.assign(layout, 0);
+    second.assign(layout, 1);
+    first.record(layout.event_capacity, .dbg, "12345678");
+    first.observeExpect(layout, 2, true);
+    first.observeExpect(layout, 2, false);
+    first.observeExpect(layout, 2, false);
+    second.observeExpect(layout, 0, true);
+    // A site the image does not have is not counted.
+    second.observeExpect(layout, 3, true);
+
+    try std.testing.expectEqual(@as(u64, 1), first.expectCounts(layout)[2].passed());
+    try std.testing.expectEqual(@as(u64, 2), first.expectCounts(layout)[2].failed());
+    try std.testing.expectEqual(ExpectCounts{}, first.expectCounts(layout)[0]);
+    try std.testing.expectEqual(ExpectCounts{ .passed_low = 1 }, second.expectCounts(layout)[0]);
+    try std.testing.expectEqual(ExpectCounts{}, second.expectCounts(layout)[2]);
+    var events = first.events(layout.event_capacity);
+    try std.testing.expectEqualStrings("12345678", events.next().?.payload);
+
+    // A count carries into its high word.
+    second.expectCounts(layout)[1].failed_low = std.math.maxInt(u32);
+    second.observeExpect(layout, 1, false);
+    try std.testing.expectEqual(@as(u64, 1) << 32, second.expectCounts(layout)[1].failed());
+
+    // The next child of a slot starts from zero.
+    first.assign(layout, 5);
+    try std.testing.expectEqual(ExpectCounts{}, first.expectCounts(layout)[2]);
 }
