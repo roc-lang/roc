@@ -31595,7 +31595,9 @@ and its rereads are solved again as ordinary reads of the container; each
 round only declines more representatives, so this terminates within the
 same rounds that settle declined views. Committed rereads are rewritten as
 `ref.local` aliases of their representatives once every component is
-solved, and the solution adopts a borrowed reread, which is bound once, as a
+solved; the ownership-place graph already links a committed reread as that
+alias, so no place keeps naming the container it no longer reads. The
+solution adopts a borrowed reread, which is bound once, as a
 pure alias exactly as it adopts a projection alias; a reread whose target
 holds its own unit may write a target defined elsewhere too, such as the
 cell of the join that `if` and `match` values meet in. A borrowed read that a
