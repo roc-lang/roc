@@ -44,7 +44,7 @@ test "issue 13753: an underscore in a nominal's backing is reported, and its use
         var underscore_reports: usize = 0;
         for (drained) |module_reports| {
             for (module_reports.reports) |report| {
-                if (std.ascii.findIgnoreCase(report.title, "underscore") != null) underscore_reports += 1;
+                if (std.mem.eql(u8, report.title, "Underscore In Nominal Type")) underscore_reports += 1;
             }
         }
 
