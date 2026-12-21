@@ -557,12 +557,12 @@ pub const Payload = extern union {
         _padding: [8]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
     };
 
-    /// statement_nominal_decl: header + anno + is_opaque flag
+    /// statement_nominal_decl: header + anno + is_opaque and is_non_exhaustive flags
     pub const StatementNominalDecl = extern struct {
         header: u32,
         anno: u32,
         is_opaque: u32, // 0 or 1
-        _reserved: [4]u8 = .{ 0, 0, 0, 0 },
+        is_non_exhaustive: u32, // 0 or 1
     };
 
     /// statement_where_alias_decl: header + receiver + where clause

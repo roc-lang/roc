@@ -237,6 +237,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/frame_owned_judgment_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12887_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12953_test.zig"));
+    std.testing.refAllDecls(@import("test/hosted_type_variable_source_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12951_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13467_test.zig"));
     std.testing.refAllDecls(@import("test/copied_dispatch_requirement_test.zig"));
@@ -260,6 +261,8 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_13599_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13602_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13671_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13707_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13710_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13761_test.zig"));
 
     // Cross-module monomorphization tests
