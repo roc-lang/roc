@@ -241,10 +241,13 @@ pub fn formatFilePath(gpa: std.mem.Allocator, base_dir: std.Io.Dir, path: []cons
                 return error.FileSizeChangedDuringRead;
             }
             break :blk .{ buf, stat.permissions };
-        } else |err| {
+        } else |err| switch (err) {
             // A stream can be checked but cannot be atomically replaced.
-            if (unformatted_files == null or err != error.Streaming) return err;
-            break :blk .{ try readAllStreaming(gpa, io, input_file), null };
+            error.Streaming => {
+                if (unformatted_files == null) return err;
+                break :blk .{ try readAllStreaming(gpa, io, input_file), null };
+            },
+            else => return err,
         }
     };
     defer gpa.free(contents);
