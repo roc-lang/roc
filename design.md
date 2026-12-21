@@ -32218,7 +32218,12 @@ so is each value a join parameter that is so marked receives. That mark
 leaves the local's own origin and its other fields alone; it is what keeps a
 borrowed parameter out of `read_only_params`, so a callee that splits a
 field of its parameter, on any of its paths, adds a holder to the caller's
-record.
+record. Signatures are solved from no claims upward, so a procedure that
+passes a borrowed parameter to itself, whole or as a slice or view of it,
+calls a procedure that does not yet claim to only read, and the parameter
+stays out of `read_only_params`. A caller of such a procedure keeps the
+runtime checks on its argument after the call; it copies nothing a check
+would not have copied.
 
 The order is
 answered over the procedure's predecessor edges, following jumps through the
