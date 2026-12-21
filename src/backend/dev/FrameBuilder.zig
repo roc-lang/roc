@@ -150,6 +150,11 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
         /// replace that block with the next callee's.
         callee_pop: u32 = 0,
 
+        /// Whether code outside this function can enter it by an indirect
+        /// branch (design.md "Branch Target Identification"). On a target
+        /// that uses BTI the prologue then starts with a landing pad.
+        indirect_entry: bool = false,
+
         /// Computed values (set by emitPrologue, used by emitEpilogue)
         actual_stack_alloc: u32 = 0,
 
@@ -189,6 +194,12 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
             self.callee_saved_mask = mask;
         }
 
+        /// Declare that code outside this function can enter it by an
+        /// indirect branch.
+        pub fn setIndirectEntry(self: *Self, indirect_entry: bool) void {
+            self.indirect_entry = indirect_entry;
+        }
+
         /// Set the stack space needed for local variables.
         pub fn setStackSize(self: *Self, size: u32) void {
             self.stack_size = size;
@@ -225,6 +236,12 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
         /// Emit function prologue.
         /// Returns the initial stack_offset for use with stack slot allocation.
         pub fn emitPrologue(self: *Self, emit: *EmitType) Allocator.Error!i32 {
+            if (self.indirect_entry and machine_abi.usesBranchTargetIdentification()) {
+                switch (isa) {
+                    .aarch64 => try emit.btiC(),
+                    .x86_64 => unreachable, // no x86_64 ABI uses BTI
+                }
+            }
             if (!self.usesFramePointer()) {
                 self.actual_stack_alloc = 0;
                 return 0;

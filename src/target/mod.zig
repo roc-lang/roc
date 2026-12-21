@@ -1049,7 +1049,25 @@ pub const RocTarget = enum {
 
         return self.matchesHostOsAndArch();
     }
+
+    /// Whether every piece of code Roc emits or links for this target carries
+    /// AArch64 Branch Target Identification: see `usesBranchTargetIdentification`.
+    pub fn usesBranchTargetIdentification(self: RocTarget) bool {
+        return self.toCpuArch() == .aarch64 and self.toOsTag() == .linux;
+    }
 };
+
+/// Whether every piece of code Roc emits or links for `target` carries AArch64
+/// Branch Target Identification (BTI): a `bti` landing pad at each place an
+/// indirect branch can land, and the `GNU_PROPERTY_AARCH64_FEATURE_1_BTI`
+/// property in each object's `.note.gnu.property`. A linker marks its output
+/// as BTI-protected only when every input carries the property, so one Roc
+/// object without it would switch the protection off for a whole program that
+/// embeds Roc code. True exactly for 64-bit ARM ELF targets, the only ones
+/// whose loaders honor the property (design.md "Branch Target Identification").
+pub fn usesBranchTargetIdentification(target: std.Target) bool {
+    return target.cpu.arch == .aarch64 and target.ofmt == .elf;
+}
 
 /// What the CPU running this compiler can execute, which `builtin.cpu` cannot
 /// answer because the compiler itself is built for the architecture baseline.

@@ -655,7 +655,7 @@ fn compileWithCodeGen(
         helper_aliases.deinit();
     }
     for (static_rc_helpers) |helper_key| {
-        const name = LirCodeGenMod.compiledRcHelperSymbolName(allocator, layout_store, LirCodeGenMod.staticDataRcHelperKey(helper_key)) catch return CompilationError.OutOfMemory;
+        const name = LirCodeGenMod.compiledRcHelperSymbolName(allocator, layout_store, LirCodeGenMod.staticDataRcHelperKey(helper_key, CodeGen.code_abi)) catch return CompilationError.OutOfMemory;
         const gop = static_helper_names.getOrPut(name) catch {
             allocator.free(name);
             return CompilationError.OutOfMemory;
@@ -1542,7 +1542,7 @@ fn compilePiecesWithCodeGen(
     const helper_aliases = a.alloc(UnitPieces.HelperAlias, static_rc_helpers.len) catch return CompilationError.OutOfMemory;
     for (static_rc_helpers, helper_aliases) |helper_key, *alias| {
         alias.* = .{
-            .helper = LirCodeGenMod.compiledRcHelperSymbolName(a, layout_store, LirCodeGenMod.staticDataRcHelperKey(helper_key)) catch return CompilationError.OutOfMemory,
+            .helper = LirCodeGenMod.compiledRcHelperSymbolName(a, layout_store, LirCodeGenMod.staticDataRcHelperKey(helper_key, CodeGen.code_abi)) catch return CompilationError.OutOfMemory,
             .alias = static_data_export.atomicRcHelperSymbolName(a, layout_store, helper_key) catch return CompilationError.OutOfMemory,
         };
     }

@@ -17,6 +17,9 @@ const Call = @import("Call.zig");
 
 const Relocation = @import("../Relocation.zig").Relocation;
 
+/// The encoding of `BTI c` (`HINT #34`).
+pub const bti_c_instruction: u32 = 0xd503245f;
+
 /// aarch64 instruction emitter for generating machine code.
 /// Parameterized by the ABI of the code it emits.
 pub fn Emit(comptime machine_abi: Abi) type {
@@ -806,6 +809,13 @@ pub fn Emit(comptime machine_abi: Abi) type {
                 (@as(u32, reg.enc()) << 5) |
                 0b00000;
             try self.emit32(inst);
+        }
+
+        /// BTI c: the landing pad an indirect call (BLR, or BR through X16
+        /// or X17) may enter a BTI-guarded page at. It sits in the hint
+        /// space, so a CPU without BTI runs it as a NOP.
+        pub fn btiC(self: *Self) Allocator.Error!void {
+            try self.emit32(bti_c_instruction);
         }
 
         /// BLR Xn (branch with link to register - call to address in register)

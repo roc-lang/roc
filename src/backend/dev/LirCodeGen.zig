@@ -145,32 +145,61 @@ fn queuedDropInRcStatement() noreturn {
 const RcHelperVariant = struct {
     key: RcHelperKey,
     atomicity: RcAtomicity,
+    /// Which calls reach the variant. Construct a variant whose address is
+    /// taken with `callback`.
+    entry: RcHelperEntry = .direct_only,
+
+    const atomicity_shift = RcHelperKey.encoded_bits;
+    const entry_shift = atomicity_shift + 1;
 
     /// Pack the variant into a stable integer for the helper caches.
-    /// `RcHelperKey.encode` occupies its low `encoded_bits` bits, so the atomicity bit is
-    /// placed above it.
-    fn encode(self: RcHelperVariant) u64 {
-        return (@as(u64, @backingInt(self.atomicity)) << RcHelperKey.encoded_bits) | self.key.encode();
+    /// `RcHelperKey.encode` occupies its low `encoded_bits` bits; the
+    /// atomicity bit and then the entry bit are placed above it. Code that
+    /// does not use Branch Target Identification has one variant for direct
+    /// calls and calls through the address alike.
+    fn encode(self: RcHelperVariant, abi: Abi) u64 {
+        const entry: RcHelperEntry = if (abi.usesBranchTargetIdentification()) self.entry else .any;
+        return (@as(u64, @backingInt(entry)) << entry_shift) |
+            (@as(u64, @backingInt(self.atomicity)) << atomicity_shift) |
+            self.key.encode();
+    }
+
+    fn decode(cache_key: u64) RcHelperVariant {
+        return .{
+            .key = RcHelperKey.decode(cache_key),
+            .atomicity = @fromBackingInt(@intCast((cache_key >> atomicity_shift) & 1)),
+            .entry = @fromBackingInt(@intCast((cache_key >> entry_shift) & 1)),
+        };
+    }
+
+    /// The variant whose address a builtin, an erased callable or a
+    /// constant holds, to call it through.
+    fn callback(self: RcHelperVariant) RcHelperVariant {
+        var variant = self;
+        variant.entry = .any;
+        return variant;
     }
 };
 
-/// Static erased-callable pointers require the atomic helper family.
-pub fn staticDataRcHelperKey(key: RcHelperKey) u64 {
-    return (RcHelperVariant{ .key = key, .atomicity = .atomic }).encode();
+/// Which calls reach an RC helper variant (design.md "Branch Target
+/// Identification").
+const RcHelperEntry = layout.rc_helper.Entry;
+
+/// Static erased-callable pointers require the atomic helper family, called
+/// through the pointer.
+pub fn staticDataRcHelperKey(key: RcHelperKey, abi: Abi) u64 {
+    return (RcHelperVariant{ .key = key, .atomicity = .atomic }).callback().encode(abi);
 }
 
 /// Symbol name of a compiled helper from its helper-cache key. Helpers are
-/// named by operation, atomicity, and layout content digest so separately
-/// compiled objects share them.
+/// named by operation, atomicity, entry and layout content digest so
+/// separately compiled objects share them.
 pub fn compiledRcHelperSymbolName(allocator: std.mem.Allocator, layout_store: *const layout.Store, cache_key: u64) std.mem.Allocator.Error![]u8 {
-    const variant = RcHelperVariant{
-        .key = RcHelperKey.decode(cache_key),
-        .atomicity = @fromBackingInt(@intCast(@as(u1, @intCast((cache_key >> RcHelperKey.encoded_bits) & 1)))),
-    };
+    const variant = RcHelperVariant.decode(cache_key);
     return layout.rc_helper.symbolName(allocator, layout_store, variant.key, switch (variant.atomicity) {
         .atomic => .atomic,
         .single_thread => .single_thread,
-    });
+    }, variant.entry);
 }
 
 // Control flow statement types (for two-pass compilation)
@@ -339,6 +368,20 @@ const RocOps = builtins.host_abi.RocOps;
 
 const LIR = lir.LIR;
 const LirProcSpec = lir.LirProcSpec;
+
+/// Whether code outside a procedure can enter it by an indirect branch, so
+/// that on a target using Branch Target Identification its entry is a
+/// landing pad (design.md "Branch Target Identification"). An
+/// erased-callable procedure is the only kind whose address a value holds
+/// (design.md "Erased Callables Are Separate Specializations"), and an
+/// exported procedure is called by its global symbol from other objects,
+/// which a linker may route through a range-extension thunk.
+fn procHasIndirectEntry(proc: LirProcSpec) bool {
+    return proc.exported or switch (proc.abi) {
+        .roc => false,
+        .erased_callable, .erased_record => true,
+    };
+}
 
 const Allocator = std.mem.Allocator;
 
@@ -1954,6 +1997,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     frame_builder.setMarks(&self.frame_marks, self.allocator);
                     frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                     frame_builder.setStackSize(actual_locals);
+                    // The evaluator calls the root through a function pointer.
+                    frame_builder.setIndirectEntry(true);
                     _ = try frame_builder.emitPrologue(&self.codegen.emit);
                     root_stack_alloc = actual_locals;
                     root_frame_size = frame_builder.actual_stack_alloc;
@@ -12747,7 +12792,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// Schedule an RC helper for compilation on the current worklist drain.
         /// No-op if it is already compiled or already scheduled.
         fn scheduleRcHelper(self: *Self, helper: RcHelperVariant) Allocator.Error!void {
-            const cache_key = helper.encode();
+            const cache_key = helper.encode(machine_abi);
             if (self.compiled_rc_helpers.contains(cache_key)) return;
             if (try self.splicedRcHelperOffset(cache_key)) |_| return;
             const gop = try self.rc_helper_scheduled.getOrPut(cache_key);
@@ -12759,7 +12804,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// compiled offset is known (see resolveRcHelperPending).
         fn emitPendingRcCall(self: *Self, helper: RcHelperVariant) Allocator.Error!void {
             const call_site = self.codegen.currentOffset();
-            try self.pending_rc_calls.append(self.allocator, .{ .instr_offset = call_site, .target_key = helper.encode() });
+            try self.pending_rc_calls.append(self.allocator, .{ .instr_offset = call_site, .target_key = helper.encode(machine_abi) });
             switch (isa) {
                 .aarch64 => {
                     _ = try self.codegen.emitCallPlaceholder();
@@ -12771,8 +12816,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         }
 
         /// Emit a placeholder PC-relative address literal for an RC helper.
+        /// Load the address of `helper`'s callback variant, the one indirect
+        /// calls reach, and schedule that variant's compilation.
         fn emitPendingRcAddr(self: *Self, helper: RcHelperVariant, dst_reg: GeneralReg) Allocator.Error!void {
-            return self.emitPendingRcAddrKey(helper.encode(), dst_reg);
+            const callback = helper.callback();
+            try self.emitPendingRcAddrKey(callback.encode(machine_abi), dst_reg);
+            try self.scheduleRcHelper(callback);
         }
 
         fn emitPendingRcAddrKey(self: *Self, key: u64, dst_reg: GeneralReg) Allocator.Error!void {
@@ -13024,7 +13073,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
             const callback_reg = try self.allocTempGeneral();
             try self.emitPendingRcAddr(helper, callback_reg);
-            try self.scheduleRcHelper(helper);
             return callback_reg;
         }
 
@@ -13148,7 +13196,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 // single-thread teardown covers the elements as well.
                 const child = RcHelperVariant{ .key = child_key, .atomicity = atomicity };
                 try self.emitPendingRcAddr(child, callback_reg);
-                try self.scheduleRcHelper(child);
             } else {
                 try self.emitLoadImm(widths.word_width, callback_reg, 0);
             }
@@ -13206,7 +13253,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 // variant the pointer names (see emitBuiltinInternalRcHelperListDrop).
                 const child = RcHelperVariant{ .key = child_key, .atomicity = atomicity };
                 try self.emitPendingRcAddr(child, callback_reg);
-                try self.scheduleRcHelper(child);
             } else {
                 try self.emitLoadImm(widths.word_width, callback_reg, 0);
             }
@@ -13249,7 +13295,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             defer self.codegen.freeGeneral(callback_reg);
             const child = RcHelperVariant{ .key = list_plan.child, .atomicity = atomicity };
             try self.emitPendingRcAddr(child, callback_reg);
-            try self.scheduleRcHelper(child);
 
             var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
             defer builder.deinit();
@@ -13282,7 +13327,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitLoad(widths.word_width, payload_reg, value_ptr_reg, 0);
             const child = RcHelperVariant{ .key = box_plan.child, .atomicity = atomicity };
             try self.emitPendingRcAddr(child, callback_reg);
-            try self.scheduleRcHelper(child);
 
             var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
             defer builder.deinit();
@@ -13491,7 +13535,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self: *Self,
             payload: RcHelperVariant,
         ) Allocator.Error!usize {
-            const cache_key = payload.encode();
+            const cache_key = payload.encode(machine_abi);
             if (self.compiled_rc_helpers.get(cache_key)) |code_offset| {
                 return code_offset;
             }
@@ -13628,6 +13672,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     frame_builder.setMarks(&self.frame_marks, self.allocator);
                     frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                     frame_builder.setStackSize(helper_stack_alloc);
+                    frame_builder.setIndirectEntry(payload.entry == .any);
                     _ = try frame_builder.emitPrologue(&self.codegen.emit);
                     break :blk frame_builder.actual_stack_alloc;
                 },
@@ -15335,7 +15380,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         // always sound).
                         const helper = RcHelperVariant{ .key = helper_key, .atomicity = .atomic };
                         try self.emitPendingRcAddr(helper, on_drop_reg);
-                        try self.scheduleRcHelper(helper);
                     }
                 },
             }
@@ -19921,10 +19965,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.fragment_source_mode = mode;
             self.generation_mode = .shim_execution;
             defer self.generation_mode = mode;
-            _ = try self.compileSingleRcHelper(.{
-                .key = RcHelperKey.decode(key),
-                .atomicity = @fromBackingInt(@intCast(@as(u1, @intCast((key >> RcHelperKey.encoded_bits) & 1)))),
-            });
+            _ = try self.compileSingleRcHelper(RcHelperVariant.decode(key));
             try self.finishFragment();
         }
 
@@ -20043,17 +20084,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         .{@backingInt(helper_key.layout_idx)},
                     );
                 }
-                try self.scheduleRcHelper(.{ .key = helper_key, .atomicity = .atomic });
+                try self.scheduleRcHelper(RcHelperVariant.decode(staticDataRcHelperKey(helper_key, machine_abi)));
             }
             try self.maybeDrainRcHelpers();
         }
 
         /// Code offset of an atomic helper previously requested by static data.
         pub fn compiledStaticDataRcHelperOffset(self: *const Self, helper_key: RcHelperKey) ?usize {
-            return self.compiled_rc_helpers.get((RcHelperVariant{
-                .key = helper_key,
-                .atomicity = .atomic,
-            }).encode());
+            return self.compiled_rc_helpers.get(staticDataRcHelperKey(helper_key, machine_abi));
         }
 
         /// Unwind and range metadata for an atomic helper previously requested
@@ -20357,6 +20395,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                         frame_builder.setStackSize(actual_locals);
                         frame_builder.setStackProbeRequired(stack_probe_required);
+                        frame_builder.setIndirectEntry(procHasIndirectEntry(proc));
                         if (self.uses_caller_stack_arg_base) {
                             frame_builder.setCallerStackArgBaseReg(caller_stack_arg_base_reg);
                         }
@@ -23848,6 +23887,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         frame_builder.setMarks(&self.frame_marks, self.allocator);
                         frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                         frame_builder.setStackSize(actual_locals);
+                        // The host calls the wrapper by its global symbol.
+                        frame_builder.setIndirectEntry(true);
                         _ = try frame_builder.emitPrologue(&self.codegen.emit);
                         frame_size = frame_builder.actual_stack_alloc;
                     }

@@ -62,6 +62,7 @@ extern fn ZigLLDLinkELF() void;
 extern fn ZigLLDLinkMachO() void;
 extern fn ZigLLDLinkWasm() void;
 extern fn ZigLLVMCreateTargetMachine() void;
+extern fn ZigLLVMEnableBranchTargetEnforcement() void;
 extern fn ZigLLVMFreeEmittedObject() void;
 extern fn ZigLLVMInitializeAllTargets() void;
 extern fn ZigLLVMRunGlobalDCE() void;
@@ -127,6 +128,7 @@ export const roc_llvm_deps_anchors = [_]*const anyopaque{
     @ptrCast(&ZigLLDLinkMachO),
     @ptrCast(&ZigLLDLinkWasm),
     @ptrCast(&ZigLLVMCreateTargetMachine),
+    @ptrCast(&ZigLLVMEnableBranchTargetEnforcement),
     @ptrCast(&ZigLLVMFreeEmittedObject),
     @ptrCast(&ZigLLVMInitializeAllTargets),
     @ptrCast(&ZigLLVMRunGlobalDCE),
