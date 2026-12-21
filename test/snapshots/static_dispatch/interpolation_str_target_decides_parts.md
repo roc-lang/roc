@@ -110,7 +110,7 @@ NO CHANGE
 (can-ir
 	(d-let
 		(p-assign (ident "echo!"))
-		(e-hosted-lambda (symbol "echo!")
+		(e-hosted-lambda (symbol "roc_default_echo_line")
 			(args
 				(p-assign (ident "_echo_arg"))))
 		(annotation
@@ -133,7 +133,7 @@ NO CHANGE
 							(field (name "age")
 								(e-typed-int (value "36") (type "U64"))))))
 				(s-expr
-					(e-call (constraint-fn-var 295)
+					(e-call (constraint-fn-var 296)
 						(e-lookup-local
 							(p-assign (ident "echo!")))
 						(e-block

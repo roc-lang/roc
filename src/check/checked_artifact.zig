@@ -657,7 +657,13 @@ pub const PublicApiDependencies = struct {
 /// Checked artifacts that must be materialized for post-check lowering of this
 /// artifact's roots. The producer owns this semantic visibility set.
 pub const LoweringVisibility = struct {
+    /// Strictly ascending by key bytes, so each key appears once. Never holds
+    /// the artifact's own key or the builtin module's.
     module_ids: collections.SafeList(ModuleId) = .{},
+
+    pub fn contains(self: *const LoweringVisibility, key: ModuleId) bool {
+        return std.sort.binarySearch(ModuleId, self.module_ids.items(), key, orderCheckedArtifactKeys) != null;
+    }
 
     pub const Serialized = extern struct {
         module_ids: SerializedSlice(ModuleId) = .{},
@@ -1173,6 +1179,11 @@ pub const RootRequestKind = enum(u8) {
     dev_expr,
     compile_time_constant,
     compile_time_callable,
+    /// A top-level `expect!`. It has the `test_expect` ABI and is run only
+    /// by `roc test`, in a process linked with the platform's
+    /// isolated-effects host; nothing evaluates it at compile time or in the
+    /// compiler's own process.
+    test_expect_effectful,
 };
 
 /// Public `RootAbi` declaration.
@@ -1269,11 +1280,16 @@ pub const RootRequestTable = struct {
     /// evaluation schedule consumed by checking finalization; temporary
     /// dependency edges used to compute it are not stored.
     compile_time_requests: collections.SafeList(RootRequest) = .{},
+    /// Every top-level `expect!` request, in request order. Publication
+    /// records them as it visits each request, so a consumer that needs only
+    /// these never scans `requests` for them.
+    effectful_expect_requests: collections.SafeList(RootRequest) = .{},
 
     pub const Serialized = extern struct {
         requests: SerializedSlice(RootRequest) = .{},
         runtime_requests: SerializedSlice(RootRequest) = .{},
         compile_time_requests: SerializedSlice(RootRequest) = .{},
+        effectful_expect_requests: SerializedSlice(RootRequest) = .{},
         const Serde = artifact_serialize.SliceStoreSerde(RootRequestTable, @This());
         pub const serialize = Serde.serialize;
         pub const deserialize = Serde.deserialize;
@@ -1389,7 +1405,7 @@ pub const RootRequestTable = struct {
                 .kind = switch (root.kind) {
                     .constant, .hoisted_constant, .hoisted_validation, .numeral_conversion, .quote_conversion, .interpolation_conversion, .literal_argument => .compile_time_constant,
                     .callable_binding => .compile_time_callable,
-                    .expect => .test_expect,
+                    .expect => if (root.effectful_expect) .test_expect_effectful else .test_expect,
                     .repl_expr => .repl_expr,
                 },
                 .source = root.source,
@@ -1477,12 +1493,13 @@ pub const RootRequestTable = struct {
         const compile_time_requests = try active_schedule.toOwnedSlice(allocator);
         errdefer allocator.free(compile_time_requests);
 
-        const runtime_requests = try collectRuntimeRootRequests(allocator, all_requests);
+        const subsets = try collectRootRequestSubsets(allocator, all_requests);
 
         return .{
             .requests = .fromOwnedSlice(all_requests),
-            .runtime_requests = .fromOwnedSlice(runtime_requests),
+            .runtime_requests = .fromOwnedSlice(subsets.runtime),
             .compile_time_requests = .fromOwnedSlice(compile_time_requests),
+            .effectful_expect_requests = .fromOwnedSlice(subsets.effectful_expects),
         };
     }
 
@@ -1523,19 +1540,31 @@ fn compileTimeRootIdForSourceAndRequestKind(
     return null;
 }
 
-fn collectRuntimeRootRequests(
+const RootRequestSubsets = struct {
+    runtime: []RootRequest,
+    effectful_expects: []RootRequest,
+};
+
+/// The subsets of `requests` a `RootRequestTable` stores beside them, both
+/// in request order.
+fn collectRootRequestSubsets(
     allocator: Allocator,
     requests: []const RootRequest,
-) Allocator.Error![]RootRequest {
+) Allocator.Error!RootRequestSubsets {
     var runtime_requests = std.ArrayList(RootRequest).empty;
     errdefer runtime_requests.deinit(allocator);
+    var effectful_expects = std.ArrayList(RootRequest).empty;
+    errdefer effectful_expects.deinit(allocator);
 
     for (requests) |request| {
+        if (request.kind == .test_expect_effectful) try effectful_expects.append(allocator, request);
         if (request.abi == .compile_time or request.requires_pairing) continue;
         try runtime_requests.append(allocator, request);
     }
 
-    return try runtime_requests.toOwnedSlice(allocator);
+    const runtime = try runtime_requests.toOwnedSlice(allocator);
+    errdefer allocator.free(runtime);
+    return .{ .runtime = runtime, .effectful_expects = try effectful_expects.toOwnedSlice(allocator) };
 }
 
 const CompileTimeRequestScheduleEntry = struct {
@@ -1570,7 +1599,7 @@ fn collectCompileTimeRootRequests(
     defer entries.deinit(allocator);
 
     for (requests) |request| {
-        if (request.abi != .compile_time and !(include_expects and request.abi == .test_expect)) continue;
+        if (request.abi != .compile_time and !(include_expects and request.kind == .test_expect)) continue;
         const root_id = compileTimeRootIdForRequest(compile_time_roots, request);
         var scheduled = request;
         // A root whose type mentions a platform's abstract type is evaluated
@@ -2422,7 +2451,7 @@ fn compileTimeRootKindMatchesRequest(
     return switch (root_kind) {
         .constant, .hoisted_constant, .hoisted_validation => request_kind == .compile_time_constant,
         .callable_binding => request_kind == .compile_time_callable,
-        .expect => request_kind == .test_expect,
+        .expect => request_kind == .test_expect or request_kind == .test_expect_effectful,
         .repl_expr => request_kind == .repl_expr,
         .numeral_conversion, .quote_conversion, .interpolation_conversion, .literal_argument => request_kind == .compile_time_constant,
     };
@@ -2433,8 +2462,10 @@ fn verifyRootRequestSubsets(root_requests: RootRequestTable) void {
 
     var runtime_index: usize = 0;
     var compile_time_count: usize = 0;
+    var effectful_expect_count: usize = 0;
 
     for (root_requests.requests.items()) |request| {
+        if (request.kind == .test_expect_effectful) effectful_expect_count += 1;
         if (request.requires_pairing) continue;
         if (request.abi == .compile_time) {
             if (!request.evaluation_complete) compile_time_count += 1;
@@ -2451,6 +2482,9 @@ fn verifyRootRequestSubsets(root_requests: RootRequestTable) void {
 
     if (runtime_index != root_requests.runtime_requests.items().len) {
         base.invariant("checked artifact invariant violated: runtime root request subset has extra entries", .{});
+    }
+    if (effectful_expect_count != root_requests.effectful_expect_requests.items().len) {
+        base.invariant("checked artifact invariant violated: effectful expect root request subset does not match the requests", .{});
     }
     if (compile_time_count != root_requests.compile_time_requests.items().len) {
         base.invariant("checked artifact invariant violated: compile-time root request subset has extra entries", .{});
@@ -14517,6 +14551,19 @@ const EvidencePass = struct {
         }
     };
 
+    const DeferredCodecCallableCall = struct {
+        /// Index in `StaticDispatchPlanTable.generated_codec_calls`.
+        call: u32,
+        target: static_dispatch.MethodTarget,
+        evidence_var: Var,
+        renamings_start: u32,
+        renamings_len: u32,
+
+        fn orderByCall(call: u32, deferred: DeferredCodecCallableCall) std.math.Order {
+            return std.math.order(call, deferred.call);
+        }
+    };
+
     const ChainLevel = struct {
         params: []const EvidenceParam,
         by_dispatcher: DispatcherParams,
@@ -14668,6 +14715,22 @@ const EvidencePass = struct {
     /// Generated codec calls on a type variable of the definition whose
     /// dispatch selects their contract, linked by that site's chain.
     forwarded_codec_calls: std.ArrayListUnmanaged(ForwardedCodecCall) = .empty,
+    /// Generated codec derivations currently active in `drainPendingCodecLinks`,
+    /// guarding re-entrant cycles when a callable inside a contract requires
+    /// the same contract via an evidence parameter.
+    codec_derivations_linking: collections.DenseMapUnmanaged(static_dispatch.GeneratedCodecDerivationId, void) = .empty,
+    /// Generated codec derivations discovered while resolving obligations that
+    /// still need their forwarded and deferred callable calls linked against
+    /// the active chain. Queued here and drained iteratively so linking never
+    /// nests native calls across alternating custom/derived codecs.
+    pending_codec_links: std.ArrayListUnmanaged(static_dispatch.GeneratedCodecDerivationId) = .empty,
+    /// True while `drainPendingCodecLinks` is draining `pending_codec_links`.
+    linking_forwarded_codecs: bool = false,
+    /// Generated codec calls to concrete procedures, local procedures, or
+    /// callable bindings whose nested obligations may reference type variables
+    /// of the definition whose dispatch selects their contract, linked by that
+    /// site's chain.
+    deferred_codec_callable_calls: std.ArrayListUnmanaged(DeferredCodecCallableCall) = .empty,
 
     const EvidenceParam = dispatch_evidence.EvidenceParam;
     /// The generated-codec derivation each kind selected for one
@@ -14766,6 +14829,9 @@ const EvidencePass = struct {
         self.target_by_fn_var.deinit();
         self.generated_codec_by_source.deinit();
         self.forwarded_codec_calls.deinit(self.allocator);
+        self.codec_derivations_linking.deinit(self.allocator);
+        self.pending_codec_links.deinit(self.allocator);
+        self.deferred_codec_callable_calls.deinit(self.allocator);
         self.where_method_use_by_fn_var.deinit();
         self.where_method_use_by_fn_root.deinit();
         self.local_value_scheme_by_var.deinit();
@@ -15039,7 +15105,7 @@ const EvidencePass = struct {
             try self.resolveIteratorPlan(@fromBackingInt(@intCast(raw)), &.{}, .commit);
         }
 
-        self.retireUnreachedForwardedCodecCalls();
+        try self.retireUnreachedForwardedCodecCalls();
         if (builtin.mode == .debug) try self.debugVerifyGeneratedCodecContracts();
 
         self.recordForwardedRequirements();
@@ -15607,25 +15673,19 @@ const EvidencePass = struct {
                 const evidence_var: Var = @fromBackingInt(@intCast(source_call.evidence_var));
                 switch (target.kind) {
                     .procedure, .local_proc, .callable_binding => {
-                        const node_id = try self.evidenceNodeForTarget(
-                            target,
-                            call.dispatcher_ty,
-                            evidence_var,
-                            .{
-                                .callable_ty = call.callable_ty,
-                                .renamings = module_env.generated_codec_renamings.items()[source_derivation.renamings_start..][0..source_derivation.renamings_len],
-                            },
-                            .derivation,
-                            .commit,
-                        );
-                        switch (self.evidence_nodes.items[@backingInt(node_id)].nested) {
-                            .resolved => {},
-                            .from_callable, .through_alias => checkedArtifactInvariant(
-                                "generated codec method evidence was not resolved at its checked call edge",
-                                .{},
-                            ),
-                        }
-                        call.resolution = .{ .callable = node_id };
+                        // A callable target inside a generated codec may have
+                        // nested obligations on a type variable of the
+                        // definition whose dispatch selects this contract
+                        // (e.g. `Dict.insert` needing `k.is_eq`/`k.to_hash`).
+                        // Defer evidence linking until `linkForwardedCodecCalls`
+                        // supplies the selecting site's chain.
+                        try self.deferred_codec_callable_calls.append(self.allocator, .{
+                            .call = derivation.calls.start + @as(u32, @intCast(call_index)),
+                            .target = target,
+                            .evidence_var = evidence_var,
+                            .renamings_start = source_derivation.renamings_start,
+                            .renamings_len = source_derivation.renamings_len,
+                        });
                     },
                     .structural => |kind| {
                         const expected_kind: static_dispatch.GeneratedCodecDerivationKind = switch (kind) {
@@ -15644,36 +15704,103 @@ const EvidencePass = struct {
         }
     }
 
-    /// Link the forwarded calls of the contract a site selects, and of every
-    /// contract it nests, through the site's evidence `chain`: each names the evidence
-    /// parameter of the enclosing definition whose where clause declares the
-    /// call's method on the call's type variable. A contract one site already
-    /// linked keeps its links. The selected contract is marked as reaching a
-    /// forwarded call, which is what tells lowering to read the site's evidence
-    /// for it.
-    fn linkForwardedCodecCalls(
+    /// Queue a structural generated-codec derivation to have its forwarded and
+    /// deferred callable calls linked once the enclosing obligation step exits,
+    /// keeping native call depth bounded independently of codec nesting depth.
+    fn queueForwardedCodecLink(
         self: *EvidencePass,
         derivation_id: static_dispatch.GeneratedCodecDerivationId,
+    ) Allocator.Error!void {
+        if (self.forwarded_codec_calls.items.len == 0 and self.deferred_codec_callable_calls.items.len == 0) return;
+        try self.pending_codec_links.append(self.allocator, derivation_id);
+    }
+
+    /// Link the forwarded and deferred callable calls of every queued contract,
+    /// and of every contract they nest, through `chain`. Any further derivations
+    /// discovered while resolving nested callable evidence are queued onto
+    /// `self.pending_codec_links` and drained by this same loop rather than
+    /// recursing natively through `evidenceNodeForTarget`.
+    fn drainPendingCodecLinks(
+        self: *EvidencePass,
         chain: []const ChainLevel,
     ) Allocator.Error!void {
-        if (self.forwarded_codec_calls.items.len == 0) return;
+        if (self.linking_forwarded_codecs or self.pending_codec_links.items.len == 0) return;
+        if (self.forwarded_codec_calls.items.len == 0 and self.deferred_codec_callable_calls.items.len == 0) {
+            self.pending_codec_links.clearRetainingCapacity();
+            return;
+        }
+        self.linking_forwarded_codecs = true;
+        defer self.linking_forwarded_codecs = false;
+
+        const module_env = self.module.moduleEnvConst();
         var pending = std.ArrayListUnmanaged(static_dispatch.GeneratedCodecDerivationId).empty;
         defer pending.deinit(self.allocator);
-        var visited = collections.DenseMapUnmanaged(static_dispatch.GeneratedCodecDerivationId, void).empty;
-        defer visited.deinit(self.allocator);
-        try pending.append(self.allocator, derivation_id);
-        try visited.put(self.allocator, derivation_id, {});
-        var reaches_forwarded = false;
-        while (pending.pop()) |id| {
+        var entered = std.ArrayListUnmanaged(static_dispatch.GeneratedCodecDerivationId).empty;
+        defer {
+            for (entered.items) |id| _ = self.codec_derivations_linking.remove(id);
+            entered.deinit(self.allocator);
+        }
+        while (true) {
+            for (self.pending_codec_links.items) |derivation_id| {
+                if (!(try self.codec_derivations_linking.getOrPut(self.allocator, derivation_id)).found_existing) {
+                    try entered.append(self.allocator, derivation_id);
+                    try pending.append(self.allocator, derivation_id);
+                }
+            }
+            self.pending_codec_links.clearRetainingCapacity();
+            const id = pending.pop() orelse break;
+
             const derivation = self.plan_table.generated_codec_derivations.items()[@backingInt(id)];
             const calls = self.plan_table.generated_codec_calls.items()[derivation.calls.start..][0..derivation.calls.len];
+            var reaches_forwarded = false;
             for (calls) |call| switch (call.resolution) {
-                .structural => |nested| if (!(try visited.getOrPut(self.allocator, nested)).found_existing) try pending.append(self.allocator, nested),
+                .structural => |nested| {
+                    if (!(try self.codec_derivations_linking.getOrPut(self.allocator, nested)).found_existing) {
+                        try entered.append(self.allocator, nested);
+                        try pending.append(self.allocator, nested);
+                    }
+                    if (self.plan_table.generated_codec_derivations.items()[@backingInt(nested)].forwarded) {
+                        reaches_forwarded = true;
+                    }
+                },
                 .forwarded => reaches_forwarded = true,
-                .pending, .checked_error, .callable => {},
+                .callable => |node_id| if (try self.evidenceNodeHasConstraint(node_id)) {
+                    reaches_forwarded = true;
+                },
+                .pending, .checked_error => {},
             };
-            // `forwarded_codec_calls` is in call order, so this contract's
-            // calls are one contiguous run of it.
+            // Both `deferred_codec_callable_calls` and `forwarded_codec_calls`
+            // are in call order, so this contract's calls are one contiguous
+            // run of each.
+            const first_deferred = std.sort.lowerBound(DeferredCodecCallableCall, self.deferred_codec_callable_calls.items, derivation.calls.start, DeferredCodecCallableCall.orderByCall);
+            for (self.deferred_codec_callable_calls.items[first_deferred..]) |deferred| {
+                if (deferred.call >= derivation.calls.start + derivation.calls.len) break;
+                const call = &self.plan_table.generated_codec_calls.items()[deferred.call];
+                if (call.resolution != .pending) continue;
+                const saved_chain = self.current_chain;
+                self.current_chain = chain;
+                defer self.current_chain = saved_chain;
+                const node_id = try self.evidenceNodeForTarget(
+                    deferred.target,
+                    call.dispatcher_ty,
+                    deferred.evidence_var,
+                    .{
+                        .callable_ty = call.callable_ty,
+                        .renamings = module_env.generated_codec_renamings.items()[deferred.renamings_start..][0..deferred.renamings_len],
+                    },
+                    .derivation,
+                    .commit,
+                );
+                switch (self.evidence_nodes.items[@backingInt(node_id)].nested) {
+                    .resolved, .through_alias => {},
+                    .from_callable => checkedArtifactInvariant(
+                        "generated codec method evidence was not resolved at its checked call edge",
+                        .{},
+                    ),
+                }
+                call.resolution = .{ .callable = node_id };
+                if (try self.evidenceNodeHasConstraint(node_id)) reaches_forwarded = true;
+            }
             const first = std.sort.lowerBound(ForwardedCodecCall, self.forwarded_codec_calls.items, derivation.calls.start, ForwardedCodecCall.orderByCall);
             for (self.forwarded_codec_calls.items[first..]) |forwarded| {
                 if (forwarded.call >= derivation.calls.start + derivation.calls.len) break;
@@ -15710,16 +15837,107 @@ const EvidencePass = struct {
                 call.resolution = .{ .forwarded = ref_index };
                 reaches_forwarded = true;
             }
+            if (reaches_forwarded) self.plan_table.generated_codec_derivations.items()[@backingInt(id)].forwarded = true;
         }
-        if (reaches_forwarded) self.plan_table.generated_codec_derivations.items()[@backingInt(derivation_id)].forwarded = true;
     }
 
-    /// A forwarded call no site's chain linked belongs to a contract whose
-    /// dispatch no template reaches; nothing lowers it.
-    fn retireUnreachedForwardedCodecCalls(self: *EvidencePass) void {
+    fn evidenceNodeHasConstraint(self: *EvidencePass, root: static_dispatch.EvidenceNodeId) Allocator.Error!bool {
+        var pending = std.ArrayListUnmanaged(static_dispatch.EvidenceNodeId).empty;
+        defer pending.deinit(self.allocator);
+        var visited = collections.DenseMapUnmanaged(static_dispatch.EvidenceNodeId, void).empty;
+        defer visited.deinit(self.allocator);
+        var spans = std.ArrayListUnmanaged(artifact_serialize.Span).empty;
+        defer spans.deinit(self.allocator);
+        try pending.append(self.allocator, root);
+        try visited.put(self.allocator, root, {});
+        while (pending.pop()) |node_id| {
+            const node = self.evidence_nodes.items[@backingInt(node_id)];
+            switch (node.nested) {
+                .from_callable => {},
+                .resolved, .through_alias => |span| try spans.append(self.allocator, span),
+            }
+            while (spans.pop()) |span| {
+                for (self.evidence_refs.items[span.start..][0..span.len]) |ref| {
+                    switch (ref.resolution) {
+                        .constraint => return true,
+                        .direct => |nested_node| if (!(try visited.getOrPut(self.allocator, nested_node)).found_existing) {
+                            try pending.append(self.allocator, nested_node);
+                        },
+                        .structural => |structural| if (structural.generated_codec_derivation) |nested| {
+                            if (self.plan_table.generated_codec_derivations.items()[@backingInt(nested)].forwarded) return true;
+                        },
+                        .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
+                    }
+                    if (ref.callable_contracts.len != 0) try spans.append(self.allocator, ref.callable_contracts);
+                }
+            }
+        }
+        return false;
+    }
+
+    /// A forwarded or callable codec call no site's chain linked belongs to a
+    /// contract whose dispatch no template reaches: resolve any deferred
+    /// callable calls chain-free, and retire unreached forwarded calls.
+    fn retireUnreachedForwardedCodecCalls(self: *EvidencePass) Allocator.Error!void {
+        const module_env = self.module.moduleEnvConst();
+        for (self.deferred_codec_callable_calls.items) |deferred| {
+            const call = &self.plan_table.generated_codec_calls.items()[deferred.call];
+            if (call.resolution != .pending) continue;
+            const saved_chain = self.current_chain;
+            self.current_chain = &.{};
+            defer self.current_chain = saved_chain;
+            const node_id = try self.evidenceNodeForTarget(
+                deferred.target,
+                call.dispatcher_ty,
+                deferred.evidence_var,
+                .{
+                    .callable_ty = call.callable_ty,
+                    .renamings = module_env.generated_codec_renamings.items()[deferred.renamings_start..][0..deferred.renamings_len],
+                },
+                .derivation,
+                .commit,
+            );
+            switch (self.evidence_nodes.items[@backingInt(node_id)].nested) {
+                .resolved, .through_alias => {},
+                .from_callable => checkedArtifactInvariant(
+                    "generated codec method evidence was not resolved at its checked call edge",
+                    .{},
+                ),
+            }
+            call.resolution = .{ .callable = node_id };
+        }
         for (self.forwarded_codec_calls.items) |forwarded| {
             const call = &self.plan_table.generated_codec_calls.items()[forwarded.call];
             if (call.resolution == .pending) call.resolution = .checked_error;
+        }
+        // Re-entrant codec cycles (e.g. a format method requiring the
+        // enclosing contract's encoder) may leave an outer contract's
+        // `forwarded` flag unset until the inner cycle finishes linking.
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (self.plan_table.generated_codec_derivations.items()) |*derivation| {
+                if (derivation.forwarded) continue;
+                const calls = self.plan_table.generated_codec_calls.items()[derivation.calls.start..][0..derivation.calls.len];
+                for (calls) |call| switch (call.resolution) {
+                    .forwarded => {
+                        derivation.forwarded = true;
+                        changed = true;
+                        break;
+                    },
+                    .structural => |nested| if (self.plan_table.generated_codec_derivations.items()[@backingInt(nested)].forwarded) {
+                        derivation.forwarded = true;
+                        changed = true;
+                        break;
+                    },
+                    .callable => |node_id| if (try self.evidenceNodeHasConstraint(node_id)) {
+                        derivation.forwarded = true;
+                        changed = true;
+                        break;
+                    },
+                    .pending, .checked_error => {},
+                };
+            }
         }
     }
 
@@ -15730,6 +15948,13 @@ const EvidencePass = struct {
         defer scratch.deinit();
         for (self.plan_table.generated_codec_derivations.items()) |derivation| {
             const calls = derivation.callsSlice(self.plan_table);
+            var has_checked_error = false;
+            for (calls) |c| {
+                if (c.resolution == .checked_error) {
+                    has_checked_error = true;
+                    break;
+                }
+            }
             for (calls, 0..) |call, index| {
                 switch (call.resolution) {
                     .pending => checkedArtifactInvariant(
@@ -15757,8 +15982,8 @@ const EvidencePass = struct {
                             ),
                         }
                         switch (node.nested) {
-                            .resolved => {},
-                            .from_callable, .through_alias => checkedArtifactInvariant(
+                            .resolved, .through_alias => {},
+                            .from_callable => checkedArtifactInvariant(
                                 "checked generated codec callable retained unresolved nested evidence",
                                 .{},
                             ),
@@ -15860,6 +16085,103 @@ const EvidencePass = struct {
                         "checked generated codec method roles were not dense in producer order",
                         .{},
                     );
+                }
+                if (call.dict_key_route != .none) {
+                    const dict_subject = call.subject_ty.get() orelse checkedArtifactInvariant(
+                        "checked generated dict key route call had no subject type",
+                        .{},
+                    );
+                    for (calls[0..index]) |previous| {
+                        if (previous.dict_key_route == .none) continue;
+                        const prev_subject = previous.subject_ty.get() orelse continue;
+                        if (try type_view.rootAliasTransparentEql(&scratch, prev_subject, dict_subject) and
+                            previous.dict_key_route != call.dict_key_route)
+                        {
+                            checkedArtifactInvariant(
+                                "checked generated codec calls on the same dict subject disagreed on dict key route",
+                                .{},
+                            );
+                        }
+                    }
+                    if (!has_checked_error and call.dict_key_route == .codec_with_key_start) {
+                        const expected_start = switch (derivation.kind) {
+                            .parser => "parse_key_start",
+                            .encoder => "encode_key_start",
+                        };
+                        const expected_start_id = self.names.lookupMethodName(expected_start);
+                        var has_key_start = false;
+                        if (expected_start_id) |start_id| {
+                            for (calls) |other| {
+                                if (other.method == start_id) {
+                                    has_key_start = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!has_key_start) {
+                            checkedArtifactInvariant(
+                                "checked generated dict call with .codec_with_key_start was missing its key-start call",
+                                .{},
+                            );
+                        }
+                        var dict_ty = dict_subject;
+                        while (type_view.payload(dict_ty) == .alias) {
+                            dict_ty = type_view.payload(dict_ty).alias.backing;
+                        }
+                        const dict_nominal = switch (type_view.payload(dict_ty)) {
+                            .nominal => |nominal| nominal,
+                            .pending, .field_kind, .err, .flex, .rigid, .alias, .record, .empty_record, .tuple, .tag_union, .empty_tag_union, .function => checkedArtifactInvariant("checked dict key route subject was not a Dict nominal", .{}),
+                        };
+                        if (dict_nominal.builtin != .dict or dict_nominal.args.len != 2) {
+                            checkedArtifactInvariant("checked dict key route subject was not a binary builtin Dict nominal", .{});
+                        }
+                        var key_ty = dict_nominal.args[0];
+                        var key_is_null_try = false;
+                        while (true) {
+                            switch (type_view.payload(key_ty)) {
+                                .alias => |alias| key_ty = alias.backing,
+                                .nominal => |nominal| {
+                                    if (nominal.builtin == .box and nominal.args.len == 1) {
+                                        key_ty = nominal.args[0];
+                                    } else {
+                                        if (nominal.builtin == .try_ and nominal.args.len == 2) key_is_null_try = true;
+                                        break;
+                                    }
+                                },
+                                .pending, .field_kind, .err, .flex, .rigid, .record, .empty_record, .tuple, .tag_union, .empty_tag_union, .function => break,
+                            }
+                        }
+                        switch (type_view.payload(key_ty)) {
+                            .err, .flex, .empty_tag_union => {},
+                            .pending, .field_kind, .rigid, .alias, .record, .empty_record, .tuple, .tag_union, .nominal, .function => {
+                                var has_key_call = false;
+                                const null_method = switch (derivation.kind) {
+                                    .parser => "parse_null",
+                                    .encoder => "encode_null",
+                                };
+                                const null_method_id = if (key_is_null_try) self.names.lookupMethodName(null_method) else null;
+                                for (calls) |other| {
+                                    if (other.subject_ty.get()) |other_subject| {
+                                        if (try type_view.rootAliasTransparentEql(&scratch, other_subject, key_ty)) {
+                                            has_key_call = true;
+                                            break;
+                                        }
+                                    } else if (null_method_id) |null_id| {
+                                        if (other.method == null_id) {
+                                            has_key_call = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!has_key_call) {
+                                    checkedArtifactInvariant(
+                                        "checked generated dict call with .codec_with_key_start was missing its key codec call",
+                                        .{},
+                                    );
+                                }
+                            },
+                        }
+                    }
                 }
             }
         }
@@ -16296,7 +16618,10 @@ const EvidencePass = struct {
             chain,
             policy,
         )) {
-            .resolved => |resolution| resolution orelse return,
+            .resolved => |resolution| blk: {
+                try self.drainPendingCodecLinks(chain);
+                break :blk resolution orelse return;
+            },
             .node => |request| .{ .direct_pending = try self.evidenceNodeForTarget(
                 request.target,
                 request.dispatcher_ty,
@@ -16421,10 +16746,12 @@ const EvidencePass = struct {
         chain: []const ChainLevel,
         policy: UnpinnedPolicy,
     ) Allocator.Error!?static_dispatch.CheckedCallResolution {
-        return switch (try self.resolveObligationStep(dispatcher_var, dispatcher_ty, method, structural_kind, constraint_fn_var, literal_kind, chain, policy)) {
+        const result: ?static_dispatch.CheckedCallResolution = switch (try self.resolveObligationStep(dispatcher_var, dispatcher_ty, method, structural_kind, constraint_fn_var, literal_kind, chain, policy)) {
             .resolved => |resolution| resolution,
             .node => |request| .{ .direct_pending = try self.evidenceNodeForTarget(request.target, request.dispatcher_ty, request.constraint_fn_var, null, request.selection, policy) },
         };
+        try self.drainPendingCodecLinks(chain);
+        return result;
     }
 
     /// A procedure target whose evidence node the obligation resolves to.
@@ -16497,7 +16824,7 @@ const EvidencePass = struct {
                 if (derivation_kind) |expected_kind| {
                     if (constraint_fn_var) |fn_var| {
                         if (self.generatedCodecDerivationForSourceConstraint(fn_var, expected_kind)) |derivation_id| {
-                            try self.linkForwardedCodecCalls(derivation_id, chain);
+                            try self.queueForwardedCodecLink(derivation_id);
                             return .{ .resolved = .{ .structural = try self.structuralDerivation(kind, constraint_fn_var) } };
                         }
                     }
@@ -16961,7 +17288,7 @@ const EvidencePass = struct {
             }
             frames.deinit(self.allocator);
         }
-        switch (try self.beginEvidenceNode(target, dispatcher_ty, constraint_fn_var, contract, selection)) {
+        switch (try self.beginEvidenceNode(target, dispatcher_ty, constraint_fn_var, if (contract) |named| named.callable_ty else null, if (contract) |named| named.renamings else &.{}, selection)) {
             .done => |node_id| return node_id,
             .record => |frame| try frames.append(self.allocator, frame),
         }
@@ -16978,16 +17305,30 @@ const EvidencePass = struct {
             if (frame.next < frame.params.items.len) {
                 const param = frame.params.items[frame.next];
                 frame.next += 1;
-                const context = try self.evidenceContextForRecordParam(frame.pairs, param);
+                const context = try self.evidenceContextForRecordParam(frame.pairs, frame.renamings, param);
                 switch (try self.resolveObligationStep(context.var_, context.dispatcher_ty, context.method, context.structural_kind, context.fresh_fn_var, context.literal_kind, self.current_chain, nested_policy)) {
                     .resolved => |resolution| frame.entries.appendAssumeCapacity(self.evidenceFromResolution(context, resolution orelse
                         checkedArtifactInvariant("committed evidence resolution was not total", .{}))),
-                    .node => |request| switch (try self.beginEvidenceNode(request.target, request.dispatcher_ty, request.constraint_fn_var, null, request.selection)) {
-                        .done => |node_id| frame.entries.appendAssumeCapacity(self.evidenceFromResolution(context, .{ .direct_pending = node_id })),
-                        .record => |nested| {
-                            frame.pending = context;
-                            try frames.append(self.allocator, nested);
-                        },
+                    .node => |request| {
+                        // A body-local method record instantiated via `receiverContext`
+                        // substitutes enclosing rigid context variables directly in `pairs`
+                        // without copying the enclosing `where` clause's `fn_var`, leaving
+                        // checking to discharge that requirement on the enclosing call site.
+                        const source_dispatcher = param.constraint.openRowValue() orelse param.dispatcher_var;
+                        const node_selection: MethodTargetSelection = if (request.selection == .dispatch_edge and
+                            param.constraint.origin == .where_clause and
+                            self.pairForResolved(frame.pairs, self.types.resolveVar(param.constraint.fn_var).var_) == null and
+                            self.types.resolveVar(context.var_).var_ != self.types.resolveVar(source_dispatcher).var_)
+                            .publication
+                        else
+                            request.selection;
+                        switch (try self.beginEvidenceNode(request.target, request.dispatcher_ty, request.constraint_fn_var, null, frame.renamings, node_selection)) {
+                            .done => |node_id| frame.entries.appendAssumeCapacity(self.evidenceFromResolution(context, .{ .direct_pending = node_id })),
+                            .record => |nested| {
+                                frame.pending = context;
+                                try frames.append(self.allocator, nested);
+                            },
+                        }
                     },
                 }
                 continue;
@@ -16998,7 +17339,10 @@ const EvidencePass = struct {
                 _ = self.record_in_progress.remove(finished.record_idx);
                 return err;
             };
-            if (frames.items.len == 0) return node_id;
+            if (frames.items.len == 0) {
+                try self.drainPendingCodecLinks(self.current_chain);
+                return node_id;
+            }
             delivered = node_id;
         }
     }
@@ -17072,15 +17416,15 @@ const EvidencePass = struct {
         target: static_dispatch.MethodTarget,
         dispatcher_ty: ?CheckedTypeId,
         constraint_fn_var: ?Var,
-        contract: ?ContractCallable,
+        contract_callable_ty: ?CheckedTypeId,
+        renamings: []const ModuleEnv.GeneratedCodecRenaming,
         selection: MethodTargetSelection,
     ) Allocator.Error!EvidenceNodeStart {
         if (target.kind == .structural) {
             checkedArtifactInvariant("structural method registry result reached the callable evidence-node graph", .{});
         }
-        const renamings: []const ModuleEnv.GeneratedCodecRenaming = if (contract) |named| named.renamings else &.{};
-        const callable_ty = if (contract) |named| named.callable_ty else if (constraint_fn_var) |fn_var|
-            self.checked_types.rootForSourceVar(self.module, fn_var) orelse
+        const callable_ty = contract_callable_ty orelse if (constraint_fn_var) |fn_var|
+            self.checked_types.rootForSourceVar(self.module, self.renamedVar(renamings, fn_var)) orelse
                 checkedArtifactInvariant("checked direct evidence callable type was not published", .{})
         else
             null;
@@ -17429,7 +17773,7 @@ const EvidencePass = struct {
         param: EvidenceParam,
         policy: UnpinnedPolicy,
     ) Allocator.Error!?static_dispatch.CheckedEvidence {
-        const context = try self.evidenceContextForRecordParam(pairs, param);
+        const context = try self.evidenceContextForRecordParam(pairs, &.{}, param);
         const resolution = (try self.resolveObligation(context.var_, context.dispatcher_ty, context.method, context.structural_kind, context.fresh_fn_var, context.literal_kind, self.current_chain, policy)) orelse return null;
         var evidence = self.evidenceFromResolution(context, resolution);
         if (param.callable_contracts.len != 0) {
@@ -17495,6 +17839,7 @@ const EvidencePass = struct {
     fn evidenceContextForRecordParam(
         self: *EvidencePass,
         pairs: []const ModuleEnv.SchemeUsePair,
+        renamings: []const ModuleEnv.GeneratedCodecRenaming,
         param: EvidenceParam,
     ) Allocator.Error!EvidenceContext {
         const dispatcher_root = self.types.resolveVar(param.dispatcher_var).var_;
@@ -17512,9 +17857,9 @@ const EvidencePass = struct {
         // "Methods On Open Rows").
         if (param.constraint.openRowValue()) |value| {
             const fresh_value = self.pairForResolved(pairs, self.types.resolveVar(value).var_) orelse value;
-            return try self.evidenceContext(param, fresh_value, fresh_fn);
+            return try self.evidenceContext(param, fresh_value, fresh_fn, renamings);
         }
-        return try self.evidenceContext(param, fresh_dispatcher, fresh_fn);
+        return try self.evidenceContext(param, fresh_dispatcher, fresh_fn, renamings);
     }
 
     /// One obligation of an instantiated scheme, ready to resolve.
@@ -17522,6 +17867,7 @@ const EvidencePass = struct {
         param: EvidenceParam,
         var_: Var,
         fresh_fn_var: ?Var,
+        renamings: []const ModuleEnv.GeneratedCodecRenaming,
         /// The kind of source literal the obligation converts, if any.
         literal_kind: ?LiteralKind,
         method: canonical.MethodNameId,
@@ -17529,16 +17875,23 @@ const EvidencePass = struct {
         dispatcher_ty: CheckedTypeId,
     };
 
-    fn evidenceContext(self: *EvidencePass, param: EvidenceParam, var_: Var, fresh_fn_var: ?Var) Allocator.Error!EvidenceContext {
+    fn evidenceContext(
+        self: *EvidencePass,
+        param: EvidenceParam,
+        var_: Var,
+        fresh_fn_var: ?Var,
+        renamings: []const ModuleEnv.GeneratedCodecRenaming,
+    ) Allocator.Error!EvidenceContext {
         const idents = self.module.identStoreConst();
         return .{
             .param = param,
             .var_ = var_,
             .fresh_fn_var = fresh_fn_var,
+            .renamings = renamings,
             .literal_kind = param.constraint.origin.literalKind(),
             .method = try self.names.internMethodIdent(idents, param.constraint.fn_name),
             .structural_kind = self.structuralKindForMethodIdent(param.constraint.fn_name),
-            .dispatcher_ty = self.checked_types.rootForSourceVar(self.module, var_) orelse
+            .dispatcher_ty = self.checked_types.rootForSourceVar(self.module, self.renamedVar(renamings, var_)) orelse
                 checkedArtifactInvariant("checked scheme evidence dispatcher type was not published", .{}),
         };
     }
@@ -17622,7 +17975,7 @@ const EvidencePass = struct {
         fresh_fn_var: ?Var,
         policy: UnpinnedPolicy,
     ) Allocator.Error!?static_dispatch.CheckedEvidence {
-        const context = try self.evidenceContext(param, var_, fresh_fn_var);
+        const context = try self.evidenceContext(param, var_, fresh_fn_var, &.{});
         const resolution = (try self.resolveObligation(var_, context.dispatcher_ty, context.method, context.structural_kind, fresh_fn_var, context.literal_kind, self.current_chain, policy)) orelse return null;
         return self.evidenceFromResolution(context, resolution);
     }
@@ -17650,7 +18003,7 @@ const EvidencePass = struct {
                 } },
                 .structural => |kind| blk: {
                     const callable_var = self.codecRelationCallable(fresh_fn_var orelse param.constraint.fn_var);
-                    const callable_ty = self.checked_types.rootForSourceVar(self.module, callable_var) orelse
+                    const callable_ty = self.checked_types.rootForSourceVar(self.module, self.renamedVar(context.renamings, callable_var)) orelse
                         checkedArtifactInvariant("checked structural evidence callable type was not published", .{});
                     break :blk .{ .structural = .{
                         .derivation = kind,
@@ -25500,7 +25853,9 @@ pub fn pairCheckedPlatform(
         .const_value => {},
     };
     result.root_requests.requests = .fromOwnedSlice(try roots.toOwnedSlice(session));
-    result.root_requests.runtime_requests = .fromOwnedSlice(try collectRuntimeRootRequests(session, result.root_requests.requests.items()));
+    const subsets = try collectRootRequestSubsets(session, result.root_requests.requests.items());
+    result.root_requests.runtime_requests = .fromOwnedSlice(subsets.runtime);
+    result.root_requests.effectful_expect_requests = .fromOwnedSlice(subsets.effectful_expects);
     var schedule = std.ArrayList(RootRequest).empty;
     for (result.root_requests.requests.items()) |request| {
         // A paired platform may inherit a semantically completed value but
@@ -26707,6 +27062,9 @@ pub const CompileTimeRoot = struct {
     /// reads other constants, each one the writer completes too, so the
     /// writer completes the ones its own module holds first.
     reads_constants: bool = false,
+    /// For an `expect` root: the statement is an `expect!`, whose body may
+    /// run effects.
+    effectful_expect: bool = false,
 
     /// The payload available to this strategy. A completed function in the
     /// other strategy's representation is still pending for this producer.
@@ -27510,6 +27868,7 @@ pub const CompileTimeRootTable = struct {
                 module_index,
                 statement_idx,
                 stmt.body,
+                stmt.kind,
             );
         }
 
@@ -27735,6 +28094,7 @@ pub const CompileTimeRootTable = struct {
         guarded: bool = false,
         literal_argument: ?LiteralArgumentRoot = null,
         completion: CompileTimeRootCompletion = .evaluate,
+        effectful_expect: bool = false,
     };
 
     /// Collect one top-level `expect` as a test root. Expects evaluated inside
@@ -27747,6 +28107,7 @@ pub const CompileTimeRootTable = struct {
         module_index: *const ModuleIndex,
         statement_idx: CIR.Statement.Idx,
         body_expr: CIR.Expr.Idx,
+        kind: CIR.ExpectKind,
     ) Allocator.Error!void {
         try appendCompileTimeRoot(roots, allocator, .{
             .module_idx = module.moduleIndex(),
@@ -27756,6 +28117,7 @@ pub const CompileTimeRootTable = struct {
             .expr = reachedRootExpr(module_index, body_expr),
             .checked_type = try checkedTypeIdForVar(allocator, module, checked_types, ModuleEnv.varFrom(body_expr)),
             .payload = .expect,
+            .effectful_expect = kind == .effectful,
         });
     }
 
@@ -27785,6 +28147,7 @@ pub const CompileTimeRootTable = struct {
             .guarded = entry.guarded,
             .literal_argument = entry.literal_argument,
             .completion = entry.completion,
+            .effectful_expect = entry.effectful_expect,
         }) catch |err| {
             if (entry.hoisted_body) |body| hoist_roots.deinitBody(allocator, body);
             return err;
@@ -34173,6 +34536,10 @@ pub fn checkedArtifactInvariant(comptime message: []const u8, args: anytype) nor
     base.invariant("checked artifact invariant violated: " ++ message, args);
 }
 
+fn orderCheckedArtifactKeys(key: ModuleId, item: ModuleId) std.math.Order {
+    return std.mem.order(u8, &key.bytes, &item.bytes);
+}
+
 fn checkedArtifactKeyLessThan(_: void, a: ModuleId, b: ModuleId) bool {
     for (a.bytes, b.bytes) |left, right| {
         if (left < right) return true;
@@ -34785,7 +35152,7 @@ pub const CheckedModuleArtifact = struct {
             // POD inline `key`/`source_hash`/`module_identity` contribute 0. Fixed at
             // compile time, independent of stored data size. Bodies are the module's
             // CIR, so no body column contributes a pointer.
-            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 241);
+            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 242);
         }
 
         /// Every field but the inline POD `key`, `source_hash`, and
@@ -36172,6 +36539,7 @@ pub const CheckedModuleArtifact = struct {
                 }
             }
             if (request.kind == .test_expect or
+                request.kind == .test_expect_effectful or
                 request.kind == .compile_time_constant or
                 request.kind == .compile_time_callable)
             {
@@ -38060,6 +38428,7 @@ fn scanLoweringVisibleNames(module_env: *const ModuleEnv, visitor: anytype) Allo
             .diag_redundant_exposed,
             .diag_if_expr_without_else,
             .diag_break_outside_loop,
+            .diag_effectful_expect_not_top_level,
             .diag_infinite_loop_never_exits,
             .diag_trailing_try_suffix,
             .diag_return_outside_fn,
@@ -41208,8 +41577,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x9C, 0xF3, 0x55, 0xE8, 0x73, 0xA7, 0x78, 0xD7, 0x56, 0x61, 0x9D, 0x02, 0x53, 0x61, 0x78, 0x23,
-        0xDC, 0xAB, 0x27, 0x2F, 0xD2, 0x3A, 0xD9, 0x69, 0x91, 0x3B, 0x5C, 0xDE, 0x66, 0xE9, 0x22, 0x93,
+        0x76, 0x8B, 0xA6, 0xA4, 0x12, 0x5F, 0xC2, 0x67, 0x13, 0xA7, 0xDC, 0x10, 0xC1, 0xA1, 0xD1, 0xAE,
+        0x2B, 0x1D, 0xB2, 0xB1, 0xB5, 0xD7, 0x88, 0xF8, 0xE9, 0x64, 0x31, 0x07, 0x06, 0x7C, 0xCB, 0x50,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }
