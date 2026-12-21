@@ -554,7 +554,13 @@ pub const RocTarget = enum {
             },
             .arm => {
                 switch (classifyOs(os)) {
-                    .linux => return .arm32musl, // Default to musl for static linking
+                    .linux => {
+                        return switch (classifyAbi(abi)) {
+                            .musl => .arm32musl,
+                            .gnu => .arm32linux,
+                            .gnu_x32, .other => .arm32musl, // Default to musl for static linking
+                        };
+                    },
                     .macos, .windows, .freebsd, .openbsd, .netbsd, .other => return .arm32linux, // Generic ARM32 Linux
                 }
             },
@@ -1182,6 +1188,28 @@ test "a Linux target's LLVM query names the environment its triple names" {
         const triple = target.toTriple();
         const environment = triple[std.mem.findScalarLast(u8, triple, '-').? + 1 ..];
         try std.testing.expectEqualStrings(environment, @tagName(target.llvmTargetQuery().abi.?));
+    }
+}
+
+test "a Linux host gets the glibc or musl target its ABI names" {
+    const cases = [_]struct { arch: std.Target.Cpu.Arch, abi: std.Target.Abi, expected: RocTarget }{
+        .{ .arch = .x86_64, .abi = .gnu, .expected = .x64glibc },
+        .{ .arch = .x86_64, .abi = .musl, .expected = .x64musl },
+        .{ .arch = .aarch64, .abi = .gnu, .expected = .arm64glibc },
+        .{ .arch = .aarch64, .abi = .musl, .expected = .arm64musl },
+        .{ .arch = .arm, .abi = .gnueabihf, .expected = .arm32linux },
+        .{ .arch = .arm, .abi = .musleabihf, .expected = .arm32musl },
+    };
+    for (cases) |case| {
+        const os = std.Target.Os.Tag.linux.defaultVersionRange(case.arch, case.abi);
+        const target: std.Target = .{
+            .cpu = std.Target.Cpu.baseline(case.arch, os),
+            .os = os,
+            .abi = case.abi,
+            .ofmt = .elf,
+            .dynamic_linker = .none,
+        };
+        try std.testing.expectEqual(case.expected, RocTarget.fromStdTarget(target));
     }
 }
 
