@@ -14,7 +14,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
-    inline for (.{ "compile", "lir", "eval", "check", "base", "ctx", "builtins", "roc_target", "build_options" }) |name| {
+    inline for (.{ "compile", "lir", "eval", "check", "base", "ctx", "builtins", "roc_target", "compiler_identity" }) |name| {
         exe.root_module.addImport(name, roc.module(name));
     }
     b.installArtifact(exe);
