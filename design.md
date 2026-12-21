@@ -13058,8 +13058,17 @@ more places or that is a root) splits it at that serial point: each run moves
 into a prefix function, reserved then and written like a worker in the
 source function's root context, and the source body becomes the same
 statements with a binding of the run's live-out to a call on its live-ins in
-place of each run. The run therefore runs at the same point, once, with the
-same effects in the same order, and ARC sees an ordinary call. Every later
+place of each run. A live-in the run reads only through record field and
+tuple item accesses is not passed whole: the call passes the parts it
+reads, each the shortest access path of a read that no other read's shorter
+path begins, so no two arguments share a part. Passed whole, a record would
+keep every field alive across the call, and a field a later run updates
+would reach that run shared, so its in-place update would copy. The run's
+expressions are moved, never copied: crossing queries look a call up by its
+expression id in the index built from the original bodies, so the clone that
+writes the prefix function reads the parameters at the run's own accesses. The
+run therefore runs at the same point, once, with the same effects in the same
+order, and ARC sees an ordinary call. Every later
 clone reads the split source, a prefix function is never inlined, and a
 worker or the function's own body already written from the old source is
 written again, so the program holds one copy of each run. The first copy of
