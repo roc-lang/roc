@@ -2075,6 +2075,7 @@ fn boxyCompileTimeTarget(options: Options) lir.CheckedPipeline.TargetConfig {
         .boxy_compile_time = true,
         .checked_module_state = .checking_finalization,
         .inline_expects = .run,
+        .list_in_place_map = true,
         .reads_branch_expectations = false,
         .erased_capture_prefix = if (compilerHostMustUseInterpreterForCtfe()) 0 else builtins.erased_callable.hot_reload_capture_prefix_size,
         .post_check_executor = options.post_check_executor,
@@ -8124,7 +8125,10 @@ fn discardUnreachedRootComptimeSites(
 /// reached a missing case, unless the root is a guarded root that failed and
 /// left its original expression to runtime, which decides the site
 /// statically again, exactly as if the root had not been selected. Every
-/// other site is decided by its checking mode.
+/// other site is decided by its checking mode. A match that misses the tags a
+/// non-exhaustive nominal type does not list is reported whatever evaluation
+/// found: no value decides those tags, which are missing because the type may
+/// gain them.
 pub fn finishPendingExhaustiveness(module: *const checked.CheckedModuleArtifact, store: *check.problem.Store) Allocator.Error!void {
     var retained: usize = 0;
     for (store.pending_static_exhaustiveness.items) |pending| {
@@ -8148,7 +8152,7 @@ pub fn finishPendingExhaustiveness(module: *const checked.CheckedModuleArtifact,
             .runtime_reachable => true,
             .compile_time_only, .not_pending => pending.mode == .static,
         } else pending.mode == .static;
-        if (decided_statically) _ = try store.appendProblem(pending.problem);
+        if (decided_statically or pending.missesUnlistedTags()) _ = try store.appendProblem(pending.problem);
     }
     store.pending_static_exhaustiveness.items.len = retained;
 }
@@ -8416,6 +8420,7 @@ fn compileTimeRootForRequest(
         .platform_required_binding,
         .hosted_export,
         .test_expect,
+        .test_expect_effectful,
         .dev_expr,
         => finalizationInvariant("non compile-time request reached compile-time root lookup"),
     };
