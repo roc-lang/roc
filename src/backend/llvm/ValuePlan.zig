@@ -866,10 +866,12 @@ pub fn storageGroup(self: *const Self, owner: LocalId) GroupIterator {
     return .{ .plan = self, .member = @backingInt(owner) };
 }
 
+/// Walks the locals of one storage group (`storageGroup`).
 pub const GroupIterator = struct {
     plan: *const Self,
     member: u32,
 
+    /// The group's next local, or null after the last.
     pub fn next(self: *GroupIterator) ?LocalId {
         if (self.member == no_member) return null;
         const local: LocalId = @fromBackingInt(@intCast(self.member));
