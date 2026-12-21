@@ -3426,42 +3426,38 @@ Builtin :: [].{
 		## ```
 		concat : Iter(item), Iter(item) -> Iter(item)
 		concat = |first_iterator, second_iterator| {
-			# A finished first iterator is kept rather than dropped, so `make`'s
-			# arguments keep one type for the whole chain and a chain of known
-			# shape stays unboxed. `first_done` records that it is finished, so a
-			# step never polls it again: in a chain of concats that would re-walk
-			# every finished level on every item.
-			make = |remaining_first, first_done, remaining_second|
+			make = |remaining_first, remaining_second|
 				iter_from_step(
-					if first_done {
-						remaining_second.len_if_known
-					} else {
-						match remaining_first.len_if_known {
-							Ok(first_len) => match remaining_second.len_if_known {
-								Ok(second_len) => if second_len > 18446744073709551615 - first_len {
-									Err(Unknown)
-								} else {
-									Ok(first_len + second_len)
-								}
-								Err(Unknown) => Err(Unknown)
+					match remaining_first.len_if_known {
+						Ok(first_len) => match remaining_second.len_if_known {
+							Ok(second_len) => if second_len > 18446744073709551615 - first_len {
+								Err(Unknown)
+							} else {
+								Ok(first_len + second_len)
 							}
 							Err(Unknown) => Err(Unknown)
 						}
+						Err(Unknown) => Err(Unknown)
 					},
 					||
-						match if first_done { Done } else { Iter.next(remaining_first) } {
+						# Once `remaining_first` is exhausted it is kept (not swapped
+						# for `Iter.empty()`) so `make`'s inner-iterator argument keeps
+						# a single monomorphic type for the whole chain. An exhausted
+						# iterator reports length 0 and its `next` stays `Done`, so this
+						# is length- and result-equivalent.
+						match Iter.next(remaining_first) {
 							Done =>
 								match Iter.next(remaining_second) {
 									Done => Done
-									Skip({ rest }) => Skip({ rest: make(remaining_first, Bool.True, rest) })
-									One({ item, rest }) => One({ item, rest: make(remaining_first, Bool.True, rest) })
+									Skip({ rest }) => Skip({ rest: make(remaining_first, rest) })
+									One({ item, rest }) => One({ item, rest: make(remaining_first, rest) })
 								}
-							Skip({ rest }) => Skip({ rest: make(rest, Bool.False, remaining_second) })
-							One({ item, rest }) => One({ item, rest: make(rest, Bool.False, remaining_second) })
+							Skip({ rest }) => Skip({ rest: make(rest, remaining_second) })
+							One({ item, rest }) => One({ item, rest: make(rest, remaining_second) })
 						},
 				)
 
-			make(first_iterator, Bool.False, second_iterator)
+			make(first_iterator, second_iterator)
 		}
 
 		## Returns an iterator that yields everything from the given iterator,
