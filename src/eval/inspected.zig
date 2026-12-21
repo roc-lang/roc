@@ -829,6 +829,8 @@ pub const allocation_test_lower_options: LowerToLirOptions = .{
     .inline_mode = .wrappers,
     .tag_reachability = true,
     .prove_ranges = true,
+    .specialize_arc_modes = true,
+    .prove_uniqueness = true,
 };
 
 /// Parse, canonicalize, type-check, and lower to native and wasm LIR. The
@@ -841,6 +843,20 @@ pub fn compileProgram(
     imports: []const ModuleSource,
     options: LowerToLirOptions,
 ) Error!CompiledProgram {
+    return compileProgramWithWasm(allocator, io, source_kind, source, imports, options, .lower);
+}
+
+/// Like `compileProgram`, but optionally skips lowering the 32-bit wasm target
+/// when the caller will not run the wasm backend.
+pub fn compileProgramWithWasm(
+    allocator: Allocator,
+    io: std.Io,
+    source_kind: SourceKind,
+    source: []const u8,
+    imports: []const ModuleSource,
+    options: LowerToLirOptions,
+    wasm: WasmLowering,
+) Error!CompiledProgram {
     var resources = try parseProgram(allocator, source_kind, source, imports, .{ .io = io, .strategy = options.specialization_strategy });
     errdefer cleanupParseAndCanonical(allocator, resources);
 
@@ -850,11 +866,13 @@ pub fn compileProgram(
         owned.deinit(allocator);
     }
 
-    const wasm_lowered = try lowerParsedProgramToLirWithOptions(allocator, io, &resources, .u32, options);
-    errdefer {
-        var owned = wasm_lowered;
+    const wasm_lowered: ?LoweredProgram = if (wasm == .lower) blk: {
+        break :blk try lowerParsedProgramToLirWithOptions(allocator, io, &resources, .u32, options);
+    } else null;
+    errdefer if (wasm_lowered) |w| {
+        var owned = w;
         owned.deinit(allocator);
-    }
+    };
 
     return .{
         .resources = resources,
@@ -1626,6 +1644,8 @@ pub const LowerToLirOptions = struct {
     inline_mode: lir.CheckedPipeline.InlineMode = .none,
     tag_reachability: bool = false,
     prove_ranges: bool = false,
+    specialize_arc_modes: bool = false,
+    prove_uniqueness: bool = false,
     /// Match optimized builds so every backend exercises the in-place
     /// List.map and List.update paths; the copy paths are still covered by
     /// shared-list, slice, and layout-mismatch cases.
@@ -1669,6 +1689,8 @@ fn lowerToLirTarget(target_usize: base.target.TargetUsize, options: LowerToLirOp
         .inline_expects = options.inline_expects,
         .tag_reachability = options.tag_reachability,
         .prove_ranges = options.prove_ranges,
+        .specialize_arc_modes = options.specialize_arc_modes,
+        .prove_uniqueness = options.prove_uniqueness,
     };
 }
 
@@ -2116,6 +2138,53 @@ pub fn parsedResourcesHaveErrorDiagnostics(
     return false;
 }
 
+/// What stands between checked REPL resources and evaluating their
+/// expression at compile time.
+pub const ErrorClass = enum {
+    /// No error diagnostics.
+    none,
+    /// The only errors say that the REPL expression performs effects
+    /// (checking's `effectful_comptime_expression` problem), so the
+    /// expression is sound and can run where effects can.
+    effectful_repl_expression,
+    /// Some other error.
+    other,
+};
+
+/// Classify the error diagnostics of checked REPL resources from the
+/// problems checking recorded.
+pub fn classifyParsedResourcesErrors(
+    allocator: Allocator,
+    parsed: *const ParsedResources,
+) Allocator.Error!ErrorClass {
+    for (parsed.extra_modules) |*module| {
+        if (try moduleDiagnosticsHaveErrors(allocator, module.module_env, module.checker)) return .other;
+    }
+    const error_count = try moduleErrorDiagnosticCount(allocator, parsed.module_env, parsed.checker);
+    if (error_count == 0) return .none;
+    var effectful_count: usize = 0;
+    for (parsed.checker.problems.problems.items) |problem| {
+        effectful_count += @intFromBool(problem == .effectful_comptime_expression);
+    }
+    return if (effectful_count == error_count) .effectful_repl_expression else .other;
+}
+
+fn moduleErrorDiagnosticCount(
+    allocator: Allocator,
+    module_env: *ModuleEnv,
+    checker: *Check,
+) Allocator.Error!usize {
+    var reports: std.ArrayList(reporting.Report) = .empty;
+    defer check.module_reports.deinit(allocator, &reports);
+    try check.module_reports.appendCanonicalize(allocator, &reports, module_env, 0, "repl");
+    try check.module_reports.appendTypes(allocator, &reports, module_env, checker, "repl", &.{}, null);
+    var count: usize = 0;
+    for (reports.items) |report| {
+        if (report.severity.isError()) count += 1;
+    }
+    return count;
+}
+
 fn moduleDiagnosticsHaveErrors(
     allocator: Allocator,
     module_env: *ModuleEnv,
@@ -2150,6 +2219,22 @@ pub fn renderParsedResourcesProblemsWithConfig(
     return renderCheckedModuleProblemsWithConfig(allocator, &main, "repl", config);
 }
 
+/// Render the problems that keep an input from running in a REPL session
+/// that runs effectful inputs: every problem except that the input's
+/// expression performs effects.
+pub fn renderEffectsReplProblemsWithConfig(
+    allocator: Allocator,
+    parsed: *const ParsedResources,
+    config: reporting.ReportingConfig,
+) Error![]u8 {
+    var reports: std.ArrayList(reporting.Report) = .empty;
+    defer check.module_reports.deinit(allocator, &reports);
+    try check.module_reports.appendSyntax(allocator, &reports, parsed.parse_ast, &parsed.module_env.common, "repl");
+    try check.module_reports.appendCanonicalize(allocator, &reports, parsed.module_env, 0, "repl");
+    try check.module_reports.appendTypesOfEffectsRepl(allocator, &reports, parsed.module_env, parsed.checker, "repl");
+    return renderReports(allocator, reports.items, config);
+}
+
 /// Render reported problems for a source string checked with explicit import modules.
 pub fn renderProblemsWithConfigAndImports(
     allocator: Allocator,
@@ -2174,11 +2259,14 @@ fn renderCheckedModuleProblemsWithConfig(
     var reports: std.ArrayList(reporting.Report) = .empty;
     defer check.module_reports.deinit(allocator, &reports);
     try check.module_reports.appendModule(allocator, &reports, main.parse_ast, main.module_env, main.checker, filename, &.{});
+    return renderReports(allocator, reports.items, config);
+}
 
+fn renderReports(allocator: Allocator, reports: []const reporting.Report, config: reporting.ReportingConfig) Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    for (reports.items) |report| {
-        try reporting.renderReportWithConfig(&report, &out.writer, config);
+    for (reports) |*report| {
+        try reporting.renderReportWithConfig(report, &out.writer, config);
     }
     const raw = try out.toOwnedSlice();
     return reporting.trimOwnedTrailingLineBreaks(allocator, raw);

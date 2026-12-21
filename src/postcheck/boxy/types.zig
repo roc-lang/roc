@@ -1931,7 +1931,7 @@ pub const Converter = struct {
                 for (function.args) |arg| try pending.append(allocator, .{ .module = module, .ty = arg });
                 try pending.append(allocator, .{ .module = module, .ty = function.ret });
             },
-            .nominal => |nominal| for (nominal.args) |arg| try pending.append(allocator, .{ .module = module, .ty = arg }),
+            .nominal => |nominal| if (nominalHoldsArguments(nominal)) for (nominal.args) |arg| try pending.append(allocator, .{ .module = module, .ty = arg }),
             .pending, .field_kind, .err, .flex, .rigid, .empty_record, .empty_tag_union => unreachable, // `leaf` answers these
         }
         return ends_in_uncommitted_tail;
@@ -2088,7 +2088,8 @@ pub const Converter = struct {
                         // Generated codecs' serialization evidence: a field
                         // set is the list of its field handles, and a
                         // tag-union spec is the callable that parses its
-                        // union.
+                        // union. A field set or handle holds no argument
+                        // (`nominalHoldsArguments`), so it has no children.
                         .fields => return try self.store.intern(.{ .list = try self.fieldHandle() }),
                         .field => return try self.fieldHandle(),
                         .parse_tag_union_spec => {
@@ -3041,4 +3042,22 @@ test "Boxy error reachability work stays bounded by shared graph nodes" {
         try std.testing.expectEqual(count * 3 + 1, errors.stats().queries);
         try std.testing.expectEqual(capacity, errors.stats().retained_array_capacity_bytes);
     }
+}
+
+/// Whether a nominal's Boxy representation holds its arguments. The
+/// serialization evidence `Encoding.FieldName.FieldNames(_shape)` and
+/// `Encoding.FieldName(_shape)` is the list of field handles and one field
+/// handle whatever `_shape` is (`Converter.nominalNode`): in Boxy the
+/// phantom only tied a handle to its field set for checking (design.md
+/// "Structural Serialization Methods"), so conversion never reads it and a
+/// codec family's variables never include it.
+pub fn nominalHoldsArguments(nominal: @FieldType(checked.CheckedTypePayload, "nominal")) bool {
+    const builtin_nominal = switch (nominal.representation) {
+        .builtin => |builtin_nominal| builtin_nominal,
+        .local_declaration, .imported_declaration, .local_box_payload_capability, .imported_box_payload_capability, .opaque_without_backing => return true,
+    };
+    return switch (checked.builtinRuntimeEncoding(builtin_nominal)) {
+        .fields, .field => false,
+        .primitive, .bool_tag_union, .try_nominal, .list, .box, .declared_backing, .parse_tag_union_spec => true,
+    };
 }

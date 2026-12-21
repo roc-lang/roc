@@ -142,6 +142,7 @@ fn runSingleTest(io: std.Io, allocator: Allocator, spec: integration.Spec, _: u6
         error.InvalidEnumTag,
         error.InvalidHeader,
         error.InvalidNumber,
+        error.InvalidUri,
         error.IsDir,
         error.LengthMismatch,
         error.LinkQuotaExceeded,

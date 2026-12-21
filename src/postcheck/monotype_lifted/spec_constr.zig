@@ -2566,6 +2566,7 @@ const Pass = struct {
                 }, .{
                     .source = source_identity.source,
                     .root_identity = source_identity.root_identity,
+                    .decl_loc = source_identity.decl_loc,
                     .spec_constr_pattern = try patternDigest(self.program, spec.pattern),
                 });
                 spec.fn_id = fn_id;
@@ -3087,6 +3088,7 @@ const Pass = struct {
         }, .{
             .source = source_identity.source,
             .root_identity = source_identity.root_identity,
+            .decl_loc = source_identity.decl_loc,
             .spec_constr_pattern = prefixDigest(prefix_run),
         });
         try self.copyProcDebugName(source_fn.symbol, symbol);
@@ -3426,6 +3428,7 @@ const Pass = struct {
         }, .{
             .source = source_identity.source,
             .root_identity = source_identity.root_identity,
+            .decl_loc = source_identity.decl_loc,
             .spec_constr_pattern = try patternDigest(self.program, pattern),
         });
         try self.plans[raw].specs.append(self.allocator, .{
@@ -4542,6 +4545,9 @@ const Subst = struct {
         }
     }
 
+    /// Undo changes newest first. A key restored to its previous value was
+    /// in its map when that change was recorded, so its page exists, and the
+    /// later changes already undone leave the dense columns the room it had.
     fn restore(self: *Subst, start: usize) void {
         var index = self.changes.items.len;
         while (index > start) {
@@ -4550,21 +4556,21 @@ const Subst = struct {
             switch (change.key) {
                 .local => |local| {
                     if (change.previous) |previous| {
-                        self.exact.putAssumeCapacity(local, previous);
+                        self.exact.putInReservedPage(local, previous);
                     } else {
                         _ = self.exact.remove(local);
                     }
                 },
                 .binder => |slot| {
                     if (change.previous) |previous| {
-                        self.binder_subst.putAssumeCapacity(slot, previous);
+                        self.binder_subst.putInReservedPage(slot, previous);
                     } else {
                         _ = self.binder_subst.remove(slot);
                     }
                 },
                 .alias => |slot| {
                     if (change.previous) |previous| {
-                        self.binder_aliases.putAssumeCapacity(slot, previous);
+                        self.binder_aliases.putInReservedPage(slot, previous);
                     } else {
                         _ = self.binder_aliases.remove(slot);
                     }
@@ -11269,7 +11275,7 @@ const Cloner = struct {
             .captures = task.captures_span,
             .body = .{ .hosted = .empty() },
             .ret = source_fn.ret,
-        }, .{ .source = source_template });
+        }, .{ .source = source_template, .decl_loc = self.pass.program.fnIdentity(source_fn_id).decl_loc });
         try self.pass.callable_workers.put(worker_key, task.worker_fn_id);
         try self.pass.callable_sources.put(task.worker_fn_id, source_fn_id);
         try self.pass.copyProcDebugName(source_fn.symbol, task.symbol);
@@ -14275,7 +14281,7 @@ const Cloner = struct {
         self.current_inline_scope = try self.pass.program.addInlineScope(.{
             .source_symbol = source_fn.symbol,
             .source_loc = switch (self.pass.sourceBody(callee)) {
-                .roc => |body| self.pass.program.exprLoc(body),
+                .roc => self.pass.program.fnIdentity(callee).decl_loc,
                 .hosted => SourceLoc.none,
             },
             .call_site = call_site,

@@ -104,7 +104,7 @@ const BracketMatches = struct {
                     if (any_open.pop()) |open| any[open] = matched(open, index);
                     if (curly_open.pop()) |open| same_kind[open] = matched(open, index);
                 },
-                .EndOfFile, .Float, .StringStart, .StringEnd, .MultilineStringStart, .StringPart, .MalformedStringPart, .SingleQuote, .MalformedSingleQuote, .Int, .MalformedNumberBadSuffix, .MalformedNumberUnicodeSuffix, .MalformedNumberNoDigits, .MalformedNumberNoExponentDigits, .MalformedNumberMisplacedSeparator, .MalformedInvalidUnicodeEscapeSequence, .MalformedInvalidEscapeSequence, .UpperIdent, .LowerIdent, .MalformedUnicodeIdent, .Underscore, .DotInt, .NoSpaceDotInt, .DotLowerIdent, .NoSpaceDotLowerIdent, .DotQuestionLowerIdent, .NoSpaceDotQuestionLowerIdent, .DotUpperIdent, .NoSpaceDotUpperIdent, .MalformedDotUnicodeIdent, .MalformedNoSpaceDotUnicodeIdent, .MalformedDotQuestionUnicodeIdent, .MalformedNoSpaceDotQuestionUnicodeIdent, .NamedUnderscore, .MalformedNamedUnderscoreUnicode, .OpaqueName, .MalformedOpaqueNameUnicode, .MalformedOpaqueNameWithoutName, .OpenStringInterpolation, .CloseStringInterpolation, .OpPlus, .OpStar, .OpPizza, .OpAssign, .OpBinaryMinus, .OpUnaryMinus, .OpNotEquals, .OpBang, .OpAnd, .OpAmpersand, .OpQuestion, .OpDoubleQuestion, .OpOr, .OpBar, .OpDoubleSlash, .OpSlash, .OpPercent, .OpCaret, .OpGreaterThanOrEq, .OpGreaterThan, .OpLessThanOrEq, .OpBackArrow, .OpLessThan, .OpDoubleDotLessThan, .OpDoubleDotEquals, .OpEquals, .OpColonEqual, .OpDoubleColon, .NoSpaceOpQuestion, .Comma, .Dot, .DoubleDot, .TripleDot, .DotStar, .OpColon, .OpArrow, .OpFatArrow, .OpBackslash, .KwApp, .KwAs, .KwCrash, .KwDbg, .KwElse, .KwExpect, .KwExposes, .KwExposing, .KwFor, .KwForBang, .KwGenerates, .KwHas, .KwHosted, .KwIf, .KwImplements, .KwImport, .KwImports, .KwIn, .KwInterface, .KwMatch, .KwModule, .KwPackage, .KwPackages, .KwPlatform, .KwProvides, .KwRequires, .KwReturn, .KwTargets, .KwVar, .KwWhere, .KwWhile, .KwWith, .KwBreak, .MalformedUnknownToken => {},
+                .EndOfFile, .Float, .StringStart, .StringEnd, .MultilineStringStart, .StringPart, .MalformedStringPart, .SingleQuote, .MalformedSingleQuote, .Int, .MalformedNumberBadSuffix, .MalformedNumberUnicodeSuffix, .MalformedNumberNoDigits, .MalformedNumberNoExponentDigits, .MalformedNumberMisplacedSeparator, .MalformedInvalidUnicodeEscapeSequence, .MalformedInvalidEscapeSequence, .UpperIdent, .LowerIdent, .MalformedUnicodeIdent, .Underscore, .DotInt, .NoSpaceDotInt, .DotLowerIdent, .NoSpaceDotLowerIdent, .DotQuestionLowerIdent, .NoSpaceDotQuestionLowerIdent, .DotUpperIdent, .NoSpaceDotUpperIdent, .MalformedDotUnicodeIdent, .MalformedNoSpaceDotUnicodeIdent, .MalformedDotQuestionUnicodeIdent, .MalformedNoSpaceDotQuestionUnicodeIdent, .NamedUnderscore, .MalformedNamedUnderscoreUnicode, .OpaqueName, .MalformedOpaqueNameUnicode, .MalformedOpaqueNameWithoutName, .OpenStringInterpolation, .CloseStringInterpolation, .OpPlus, .OpStar, .OpPizza, .OpAssign, .OpBinaryMinus, .OpUnaryMinus, .OpNotEquals, .OpBang, .OpAnd, .OpAmpersand, .OpQuestion, .OpDoubleQuestion, .OpOr, .OpBar, .OpDoubleSlash, .OpSlash, .OpPercent, .OpCaret, .OpGreaterThanOrEq, .OpGreaterThan, .OpLessThanOrEq, .OpBackArrow, .OpLessThan, .OpDoubleDotLessThan, .OpDoubleDotEquals, .OpEquals, .OpColonEqual, .OpDoubleColon, .NoSpaceOpQuestion, .Comma, .Dot, .DoubleDot, .TripleDot, .DotStar, .OpColon, .OpArrow, .OpFatArrow, .OpBackslash, .KwApp, .KwAs, .KwCrash, .KwDbg, .KwElse, .KwExpect, .KwExpectBang, .KwExposes, .KwExposing, .KwFor, .KwForBang, .KwGenerates, .KwHas, .KwHosted, .KwIf, .KwImplements, .KwImport, .KwImports, .KwIn, .KwInterface, .KwMatch, .KwModule, .KwPackage, .KwPackages, .KwPlatform, .KwProvides, .KwRequires, .KwReturn, .KwTargets, .KwVar, .KwWhere, .KwWhile, .KwWith, .KwBreak, .MalformedUnknownToken => {},
             }
         }
         return .{ .any = any, .same_kind = same_kind };
@@ -2167,7 +2167,7 @@ fn parseTargetConfigEntryTokens(self: *Parser) std.mem.Allocator.Error!AST.Targe
             return try self.pushMalformed(AST.TargetConfigEntry.Idx, .expected_targets_field_colon, start);
         };
 
-        if (std.mem.eql(u8, self.tokenText(name), "inputs")) {
+        if (std.mem.eql(u8, self.tokenText(name), "inputs") or std.mem.eql(u8, self.tokenText(name), "isolated_inputs")) {
             const files_start = self.pos;
             const files_span = self.parseTargetFileList() catch |err| switch (err) {
                 error.ExpectedNotFound => {
@@ -2197,6 +2197,54 @@ fn parseTargetConfigTokens(self: *Parser) std.mem.Allocator.Error!AST.TargetConf
     const entries_top = self.store.scratchTop(AST.TargetConfigEntry);
     while (self.peek() != .CloseCurly and self.peek() != .EndOfFile) {
         try self.store.addScratch(AST.TargetConfigEntry, try self.parseTargetConfigEntryTokens());
+        if (!self.consumeComma()) {
+            break;
+        }
+    }
+    if (self.peek() != .CloseCurly) {
+        self.store.clearScratchFrom(AST.TargetConfigEntry, entries_top);
+        return try self.pushMalformed(AST.TargetConfig.Idx, .expected_targets_close_curly, start);
+    }
+    self.advance();
+    const entries_span = try self.store.spanFrom(AST.TargetConfigEntry, entries_top);
+
+    return try self.store.addTargetConfig(.{
+        .entries = entries_span,
+        .region = .{ .start = start, .end = self.pos },
+    });
+}
+
+/// Parses one `"libhost.a": "libhost_isolated.a"` entry of a targets
+/// section's `isolated` record. Its name is the key's string content token.
+fn parseTargetSubstitutionEntryTokens(self: *Parser) std.mem.Allocator.Error!AST.TargetConfigEntry.Idx {
+    const start = self.pos;
+    if (self.peek() != .StringStart or self.peekAt(start + 1) != .StringPart or self.peekAt(start + 2) != .StringEnd) {
+        return try self.pushMalformed(AST.TargetConfigEntry.Idx, .expected_targets_field_name, start);
+    }
+    const name = start + 1;
+    self.pos = start + 3;
+    self.expect(.OpColon) catch {
+        return try self.pushMalformed(AST.TargetConfigEntry.Idx, .expected_targets_field_colon, start);
+    };
+    const value = try self.parseTargetConfigValueTokens();
+    return try self.store.addTargetConfigEntry(.{
+        .name = name,
+        .value = value,
+        .region = .{ .start = start, .end = self.pos },
+    });
+}
+
+/// Parses a targets section's `isolated` record: the input files an
+/// isolated-effects link replaces, each mapped to its replacement.
+fn parseTargetSubstitutionsTokens(self: *Parser) std.mem.Allocator.Error!AST.TargetConfig.Idx {
+    const start = self.pos;
+    self.expect(.OpenCurly) catch {
+        return try self.pushMalformed(AST.TargetConfig.Idx, .expected_targets_open_curly, start);
+    };
+
+    const entries_top = self.store.scratchTop(AST.TargetConfigEntry);
+    while (self.peek() != .CloseCurly and self.peek() != .EndOfFile) {
+        try self.store.addScratch(AST.TargetConfigEntry, try self.parseTargetSubstitutionEntryTokens());
         if (!self.consumeComma()) {
             break;
         }
@@ -2256,8 +2304,12 @@ fn parseTargetsSectionTokens(self: *Parser) std.mem.Allocator.Error!AST.TargetsS
                 self.advance();
             }
         } else if (self.peek() == .OpenCurly) {
-            // <target>: { inputs: [...], output: Exe }
-            const config = try self.parseTargetConfigTokens();
+            // <target>: { inputs: [...], output: Exe }, or the section's
+            // isolated: { "libhost.a": "libhost_isolated.a" }
+            const config = if (std.mem.eql(u8, self.tokenText(field_name_tok), AST.TargetsSection.isolated_entry_name))
+                try self.parseTargetSubstitutionsTokens()
+            else
+                try self.parseTargetConfigTokens();
             try self.store.addScratch(AST.TargetEntry, try self.store.addTargetEntry(.{
                 .target = field_name_tok,
                 .config = config,
@@ -3445,6 +3497,7 @@ fn isParenthesizedLiteral(self: *Parser, expr: AST.Expr.Idx) bool {
         .tag,
         .tuple,
         .tuple_access,
+        .incomplete_access,
         .typed_frac,
         .typed_int,
         .typed_multiline_string,
@@ -4380,7 +4433,20 @@ fn runExprStatementKernel(
                 expr_finish_state = .{ .start = expr_finish_state.start, .min_bp = expr_finish_state.min_bp, .expr = expr_idx };
                 continue :expr_kernel .suffix;
             } else if (tok_int < @backingInt(Token.Tag.OpArrow)) {
-                if (tok == .Dot or tok == .DotStar) {
+                if (tok == .Dot) {
+                    // The access names nothing yet. Its receiver is a
+                    // complete expression, so the node keeps it.
+                    open_syntax.notePipeNonMethodPostfix();
+                    const dot = self.pos;
+                    self.advance();
+                    try self.pushDiagnostic(.expr_dot_suffix_not_allowed, .{ .start = dot, .end = self.pos });
+                    expr_finish_state.expr = try self.store.addExpr(.{ .incomplete_access = .{
+                        .expr = expr_finish_state.expr,
+                        .region = .{ .start = expr_finish_state.start, .end = self.pos },
+                    } });
+                    continue :expr_kernel .suffix;
+                }
+                if (tok == .DotStar) {
                     const expr = try self.pushMalformed(AST.Expr.Idx, .expr_dot_suffix_not_allowed, self.pos);
                     expr_finish_state = .{ .start = expr_finish_state.start, .min_bp = expr_finish_state.min_bp, .expr = expr };
                     continue :expr_kernel .suffix;
@@ -4863,6 +4929,7 @@ fn runExprStatementKernel(
                         const start = open_syntax.popExprPayload(.statement_expect_body, Token.Idx);
                         last_expr = null;
                         last_statement = try self.addStatement(.{ .expect = .{
+                            .kind = if (self.peekAt(start) == .KwExpectBang) .effectful else .pure,
                             .body = completed,
                             .region = .{ .start = start, .end = self.pos },
                         } });
@@ -6549,7 +6616,7 @@ fn runExprStatementKernel(
                     }
                     continue :expr_kernel .statement_complete;
                 }
-                if (tok == .KwExpect) {
+                if (tok == .KwExpect or tok == .KwExpectBang) {
                     const start = self.pos;
                     self.advance();
                     try open_syntax.pushExpr(open_allocator, .statement_expect_body, Token.Idx, start);
@@ -7230,6 +7297,20 @@ fn runExprStatementKernel(
                     if (self.peek() == .LowerIdent or self.peek() == .NamedUnderscore) {
                         rest_name = self.pos;
                         self.advance();
+                    } else {
+                        const tok = self.peek();
+                        if (tok != .Comma and tok != .CloseSquare and tok != .EndOfFile) {
+                            self.advance();
+                        }
+                        const diag_region: AST.TokenizedRegion = .{ .start = rest_start, .end = self.pos };
+                        try self.pushDiagnostic(.pattern_unexpected_token, diag_region);
+                        const malformed_pattern = try self.store.addMalformed(AST.Pattern.Idx, .pattern_unexpected_token, diag_region);
+                        try self.store.addScratch(AST.Pattern, malformed_pattern);
+                        if (self.peek() == .Comma) {
+                            self.advance();
+                            continue :expr_kernel .pattern_list_next;
+                        }
+                        continue :expr_kernel .pattern_list_finish;
                     }
                 } else if (self.peek() == .LowerIdent or self.peek() == .NamedUnderscore) {
                     rest_name = self.pos;
