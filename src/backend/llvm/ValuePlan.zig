@@ -254,8 +254,6 @@ fn lowLevelAccess(op: LowLevel) OpAccess {
         // (vector, list)
         .simd_append_16 => OpAccess.args(0b01, false),
         .str_is_eq,
-        .str_is_eq_static_small,
-        .str_static_small_word_eq,
         .str_static_small_word_caseless_eq,
         .str_concat,
         .str_append,

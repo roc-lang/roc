@@ -1155,11 +1155,6 @@ fn cloneSharedConsumer(
     store.getCFStmtPtr(candidate.join_stmt).join.body = cloned;
 }
 
-/// Follow a producer edge from the statement after its constructor to the
-/// jump into the join. Lowering releases values the arm has finished with
-/// between the two, and such releases never touch the union or its payload,
-/// so the edge is still an exact producer of one variant. Anything else on
-/// the edge makes it opaque.
 /// Whether `stmt` starts an edge that carries a constant read from static
 /// data into `param` and jumps to `join_id`: the read writes `param`
 /// itself, or a local the edge then moves into `param`, as a read of a
@@ -1175,6 +1170,11 @@ fn constantEdge(store: *const LirStore, stmt: LIR.CFStmt, param: LIR.LocalId, jo
     return producerEdgeJump(store, set.next, param, read.target, join_id) != null;
 }
 
+/// Follow a producer edge from the statement after its constructor to the
+/// jump into the join. Lowering releases values the arm has finished with
+/// between the two, and such releases never touch the union or its payload,
+/// so the edge is still an exact producer of one variant. Anything else on
+/// the edge makes it opaque.
 fn producerEdgeJump(
     store: *const LirStore,
     start: LIR.CFStmtId,
@@ -3433,8 +3433,7 @@ test "tag case fusion work per fusion does not grow with the procedure" {
     try std.testing.expect(large * 2 <= medium * 5);
 }
 
-/// What fusion leaves of a join that one literal edge and one opaque edge
-/// enter, passing the union `opaque_edge` names.
+/// How an edge beside a literal edge obtains the union it passes.
 const OpaqueEdge = enum {
     /// Read from static data into the join's parameter.
     constant,
@@ -3444,8 +3443,11 @@ const OpaqueEdge = enum {
     computed,
 };
 
+/// What fusion leaves of a join: how often it is declared, how many edges
+/// still build the union, and how many jumps still enter it.
 const OpaqueEdgeShape = struct { union_joins: u32, tag_builds: u32, jumps_to_union_join: u32 };
 
+/// Fuse a join that one literal edge and one `opaque_edge` enter.
 fn fuseBesideOpaqueEdge(opaque_edge: OpaqueEdge) Allocator.Error!OpaqueEdgeShape {
     const testing = std.testing;
     var store = LirStore.init(testing.allocator);

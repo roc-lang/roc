@@ -5,8 +5,8 @@ which means every value's type is known at compile time, and type mismatches are
 errors rather than runtime errors.
 
 You rarely have to write types yourself, though, because Roc has
-[type inference](https://en.wikipedia.org/wiki/Type_inference). The compiler can figure out
-the type of every value in your program without any type annotations at all. You can still
+[type inference](https://en.wikipedia.org/wiki/Type_inference). The compiler figures out
+the types of your values from how your program uses them. You can still
 write annotations whenever you like (and it's common to write them on top-level functions,
 as documentation), and the compiler will check that they're correct.
 
@@ -14,12 +14,10 @@ as documentation), and the compiler will check that they're correct.
 
 Roc's type inference is based on the [Hindley–Milner](https://en.wikipedia.org/wiki/Hindley%E2%80%93Milner_type_system)
 type system, which is also the basis for type inference in languages like OCaml, Elm, and
-Haskell. A practical consequence of this is that type inference never needs hints. If a
-program has no type annotations, the compiler can still infer the most general type for
-everything in it.
+Haskell.
 
-That guarantee rules out some type system features which other languages have, because
-inference can't work through them without annotations. By design, Roc does not have:
+This kind of inference rules out some type system features which other languages have,
+because inference can't work through them without annotations. By design, Roc does not have:
 
 - **Higher-rank types.** A function's arguments each have one type for the whole call. For
   example, if a function takes an argument `f : a -> a`, the caller picks what `a` is. The function
