@@ -15,6 +15,7 @@ const base = @import("base");
 const can = @import("can");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const reporting = @import("reporting");
 const eval = @import("eval");
 const check = @import("check");
@@ -207,7 +208,7 @@ pub const BuildEnv = struct {
     max_threads: usize,
     target: roc_target.RocTarget,
     /// Cache namespace passed to Coordinator.init; embedders may override it.
-    compiler_version: []const u8 = build_options.compiler_compatibility_id,
+    compiler_version: []const u8,
     /// Human release/nightly version used only for source header pin warnings.
     /// Inspection tools leave it null and do not acquire Git metadata inputs.
     source_pin_version: ?[]const u8 = null,
@@ -417,6 +418,7 @@ pub const BuildEnv = struct {
             .mode = mode,
             .max_threads = max_threads,
             .target = target,
+            .compiler_version = compiler_identity.compatibilityId(),
             .cwd = cwd,
             .workspace_roots = std.array_list.Managed([]const u8).init(gpa),
             .sink = OrderedSink.init(gpa),
@@ -1402,6 +1404,7 @@ pub const BuildEnv = struct {
         self.executable_artifacts_finalized = coord.hasCheckedProgram();
 
         try self.resolvePlatformTargetConfigConstants();
+        try self.reportEffectfulExpectsWithoutIsolatedHost(coord);
 
         try self.emitCoordinatorReports();
 
@@ -1558,6 +1561,26 @@ pub const BuildEnv = struct {
         self.clearPackagePublicSurface(pkg);
         pkg.public_surface = header_info.public_surface;
         header_info.public_surface = .{};
+    }
+
+    fn setPackagePublicModules(self: *BuildEnv, pkg: *Package, exposes: package_resolution.Exposes) (Allocator.Error || error{PathOutsideWorkspace})!void {
+        const modules = switch (exposes) {
+            .modules => |modules| modules,
+            .escapes_package_root => return error.PathOutsideWorkspace,
+        };
+        var surface: PublicSurface = .{};
+        errdefer surface.deinit(self.gpa);
+        try surface.modules.ensureTotalCapacityPrecise(self.gpa, modules.len);
+        for (modules) |module| {
+            const name = try self.gpa.dupe(u8, module.name);
+            errdefer self.gpa.free(name);
+            const target = try self.gpa.dupe(u8, module.target);
+            errdefer self.gpa.free(target);
+            const nested_type = if (module.nested_type) |nested| try self.gpa.dupe(u8, nested) else null;
+            surface.modules.appendAssumeCapacity(.{ .name = name, .target = target, .nested_type = nested_type });
+        }
+        self.clearPackagePublicSurface(pkg);
+        pkg.public_surface = surface;
     }
 
     fn setHeaderPublicSurface(
@@ -2024,11 +2047,21 @@ pub const BuildEnv = struct {
         }
 
         // Transfer each dependency package's public-name-to-source-target map.
-        // Platform headers additionally provide target metadata and expose
-        // modules directly to their root application.
+        // Resolution recorded every package's; platform headers additionally
+        // provide target metadata and expose modules directly to their root
+        // application, so each platform is parsed here.
         for (resolved_packages, 0..) |package, i| {
             if (i == package_resolution.Resolved.root_index) continue;
-            if (package.kind != .package and package.kind != .platform) continue;
+            switch (package.kind) {
+                .package => {
+                    const child_pkg = self.packages.getPtr(package_keys.identity(i)) orelse base.invariant("every resolved package was registered above", .{});
+                    const exposes = package.exposes orelse base.invariant("resolution records the exposes of every package dependency", .{});
+                    try self.setPackagePublicModules(child_pkg, exposes);
+                    continue;
+                },
+                .platform => {},
+                .app, .module => continue,
+            }
 
             var child_info = try self.parseHeaderDeps(package.root_file);
             defer child_info.deinit(self.gpa);
@@ -2219,6 +2252,27 @@ pub const BuildEnv = struct {
         if (validation.hasMissingInputsDirectory()) {
             return error.MissingFilesDirectory;
         }
+        return error.MissingTargetFile;
+    }
+
+    /// Report every file the selected platform's isolated-effects link
+    /// `spec` declares that does not exist.
+    pub fn validateIsolatedTargetFiles(self: *BuildEnv, spec: targets_config_mod.TargetLinkSpec) BuildError!void {
+        const name = self.selected_platform_package_name orelse return;
+        const platform = self.packages.get(name) orelse return;
+        const targets_config = platform.targets_config orelse return;
+        const validation = try targets_config.validateLinkSpecFilesExist(self.gpa, self.filesystem, platform.root_dir, spec);
+        defer validation.deinit(self.gpa);
+        if (!validation.hasErrors()) return;
+
+        for (validation.issues) |issue| {
+            switch (issue) {
+                .missing_inputs_directory => |info| try self.emitMissingTargetInputsDirectoryReport(platform.root_file, info),
+                .missing_target_file => |info| try self.emitMissingTargetFileReport(platform.root_file, info),
+            }
+        }
+        try self.makeWorkspaceReportsDrainable();
+        if (validation.hasMissingInputsDirectory()) return error.MissingFilesDirectory;
         return error.MissingTargetFile;
     }
 
@@ -3097,6 +3151,71 @@ pub const BuildEnv = struct {
         const keys = try allocator.alloc(check.CheckedArtifact.CheckedModuleArtifactKey, entries.items.len);
         for (entries.items, keys) |entry, *key| key.* = entry.key;
         return keys;
+    }
+
+    /// Report every `expect!` `roc test` would run when the selected platform
+    /// declares no isolated-effects link for any target, since nothing could
+    /// ever run it (design.md "Isolated Effects").
+    fn reportEffectfulExpectsWithoutIsolatedHost(self: *BuildEnv, coord: *Coordinator) Allocator.Error!void {
+        const platform_name = self.selected_platform_package_name orelse return;
+        // The default platform's host is the compiler's own, and the compiler
+        // links it for isolated effects on every target that runs it.
+        if (self.synthetic_root_platform_identity) return;
+        const platform = self.packages.get(platform_name) orelse return;
+        if (platform.targets_config) |config| {
+            if (config.supportsIsolatedEffects()) return;
+        }
+
+        var test_owned_packages = try self.collectTestOwnedPackages(self.gpa);
+        defer test_owned_packages.deinit(self.gpa);
+        var pkg_it = coord.packages.iterator();
+        while (pkg_it.next()) |entry| {
+            if (!test_owned_packages.contains(entry.key_ptr.*)) continue;
+            for (entry.value_ptr.*.modules.items) |*mod| {
+                const artifact = mod.checkedArtifact() orelse continue;
+                const env = artifact.moduleEnv();
+                for (artifact.root_requests.effectful_expect_requests.items()) |root| {
+                    const statement = switch (root.source) {
+                        .statement => |statement| statement,
+                        .def, .expr, .required_binding, .hoisted, .literal, .literal_argument => base.invariant(
+                            "build env invariant violated: an expect! root was not published from an expect statement",
+                            .{},
+                        ),
+                    };
+                    var report = try Report.init(
+                        self.gpa,
+                        "Platform Cannot Run Effectful Expects",
+                        "This expect! can never run, because this app's platform has no isolated-effects host.",
+                        .runtime_error,
+                        .source,
+                    );
+                    errdefer report.deinit();
+                    const owned_path = try report.addOwnedString(mod.path);
+                    try report.document.addSourceRegion(
+                        env.calcRegionInfo(env.store.getStatementRegion(statement)),
+                        .error_highlight,
+                        owned_path,
+                        env.getSourceAll(),
+                        env.getLineStartsAll(),
+                    );
+                    try report.document.addLineBreak();
+                    try report.document.addReflowingText("roc test runs each expect! in a process linked with a host the platform builds for that purpose. This platform declares none: its ");
+                    try report.document.addInlineCode("targets");
+                    try report.document.addReflowingText(" section has neither an ");
+                    try report.document.addInlineCode("isolated");
+                    try report.document.addReflowingText(" entry nor a target with ");
+                    try report.document.addInlineCode("isolated_inputs");
+                    try report.document.addReflowingText(".");
+                    try report.document.addLineBreaks(2);
+                    try report.document.addText("Platform: ");
+                    const owned_platform = try report.addOwnedString(platform.root_file);
+                    try report.document.addAnnotated(owned_platform, .path);
+                    try report.document.addLineBreaks(2);
+                    try report.document.addReflowingText("Use a plain expect for anything that performs no effects, or use a platform that supports isolated effects.");
+                    try mod.reports.append(self.gpa, report);
+                }
+            }
+        }
     }
 
     fn collectTestOwnedPackages(
@@ -4157,7 +4276,7 @@ test "BuildEnv collectWatchInputStates resolves file dependencies from module so
         1,
         roc_target.RocTarget.detectNative(),
         env.builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compatibilityId(),
         null,
         env.filesystem,
         .lss,

@@ -157,7 +157,7 @@ pub const CacheManager = struct {
     /// Keep each producer's scope in the direct file identity.
     pub fn identity(family: artifacts.Family, key: [32]u8, scope: []const u8) artifacts.Identity {
         return .{
-            .namespace = artifacts.hashBytes(@import("build_options").compiler_compatibility_id),
+            .namespace = artifacts.hashBytes(@import("compiler_identity").compiler_compatibility_id),
             .family = family,
             .group = artifacts.hashBytes(scope),
             .key = key,

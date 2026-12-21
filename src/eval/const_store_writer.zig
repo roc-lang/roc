@@ -280,6 +280,7 @@ pub const Writer = struct {
             .platform_required_binding,
             .hosted_export,
             .test_expect,
+            .test_expect_effectful,
             .dev_expr,
             => writerInvariant("non compile-time root reached ConstStore writer"),
         };
