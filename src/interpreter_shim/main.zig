@@ -18,6 +18,8 @@ const shim_host_abi = @import("shim_host_abi");
 const shim_io = @import("shim_io");
 const stack_probe = @import("shim_stack_probe");
 
+pub const panic = shim_host_abi.panic;
+
 /// Route std.debug.print / std.debug.panic through the minimal shim_io vtable so
 /// the shim archive does not pull in `std.Io.Threaded`.
 /// The platform host this shim is linked into defines the runtime symbols.

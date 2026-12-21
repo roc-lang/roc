@@ -41,10 +41,6 @@ const MainError = PrepareError || std.process.Args.ToSliceError ||
 const Contract = struct {
     exports: []const []const u8,
     imports: []const []const u8,
-    /// Whether the shim may define thread-local variables, which a platform
-    /// executable's C runtime then allocates. The interpreter keeps per-thread
-    /// state; the freestanding machine-code shim has no TLS startup of its own.
-    tls: bool,
 };
 /// The most exports any contract has.
 const max_exports = 4;
@@ -72,7 +68,6 @@ const machine_code: Contract = .{
         symbols.roc_shim_package_names,
         symbols.roc_shim_package_count,
     } ++ in_process_recorders),
-    .tls = false,
 };
 
 const interpreter: Contract = .{
@@ -89,7 +84,6 @@ const interpreter: Contract = .{
         symbols.roc_shim_hosted_fns,
         symbols.roc_shim_hosted_count,
     } ++ in_process_recorders),
-    .tls = true,
 };
 
 comptime {
@@ -104,7 +98,8 @@ comptime {
 // compiler-rt arithmetic helpers. IO itself uses direct syscalls on Linux.
 const c_imports = symbols.c_memory_set ++ symbols.c_math_set;
 // ELF's GOT anchor is supplied by the linker, not by a platform host.
-// The freestanding shim has no TLS startup and must not import a TLS resolver.
+// A shim has no TLS startup and must not import a TLS resolver: a Linux
+// platform may link no libc, as the default platform does.
 // The DWARF unwinders a host may link, referenced weakly: a run image's
 // call frame information is registered with whichever the host has
 // (`backend.dev.FrameRegistration`), and none is required.
@@ -114,9 +109,6 @@ const linux_unwinder_imports = [_][]const u8{
     "__unw_add_dynamic_fde",              "__unw_remove_dynamic_fde",
 };
 const linux_imports = c_imports ++ .{"_GLOBAL_OFFSET_TABLE_"} ++ linux_unwinder_imports;
-// Position-independent code reaches a thread-local through the general-dynamic
-// resolver, which the platform executable's link relaxes away.
-const linux_tls_imports = [_][]const u8{ "__tls_get_addr", "___tls_get_addr" };
 const darwin_imports = [_][]const u8{
     // libSystem's IO, mapping, synchronization, TLS and stack-protector ABI.
     "bzero",                 "_NSGetExecutablePath", "__bzero",                "__error",               "__stack_chk_fail",
@@ -176,8 +168,7 @@ const Check = struct {
         if (contains(self.contract.exports, name)) return;
         if (contains(self.contract.imports, name)) return;
         const permitted = switch (self.os) {
-            .linux => contains(&linux_imports, name) or
-                (self.contract.tls and contains(&linux_tls_imports, name)),
+            .linux => contains(&linux_imports, name),
             .macos => contains(&darwin_imports, name) or contains(&c_imports, name),
             .windows => contains(&windows_imports, if (std.mem.startsWith(u8, name, "__imp_")) name[6..] else name),
         };
@@ -317,7 +308,7 @@ fn scanElfClass(comptime Word: type, bytes: []const u8, check: *Check) ArchiveEr
     var found_table = false;
     for (0..shnum) |i| {
         const sh = sections[i * shsize ..][0..section_size];
-        if (!check.contract.tls and try int(Word, sh, 8) & std.elf.SHF_TLS != 0) return error.UnexpectedTls;
+        if (try int(Word, sh, 8) & std.elf.SHF_TLS != 0) return error.UnexpectedTls;
         if (try int(u32, sh, 4) != std.elf.SHT_SYMTAB) continue;
         found_table = true;
         const link = try int(u32, sh, if (wide) 40 else 24);
@@ -331,10 +322,9 @@ fn scanElfClass(comptime Word: type, bytes: []const u8, check: *Check) ArchiveEr
         for (0..table.len / symbol_size) |s| {
             const sym = table[s * symbol_size ..][0..symbol_size];
             const info = sym[if (wide) 4 else 12];
-            // Without the contract's TLS, local TLS is equally invalid: it still
-            // needs the host to install a TLS image, even when codegen does not
-            // call a global resolver.
-            if (!check.contract.tls and info & 0xf == std.elf.STT_TLS) return error.UnexpectedTls;
+            // Local TLS is equally invalid: it still needs the host to install
+            // a TLS image, even when codegen does not call a global resolver.
+            if (info & 0xf == std.elf.STT_TLS) return error.UnexpectedTls;
             const bind = info >> 4;
             if (bind == std.elf.STB_LOCAL) continue;
             const name = try string(strings, try int(u32, sym, 0));
@@ -655,6 +645,8 @@ test "ELF parser checks weak imports, hidden exports, and missing tables" {
     try scanElf(&bytes, &check);
     bytes[sym + 4] |= std.elf.STT_TLS;
     try std.testing.expectError(error.UnexpectedTls, scanElf(&bytes, &check));
+    var interpreter_check: Check = .{ .os = .linux, .contract = &interpreter };
+    try std.testing.expectError(error.UnexpectedTls, scanElf(&bytes, &interpreter_check));
     bytes[sym + 4] = @as(u8, std.elf.STB_LOCAL) << 4;
     putInt(u64, &bytes, 64 + 8, std.elf.SHF_TLS);
     try std.testing.expectError(error.UnexpectedTls, scanElf(&bytes, &check));
