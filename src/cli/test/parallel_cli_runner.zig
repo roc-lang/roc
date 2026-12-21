@@ -1147,6 +1147,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .glue_dev_without_temp_env,
         .glue_c_header,
         .glue_c_header_compiles,
+        .glue_c_boxed_enum_record_field,
         .glue_zig,
         .glue_zig_compiles,
         .glue_zig_opaque_box,
