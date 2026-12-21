@@ -6718,6 +6718,27 @@ fn dispatchDerivationParent(self: *const Self, fn_var: Var) ?Var {
     return self.component_derivation_by_child_fn_var.get(fn_var);
 }
 
+/// The parent a relation's dispatch edge records when its target is selected:
+/// its recorded derivation edge, or, for a component of a structural
+/// comparison or hash, the nearest dispatch edge the comparison descends from.
+/// Both lineage detectors walk the selected edges' parents, so a component
+/// relation keeps the lineage of the comparison it serves. Without it, a
+/// nominal method whose requirement reaches the nominal again through a
+/// structural component would start a new chain at every step, and neither
+/// detector would ever see the repeated state.
+fn dispatchLineageParent(self: *const Self, fn_var: Var) ?Var {
+    if (self.dispatch_derivation_by_child_fn_var.get(fn_var)) |parent| return parent;
+    var current = self.component_derivation_by_child_fn_var.get(fn_var) orelse return null;
+    var steps: usize = 0;
+    while (true) {
+        if (self.dispatch_target_instantiation_by_fn_var.contains(current)) return current;
+        current = self.dispatchDerivationParent(current) orelse return null;
+        // Each step follows one recorded edge, and the edges form no cycle.
+        steps += 1;
+        std.debug.assert(steps <= self.dispatch_derivations.items.len + self.component_derivations.items.len);
+    }
+}
+
 /// The right-hand side and name of a method of a type declared in a function
 /// body, keyed by the method binding's pattern.
 const LocalMethod = struct {
@@ -60702,7 +60723,7 @@ inline fn processDeferredDispatchEntryRelations(
 
                 const method_var = (try self.resolveDispatchTargetMethodVar(
                     deferred_constraint.var_,
-                    self.dispatch_derivation_by_child_fn_var.get(constraint.fn_var),
+                    self.dispatchLineageParent(constraint.fn_var),
                     constraint,
                     method_lookup,
                     cycle_method_expr_var,
