@@ -10,8 +10,8 @@ const TestEnv = @import("./TestEnv.zig");
 // `is_eq` against `List` leaves the element's `is_eq` requirement behind; that
 // requirement belongs to the pattern's equality, whose failure retires the
 // `match`. It must not belong to the branch body the checker happens to be
-// visiting when the requirement is resolved: retiring the body replaced its
-// still-pending number literal, and settling that literal crashed checking.
+// visiting when the requirement is resolved: retiring that body would replace
+// its number literal, whose type is still waiting to be settled.
 test "issue 13704: equality required by a literal pattern fails at the pattern, not the branch body" {
     const source =
         \\f = || match h { 1 => [1] }

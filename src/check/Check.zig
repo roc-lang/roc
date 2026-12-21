@@ -20660,7 +20660,6 @@ fn enterDeferredEntryConstraint(
 
 /// Return to the entry's own ownership once its constraints are resolved.
 fn leaveDeferredEntryConstraints(self: *Self, env: *Env, ownership: *DeferredEntryOwnership) Allocator.Error!void {
-    self.instantiation_source_expr = null;
     if (ownership.site == null) return;
     self.passOnDeferredEntryFailureExpr(env, ownership);
     try self.claimRecordedProblems();
@@ -59752,12 +59751,15 @@ inline fn processDeferredDispatchEntryRelations(
     // Nor does any expression the drain's caller is checking own them: no
     // source expression is checked while a relation resolves. Each
     // constraint's resolution runs under the expression that owns it
-    // (`enterDeferredEntryConstraint`).
+    // (`enterDeferredEntryConstraint`), which is not a callee being checked.
     const instantiation_source_before = self.instantiation_source_expr;
+    const instantiation_is_immediate_callee_before = self.instantiation_is_immediate_callee;
     const discarded_binding_rhs_before = self.discarded_binding_rhs_expr;
     self.instantiation_source_expr = null;
+    self.instantiation_is_immediate_callee = false;
     self.discarded_binding_rhs_expr = null;
     defer {
+        self.instantiation_is_immediate_callee = instantiation_is_immediate_callee_before;
         self.instantiation_source_expr = instantiation_source_before;
         self.discarded_binding_rhs_expr = discarded_binding_rhs_before;
     }
