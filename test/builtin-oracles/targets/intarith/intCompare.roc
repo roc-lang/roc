@@ -208,7 +208,12 @@ check! = |w, input| {
 			lookup!("absent", of(other), Err(KeyNotFound))
 		}
 	}
-	# The Dict stays alive until here, so no lookup above releases it.
+	# The Dict stays alive until here, so no lookup above releases it. Its
+	# last use is a lookup that is not measured: the length alone is a number
+	# the Dict can hand over early, and a lookup that owns the Dict frees it.
+	if lookup_verdict(expected_a, dict.get(a)) != Found {
+		crash "${name} to_hash: the original key of ${(model.show)(am)}, ${(model.show)(bm)} was not found"
+	}
 	if dict.len() != expected_len {
 		crash "${name} Dict changed size during lookups"
 	}
