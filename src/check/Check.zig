@@ -71401,7 +71401,7 @@ pub fn createImportMapping(
                 const stmt_idx: CIR.Statement.Idx = @field(indices, spec.type_field);
 
                 // Every builtin index names a statement of the Builtin
-                // module (`validateBuiltinIndices`), never its node store's
+                // module (`builtinIndicesMatch`), never its node store's
                 // reserved node.
                 std.debug.assert(@backingInt(stmt_idx) != 0);
                 {
