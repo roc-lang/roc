@@ -35902,7 +35902,13 @@ build` does, and the `--wasm-memory` and `--wasm-stack-size` flags that
 override it take their accepted values from the same rules. Every size a
 link receives is therefore one both the composed link and wasm-ld can express,
 so neither re-validates a size's form: a link reports only what depends on the program,
-which is a configured size the laid-out program does not fit. Both links
+which is a configured size the laid-out program does not fit. Every linked
+module declares a maximum memory (`linker.declaredMaximumMemory`): the
+platform's, or else the largest its stack layout allows, which is one page
+short of 4 GiB with a `global_base`. A program that would need a full 4 GiB is
+therefore reported like any other that does not fit, whichever linker lays it
+out; an `Archive` composed for the platform's own linker reports static data
+that ends past the largest memory the same way. Both links
 report that as the same `wasm_memory_layout` problem; the wasm-ld link reads
 the needed size from wasm-ld's diagnostic, since only the linker lays the
 program out.

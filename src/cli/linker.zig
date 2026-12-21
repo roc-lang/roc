@@ -145,6 +145,17 @@ pub fn stackFirstMaximumMemory(stack_size: u64) u64 {
     return usable - usable % wasm_page_size;
 }
 
+/// The maximum memory a linked wasm module declares: the platform's, or the
+/// largest its layout allows. Every module declares one, so a program that
+/// does not fit is a reported error rather than a 4 GiB memory, whose end no
+/// 32-bit pointer holds.
+pub fn declaredMaximumMemory(layout: WasmStackLayout, configured: ?u64, stack_size: u64) u64 {
+    return configured orelse switch (layout) {
+        .stack_first => stackFirstMaximumMemory(stack_size),
+        .data_first => roc_target.wasm_memory.limit,
+    };
+}
+
 /// The names a linked wasm module exports so its host can tell a stack
 /// overflow from any other trap: a trap that leaves the stack pointer outside
 /// `[__stack_low + 128, __stack_high]` overflowed the stack. WebAssembly 1.0
@@ -996,7 +1007,12 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
                 try args.append(initial_memory_str);
             }
 
-            switch (wasmStackLayout(config.wasm_global_base)) {
+            const stack_layout = wasmStackLayout(config.wasm_global_base);
+            const maximum_memory = declaredMaximumMemory(stack_layout, config.wasm_maximum_memory, config.wasm_stack_size);
+            const maximum_memory_str = std.fmt.allocPrint(ctx.arena, "--max-memory={d}", .{maximum_memory}) catch return LinkError.OutOfMemory;
+            try args.append(maximum_memory_str);
+
+            switch (stack_layout) {
                 // The stack occupies the lowest addresses and grows down
                 // toward 0, with static data and the heap above it. An
                 // overflow wraps the stack pointer below 0 and the first write
@@ -1005,12 +1021,9 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
                 // wrapped stack pointer reaches outside memory.
                 .stack_first => {
                     try args.append("--stack-first");
-                    const maximum_memory = config.wasm_maximum_memory orelse stackFirstMaximumMemory(config.wasm_stack_size);
                     if (maximum_memory > stackFirstMaximumMemory(config.wasm_stack_size)) {
                         base.invariant("wasm link invariant violated: maximum memory {d} lets a wrapped stack pointer address memory", .{maximum_memory});
                     }
-                    const maximum_memory_str = std.fmt.allocPrint(ctx.arena, "--max-memory={d}", .{maximum_memory}) catch return LinkError.OutOfMemory;
-                    try args.append(maximum_memory_str);
                 },
                 // The host owns every address below the global base, so
                 // static data starts there and the stack sits above it.
@@ -1020,10 +1033,6 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
                     try args.append("--no-stack-first");
                     const global_base_str = std.fmt.allocPrint(ctx.arena, "--global-base={d}", .{global_base}) catch return LinkError.OutOfMemory;
                     try args.append(global_base_str);
-                    if (config.wasm_maximum_memory) |maximum_memory| {
-                        const maximum_memory_str = std.fmt.allocPrint(ctx.arena, "--max-memory={d}", .{maximum_memory}) catch return LinkError.OutOfMemory;
-                        try args.append(maximum_memory_str);
-                    }
                 },
             }
 
@@ -1480,6 +1489,37 @@ test "wasm initial memory reaches wasm-ld only when configured" {
     const sized_args = try buildLinkArgs(&ctx, sized_config);
     const idx = findArgWithPrefix(sized_args.items, "--initial-memory=") orelse return error.MissingInitialMemory;
     try std.testing.expectEqualStrings("--initial-memory=1114112", sized_args.items[idx]);
+}
+
+test "every wasm link declares a maximum memory below 4 GiB" {
+    var arena_instance = collections.SingleThreadArena.init(std.testing.allocator);
+    defer arena_instance.deinit();
+
+    var io = Io.create(std.testing.io);
+    var ctx = CliCtx.init(std.testing.allocator, arena_instance.allocator(), &io, .build);
+    ctx.initIo();
+    defer ctx.deinit();
+
+    const cases = [_]struct { global_base: ?u32, maximum: ?u64, expected: []const u8 }{
+        .{ .global_base = null, .maximum = null, .expected = "--max-memory=4286578688" },
+        .{ .global_base = null, .maximum = 16777216, .expected = "--max-memory=16777216" },
+        .{ .global_base = 1024, .maximum = null, .expected = "--max-memory=4294901760" },
+        .{ .global_base = 1024, .maximum = 16777216, .expected = "--max-memory=16777216" },
+    };
+    for (cases) |case| {
+        const args = try buildLinkArgs(&ctx, .{
+            .target_format = .wasm,
+            .target_os = .freestanding,
+            .target_arch = .wasm32,
+            .output_path = "test_output.wasm",
+            .object_files = &.{"app.o"},
+            .wasm_global_base = case.global_base,
+            .wasm_maximum_memory = case.maximum,
+        });
+        const at = findArgWithPrefix(args.items, "--max-memory=") orelse return error.MissingMaximumMemory;
+        try std.testing.expectEqualStrings(case.expected, args.items[at]);
+        try std.testing.expectEqual(@as(?usize, null), findArgWithPrefix(args.items[at + 1 ..], "--max-memory="));
+    }
 }
 
 test "wasm links import undefined functions without ignoring missing exports" {

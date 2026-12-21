@@ -378,7 +378,7 @@ pub const InvalidTargetEntryDiagnostic = struct {
                 "Every address below `global_base` belongs to the host. A platform whose host reserves no low memory leaves `global_base` out.",
             ),
             .invalid_memory_size => try report.document.addReflowingTextWithBackticks(
-                "WebAssembly memory is sized in 65536-byte pages, and has to be smaller than 4 GiB so that the address of its end fits in a 32-bit pointer. Leaving `minimum_memory` out sizes memory to fit the program, and leaving `maximum_memory` out sets no limit of its own.",
+                "WebAssembly memory is sized in 65536-byte pages, and has to be smaller than 4 GiB so that the address of its end fits in a 32-bit pointer. Leaving `minimum_memory` out sizes memory to fit the program, and leaving `maximum_memory` out lets memory grow as large as the layout allows.",
             ),
             .invalid_stack_size => try report.document.addReflowingTextWithBackticks(
                 "The stack pointer stays 16-byte aligned, and the stack has to fit in WebAssembly's 4 GiB of memory. Leaving `initial_stack_size` out gives the default stack.",
