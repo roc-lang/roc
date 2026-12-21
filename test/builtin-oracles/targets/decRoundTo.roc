@@ -2,6 +2,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 
 Input := { hi : U64, lo : U64, value_mode : U8, offset_mode : U8, step_raw : U64, step_exp : U8, step_mode : U8, even : Bool }.{
 	parser_for : _
@@ -139,7 +140,7 @@ test! = |input| {
 
 	# Fixed-width scalar result. No heap storage is needed, even on overflow.
 	{ value: result, stats } = Star.measure!("round_to", || Dec.round_to_try(x, options))
-	if stats.allocs != 0 or stats.reallocs != 0 or stats.requested_bytes != 0 {
+	if OraclePolicy.lss_violated(stats.allocs != 0 or stats.reallocs != 0 or stats.requested_bytes != 0) {
 		crash "unexpected allocation in Dec.round_to_try"
 	}
 
