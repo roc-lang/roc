@@ -2442,8 +2442,8 @@ pub fn definitionHandlerNavigatesToBuiltinTypeFromTypeAnnotation() integration_s
 
 /// Verifies document symbols still work after a goto-definition request.
 pub fn documentSymbolsWorksAfterGotoDefinitionRegressionTest() integration_spec.SpecError!void {
-    // Regression test: getDocumentSymbols should use getModuleLookupEnv()
-    // after getDefinitionAtPosition creates a fresh build env.
+    // Regression test: getDocumentSymbols answers from the document's build
+    // after getDefinitionAtPosition has made its own query of it.
     const allocator = test_env.allocator;
     var tmp = test_env.tmpDir(.{});
     defer tmp.cleanup();
