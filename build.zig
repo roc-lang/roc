@@ -4172,9 +4172,7 @@ pub fn build(b: *std.Build) void {
         if (!runs_arm32_eval) {
             step.dependOn(&b.addFail("the arm32 eval steps run the eval runner built for arm32 Linux: configure the build with -Dtarget=arm-linux-musleabihf -Dcpu=generic+v7a+vfp3+neon").step);
         } else if (!no_bin) {
-            const run_eval_arm32 = b.addSystemCommand(&.{ "qemu-arm-static", "-cpu", "cortex-a9" });
-            run_eval_arm32.setName("run eval-test-runner under qemu-arm-static");
-            run_eval_arm32.addArtifactArg(eval_test_exe);
+            const run_eval_arm32 = addArm32Run(b, eval_test_exe);
             if (part != 0) run_eval_arm32.addArgs(&.{ "--partition", std.fmt.comptimePrint("{d}/{d}", .{ part, arm32_eval.parts }) });
             if (eval_run_args.len != 0) run_eval_arm32.addArgs(eval_run_args);
             run_eval_arm32.addPassthruArgs();

@@ -2596,7 +2596,7 @@ const workflows = [_]Workflow{
     // those hosts with no workflow edit.
     .{ .path = ".github/workflows/ci_zig.yml", .runs = .{ .shards_of = &.{ .linux_arm, .macos_intel, .windows_2022 } } },
     // The build and shard steps both sharded files run.
-    .{ .path = ".github/actions/minici-build/action.yml", .runs = .no_shards },
+    .{ .path = pack_action_path, .runs = .no_shards },
     .{ .path = ".github/actions/minici-shard/action.yml", .runs = .no_shards },
     // The Nix dev shell leg that `.github/workflows/ci_zig_nix.yml` runs. It
     // builds what MiniCI runs inside the dev shell; the tests themselves run
@@ -2781,6 +2781,36 @@ fn workflowProblems(allocator: std.mem.Allocator, text: []const u8, runs: Workfl
     return problems.toOwnedSlice(allocator);
 }
 
+const pack_action_path = ".github/actions/minici-build/action.yml";
+
+/// How many shards that restore a build artifact the host with the most has.
+/// `minici-build` packs one slot for each.
+fn packSlotsNeeded() usize {
+    var most: usize = 0;
+    for (std.enums.values(Host)) |host| {
+        var count: usize = 0;
+        for (shards) |shard| count += @intFromBool(shard.host == host and shard.lane.needsBuildCi());
+        most = @max(most, count);
+    }
+    return most;
+}
+
+/// Whether `text`, the `minici-build` action, packs exactly slots 0 to
+/// `needed` - 1, in order, each as one of `needed` slots.
+fn packsEverySlot(allocator: std.mem.Allocator, text: []const u8, needed: usize) !bool {
+    var next: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (!std.mem.startsWith(u8, line, "with: { slot: ")) continue;
+        const expected = try std.fmt.allocPrint(allocator, "with: {{ slot: {d}, slots: {d} }}", .{ next, needed });
+        defer allocator.free(expected);
+        if (!std.mem.eql(u8, line, expected)) return false;
+        next += 1;
+    }
+    return next == needed;
+}
+
 fn containsHost(hosts: []const Host, host: Host) bool {
     for (hosts) |candidate| {
         if (candidate == host) return true;
@@ -2799,6 +2829,11 @@ fn verifyWorkflows(allocator: std.mem.Allocator, io: std.Io) !void {
         const problems = try workflowProblems(allocator, text, workflow.runs);
         for (problems) |problem| std.debug.print("MiniCI workflow error in `{s}`: {s}\n", .{ workflow.path, problem });
         if (problems.len != 0) {
+            failed = true;
+            continue;
+        }
+        if (std.mem.eql(u8, workflow.path, pack_action_path) and !try packsEverySlot(allocator, text, packSlotsNeeded())) {
+            std.debug.print("MiniCI workflow error in `{s}`: it must pack slots 0 to {d}, each with `slots: {d}`, one per shard of the host with the most\n", .{ workflow.path, packSlotsNeeded() - 1, packSlotsNeeded() });
             failed = true;
             continue;
         }
@@ -3255,6 +3290,15 @@ test "MiniCI source lane holds only checks and needs no build" {
     for (jobs) |job| {
         if (job.placement == .source) try std.testing.expect(isCheckJob(job.name));
     }
+}
+
+test "packsEverySlot wants one slot per shard, each with the right total" {
+    const allocator = std.testing.allocator;
+    const two = "  with: { slot: 0, slots: 2 }\n  with: { slot: 1, slots: 2 }\n";
+    try std.testing.expect(try packsEverySlot(allocator, two, 2));
+    try std.testing.expect(!try packsEverySlot(allocator, two, 3));
+    try std.testing.expect(!try packsEverySlot(allocator, two, 1));
+    try std.testing.expect(!try packsEverySlot(allocator, "  with: { slot: 0, slots: 2 }\n", 2));
 }
 
 test "parseMiniArgs selects a CI shard by name" {

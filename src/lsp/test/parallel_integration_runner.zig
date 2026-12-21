@@ -451,6 +451,7 @@ pub fn main(init: std.process.Init) RunnerMainError!void {
         printUsage();
         return err;
     };
+    args.rejectPartition();
 
     if (args.help_requested) {
         printUsage();

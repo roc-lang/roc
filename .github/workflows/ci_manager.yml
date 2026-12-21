@@ -30,7 +30,7 @@ name: CI Manager
 #   static-checks ────────────────────────────┐ (gates macOS + Windows)
 #   check-changes ─┬─> linux-extra-checks     │
 #                  ├─> fuzz-link-check        │
-#                  ├─> minici-build-linux ───>│ minici-linux   (9 shards)
+#                  ├─> minici-build-linux ───>│ minici-linux   (10 shards)
 #                  ├─> minici-build-macos <───┤ minici-macos   (4 shards)
 #                  └─> minici-build-windows <─┘ minici-windows (6 shards)
 #   everything above ─> finish (the only required check)

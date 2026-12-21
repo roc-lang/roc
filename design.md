@@ -35126,27 +35126,30 @@ out, but qemu's Cortex-A9 has it.
   `arm32musl` with the dev backend, runs under qemu: its host reports
   whether the result slot of a 16-aligned record is 16-aligned, at several
   call depths.
-- Files without a platform header, built for `arm32musl` with the dev backend
-  against the default platform, run under qemu: one prints the arguments it
-  was started with, and one calls the float routines the compiler-rt carrier
-  supplies. The CLI tests build a hello-world file and the float file for
-  `arm32musl` and `arm32linux` on every host, and run them on an arm32 host.
+- The CLI tests build files without a platform header against the default
+  platform: a hello-world file, and one that calls float routines. They build
+  for `arm32musl` on every host and for `arm32linux` on Linux hosts, and run
+  the programs on an arm32 host or, where it is installed, under
+  `qemu-arm-static`.
 - The CLI tests build a program with about 37 MB of code for `arm32musl`, more
   than a call reaches, and run it on an arm32 host or, where it is installed,
-  under `qemu-arm-static`.
+  under `qemu-arm-static`. A second, smaller program does the same with a
+  lowered call reach.
 - `zig build run-check-arm32-programs` (`ci/check_arm32_programs.sh`) builds
   the int app, the SIMD corpus, the stack alignment test, the C ABI call-shape
-  test (`test/fx/abi_call_shapes.roc`), the fx greeting and the two headerless
-  files for `arm32musl`, and runs them under qemu.
+  test (`test/fx/abi_call_shapes.roc`), the fx greeting and a headerless file
+  that prints its arguments for `arm32musl`, and runs them under qemu.
 - `zig build run-test-cli-glue-arm32` runs the five glue platforms' Zig, Rust
   and C hosts, built for `arm32musl`, under qemu.
 - `zig build run-test-cli -- --cross-target=arm32musl --cross-opt=dev` builds
   the CLI platform tests for arm32 locally.
 
-MiniCI runs every check above on every pull request. The encoding-oracle check
-and link smoke are source checks. The rest need qemu-arm-static, so they run
-on Linux x86_64 only, in the `linux-arm32` and `linux-arm32-unit` shards and
-one `linux-arm32-eval-<k>` shard per eval part. Other hosts skip them.
+MiniCI runs these checks on every pull request, except `--cross-target`,
+which is for local use. The encoding-oracle check and link smoke are source
+checks, and the CLI tests are part of `run-test-cli`. The others are Linux
+jobs, most of which need qemu-arm-static. CI runs them on x86_64, in the
+`linux-arm32` and `linux-arm32-unit` shards and one `linux-arm32-eval-<k>`
+shard per eval part.
 `ci_cross_compile.yml` builds the int and fx apps for `arm32musl` from the
 macOS and Windows hosts each night through `nightly_gate.yml`, and runs those
 int apps under qemu.

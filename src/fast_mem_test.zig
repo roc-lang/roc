@@ -35,7 +35,7 @@ test "memset uses only the low byte of a C caller's fill value" {
     // The signature C callers use, called through a pointer so that the
     // compiler can't see the callee.
     const CMemset = *const fn (?[*]u8, c_int, usize) callconv(.c) ?[*]u8;
-    var c_memset: CMemset = @ptrCast(&memset);
+    var c_memset: CMemset = &memset;
     _ = &c_memset;
     for (0..64) |len| {
         var buffer: [64]u8 = @splat(0);

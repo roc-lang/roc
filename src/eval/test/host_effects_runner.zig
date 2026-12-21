@@ -1124,6 +1124,7 @@ pub fn main(init: std.process.Init) RunnerMainError!void {
     var args_arena = collections.SingleThreadArena.init(gpa);
     defer args_arena.deinit();
     const cli = try harness.parseStandardArgs(args_arena.allocator(), init.minimal.args);
+    cli.rejectPartition();
 
     if (cli.help_requested) {
         printHelp();
