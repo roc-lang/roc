@@ -52,6 +52,9 @@ pub const LinuxEmit = Emit(.arm32_aapcs_vfp);
 /// ABI-parameterized CodeGen function. Use CodeGen(abi) to get a specialized type.
 pub const CodeGen = @import("CodeGen.zig").CodeGen;
 
+/// Where a call in arm32 code ends up, for tests.
+pub const callTarget = @import("CodeGen.zig").callTarget;
+
 /// The generated encoding tests, pulled in by this module's test.
 const encoding_oracle_tests = @import("encoding_oracle_tests.zig");
 
