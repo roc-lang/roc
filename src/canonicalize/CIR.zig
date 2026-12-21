@@ -787,6 +787,14 @@ pub const IntValue = struct {
     }
 };
 
+/// Whether an `expect` statement may run effects.
+pub const ExpectKind = enum(u32) {
+    /// `expect`: a pure condition.
+    pure,
+    /// `expect!`: an effectful condition, a top-level statement only.
+    effectful,
+};
+
 /// Which iteration protocol a source `for` loop uses.
 pub const ForKind = enum(u32) {
     /// `for`: calls `iter` on the operand and pulls items with the pure `next`.
