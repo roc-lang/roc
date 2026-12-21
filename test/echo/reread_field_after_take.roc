@@ -49,6 +49,40 @@ set_or_reread = |pair, i| {
     }
 }
 
+# A record whose only refcounted field is the one read twice.
+Single : { items : List(U64), n : U64 }
+
+make_single : U64 -> Single
+make_single = |n| { items: [1, 2, 3 + n], n }
+
+set_or_reread_single : Single, U64 -> List(U64)
+set_or_reread_single = |single, i| {
+    p = single.items
+    if i < List.len(p) {
+        match List.set(p, i, 7) {
+            Ok(updated) => updated
+            Err(_) => single.items
+        }
+    } else {
+        single.items
+    }
+}
+
+# The later read is only borrowed, after the update consumed the first read.
+set_then_borrow : Pair -> { updated : List(U64), first : U64 }
+set_then_borrow = |pair| {
+    p = pair.items
+    updated = match List.set(p, 0, 99) {
+        Ok(list) => list
+        Err(_) => []
+    }
+    first = match List.first(pair.items) {
+        Ok(value) => value
+        Err(_) => 0
+    }
+    { updated, first }
+}
+
 # The record is used whole after the first read, so that read cannot take the
 # field, and the later read reads the record again.
 set_after_whole_use : Pair -> { updated : List(U64), whole : Pair, again : List(U64) }
@@ -73,5 +107,9 @@ main! = |args| {
     echo!("${Str.inspect(both.updated)} ${Str.inspect(both.original)} ${Str.inspect(in_bounds)} ${Str.inspect(out_of_bounds)}\n")
     echo!("${Str.inspect(declined.updated)} ${Str.inspect(declined.whole.items)} ${Str.inspect(declined.again)}\n")
     echo!("${Str.inspect(before.updated)} ${Str.inspect(before.original)}\n")
+    single_in = set_or_reread_single(make_single(n), 1)
+    single_out = set_or_reread_single(make_single(n), 10)
+    borrowed = set_then_borrow(make(n))
+    echo!("${Str.inspect(single_in)} ${Str.inspect(single_out)} ${Str.inspect(borrowed.updated)} ${Str.inspect(borrowed.first)}\n")
     Ok({})
 }

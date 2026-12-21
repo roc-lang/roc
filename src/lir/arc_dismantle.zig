@@ -4036,10 +4036,10 @@ fn representativeHoldsTake(
     return false;
 }
 
-/// The place link a reference read has once projection aliases are
-/// materialized: a projection whose representative holds a committed take
-/// links as an alias of that representative, and every other read keeps its
-/// own link.
+/// The place link a reference read has once projection aliases and rereads
+/// are materialized: a projection whose representative holds a committed
+/// take, and a committed reread, link as aliases of their representatives,
+/// and every other read keeps its own link.
 fn materializedPlaceLink(
     store: *const LirStore,
     layouts: *const layout_mod.Store,
@@ -4049,9 +4049,13 @@ fn materializedPlaceLink(
     path_takes: *const PathTakes,
     projected_container: []const OptionalU32,
     projected_stmt: []const OptionalU32,
+    reread_aliases: *const std.AutoArrayHashMapUnmanaged(u32, RereadAlias),
     read: PlaceRead,
 ) ?PlaceLink {
     const assign = store.getCFStmtImmediate(@fromBackingInt(read.stmt)).assign_ref;
+    if (reread_aliases.get(read.stmt)) |alias| {
+        return placeLinkOf(store, layouts, solution, read.stmt, .{ .target = assign.target, .op = LIR.RefOp.local(alias.representative) });
+    }
     const target_index = @backingInt(assign.target);
     const representative = projected_container[target_index].get() orelse return read.link;
     if (representative == target_index or projected_stmt[target_index].get() != read.stmt) return read.link;
@@ -5918,12 +5922,12 @@ pub fn compute(
             // manufacturing a second one. Discover the component's places to
             // a fixpoint over complete projections and transparent aliases.
             // A projection that materializes as an alias of its committed
-            // representative links as that alias.
+            // representative, and a committed reread, link as those aliases.
             place_edges.clearRetainingCapacity();
             component_place_keys.clearRetainingCapacity();
             for (scc_place_reads) |read_index| {
                 const read = all_place_reads.items[read_index];
-                const link = materializedPlaceLink(store, layouts, &analysis, solution, &result, &path_takes, projected_container, projected_stmt, read) orelse continue;
+                const link = materializedPlaceLink(store, layouts, &analysis, solution, &result, &path_takes, projected_container, projected_stmt, &reread_aliases, read) orelse continue;
                 try place_edges.add(gpa, link.source, .{
                     .source = link.source,
                     .target = link.target,
