@@ -12,6 +12,10 @@ Calls := [].{
 	## A `U64` member makes the struct 8-aligned, as Zig assumes.
 	Wide := { a : U64, b : U32 }
 
+	## 80 bytes, 16-aligned: longer than 64 bytes, so Zig starts it at a
+	## multiple of 16 bytes.
+	Large := { price : Dec, tax : Dec, tip : Dec, total : Dec, id : U32 }
+
 	## Affected: the struct starts at r1, after the result pointer.
 	greet! : Named => Str
 
@@ -22,6 +26,14 @@ Calls := [].{
 	## Affected: the padded struct starts at r1, after the result pointer.
 	padded! : Padded => Str
 
+	## Affected: the large struct starts at r2, and Zig puts all of it on the
+	## stack.
+	large! : U32, Large => {}
+
+	## Affected: the ninth `F64` is on the stack, so all of the `I128` goes
+	## there too. Zig puts its first half in r2-r3.
+	i128_after_floats! : F64, F64, F64, F64, F64, F64, F64, F64, F64, U32, I128 => {}
+
 	## Unaffected: a flat struct of the same size at r1.
 	flat! : Flat => Str
 
@@ -30,6 +42,15 @@ Calls := [].{
 
 	## Unaffected: an 8-aligned struct starts at an even register anyway.
 	wide! : Wide => Str
+
+	## Unaffected: the large struct starts at r0, a multiple of 16 bytes.
+	large_only! : Large => {}
+
+	## Unaffected: a `Dec` is a struct, which Zig does not place word by word.
+	dec_after_floats! : F64, F64, F64, F64, F64, F64, F64, F64, F64, U32, Dec => {}
+
+	## Unaffected: with the stack empty, an `I128` may be split.
+	i128_after_u32! : U32, I128 => {}
 
 	## Unaffected: a box is a pointer.
 	boxed! : Box(Named) => Str

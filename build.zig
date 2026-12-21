@@ -3641,15 +3641,33 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = zig_struct_args_dir.path(b, "roc_platform_abi.zig"),
             });
             build_check_glue_abi_step.dependOn(&struct_args_lock_obj.step);
+
+            // In a test build the generated file cannot see the root's list of
+            // hosted functions written in C, and must compile without it.
+            if (lock_target.target.result.cpu.arch == .arm) {
+                const struct_args_lock_test = b.addTest(.{
+                    .name = b.fmt("glue_zig_arm32_struct_args_test_{s}", .{lock_target.name}),
+                    .root_module = struct_args_lock_obj.root_module,
+                });
+                build_check_glue_abi_step.dependOn(&struct_args_lock_test.step);
+            }
         }
 
-        // Zig 0.17 passes some struct arguments off the C ABI on 32-bit Arm,
-        // and the generated Zig refuses them there. Each of these compiles
-        // must stop with the refusal for the symbol it names. They are
-        // commands, so they belong to the run step.
-        const struct_args_refusals = [_]struct { root: []const u8, message: []const u8 }{
-            .{ .root = "test/glue/arm32-zig-struct-args/compile_error_hosted.zig", .message = "roc_greet (Calls.greet!): Zig 0.17 cannot implement this hosted function on 32-bit Arm." },
-            .{ .root = "test/glue/arm32-zig-struct-args/compile_error_provided.zig", .message = "roc_named_result (named_result): Zig 0.17 cannot call this Roc function on 32-bit Arm." },
+        // Zig 0.17 passes some arguments off the C ABI on 32-bit Arm, and the
+        // generated Zig refuses them there. Each of these compiles must stop
+        // with the refusal for every symbol it names. They are commands, so
+        // they belong to the run step.
+        const struct_args_refusals = [_]struct { root: []const u8, messages: []const []const u8 }{
+            .{ .root = "test/glue/arm32-zig-struct-args/compile_error_hosted.zig", .messages = &.{
+                "roc_greet (Calls.greet!): Zig 0.17 cannot implement this hosted function on 32-bit Arm.",
+                "roc_then_u32 (Calls.then_u32!): Zig 0.17 cannot implement this hosted function on 32-bit Arm.",
+                "roc_padded (Calls.padded!): Zig 0.17 cannot implement this hosted function on 32-bit Arm.",
+                "roc_large (Calls.large!): Zig 0.17 cannot implement this hosted function on 32-bit Arm.",
+                "roc_i128_after_floats (Calls.i128_after_floats!): Zig 0.17 cannot implement this hosted function on 32-bit Arm.",
+            } },
+            .{ .root = "test/glue/arm32-zig-struct-args/compile_error_provided.zig", .messages = &.{
+                "roc_named_result (named_result): Zig 0.17 cannot call this Roc function on 32-bit Arm.",
+            } },
         };
         // The expects in ZigGlue.roc pin where each argument lands both ways.
         const run_zig_glue_expects = b.addRunArtifact(roc_exe);
@@ -3660,11 +3678,11 @@ pub fn build(b: *std.Build) void {
         run_check_glue_abi_step.dependOn(&run_zig_glue_expects.step);
 
         for (struct_args_refusals) |refusal| {
-            const compile_refusal = b.addSystemCommand(&.{ "zig", "build-obj", "-fno-emit-bin", "-target", "arm-linux-musleabihf", "-mcpu=generic+v7a+vfp3+neon", "--dep", "glue_abi" });
+            const compile_refusal = b.addSystemCommand(&.{ b.graph.zig_exe, "build-obj", "-fno-emit-bin", "-target", "arm-linux-musleabihf", "-mcpu=generic+v7a+vfp3+neon", "--dep", "glue_abi" });
             compile_refusal.addPrefixedFileArg("-Mroot=", b.path(refusal.root));
             compile_refusal.addPrefixedFileArg("-Mglue_abi=", zig_struct_args_dir.path(b, "roc_platform_abi.zig"));
             compile_refusal.expectExitCode(1);
-            compile_refusal.addCheck(.{ .expect_stderr_match = refusal.message });
+            for (refusal.messages) |message| compile_refusal.addCheck(.{ .expect_stderr_match = message });
             run_check_glue_abi_step.dependOn(&compile_refusal.step);
         }
 

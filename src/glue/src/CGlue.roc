@@ -1053,7 +1053,7 @@ generate_c_header = |hosted_functions, type_table, provides_list, duplicate_name
 	header_guard_top
 		.concat(includes_section)
 		.concat(extern_c_start)
-		.concat(core_types_section(type_table_uses_vectors(type_table)))
+		.concat(core_types_section(type_table.uses_vectors()))
 		.concat(type_decls)
 		.concat(type_aliases)
 		.concat(hosted_fn_infrastructure)
@@ -1794,25 +1794,6 @@ extern_c_end =
 header_guard_bottom : Str
 header_guard_bottom =
 	"#endif /* ROC_PLATFORM_ABI_H */\n"
-
-## Whether the platform exchanges any SIMD vector with Roc.
-type_table_uses_vectors : TypeTable -> Bool
-type_table_uses_vectors = |type_table|
-	List.any(
-		type_table.entries(),
-		|type_info|
-			match type_info.repr {
-				RocU8x16 => Bool.True
-				RocI8x16 => Bool.True
-				RocU16x8 => Bool.True
-				RocI16x8 => Bool.True
-				RocU32x4 => Bool.True
-				RocI32x4 => Bool.True
-				RocU64x2 => Bool.True
-				RocI64x2 => Bool.True
-				_ => Bool.False
-			},
-	)
 
 ## The header's core Roc types. On 32-bit Arm without NEON, which has no vector
 ## types, the vector declarations are left out unless `uses_vectors`, so a C
