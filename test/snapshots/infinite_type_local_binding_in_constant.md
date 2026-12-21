@@ -152,9 +152,9 @@ n = d.len()
 ~~~clojure
 (inferred-types
 	(defs
-		(patt (type "Error"))
+		(patt (type "Dict(I64, Error)"))
 		(patt (type "U64")))
 	(expressions
-		(expr (type "Error"))
+		(expr (type "Dict(I64, Error)"))
 		(expr (type "U64"))))
 ~~~
