@@ -6833,11 +6833,25 @@ pub const ReportBuilder = struct {
             return report;
         }
 
-        try D.renderSlice(&.{
-            D.bytes("The"),
-            D.bytes("crash").withAnnotation(.keyword),
-            D.bytes("happened with this message:"),
-        }, self, &report);
+        if (data.failure_region) |failure_region| {
+            // The definition called a function of this module whose body
+            // crashed, so show the crash after the definition.
+            try D.renderSlice(&.{
+                D.bytes("The"),
+                D.bytes("crash").withAnnotation(.keyword),
+                D.bytes("happened here:"),
+            }, self, &report);
+            try report.document.addLineBreak();
+            try self.addSourceRegionOf(&report.document, failure_region, .error_highlight);
+            try report.document.addLineBreak();
+            try D.renderSlice(&.{D.bytes("with this message:")}, self, &report);
+        } else {
+            try D.renderSlice(&.{
+                D.bytes("The"),
+                D.bytes("crash").withAnnotation(.keyword),
+                D.bytes("happened with this message:"),
+            }, self, &report);
+        }
         try report.document.addLineBreaks(2);
         try report.document.addCodeBlock(owned_message);
 
@@ -6852,7 +6866,8 @@ pub const ReportBuilder = struct {
             self.problems.getExtraString(data.message),
         );
 
-        // Add source region highlighting - shows the expect expression with syntax highlighting
+        // The expect itself, or the definition whose evaluation failed it when
+        // the expect is in a function that definition called.
         try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
         try report.document.addLineBreaks(2);
         if (data.origin) |origin| {
@@ -6869,6 +6884,18 @@ pub const ReportBuilder = struct {
                 origin_docs[1],
                 D.bytes("with this message:"),
             }, self, &report);
+        } else if (data.failure_region) |failure_region| {
+            // The definition called a function of this module whose body
+            // failed the expect, so show the expect after the definition.
+            try D.renderSlice(&.{
+                D.bytes("The"),
+                D.bytes("expect").withAnnotation(.keyword),
+                D.bytes("failed here:"),
+            }, self, &report);
+            try report.document.addLineBreak();
+            try self.addSourceRegionOf(&report.document, failure_region, .error_highlight);
+            try report.document.addLineBreak();
+            try D.renderSlice(&.{D.bytes("with this message:")}, self, &report);
         } else {
             try D.renderSlice(&.{
                 D.bytes("The"),

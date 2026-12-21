@@ -447,7 +447,15 @@ pub const ComptimeOrigin = struct {
 /// A crash that occurred during compile-time evaluation
 pub const ComptimeCrash = struct {
     message: ExtraStringIdx,
+    /// The definition whose compile-time evaluation crashed, or the crash
+    /// itself when it lies inside that definition's source.
     region: base.Region,
+    /// Where, in this module's source, the crash happened when that is
+    /// outside the definition's source (in a helper function the definition
+    /// called); the report shows it after the definition. Null when the
+    /// crash lies inside the definition, or in another module (see
+    /// `origin`).
+    failure_region: ?base.Region = null,
     /// See `ComptimeOrigin`.
     origin: ?ComptimeOrigin = null,
 
@@ -490,7 +498,11 @@ pub const ComptimeInvalidInterpolation = struct {
 /// An expect that failed during compile-time evaluation
 pub const ComptimeExpectFailed = struct {
     message: ExtraStringIdx,
+    /// The definition whose compile-time evaluation failed the expect, or
+    /// the expect itself when it lies inside that definition's source.
     region: base.Region,
+    /// See `ComptimeCrash.failure_region`.
+    failure_region: ?base.Region = null,
     /// See `ComptimeOrigin`. Reachable cross-module: an inline `expect`
     /// inside a `??` field default fails while the consuming module's
     /// compile-time root evaluates the inlined copy.
