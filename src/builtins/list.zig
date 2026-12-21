@@ -1201,8 +1201,29 @@ pub fn listAppendSublist(
     }
     const original_len = list.len();
     const start: usize = @intCast(start_u64);
+    const source = src.bytes.? + start * element_width;
+    const prefix_bytes = original_len * element_width;
+    const range_bytes = count * element_width;
 
-    var output = listReserveForAppend(
+    // The source may be another view of the destination's allocation, with its
+    // own start and length. Growing the destination may free that allocation,
+    // and keeps only the destination's own items, as the output's prefix. A
+    // range within those items is read from the prefix. Any other range of the
+    // allocation is copied before the destination's reference is released.
+    const same_allocation = list.getAllocationDataPtr(roc_ops) == src.getAllocationDataPtr(roc_ops);
+    const prefix_offset: ?usize = if (same_allocation and @intFromPtr(source) >= @intFromPtr(list.bytes.?) and
+        @intFromPtr(source) + range_bytes <= @intFromPtr(list.bytes.?) + prefix_bytes)
+        @intFromPtr(source) - @intFromPtr(list.bytes.?)
+    else
+        null;
+    const copies_both = same_allocation and prefix_offset == null;
+
+    var output = if (copies_both) blk: {
+        const capacity = amortizedCapacity(list, original_len +| count, element_width, update_mode, roc_ops);
+        const fresh = RocList.allocateWithCapacity(alignment, original_len, capacity, element_width, elements_refcounted, roc_ops);
+        @memcpy(fresh.bytes.?[0..prefix_bytes], list.bytes.?[0..prefix_bytes]);
+        break :blk fresh;
+    } else listReserveForAppend(
         list,
         alignment,
         len_u64,
@@ -1216,20 +1237,20 @@ pub fn listAppendSublist(
         roc_ops,
     );
     const base = output.bytes.?;
-    // When the source aliases the destination, the reserve above may have
-    // moved (and freed) the destination's old allocation. The old contents
-    // survive as the output's prefix, so read the range from there.
-    const src_ptr = if (src.bytes == list.bytes) base else src.bytes.?;
-    @memcpy(
-        (base + original_len * element_width)[0 .. count * element_width],
-        (src_ptr + start * element_width)[0 .. count * element_width],
-    );
+    const range = if (prefix_offset) |offset| base + offset else source;
+    @memcpy((base + prefix_bytes)[0..range_bytes], range[0..range_bytes]);
 
     if (elements_refcounted) {
         var i: usize = 0;
         while (i < count) : (i += 1) {
             inc(inc_context, base + (original_len + i) * element_width);
         }
+    }
+
+    // The appended items hold their own references by now, so releasing the
+    // original cannot free them.
+    if (copies_both) {
+        list.releaseAfterCopyingElements(base, alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops);
     }
 
     output.length = original_len + count;
@@ -3678,6 +3699,205 @@ test "listAppendSublist on an exclusive list grows geometrically in place" {
     try std.testing.expectEqual(@as(usize, 1000), items.len());
     try std.testing.expect(reallocations <= 8);
     items.decref(@alignOf(u8), @sizeOf(u8), false, null, rcNone, ops);
+}
+
+/// Retains and releases the heap strings of an aliasing test's lists, and
+/// counts both.
+const AliasTestStrs = struct {
+    ops: *RocOps,
+    incs: usize = 0,
+    decs: usize = 0,
+
+    fn inc(context: ?*anyopaque, element: ?[*]u8) callconv(.c) void {
+        const self: *AliasTestStrs = @ptrCast(@alignCast(context.?));
+        const str: *RocStr = @ptrCast(@alignCast(element.?));
+        str.incref(1, self.ops);
+        self.incs += 1;
+    }
+
+    fn dec(context: ?*anyopaque, element: ?[*]u8) callconv(.c) void {
+        const self: *AliasTestStrs = @ptrCast(@alignCast(context.?));
+        const str: *RocStr = @ptrCast(@alignCast(element.?));
+        str.decref(self.ops);
+        self.decs += 1;
+    }
+
+    /// The contents of item `index`, too long for a small string.
+    fn bytesFor(index: usize, buf: *[64]u8) []const u8 {
+        const text = "item __ of a list of heap strings";
+        std.debug.assert(index < 100);
+        @memcpy(buf[0..text.len], text);
+        buf[5] = '0' + @as(u8, @intCast(index / 10));
+        buf[6] = '0' + @as(u8, @intCast(index % 10));
+        return buf[0..text.len];
+    }
+};
+
+const alias_test_len = 64;
+
+/// A view of a backing list: the whole list, the whole list with its length
+/// cut to `shortened` in place, or a seamless slice of it.
+const AliasTestView = union(enum) {
+    whole,
+    shortened: usize,
+    slice: struct { start: usize, len: usize },
+
+    fn of(view: AliasTestView, backing: RocList, width: usize, refcounted: bool, ops: *RocOps) RocList {
+        return switch (view) {
+            .whole => backing,
+            .shortened => |len| .{ .bytes = backing.bytes, .length = len, .capacity_or_alloc_ptr = backing.capacity_or_alloc_ptr },
+            .slice => |slice| listSublistBorrowed(backing, width, slice.start, slice.len, refcounted, ops),
+        };
+    }
+
+    fn start(view: AliasTestView) usize {
+        return switch (view) {
+            .whole, .shortened => 0,
+            .slice => |slice| slice.start,
+        };
+    }
+};
+
+fn expectAliasTestItems(comptime T: type, list: RocList, dest_start: usize, dest_len: usize, src_start: usize) error{ TestUnexpectedResult, TestExpectedEqual }!void {
+    for (list.elements(T).?[0..list.len()], 0..) |item, i| {
+        const index = if (i < dest_len) dest_start + i else src_start + (i - dest_len);
+        if (T == RocStr) {
+            var buf: [64]u8 = undefined;
+            try std.testing.expect(item.eqlSlice(AliasTestStrs.bytesFor(index, &buf)));
+        } else {
+            try std.testing.expectEqual(@as(T, @intCast(index)), item);
+        }
+    }
+}
+
+/// Appends `count` items of `src` from `start` onto `dest`, both views of one
+/// list. When `shared`, the backing list holds its own reference and must
+/// survive unchanged; otherwise the destination consumes the only one.
+fn expectAppendSublistOfSameAllocation(
+    comptime T: type,
+    dest: AliasTestView,
+    src: AliasTestView,
+    start: usize,
+    count: usize,
+    shared: bool,
+    spare: usize,
+) error{ TestUnexpectedResult, TestExpectedEqual }!void {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+    const ops = test_env.getOps();
+
+    const refcounted = T == RocStr;
+    const width = @sizeOf(T);
+    const alignment = @alignOf(T);
+    var strs: AliasTestStrs = .{ .ops = ops };
+    const context: ?*anyopaque = if (refcounted) &strs else null;
+    const inc: Inc = if (refcounted) AliasTestStrs.inc else rcNone;
+    const dec: Dec = if (refcounted) AliasTestStrs.dec else rcNone;
+
+    const backing = RocList.allocateWithCapacity(alignment, alias_test_len, alias_test_len + spare, width, refcounted, ops);
+    for (backing.elements(T).?[0..alias_test_len], 0..) |*item, i| {
+        if (T == RocStr) {
+            var buf: [64]u8 = undefined;
+            item.* = RocStr.fromSlice(AliasTestStrs.bytesFor(i, &buf), ops);
+        } else {
+            item.* = @intCast(i);
+        }
+    }
+
+    if (shared) backing.incref(1, refcounted, ops);
+    const dest_list = dest.of(backing, width, refcounted, ops);
+    const src_list = src.of(backing, width, refcounted, ops);
+    const update_mode: UpdateMode = if (shared) .Immutable else .InPlace;
+    const result = listAppendSublist(dest_list, src_list, start, count, alignment, width, refcounted, context, inc, context, dec, update_mode, ops);
+
+    try std.testing.expectEqual(dest_list.len() + count, result.len());
+    try std.testing.expect(!result.isSeamlessSlice());
+    try std.testing.expect(result.isUnique(ops));
+    try expectAliasTestItems(T, result, dest.start(), dest_list.len(), src.start() + start);
+
+    if (shared) {
+        // The copy takes the amortized growth step from the items it copies.
+        const growth = utils.geometricGrowth(dest_list.len(), width);
+        try std.testing.expectEqual(@max(result.len(), growth), result.getCapacity());
+        // Every item of the result is a new reference next to the backing's.
+        try std.testing.expect(backing.isUnique(ops));
+        try std.testing.expectEqual(if (refcounted) result.len() else 0, strs.incs);
+        try std.testing.expectEqual(@as(usize, 0), strs.decs);
+    } else {
+        // The destination's items move, so only the appended ones are
+        // retained, and the items outside its window are released.
+        try std.testing.expectEqual(if (refcounted) count else 0, strs.incs);
+        try std.testing.expectEqual(if (refcounted) alias_test_len - dest_list.len() else 0, strs.decs);
+    }
+
+    // Releasing the result leaves the backing's items readable.
+    result.decref(alignment, width, refcounted, context, dec, ops);
+    if (shared) {
+        try expectAliasTestItems(T, backing, 0, alias_test_len, 0);
+        backing.decref(alignment, width, refcounted, context, dec, ops);
+    }
+    if (refcounted) try std.testing.expectEqual(alias_test_len + strs.incs, strs.decs);
+    try std.testing.expectEqual(@as(usize, 0), test_env.getAllocationCount());
+}
+
+const AliasTestCase = struct { dest: AliasTestView, src: AliasTestView, start: usize, count: usize };
+
+fn expectAppendSublistAliasCases(cases: []const AliasTestCase) error{ TestUnexpectedResult, TestExpectedEqual }!void {
+    for (cases) |case| {
+        for ([_]bool{ true, false }) |shared| {
+            // An exclusive list cut short in place has released the items
+            // past its new end, so there is no range there to read. A shared
+            // list is cut in place only when ARC wrongly claims it is unique.
+            if (!shared and case.dest == .shortened) continue;
+            for ([_]usize{ 0, alias_test_len }) |spare| {
+                inline for (.{ u8, u32, RocStr }) |T| {
+                    try expectAppendSublistOfSameAllocation(T, case.dest, case.src, case.start, case.count, shared, spare);
+                }
+            }
+        }
+    }
+}
+
+test "listAppendSublist onto a slice reads the range from a sibling view of its allocation" {
+    try expectAppendSublistAliasCases(&.{
+        // The views start together, but the range lies past the destination.
+        .{ .dest = .{ .slice = .{ .start = 0, .len = 2 } }, .src = .whole, .start = 40, .count = 8 },
+        .{ .dest = .{ .slice = .{ .start = 0, .len = 2 } }, .src = .{ .slice = .{ .start = 0, .len = 60 } }, .start = 40, .count = 8 },
+        .{ .dest = .{ .slice = .{ .start = 0, .len = 4 } }, .src = .whole, .start = 2, .count = 6 },
+        // The source starts after, before and inside the destination.
+        .{ .dest = .{ .slice = .{ .start = 10, .len = 4 } }, .src = .{ .slice = .{ .start = 30, .len = 20 } }, .start = 5, .count = 6 },
+        .{ .dest = .{ .slice = .{ .start = 30, .len = 10 } }, .src = .{ .slice = .{ .start = 5, .len = 15 } }, .start = 2, .count = 9 },
+        .{ .dest = .{ .slice = .{ .start = 10, .len = 10 } }, .src = .{ .slice = .{ .start = 15, .len = 15 } }, .start = 0, .count = 10 },
+        // The range starts before the destination and runs into it, and
+        // starts in the destination and runs past its end.
+        .{ .dest = .{ .slice = .{ .start = 10, .len = 10 } }, .src = .whole, .start = 6, .count = 8 },
+        .{ .dest = .{ .slice = .{ .start = 10, .len = 10 } }, .src = .whole, .start = 16, .count = 8 },
+        // The range misses the destination by one item at either edge, and
+        // fills it exactly.
+        .{ .dest = .{ .slice = .{ .start = 10, .len = 10 } }, .src = .whole, .start = 9, .count = 5 },
+        .{ .dest = .{ .slice = .{ .start = 10, .len = 10 } }, .src = .whole, .start = 16, .count = 5 },
+        .{ .dest = .{ .slice = .{ .start = 10, .len = 10 } }, .src = .whole, .start = 10, .count = 10 },
+        // The views are the same window.
+        .{ .dest = .{ .slice = .{ .start = 10, .len = 10 } }, .src = .{ .slice = .{ .start = 10, .len = 10 } }, .start = 3, .count = 5 },
+    });
+}
+
+test "listAppendSublist onto a whole list reads the range from a view of that list" {
+    try expectAppendSublistAliasCases(&.{
+        .{ .dest = .whole, .src = .whole, .start = 0, .count = alias_test_len },
+        .{ .dest = .whole, .src = .whole, .start = 40, .count = 8 },
+        .{ .dest = .whole, .src = .{ .slice = .{ .start = 0, .len = 10 } }, .start = 2, .count = 4 },
+        .{ .dest = .whole, .src = .{ .slice = .{ .start = 30, .len = 20 } }, .start = 5, .count = 6 },
+        .{ .dest = .whole, .src = .{ .slice = .{ .start = 50, .len = 14 } }, .start = 0, .count = 14 },
+    });
+}
+
+test "listAppendSublist onto a list shorter than its allocation reads the range from a view past its end" {
+    try expectAppendSublistAliasCases(&.{
+        .{ .dest = .{ .shortened = 12 }, .src = .{ .slice = .{ .start = 12, .len = 12 } }, .start = 2, .count = 2 },
+        .{ .dest = .{ .shortened = 12 }, .src = .whole, .start = 10, .count = 4 },
+        .{ .dest = .{ .shortened = 12 }, .src = .whole, .start = 3, .count = 4 },
+    });
 }
 
 test "listPrepend basic functionality" {
