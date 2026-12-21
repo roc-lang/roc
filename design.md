@@ -20698,7 +20698,13 @@ is filed per strategy only because of its stored images, Stored Images).
   (`test/fx-open/rejected_quote_in_main_result.roc`); when the binding is
   a value such as `main! = run!`, the edge instantiates the binding's entry wrapper, and
   `PlatformRequirementEdge.invokes` says which), a
-  generalized local function's use or construction), recording the type after the edge's
+  generalized local function's use or construction; a use of a local
+  function whose scope quantifies only the enclosing scheme's variables
+  instantiates nothing, and checking publishes its substitution with each
+  variable its own instance, so `inner = |x| [other, (holder.run)(x)]`,
+  whose read of the polymorphic constant `holder` names only the enclosing
+  function's variable, forwards that read's requirement to the enclosing
+  scheme at each call of `inner`), recording the type after the edge's
   substitution, the edge, and the callee's literal requirement index. Literal requirements are
   computed to a fixpoint over the module's schemes and deduplicated by
   literal, type key, and the type's variables, so a recursive call at the same
