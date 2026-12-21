@@ -315,4 +315,136 @@ pub const tests = [_]TestCase{
         ,
         .expected = .{ .inspect_str = "21030" },
     },
+
+    // --- .boxy (--opt=dev / --opt=interpreter) integer range constant-closure gate ---
+    // Under .boxy, a uniquely owned integer range iterator walked to completion
+    // (including a `while $going and $n < limit` flag loop) must reuse step
+    // closures in place and allocate only a constant O(1) number of closures,
+    // independent of the range length.
+    .{
+        .name = "iter alloc boxy: flag-loop walk over U8.to allocates constant closures",
+        .source =
+        \\{
+        \\    var $end = 20.U8
+        \\    walk = |iter, limit| {
+        \\        var $rest = iter
+        \\        var $n = 0.U64
+        \\        var $going = Bool.True
+        \\        while $going and $n < limit {
+        \\            match Iter.next($rest) {
+        \\                One({ item: _, rest }) => {
+        \\                    $n = $n + 1
+        \\                    $rest = rest
+        \\                }
+        \\                Skip({ rest }) => {
+        \\                    $rest = rest
+        \\                }
+        \\                Done => {
+        \\                    $going = Bool.False
+        \\                }
+        \\            }
+        \\        }
+        \\        $n
+        \\    }
+        \\    if walk((0.U8).to($end), 100) == 21 { "ok" } else { "bad" }
+        \\}
+        ,
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 2 } },
+        .specialization_strategy = .boxy,
+    },
+    .{
+        .name = "iter alloc boxy: flag-loop walk over U8.until allocates constant closures",
+        .source =
+        \\{
+        \\    var $end = 20.U8
+        \\    walk = |iter, limit| {
+        \\        var $rest = iter
+        \\        var $n = 0.U64
+        \\        var $going = Bool.True
+        \\        while $going and $n < limit {
+        \\            match Iter.next($rest) {
+        \\                One({ item: _, rest }) => {
+        \\                    $n = $n + 1
+        \\                    $rest = rest
+        \\                }
+        \\                Skip({ rest }) => {
+        \\                    $rest = rest
+        \\                }
+        \\                Done => {
+        \\                    $going = Bool.False
+        \\                }
+        \\            }
+        \\        }
+        \\        $n
+        \\    }
+        \\    if walk((0.U8).until($end), 100) == 20 { "ok" } else { "bad" }
+        \\}
+        ,
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 2 } },
+        .specialization_strategy = .boxy,
+    },
+    .{
+        .name = "iter alloc boxy: flag-loop walk over U8.range_exclusive_to.iter allocates constant closures",
+        .source =
+        \\{
+        \\    var $end = 20.U8
+        \\    walk = |iter, limit| {
+        \\        var $rest = iter
+        \\        var $n = 0.U64
+        \\        var $going = Bool.True
+        \\        while $going and $n < limit {
+        \\            match Iter.next($rest) {
+        \\                One({ item: _, rest }) => {
+        \\                    $n = $n + 1
+        \\                    $rest = rest
+        \\                }
+        \\                Skip({ rest }) => {
+        \\                    $rest = rest
+        \\                }
+        \\                Done => {
+        \\                    $going = Bool.False
+        \\                }
+        \\            }
+        \\        }
+        \\        $n
+        \\    }
+        \\    if walk((0.U8).range_exclusive_to($end).iter(), 100) == 20 { "ok" } else { "bad" }
+        \\}
+        ,
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 2 } },
+        .specialization_strategy = .boxy,
+    },
+    .{
+        .name = "iter alloc boxy: Iter.fold over U8.to allocates constant closures",
+        .source =
+        \\{
+        \\    var $end = 20.U8
+        \\    if Iter.fold((0.U8).to($end), 0.U64, |a, b| a + b.to_u64()) == 210 { "ok" } else { "bad" }
+        \\}
+        ,
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 3 } },
+        .specialization_strategy = .boxy,
+    },
+    .{
+        .name = "iter alloc boxy: Iter.fold over U8.until allocates constant closures",
+        .source =
+        \\{
+        \\    var $end = 20.U8
+        \\    if Iter.fold((0.U8).until($end), 0.U64, |a, b| a + b.to_u64()) == 190 { "ok" } else { "bad" }
+        \\}
+        ,
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 3 } },
+        .specialization_strategy = .boxy,
+    },
+    .{
+        .name = "iter alloc boxy: Iter.fold over U8.range_exclusive_to.iter allocates constant closures",
+        .source =
+        \\{
+        \\    var $end = 20.U8
+        \\    if Iter.fold((0.U8).range_exclusive_to($end).iter(), 0.U64, |a, b| a + b.to_u64()) == 190 { "ok" } else { "bad" }
+        \\}
+        ,
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 3 } },
+        .specialization_strategy = .boxy,
+    },
 };
