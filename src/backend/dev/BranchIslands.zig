@@ -22,6 +22,7 @@ const SymbolTable = @import("SymbolTable.zig");
 const Allocator = std.mem.Allocator;
 const invariant = base.invariant;
 
+/// The kind of branch at a site, which decides its encoding and reach.
 pub const SiteKind = enum(u8) { jump, cond_jump, call, extern_call };
 
 /// A branch that must reach its target, directly or through a veneer.
@@ -54,6 +55,7 @@ pub const LandingStub = struct { stub: usize, target: usize };
 /// A discarded branch site's veneer, and the landing stub it lands on.
 const RetiredVeneer = struct { veneer: usize, landing: ?usize };
 
+/// A site that was updated, and the buffer length at that moment.
 pub const SiteLogEntry = struct { emitted: usize, index: u32 };
 
 /// The stub a call to a linked symbol goes through.
