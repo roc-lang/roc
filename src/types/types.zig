@@ -1467,7 +1467,13 @@ pub const NominalDecl = struct {
         /// the record of its named fields (design.md "Nominal Record Field
         /// Order").
         padded: bool = false,
-        _unused: u14 = 0,
+        /// The declaration's backing tag union ends its tag list with `..`:
+        /// its author may add tags later, so exhaustiveness analysis treats
+        /// its values as possibly having a tag it does not list (design.md
+        /// "Non-Exhaustive Nominal Tag Unions"). Types, unification and
+        /// layouts never read it.
+        non_exhaustive: bool = false,
+        _unused: u13 = 0,
     };
 
     /// How many of the declaration's formals it declares itself, before its
