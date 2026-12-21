@@ -20479,17 +20479,17 @@ during that traversal. Neither operation clears bytes it then fills from a
 field value, and both preserve initialized padding without additional layout
 metadata.
 
-The Boxy runtime builds the common shapes without a call. A descriptor without
-`flags.recursive` has no recursion box among its components, so every operand
-is moved by a byte copy. When each operand is at most 32 bytes, at most 16
+The Boxy runtime builds the common shapes without a call. An operand whose
+component descriptor is not a recursion box is moved by a byte copy. When that
+holds for every operand, each is at most 32 bytes, at most 16
 bytes are left to clear, and a tag has at most one payload, construction is
 loads and stores in the entry point itself. A record in structural order that
 is given all its fields has unwritten bytes only after its last one, since its
 fields are sorted by descending alignment; a record in declared order takes
 this path only when its fields leave no unwritten bytes. Every other record
-and tag takes the general path, and both paths write the same bytes. Releasing
-the box a moved component leaves behind returns at once for a descriptor
-without `flags.recursive`.
+and tag takes the general path, and both paths write the same bytes. Only a
+component's own descriptor says whether its slot is a recursion box: a record
+off every size cycle can share its committed layout with a payload on one.
 
 The native dev backend assembles a struct, a tag union, or a call result
 returned by pointer in the target local's own frame slot. The stack plan can

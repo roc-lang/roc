@@ -145,7 +145,6 @@ pub fn fieldAddr(desc: *const TypeDesc, base: [*]u8, field_index: u32, ops: *Roc
 pub fn fieldReleaseBox(desc: *const TypeDesc, base: [*]u8, field_index: u32, ops: *RocOps) void {
     const record = recordOf(desc, ops);
     if (field_index >= record.count) invariant(ops, "a field index past its record's fields");
-    if (!record.flags.recursive) return;
     const field = record.fieldBySemanticIndex(field_index);
     releaseSlotBox(field.desc, base + field.offset, ops);
 }
@@ -154,7 +153,6 @@ pub fn fieldReleaseBox(desc: *const TypeDesc, base: [*]u8, field_index: u32, ops
 /// union at `base`.
 pub fn tagPayloadReleaseBox(desc: *const TypeDesc, base: [*]u8, ops: *RocOps) void {
     const union_desc = unionOf(desc, ops);
-    if (!union_desc.flags.recursive) return;
     const variant = &union_desc.variants()[union_desc.readDiscriminant(base)];
     if (variant.payload_count != 1) invariant(ops, "a moved tag payload that is not its tag's only payload");
     releaseSlotBox(payloadDesc(variant, 0), base + payloadOffset(variant, 0), ops);
@@ -222,12 +220,11 @@ pub fn buildRecord(desc: *const TypeDesc, dst: [*]u8, fields: []const [*]const u
 /// record, whose bytes are then unspecified. No field's value has moved or
 /// been boxed by then, so the caller builds it from the start.
 inline fn buildSmallRecord(record: *const TypeDesc, dst: [*]u8, fields: []const [*]const u8) bool {
-    if (record.flags.recursive or fields.len != record.count) return false;
+    if (fields.len != record.count) return false;
     var initialized_size: u32 = 0;
     for (record.fields()) |*field| {
-        std.debug.assert(field.desc.kind != .recursive_box);
         const size = field.desc.size;
-        if (size > max_small_copy) return false;
+        if (size > max_small_copy or field.desc.kind == .recursive_box) return false;
         copySmall(dst + field.offset, fields[field.field_index], size);
         initialized_size += size;
     }
@@ -317,16 +314,16 @@ pub fn buildTag(desc: *const TypeDesc, discriminant: u32, dst: [*]u8, payloads: 
     if (!buildSmallTag(union_desc, variant, dst, payloads)) @call(.never_inline, buildAnyTag, .{ union_desc, variant, dst, payloads, ops });
 }
 
-/// `buildTag` for a union without recursion boxes whose variant has at most
-/// one payload, a small one that leaves few bytes unused, without a call.
+/// `buildTag` for a variant with at most one payload, a small one outside a
+/// recursion box that leaves few bytes unused, without a call.
 /// Returns false, having written nothing, for any other tag.
 inline fn buildSmallTag(union_desc: *const TypeDesc, variant: *const Variant, dst: [*]u8, payloads: []const [*]const u8) bool {
-    if (union_desc.flags.recursive or payloads.len > 1) return false;
+    if (payloads.len > 1) return false;
+    if (payloads.len == 1 and variant.payload.kind == .recursive_box) return false;
     const payload_size = if (payloads.len == 1) variant.payload.size else 0;
     const unused = union_desc.size - payload_size;
     if (unused > max_small_clear or payload_size > max_small_copy) return false;
     if (payloads.len == 1) {
-        std.debug.assert(variant.payload.kind != .recursive_box);
         copySmall(dst, payloads[0], payload_size);
     }
     clearSmall(dst + payload_size, unused);
