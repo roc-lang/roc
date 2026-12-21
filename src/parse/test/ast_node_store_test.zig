@@ -234,6 +234,14 @@ test "NodeStore round trip - Statement" {
     });
     try statements.append(gpa, AST.Statement{
         .expect = .{
+            .kind = .pure,
+            .body = rand_idx(random, AST.Expr.Idx),
+            .region = rand_region(random),
+        },
+    });
+    try statements.append(gpa, AST.Statement{
+        .expect = .{
+            .kind = .effectful,
             .body = rand_idx(random, AST.Expr.Idx),
             .region = rand_region(random),
         },
