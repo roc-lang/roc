@@ -1,9 +1,9 @@
 //! Regression test for https://github.com/roc-lang/roc/issues/13758.
 //!
-//! `f = |_| f` has an infinite type. Checking a module that uses `f` with the
-//! Boxy strategy reports the infinite types (and any other errors) instead of
-//! letting the rejected cycle, or a rejected expression root, reach Boxy
-//! lowering.
+//! A definition whose type holds a cycle, such as `f = |_| f`, has an infinite
+//! type. Checking a module that uses the definition with the Boxy strategy
+//! reports the infinite types (and any other errors) instead of letting the
+//! rejected cycle reach Boxy lowering.
 const std = @import("std");
 const roc_target = @import("roc_target");
 const compile_build = @import("../compile_build.zig");
@@ -60,17 +60,14 @@ test "issue 13758: boxy reports an infinite type whose cycle reaches a runtime e
     try std.testing.expectEqual(@as(usize, 1), counts.not_in_scope);
 }
 
-test "issue 13758: boxy reports an infinite type used as a dbg operand" {
+test "issue 13758: boxy reports an infinite type on a name a destructuring definition binds" {
     const counts = try checkWithBoxy(
-        \\module [v]
+        \\module [v0]
         \\
-        \\f = |_| f
-        \\v = {
-        \\    dbg f
-        \\    1
-        \\}
+        \\(v2, _) = (1, 1)
+        \\v0 = v2(v2, undef)
         \\
     );
-    try std.testing.expectEqual(@as(usize, 2), counts.infinite);
-    try std.testing.expectEqual(@as(usize, 0), counts.not_in_scope);
+    try std.testing.expectEqual(@as(usize, 1), counts.infinite);
+    try std.testing.expectEqual(@as(usize, 1), counts.not_in_scope);
 }
