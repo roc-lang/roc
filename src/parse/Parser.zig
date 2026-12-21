@@ -219,7 +219,6 @@ pub fn peek(self: *Parser) Token.Tag {
     return self.tok_buf.tokens.items(.tag)[self.pos];
 }
 
-/// Peek at the next token
 /// Whether the next token continues the expression before it with postfix
 /// syntax: an access, a call, a `?`, or a var update call.
 fn peekIsPostfixSuffix(self: *Parser) bool {
@@ -270,7 +269,7 @@ fn skipBalancedRound(self: *Parser) void {
     }
 }
 
-/// The tag of the token after the current one, or `EndOfFile` past the end.
+/// Peek at the next token
 pub fn peekNext(self: *Parser) Token.Tag {
     const next = self.pos + 1;
     if (next >= self.tok_buf.tokens.len) {

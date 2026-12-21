@@ -37820,11 +37820,6 @@ const ForLoopCheck = struct {
     phase: enum { start, iterable, body } = .start,
 };
 
-/// design.md "Discarded Var Update": a statement written as a method call on
-/// a `var` binding, whose value is not `{}` but could be assigned back to that
-/// binding, discards an updated copy of it. The statement is accepted with a
-/// warning, and its value is discarded. Returns the binding's name when the
-/// rule applies.
 /// The context a mismatch in a reassignment to `pattern_idx` is reported in,
 /// which follows the syntax the reassignment was written in.
 fn reassignContext(self: *const Self, pattern_idx: CIR.Pattern.Idx, form: CIR.Statement.ReassignForm) problem.Context {
@@ -37855,6 +37850,11 @@ const DiscardedUpdate = struct {
     method_name_region: base.Region,
 };
 
+/// design.md "Discarded Var Update": a statement written as a method call on
+/// a `var` binding, whose value is not `{}` but could be assigned back to that
+/// binding, discards an updated copy of it. The statement is accepted with a
+/// warning, and its value is discarded. Returns the binding and the method
+/// call's source when the rule applies.
 fn discardedVarUpdate(self: *Self, expr_idx: CIR.Expr.Idx, empty_rec: Var) std.mem.Allocator.Error!?DiscardedUpdate {
     const expr = self.cir.store.getExpr(expr_idx);
     const receiver, const method_name_region = if (expr == .e_method_call)

@@ -313,7 +313,6 @@ pub const Context = union(enum) {
         last_elem_idx: CIR.Node.Idx,
     };
 
-    /// Context for a `?` early return that does not match the function body
     /// A var update call `$x->f(args)` whose method's result does not fit
     /// the reassignment it desugars to.
     pub const VarUpdateCallContext = struct {
@@ -330,6 +329,7 @@ pub const Context = union(enum) {
         };
     };
 
+    /// Context for a `?` early return that does not match the function body
     pub const TryReturnContext = struct {
         /// Host declaration reached through the operand's unchanged forwarding
         /// path, interned in the reporting module. Diagnostic-only provenance.

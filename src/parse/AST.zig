@@ -1763,8 +1763,6 @@ pub const PipeTargetKind = enum {
     method_call,
 };
 
-/// A pipe expression and the parser's final syntactic interpretation of its
-/// target.
 /// A var update call, `$x->method(args)`. The `->` token is always the token
 /// directly before `method_token`.
 pub const VarUpdateCall = struct {
@@ -1782,7 +1780,8 @@ pub const VarUpdateCall = struct {
     }
 };
 
-/// A pipe, `left |> right`.
+/// A pipe expression and the parser's final syntactic interpretation of its
+/// target.
 pub const ArrowCall = struct {
     left: Expr.Idx,
     right: Expr.Idx,

@@ -4,8 +4,8 @@ import pf.Stdout
 
 # Var update calls on effectful methods, in both forms.
 Log := { lines : List(Str) }.{
-    new : {} -> Log
-    new = |{}| { lines: [] }
+    new : () -> Log
+    new = || { lines: [] }
 
     # Prints the line and returns the log with the line added.
     record! : Log, Str => Log
@@ -26,7 +26,7 @@ Log := { lines : List(Str) }.{
 }
 
 main! = || {
-    var $log = Log.new({})
+    var $log = Log.new()
     $log->record!("first")
     $log->record!("second")
     drained = $log->drain!()
