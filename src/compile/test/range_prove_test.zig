@@ -761,10 +761,13 @@ test "the bucket insert run proves every table access and hash read against its 
         countSkipShape,
     );
     try std.testing.expect(skip_shape.found);
-    // The two entry guards are the only `>` compares left; the loop
-    // conditions (the run's and the slide's) are the only `<` compares.
-    try std.testing.expectEqual(@as(usize, 2), skip_shape.is_gt);
-    try std.testing.expectEqual(@as(usize, 3), skip_shape.is_lt);
+    // `skip_bytes` and the slide are inlined into `main!`, which passes
+    // literal bounds, so the first entry guard folds and the second is the
+    // only `>` compare left. The `<` compares are the table-size guard and
+    // the conditions of the slide's loop and the run's loop, each loop in
+    // its two uniqueness versions.
+    try std.testing.expectEqual(@as(usize, 1), skip_shape.is_gt);
+    try std.testing.expectEqual(@as(usize, 5), skip_shape.is_lt);
 }
 
 test "checked multiply is discharged from a masked range" {
