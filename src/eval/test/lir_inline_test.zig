@@ -14618,12 +14618,14 @@ test "stored codec restore emits the same Monotype shape from Phase B" {
     // equal format errors propagate without generated row-injection branches.
     // Exact counts pin the complete sealed body, including its reservations,
     // so later changes cannot silently drop or duplicate generated operations.
+    // Checked-cursor codec lowering routes stored restore through the root
+    // `parse-shape-helper` def (+1 def, +5 exprs, +3 locals vs direct inline).
     const allocator = std.testing.allocator;
     const stats = try structuralJsonMonotypeStatsForSource(allocator, stored_parser_gate_source);
     try std.testing.expectEqual(@as(usize, 11), stats.functions);
-    try std.testing.expectEqual(@as(usize, 12), stats.definitions);
-    try std.testing.expectEqual(@as(usize, 519), stats.expressions);
-    try std.testing.expectEqual(@as(usize, 110), stats.locals);
+    try std.testing.expectEqual(@as(usize, 13), stats.definitions);
+    try std.testing.expectEqual(@as(usize, 510), stats.expressions);
+    try std.testing.expectEqual(@as(usize, 126), stats.locals);
     try std.testing.expectEqual(@as(u64, 16), stats.template_misses);
     try std.testing.expectEqual(@as(u64, 0), stats.nested_misses);
 }
@@ -14745,12 +14747,14 @@ test "stored parser restore lowers a shape with an optional field" {
     // Optional fields add presence handling but no second missing_field
     // specialization. This shares the required-record gate's method counts
     // while pinning the optional field's complete generated operations.
+    // Checked-cursor codec lowering routes stored restore through the root
+    // `parse-shape-helper` def (+1 def, +7 exprs, +4 locals vs direct inline).
     const allocator = std.testing.allocator;
     const stats = try structuralJsonMonotypeStatsForSource(allocator, stored_parser_optional_gate_source);
     try std.testing.expectEqual(@as(usize, 11), stats.functions);
-    try std.testing.expectEqual(@as(usize, 12), stats.definitions);
-    try std.testing.expectEqual(@as(usize, 657), stats.expressions);
-    try std.testing.expectEqual(@as(usize, 130), stats.locals);
+    try std.testing.expectEqual(@as(usize, 13), stats.definitions);
+    try std.testing.expectEqual(@as(usize, 622), stats.expressions);
+    try std.testing.expectEqual(@as(usize, 149), stats.locals);
     try std.testing.expectEqual(@as(u64, 16), stats.template_misses);
     try std.testing.expectEqual(@as(u64, 0), stats.nested_misses);
 }
@@ -14760,18 +14764,20 @@ test "stored encoder_for restore lowers a shape with an optional field" {
     // The container and scalar format methods must share their List.append,
     // list_append_unsafe, and list_reserve_for_append specializations;
     // an enclosing codec contract must not split those ordinary helpers.
+    // Checked-cursor codec lowering routes encoder roots through `.helper_call`
+    // (`+2` defs, `+22` exprs, `+12` locals for encoder_for_value + restore).
     const allocator = std.testing.allocator;
     const stats = try structuralJsonMonotypeStatsForSource(allocator, stored_encoder_optional_gate_source);
     // Pin specialization, not expression/local bookkeeping within a worker.
     try std.testing.expectEqual(@as(usize, 23), stats.functions);
-    try std.testing.expectEqual(@as(usize, 16), stats.definitions);
+    try std.testing.expectEqual(@as(usize, 18), stats.definitions);
     // Each of the two restored Values keeps its source static-data candidate,
     // active-binding reservation, and deferred-use reservation. These six
     // graph slots do not add helper workers; the counts above and below pin
     // sharing. A restored Value is its stored image, one static datum.
-    try std.testing.expectEqual(@as(usize, 206), stats.expressions);
+    try std.testing.expectEqual(@as(usize, 228), stats.expressions);
     try std.testing.expectEqual(@as(usize, 6), stats.static_candidates);
-    try std.testing.expectEqual(@as(usize, 71), stats.locals);
+    try std.testing.expectEqual(@as(usize, 83), stats.locals);
     try std.testing.expectEqual(@as(u64, 18), stats.template_misses);
     try std.testing.expectEqual(@as(u64, 1), stats.nested_misses);
 }
@@ -17986,4 +17992,47 @@ test "LLVM unwind tables cover every generated function without changing its ins
         // The attribute adds unwind metadata only.
         try std.testing.expectEqualSlices(u8, without_tables.code, with_tables.code);
     }
+}
+
+test "List.keep_if over a unique seamless slice keeps its list_owned_unique query check-free" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\main : U64 -> List(Str)
+        \\main = |n| {
+        \\    var $strs = List.with_capacity(n + 4)
+        \\    for i in (0.U64).until(n + 4) {
+        \\        word = if i % 2 == 0 "drop" else "keep"
+        \\        $strs = $strs.append("${word} heap string ${i.to_str()} padded out to stay on the heap")
+        \\    }
+        \\    swapped = $strs.drop_first(1).swap(0, 0) ?? []
+        \\    swapped.keep_if(|s| s.starts_with("keep"))
+        \\}
+    ;
+
+    var lowered = try lowerModuleWithOptions(allocator, source, .wrappers, .{
+        .tag_reachability = true,
+        .prove_ranges = true,
+    });
+    defer lowered.deinit(allocator);
+
+    const store = &lowered.lowered.lir_result.store;
+    var checked: usize = 0;
+    var check_free: usize = 0;
+    for (0..store.procSpecCount()) |index| {
+        const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+        const body = store.getProcSpecImmediate(proc_id).body.get() orelse continue;
+        var stmts = try lir.BodyClone.ReachableStmts.init(store, body);
+        defer stmts.deinit();
+        while (try stmts.next()) |stmt_id| {
+            const stmt = store.getCFStmtImmediate(stmt_id);
+            if (stmt.* != .assign_low_level or stmt.assign_low_level.op != .list_owned_unique) continue;
+            if (store.stmtRowOrDefault(stmt.assign_low_level.extra).unique_args == 0) {
+                checked += 1;
+            } else {
+                check_free += 1;
+            }
+        }
+    }
+    try std.testing.expect(check_free >= 1);
+    try std.testing.expectEqual(@as(usize, 0), checked);
 }

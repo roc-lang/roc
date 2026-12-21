@@ -355,18 +355,6 @@ pub fn roc_builtins_str_equal(a_bytes: ?[*]u8, a_len: usize, a_cap: usize, b_byt
     return strEqual(a, b);
 }
 
-/// Wrapper: strEqualStaticSmall(RocStr, u64, u64, u64, u64) -> bool
-pub fn roc_builtins_str_equal_static_small(a_bytes: ?[*]u8, a_len: usize, a_cap: usize, static_len: u64, word0: u64, word1: u64, word2: u64) callconv(.c) bool {
-    const a = RocStr{ .bytes = a_bytes, .length = a_len, .capacity_or_alloc_ptr = a_cap };
-    return str.strEqualStaticSmall(a, static_len, word0, word1, word2);
-}
-
-/// Wrapper: strStaticSmallWordEq(RocStr, u64, u64, u64) -> bool
-pub fn roc_builtins_str_static_small_word_eq(a_bytes: ?[*]u8, a_len: usize, a_cap: usize, offset: u64, active_len: u64, word: u64) callconv(.c) bool {
-    const a = RocStr{ .bytes = a_bytes, .length = a_len, .capacity_or_alloc_ptr = a_cap };
-    return str.strStaticSmallWordEq(a, offset, active_len, word);
-}
-
 /// Wrapper: strStaticSmallWordCaselessEq(RocStr, u64, u64, u64) -> bool
 pub fn roc_builtins_str_static_small_word_caseless_eq(a_bytes: ?[*]u8, a_len: usize, a_cap: usize, offset: u64, active_len: u64, word: u64) callconv(.c) bool {
     const a = RocStr{ .bytes = a_bytes, .length = a_len, .capacity_or_alloc_ptr = a_cap };

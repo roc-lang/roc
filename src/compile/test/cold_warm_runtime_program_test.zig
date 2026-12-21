@@ -6,7 +6,7 @@
 //! the same static data.
 
 const std = @import("std");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const collections = @import("collections");
 const check = @import("check");
 const eval = @import("eval");
@@ -116,7 +116,7 @@ fn buildWithCacheAndTests(gpa: std.mem.Allocator, cache_dir: []const u8, app_pat
         1,
         roc_target.RocTarget.detectNative(),
         &builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         &cache_manager,
         roc_ctx,
         target.specialization_strategy,
