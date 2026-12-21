@@ -5170,7 +5170,7 @@ const Cloner = struct {
                 task.scopes.deinit(allocator);
                 task.scopes = .empty;
             },
-            .expr, .keeping, .parts, .without_reuse, .expr_value_owned, .expr_value, .demanding, .callable_from_function_value, .wrapped_value, .plain, .join_point, .let_value, .let_with_value, .bind_let_value, .positioned_reusable, .loop_exit_values, .loop_body, .selected_loop_exit, .make_reusable, .let_of_case, .let_of_case_shared, .divergent_tail, .capture_let_case_jump, .inline_let_case_join, .finalize_let_case_join, .rebuild_let_case_join_value, .emit_block_with_tail, .append_exprs_from_value, .supply_loop_slot, .field_access_value, .tuple_access, .match, .select_known_match, .bind_pat_to_match_value, .local_value, .inline_value, .case_of_case, .distribute_value, .inline_callable, .inline_direct, .wrap_typed_boundary, .stmt, .expr_span, .capture_span, .field_span, .span, .branch_span, .if_branch_span, .materialize, .materialize_callable, .materialize_worker, .materialize_with_captures, .value_flow_bind => {},
+            .expr, .keeping, .parts, .without_reuse, .expr_value_owned, .expr_value, .demanding, .callable_from_function_value, .wrapped_value, .plain, .join_point, .let_value, .let_with_value, .bind_let_value, .positioned_reusable, .loop_exit_values, .loop_body, .selected_loop_exit, .make_reusable, .let_of_case, .let_of_case_shared, .let_case_nested_case, .divergent_tail, .capture_let_case_jump, .inline_let_case_join, .finalize_let_case_join, .rebuild_let_case_join_value, .emit_block_with_tail, .append_exprs_from_value, .supply_loop_slot, .field_access_value, .tuple_access, .match, .select_known_match, .bind_pat_to_match_value, .local_value, .inline_value, .case_of_case, .distribute_value, .inline_callable, .inline_direct, .wrap_typed_boundary, .stmt, .expr_span, .capture_span, .field_span, .span, .branch_span, .if_branch_span, .materialize, .materialize_callable, .materialize_worker, .materialize_with_captures, .value_flow_bind => {},
         }
     }
 
@@ -5294,6 +5294,7 @@ const Cloner = struct {
         let_of_case: LetOfCaseTask,
         let_of_case_shared: LetOfCaseSharedTask,
         let_case_arm_body: LetCaseArmBodyTask,
+        let_case_nested_case: LetCaseNestedCaseTask,
         divergent_tail: DivergentTailTask,
         capture_let_case_jump: CaptureLetCaseJumpTask,
         inline_let_case_join: InlineLetCaseJoinTask,
@@ -5365,6 +5366,7 @@ const Cloner = struct {
             .let_of_case => |*task| self.stepLetOfCase(frame, task, input),
             .let_of_case_shared => |*task| self.stepLetOfCaseShared(frame, task, input),
             .let_case_arm_body => |*task| self.stepLetCaseArmBody(frame, task, input),
+            .let_case_nested_case => |*task| self.stepLetCaseNestedCase(frame, task, input),
             .divergent_tail => |*task| self.stepDivergentTail(frame, task, input),
             .capture_let_case_jump => |*task| self.stepCaptureLetCaseJump(frame, task, input),
             .inline_let_case_join => |*task| self.stepInlineLetCaseJoin(frame, task, input),
@@ -7486,6 +7488,11 @@ const Cloner = struct {
                     const tail_expr = if (branch_expr.data == .block) branch_expr.data.block.final_expr else task.branch_body;
                     if (structure == .expr) {
                         frame.cursor = 1;
+                        if (self.letCaseNestedCase(tail_expr)) |nested| return .{ .call = .{ .let_case_nested_case = .{
+                            .probe = task.probe,
+                            .dispatch = task.dispatch,
+                            .case_expr = nested,
+                        } } };
                         return .{ .call = .{ .divergent_tail = .{ .expr = tail_expr, .ty = dispatch_ty, .origin = .emitted } } };
                     }
                     task.change_start = self.subst.watermark();
@@ -7513,19 +7520,28 @@ const Cloner = struct {
         switch (branch_expr.data) {
             .block => |block| switch (frame.cursor) {
                 0 => {
-                    // A branch-built or looping tail always derives an opaque
-                    // value and is never divergent: decline without re-deriving,
-                    // so the nested rewrites inside it do not rerun just to be
-                    // thrown away.
-                    switch (self.pass.program.getExpr(block.final_expr).data) {
-                        .match_, .if_, .loop_ => return .{ .ret = .{ .maybe_expr = null } },
-                        .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => {},
-                    }
+                    // A looping tail always derives an opaque value and is never
+                    // divergent: decline without re-deriving, so the nested
+                    // rewrites inside it do not rerun just to be thrown away. A
+                    // branch-built tail gives each of its own arms the dispatch.
+                    const nested: ?Ast.ExprId = switch (self.pass.program.getExpr(block.final_expr).data) {
+                        .loop_ => return .{ .ret = .{ .maybe_expr = null } },
+                        .match_, .if_ => self.letCaseNestedCase(block.final_expr) orelse return .{ .ret = .{ .maybe_expr = null } },
+                        .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => null,
+                    };
 
                     task.change_start = self.subst.watermark();
                     const source = self.pass.program.stmtSpan(block.statements);
                     for (0..GuardedList.borrowLen(source)) |index| {
                         try task.emitted_statements.append(self.pass.allocator, GuardedList.at(source, index));
+                    }
+                    if (nested) |case_expr| {
+                        frame.cursor = 4;
+                        return .{ .call = .{ .let_case_nested_case = .{
+                            .probe = task.probe,
+                            .dispatch = task.dispatch,
+                            .case_expr = case_expr,
+                        } } };
                     }
                     frame.cursor = 1;
                     return .{ .call = .{ .expr_value_owned = .{ .expr = block.final_expr, .demand_shape = false } } };
@@ -7555,6 +7571,19 @@ const Cloner = struct {
                     task.emitted_statements.deinit(self.pass.allocator);
                     return .{ .ret = .{ .maybe_expr = emitted } };
                 },
+                // The block's nested case, with every arm rewritten.
+                4 => {
+                    const nested = input.?.get(.maybe_expr) orelse {
+                        task.emitted_statements.deinit(self.pass.allocator);
+                        return .{ .ret = .{ .maybe_expr = null } };
+                    };
+                    const emitted = try self.addExpr(.{ .ty = dispatch_ty, .data = .{ .block = .{
+                        .statements = try self.pass.program.addStmtSpan(task.emitted_statements.items),
+                        .final_expr = nested,
+                    } } });
+                    task.emitted_statements.deinit(self.pass.allocator);
+                    return .{ .ret = .{ .maybe_expr = emitted } };
+                },
                 else => {
                     const rest = input.?.get(.expr);
                     self.subst.restore(task.change_start);
@@ -7566,7 +7595,15 @@ const Cloner = struct {
                     return .{ .ret = .{ .maybe_expr = emitted } };
                 },
             },
-            .match_, .if_, .loop_ => return .{ .ret = .{ .maybe_expr = null } },
+            .loop_ => return .{ .ret = .{ .maybe_expr = null } },
+            .match_, .if_ => {
+                const case_expr = self.letCaseNestedCase(task.branch_body) orelse return .{ .ret = .{ .maybe_expr = null } };
+                return .{ .tail = .{ .let_case_nested_case = .{
+                    .probe = task.probe,
+                    .dispatch = task.dispatch,
+                    .case_expr = case_expr,
+                } } };
+            },
             .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => switch (frame.cursor) {
                 0 => {
                     frame.cursor = 1;
@@ -7594,6 +7631,122 @@ const Cloner = struct {
                     return .{ .ret = .{ .maybe_expr = rest } };
                 },
             },
+        }
+    }
+
+    /// An arm's tail that is itself a `match` or `if` whose arms can be read:
+    /// one this clone emitted with recorded arm values, or a source case
+    /// reused unchanged. Null for any other expression, and for an emitted
+    /// case with no recorded values, whose arms transfer control.
+    fn letCaseNestedCase(self: *const Cloner, expr: Ast.ExprId) ?Ast.ExprId {
+        const data = self.pass.program.getExpr(expr).data;
+        if (data != .match_ and data != .if_) return null;
+        if (self.arm_values.get(expr) == null and @backingInt(expr) >= self.output_start) return null;
+        return expr;
+    }
+
+    /// Clone the dispatch into every arm of a case that is an outer arm's
+    /// tail, so each of its arms jumps to the let's joins with its own
+    /// value. The case keeps its scrutinee and arm statements; only each
+    /// arm's tail changes. Returns null when any arm's value is opaque,
+    /// declining the whole rewrite, or when the arms exceed the shape
+    /// growth budget.
+    const LetCaseNestedCaseTask = struct {
+        probe: Ast.LocalId,
+        dispatch: Ast.ExprId,
+        case_expr: Ast.ExprId,
+        recorded: ?[]const Value = null,
+        match_branches: []const Ast.Branch = &.{},
+        match_rewritten: []Ast.Branch = &.{},
+        if_branches: []const Ast.IfBranch = &.{},
+        if_rewritten: []Ast.IfBranch = &.{},
+        change_start: usize = 0,
+    };
+
+    fn stepLetCaseNestedCase(self: *Cloner, frame: *CloneFrame, task: *LetCaseNestedCaseTask, input: ?CloneResult) Common.LowerError!CloneStep {
+        const case_data = self.pass.program.getExpr(task.case_expr).data;
+        const arena = self.arena.allocator();
+        switch (frame.cursor) {
+            0 => {
+                task.recorded = self.arm_values.get(task.case_expr);
+                switch (case_data) {
+                    .match_ => |match| {
+                        task.match_branches = try walkRows(self.pass.program, arena, Ast.Branch, match.branches);
+                        task.match_rewritten = try arena.alloc(Ast.Branch, task.match_branches.len);
+                        if (self.let_case_shape_growth.admit(task.match_branches.len) != .admitted) return .{ .ret = .{ .maybe_expr = null } };
+                    },
+                    .if_ => |if_| {
+                        task.if_branches = try walkRows(self.pass.program, arena, Ast.IfBranch, if_.branches);
+                        task.if_rewritten = try arena.alloc(Ast.IfBranch, task.if_branches.len);
+                        if (self.let_case_shape_growth.admit(task.if_branches.len + 1) != .admitted) return .{ .ret = .{ .maybe_expr = null } };
+                    },
+                    .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // letCaseNestedCase admits only a match or if
+                }
+                frame.cursor = 1;
+            },
+            // A rewritten arm.
+            else => {
+                const body = input.?.get(.maybe_expr) orelse {
+                    if (case_data == .match_) self.subst.restore(task.change_start);
+                    return .{ .ret = .{ .maybe_expr = null } };
+                };
+                switch (case_data) {
+                    .match_ => {
+                        self.subst.restore(task.change_start);
+                        const branch = task.match_branches[frame.index];
+                        task.match_rewritten[frame.index] = .{
+                            .pat = branch.pat,
+                            .bindings = branch.bindings,
+                            .guard = branch.guard,
+                            .body = body,
+                        };
+                    },
+                    .if_ => if (frame.index < task.if_branches.len) {
+                        task.if_rewritten[frame.index] = .{
+                            .cond = task.if_branches[frame.index].cond,
+                            .body = body,
+                        };
+                    } else {
+                        const dispatch_ty = self.pass.program.getExpr(task.dispatch).ty;
+                        return .{ .ret = .{ .maybe_expr = try self.addExpr(.{ .ty = dispatch_ty, .data = .{ .if_ = .{
+                            .branches = try self.pass.program.addIfBranchSpan(task.if_rewritten),
+                            .final_else = body,
+                        } } }) } };
+                    },
+                    .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // letCaseNestedCase admits only a match or if
+                }
+                frame.index += 1;
+            },
+        }
+        switch (case_data) {
+            .match_ => |match| {
+                if (frame.index < task.match_branches.len) {
+                    const branch = task.match_branches[frame.index];
+                    task.change_start = self.subst.watermark();
+                    const recorded_value: ?Value = if (task.recorded) |values| values[frame.index] else null;
+                    if (recorded_value == null) {
+                        try self.shadowPatLocals(branch.pat);
+                        try self.shadowStmtSpanLocals(branch.bindings);
+                    }
+                    return .{ .call = .{ .let_case_arm_body = .{ .probe = task.probe, .dispatch = task.dispatch, .branch_body = branch.body, .recorded_value = recorded_value } } };
+                }
+                const dispatch_ty = self.pass.program.getExpr(task.dispatch).ty;
+                return .{ .ret = .{ .maybe_expr = try self.addExpr(.{ .ty = dispatch_ty, .data = .{ .match_ = .{
+                    .scrutinee = match.scrutinee,
+                    .branches = try self.pass.program.addBranchSpan(task.match_rewritten),
+                    .comptime_site = match.comptime_site,
+                } } }) } };
+            },
+            .if_ => |if_| {
+                const branch_body = if (frame.index < task.if_branches.len) task.if_branches[frame.index].body else if_.final_else;
+                return .{ .call = .{ .let_case_arm_body = .{
+                    .probe = task.probe,
+                    .dispatch = task.dispatch,
+                    .branch_body = branch_body,
+                    .recorded_value = if (task.recorded) |values| values[frame.index] else null,
+                } } };
+            },
+            .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // letCaseNestedCase admits only a match or if
         }
     }
 
