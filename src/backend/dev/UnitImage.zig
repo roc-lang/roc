@@ -41,11 +41,12 @@ const std = @import("std");
 const checks_contents = @import("builtin").mode == .debug;
 const builtin = @import("builtin");
 const eh_frame = @import("object/eh_frame.zig");
+const gnu_property = @import("object/gnu_property.zig");
 const Allocator = std.mem.Allocator;
 
 const magic = "RBXU".*;
 /// Format version; bump whenever the encoding or its contents change.
-pub const format_version: u32 = 11;
+pub const format_version: u32 = 12;
 /// Alignment of the code block inside an image, and of every region the
 /// linker places.
 pub const page_size: u32 = 4096;
@@ -380,6 +381,9 @@ const Header = extern struct {
     /// The call frame information's sites, which end the sites
     /// (`View.ehFrameSites`).
     eh_frame_site_count: u32,
+    /// 1 when every object the image was built from claims AArch64 Branch
+    /// Target Identification (`Object.branch_target_identification`), else 0.
+    branch_target_identification: u32,
     /// BLAKE3 of the image's bytes with this field zeroed: what places the
     /// image in a link and identifies its content, whatever compiler or key
     /// produced it.
@@ -457,6 +461,13 @@ pub const View = struct {
     pub fn blockAlign(self: View) u32 {
         return self.header.block_align;
     }
+    /// Whether every object the image was built from claims AArch64 Branch
+    /// Target Identification: every indirect branch into its code lands on
+    /// a landing pad (design.md "Branch Target Identification").
+    pub fn branchTargetIdentification(self: View) bool {
+        return self.header.branch_target_identification != 0;
+    }
+
     pub fn textSize(self: View) u32 {
         return self.header.text_size;
     }
@@ -1198,6 +1209,10 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     const total = std.mem.alignForward(u64, layout.end, 16);
     if (total > limit) return error.ImageTooLarge;
 
+    // A linker keeps the claim only when every input makes it.
+    var branch_target_identification = parsed.len != 0;
+    for (parsed) |object| branch_target_identification = branch_target_identification and object.branch_target_identification;
+
     const out = try allocator.alignedAlloc(u8, alignment, @intCast(total));
     @memset(out, 0);
     const header: Header = .{
@@ -1250,6 +1265,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
         .data_atom_count = @intCast(sites.data_atom_list.starts.len),
         .total_size = @intCast(total),
         .eh_frame_site_count = @intCast(eh_frame_site_count),
+        .branch_target_identification = @intFromBool(branch_target_identification),
         .digest = @splat(0),
     };
     @memcpy(out[0..@sizeOf(Header)], std.mem.asBytes(&header));
@@ -1981,6 +1997,10 @@ pub const Object = struct {
     /// Whether the object is x86_64 code, whose `pc32` displacements count
     /// from the end of their field.
     x86_64: bool,
+    /// Whether the object claims AArch64 Branch Target Identification: an
+    /// ELF object whose `.note.gnu.property` sets
+    /// `GNU_PROPERTY_AARCH64_FEATURE_1_BTI`.
+    branch_target_identification: bool = false,
 
     fn parse(arena: Allocator, bytes: []const u8, options: BuildOptions) BuildError!Object {
         if (bytes.len < 4) return error.InvalidObject;
@@ -2031,6 +2051,13 @@ fn parseElf(arena: Allocator, bytes: []const u8, options: BuildOptions) BuildErr
     const sections = try arena.alloc(Section, shnum);
     var text_section: ?u32 = null;
     var static_data_section: ?u32 = null;
+    var branch_target_identification = false;
+    for (raw) |section| {
+        if (section.type != gnu_property.SHT_NOTE or !std.mem.eql(u8, section.name, gnu_property.section_name)) continue;
+        if (machine == EM_AARCH64) {
+            branch_target_identification = gnu_property.claimsBti(bytes[@intCast(section.offset)..][0..@intCast(section.size)]) catch return error.InvalidObject;
+        }
+    }
     for (raw, sections, 0..) |section, *out, index| {
         const class = try classifyElf(section.name, section.type, section.flags, section.addralign, options);
         if (class == .text and text_section == null and std.mem.eql(u8, section.name, ".text")) text_section = @intCast(index);
@@ -2126,8 +2153,9 @@ fn parseElf(arena: Allocator, bytes: []const u8, options: BuildOptions) BuildErr
         }
     }
     try normalizeEhFrames(arena, sections, eh_pointers.items, &relocs);
-    return .{ .sections = sections, .symbols = symbols, .relocs = relocs.items, .text_section = text_section, .static_data_section = static_data_section, .x86_64 = machine == EM_X86_64 };
+    return .{ .sections = sections, .symbols = symbols, .relocs = relocs.items, .text_section = text_section, .static_data_section = static_data_section, .x86_64 = machine == EM_X86_64, .branch_target_identification = branch_target_identification };
 }
+
 
 /// The relocation kind of an x86_64 ELF relocation type.
 pub fn classifyX86_64Reloc(r_type: u32) BuildError!RelocKind {
@@ -2161,6 +2189,8 @@ fn classifyElf(name: []const u8, section_type: u32, flags: u64, addralign: u64, 
     if (section_type == SHT_X86_64_UNWIND or std.mem.eql(u8, name, ".eh_frame")) return .eh_frame;
     const dropped = section_type == SHT_LLVM_ADDRSIG;
     if (consumed or dropped) return .skip;
+    // Program properties are read by `parseElf`, not placed.
+    if (section_type == gnu_property.SHT_NOTE and std.mem.eql(u8, name, gnu_property.section_name)) return .skip;
     if (flags & SHF_TLS != 0) return error.UnsupportedSection;
     if (flags & SHF_ALLOC != 0) {
         if (addralign > page_size) return error.UnsupportedSection;

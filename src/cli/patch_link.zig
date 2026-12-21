@@ -43,6 +43,7 @@ const eh_frame_link = @import("eh_frame_link.zig");
 const Allocator = std.mem.Allocator;
 const UnitImage = backend.dev.UnitImage;
 const eh_frame = backend.dev.object.eh_frame;
+const gnu_property = backend.dev.object.gnu_property;
 const Executor = base.post_check_task_executor.Executor;
 
 const page_size: u64 = 4096;
@@ -484,8 +485,10 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     // every symbol entry, then every patch site, which writes into bytes
     // the first wave copied.
     const fan_out_started = now(std_io);
+    var veneered_app_branch: std.atomic.Value(bool) = .init(false);
     const context: Context = .{
         .out = mapped,
+        .veneered_app_branch = &veneered_app_branch,
         .images = images.items,
         .places = places,
         .resolved = resolved,
@@ -662,6 +665,20 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         std.mem.writeInt(u64, entry[40..48], eh_frame_hdr_size, .little);
         std.mem.writeInt(u64, entry[48..56], 4, .little);
     }
+    // The output keeps the host's Branch Target Identification claim only
+    // when every placed image makes it too and no veneer branches through a
+    // register into the app region's code, which a dev backend procedure
+    // reached only by direct branches enters without a landing pad
+    // (design.md "Branch Target Identification"). Stored pool images hold
+    // only data.
+    if (host.btiFeatureOffset()) |feature_offset| {
+        var guarded = !veneered_app_branch.load(.monotonic);
+        for (order.items) |index| guarded = guarded and images.items[index].view.branchTargetIdentification();
+        if (!guarded) {
+            const word = mapped[@intCast(feature_offset)..][0..4];
+            std.mem.writeInt(u32, word, std.mem.readInt(u32, word, .little) & ~@as(u32, gnu_property.GNU_PROPERTY_AARCH64_FEATURE_1_BTI), .little);
+        }
+    }
     var build_id = std.crypto.hash.sha2.Sha256.init(.{});
     build_id.update("roc-fast-dev-link-build-id-v1");
     build_id.update(&host.header.host_digest);
@@ -795,6 +812,9 @@ fn atomAlign(start: u64, block_align: u64) u64 {
 
 const Context = struct {
     out: []u8,
+    /// Set once a branch takes an import's veneer to a target in the app
+    /// region: a register branch to code that may lack a landing pad.
+    veneered_app_branch: *std.atomic.Value(bool),
     images: []const ImageInput,
     places: []const Place,
     resolved: []const []u64,
@@ -952,6 +972,7 @@ const Task = struct {
             // offsets.
             if (kind == .branch26 and imported and !jump_window.branchReaches(site_address, @intCast(value))) {
                 if (site.addend != 0) base.invariant("fast dev link invariant violated: a veneered branch has an addend", .{});
+                if (value >= host_prelink.app_base) context.veneered_app_branch.store(true, .monotonic);
                 value = @intCast(place.veneers + site.target * jump_window.veneer_size);
             }
             if (!UnitImage.applySite(field, kind, value, site_address)) {

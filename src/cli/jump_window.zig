@@ -46,9 +46,12 @@ pub fn writeVeneer(window: *[veneer_size]u8, veneer_address: u64, target: u64) b
     return true;
 }
 
-/// Write a procedure window: a jump from `window_address` to `target`, then
-/// traps. On x86_64 the window is `jmp rel32` and `int3`s; on arm64 it is
-/// `ADRP`, `ADD`, `BR x16` and `BRK`.
+/// Write a procedure window: a jump from `window_address` to `target`. On
+/// x86_64 the window is `jmp rel32` and `int3`s; on arm64 it is `BTI c`,
+/// `ADRP`, `ADD` and `BR x16`. The host may call a provided procedure
+/// through a pointer, so the window starts with the landing pad Branch
+/// Target Identification requires there (design.md "Branch Target
+/// Identification"); the entry wrapper it jumps to has its own.
 pub fn writeJump(arm64: bool, window: *[16]u8, window_address: u64, target: u64) void {
     if (!arm64) {
         window[0] = 0xe9;
@@ -56,15 +59,15 @@ pub fn writeJump(arm64: bool, window: *[16]u8, window_address: u64, target: u64)
         @memset(window[5..], 0xcc);
         return;
     }
-    std.mem.writeInt(u32, window[12..16], brk, .little);
+    std.mem.writeInt(u32, window[0..4], bti_c, .little);
     // The app region is within 4 GiB of the host.
-    if (!writeVeneer(window[0..12], window_address, target)) base.invariant("fast dev link invariant violated: a provide window cannot reach its procedure", .{});
+    if (!writeVeneer(window[4..16], window_address + 4, target)) base.invariant("fast dev link invariant violated: a provide window cannot reach its procedure", .{});
 }
 
 const adrp_x16: u32 = 0x9000_0010;
 const add_x16_x16: u32 = 0x9100_0210;
 const br_x16: u32 = 0xd61f_0200;
-const brk: u32 = 0xd420_0000;
+const bti_c: u32 = 0xd503_245f;
 
 test "a branch reaches 128 MiB either way, word aligned" {
     try std.testing.expect(branchReaches(0x1000, 0x1000 + (1 << 27) - 4));
@@ -83,9 +86,9 @@ test "a veneer and a procedure window jump to their targets" {
     try std.testing.expectEqual(add_x16_x16 | (0x10 << 10), std.mem.readInt(u32, veneer[4..8], .little));
     try std.testing.expectEqual(br_x16, std.mem.readInt(u32, veneer[8..12], .little));
     var window: [16]u8 = undefined;
-    writeJump(true, &window, 0x1_4000_2000, 0x1_4001_0010);
-    try std.testing.expectEqualSlices(u8, &veneer, window[0..12]);
-    try std.testing.expectEqual(brk, std.mem.readInt(u32, window[12..16], .little));
+    writeJump(true, &window, 0x1_4000_1ffc, 0x1_4001_0010);
+    try std.testing.expectEqual(bti_c, std.mem.readInt(u32, window[0..4], .little));
+    try std.testing.expectEqualSlices(u8, &veneer, window[4..16]);
     writeJump(false, &window, 0x1_4000_2000, 0x1_4001_0000);
     try std.testing.expectEqual(@as(u8, 0xe9), window[0]);
     try std.testing.expectEqual(@as(i32, 0x1_0000 - 0x2000 - 5), std.mem.readInt(i32, window[1..5], .little));

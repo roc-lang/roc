@@ -328,7 +328,13 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
             }
         }
 
-        pub fn emitTailCallExitAarch64(self: *Self, emit: *EmitType, delta_reg: GeneralReg, target_reg: GeneralReg) Allocator.Error!void {
+        /// Tear down this frame for a frame-replacing call whose callee's
+        /// stack-argument block is `delta` bytes smaller than this
+        /// procedure's: restore the callee-saved registers, the frame pointer
+        /// and the link register, and move the stack pointer to the callee's
+        /// entry value. The caller then emits the direct branch to the callee
+        /// and `markTailCallExitAarch64Done`.
+        pub fn emitTailCallExitAarch64(self: *Self, emit: *EmitType, delta: i32) Allocator.Error!void {
             switch (isa) {
                 .x86_64 => @compileError("emitTailCallExitAarch64 is only meaningful on aarch64"),
                 .aarch64 => {},
@@ -339,15 +345,20 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
                 self.actual_stack_alloc = CC.alignStackSize(total_frame);
             }
             try self.emitRestoreCalleeSavedAarch64(emit);
-            try emit.movRegImm64(.IP0, self.actual_stack_alloc);
-            try emit.addRegRegReg(.w64, .IP0, .IP0, delta_reg);
+            const adjust: i64 = @as(i64, self.actual_stack_alloc) + delta;
+            try emit.movRegImm64(.IP0, @bitCast(adjust));
             try emit.ldpSignedOffset(.w64, .FP, .LR, .ZRSP, 0);
             try self.mark(emit, unframedState(eh_isa, @intCast(self.actual_stack_alloc)));
             // The stack pointer is now the callee's entry value: the frame
             // the branch enters is the callee's.
             try emit.addRegRegReg(.w64, .ZRSP, .ZRSP, .IP0);
             try self.mark(emit, unframedState(eh_isa, 0));
-            try emit.brReg(target_reg);
+        }
+
+        /// Close a teardown `emitTailCallExitAarch64` began, once the caller
+        /// has emitted the branch to the callee: code after it belongs to the
+        /// frame again.
+        pub fn markTailCallExitAarch64Done(self: *Self, emit: *EmitType) Allocator.Error!void {
             try self.mark(emit, framedState(eh_isa, self.actual_stack_alloc));
         }
 

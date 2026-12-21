@@ -29711,7 +29711,11 @@ releases its carry after writing the result.
   is staged in the dying frame and moved into place after everything else in
   the frame has been read, because the two overlap when the callee's block is
   the larger. The part of the teardown that depends on the final callee-saved
-  set and frame size is emitted once per procedure, after its body.
+  set and frame size is emitted after the procedure's body: on x86_64 once,
+  as a restore every frame-replacing call calls before its register jump to
+  the callee; on AArch64 once per frame-replacing call, ending in a direct
+  `B` to the callee, so a callee entered this way needs no landing pad
+  (Branch Target Identification).
 - The LLVM backend emits `musttail` calls between `tailcc` functions. An
   argument passed in memory cannot point into the caller's frame, so each tail
   group whose members take such arguments shares one block of storage for
@@ -36983,6 +36987,63 @@ object, the machine-code shim and the interpreter shim. Zig's self-hosted
 backend omits `.eh_frame` from a stripped object, so those objects never use
 it. The interpreter's hosted-call trampoline is assembly, and states its
 frame with CFI directives, or SEH directives on Windows.
+
+
+## Branch Target Identification
+
+On 64-bit ARM ELF targets (`RocTarget.usesBranchTargetIdentification`,
+`target.usesBranchTargetIdentification` for a `std.Target`) every piece of
+code Roc emits or links carries Branch Target Identification (BTI), always,
+with no option. A CPU that enforces BTI faults when an indirect branch (`BR`,
+`BLR`) lands anywhere but a `BTI` landing pad in a page the loader mapped
+guarded, and a loader guards a program's pages only when the program's
+`.note.gnu.property` sets `GNU_PROPERTY_AARCH64_FEATURE_1_BTI`. A linker sets
+it in its output only when every input object sets it, so one object without
+it switches the protection off for the whole program a Roc library is linked
+into. Each producer therefore claims BTI, and a program is never marked
+protected while any of its code lacks a landing pad where an indirect branch
+can land: that program would crash on BTI hardware. `BTI` is a hint, a no-op
+on CPUs without the feature.
+
+Landing pads go only where an indirect branch can land, read from explicit
+data:
+
+- The LLVM backend sets the `branch-target-enforcement` function attribute
+  on every function it defines and the module flag of the same name
+  (`ZigLLVMEnableBranchTargetEnforcement`). LLVM then pads exactly the
+  functions with external linkage or whose address is taken, pads jump-table
+  targets with `BTI j`, and emits the property note. The module flag alone
+  emits the note without the pads.
+- The dev backend pads a procedure's entry with `BTI c` when the procedure
+  is exported (`LirProcSpec.exported`) or has the erased-callable ABI, the
+  only procedures whose address is ever taken ("Erased Callables Are
+  Separate Specializations"); every platform entrypoint wrapper and the
+  evaluator's root, which their callers reach through a pointer; and every
+  refcount helper whose address is taken (a builtin callback, a static-data
+  helper slot, an erased callable's drop function), which is a separate
+  emission of the helper (`layout.rc_helper.Entry`), named apart from the
+  direct-only helper the same key also names. A procedure only called
+  directly gets no pad. The dev backend emits no jump tables, and its
+  frame-replacing calls end in a direct `B` (Frame-Replacing Calls).
+- The dev backend's far branches are the exception it cannot pad: a branch
+  beyond the 128 MiB reach of `B`/`BL` goes through a veneer, an extern stub
+  or a far inline call, a register branch to a target that may lack a pad.
+  The code generator records each (`aarch64.CodeGen.register_branch_locs`,
+  carried across the object cache by `CodeExcerpt.Excerpt.register_branches`),
+  and an object holding one does not claim BTI (`ObjectWriter.BranchTargets`).
+  Only code past the branch reach has them.
+- An object with no code, such as the static data object, claims BTI.
+- The fast dev link keeps the host's claim only when every placed unit image
+  claims it (`UnitImage.View.branchTargetIdentification`, the AND of its
+  objects' notes) and no import veneer branches into the app region; it
+  clears the host's feature bit otherwise. Provide windows, which the host
+  may call through a pointer, start with `BTI c` (`jump_window.writeJump`),
+  and the host prelink's generated objects claim BTI.
+- Zig has no branch-protection option, so the build compiles the support
+  objects it links into Roc programs (builtins, runtimes, compiler-rt, the
+  shims) to bitcode and turns them into objects with a host tool that calls
+  `ZigLLVMEnableBranchTargetEnforcement` before LLVM's code generation.
+  Their hand-written assembly carries its own pads.
 
 ## Watch Mode For Check And Test
 

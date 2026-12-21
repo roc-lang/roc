@@ -1030,6 +1030,7 @@ fn encodeObject(
         relocations,
         rodata_relocations,
         .{ .functions = codegen.getUnwindFunctions(), .marks = codegen.getUnwindMarks() },
+        .of(target, codegen.hasRegisterBranches()),
         .{
             .line = dwarf_sections.debug_line,
             .abbrev = dwarf_sections.debug_abbrev,
@@ -1101,7 +1102,7 @@ fn buildCompositionImage(
     defer _ = ObjectFileCompiler.Timing.lapDetail(timing, image_started, "unit_image_ns");
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
-    const object = ObjectWriter.indexedImageObject(arena_state.allocator(), target, code, rodata, zero_fill_size, symbols, relocations, rodata_relocations, .{ .functions = codegen.getUnwindFunctions(), .marks = codegen.getUnwindMarks() }, .{
+    const object = ObjectWriter.indexedImageObject(arena_state.allocator(), target, code, rodata, zero_fill_size, symbols, relocations, rodata_relocations, .{ .functions = codegen.getUnwindFunctions(), .marks = codegen.getUnwindMarks() }, .of(target, codegen.hasRegisterBranches()), .{
         .line = dwarf_sections.debug_line,
         .abbrev = dwarf_sections.debug_abbrev,
         .info = dwarf_sections.debug_info,
@@ -1379,6 +1380,8 @@ fn compileStaticDataObjectBytes(
         &.{},
         rodata_relocations.items,
         .{},
+        // No code: nothing to branch to.
+        .of(target, false),
         null,
         &output,
     ) catch |err| switch (err) {
@@ -1696,6 +1699,7 @@ fn composeWithCodeGen(
                     .call => .call,
                     .inline_call => .inline_call,
                     .addr => .addr,
+                    .jump => .jump,
                 }, starts[ref.target] + ref.delta);
                 patched.edges.appendSlice(allocator, edges.slice()) catch return CompilationError.OutOfMemory;
             }

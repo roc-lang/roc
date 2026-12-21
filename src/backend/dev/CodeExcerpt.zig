@@ -39,14 +39,16 @@ pub const SymbolScope = SymbolTable.Scope;
 const Allocator = std.mem.Allocator;
 const IndexedRelocation = RelocationMod.IndexedRelocation;
 
-/// Producer-selected encoding: direct branch, inline address-plus-call, or address.
-pub const Form = enum { call, inline_call, addr };
+/// Producer-selected encoding: direct call, inline address-plus-call,
+/// address, or direct jump (the `B` ending an AArch64 frame-replacing call).
+pub const Form = enum { call, inline_call, addr, jump };
 
 fn codeRefForm(form: Form) LirCodeGenMod.SymbolicRefForm {
     return switch (form) {
         .call => .call,
         .inline_call => .inline_call,
         .addr => .addr,
+        .jump => .jump,
     };
 }
 
@@ -260,6 +262,11 @@ pub const Excerpt = struct {
     symbolic_refs: []const SymbolicReference = &.{},
     lines: []const LineEntry = &.{},
     failure_sites: []const FailureSite = &.{},
+    /// Whether `code` holds a register-routed branch sequence: a veneer, an
+    /// extern stub, or a far inline call. An AArch64 object holding one
+    /// does not claim Branch Target Identification (design.md "Branch
+    /// Target Identification").
+    register_branches: bool = false,
     relocations: []const NamedRelocation,
     data: []const DataItem,
     data_graph: ?DataGraphView = null,
@@ -1431,6 +1438,7 @@ pub fn extractPrepared(
                         .call => .call,
                         .inline_call => .inline_call,
                         .addr => .addr,
+                        .jump => .jump,
                     },
                     .veneer = if (codegen.codeRefVeneer(ref.site)) |offset| if (offset >= region.start and offset < region.end) @intCast(offset - region.start) else null else null,
                     .target = target,
@@ -1458,6 +1466,7 @@ pub fn extractPrepared(
                         .call => .call,
                         .inline_call => .inline_call,
                         .addr => .addr,
+                        .jump => .jump,
                     },
                     .veneer = if (codegen.codeRefVeneer(ref.site)) |offset| if (offset >= region.start and offset < region.end) @intCast(offset - region.start) else null else null,
                     .target = .{ .proc = proc_specs[@backingInt(target_proc)].identity },
@@ -1470,6 +1479,7 @@ pub fn extractPrepared(
                     .call => .call,
                     .inline_call => .inline_call,
                     .addr => .addr,
+                    .jump => .jump,
                 },
                 .target = target_index,
                 .delta = @intCast(target_offset - regions[target_region].start),
@@ -1546,6 +1556,7 @@ pub fn extractPrepared(
             .symbolic_refs = try symbolic_refs.toOwnedSlice(arena_allocator),
             .lines = try lines.toOwnedSlice(arena_allocator),
             .failure_sites = try failure_sites.toOwnedSlice(arena_allocator),
+            .register_branches = codegen.regionHasRegisterBranch(region.start, region.end),
             .relocations = try region_relocations.toOwnedSlice(arena_allocator),
             .data = &.{},
             .data_graph = region_graph,
@@ -2215,6 +2226,7 @@ pub fn assembleArranged(
                     .call => .call,
                     .inline_call => .inline_call,
                     .addr => .addr,
+                    .jump => .jump,
                 },
                 target,
                 target_start + ref.delta,
@@ -2321,6 +2333,7 @@ pub fn appendPrepared(
                     .call => .call,
                     .inline_call => .inline_call,
                     .addr => .addr,
+                    .jump => .jump,
                 },
                 target,
                 starts[ref.target] + ref.delta,
@@ -2362,8 +2375,10 @@ fn appendMetadata(comptime CG: type, codegen: *CG, excerpt: Excerpt, start: usiz
         try codegen.queueAssembledSymbolicRef(rebased);
     }
     for (excerpt.refs) |ref| {
-        if (ref.form == .call) {
-            try codegen.registerAssembledRefVeneer(start + ref.site, if (ref.veneer.get()) |veneer| start + veneer else null);
+        switch (ref.form) {
+            .call => try codegen.registerAssembledRefVeneer(start + ref.site, .call, if (ref.veneer.get()) |veneer| start + veneer else null),
+            .jump => try codegen.registerAssembledRefVeneer(start + ref.site, .jump, if (ref.veneer.get()) |veneer| start + veneer else null),
+            .inline_call, .addr => {},
         }
     }
     for (excerpt.lines) |line| {
@@ -2382,6 +2397,7 @@ fn appendMetadata(comptime CG: type, codegen: *CG, excerpt: Excerpt, start: usiz
         };
         try codegen.appendAssembledLineEntry(.{ .offset = @intCast(start + line.offset), .loc = loc, .region = line.region });
     }
+    if (excerpt.register_branches) try codegen.noteAssembledRegisterBranch(start);
     for (excerpt.failure_sites) |site| {
         try codegen.appendAssembledFailureSite(.{ .offset = @intCast(start + site.offset), .meaning = site.meaning });
     }
@@ -2789,6 +2805,7 @@ pub fn splice(
                     .call => .call,
                     .inline_call => .inline_call,
                     .addr => .addr,
+                    .jump => .jump,
                 },
                 target,
                 target_start + ref.delta,
@@ -2986,7 +3003,8 @@ test "excerpt metadata queues unresolved targets, preserves same-offset line ord
             self.refs[self.refs_len] = ref;
             self.refs_len += 1;
         }
-        pub fn registerAssembledRefVeneer(self: *Self, site: usize, veneer: ?usize) Allocator.Error!void {
+        pub fn registerAssembledRefVeneer(self: *Self, site: usize, form: LirCodeGenMod.SymbolicRefForm, veneer: ?usize) Allocator.Error!void {
+            _ = form;
             self.veneer_site = site;
             self.veneer_offset = veneer orelse 0;
         }
@@ -2995,6 +3013,7 @@ test "excerpt metadata queues unresolved targets, preserves same-offset line ord
             self.lines_len += 1;
         }
         pub fn appendAssembledFailureSite(_: *Self, _: FailureSite) Allocator.Error!void {}
+        pub fn noteAssembledRegisterBranch(_: *Self, _: usize) Allocator.Error!void {}
     };
     var recorder = Recorder{};
     const excerpt = Excerpt{

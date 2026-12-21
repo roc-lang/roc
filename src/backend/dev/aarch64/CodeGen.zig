@@ -86,9 +86,9 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         /// word (see `instructionWord`).
         branch_site_index: collections.DenseMapUnmanaged(u32, u32),
         /// Finished bodies may discard branch worklists, but artifact capture
-        /// still needs their exact in-body call reservations, by the call's
-        /// instruction word.
-        retired_call_veneers: collections.DenseMapUnmanaged(u32, usize) = .empty,
+        /// still needs the exact in-body veneer reservations of their calls
+        /// and jumps, by the branch's instruction word.
+        retired_branch_veneers: collections.DenseMapUnmanaged(u32, usize) = .empty,
         /// Every site whose location, veneer, or target was set, each with
         /// the buffer length at that moment, in the order they were set. A
         /// field is only ever set to an offset already emitted, so every site
@@ -105,6 +105,13 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         branch_resolved: usize,
         /// Direct reach assumed for island decisions; tests lower it.
         branch_reach_limit: usize,
+        /// Offsets of the register-routed branch sequences in the buffer:
+        /// veneers, extern stubs, and far inline calls. Branch Target
+        /// Identification requires the target of such a branch to begin
+        /// with a landing pad, which an arbitrary target lacks, so an object
+        /// holding any does not claim BTI (design.md "Branch Target
+        /// Identification").
+        register_branch_locs: std.ArrayList(usize) = .empty,
 
         pub const BranchSiteLogEntry = struct { emitted: usize, index: u32 };
 
@@ -141,7 +148,8 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             self.symbols.deinit(self.allocator);
             self.branch_sites.deinit(self.allocator);
             self.branch_site_index.deinit(self.allocator);
-            self.retired_call_veneers.deinit(self.allocator);
+            self.retired_branch_veneers.deinit(self.allocator);
+            self.register_branch_locs.deinit(self.allocator);
             self.branch_site_log.deinit(self.allocator);
             self.branch_shift_sites.deinit(self.allocator);
         }
@@ -158,7 +166,8 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             self.callee_saved_available = CALLEE_SAVED_GENERAL_MASK;
             self.branch_sites.clearRetainingCapacity();
             self.branch_site_index.clearRetainingCapacity();
-            self.retired_call_veneers.clearRetainingCapacity();
+            self.retired_branch_veneers.clearRetainingCapacity();
+            self.register_branch_locs.clearRetainingCapacity();
             self.branch_site_log.clearRetainingCapacity();
             self.branch_open_scan = 0;
             self.branch_open_unveneered = 0;
@@ -673,36 +682,37 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             return patch_loc;
         }
 
-        /// Register a BL inside assembled artifact bytes as an open call site,
-        /// so re-resolving it can route through a veneer exactly as a call
-        /// emitted here would.
-        pub fn registerAssembledCallSite(self: *Self, loc: usize) Allocator.Error!void {
+        /// Register a BL (`.call`) or B (`.jump`) inside assembled artifact
+        /// bytes as an open branch site, so re-resolving it can route through
+        /// a veneer exactly as a branch emitted here would.
+        pub fn registerAssembledBranchSite(self: *Self, loc: usize, kind: BranchSiteKind) Allocator.Error!void {
+            std.debug.assert(kind == .call or kind == .jump);
             if (self.branchSiteAt(loc) != null) return;
-            try self.registerBranchSite(.{ .loc = loc, .kind = .call });
+            try self.registerBranchSite(.{ .loc = loc, .kind = kind });
         }
 
         /// Import the producer's exact reachable veneer reservation. A large
         /// body may put it far from its end, so it cannot be reconstructed at
         /// the consumer's current emission point.
-        pub fn registerAssembledCallVeneer(self: *Self, loc: usize, veneer: ?usize) Allocator.Error!void {
-            try self.registerAssembledCallSite(loc);
+        pub fn registerAssembledBranchVeneer(self: *Self, loc: usize, kind: BranchSiteKind, veneer: ?usize) Allocator.Error!void {
+            try self.registerAssembledBranchSite(loc, kind);
             if (veneer) |reserved| {
                 const index = self.branchSiteIndex(loc);
                 if (self.branch_sites.items[index].veneer == null) try self.attachVeneer(index, reserved);
             }
         }
 
-        pub fn callVeneer(self: *const Self, loc: usize) ?usize {
-            const index = self.branchSiteAt(loc) orelse return self.retired_call_veneers.get(instructionWord(loc) orelse return null);
+        pub fn branchVeneer(self: *const Self, loc: usize) ?usize {
+            const index = self.branchSiteAt(loc) orelse return self.retired_branch_veneers.get(instructionWord(loc) orelse return null);
             return self.branch_sites.items[index].veneer;
         }
 
-        /// The veneer the call at `loc`, patched to `target_loc`, branches
+        /// The veneer the call or jump at `loc`, patched to `target_loc`, branches
         /// through, or null when it branches straight to its target: the
         /// choice `patchBranchSite` made.
-        pub fn callVeneerTaken(self: *const Self, loc: usize, target_loc: usize) ?usize {
+        pub fn branchVeneerTaken(self: *const Self, loc: usize, target_loc: usize) ?usize {
             if (self.directReachable(loc, target_loc)) return null;
-            return self.callVeneer(loc).?;
+            return self.branchVeneer(loc).?;
         }
 
         /// Whether the direct call at `loc` is a `BL`, rather than the
@@ -766,6 +776,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
                 return .call;
             }
             const parts = pcRelParts(loc, target_loc);
+            try self.noteRegisterBranch(loc);
             try self.emit.pcRelAddrSequence(.IP0, .IP1, parts.lo16, parts.hi16, parts.subtract);
             try self.emit.blrReg(.IP0);
             return .inline_call;
@@ -860,6 +871,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         }
 
         fn emitVeneerPlaceholder(self: *Self) Allocator.Error!void {
+            try self.noteRegisterBranch(self.currentOffset());
             try self.emit.pcRelAddrSequence(.IP0, .IP1, 0, 0, false);
             try self.emit.brReg(.IP0);
         }
@@ -872,6 +884,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             std.debug.assert(site.kind == .extern_call and site.veneer == null);
             const symbol = self.relocations.items[site.reloc_index].linked_function.symbol;
             const stub = self.currentOffset();
+            try self.noteRegisterBranch(stub);
             try self.emit.adrp(.IP0);
             try self.emit.addRegRegImm12(.w64, .IP0, .IP0, 0);
             try self.emit.brReg(.IP0);
@@ -1007,9 +1020,30 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             return low;
         }
 
+        /// Record a register-routed branch sequence starting at `loc`.
+        pub fn noteRegisterBranch(self: *Self, loc: usize) Allocator.Error!void {
+            try self.register_branch_locs.append(self.allocator, loc);
+        }
+
+        /// Whether a register-routed branch sequence starts in [start, end).
+        pub fn hasRegisterBranchIn(self: *const Self, start: usize, end: usize) bool {
+            for (self.register_branch_locs.items) |loc| {
+                if (loc >= start and loc < end) return true;
+            }
+            return false;
+        }
+
+        /// Whether the buffer holds any register-routed branch sequence.
+        pub fn hasRegisterBranches(self: *const Self) bool {
+            return self.register_branch_locs.items.len != 0;
+        }
+
         /// Only sites logged once the buffer reached `body_start`, and stubs
         /// placed at or after it, can have anything inside the body.
         pub fn shiftBranchSites(self: *Self, body_start: usize, body_end: usize, delta: usize) Allocator.Error!void {
+            for (self.register_branch_locs.items) |*loc| {
+                if (loc.* >= body_start and loc.* < body_end) loc.* += delta;
+            }
             for (self.extern_stubs.items[self.firstExternStubAtOrAfter(body_start)..]) |*stub| {
                 if (stub.call >= body_start and stub.call < body_end) stub.call += delta;
             }
@@ -1087,8 +1121,8 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             const items = self.branch_sites.items;
             if (self.branch_resolved < 4096 or self.branch_resolved * 2 < items.len) return;
             for (items) |site| {
-                if (site.target != null and site.kind == .call) {
-                    if (site.veneer) |veneer| try self.retired_call_veneers.put(self.allocator, instructionWord(site.loc).?, veneer);
+                if (site.target != null and (site.kind == .call or site.kind == .jump)) {
+                    if (site.veneer) |veneer| try self.retired_branch_veneers.put(self.allocator, instructionWord(site.loc).?, veneer);
                 }
             }
             self.branch_site_index.clearRetainingCapacity();
@@ -1518,9 +1552,9 @@ test "independent fragment append reserves far calls but keeps near calls direct
     const call = try cg.emitCallPlaceholder();
     try cg.prepareForAppend(64);
     try std.testing.expectEqual(@as(usize, 4), cg.currentOffset());
-    try std.testing.expect(cg.callVeneer(call) == null);
+    try std.testing.expect(cg.branchVeneer(call) == null);
     try cg.prepareForAppend(131072);
-    const veneer = cg.callVeneer(call).?;
+    const veneer = cg.branchVeneer(call).?;
     try testPad(&cg, 131072);
     const target = cg.currentOffset();
     try cg.patchCall(call, target);
@@ -1530,7 +1564,7 @@ test "independent fragment append reserves far calls but keeps near calls direct
     defer imported.deinit();
     imported.branch_reach_limit = cg.branch_reach_limit;
     try imported.emit.buf.appendSlice(std.testing.allocator, cg.emit.buf.items);
-    try imported.registerAssembledCallVeneer(call, veneer);
+    try imported.registerAssembledBranchVeneer(call, .call, veneer);
     try imported.patchCall(call, target);
     try std.testing.expectEqualSlices(u8, cg.emit.buf.items, imported.emit.buf.items);
     // A reserved veneer never forces an indirect call if placement is near.
@@ -1562,7 +1596,7 @@ test "compaction preserves artifact call reservations in finished bodies" {
     cg.branch_reach_limit = 4096;
     const call = try cg.emitCallPlaceholder();
     try cg.prepareForAppend(8192);
-    const veneer = cg.callVeneer(call).?;
+    const veneer = cg.branchVeneer(call).?;
     try testPad(&cg, 8192);
     try cg.patchCall(call, cg.currentOffset());
     for (0..4096) |_| {
@@ -1571,9 +1605,9 @@ test "compaction preserves artifact call reservations in finished bodies" {
     }
     try cg.compactBranchSites();
     try std.testing.expectEqual(@as(usize, 0), cg.branch_sites.items.len);
-    try std.testing.expectEqual(@as(?usize, veneer), cg.callVeneer(call));
+    try std.testing.expectEqual(@as(?usize, veneer), cg.branchVeneer(call));
     cg.reset();
-    try std.testing.expectEqual(@as(?usize, null), cg.callVeneer(call));
+    try std.testing.expectEqual(@as(?usize, null), cg.branchVeneer(call));
 }
 
 const TestDataRelocationKind = @import("../Relocation.zig").DataRelocationKind;
