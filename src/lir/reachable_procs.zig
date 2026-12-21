@@ -17,6 +17,7 @@ const LirProgram = core.Program;
 const LirStore = core.LirStore;
 const GuardedList = collections.GuardedList;
 const BodyClone = @import("body_clone.zig");
+const PruneProcParams = @import("prune_proc_params.zig");
 
 /// Remove proc specs unreachable from roots, closed static initializers, and
 /// explicit constant callable plans, then rewrite every retained proc reference
@@ -31,27 +32,48 @@ pub fn runWithFrozen(result: *LirProgram.Result, frozen: *LirProgram.FrozenStati
     try compactProgram(result, frozen);
 }
 
+/// What `runReportingEntered` reports, in the compact id space.
+pub const Entered = struct {
+    /// Every procedure something other than a direct call enters.
+    entered: std.bit_set.DynamicBitSetUnmanaged,
+    /// What unread-parameter pruning gathered from the walk that remapped
+    /// every reachable statement; `PruneProcParams.Collector.finish` applies
+    /// it.
+    prune: PruneProcParams.Collector,
+
+    pub fn deinit(self: *Entered, allocator: Allocator) void {
+        self.entered.deinit(allocator);
+        self.prune.deinit();
+    }
+};
+
 /// Compact the program as `runWithFrozen` does (as `run` does when
 /// `frozen` is null), and report, in the compact id space, every procedure
 /// something other than a direct call enters: a root, an exported or
 /// compile-time procedure, a static initializer, and every procedure whose
 /// address a statement, plan, or data value takes. Every other retained
 /// procedure is entered only by `assign_call` statements of retained bodies.
+/// When some such procedure may lose a parameter, the walk that remaps every
+/// reachable statement also notes each one for unread-parameter pruning.
 pub fn runReportingEntered(
     allocator: Allocator,
     result: *LirProgram.Result,
     frozen: ?*LirProgram.FrozenStaticData,
-) Allocator.Error!std.bit_set.DynamicBitSetUnmanaged {
+) Allocator.Error!Entered {
     var pass = try Pass.init(result, frozen);
     defer pass.deinit();
+    var collector = PruneProcParams.Collector{ .allocator = allocator };
+    errdefer collector.deinit();
+    pass.prune = &collector;
     try pass.run();
+    if (collector.active()) collector.translate(&pass, Pass.remapStmt);
     var entered = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, result.store.procSpecCount());
     for (pass.entered, 0..) |is_entered, old_index| {
         if (!is_entered) continue;
         const new = pass.old_to_new.get(old_index) orelse reachableProcInvariant("an entered procedure was not retained");
         entered.set(@backingInt(new));
     }
-    return entered;
+    return .{ .entered = entered, .prune = collector };
 }
 
 fn compactProgram(result: *LirProgram.Result, frozen: ?*LirProgram.FrozenStaticData) Allocator.Error!void {
@@ -108,6 +130,9 @@ const Pass = struct {
     export_queue: std.ArrayList(LirProgram.StaticDataSymbolId),
     plan_stack: std.ArrayList(LirProgram.ConstPlanId),
     stmt_stack: std.ArrayList(LIR.CFStmtId),
+    /// Notes every remapped statement for unread-parameter pruning, when
+    /// present.
+    prune: ?*PruneProcParams.Collector = null,
     /// The compile-time values this program's own roots produce, which a
     /// program with completed values evaluates itself; built on first use.
     own_values: ?std.AutoHashMapUnmanaged(OwnValue, void) = null,
@@ -473,6 +498,7 @@ const Pass = struct {
 
     fn remapReachableProcBodies(self: *Pass) Allocator.Error!void {
         self.visited_stmts.unsetAll();
+        if (self.prune) |collector| try self.beginPrune(collector);
         for (0..self.store.procSpecCount()) |index| {
             if (!self.reachable[index]) continue;
             const proc = self.store.getProcSpec(@fromBackingInt(@intCast(@as(u32, @intCast(index)))));
@@ -485,6 +511,25 @@ const Pass = struct {
         }
     }
 
+    /// Start the collector when some retained procedure only direct calls
+    /// enter may lose a parameter.
+    fn beginPrune(self: *Pass, collector: *PruneProcParams.Collector) Allocator.Error!void {
+        var count: usize = 0;
+        var any = false;
+        for (self.reachable, 0..) |is_reachable, index| {
+            if (!is_reachable) continue;
+            count += 1;
+            if (!self.entered[index] and PruneProcParams.isCandidate(self.store.getProcSpecImmediate(@fromBackingInt(@intCast(index))))) any = true;
+        }
+        if (!any) return;
+        try collector.begin(self.store, count);
+        for (self.reachable, 0..) |is_reachable, index| {
+            if (!is_reachable or self.entered[index]) continue;
+            const proc = self.store.getProcSpecImmediate(@fromBackingInt(@intCast(index)));
+            if (PruneProcParams.mayChangeParams(proc)) try collector.addChangeable(self.store, self.old_to_new.get(index).?, proc);
+        }
+    }
+
     fn remapStmtProcRefs(self: *Pass, body: LIR.CFStmtId) Allocator.Error!void {
         try self.stmt_stack.append(self.allocator, body);
         while (self.stmt_stack.pop()) |stmt_id| {
@@ -494,9 +539,14 @@ const Pass = struct {
 
             // The successors are pushed before the edges are remapped, so
             // the walk follows the old ids this table is indexed by.
+            const successors_start = self.stmt_stack.items.len;
             try BodyClone.appendSuccessors(self.store, &self.stmt_stack, stmt_id, self.allocator);
             try self.remapStmtRefs(stmt_id);
             BodyClone.redirectSuccessors(self.store, stmt_id, self, remapStmt);
+            if (self.prune) |collector| if (collector.active()) {
+                const has_pure_successor = PruneProcParams.Collector.anyPure(self.store, self.stmt_stack.items[successors_start..]);
+                try collector.note(self.store, stmt_id, self.remapStmt(stmt_id), has_pure_successor);
+            };
         }
     }
 

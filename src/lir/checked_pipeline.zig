@@ -33,7 +33,6 @@ const TagReachability = @import("tag_reachability.zig");
 const ScopedGvn = @import("scoped_gvn.zig");
 const SinkPure = @import("sink_pure.zig");
 const ReachableProcs = @import("reachable_procs.zig");
-const PruneProcParams = @import("prune_proc_params.zig");
 const DebugPrint = @import("debug_print.zig");
 const PassDump = @import("pass_dump.zig");
 const LIR = core.LIR;
@@ -2431,7 +2430,7 @@ fn finishLoweredOutput(
     // value at the call, which keeps it shared past any consuming use before
     // the call (design.md "Unread Procedure-Parameter Pruning").
     var prune_params_scope = PassStepScope.begin(target.timing, .prune_proc_params);
-    try PruneProcParams.run(allocator, &lowered.lir_result.store, &entered, compact_guarded);
+    try entered.prune.finish(&lowered.lir_result.store, compact_guarded);
     prune_params_scope.end();
     PassDump.program(&lowered.lir_result, "after_prune_proc_params");
     if (target.scoped_gvn) {
