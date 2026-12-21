@@ -31340,7 +31340,9 @@ same rounds that settle declined views. Committed rereads are rewritten as
 solved, and the solution adopts a borrowed reread, which is bound once, as a
 pure alias exactly as it adopts a projection alias; a reread whose target
 holds its own unit may write a target defined elsewhere too, such as the
-cell of the join that `if` and `match` values meet in. So in
+cell of the join that `if` and `match` values meet in. A borrowed read that a
+merged borrow reads through is no reread, because the merged borrow's anchors
+stay the solved ones. So in
 
 ```roc
 p = model.points
