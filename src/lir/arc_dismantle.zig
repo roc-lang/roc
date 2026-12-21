@@ -3957,7 +3957,11 @@ fn materializedPlaceLink(
     if (representative == target_index or projected_stmt[target_index].get() != read.stmt) return read.link;
     const representative_local: LIR.LocalId = @fromBackingInt(representative);
     if (!representativeHoldsTake(store, layouts, analysis, result, path_takes, representative_local)) return read.link;
-    return placeLinkOf(store, layouts, solution, read.stmt, .{ .target = assign.target, .op = LIR.RefOp.local(representative_local) });
+    // An owned target holds a unit of its own, so it starts its own place. The
+    // solution learns of this alias only once every component is solved, so a
+    // borrowed target links here without consulting its solved alias chain.
+    if (!solution.isBorrowed(assign.target)) return null;
+    return .{ .source = representative, .target = target_index, .kind = .alias };
 }
 
 /// Solve field takes and commit each component's base signatures before its
@@ -5672,19 +5676,8 @@ pub fn compute(
             // their root, not from the borrowed projection binding itself.
             for (scc_candidates) |candidate_index| {
                 const local: LIR.LocalId = @fromBackingInt(candidate_index);
-                const root_index = if (result.owned_only_containers.contains(local))
-                    result.owned_only_binding_roots.items[candidate_index].get() orelse continue
-                else root: {
-                    // A projected container solved owned holds a unit in every
-                    // emission. Its complete read retains that unit while the
-                    // root is borrowed and moves it out of a root the emission
-                    // owns, so owning the parameter spares the retain.
-                    if (solution.isBorrowed(local) or !result.containers.contains(local)) continue;
-                    const def_stmt = analysis.candidates.getPtr(candidate_index).?.def_stmt.get() orelse continue;
-                    const activation_root = result.complete_takes.get(def_stmt) orelse continue;
-                    if (!solution.isBorrowed(activation_root)) continue;
-                    break :root @backingInt(activation_root);
-                };
+                if (!result.owned_only_containers.contains(local)) continue;
+                const root_index = result.owned_only_binding_roots.items[candidate_index].get() orelse continue;
                 const source_info = param_info.get(root_index) orelse continue;
                 if (source_info.ambiguous) continue;
                 if (solution.isPinnedProc(@fromBackingInt(source_info.proc))) continue;

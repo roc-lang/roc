@@ -31312,6 +31312,9 @@ same commitment: an owned canonicalized read keeps its own unit (as a whole
 use when the representative holds a take), whereas a borrowed canonicalized read
 under a representative holding a take is a transparent alias of the
 representative, and otherwise stays an ordinary field read of its root.
+Such an alias and its representative name one ownership place, so an owned read
+below the alias gives the parameter that place is rooted at the same benefit as
+a read below the representative.
 A deferred read is settled by the candidate its source resolves to, which is
 the root or any candidate between the root and a projected container below it.
 Candidates are therefore solved representatives first, and each projected

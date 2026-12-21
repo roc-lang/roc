@@ -21060,6 +21060,88 @@ test "RC repeated union projections keep their field across a result join" {
     _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
 }
 
+test "RC an owned read through a repeated complete projection earns its parameter an owned variant" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // The callee reads the outer record twice: once for its scalar, and again
+    // to reach the pair of lists inside it. The second read is an alias of the
+    // first, so the pair still comes from the parameter. One arm takes a list
+    // from the pair and the other moves the pair whole, so the pair is owned.
+    const outer_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.pair_list },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const wrapper_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = outer_layout },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const param = try f.local(wrapper_layout);
+    const cond = try f.local(.i64);
+    const first_outer = try f.local(outer_layout);
+    const scalar = try f.local(.i64);
+    const second_outer = try f.local(outer_layout);
+    const pair = try f.local(f.pair_list);
+    const taken = try f.local(f.list_i64);
+    const kept = try f.local(f.list_i64);
+    const appended = try f.local(f.list_i64);
+    const rebuilt = try f.local(f.pair_list);
+    const taken_result = try f.local(outer_layout);
+    const whole_result = try f.local(outer_layout);
+
+    const taken_ret = try f.ret(taken_result);
+    const make_taken_result = try f.assignStruct(taken_result, &.{ rebuilt, scalar }, taken_ret);
+    const rebuild = try f.assignStruct(rebuilt, &.{ appended, kept }, make_taken_result);
+    const append = try f.assignLowLevel(appended, &.{ taken, scalar }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), rebuild);
+    const read_kept = try f.assignRefField(kept, pair, 1, append);
+    const read_taken = try f.assignRefField(taken, pair, 0, read_kept);
+    const whole_ret = try f.ret(whole_result);
+    const make_whole_result = try f.assignStruct(whole_result, &.{ pair, scalar }, whole_ret);
+    const branch = try f.switchStmt(cond, read_taken, make_whole_result, null);
+    const read_pair = try f.assignRefField(pair, second_outer, 0, branch);
+    const read_outer_again = try f.assignRefField(second_outer, param, 0, read_pair);
+    const read_scalar = try f.assignRefField(scalar, first_outer, 1, read_outer_again);
+    const read_outer = try f.assignRefField(first_outer, param, 0, read_scalar);
+    const callee = try f.addProc(&.{ param, cond }, read_outer, outer_layout);
+
+    // The caller's record dies at the call.
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const number = try f.local(.i64);
+    const lists = try f.local(f.pair_list);
+    const outer = try f.local(outer_layout);
+    const wrapper = try f.local(wrapper_layout);
+    const caller_result = try f.local(outer_layout);
+    const caller_ret = try f.ret(caller_result);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = caller_result,
+        .proc = callee,
+        .args = try f.span(&.{ wrapper, number }),
+        .next = caller_ret,
+    } }, .test_fixture);
+    const make_wrapper = try f.assignStruct(wrapper, &.{ outer, number }, call);
+    const make_outer = try f.assignStruct(outer, &.{ lists, number }, make_wrapper);
+    const make_lists = try f.assignStruct(lists, &.{ a, b }, make_outer);
+    const assign_number = try f.assignI64(number, 0, make_lists);
+    const assign_b = try f.assignList(b, &.{}, assign_number);
+    const caller_body = try f.assignList(a, &.{}, assign_b);
+    _ = try f.addProc(&.{}, caller_body, outer_layout);
+
+    const base_proc_count = f.store.procSpecCount();
+    try f.run();
+
+    const repeated_read = f.store.getCFStmt(read_outer_again).assign_ref;
+    try testing.expect(repeated_read.op.kind == .local);
+    try testing.expectEqual(first_outer, repeated_read.op.source);
+
+    // Only the base retains the pair. The owned variant the caller selects
+    // moves it out of the dying record.
+    try testing.expectEqual(base_proc_count + 1, f.store.procSpecCount());
+    try testing.expectEqual(@as(usize, 1), f.countRc(pair, .incref));
+    try testing.expectEqual(@as(usize, 0), f.countRc(taken, .incref));
+    try f.expectRc(wrapper, 0, 0, 0);
+}
+
 test "RC complete projection after a rebind of its root keeps its own read" {
     try checkProjectionAfterRebind(false);
     try checkProjectionAfterRebind(true);
