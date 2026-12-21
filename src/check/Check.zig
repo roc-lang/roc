@@ -41933,7 +41933,7 @@ fn closeExhaustiveVars(
     // another tag in the tail's place when that is why it closes, for a
     // report of a use the closed row rejects.
     for (result.ext_vars_to_close, result.uncovered_open_rows) |ext_var, uncovered| {
-        if (std.mem.findScalar(Var, waiting, ext_var) != null) continue;
+        if (varListContains(waiting, ext_var)) continue;
         const empty_tu_var = try self.freshUncommittedTagTail(env, region);
         _ = try self.unify(ext_var, empty_tu_var, env);
         const expr = match_expr orelse continue;
