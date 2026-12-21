@@ -307,13 +307,17 @@ pub const BuildEnv = struct {
 
     /// Optional source directory used to resolve imports from the root module.
     root_source_dir_override: ?[]const u8 = null,
+    /// The directory the root header's relative package and platform paths
+    /// are resolved against, when it is not the root file's own directory.
+    root_dependency_dir_override: ?[]const u8 = null,
     diagnostic_observer: ?struct {
         context: *anyopaque,
         record: *const fn (*anyopaque, *const reporting.Report) Allocator.Error!void,
     } = null,
 
-    /// Source mapping for a temporary synthetic root created by the CLI for a
-    /// headerless default app. These slices are borrowed from CLI-owned storage
+    /// Source mapping for a root the CLI wrote around the user's text: a
+    /// headerless default app's synthetic root, or a REPL session's program.
+    /// These slices are borrowed from CLI-owned storage
     /// that outlives this BuildEnv.
     synthetic_root_original_path: ?[]const u8 = null,
     synthetic_root_original_source: ?[]const u8 = null,
@@ -608,6 +612,20 @@ pub const BuildEnv = struct {
         self.root_source_dir_override = source_dir;
     }
 
+    /// Resolve the root header's relative package and platform paths against
+    /// `dependency_dir` instead of the directory holding the root file. The
+    /// build borrows `dependency_dir`.
+    pub fn setRootDependencyDirOverride(self: *BuildEnv, dependency_dir: []const u8) void {
+        self.root_dependency_dir_override = dependency_dir;
+    }
+
+    fn applyRootDependencyDirOverride(self: *BuildEnv, header_info: *HeaderInfo) BuildError!void {
+        const dependency_dir = self.root_dependency_dir_override orelse return;
+        const absolute = try self.makeAbsolute(dependency_dir);
+        self.gpa.free(header_info.resolver_root.root_dir);
+        header_info.resolver_root.root_dir = absolute;
+    }
+
     pub fn setSyntheticRootSourceMapping(
         self: *BuildEnv,
         original_path: []const u8,
@@ -632,6 +650,23 @@ pub const BuildEnv = struct {
     ) void {
         self.setSyntheticRootSourceMapping(original_path, original_source, header_len);
         self.synthetic_root_header_lines = header_lines;
+    }
+
+    /// Report problems in the root's text from byte `shown_offset` on, which
+    /// is `shown_source` and follows `lines_before` lines, under `shown_name`
+    /// with lines counted from there. The root keeps its own package
+    /// identity. The build borrows both slices.
+    pub fn setRootReportSourceMapping(
+        self: *BuildEnv,
+        shown_name: []const u8,
+        shown_source: []const u8,
+        shown_offset: usize,
+        lines_before: u32,
+    ) void {
+        self.synthetic_root_original_path = shown_name;
+        self.synthetic_root_original_source = shown_source;
+        self.synthetic_root_header_len = shown_offset;
+        self.synthetic_root_header_lines = lines_before;
     }
 
     /// How the synthetic root's lines map to the user's file. The staging
@@ -1061,6 +1096,7 @@ pub const BuildEnv = struct {
         else
             try self.parseHeaderDeps(root_abs);
         defer header_info.deinit(self.gpa);
+        try self.applyRootDependencyDirOverride(&header_info);
         replaceDiscoveredParse(&self.discovered_root_parse, takeDiscoveredParse(&header_info.parsed));
 
         // Absolute platform specs are rejected for every command, matching the
@@ -1148,6 +1184,7 @@ pub const BuildEnv = struct {
 
         var header_info = try self.parseHeaderDeps(root_abs);
         defer header_info.deinit(self.gpa);
+        try self.applyRootDependencyDirOverride(&header_info);
 
         try self.ensurePackageCacheDir();
         var ctx_fetcher = self.resolutionFetcher();
@@ -1404,6 +1441,7 @@ pub const BuildEnv = struct {
         self.executable_artifacts_finalized = coord.hasCheckedProgram();
 
         try self.resolvePlatformTargetConfigConstants();
+        try self.reportEffectfulExpectsWithoutIsolatedHost(coord);
 
         try self.emitCoordinatorReports();
 
@@ -1560,6 +1598,26 @@ pub const BuildEnv = struct {
         self.clearPackagePublicSurface(pkg);
         pkg.public_surface = header_info.public_surface;
         header_info.public_surface = .{};
+    }
+
+    fn setPackagePublicModules(self: *BuildEnv, pkg: *Package, exposes: package_resolution.Exposes) (Allocator.Error || error{PathOutsideWorkspace})!void {
+        const modules = switch (exposes) {
+            .modules => |modules| modules,
+            .escapes_package_root => return error.PathOutsideWorkspace,
+        };
+        var surface: PublicSurface = .{};
+        errdefer surface.deinit(self.gpa);
+        try surface.modules.ensureTotalCapacityPrecise(self.gpa, modules.len);
+        for (modules) |module| {
+            const name = try self.gpa.dupe(u8, module.name);
+            errdefer self.gpa.free(name);
+            const target = try self.gpa.dupe(u8, module.target);
+            errdefer self.gpa.free(target);
+            const nested_type = if (module.nested_type) |nested| try self.gpa.dupe(u8, nested) else null;
+            surface.modules.appendAssumeCapacity(.{ .name = name, .target = target, .nested_type = nested_type });
+        }
+        self.clearPackagePublicSurface(pkg);
+        pkg.public_surface = surface;
     }
 
     fn setHeaderPublicSurface(
@@ -2026,11 +2084,21 @@ pub const BuildEnv = struct {
         }
 
         // Transfer each dependency package's public-name-to-source-target map.
-        // Platform headers additionally provide target metadata and expose
-        // modules directly to their root application.
+        // Resolution recorded every package's; platform headers additionally
+        // provide target metadata and expose modules directly to their root
+        // application, so each platform is parsed here.
         for (resolved_packages, 0..) |package, i| {
             if (i == package_resolution.Resolved.root_index) continue;
-            if (package.kind != .package and package.kind != .platform) continue;
+            switch (package.kind) {
+                .package => {
+                    const child_pkg = self.packages.getPtr(package_keys.identity(i)) orelse base.invariant("every resolved package was registered above", .{});
+                    const exposes = package.exposes orelse base.invariant("resolution records the exposes of every package dependency", .{});
+                    try self.setPackagePublicModules(child_pkg, exposes);
+                    continue;
+                },
+                .platform => {},
+                .app, .module => continue,
+            }
 
             var child_info = try self.parseHeaderDeps(package.root_file);
             defer child_info.deinit(self.gpa);
@@ -2221,6 +2289,27 @@ pub const BuildEnv = struct {
         if (validation.hasMissingInputsDirectory()) {
             return error.MissingFilesDirectory;
         }
+        return error.MissingTargetFile;
+    }
+
+    /// Report every file the selected platform's isolated-effects link
+    /// `spec` declares that does not exist.
+    pub fn validateIsolatedTargetFiles(self: *BuildEnv, spec: targets_config_mod.TargetLinkSpec) BuildError!void {
+        const name = self.selected_platform_package_name orelse return;
+        const platform = self.packages.get(name) orelse return;
+        const targets_config = platform.targets_config orelse return;
+        const validation = try targets_config.validateLinkSpecFilesExist(self.gpa, self.filesystem, platform.root_dir, spec);
+        defer validation.deinit(self.gpa);
+        if (!validation.hasErrors()) return;
+
+        for (validation.issues) |issue| {
+            switch (issue) {
+                .missing_inputs_directory => |info| try self.emitMissingTargetInputsDirectoryReport(platform.root_file, info),
+                .missing_target_file => |info| try self.emitMissingTargetFileReport(platform.root_file, info),
+            }
+        }
+        try self.makeWorkspaceReportsDrainable();
+        if (validation.hasMissingInputsDirectory()) return error.MissingFilesDirectory;
         return error.MissingTargetFile;
     }
 
@@ -3099,6 +3188,75 @@ pub const BuildEnv = struct {
         const keys = try allocator.alloc(check.CheckedArtifact.CheckedModuleArtifactKey, entries.items.len);
         for (entries.items, keys) |entry, *key| key.* = entry.key;
         return keys;
+    }
+
+    /// Report every `expect!` `roc test` would run when the selected platform
+    /// declares no isolated-effects link for any target, since nothing could
+    /// ever run it (design.md "Isolated Effects").
+    fn reportEffectfulExpectsWithoutIsolatedHost(self: *BuildEnv, coord: *Coordinator) Allocator.Error!void {
+        const platform_name = self.selected_platform_package_name orelse return;
+        // The default platform's host is the compiler's own, and the compiler
+        // links it for isolated effects on every target that runs it.
+        if (self.synthetic_root_platform_identity) return;
+        const platform = self.packages.get(platform_name) orelse return;
+        if (platform.targets_config) |config| {
+            if (config.supportsIsolatedEffects()) return;
+        }
+
+        var test_owned_packages = try self.collectTestOwnedPackages(self.gpa);
+        defer test_owned_packages.deinit(self.gpa);
+        var pkg_it = coord.packages.iterator();
+        while (pkg_it.next()) |entry| {
+            if (!test_owned_packages.contains(entry.key_ptr.*)) continue;
+            for (entry.value_ptr.*.modules.items) |*mod| {
+                const artifact = mod.checkedArtifact() orelse continue;
+                const env = artifact.moduleEnv();
+                for (artifact.root_requests.effectful_expect_requests.items()) |root| {
+                    const statement = switch (root.source) {
+                        .statement => |statement| statement,
+                        .def, .expr, .required_binding, .hoisted, .literal, .literal_argument => base.invariant(
+                            "build env invariant violated: an expect! root was not published from an expect statement",
+                            .{},
+                        ),
+                    };
+                    var report = try Report.init(
+                        self.gpa,
+                        "Platform Cannot Run Effectful Expects",
+                        "This expect! can never run, because this app's platform has no isolated-effects host.",
+                        .runtime_error,
+                        .source,
+                    );
+                    errdefer report.deinit();
+                    const owned_path = try report.addOwnedString(mod.path);
+                    try report.document.addSourceRegion(
+                        env.calcRegionInfo(env.store.getStatementRegion(statement)),
+                        .error_highlight,
+                        owned_path,
+                        env.getSourceAll(),
+                        env.getLineStartsAll(),
+                    );
+                    try report.document.addLineBreak();
+                    try report.document.addReflowingText("roc test runs each expect! in a process linked with a host the platform builds for that purpose. This platform declares none: its ");
+                    try report.document.addInlineCode("targets");
+                    try report.document.addReflowingText(" section has neither an ");
+                    try report.document.addInlineCode("isolated");
+                    try report.document.addReflowingText(" entry nor a target with ");
+                    try report.document.addInlineCode("isolated_inputs");
+                    try report.document.addReflowingText(".");
+                    try report.document.addLineBreaks(2);
+                    try report.document.addText("Platform: ");
+                    const owned_platform = try report.addOwnedString(platform.root_file);
+                    try report.document.addAnnotated(owned_platform, .path);
+                    report.lacks_isolated_effects_host = .{
+                        .platform_path = owned_platform,
+                        .expect_offset = env.store.getStatementRegion(statement).start.offset,
+                    };
+                    try report.document.addLineBreaks(2);
+                    try report.document.addReflowingText("Use a plain expect for anything that performs no effects, or use a platform that supports isolated effects.");
+                    try mod.reports.append(self.gpa, report);
+                }
+            }
+        }
     }
 
     fn collectTestOwnedPackages(

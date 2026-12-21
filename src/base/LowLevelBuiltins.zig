@@ -189,8 +189,6 @@ pub fn intTryConvert(src_is_128: bool, src_is_signed: bool) BuiltinFn {
 pub fn strOp(op: LowLevel) BuiltinFn {
     return lookup(op, .{
         .{ LowLevel.str_is_eq, BuiltinFn.str_equal },
-        .{ LowLevel.str_is_eq_static_small, BuiltinFn.str_equal_static_small },
-        .{ LowLevel.str_static_small_word_eq, BuiltinFn.str_static_small_word_eq },
         .{ LowLevel.str_static_small_word_caseless_eq, BuiltinFn.str_static_small_word_caseless_eq },
         .{ LowLevel.str_concat, BuiltinFn.str_concat },
         .{ LowLevel.str_append, BuiltinFn.str_append },
