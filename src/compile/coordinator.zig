@@ -7752,6 +7752,35 @@ pub const Coordinator = struct {
         };
     }
 
+    /// Show `region` of `source` in `report`, as the module's own
+    /// diagnostics show their spans.
+    fn addSourceRegionToReport(
+        report: *Report,
+        scratch: Allocator,
+        source: *const base.CommonEnv,
+        region: base.Region,
+        filename: []const u8,
+    ) Allocator.Error!void {
+        const stored_line_starts = source.line_starts.items();
+        const line_starts = if (stored_line_starts.len != 0)
+            stored_line_starts
+        else
+            (try base.RegionInfo.findLineStarts(scratch, source.source)).items();
+        const region_info = base.RegionInfo.position(
+            source.source,
+            line_starts,
+            region.start.offset,
+            region.end.offset,
+        ) catch coordinatorInvariant("an import's region lies outside its module's source", .{});
+        try report.document.addSourceRegion(
+            region_info,
+            .error_highlight,
+            filename,
+            source.source,
+            line_starts,
+        );
+    }
+
     /// Normalize one parser-recorded local import into the discovered-import
     /// entry the coordinator registers, reporting an import that traverses
     /// above the package source root.
@@ -7767,6 +7796,7 @@ pub const Coordinator = struct {
         worker_alloc: Allocator,
         scratch: Allocator,
         task: ParseTask,
+        source: *const base.CommonEnv,
         local_import: module_discovery.LocalImport,
         discovered: *std.ArrayList(DiscoveredLocalImport),
         reports: *std.ArrayList(Report),
@@ -7785,6 +7815,13 @@ pub const Coordinator = struct {
                 .source,
             );
             try appendReportOwned(worker_alloc, reports, report);
+            try addSourceRegionToReport(
+                &reports.items[reports.items.len - 1],
+                scratch,
+                source,
+                local_import.region,
+                task.path,
+            );
             try discovered.append(worker_alloc, .{
                 .import_name = owned_import_name,
                 .target = .rejected,
@@ -7958,14 +7995,16 @@ pub const Coordinator = struct {
             check.module_reports.deinit(worker_alloc, &stage.reports);
         }
 
-        if (record.diagnostics.len != 0) {
-            // A diagnostic's report reads the source and its line starts, from
-            // the common store the environment body begins with. Only that
-            // store is viewed here.
-            const serialized: *const ModuleEnv.Serialized = @ptrCast(@alignCast(bodies.env_body.ptr));
-            if (base.checks_cache_contents) collections.validateSerializedRelocations(base.CommonEnv.Serialized, &serialized.common, bodies.env_body.len) catch
+        // A diagnostic's or an import's report reads the source and its line
+        // starts, from the common store the environment body begins with.
+        // Only that store is viewed here.
+        const serialized: *const ModuleEnv.Serialized = @ptrCast(@alignCast(bodies.env_body.ptr));
+        if (base.checks_cache_contents and (record.diagnostics.len != 0 or record.local_imports.len != 0))
+            collections.validateSerializedRelocations(base.CommonEnv.Serialized, &serialized.common, bodies.env_body.len) catch
                 coordinatorInvariant("a canonicalized cache entry's common store fails validation", .{});
-            const common = serialized.common.deserializeInto(@intFromPtr(bodies.env_body.ptr), source);
+        const common = serialized.common.deserializeInto(@intFromPtr(bodies.env_body.ptr), source);
+
+        if (record.diagnostics.len != 0) {
             for (0..record.diagnostics.len) |i| {
                 const resolved = record.diagnostic(i);
                 const rep = try AST.resolvedDiagnosticToReport(resolved, &common, worker_alloc, task.path);
@@ -7979,10 +8018,12 @@ pub const Coordinator = struct {
                 worker_alloc,
                 task_allocs.scratch,
                 task,
+                &common,
                 .{
                     .import_name = local_import.import_name,
                     .base = local_import.base,
                     .parent_count = local_import.parent_count,
+                    .region = local_import.region,
                 },
                 &stage.local_imports,
                 &stage.reports,
@@ -8084,6 +8125,7 @@ pub const Coordinator = struct {
                 worker_alloc,
                 task_allocs.scratch,
                 task,
+                &env.common,
                 local_import,
                 &discovered_local_imports,
                 &reports,
@@ -8232,6 +8274,7 @@ pub const Coordinator = struct {
                 .import_name = local_import.import_name,
                 .base = local_import.base,
                 .parent_count = local_import.parent_count,
+                .region = local_import.region,
             });
         }
 

@@ -338,6 +338,14 @@ pub const BuildEnv = struct {
     /// file actually roots the build.
     main_url: ?package_source.UrlSource = null,
 
+    /// A source root the caller selected for discovery roots that no
+    /// `main.roc` owns, such as an editor's workspace folder. A module file
+    /// inside it that carries no packages and has no owning `main.roc` is
+    /// built as a module of the package whose source root is this directory,
+    /// so its imports resolve exactly as they do from a module this directory
+    /// roots. Null means such a file roots its own directory. Borrowed.
+    workspace_source_root: ?[]const u8 = null,
+
     /// Size limits applied during package version resolution.
     resolution_config: package_resolution.Config = .{},
 
@@ -604,6 +612,10 @@ pub const BuildEnv = struct {
         self.entry_closure_only = enabled;
     }
 
+    pub fn setWorkspaceSourceRoot(self: *BuildEnv, source_root: []const u8) void {
+        self.workspace_source_root = source_root;
+    }
+
     pub fn setRootSourceDirOverride(self: *BuildEnv, source_dir: []const u8) void {
         self.root_source_dir_override = source_dir;
     }
@@ -724,7 +736,7 @@ pub const BuildEnv = struct {
             const candidate = try std.fs.path.join(gpa, &.{ current, "main.roc" });
             defer gpa.free(candidate);
 
-            if (filesystem.fileExists(candidate) and try isExactlyMainRoc(gpa, filesystem, current, candidate)) {
+            if (try isMainRocIn(gpa, filesystem, current, candidate)) {
                 const abs = try std.fs.path.resolve(gpa, &.{candidate});
                 gpa.free(current);
                 return abs;
@@ -742,6 +754,12 @@ pub const BuildEnv = struct {
             gpa.free(current);
             current = next;
         }
+    }
+
+    /// Whether `candidate`, the path `dir`/`main.roc`, names a file that
+    /// owns `dir` as its package's `main.roc`.
+    pub fn isMainRocIn(gpa: Allocator, filesystem: CoreCtx, dir: []const u8, candidate: []const u8) Allocator.Error!bool {
+        return filesystem.fileExists(candidate) and try isExactlyMainRoc(gpa, filesystem, dir, candidate);
     }
 
     /// A case-insensitive filesystem also reports `Main.roc` as `main.roc`.
@@ -845,6 +863,17 @@ pub const BuildEnv = struct {
             if (!std.mem.eql(u8, root_abs, main_abs)) {
                 try self.discoverWithMain(root_file, main_abs);
                 replaceDiscoveredParse(&self.discovered_entry_parse, takeDiscoveredParse(&root_parse));
+                return;
+            }
+        }
+
+        if (self.workspace_source_root) |workspace_root| {
+            const source_root = try self.makeAbsolute(workspace_root);
+            defer self.gpa.free(source_root);
+            if (try module_discovery.sourceFileLogicalPath(self.gpa, source_root, root_abs)) |logical_path| {
+                self.gpa.free(logical_path);
+                try self.discoverDependenciesInSourceRoot(root_file, takeDiscoveredParse(&root_parse), source_root);
+                try self.setDiscoveredEntryModule(root_file);
                 return;
             }
         }
@@ -1045,13 +1074,30 @@ pub const BuildEnv = struct {
     /// `discoverDependencies` for a root that may already be parsed; this
     /// takes ownership of `root_parse`.
     fn discoverDependenciesParsed(self: *BuildEnv, root_file: []const u8, root_parse: ?DiscoveredParse) BuildError!void {
+        try self.discoverDependenciesInSourceRoot(root_file, root_parse, null);
+    }
+
+    /// `discoverDependenciesParsed` whose root package's source root is
+    /// `source_root` (an absolute directory containing `root_file`), or the
+    /// root file's own directory when null.
+    fn discoverDependenciesInSourceRoot(
+        self: *BuildEnv,
+        root_file: []const u8,
+        root_parse: ?DiscoveredParse,
+        source_root: ?[]const u8,
+    ) BuildError!void {
         var unused_root_parse = root_parse;
         defer if (unused_root_parse) |parsed| parsed.deinit();
 
         const root_abs = try self.makeAbsolute(root_file);
         // Store immediately so deinit() frees on any subsequent error
         self.discovered_root_abs = root_abs;
-        const root_dir = if (std.fs.path.dirname(root_abs)) |d| try std.fs.path.resolve(self.gpa, &.{d}) else try self.gpa.dupe(u8, ".");
+        const root_dir = if (source_root) |dir|
+            try std.fs.path.resolve(self.gpa, &.{dir})
+        else if (std.fs.path.dirname(root_abs)) |d|
+            try std.fs.path.resolve(self.gpa, &.{d})
+        else
+            try self.gpa.dupe(u8, ".");
         self.discovered_root_dir = root_dir;
 
         try self.addWorkspaceRoot(root_dir);
@@ -1288,7 +1334,13 @@ pub const BuildEnv = struct {
         if (entry_is_only_root) {
             replaceDiscoveredParse(&self.discovered_root_parse, null);
         } else {
-            const module_name = base.module_path.getModuleName(pkg_root_file);
+            // A root whose package source root is not its own directory (see
+            // `workspace_source_root`) was set as the entry with its logical
+            // path, which is its module identity there.
+            const module_name = if (self.entry_module_abs != null and !has_separate_entry)
+                self.entry_module_logical_path.?
+            else
+                base.module_path.getModuleName(pkg_root_file);
             const root_id = try coord_pkg.ensureModule(self.gpa, module_name, pkg_root_file);
             coord_pkg.modules.items[root_id].validation = if (has_separate_entry) .checking else self.entry_validation;
             if (self.root_source_dir_override) |source_dir| {
