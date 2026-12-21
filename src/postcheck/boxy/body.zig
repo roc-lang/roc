@@ -73,6 +73,26 @@ pub fn lowerWorker(program: *Program, id: WorkerId) Allocator.Error!void {
     program.worker(id).needs = try builder.finishNeeds();
 }
 
+/// What reads a callable-eval binding's value, which supplies the
+/// requirements its entry wrapper takes when the binding's type keeps a
+/// variable one is on (design.md "Procedure Aliases").
+const CallableEvalRead = union(enum) {
+    /// A lookup of the binding: its site evidence.
+    use: ExprId,
+    /// A dispatch to a method bound to the binding: the evidence node
+    /// checking resolved the dispatch to, whose nested evidence and literal
+    /// edge instantiate the binding's scheme.
+    dispatch: static_dispatch.EvidenceNodeId,
+    /// The binding's dictionary entry (`WorkerKey.callable_eval_entry`),
+    /// whose type table holds the inputs of the binding's entry wrapper at
+    /// the instance the dictionary names.
+    entry,
+    /// A read no checked edge names (a codec's method, a root's body): the
+    /// read's types, at which the requirements are derived as a
+    /// callable-derived instance's are.
+    types,
+};
+
 /// One unit of pending lowering work on the builder's task stack.
 pub const Task = union(enum) {
     /// Lower an expression as its parent reads it: a row-coerced result
@@ -177,6 +197,7 @@ pub const Task = union(enum) {
     restore_env: types.Env,
     /// Leave a destructured alias use (`Builder.destructured_use`).
     restore_destructured_use: ?DestructuredUse,
+    restore_pattern_base: ?PatternBase,
     /// Lower the forwarded lookup `expr` of a generalized scheme alias, in
     /// the alias's scope, at the function type `ty` of the alias's use
     /// (`Builder.lowerAliasUse`).
@@ -202,10 +223,10 @@ pub const Task = union(enum) {
     /// of a failed root's value then fails as that root did, reported once
     /// by the root (`CrashExtra.failed_value`).
     restore: struct { source: lower.ConstSource, node: checked.ConstNodeId, ty: TypeId, root: ?checked.ComptimeRootId = null },
-    /// Push the function value a callable-eval binding stored. `use` is the
-    /// lookup that reads the binding, whose evidence supplies the
-    /// requirements its entry wrapper takes.
-    restore_callable_eval: struct { module: ModuleIndex, template: checked.CallableEvalTemplateId, ty: TypeId, use: ?ExprId = null },
+    /// Push the function value a callable-eval binding stored. `read` is
+    /// what reads the binding, whose evidence supplies the requirements its
+    /// entry wrapper takes.
+    restore_callable_eval: struct { module: ModuleIndex, template: checked.CallableEvalTemplateId, ty: TypeId, read: CallableEvalRead = .types },
     /// Pop a restored closure's capture values and build it.
     /// `worker_ty` is the closure's type as its worker stores it, and `ty`
     /// the restored value's.
@@ -640,6 +661,7 @@ const RootThunkKey = struct { module: ModuleIndex, root: checked.ComptimeRootId 
 /// A destructuring scheme alias's lookup being lowered at a use of a name it
 /// binds (`Builder.destructured_use`).
 const DestructuredUse = struct { module: ModuleIndex, lookup: ExprId, use: ExprId };
+const PatternBase = struct { module: ModuleIndex, lookup: ExprId, root: checked.ComptimeRootId };
 
 /// The lowering state a literal chain restores once its tasks have run.
 const SavedScope = struct {
@@ -735,6 +757,9 @@ pub const Builder = struct {
     /// of a name it binds: its lookup is instantiated at that use, whose
     /// edge checking recorded (design.md "Polymorphic Constants").
     destructured_use: ?DestructuredUse = null,
+    /// Each extraction or validation of the same base lookup instantiates
+    /// it independently, even when it shares the expression with siblings.
+    pattern_base: ?PatternBase = null,
     /// While lowering a literal thunk's or literal argument root's chain:
     /// how many of the scopes in reach lie outside its frames. An edge argument or
     /// dictionary naming a scope outside them is one the chain never reads.
@@ -3479,11 +3504,14 @@ pub const Builder = struct {
 
     /// The erased entry of a method bound to a computed callable: it
     /// restores the binding's function value and calls it with its
-    /// arguments (`WorkerKey.callable_eval_entry`).
+    /// arguments (`WorkerKey.callable_eval_entry`). It captures its type
+    /// table, whose inputs are the binding's entry wrapper's.
     pub fn lowerCallableEvalEntry(self: *Builder, binding: lower.CallableEvalBinding) Allocator.Error!void {
         const worker = self.currentWorker().*;
-        var start = try self.beginErasedWorker(&.{}, .none);
+        const has_table = self.program.inputCount(self.worker_id) != 0;
+        var start = try self.beginErasedWorker(if (has_table) &.{.opaque_ptr} else &.{}, .none);
         defer self.allocator.free(start.captures);
+        if (has_table) try self.beginTable(start.captures[0]);
         try self.runErasedBody(&start, worker.params, worker.ret, .{ .callable_eval = binding });
     }
 
@@ -3526,7 +3554,7 @@ pub const Builder = struct {
             },
             .callable_eval => |binding| blk: {
                 const fn_ty = try self.program.store.intern(.{ .function = .{ .args = params, .ret = ret, .effectful = false } });
-                const value = try self.callableEvalValueAt(binding, fn_ty);
+                const value = try self.callableEvalValueAt(binding, fn_ty, .entry);
                 break :blk try self.emitErasedCall(value, fn_ty, values, ret);
             },
             .structural_map => |map| blk: {
@@ -3827,6 +3855,7 @@ pub const Builder = struct {
             .read_binder => |binder| try self.pushValue(self.binders.get(binder) orelse invariant("a destructured alias's declaration did not bind the binder its use reads")),
             .restore_env => |saved| self.env = saved,
             .restore_destructured_use => |saved| self.destructured_use = saved,
+            .restore_pattern_base => |saved| self.pattern_base = saved,
             .forwarded_lookup => |lookup| if (self.hole == null) {
                 try self.pushValue(try self.localOf(lookup.ty, .frame));
             } else {
@@ -3890,7 +3919,14 @@ pub const Builder = struct {
                         // entry), the root of its instance at the read's
                         // closed type (design.md "Polymorphic Constants").
                         if (self.constantInstanceRequirement(callee)) |own| {
-                            if (eval.use) |use| return try self.readConstantInstance(callee, self.useEdge(use), eval.ty);
+                            switch (eval.read) {
+                                .use => |use| return try self.readConstantInstance(callee, self.useEdge(use), eval.ty),
+                                .dispatch => |node| return try self.readConstantInstance(callee, .{ .node = node }, eval.ty),
+                                // The instance is the wrapper's own literal
+                                // argument, which this entry's table holds.
+                                .entry => return try self.callInstanceThunk(try self.literalInputWord(own), eval.ty),
+                                .types => {},
+                            }
                             const site = self.program.worker(callee).literal_scopes[0][own].site;
                             const instance = try self.program.constantInstance(site, eval.ty) orelse
                                 invariant("a polymorphic callable binding is read at a closed instance no compile-time root evaluates");
@@ -3900,14 +3936,33 @@ pub const Builder = struct {
                         if (callee_worker.params.len != 0) invariant("a callable-eval entry wrapper takes arguments");
                         const bound = try self.relateWorkerVariables(callee, callee_worker.ret, eval.ty);
                         defer self.allocator.free(bound);
+                        if (eval.read == .entry) {
+                            // The wrapper computes the value at the
+                            // instance this entry's table holds.
+                            const arena_bound = try self.program.arena.allocator().dupe(TypeId, bound);
+                            try self.finishCall(callee, try self.allInputWords(), arena_bound, &.{}, try self.program.signatureAt(callee, callee_worker.ret, arena_bound), eval.ty);
+                            return;
+                        }
                         if (callee_worker.dictionary_params.len != 0) {
                             // The binding's type keeps a variable a
-                            // requirement is on: the read's evidence supplies
-                            // it, as it does a polymorphic constant's.
-                            const use = eval.use orelse invariant("a callable-eval binding whose entry wrapper takes requirements was read without a use site");
-                            const evidence = self.view.view.static_dispatch_plans.siteEvidence(use) orelse
-                                invariant("a read of a callable-eval binding whose entry wrapper takes requirements has no evidence");
-                            const instance = try self.callInstanceBound(callee, try self.program.arena.allocator().dupe(TypeId, bound), evidence, .literal);
+                            // requirement is on: the read supplies it, as it
+                            // does a polymorphic constant's.
+                            const table = self.view.view.static_dispatch_plans;
+                            const arena_bound = try self.program.arena.allocator().dupe(TypeId, bound);
+                            const instance = switch (eval.read) {
+                                .use => |use| try self.callInstanceBound(callee, arena_bound, table.siteEvidence(use) orelse
+                                    invariant("a read of a callable-eval binding whose entry wrapper takes requirements has no evidence"), .literal),
+                                .dispatch => |node_id| blk: {
+                                    const node = table.evidenceNode(node_id);
+                                    break :blk switch (node.nested) {
+                                        .resolved => try self.callInstanceBound(callee, arena_bound, table.nestedEvidence(node), .{ .node = node_id }),
+                                        .from_callable => try self.typesDerivedInstance(callee, arena_bound),
+                                        .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
+                                    };
+                                },
+                                .types => try self.typesDerivedInstance(callee, arena_bound),
+                                .entry => invariant("an entry's read of its binding returned before its requirements are derived"),
+                            };
                             defer self.allocator.free(instance.hidden);
                             try self.finishCall(callee, instance.hidden, instance.bound, &.{}, instance.ret, eval.ty);
                             return;
@@ -5212,6 +5267,8 @@ pub const Builder = struct {
         try self.push(.{ .restore_region = self.region });
         self.region = self.nodeRegion(@backingInt(scrutinee_pattern));
         try self.push(.{ .root_pattern_match = root_id });
+        try self.push(.{ .restore_pattern_base = self.pattern_base });
+        self.pattern_base = .{ .module = self.module, .lookup = base_expr, .root = root_id };
         try self.push(.{ .own_expr = base_expr });
     }
 
@@ -5388,7 +5445,7 @@ pub const Builder = struct {
                         .str_segment, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a literal literal_requirement's literal is not a literal expression"),
                     };
                 },
-                .node, .use, .requirement, .canonical => {
+                .node, .use, .pattern_base, .requirement, .canonical => {
                     literal_requirements = try self.enterEdge(literal_requirement.edge);
                     index = literal_requirement.callee_requirement;
                 },
@@ -5515,7 +5572,8 @@ pub const Builder = struct {
                 const worker = self.program.worker(callee).*;
                 return if (worker.literal_scopes.len == 0) &.{} else worker.literal_scopes[0];
             },
-            .use => |expr| {
+            .use, .pattern_base => {
+                const expr = edge.useExpr(self.view.view.compile_time_roots);
                 // A use of a name a destructuring scheme alias binds
                 // instantiates the declaration's lookup at that use.
                 if (self.destructuredLookup(expr)) |lookup| {
@@ -7223,7 +7281,7 @@ pub const Builder = struct {
     /// hidden arguments.
     pub fn procedureValue(self: *Builder, expr_id: ExprId, use: checked.ProcedureUseTemplate, required: ?checked.PlatformRequiredProcedureResolvedRef, use_ty: TypeId) Allocator.Error!void {
         const callee = try self.procedureUseCallee(use);
-        if (callee == .callable_eval) return try self.push(.{ .restore_callable_eval = .{ .module = callee.callable_eval.module, .template = callee.callable_eval.template, .ty = use_ty, .use = expr_id } });
+        if (callee == .callable_eval) return try self.push(.{ .restore_callable_eval = .{ .module = callee.callable_eval.module, .template = callee.callable_eval.template, .ty = use_ty, .read = .{ .use = expr_id } } });
         const target = callee.target();
         const instance = try self.procedureUseInstance(callee, expr_id, required, use_ty);
         defer self.allocator.free(instance.hidden);
@@ -7277,6 +7335,9 @@ pub const Builder = struct {
         if (self.destructured_use) |destructured| {
             if (destructured.module == self.module and destructured.lookup == expr) return .{ .use = destructured.use };
         }
+        if (self.pattern_base) |pattern| {
+            if (pattern.module == self.module and pattern.lookup == expr) return .{ .pattern_base = pattern.root };
+        }
         return .{ .use = expr };
     }
 
@@ -7301,9 +7362,22 @@ pub const Builder = struct {
         const args = self.edgeArgs(edge);
         if (own >= args.len) invariant("a read of a polymorphic constant has no instance argument");
         switch (args[own]) {
-            .root => |root| switch (self.view.view.compile_time_roots.root(root).payloadFor(.boxy)) {
-                .const_node => |node| return try self.push(.{ .restore = .{ .source = .{ .module = self.module }, .node = node, .ty = ty, .root = root } }),
-                .pending, .unevaluated, .fn_value, .discarded, .expect, .runtime => {},
+            .root => |root| {
+                const instance = self.view.view.compile_time_roots.root(root);
+                if (instance.boxy_value) |stored| return try self.pushStoredRestore(.{ .module = self.module }, stored, ty, root);
+                switch (instance.payloadFor(.boxy)) {
+                    .const_node => |node| {
+                        // A weak variable can remain open in the reader, but
+                        // storage always has the instance's sealed layout.
+                        const restore_ty = if (self.program.store.isClosed(ty)) ty else blk: {
+                            const sealed = try self.program.converter().convert(self.module, instance.checked_type, .{ .module = self.module, .vars = &.{}, .bound = &.{} });
+                            try self.push(.{ .retag = .{ .from = sealed, .to = ty } });
+                            break :blk sealed;
+                        };
+                        return try self.push(.{ .restore = .{ .source = .{ .module = self.module }, .node = node, .ty = restore_ty, .root = root } });
+                    },
+                    .pending, .unevaluated, .fn_value, .discarded, .expect, .runtime => {},
+                }
             },
             .forwarded => {},
             // An instance whose variables no use fixes is a sealed root.
@@ -7878,7 +7952,7 @@ pub const Builder = struct {
             const eval = callee.callable_eval;
             try self.push(.{ .finish_erased_call = .{ .fn_ty = call_fn, .arg_count = @intCast(call.args.len), .result = try self.exprType(expr_id) } });
             try self.pushExprsReversed(call.args);
-            try self.push(.{ .restore_callable_eval = .{ .module = eval.module, .template = eval.template, .ty = call_fn, .use = call.func } });
+            try self.push(.{ .restore_callable_eval = .{ .module = eval.module, .template = eval.template, .ty = call_fn, .read = .{ .use = call.func } } });
             return;
         }
         // A platform requirement's call of the app's binding is checked
@@ -8245,14 +8319,14 @@ pub const Builder = struct {
     /// The function value of the callable-eval binding `binding`, at `fn_ty`:
     /// the value its compile-time root evaluated, or, where this program
     /// evaluated none, the value its entry wrapper computes.
-    pub fn callableEvalValueAt(self: *Builder, binding: lower.CallableEvalBinding, fn_ty: TypeId) Allocator.Error!LocalId {
-        return try self.lowerNow(.{ .restore_callable_eval = .{ .module = binding.module, .template = binding.template, .ty = fn_ty } });
+    pub fn callableEvalValueAt(self: *Builder, binding: lower.CallableEvalBinding, fn_ty: TypeId, read: CallableEvalRead) Allocator.Error!LocalId {
+        return try self.lowerNow(.{ .restore_callable_eval = .{ .module = binding.module, .template = binding.template, .ty = fn_ty, .read = read } });
     }
 
     /// The function value of a method bound to a computed callable, at the
     /// callable type `fn_ty` a dispatch calls it at.
     pub fn callableBindingMethodValue(self: *Builder, binding: static_dispatch.CallableBindingTarget, fn_ty: TypeId) Allocator.Error!LocalId {
-        return try self.callableEvalValueAt(self.program.callableEvalBinding(binding), fn_ty);
+        return try self.callableEvalValueAt(self.program.callableEvalBinding(binding), fn_ty, .types);
     }
 
     /// The dictionary `evidence` denotes (design.md "Dictionaries").
@@ -8321,14 +8395,27 @@ pub const Builder = struct {
                 }
                 if (node.target.kind == .callable_binding) {
                     // The entry restores the value when called, so the
-                    // dictionary holds the entry, adapted to the callable
-                    // type it is called at.
-                    const entry = try self.program.callableEvalEntryWorker(self.module, self.program.callableEvalBinding(node.target.kind.callable_binding));
-                    const dictionary = try self.composeDictionary(entry, &.{});
-                    const expected = interface orelse (try self.instantiationCallable(node.instantiation)) orelse return dictionary;
-                    const entry_worker = self.program.worker(entry).*;
-                    const own_fn = try self.program.store.intern(.{ .function = .{ .args = entry_worker.params, .ret = entry_worker.ret, .effectful = false } });
-                    return try self.adaptDictionary(dictionary, own_fn, expected);
+                    // dictionary holds the entry at the instance of the
+                    // binding's entry wrapper this edge names, adapted to
+                    // the callable type it is called at.
+                    const binding = self.program.callableEvalBinding(node.target.kind.callable_binding);
+                    const entry = try self.program.callableEvalEntryWorker(self.module, binding);
+                    const wrapper = self.program.callableEvalWrapperId(binding);
+                    const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+                    const callable = try self.instantiationCallable(node.instantiation);
+                    // The wrapper takes no arguments and returns the method.
+                    const wrapper_fn: ?TypeId = if (callable) |method| try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = method, .effectful = false } }) else null;
+                    const hidden = switch (node.nested) {
+                        .resolved => try self.hiddenArgsAt(wrapper, subst, table.nestedEvidence(node), wrapper_fn, .{ .node = node_id }),
+                        .from_callable => try self.callableDerivedHidden(wrapper, subst, wrapper_fn),
+                        .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
+                    };
+                    defer self.allocator.free(hidden);
+                    const dictionary = try self.composeDictionary(entry, hidden);
+                    const expected = interface orelse callable orelse return dictionary;
+                    const bound = try self.boundTypesAt(wrapper, subst, wrapper_fn);
+                    defer self.allocator.free(bound);
+                    return try self.adaptDictionary(dictionary, try self.program.signatureAt(wrapper, try self.program.entryFormal(entry), bound), expected);
                 }
                 const target = try self.methodTargetWorker(node.target);
                 const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
@@ -8525,9 +8612,8 @@ pub const Builder = struct {
                         .invariant => invariant("a scope variable's method requirement has no dictionary in its scope, which checking requires"),
                         .checked_error => try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, .checked_error), &.{}),
                     },
-                    .callable_eval => |entry| try self.composeDictionary(entry, &.{}),
                     .derived => invariant("a derived codec or map dictionary is resolved from a type alone, but checking records each with its plan at the dispatch it serves"),
-                    .target => invariant("a dictionary's target requirement is not a resolved node"),
+                    .target, .callable_eval => invariant("a dictionary's target requirement is not a resolved node"),
                 },
                 .back_edge => |head| try self.adaptTargetDictionary(.{ .recipe = heads[head].get().? }, tree[head].kind.target, node.requirement.?.callable),
                 .target => |target| blk: {
@@ -8537,7 +8623,7 @@ pub const Builder = struct {
                     for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
                     for (target.children, hidden[bound.len..][0..target.children.len]) |child, *dictionary| dictionary.* = words[child].?;
                     try self.derivedLiteralArgs(target.target, bound, hidden[bound.len + target.children.len ..]);
-                    const entry = try self.program.methodEntryWorker(target.target);
+                    const entry = try self.program.targetEntry(target);
                     const dictionary: Word = if (heads[index].get()) |head| head: {
                         try self.recipes.set(head, try self.dictionaryRecipe(entry, hidden));
                         break :head .{ .recipe = head };
@@ -8549,10 +8635,9 @@ pub const Builder = struct {
         return words[0].?;
     }
 
-    /// `dictionary`, of `target`'s method entry, at the method's `callable`.
+    /// `dictionary`, of `target`'s entry, at the method's `callable`.
     fn adaptTargetDictionary(self: *Builder, dictionary: Word, target: lower.DictionaryNode.Target, callable: TypeId) Allocator.Error!Word {
-        const worker = self.program.worker(target.target).*;
-        const own_fn = try self.program.store.intern(.{ .function = .{ .args = worker.params, .ret = worker.ret, .effectful = false } });
+        const own_fn = try self.program.targetFormal(target);
         return try self.adaptDictionary(dictionary, try self.program.signatureAt(target.target, own_fn, target.instance.bound), callable);
     }
 
@@ -9001,10 +9086,16 @@ pub const Builder = struct {
 
     /// `callableDerivedHidden` with the instantiation it computed.
     pub fn callableDerivedInstance(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, call_fn: ?TypeId) Allocator.Error!CallInstance {
-        const target = self.program.worker(callee).*;
         const owned = try self.boundTypesAt(callee, subst, call_fn);
         defer self.allocator.free(owned);
-        const bound = try self.program.arena.allocator().dupe(TypeId, owned);
+        return try self.typesDerivedInstance(callee, try self.program.arena.allocator().dupe(TypeId, owned));
+    }
+
+    /// The call instance of `callee` whose scheme variables take `bound`
+    /// (arena-owned), its dictionaries and literal arguments derived from
+    /// those types.
+    fn typesDerivedInstance(self: *Builder, callee: WorkerId, bound: []const TypeId) Allocator.Error!CallInstance {
+        const target = self.program.worker(callee).*;
         const hidden = try self.allocator.alloc(Word, bound.len + target.dictionary_params.len + target.literal_params);
         errdefer self.allocator.free(hidden);
         for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
@@ -9549,7 +9640,7 @@ pub const Builder = struct {
     fn edgeArgs(self: *const Builder, edge: checked.LiteralEdge) []const checked.LiteralArgSource {
         const mapped: checked.LiteralEdge = switch (edge) {
             .use => |expr| self.useEdge(expr),
-            .literal, .node, .requirement, .canonical => edge,
+            .literal, .node, .pattern_base, .requirement, .canonical => edge,
         };
         return self.view.view.checked_procedure_templates.literalEdgeArgs(mapped);
     }
@@ -9815,7 +9906,7 @@ pub const Builder = struct {
                         try self.pushOperand(operands[index], operand_types[index]);
                     }
                     const binding = self.program.callableEvalBinding(node.target.kind.callable_binding);
-                    try self.push(.{ .restore_callable_eval = .{ .module = binding.module, .template = binding.template, .ty = fn_ty } });
+                    try self.push(.{ .restore_callable_eval = .{ .module = binding.module, .template = binding.template, .ty = fn_ty, .read = .{ .dispatch = direct.evidence } } });
                     return;
                 }
                 const callee = try self.methodTargetWorker(node.target);
@@ -12021,7 +12112,8 @@ pub const Builder = struct {
                 }
                 if (node.target.kind == .callable_binding) {
                     const fn_ty = try self.dispatchCallable(resolution, callable_ty);
-                    return try self.emitErasedCall(try self.callableBindingMethodValue(node.target.kind.callable_binding, fn_ty), fn_ty, args, result_ty);
+                    const binding = self.program.callableEvalBinding(node.target.kind.callable_binding);
+                    return try self.emitErasedCall(try self.callableEvalValueAt(binding, fn_ty, .{ .dispatch = direct.evidence }), fn_ty, args, result_ty);
                 }
                 const callee = try self.methodTargetWorker(node.target);
                 const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];

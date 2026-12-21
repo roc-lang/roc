@@ -24,7 +24,10 @@ const StatementScope = @import("open_rows.zig").StatementScope;
 /// Errors that can occur while formatting an already-parsed AST.
 pub const FormatAstError = Allocator.Error || std.Io.Writer.Error || error{ParsingFailed};
 /// Errors that can occur while formatting a Roc source file.
-pub const FormatFileError = Allocator.Error || std.Io.File.OpenError || std.Io.File.ReadPositionalError || FormatAstError || error{ NotRocFile, FileSizeChangedDuringRead, ReadFailed, ParsingFailed };
+pub const FormatFileError = Allocator.Error || std.Io.File.OpenError || std.Io.File.ReadPositionalError ||
+    std.Io.Dir.StatFileError || std.Io.Dir.RealPathFileAllocError || std.Io.Dir.CreateFileAtomicError ||
+    std.Io.File.SetPermissionsError || std.Io.Dir.RenameError || FormatAstError ||
+    error{ NotRocFile, FileSizeChangedDuringRead, ReadFailed, ParsingFailed };
 /// Errors that can occur while walking and formatting a path.
 pub const FormatPathError = FormatFileError || std.Io.Dir.SelectiveWalker.Error;
 /// Errors that can occur while formatting source read from stdin.
@@ -105,41 +108,7 @@ fn formatFilePathReportingFailure(
         return .formatted;
     } else |err| switch (err) {
         error.NotRocFile => return .not_roc_file,
-        error.AccessDenied,
-        error.AntivirusInterference,
-        error.BadPathName,
-        error.Canceled,
-        error.DeviceBusy,
-        error.FileBusy,
-        error.FileLocksUnsupported,
-        error.FileNotFound,
-        error.FileSizeChangedDuringRead,
-        error.FileTooBig,
-        error.InputOutput,
-        error.IsDir,
-        error.LockViolation,
-        error.NameTooLong,
-        error.NetworkNotFound,
-        error.NoDevice,
-        error.NoSpaceLeft,
-        error.NotDir,
-        error.NotOpenForReading,
-        error.OutOfMemory,
-        error.ParsingFailed,
-        error.PathAlreadyExists,
-        error.PermissionDenied,
-        error.PipeBusy,
-        error.ProcessFdQuotaExceeded,
-        error.ReadFailed,
-        error.ReadOnlyFileSystem,
-        error.SymLinkLoop,
-        error.SystemFdQuotaExceeded,
-        error.SystemResources,
-        error.Unexpected,
-        error.Unseekable,
-        error.WouldBlock,
-        error.WriteFailed,
-        => {
+        else => {
             const shown_path = try @import("reporting").displayPath(gpa, display_path, options.working_dir);
             defer gpa.free(shown_path);
             try stderr.print("Failed to format {f}: {any}\n", .{ base.bidi.Display{ .bytes = shown_path }, err });
@@ -244,16 +213,24 @@ pub fn formatFilePath(gpa: std.mem.Allocator, base_dir: std.Io.Dir, path: []cons
     const format_file_frame = tracy.namedFrame("format_file");
     defer format_file_frame.end();
 
-    const input_file = try base_dir.openFile(io, path, .{ .mode = .read_only });
-    defer input_file.close(io);
+    // Rename replaces a symlink, whereas opening it reads its target. Use
+    // the same destination for both operations, keeping the user's path
+    // for diagnostics and --check.
+    const resolved = if (unformatted_files == null and (try base_dir.statFile(io, path, .{ .follow_symlinks = false })).kind == .sym_link)
+        try base_dir.realPathFileAlloc(io, path, gpa)
+    else
+        null;
+    defer if (resolved) |target| gpa.free(target);
+    const destination = resolved orelse path;
+    const contents: []u8, const permissions: ?std.Io.File.Permissions = blk: {
+        const input_file = try base_dir.openFile(io, destination, .{ .mode = .read_only });
+        defer input_file.close(io);
 
-    const contents = blk: {
         const blk_trace = tracy.traceNamed(@src(), "readAllAlloc");
         defer blk_trace.end();
 
         if (input_file.stat(io)) |stat| {
             // Attempt to allocate exactly the right size first.
-            // The avoids needless reallocs and saves some perf.
             const size = stat.size;
             const buf = try gpa.alloc(u8, @intCast(size));
             errdefer gpa.free(buf);
@@ -263,10 +240,14 @@ pub fn formatFilePath(gpa: std.mem.Allocator, base_dir: std.Io.Dir, path: []cons
                 // TODO: handle this more gracefully.
                 return error.FileSizeChangedDuringRead;
             }
-            break :blk buf;
-        } else |_| {
-            // Fallback: read using a streaming reader.
-            break :blk try readAllStreaming(gpa, io, input_file);
+            break :blk .{ buf, stat.permissions };
+        } else |err| switch (err) {
+            // A stream can be checked but cannot be atomically replaced.
+            error.Streaming => {
+                if (unformatted_files == null) return err;
+                break :blk .{ try readAllStreaming(gpa, io, input_file), null };
+            },
+            else => return err,
         }
     };
     defer gpa.free(contents);
@@ -283,30 +264,49 @@ pub fn formatFilePath(gpa: std.mem.Allocator, base_dir: std.Io.Dir, path: []cons
     const migrates_optional_field_syntax = migrations.optional_field_syntax;
     const migrates_record_assignments = migrations.record_assignments;
 
+    var formatted: std.Io.Writer.Allocating = .init(gpa);
+    defer formatted.deinit();
+    try formatAstWithOptions(parse_ast.*, &formatted.writer, options);
+
+    const changed = !std.mem.eql(u8, formatted.written(), module_env.common.source);
+
     // Check if the file is formatted without actually formatting it
-    if (unformatted_files != null) {
-        var formatted: std.Io.Writer.Allocating = .init(gpa);
-        defer formatted.deinit();
-        try formatAstWithOptions(parse_ast.*, &formatted.writer, options);
-        if (!std.mem.eql(u8, formatted.written(), module_env.common.source)) {
-            const files = unformatted_files.?;
+    if (unformatted_files) |files| {
+        if (changed) {
             const owned_path = try files.allocator.dupe(u8, path);
             errdefer files.allocator.free(owned_path);
             try files.append(owned_path);
         }
-    } else { // Otherwise actually format it
-        const output_file = try base_dir.createFile(io, path, .{});
-        defer output_file.close(io);
-        var output_buffer: [4096]u8 = undefined;
-        var output_writer = output_file.writer(io, &output_buffer);
-        try formatAstWithOptions(parse_ast.*, &output_writer.interface, options);
-        if (migrates_record_assignments) {
-            try stderr.print("Corrected record field separators `=` to `:` in {f}.\n", .{base.bidi.Display{ .bytes = path }});
-        }
-        if (migrates_optional_field_syntax) {
-            try stderr.print("Migrated legacy optional field syntax `:?` to `?:` in {f}.\n", .{base.bidi.Display{ .bytes = path }});
-        }
+        return;
     }
+
+    if (changed) {
+        try writeFileAtomically(base_dir, destination, permissions.?, formatted.written(), io);
+    }
+
+    if (migrates_record_assignments) {
+        try stderr.print("Corrected record field separators `=` to `:` in {f}.\n", .{base.bidi.Display{ .bytes = path }});
+    }
+    if (migrates_optional_field_syntax) {
+        try stderr.print("Migrated legacy optional field syntax `:?` to `?:` in {f}.\n", .{base.bidi.Display{ .bytes = path }});
+    }
+}
+
+/// Writes `bytes` to a short unique sibling temporary file in the same
+/// directory as `path`, flushes and closes it, and atomically renames it over
+/// `path`. Leaves `path` untouched if any step fails.
+fn writeFileAtomically(base_dir: std.Io.Dir, path: []const u8, permissions: std.Io.File.Permissions, bytes: []const u8, io: std.Io) FormatFileError!void {
+    // Copy access bits, not file type or set-id bits, to the new inode.
+    const mode: std.Io.File.Permissions = if (std.Io.File.Permissions.has_executable_bit)
+        .fromMode(permissions.toMode() & 0o777)
+    else
+        permissions;
+    var tmp = try base_dir.createFileAtomic(io, path, .{ .replace = true, .permissions = mode });
+    defer tmp.deinit(io);
+    tmp.file.writeStreamingAll(io, bytes) catch return error.WriteFailed;
+    // Creation honors the umask, which may be stricter than the source mode.
+    if (std.Io.File.Permissions.has_executable_bit) try tmp.file.setPermissions(io, mode);
+    try tmp.replace(io);
 }
 
 /// Reads all of `file` through a streaming reader.
@@ -1062,11 +1062,13 @@ const Formatter = struct {
                     },
                     2 => {
                         // `where_alias`: the header was emitted.
-                        try fmt.continuationBoundary(fmt.nodeRegion(@backingInt(d.header)).end, f.indent);
+                        const header_region = fmt.nodeRegion(@backingInt(d.header));
+                        try fmt.continuationBoundary(header_region.end, f.indent);
                         try fmt.push(':');
                         if (d.where) |w| {
                             const where_tok = fmt.ast.store.getCollection(w).region.start;
-                            const broke = multiline or fmt.hasCommentBefore(where_tok) or
+                            const broke = fmt.ast.regionIsMultiline(.{ .start = header_region.end - 1, .end = where_tok + 1 }) or
+                                fmt.hasCommentBefore(where_tok) or
                                 try fmt.collectionWillBeMultiline(AST.WhereClause.Idx, w);
                             if (broke) {
                                 fmt.curr_indent = f.indent + 1;
@@ -1096,7 +1098,20 @@ const Formatter = struct {
                     4 => {
                         Formatter.discardRegion(result.region);
                         if (d.where) |w| {
-                            const where_multiline = multiline or try fmt.collectionWillBeMultiline(AST.WhereClause.Idx, w);
+                            // Only the source between the annotation and `where` (and any
+                            // multiline associated block) decides whether `where` starts a line;
+                            // how the header or annotation itself spans lines changes when formatted.
+                            const assoc_multiline = if (d.associated) |assoc|
+                                assoc.statements.span.len > 0 or
+                                    fmt.regionHasInteriorComment(assoc.region) or
+                                    fmt.hasCommentBefore(assoc.region.start - 1) or
+                                    fmt.hasCommentBefore(assoc.region.start)
+                            else
+                                false;
+                            const where_tok = fmt.ast.store.getCollection(w).region.start;
+                            const where_multiline = fmt.ast.regionIsMultiline(.{ .start = anno_region.end - 1, .end = where_tok + 1 }) or
+                                try fmt.collectionWillBeMultiline(AST.WhereClause.Idx, w) or
+                                assoc_multiline;
                             if (where_multiline) {
                                 _ = try fmt.flushCommentsBefore(anno_region.end);
                                 try fmt.ensureNewline();
@@ -1528,7 +1543,7 @@ const Formatter = struct {
             fmt.curr_indent = item_indent;
             if (multiline) {
                 const last = i + 1 == entries.items.len;
-                if (trailing_comma or !last) try fmt.pushMultilineItemComma(fmt.has_multiline_string, last);
+                if (trailing_comma or !last) try fmt.pushMultilineItemComma(fmt.has_multiline_string, last, false);
                 if (std.mem.findScalar(u8, fmt.ast.env.source[entry.before_separator.start..entry.before_separator.end], '#') != null) {
                     // The separator moves before these comments, so blank lines
                     // after them would not survive the next formatting.
@@ -1552,10 +1567,17 @@ const Formatter = struct {
         braces: Braces,
         multiline: bool,
         indent: u32,
+        require_trailing_comma: bool = false,
     };
 
-    fn beginCollection(fmt: *Formatter, region: AST.TokenizedRegion, braces: Braces, multiline: bool, empty: bool) FormatAstError!CollectionFormatting {
-        const state = CollectionFormatting{ .region = region, .braces = braces, .multiline = multiline, .indent = fmt.curr_indent };
+    fn beginCollection(fmt: *Formatter, region: AST.TokenizedRegion, braces: Braces, multiline: bool, empty: bool, require_trailing_comma: bool) FormatAstError!CollectionFormatting {
+        const state = CollectionFormatting{
+            .region = region,
+            .braces = braces,
+            .multiline = multiline,
+            .indent = fmt.curr_indent,
+            .require_trailing_comma = require_trailing_comma,
+        };
         try fmt.push(braces.start());
         if (empty) {
             if (fmt.regionHasInteriorComment(region)) {
@@ -1582,10 +1604,10 @@ const Formatter = struct {
 
     /// Ends an item of a multiline collection. A `\\` line runs to the end of
     /// the line, so a comma after one goes on the next line; the last item
-    /// needs no comma there, so it gets none.
-    fn pushMultilineItemComma(fmt: *Formatter, ends_with_multiline_string_line: bool, last: bool) error{WriteFailed}!void {
+    /// needs no comma there unless the collection requires one (a 1-element tuple).
+    fn pushMultilineItemComma(fmt: *Formatter, ends_with_multiline_string_line: bool, last: bool, require_trailing_comma: bool) error{WriteFailed}!void {
         if (ends_with_multiline_string_line) {
-            if (last) return;
+            if (last and !require_trailing_comma) return;
             try fmt.newlineIndent();
         }
         try fmt.push(',');
@@ -1593,7 +1615,7 @@ const Formatter = struct {
 
     fn endCollectionItem(fmt: *Formatter, state: CollectionFormatting, last: bool) FormatAstError!void {
         if (state.multiline) {
-            try fmt.pushMultilineItemComma(fmt.has_multiline_string, last);
+            try fmt.pushMultilineItemComma(fmt.has_multiline_string, last, state.require_trailing_comma);
         } else if (!last) {
             try fmt.pushAll(", ");
         }
@@ -1647,6 +1669,7 @@ const Formatter = struct {
         layout: AST.CollectionLayout,
         braces: Braces,
         items: CollectionItems,
+        require_trailing_comma: bool = false,
         phase: u8 = 0,
         state: CollectionFormatting = undefined,
         next: usize = 0,
@@ -1660,7 +1683,7 @@ const Formatter = struct {
                     inline .expr, .pattern, .pattern_record_field, .type_anno, .anno_record_field => |slice| try fmt.nodesWillBeMultiline(std.meta.Elem(@TypeOf(slice)), slice),
                 };
                 const multiline = f.layout == .expanded or items_multiline or fmt.regionHasInteriorComment(f.region);
-                f.state = try fmt.beginCollection(f.region, f.braces, multiline, len == 0);
+                f.state = try fmt.beginCollection(f.region, f.braces, multiline, len == 0, f.require_trailing_comma);
                 if (len == 0) {
                     fmt.curr_indent = f.state.indent;
                     return .{ .done = .{ .region = f.region } };
@@ -2102,7 +2125,7 @@ const Formatter = struct {
         const postfix = group.postfix orelse return null;
         if (fmt.ast.store.getExpr(current) == .tuple) return grouped;
         const grouped_expr = fmt.ast.store.getExpr(grouped);
-        if (grouped_expr == .arrow_call or fmt.postfixReceiverNeedsParens(grouped)) return grouped;
+        if (grouped_expr == .arrow_call or fmt.pipeTargetReceiverNeedsParens(grouped, true)) return grouped;
         const last_tag = fmt.ast.tokens.tokenTag(region.end - 1);
         if (last_tag == .StringPart or last_tag == .MalformedStringPart) return grouped;
         const keeps = switch (fmt.ast.store.getExpr(postfix)) {
@@ -2162,6 +2185,11 @@ const Formatter = struct {
         if (f.phase == 0) {
             f.phase = 1;
             f.indent = fmt.curr_indent;
+            // A grouped pipe is laid out the same way as a receiver,
+            // whether the group is the entire target or just its callee.
+            if (fmt.ast.store.getExpr(f.expr) == .arrow_call) {
+                f.expand = try fmt.nodeWillBeMultiline(AST.Expr.Idx, f.expr);
+            }
             // Multiline strings consume their whole physical line. Expand direct
             // targets up front; the output state below catches nested terminal
             // strings without a recursive layout prepass.
@@ -2176,19 +2204,22 @@ const Formatter = struct {
                 fmt.curr_indent += 1;
                 try fmt.newlineIndent();
             }
-            return call(exprFrame(f.expr, .{ .behavior = .no_indent_on_access, .kept_pipe_target_group = f.kept_group }));
+            const behavior: ExprFormatBehavior = if (f.expand) .normal else .no_indent_on_access;
+            return call(exprFrame(f.expr, .{ .behavior = behavior, .kept_pipe_target_group = f.kept_group }));
         }
         Formatter.discardRegion(result.region);
         const close_round = fmt.nodeRegion(@backingInt(f.expr)).end;
+        var broke_before_close = false;
         if (f.kept_group == f.expr and fmt.hasCommentBefore(close_round)) {
             fmt.curr_indent = f.indent + 1;
             _ = try fmt.flushCommentsBeforeWithSpacing(close_round, .{ .before_block_close = true });
             fmt.curr_indent = f.indent;
             try fmt.ensureNewline();
             try fmt.pushIndent();
+            broke_before_close = true;
         }
         fmt.curr_indent = f.indent;
-        if (result.ends_with_multiline_string_line or fmt.has_multiline_string) {
+        if (!broke_before_close and (f.expand or result.ends_with_multiline_string_line or fmt.has_multiline_string)) {
             try fmt.newlineIndent();
         }
         try fmt.push(')');
@@ -2398,7 +2429,9 @@ const Formatter = struct {
                     // call. Group the callee to preserve application of its value,
                     // including applications nested inside a pipe target.
                     if (keptPipeTargetGroupFrame(format_context, a.@"fn")) |group| return call(group);
-                    if (fmt.ast.store.getExpr(a.@"fn") == .field_access) {
+                    if (fmt.ast.store.getExpr(a.@"fn") == .field_access or
+                        (format_context.starts_pipe_target and fmt.startsPipeTargetReceiverNeedsParens(a.@"fn")))
+                    {
                         return call(parenthesizedFrame(null, a.@"fn", false));
                     }
                     return call(exprFrame(a.@"fn", .{
@@ -2493,7 +2526,8 @@ const Formatter = struct {
                 0 => {
                     const receiver_expr = fmt.ast.store.getExpr(fa.receiver);
                     const flatten_pipe_receiver = receiver_expr == .arrow_call and multiline and !format_context.starts_pipe_target;
-                    const parenthesize_receiver = (receiver_expr == .arrow_call and !flatten_pipe_receiver) or fmt.postfixReceiverNeedsParens(fa.receiver);
+                    const parenthesize_receiver = (receiver_expr == .arrow_call and !flatten_pipe_receiver) or
+                        fmt.pipeTargetReceiverNeedsParens(fa.receiver, format_context.starts_pipe_target);
                     f.locals = .{ .postfix = .{ .parenthesize_receiver = parenthesize_receiver, .flatten_pipe_receiver = flatten_pipe_receiver } };
                     f.phase = 1;
                     if (keptPipeTargetGroupFrame(format_context, fa.receiver)) |group| return call(group);
@@ -2548,7 +2582,8 @@ const Formatter = struct {
                 0 => {
                     const left_expr = fmt.ast.store.getExpr(mc.receiver);
                     const flatten_pipe_receiver = left_expr == .arrow_call and multiline and !format_context.starts_pipe_target;
-                    const parenthesize_receiver = (left_expr == .arrow_call and !flatten_pipe_receiver) or fmt.postfixReceiverNeedsParens(mc.receiver);
+                    const parenthesize_receiver = (left_expr == .arrow_call and !flatten_pipe_receiver) or
+                        fmt.pipeTargetReceiverNeedsParens(mc.receiver, format_context.starts_pipe_target);
                     f.locals = .{ .postfix = .{ .parenthesize_receiver = parenthesize_receiver, .flatten_pipe_receiver = flatten_pipe_receiver } };
                     f.phase = 1;
                     if (keptPipeTargetGroupFrame(format_context, mc.receiver)) |group| return call(group);
@@ -2624,7 +2659,11 @@ const Formatter = struct {
                         .kept_pipe_target_group = kept_group,
                     };
                     if (kept_group == ld.right) {
-                        return call(.{ .pipe_target_parens = .{ .expr = ld.right, .expand = false, .kept_group = kept_group } });
+                        return call(.{ .pipe_target_parens = .{
+                            .expr = ld.right,
+                            .expand = right_expr == .multiline_string or right_expr == .typed_multiline_string,
+                            .kept_group = kept_group,
+                        } });
                     }
                     switch (right_expr) {
                         .ident, .tag => {
@@ -2757,7 +2796,13 @@ const Formatter = struct {
                         const group_multiline = try fmt.tupleWillBeMultiline(f.ei, t);
                         return call(parenthesizedFrame(t.region, items[0], group_multiline));
                     }
-                    return call(collectionFrame(region, layout, .round, .{ .expr = items }));
+                    return call(.{ .collection = .{
+                        .region = region,
+                        .layout = layout,
+                        .braces = .round,
+                        .items = .{ .expr = items },
+                        .require_trailing_comma = items.len == 1 and layout == .expanded,
+                    } });
                 },
                 else => return fmt.finishExpr(f),
             },
@@ -2765,25 +2810,26 @@ const Formatter = struct {
                 0 => {
                     const receiver_expr = fmt.ast.store.getExpr(ta.expr);
                     const flatten_pipe_receiver = receiver_expr == .arrow_call and multiline and !format_context.starts_pipe_target;
-                    const parenthesize_receiver = (receiver_expr == .arrow_call and !flatten_pipe_receiver) or fmt.postfixReceiverNeedsParens(ta.expr);
-                    f.phase = 1;
-                    if (keptPipeTargetGroupFrame(format_context, ta.expr)) |group| {
-                        // The group writes its own parentheses.
-                        f.locals = .{ .postfix = .{ .parenthesize_receiver = false, .flatten_pipe_receiver = flatten_pipe_receiver } };
-                        return call(group);
-                    }
+                    const parenthesize_receiver = (receiver_expr == .arrow_call and !flatten_pipe_receiver) or
+                        fmt.pipeTargetReceiverNeedsParens(ta.expr, format_context.starts_pipe_target);
                     f.locals = .{ .postfix = .{ .parenthesize_receiver = parenthesize_receiver, .flatten_pipe_receiver = flatten_pipe_receiver } };
-                    if (parenthesize_receiver) try fmt.push('(');
+                    f.phase = 1;
+                    if (keptPipeTargetGroupFrame(format_context, ta.expr)) |group| return call(group);
+                    if (parenthesize_receiver) {
+                        const expand_parenthesized_receiver = receiver_expr == .arrow_call and
+                            try fmt.nodeWillBeMultiline(AST.Expr.Idx, ta.expr);
+                        return call(parenthesizedFrame(null, ta.expr, expand_parenthesized_receiver));
+                    }
                     return call(exprFrame(ta.expr, .{
-                        .starts_pipe_target = !parenthesize_receiver and format_context.starts_pipe_target,
+                        .starts_pipe_target = format_context.starts_pipe_target,
                         .kept_pipe_target_group = format_context.kept_pipe_target_group,
                     }));
                 },
                 else => {
                     const target = result;
-                    if (f.locals.postfix.parenthesize_receiver) try fmt.push(')');
-                    const layout: PostfixLayout = if (f.locals.postfix.flatten_pipe_receiver or target.ends_with_multiline_string_line) .continuation else .compact;
-                    if (multiline) try fmt.formatPostfixBoundary(ta.elem_token, layout, if (target.ends_with_multiline_string_line) .normal else format_behavior);
+                    const follows_string_line = !f.locals.postfix.parenthesize_receiver and target.ends_with_multiline_string_line;
+                    const layout: PostfixLayout = if (f.locals.postfix.flatten_pipe_receiver or follows_string_line) .continuation else .compact;
+                    if (multiline) try fmt.formatPostfixBoundary(ta.elem_token, layout, if (follows_string_line) .normal else format_behavior);
                     // Get the element index from the token
                     const token_text = fmt.ast.resolve(ta.elem_token);
                     // Token includes leading dot (e.g., ".0")
@@ -2881,7 +2927,7 @@ const Formatter = struct {
                         const i = state.next;
                         const formatted_field = result;
                         if (state.multiline) {
-                            try fmt.pushMultilineItemComma(formatted_field.ends_with_multiline_string_line or fmt.has_multiline_string, i == fields.len - 1);
+                            try fmt.pushMultilineItemComma(formatted_field.ends_with_multiline_string_line or fmt.has_multiline_string, i == fields.len - 1, false);
                             try fmt.flushItemComments(formatted_field.region.end);
                             if (i == fields.len - 1) {
                                 fmt.curr_indent -= 1;
@@ -3026,10 +3072,13 @@ const Formatter = struct {
                     };
                     const child_expr = fmt.ast.store.getExpr(s.expr);
                     const pipe_needs_parens = child_expr == .arrow_call and fmt.ast.store.getExpr(child_expr.arrow_call.right) != .apply;
+                    const parenthesize_child = pipe_needs_parens or
+                        (format_context.starts_pipe_target and fmt.startsPipeTargetReceiverNeedsParens(s.expr));
                     f.phase = 1;
                     if (keptPipeTargetGroupFrame(format_context, s.expr)) |group| return call(group);
-                    if (pipe_needs_parens) {
-                        return call(parenthesizedFrame(null, s.expr, try fmt.nodeWillBeMultiline(AST.Expr.Idx, s.expr)));
+                    if (parenthesize_child) {
+                        const expand_child = pipe_needs_parens and try fmt.nodeWillBeMultiline(AST.Expr.Idx, s.expr);
+                        return call(parenthesizedFrame(null, s.expr, expand_child));
                     }
                     return call(exprFrame(s.expr, .{
                         .behavior = child_behavior,
@@ -3428,13 +3477,13 @@ const Formatter = struct {
                         const ends_with_multiline_string_line = formatted_field.ends_with_multiline_string_line or fmt.has_multiline_string;
 
                         if (i < fields.len - 1) {
-                            try fmt.pushMultilineItemComma(ends_with_multiline_string_line, false);
+                            try fmt.pushMultilineItemComma(ends_with_multiline_string_line, false, false);
                             if (state.multiline) {
                                 try fmt.flushItemComments(formatted_field.region.end);
                                 try fmt.newlineIndent();
                             }
                         } else if (state.multiline) {
-                            try fmt.pushMultilineItemComma(ends_with_multiline_string_line, true);
+                            try fmt.pushMultilineItemComma(ends_with_multiline_string_line, true, false);
                             try fmt.flushItemComments(formatted_field.region.end);
                             fmt.curr_indent -= 1;
                             try fmt.newlineIndent();
@@ -3620,7 +3669,16 @@ const Formatter = struct {
                 return done;
             },
             .var_ident => |i| {
-                try fmt.pushAll(kw(.KwVar) ++ " ");
+                const indent = fmt.curr_indent;
+                defer fmt.curr_indent = indent;
+                try fmt.pushAll(kw(.KwVar));
+                if (fmt.hasCommentBefore(i.ident_tok)) {
+                    fmt.curr_indent += 1;
+                    _ = try fmt.flushCommentsBefore(i.ident_tok);
+                    try fmt.pushIndent();
+                } else {
+                    try fmt.push(' ');
+                }
                 try fmt.pushTokenText(i.ident_tok);
                 return done;
             },
@@ -4308,7 +4366,7 @@ const Formatter = struct {
         };
 
         try fmt.pushTokenText(h.name);
-        if (h.args.span.len > 0) {
+        if (h.args.span.len > 0 or fmt.regionHasInteriorComment(h.region)) {
             try fmt.commentBoundary(h.name + 1, false);
             return collectionFrame(h.region, fmt.ast.store.getCollectionLayout(header), .round, .{ .type_anno = fmt.ast.store.typeAnnoSlice(h.args) });
         }
@@ -5274,21 +5332,84 @@ const Formatter = struct {
         };
     }
 
+    fn pipeTargetReceiverNeedsParens(fmt: *Formatter, expr_idx: AST.Expr.Idx, starts_pipe_target: bool) bool {
+        return fmt.postfixReceiverNeedsParens(expr_idx) or
+            (starts_pipe_target and fmt.startsPipeTargetReceiverNeedsParens(expr_idx));
+    }
+
+    fn startsPipeTargetReceiverNeedsParens(fmt: *Formatter, expr_idx: AST.Expr.Idx) bool {
+        return switch (fmt.ast.store.getExpr(expr_idx)) {
+            .@"break",
+            .ellipsis,
+            .match,
+            .record_updater,
+            => true,
+            .int,
+            .frac,
+            .typed_int,
+            .typed_frac,
+            .single_quote,
+            .string_part,
+            .string,
+            .typed_string,
+            .multiline_string,
+            .typed_multiline_string,
+            .list,
+            .tuple,
+            .record,
+            .record_builder,
+            .nominal_record,
+            .apply,
+            .nominal_apply,
+            .field_access,
+            .method_call,
+            .tuple_access,
+            .incomplete_access,
+            .suffix_single_question,
+            .arrow_call,
+            .bin_op,
+            .unary_op,
+            .lambda,
+            .if_then_else,
+            .if_without_else,
+            .dbg,
+            .crash,
+            .@"return",
+            .for_expr,
+            .ident,
+            .tag,
+            .block,
+            .malformed,
+            => false,
+        };
+    }
+
     // Whether the complete target/callee needs grouping. Named-underscore
     // heads are grouped during emission, leaving their postfix chain outside.
     fn pipeTargetNeedsParens(fmt: *Formatter, expr_idx: AST.Expr.Idx, kept_group: ?AST.Expr.Idx) bool {
         var current = expr_idx;
+        // At the head of a target an access groups its own pipe receiver.
+        // Wrapping the whole chain would move a trailing `?` inside.
+        var starts_target = true;
         while (true) {
             // A kept grouping is written in its source parentheses, which
             // group everything inside them.
             if (kept_group == current) return false;
             current = switch (fmt.ast.store.getExpr(current)) {
                 .ident, .tag => return false,
-                .apply => |apply| apply.@"fn",
-                .field_access => |access| access.receiver,
-                .method_call => |method| method.receiver,
-                .tuple_access => |access| access.expr,
-                .nominal_apply => |apply| apply.mapper,
+                .apply => |apply| blk: {
+                    starts_target = false;
+                    break :blk apply.@"fn";
+                },
+                .field_access, .method_call, .tuple_access => blk: {
+                    const receiver = fmt.postfixOperand(current).?;
+                    if (starts_target and fmt.ast.store.getExpr(receiver) == .arrow_call) return false;
+                    break :blk receiver;
+                },
+                .nominal_apply => |apply| blk: {
+                    starts_target = false;
+                    break :blk apply.mapper;
+                },
                 .suffix_single_question => |suffix| suffix.expr,
                 // A kept grouping lies on the target's postfix chain, below a
                 // nominal record that is part of it. Grouping the whole target
@@ -5365,8 +5486,16 @@ const Formatter = struct {
                     if (fmt.postfixBoundaryBreaks(access.elem_token, false)) return true;
                     break :blk access.expr;
                 },
-                .ident,
-                .tag,
+                inline .ident, .tag => |q| {
+                    const qualifiers = fmt.ast.store.tokenSlice(q.qualifiers);
+                    if (qualifiers.len > 0) {
+                        for (qualifiers[1..]) |qualifier| {
+                            if (fmt.hasCommentBefore(qualifier)) return true;
+                        }
+                        if (fmt.hasCommentBefore(q.token)) return true;
+                    }
+                    return false;
+                },
                 .nominal_apply,
                 .int,
                 .frac,
@@ -5408,7 +5537,7 @@ const Formatter = struct {
     /// Whether a postfix receiver inside a pipe target is printed in
     /// parentheses. Inside a target an arrow-call receiver is never flattened.
     fn pipeTargetReceiverIsParenthesized(fmt: *Formatter, receiver: AST.Expr.Idx) bool {
-        return fmt.ast.store.getExpr(receiver) == .arrow_call or fmt.postfixReceiverNeedsParens(receiver);
+        return fmt.ast.store.getExpr(receiver) == .arrow_call or fmt.pipeTargetReceiverNeedsParens(receiver, true);
     }
 
     /// Whether a multiline postfix boundary before `token` breaks its line:
@@ -5744,8 +5873,8 @@ const Formatter = struct {
                 try fmt.itemsLayout(sink, AST.Pattern.Idx, fmt.ast.store.patternSlice(l.patterns)),
             .tuple => |t| pattern_has_comment or fmt.ast.store.getCollectionLayout(item) == .expanded or
                 try fmt.itemsLayout(sink, AST.Pattern.Idx, fmt.ast.store.patternSlice(t.patterns)),
+            .var_ident => |v| fmt.hasCommentBefore(v.ident_tok),
             .ident,
-            .var_ident,
             .int,
             .frac,
             .typed_int,
@@ -10680,7 +10809,7 @@ test "issue 12302: last collection item ending on a multiline string line gets n
         },
         .{
             .input = "x = (\n\t\\\\a\n\t,\n)\n",
-            .expected = "x = (\n\t\\\\a\n)\n",
+            .expected = "x = (\n\t\\\\a\n\t,\n)\n",
         },
         .{
             .input = "x = { a: 1, b:\n\t\\\\a\n}\n",
@@ -11060,4 +11189,199 @@ test "a declaration whose `=` starts the next line keeps the space after `=`" {
         "f = || {\n\ta # c1\n\t\t= # c2\n\t\t\t1\n\ta\n}\n",
         .{},
     );
+}
+
+test "issue 14082: single-line type decl and where alias decide where line break from gap only" {
+    try expectFormatsPreservingAst("T := [A,] where [a.b : a]\n", "T := [\n\tA,\n] where [a.b : a]\n", .{});
+    try expectFormatsPreservingAst("T := [A,]\nwhere [a.b : a]\n", "T := [\n\tA,\n]\n\twhere [a.b : a]\n", .{});
+    try expectFormatsPreservingAst("T := [A,] # c\nwhere [a.b : a]\n", "T := [\n\tA,\n] # c\n\twhere [a.b : a]\n", .{});
+    try expectFormatsPreservingAst("a.Foo(b,) : where [a.m : a]\n", "a.Foo(\n\tb,\n) : where [a.m : a]\n", .{});
+    try expectFormatsPreservingAst("a.Foo(b,) :\nwhere [a.m : a]\n", "a.Foo(\n\tb,\n) :\n\twhere [a.m : a]\n", .{});
+}
+
+test "issue 14066: var pattern keeps comments after var and normalizes bare newlines" {
+    try expectFormatsPreservingAst("m = |var # c\nt| t\n", "m = |\n\tvar # c\n\t\tt,\n| t\n", .{});
+    try expectFormatsPreservingAst("m = |var\nt| t\n", "m = |var t| t\n", .{});
+    try expectFormatsPreservingAst("m = |var # c1\n# c2\nt, u| t\n", "m = |\n\tvar # c1\n\t\t# c2\n\t\tt,\n\tu,\n| t\n", .{});
+}
+
+test "issue 14064: multiline string pipe target with stripped empty call stays expanded" {
+    try expectFormatsPreservingAst("a = x |> (\\\\ # c\n)()\n", "a = x\n\t|> (\n\t\t\\\\ # c\n\t)\n", .{});
+    try expectFormatsPreservingAst("a = x |> (\\\\\n# c\n)()\n", "a = x\n\t|> (\n\t\t\\\\\n\t\t# c\n\t)\n", .{});
+}
+
+test "issue 14062: 1-element expanded tuple ending with multiline string preserves comma" {
+    try expectFormatsPreservingAst("x = (\\\\hello\n,)\n", "x = (\n\t\\\\hello\n\t,\n)\n", .{});
+    try expectFormatsPreservingAst("x = (\n\t\\\\hello\n\t, # c\n)\n", "x = (\n\t\\\\hello\n\t, # c\n)\n", .{});
+    try expectFormatsPreservingAst("x = f(\n\t\\\\hello\n\t,\n)\n", "x = f(\n\t\\\\hello\n)\n", .{});
+    try expectFormatsPreservingAst("x = (1,\n\t\\\\hello\n)\n", "x = (\n\t1,\n\t\\\\hello\n)\n", .{});
+    try expectFormatsPreservingAst("x = [\n\t\\\\hello\n]\n", "x = [\n\t\\\\hello\n]\n", .{});
+    try expectFormatsPreservingAst("x = { a:\n\t\\\\hello\n}\n", "x = {\n\ta: \\\\hello\n}\n", .{});
+}
+
+test "issue 13791: empty type header parameter list preserves interior comments" {
+    try expectFormatsPreservingAst("Foo(# c\n) : {}\n", "Foo( # c\n) : {}\n", .{});
+    try expectFormatsPreservingAst("Foo(\n\t# c\n) : {}\n", "Foo(\n\t# c\n) : {}\n", .{});
+    try expectFormatsPreservingAst("Foo() : {}\n", "Foo : {}\n", .{});
+    try expectFormatsPreservingAst("a.Foo(# c\n) : where [a.m : a]\n", "a.Foo( # c\n) : where [a.m : a]\n", .{});
+}
+
+test "issue 13774: qualified tag or ident pipe target with interior comment keeps parens" {
+    try expectFormatsPreservingAst("a = x |> (T # c\n.A)\n", "a = x\n\t|> (T # c\n\t\t.A)\n", .{});
+    try expectFormatsPreservingAst("a = x |> (T # c\n.A).b()\n", "a = x\n\t|> (T # c\n\t\t.A).b()\n", .{});
+    try expectFormatsPreservingAst("a = x |> (T.U # c\n.v)\n", "a = x\n\t|> (T.U # c\n\t\t.v)\n", .{});
+}
+
+test "issue 13773: keyword and ellipsis receivers in pipe targets keep parens" {
+    try expectFormatsPreservingAst("a = x |> (break).y()\n", "a = x |> (break).y()\n", .{});
+    try expectFormatsPreservingAst("a = x |> (...).y()\n", "a = x |> (...).y()\n", .{});
+    try expectFormatsPreservingAst("a = x |> (break)?.y()\n", "a = x |> (break)?.y()\n", .{});
+    try expectFormatsPreservingAst("a = x |> (break).0\n", "a = x |> (break).0\n", .{});
+    try expectFormatsPreservingAst("a = x |> (break)(1)\n", "a = x |> (break)(1)\n", .{});
+    try expectFormatsPreservingAst("a = x |> (match z { _ => f }).y()\n", "a = x\n\t|> (match z {\n\t\t_ => f\n\t}).y()\n", .{});
+}
+
+test "issue 13772: multiline pipe receiver inside postfixed pipe target formats idempotently" {
+    const grouped = "t = 0\n\t|> (\n\t\t0\n\t\t\t|> a\n\t)";
+    try expectFormatsPreservingAst("t = 0 |> (0\n|> a)\n", grouped ++ "\n", .{});
+    try expectFormatsPreservingAst("t = 0 |> (0\n|> a)(1)\n", grouped ++ "(1)\n", .{});
+    try expectFormatsPreservingAst("t = 0 |> (0\n|> a\n.p)?\n", grouped ++ ".p?\n", .{});
+    try expectFormatsPreservingAst("t = 0 |> (0\n|> a\n.0)?\n", grouped ++ ".0?\n", .{});
+    try expectFormatsPreservingAst("t = 0 |> (0\n|> a\n.p)?.q\n", grouped ++ ".p?.q\n", .{});
+    try expectFormatsPreservingAst("t = 0 |> (0 |> a).p.y()\n", "t = 0 |> (0 |> a).p.y()\n", .{});
+    try expectFormatsPreservingAst(
+        "a = x |> (a\n|> b\n.c).d()\n",
+        "a = x\n\t|> (\n\t\ta\n\t\t\t|> b\n\t).c.d()\n",
+        .{},
+    );
+    try expectFormatsPreservingAst(
+        "a = x |> (a\n|> b).d()\n",
+        "a = x\n\t|> (\n\t\ta\n\t\t\t|> b\n\t).d()\n",
+        .{},
+    );
+    try expectFormatsPreservingAst(
+        "a = x |> (a\n|> b).0\n",
+        "a = x\n\t|> (\n\t\ta\n\t\t\t|> b\n\t).0\n",
+        .{},
+    );
+    try expectFormatsPreservingAst(
+        "a = x |> (a\n|> b\n.0).c()\n",
+        "a = x\n\t|> (\n\t\ta\n\t\t\t|> b\n\t).0.c()\n",
+        .{},
+    );
+    try expectFormatsPreservingAst(
+        "a = x |> (a\n|> b\n.0).1()\n",
+        "a = x\n\t|> (\n\t\ta\n\t\t\t|> b\n\t).0.1\n",
+        .{},
+    );
+    const commented = try moduleFmtsStablePreservingAst(
+        std.testing.allocator,
+        "a = x |> (# c1\na\n|> b\n# c2\n).c.d()\n",
+        false,
+    );
+    defer std.testing.allocator.free(commented);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, commented, "\n\n"));
+}
+
+test "issue 13771: bare carriage return before method call formats stably" {
+    try expectFormatsPreservingAst("v = (x\r.y())\n", "v = (x.y())\n", .{});
+    try expectFormatsPreservingAst("v = (a\r.b())\n", "v = (a.b())\n", .{});
+    try expectFormatsPreservingAst("v = (\"#\"\r.len())\n", "v = (\"#\".len())\n", .{});
+    try expectFormatsPreservingAst("t = (\"#\"\r.p(J)).y\n", "t = (\"#\".p(J)).y\n", .{});
+}
+
+test "issue 13541: atomic formatting preserves symlinks and file permissions" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var stderr = std.Io.Writer.Allocating.init(gpa);
+    defer stderr.deinit();
+    try tmp.dir.createDirPath(io, "nested");
+    try tmp.dir.symLink(io, "nested/target.roc", "link.roc", .{});
+    for ([_]std.posix.mode_t{ 0o600, 0o755, 0o660 }) |mode| {
+        {
+            const file = try tmp.dir.createFile(io, "nested/target.roc", .{});
+            defer file.close(io);
+            try file.writeStreamingAll(io, "x=1");
+            try file.setPermissions(io, .fromMode(mode));
+        }
+        try formatFilePath(gpa, tmp.dir, "link.roc", null, .{}, io, &stderr.writer);
+        const link = try tmp.dir.statFile(io, "link.roc", .{ .follow_symlinks = false });
+        try std.testing.expectEqual(.sym_link, link.kind);
+        const target = try tmp.dir.statFile(io, "nested/target.roc", .{});
+        try std.testing.expectEqual(mode, target.permissions.toMode() & 0o777);
+        const source = try tmp.dir.readFileAlloc(io, "nested/target.roc", gpa, .limited(1024));
+        defer gpa.free(source);
+        try std.testing.expectEqualStrings("x = 1\n", source);
+    }
+}
+
+test "issue 13541: formatFilePath skips unchanged files and writes changed files atomically" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var stderr = std.Io.Writer.Allocating.init(gpa);
+    defer stderr.deinit();
+
+    // Already-formatted files must not be rewritten or replaced.
+    const unchanged_src = "x = 1\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "unchanged.roc", .data = unchanged_src });
+    const unchanged_before = try tmp.dir.statFile(io, "unchanged.roc", .{});
+    try formatFilePath(gpa, tmp.dir, "unchanged.roc", null, .{}, io, &stderr.writer);
+    const unchanged_after = try tmp.dir.statFile(io, "unchanged.roc", .{});
+    try std.testing.expectEqual(unchanged_before.inode, unchanged_after.inode);
+    try std.testing.expectEqual(unchanged_before.mtime.nanoseconds, unchanged_after.mtime.nanoseconds);
+    const unchanged_bytes = try tmp.dir.readFileAlloc(io, "unchanged.roc", gpa, .limited(1024));
+    defer gpa.free(unchanged_bytes);
+    try std.testing.expectEqualStrings(unchanged_src, unchanged_bytes);
+
+    // Changed files in subdirectories and with long names write atomically via a sibling temp file.
+    try tmp.dir.createDirPath(io, "nested");
+    try tmp.dir.writeFile(io, .{ .sub_path = "nested/needs_fmt.roc", .data = "x=1" });
+    const changed_before = try tmp.dir.statFile(io, "nested/needs_fmt.roc", .{});
+    try formatFilePath(gpa, tmp.dir, "nested/needs_fmt.roc", null, .{}, io, &stderr.writer);
+    const changed_after = try tmp.dir.statFile(io, "nested/needs_fmt.roc", .{});
+    try std.testing.expect(changed_before.inode != changed_after.inode);
+    const changed_bytes = try tmp.dir.readFileAlloc(io, "nested/needs_fmt.roc", gpa, .limited(1024));
+    defer gpa.free(changed_bytes);
+    try std.testing.expectEqualStrings("x = 1\n", changed_bytes);
+
+    var long_name_buf: [240]u8 = undefined;
+    @memset(long_name_buf[0..236], 'a');
+    @memcpy(long_name_buf[236..240], ".roc");
+    try tmp.dir.writeFile(io, .{ .sub_path = &long_name_buf, .data = "y=2" });
+    try formatFilePath(gpa, tmp.dir, &long_name_buf, null, .{}, io, &stderr.writer);
+    const long_bytes = try tmp.dir.readFileAlloc(io, &long_name_buf, gpa, .limited(1024));
+    defer gpa.free(long_bytes);
+    try std.testing.expectEqualStrings("y = 2\n", long_bytes);
+
+    // Parse failures leave the original file bytes and metadata untouched.
+    const invalid_src = "broken = (\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "broken.roc", .data = invalid_src });
+    const broken_before = try tmp.dir.statFile(io, "broken.roc", .{});
+    try std.testing.expectError(error.ParsingFailed, formatFilePath(gpa, tmp.dir, "broken.roc", null, .{}, io, &stderr.writer));
+    const broken_after = try tmp.dir.statFile(io, "broken.roc", .{});
+    try std.testing.expectEqual(broken_before.inode, broken_after.inode);
+    try std.testing.expectEqual(broken_before.mtime.nanoseconds, broken_after.mtime.nanoseconds);
+    const broken_bytes = try tmp.dir.readFileAlloc(io, "broken.roc", gpa, .limited(1024));
+    defer gpa.free(broken_bytes);
+    try std.testing.expectEqualStrings(invalid_src, broken_bytes);
+
+    // No temporary files may remain in the root or nested directory.
+    var root_it = tmp.dir.iterate();
+    while (try root_it.next(io)) |entry| {
+        try std.testing.expect(std.mem.eql(u8, entry.name, "unchanged.roc") or
+            std.mem.eql(u8, entry.name, "nested") or std.mem.eql(u8, entry.name, &long_name_buf) or
+            std.mem.eql(u8, entry.name, "broken.roc"));
+    }
+    var nested_dir = try tmp.dir.openDir(io, "nested", .{ .iterate = true });
+    defer nested_dir.close(io);
+    var nested_it = nested_dir.iterate();
+    while (try nested_it.next(io)) |entry| {
+        try std.testing.expectEqualStrings("needs_fmt.roc", entry.name);
+    }
 }
