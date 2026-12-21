@@ -372,22 +372,29 @@ never passed across compiled Roc entrypoints.
 
 ## Zig Hosts on 32-bit Arm
 
-Zig 0.17 passes some struct arguments off the C ABI on 32-bit Arm
-([Zig issue 37018](https://github.com/ziglang/zig/issues/37018)). The struct:
+Zig 0.17 passes some arguments off the C ABI on 32-bit Arm. AAPCS32, which Roc
+follows, starts an argument at the next free core register or stack slot, or
+at the next even register or 8-aligned slot when it is 8-aligned or more. Zig
+does something else for three kinds of argument:
 
-- is at most 64 bytes long and aligned to at most 4 bytes;
-- has a member wider than 4 bytes: a nested struct such as a `Str`, a
-  padding array, or a tag union's payload bytes;
-- is not a float aggregate.
+- **A struct with a wide member** ([Zig issue
+  37018](https://codeberg.org/ziglang/zig/issues/37018)). It is at most 64
+  bytes long, aligned to at most 4 bytes, not a float aggregate, and has a
+  member wider than 4 bytes: a nested struct such as a `Str`, a padding array,
+  or a tag union's payload bytes. Zig passes it as if it were 8-byte aligned
+  and a multiple of 8 bytes long.
+- **A long struct holding a `Dec`, `I128` or `U128`.** It is longer than 64
+  bytes. Zig starts it at r0 or at a 16-aligned stack slot.
+- **A plain `I128` or `U128`** when an earlier argument is on the stack. Zig
+  still puts its first words in free core registers, where AAPCS32 puts all of
+  it on the stack. A `Dec` is not affected, because the generated Zig declares
+  it as a struct.
 
-Zig passes it as if it were 8-byte aligned and a multiple of 8 bytes long, as
-`[N x i64]`. AAPCS32, which Roc follows, does not. So in Zig the struct starts
-at an even core register or an 8-aligned stack slot, and the arguments after
-it move by its rounded-up size. Whether any argument lands somewhere else
-depends on the whole signature. For example, `{ name : Str }` lands alike at
-r0 with nothing after it, but not at r1 after a result pointer. Results are
-not affected. Zig gets it wrong both as the callee (a hosted function) and as
-the caller (a provided function).
+Whether any argument lands somewhere else depends on the whole signature. For
+example, `{ name : Str }` lands alike at r0 with nothing after it, but not at
+r1 after a result pointer. Results are returned in the right place. Zig gets
+it wrong both as the callee (a hosted function) and as the caller (a provided
+function).
 
 ZigGlue places every argument of each hosted and provided function both ways,
 from the layouts it receives, and marks the functions where some argument
@@ -399,14 +406,49 @@ compile error that names the function, the arguments and what to do:
   `pub const roc_hosted_outside_zig = .{ ... };` in its root source file.
   `test/fx/platform/host_greeting.c` shows such a C function; that host is
   written by hand, without generated glue, so it needs no list.
+- `zig test` of a host skips the hosted check: `@import("root")` is then the
+  test runner, so the generated file cannot see the list. The host's own build
+  still refuses, so build the host for 32-bit Arm too, not only its tests. A
+  test that links Roc code which calls an affected hosted function written in
+  Zig would get garbage arguments.
 - An affected provided function is a compile error only where Zig code refers
   to it, so a host that calls it from C builds.
-- Passing the value in a `Box` in the Roc signature avoids the problem.
+- Passing the argument the message names in a `Box` in the Roc signature
+  avoids the problem.
 
 Other targets compile exactly as before. `test/glue/arm32-zig-struct-args`
 holds affected signatures next to near misses: `run-check-glue-abi` compiles
-its glue for every lock target and checks that both refusals fire on 32-bit
-Arm.
+its glue for every lock target and checks that every affected hosted function
+and an affected provided function are refused on 32-bit Arm.
+
+## Tag Union Payloads in Zig on 32-bit Targets
+
+A tag union with payloads is an `extern struct` of a `payload` and a `tag`. On
+64-bit targets `payload` is an `extern union` with a field for each tag. On
+32-bit targets (wasm32 and 32-bit Arm) it is `[N]u8`, with N the offset Roc
+gives the tag. An `extern union` rounds its size up to its alignment, which can
+be past that offset: in `[A({ x : U32, y : U32, z : U32 }), B(U64)]` the tag is
+at offset 12, and the union would be 16 bytes.
+
+Code for both widths reads a payload with the generated accessor, and writes
+one through a pointer:
+
+```zig
+// Thing := [Big(Str), Small(U8)]
+fn makeSmall(value: u8) abi.Thing {
+    var thing: abi.Thing = .{ .payload = undefined, .tag = .Small };
+    const payload: *u8 = @ptrCast(@alignCast(&thing.payload));
+    payload.* = value;
+    return thing;
+}
+
+fn readSmall(thing: abi.Thing) u8 {
+    return thing.payload_small();
+}
+```
+
+`.payload = .{ .small = value }` and `thing.payload.small` compile only on
+64-bit targets.
 
 ## Glue platform marshalling
 
@@ -484,7 +526,7 @@ language-specific.
 | Erased callable invocation from the host | Generated callable wrapper APIs for args buffer, return buffer, capture pointer, host context, and owned result handling | `glue command with CGlue generates expected C header`, `glue regression: RustGlue succeeds on fx platform`, `glue command generated Zig compiles with zig build-obj`, and `glue regression: ZigGlue decrefs non-refcounted boxed payloads with payload alignment` cover generated callable payload, capture, call, and drop APIs. |
 | Stored Roc closures and dev hot-reload image lifetime | Retain/release helpers for callable boxes and documented per-thread host-state requirements for later invocation | `glue command with CGlue generates expected C header` covers boxed callable store/call signatures; `glue regression: ZigGlue decrefs non-refcounted boxed payloads with payload alignment` checks retained callable final decref; `roc --watch hot reloads app-provided Model through Box` covers image lifetime outside the glue suite. |
 | Natural C ABI target differences, including sret, aggregate returns, wasm32, and pointer width | Generated extern signatures and compile-time layout assertions per target language | Full `glue runtime:` matrix compiles/links/runs native and wasm32 hosts for CGlue/ZigGlue/RustGlue; `glue runtime: type-catalog` covers `Dec`, `I128`, `U128`, records, unions, and aggregate returns; C exact-header and compile checks catch stale C ABI signatures. |
-| Zig 0.17 passing a 4-aligned struct with a member wider than 4 bytes off the C ABI on 32-bit Arm (Zig issue 37018) | ZigGlue refuses each affected hosted or provided function on 32-bit Arm with a compile error, and leaves every other function and target unchanged | `run-check-glue-abi` compiles `test/glue/arm32-zig-struct-args` glue, with affected signatures and near misses, for every lock target, and checks both refusals fire on 32-bit Arm; the `ZigGlue.roc` expects pin the placement rule. |
+| Zig 0.17 passing some structs and 128-bit integers off the C ABI on 32-bit Arm (see [Zig Hosts on 32-bit Arm](#zig-hosts-on-32-bit-arm)) | ZigGlue refuses each affected hosted or provided function on 32-bit Arm with a compile error, and leaves every other function and target unchanged | `run-check-glue-abi` compiles `test/glue/arm32-zig-struct-args` glue, with affected signatures and near misses, for every lock target, and checks that every affected hosted function and an affected provided function are refused on 32-bit Arm; the `ZigGlue.roc` expects pin the placement rule. |
 | Native 128-bit vector ABI, including SysV SSE/SSEUP, Win64 indirect arguments, AAPCS64 Q-register placement, memory-class multi-vector aggregates, wasm `v128`, mixed aggregates, and register exhaustion | Distinct generated vector leaf types, C-layout aggregates, exact assertions, and extern declarations that use the target C ABI directly | `glue runtime: layout-probe` calls every vector and aggregate shape in both directions from generated C/Zig/Rust hosts; `run-check-glue-abi` compile-locks generated C and Zig across x86-64/AArch64 Linux/macOS/Windows plus wasm and Rust across native+wasm. |
 | Compiler-emitted layout facts: field order, offsets, discriminants, size, alignment, zero-sized values, and Bool representation | Glue consumers must use emitted `AbiLayout` metadata and generated assertions rather than reconstructing layout | `glue runtime: layout-probe`, `glue runtime: duplicate-tags`, and `glue runtime: type-catalog` cover emitted layout facts across all languages/targets; `glue command generated Zig compiles with zig build-obj` checks field offsets and compile-time layout assertions. `glue regression: a zero-sized value is no parameter, result, or struct member in any generator` covers zero-sized arguments, results, record fields and tag payloads, and `glue runtime: layout-probe` passes a record with a zero-sized field in both directions. |
 | Nominal vs structural records and explicit padding fields | Generated records with concrete committed fields plus explicit padding and per-target size, alignment, field-offset, and padding assertions | `glue runtime: type-catalog` covers nominal and structural records; `glue runtime: layout-probe` covers padded/boxed/vector layouts; `glue regression: ZigGlue quotes bang record fields` covers field names that require escaping. |

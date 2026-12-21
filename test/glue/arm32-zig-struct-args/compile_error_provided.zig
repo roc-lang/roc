@@ -5,7 +5,7 @@ pub const panic = @import("std").debug.no_panic;
 
 const abi = @import("glue_abi");
 
-pub const roc_hosted_outside_zig = .{ "roc_greet", "roc_then_u32", "roc_padded" };
+pub const roc_hosted_outside_zig = .{ "roc_greet", "roc_then_u32", "roc_padded", "roc_large", "roc_i128_after_floats" };
 
 comptime {
     _ = abi.roc_named_result;

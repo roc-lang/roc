@@ -1480,22 +1480,7 @@ generate_rust_imports =
 ## generated glue stops at compile time with a message.
 generate_arm32_vector_refusal_rust : TypeTable -> Str
 generate_arm32_vector_refusal_rust = |type_table| {
-	uses_vectors = List.any(
-		type_table_entries(type_table),
-		|type_info|
-			match type_info.repr {
-				RocU8x16 => Bool.True
-				RocI8x16 => Bool.True
-				RocU16x8 => Bool.True
-				RocI16x8 => Bool.True
-				RocU32x4 => Bool.True
-				RocI32x4 => Bool.True
-				RocU64x2 => Bool.True
-				RocI64x2 => Bool.True
-				_ => Bool.False
-			},
-	)
-	if uses_vectors {
+	if type_table.uses_vectors() {
 		block =
 			\\#[cfg(target_arch = "arm")]
 			\\compile_error!("this platform exchanges SIMD vectors with Roc, and stable Rust has no NEON vector types on 32-bit Arm (core::arch::arm is unstable)");
