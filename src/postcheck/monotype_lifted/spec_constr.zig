@@ -7821,7 +7821,7 @@ const Cloner = struct {
                     const nested: bool = switch (self.pass.program.getExpr(block.final_expr).data) {
                         .loop_ => return .{ .ret = .{ .maybe_expr = null } },
                         .match_, .if_ => true,
-                        .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payloadinitialized_payload, .try_sequence, .try_record_sequence, .block, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => false,
+                        .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => false,
                     };
 
                     task.change_start = self.subst.watermark();
@@ -8109,7 +8109,7 @@ const Cloner = struct {
     /// of the call's result gives its target and arguments.
     const CaptureReturnTask = struct {
         ty: Type.TypeId,
-        ret: Ast.Return,
+        ret: Mono.Return,
         frame: *ReturnFrame,
         chain: *BindingChain = undefined,
     };
