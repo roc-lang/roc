@@ -103,8 +103,6 @@ pub const collectRequiredRcHelpers = @import("StaticDataExport.zig").collectRequ
 pub const collectReferencedProcs = @import("StaticDataExport.zig").collectReferencedProcs;
 pub const CompilationResult = if (builtin.os.tag == .freestanding) void else @import("ObjectFileCompiler.zig").CompilationResult;
 pub const CompilationError = if (builtin.os.tag == .freestanding) void else @import("ObjectFileCompiler.zig").CompilationError;
-/// The most code bytes an arm32 program, or one unit of it, may hold.
-pub const arm32_code_limit = arm32.code_limit;
 pub const writeFileWindowsAvSafe = @import("ObjectFileCompiler.zig").writeFileWindowsAvSafe;
 
 /// The bytes a native dev program's erased callables reserve before their
