@@ -1167,9 +1167,9 @@ test "Debug builds reject a host record whose ranges overrun it" {
     // A record of a fixed executable with four program headers, one
     // (null) section and an empty string table.
     const host_size = 64 + 4 * phdr_size;
-    const sht_offset = std.mem.alignForward(u64, host_offset + host_size, 8);
+    const sht_offset = std.mem.alignForward(usize, host_offset + host_size, 8);
     const strings_offset = sht_offset + 64;
-    const total = std.mem.alignForward(u64, strings_offset + 1, 16);
+    const total = std.mem.alignForward(usize, strings_offset + 1, 16);
     const record = try std.testing.allocator.alignedAlloc(u8, .@"16", total);
     defer std.testing.allocator.free(record);
     @memset(record, 0);

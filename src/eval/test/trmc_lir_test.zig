@@ -570,7 +570,7 @@ test "trmc transforms the canonical repeat shape and builds correct structure" {
             .arg_layouts = &.{.u64},
             .arg_ptr = @ptrCast(&arg),
         });
-        try std.testing.expectEqual(@as(usize, n), peano.depth(&layouts, result.value.ptr));
+        try std.testing.expectEqual(@as(usize, @intCast(n)), peano.depth(&layouts, result.value.ptr));
     }
 }
 
@@ -1822,7 +1822,7 @@ test "tce parallel transfers preserve every small source graph" {
         _ = try lir.Arc.insert(&store, &layouts, .{});
         for ([_]u64{ 1, 2, 7 }) |iterations| {
             var expected = [_]u64{ 11, 17, 23, 31 };
-            for (0..iterations) |_| {
+            for (0..@as(usize, @intCast(iterations))) |_| {
                 const previous = expected;
                 for (sources, 0..) |source, index| expected[index] = previous[source];
             }
@@ -2154,7 +2154,7 @@ fn expectStrMatchTokBuildsCorrectStructure(kind: StrMatchKind, recursive_edge: S
             .arg_layouts = &.{.u64},
             .arg_ptr = @ptrCast(&arg),
         });
-        try std.testing.expectEqual(@as(usize, n), peano.depth(&layouts, result.value.ptr));
+        try std.testing.expectEqual(@as(usize, @intCast(n)), peano.depth(&layouts, result.value.ptr));
     }
 }
 
