@@ -2833,7 +2833,11 @@ generate_single_tag_union_rust = |type_table, duplicate_names, preferred_names, 
 			$idx = $idx + 1
 		}
 
-		# Payload union - Rust requires ManuallyDrop for non-Copy fields in unions
+		# Payload union - Rust requires ManuallyDrop for non-Copy fields in unions.
+		# The struct declares its payload as that union on 64-bit targets when
+		# the union keeps the discriminant at its committed offset, and as
+		# aligned bytes otherwise.
+		union_fits64 = abi_layout.payload_union_fits(Pointer64)
 		var $union_fields = ""
 		var $payload_accessors = ""
 		var $union_tag_idx = 0
@@ -2844,26 +2848,34 @@ generate_single_tag_union_rust = |type_table, duplicate_names, preferred_names, 
 			if !(abi_tag_has_payload(tag_layout)) {
 				# No-payload variant: use [u8; 0]
 				$union_fields = Str.concat($union_fields, "    pub ${payload_field}: [u8; 0],\n")
-			} else if List.len(union_tag.payload) == 1 {
-				rust_type = match List.first(union_tag.payload) {
-					Ok(pid) => type_id_to_rust(type_table, duplicate_names, preferred_names, pid)
-					Err(_) => {
-						crash "glue invariant violated: single-payload tag had no payload"
+			} else {
+				rust_type = if List.len(union_tag.payload) == 1 {
+					match List.first(union_tag.payload) {
+						Ok(pid) => type_id_to_rust(type_table, duplicate_names, preferred_names, pid)
+						Err(_) => {
+							crash "glue invariant violated: single-payload tag had no payload"
+						}
 					}
+				} else {
+					"${struct_name}${capitalize_first(union_tag.name)}Payload"
 				}
 				# Wrap in ManuallyDrop since union fields must be Copy or ManuallyDrop
 				$union_fields = Str.concat($union_fields, "    pub ${payload_field}: core::mem::ManuallyDrop<${rust_type}>,\n")
-				$payload_accessors = Str.concat(
-					$payload_accessors,
-					"    /// Borrow the `${union_tag.name}` payload without creating another owner.\n    ///\n    /// # Safety\n    /// `self.tag` must be `${struct_name}Tag::${rust_variant_ident(union_tag.name)}` and the payload must still be initialized.\n    #[cfg(target_pointer_width = \"32\")]\n    pub unsafe fn borrow_payload_${snake}_unchecked(&self) -> &${rust_type} {\n        unsafe { &*(&raw const self.payload).cast::<${rust_type}>() }\n    }\n\n    /// Borrow the `${union_tag.name}` payload without creating another owner.\n    ///\n    /// # Safety\n    /// `self.tag` must be `${struct_name}Tag::${rust_variant_ident(union_tag.name)}` and the payload must still be initialized.\n    #[cfg(not(target_pointer_width = \"32\"))]\n    pub unsafe fn borrow_payload_${snake}_unchecked(&self) -> &${rust_type} {\n        unsafe { &*(&self.payload.${payload_field} as *const core::mem::ManuallyDrop<${rust_type}> as *const ${rust_type}) }\n    }\n\n    /// Move the `${union_tag.name}` payload out of one owned tag-union shell.\n    ///\n    /// # Safety\n    /// `self.tag` must be `${struct_name}Tag::${rust_variant_ident(union_tag.name)}`. After this call, `self` is logically uninitialized and must not be read or destroyed.\n    #[cfg(target_pointer_width = \"32\")]\n    pub unsafe fn take_payload_${snake}_unchecked(&mut self) -> ${rust_type} {\n        unsafe { core::ptr::read((&raw const self.payload).cast::<${rust_type}>()) }\n    }\n\n    /// Move the `${union_tag.name}` payload out of one owned tag-union shell.\n    ///\n    /// # Safety\n    /// `self.tag` must be `${struct_name}Tag::${rust_variant_ident(union_tag.name)}`. After this call, `self` is logically uninitialized and must not be read or destroyed.\n    #[cfg(not(target_pointer_width = \"32\"))]\n    pub unsafe fn take_payload_${snake}_unchecked(&mut self) -> ${rust_type} {\n        unsafe { core::mem::ManuallyDrop::take(&mut self.payload.${payload_field}) }\n    }\n\n",
-				)
-			} else {
-				tuple_name = "${struct_name}${capitalize_first(union_tag.name)}Payload"
-				$union_fields = Str.concat($union_fields, "    pub ${payload_field}: core::mem::ManuallyDrop<${tuple_name}>,\n")
-				$payload_accessors = Str.concat(
-					$payload_accessors,
-					"    /// Borrow the `${union_tag.name}` payload without creating another owner.\n    ///\n    /// # Safety\n    /// `self.tag` must be `${struct_name}Tag::${rust_variant_ident(union_tag.name)}` and the payload must still be initialized.\n    #[cfg(target_pointer_width = \"32\")]\n    pub unsafe fn borrow_payload_${snake}_unchecked(&self) -> &${tuple_name} {\n        unsafe { &*(&raw const self.payload).cast::<${tuple_name}>() }\n    }\n\n    /// Borrow the `${union_tag.name}` payload without creating another owner.\n    ///\n    /// # Safety\n    /// `self.tag` must be `${struct_name}Tag::${rust_variant_ident(union_tag.name)}` and the payload must still be initialized.\n    #[cfg(not(target_pointer_width = \"32\"))]\n    pub unsafe fn borrow_payload_${snake}_unchecked(&self) -> &${tuple_name} {\n        unsafe { &*(&self.payload.${payload_field} as *const core::mem::ManuallyDrop<${tuple_name}> as *const ${tuple_name}) }\n    }\n\n    /// Move the `${union_tag.name}` payload out of one owned tag-union shell.\n    ///\n    /// # Safety\n    /// `self.tag` must be `${struct_name}Tag::${rust_variant_ident(union_tag.name)}`. After this call, `self` is logically uninitialized and must not be read or destroyed.\n    #[cfg(target_pointer_width = \"32\")]\n    pub unsafe fn take_payload_${snake}_unchecked(&mut self) -> ${tuple_name} {\n        unsafe { core::ptr::read((&raw const self.payload).cast::<${tuple_name}>()) }\n    }\n\n    /// Move the `${union_tag.name}` payload out of one owned tag-union shell.\n    ///\n    /// # Safety\n    /// `self.tag` must be `${struct_name}Tag::${rust_variant_ident(union_tag.name)}`. After this call, `self` is logically uninitialized and must not be read or destroyed.\n    #[cfg(not(target_pointer_width = \"32\"))]\n    pub unsafe fn take_payload_${snake}_unchecked(&mut self) -> ${tuple_name} {\n        unsafe { core::mem::ManuallyDrop::take(&mut self.payload.${payload_field}) }\n    }\n\n",
-				)
+				variant = "${struct_name}Tag::${rust_variant_ident(union_tag.name)}"
+				borrow = |cfg, body| "    /// Borrow the `${union_tag.name}` payload without creating another owner.\n    ///\n    /// # Safety\n    /// `self.tag` must be `${variant}` and the payload must still be initialized.\n${cfg}    pub unsafe fn borrow_payload_${snake}_unchecked(&self) -> &${rust_type} {\n        unsafe { ${body} }\n    }\n\n"
+				take = |cfg, body| "    /// Move the `${union_tag.name}` payload out of one owned tag-union shell.\n    ///\n    /// # Safety\n    /// `self.tag` must be `${variant}`. After this call, `self` is logically uninitialized and must not be read or destroyed.\n${cfg}    pub unsafe fn take_payload_${snake}_unchecked(&mut self) -> ${rust_type} {\n        unsafe { ${body} }\n    }\n\n"
+				bytes_borrow = "&*(&raw const self.payload).cast::<${rust_type}>()"
+				bytes_take = "core::ptr::read((&raw const self.payload).cast::<${rust_type}>())"
+				accessors = if union_fits64 {
+					bytes_cfg = "    #[cfg(target_pointer_width = \"32\")]\n"
+					union_cfg = "    #[cfg(not(target_pointer_width = \"32\"))]\n"
+					union_borrow = "&*(&self.payload.${payload_field} as *const core::mem::ManuallyDrop<${rust_type}> as *const ${rust_type})"
+					union_take = "core::mem::ManuallyDrop::take(&mut self.payload.${payload_field})"
+					"${borrow(bytes_cfg, bytes_borrow)}${borrow(union_cfg, union_borrow)}${take(bytes_cfg, bytes_take)}${take(union_cfg, union_take)}"
+				} else {
+					"${borrow("", bytes_borrow)}${take("", bytes_take)}"
+				}
+				$payload_accessors = Str.concat($payload_accessors, accessors)
 			}
 			$union_tag_idx = $union_tag_idx + 1
 		}
@@ -2871,6 +2883,40 @@ generate_single_tag_union_rust = |type_table, duplicate_names, preferred_names, 
 		# Size/alignment assertions
 		assertions = rust_tag_union_layout_assertions(struct_name, abi_layout)
 		alignment_marker = "${struct_name}PayloadAlignment"
+		bytes_struct = |cfg, width| {
+			alignment = U64.to_str(abi_layout.alignment(width))
+			payload_len = U64.to_str(abi_discriminant_offset(abi_layout, width))
+			block =
+				\\${cfg}
+				\\#[repr(align(${alignment}))]
+				\\#[derive(Clone, Copy)]
+				\\pub struct ${alignment_marker};
+				\\
+				\\/// Tag union: ${tu.name}
+				\\${cfg}
+				\\#[repr(C)]
+				\\#[derive(Clone, Copy)]
+				\\pub struct ${struct_name} {
+				\\    pub _payload_alignment: [${alignment_marker}; 0],
+				\\    pub payload: [u8; ${payload_len}],
+				\\    pub tag: ${struct_name}Tag,
+				\\}
+			"${block}\n"
+		}
+		struct64 = if union_fits64 {
+			block =
+				\\/// Tag union: ${tu.name}
+				\\#[cfg(not(target_pointer_width = "32"))]
+				\\#[repr(C)]
+				\\#[derive(Clone, Copy)]
+				\\pub struct ${struct_name} {
+				\\    pub payload: ${struct_name}Payload,
+				\\    pub tag: ${struct_name}Tag,
+				\\}
+			"${block}\n"
+		} else {
+			bytes_struct("#[cfg(not(target_pointer_width = \"32\"))]", Pointer64)
+		}
 
 		decl =
 			\\/// Tag discriminant for ${tu.name}.
@@ -2884,30 +2930,8 @@ generate_single_tag_union_rust = |type_table, duplicate_names, preferred_names, 
 			\\pub union ${struct_name}Payload {
 			\\${$union_fields}}
 			\\
-			\\#[cfg(target_pointer_width = "32")]
-			\\#[repr(align(${U64.to_str(abi_layout.alignment32)}))]
-			\\#[derive(Clone, Copy)]
-			\\pub struct ${alignment_marker};
-			\\
-			\\/// Tag union: ${tu.name}
-			\\#[cfg(target_pointer_width = "32")]
-			\\#[repr(C)]
-			\\#[derive(Clone, Copy)]
-			\\pub struct ${struct_name} {
-			\\    pub _payload_alignment: [${alignment_marker}; 0],
-			\\    pub payload: [u8; ${U64.to_str(abi_discriminant_offset(abi_layout, Pointer32))}],
-			\\    pub tag: ${struct_name}Tag,
-			\\}
-			\\
-			\\/// Tag union: ${tu.name}
-			\\#[cfg(not(target_pointer_width = "32"))]
-			\\#[repr(C)]
-			\\#[derive(Clone, Copy)]
-			\\pub struct ${struct_name} {
-			\\    pub payload: ${struct_name}Payload,
-			\\    pub tag: ${struct_name}Tag,
-			\\}
-			\\
+			\\${bytes_struct("#[cfg(target_pointer_width = \"32\")]", Pointer32)}
+			\\${struct64}
 			\\${member_lint}impl ${struct_name} {
 			\\${$payload_accessors}}
 		"${$tuple_structs}${decl}\n\n${assertions}"

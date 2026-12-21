@@ -3,6 +3,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 import pf.Bench
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 
 ## Checker for `Str.from_utf8` and `Str.from_utf8_lossy`.
 ##
@@ -200,7 +201,7 @@ over = |limit, stats| {
 
 check_budget : Str, Budget, Star.Stats -> {}
 check_budget = |label, limit, stats| {
-	if over(limit, stats) != Within {
+	if OraclePolicy.lss_violated(over(limit, stats) != Within) {
 		crash "${label} exceeded ${Str.inspect(limit)} with ${Str.inspect(stats)}"
 	}
 }

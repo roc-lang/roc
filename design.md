@@ -1559,6 +1559,12 @@ instantiation, and imported-type copying preserve this formula, so a generic
 method helper can have independent pure and effectful uses. A pure annotation
 requires each dependency to be pure through ordinary unification; a dispatch
 that later selects an effectful implementation rejects that requirement.
+Only a function whose effect is unbound carries dependencies. A pure or
+effectful function's effect is decided, so unification and boundary effect
+finalization drop the formula when they settle a function's kind. A settled
+type that kept it would make its dependencies reachable from wherever the
+type is shared, such as a monomorphic callee's parameter, holding the
+enclosing function's variables back from generalizing.
 Effect dependencies do not broaden signature reachability for literal defaulting:
 they encode invoked effects, not additional parameters of the enclosing function.
 Existing instantiation substitutions take precedence over ordinary rank-based
@@ -2065,7 +2071,11 @@ checker recovery. The recovery rules:
   valueless-binding root's wrapper holds them at that root's closed
   instance, so a polymorphic constant the right-hand side reads is a root
   there, never forwarded to the constant wrapper's scheme, which no caller
-  instantiates. An annotated value keeps its annotated type, is
+  instantiates. A value whose annotation is erroneous is unannotated
+  here, because the annotation declares no type: its right-hand side is the
+  runtime error and every use is erroneous at the use, so it binds nothing
+  the same way, and no instance of it is ever evaluated at the annotation's
+  erroneous type. Any other annotated value keeps its annotated type, is
   evaluated as its own constant root, and its uses read the stored crash. An
   effectful value is rejected as effectful and is never evaluated at
   compile time. A crashing destructure has no name of its own; its pattern
@@ -4659,7 +4669,9 @@ two: a platform package's hosted rewrite, which produces `e_hosted_lambda`
 during canonicalization, and Builtin.roc's compiler-owned intrinsic annotations,
 whose bodies post-check lowering emits at each checked call site. Every other
 `e_anno_only` declaration keeps its declared type, so surrounding code still
-checks, but reading it is an error: checking reports the missing value at the
+checks, and keeps its body-free state even when its annotation is erroneous,
+since it has no value to retire (a hosted declaration likewise stays the
+`e_hosted_lambda` its platform's hosted section maps), but reading it is an error: checking reports the missing value at the
 reference and marks that expression erroneous. This holds for a plain lookup,
 an imported lookup, a qualified associated read, and a method dispatch alike, so
 no reference to a valueless declaration survives checking. Post-check stages
@@ -6640,6 +6652,15 @@ node's original inner-scope rank. The child-rank reduction cannot move a capture
 type back into an inner scope. Independent inner-scope variables remain eligible
 for generalization; captured variables wait for their owning boundary.
 
+Unification lowers the rank of the class it merges, not of that class's
+children, so until rank adjustment runs a variable can sit at a boundary's
+rank while an enclosing scope's type reaches it: in `|f| { k = || f(1) ... }`
+the literal's type is the parameter of the captured `f`, yet it was created
+in `k`'s scope. Every decision a boundary makes about the variables it owns
+therefore propagates the enclosing scopes' ranks first
+(`Generalizer.adjustEscapes`): literal defaulting defaults only literals the
+boundary will quantify, and open-row decisions decide only rows it owns.
+
 A rank is 14 bits, so `Rank.deepest` is 16,383 and source can nest at most
 16,382 generalization scopes below the outermost rank. A scope the checker
 would enter inside one at `Rank.deepest` gets no rank of its own
@@ -6706,15 +6727,16 @@ from its low bit:
 |-------|-------|
 | 0-3   | content kind (`ContentKind`) |
 | 4-10  | the flags every kind can hold: `frozen`, `static_dispatch_rejected`, `default_decided`, `nominal_backing_structure`, `bounded_row_ext`, `deferred_callable`, `annotation_tag_ext` |
-| 11-15 | on a flex: its row-tail state (ordinary, tag row, or record tail with its copy/pattern marks) and the 2-bit literal marker (`Flex.Literal`); on every other kind: `host_fixed_row`, `compared_plain`, `annotation_tag_union`, `uncommitted_tag_tail`, `requires_tag_row` |
+| 11-15 | on a flex: its row-tail state (ordinary, tag row, record row, or record tail with its copy/pattern marks) and the 2-bit literal marker (`Flex.Literal`); on a rigid: `requires_tag_row` and `requires_record_row`; on every other kind: `host_fixed_row`, `compared_plain`, `annotation_tag_union`, `uncommitted_tag_tail`, `requires_tag_row` |
 | 16-17 | generalization's two scratch marks (`generalizing`, `rank_adjusted`) |
 | 18-31 | the 14-bit rank |
 
 Bits 11-15 are shared by kind (`Descriptor.FlagBits`). Exclusivity is a
 compiler invariant: an uncommitted record tail's marks and a literal marker
-describe a row variable, so only a flex holds them; the empty-tag-union,
+describe a row variable, so only a flex holds them; a record-row requirement
+describes a variable, so only a flex or rigid holds it; the empty-tag-union,
 host-row, compared-plain and annotated-union marks describe structure, so a
-flex never holds them. Packing a word asserts it in debug builds. A write that
+flex or rigid never holds them. Packing a word asserts it in debug builds. A write that
 replaces a class's content keeps only the flags its new kind holds
 (`DescriptorFlags.forKind`): a flex-only flag means nothing once the class is
 structure, and a structure-only flag nothing once it is a flex. A merge keeps
@@ -7299,6 +7321,63 @@ of the worker's signature (Methods On Open Rows): one hidden descriptor of the
 whole value as each use has it, so printing it renders the nominal type a use
 lifted it into in both lowering modes. Neither a commitment nor a lift
 changes a layout, so neither costs anything at run time.
+
+### Record Row Variables
+
+A record pattern's `..rest` binder has the type of the record's other fields,
+which is a record (docs/langref/pattern-matching.md). The checker types the
+binder as the record's extension variable itself, so the one class is both a
+record row's extension and the type of a value, and the value's uses relate it
+like any other type. A type variable an annotation writes after a record's
+`..` is the same: `f : { a : I64, ..r }, r -> I64` names `r` both as the rest
+of a record and as an argument's type.
+
+Such a class must stay a record row: a flex that is not a tag row, a rigid
+that is itself a record row, a record, the empty record, or an alias of one. A
+rigid the annotation does not write after a record's `..` stands for any type
+its caller chooses, so `f : a -> a` whose body uses its argument as a record's
+rest is a Type Mismatch in `f`, not at its callers. The checker marks it
+(`DescriptorFlags.requires_record_row`, `Store.requireRecordRow`) at the rest
+binder, at each annotated record's extension, at an alias's record row tail,
+and at each argument an annotation passes for a declaration's record row
+formal (`Wrap(b)` where `Wrap(r) := { a : I64, ..r }`), and the unifier checks
+the kind before relating the class to anything
+(`Unifier.checkRecordRowKind`), exactly as it checks a tag row's suffix
+(`requires_tag_row`). A literal's type (a flex carrying a literal marker or a
+literal conversion requirement) is a number or a string, never a record row,
+so it is refused too, and so is a literal meeting an uncommitted record tail.
+A use that would make it anything else (`r + 1`, `r == "x"`, `r(0)`, a number
+pattern matched against `r`, `[r, "x"]`) is a Type Mismatch at that use, as
+the same use of a whole record is. A method call on it (`r.foo()`) is a
+requirement decided by the record the caller supplies, as for any open record
+(Methods On Open Rows).
+
+An application must pass a record row for each formal its declaration writes
+after a record's `..`: `Wrap({ b : Str })`, `Wrap({})` and `Wrap(b)` are
+types, and `Wrap(U8)` is a Type Mismatch at the application
+(`Check.requireRecordRowArguments`). A nominal type is not a record row, even
+when its backing is a record. Which formals these are is part of the formal's
+declaration positions (`base.annotation_positions`, `Positions.record_row`):
+a formal is one when the declaration's body names it after a record's `..`,
+or passes it for such a formal of another declaration, there directly or
+through an alias that stands for its argument (`Same(b)` where `Same(a) : a`). The positions are solved over the declarations'
+source, so the answer does not depend on which declaration is generated first,
+and holds for a recursive reference, an alias naming a nominal declared after
+it, and an imported declaration.
+
+The mark rides the class: copies carry it, a merge keeps it while the class is
+a flex or rigid, and an uncommitted record tail drops it, being a record row
+already. A rigid relates to no structure, so within its definition it needs no
+check; only its copies, which are flexes, are checked against what they meet.
+A flex is never both a record row and a tag row. A rigid an annotation writes
+as both a record's and a tag union's `..` holds both marks, the checker
+rejects the tag row once at the annotation (`validateSettledValueRows`), and
+its copies are record rows.
+
+Every consumer after checking reads a record's extension chain as ending in a
+record row (Boxy's record conversion, dispatch evidence's row walk), so a
+checked type in which a record's extension is any other type is a compiler
+bug.
 
 ### Uncommitted Tag Tails
 
@@ -8897,8 +8976,14 @@ whose checked modules have stored values, and pure checked callables whose
 captures are themselves compile-time-known. Rejected dependencies include
 function arguments, runtime pattern binders, mutable locals, runtime control
 decisions, effectful calls, host calls, platform requirements whose values are
-not available during checking finalization, and any static dispatch whose
-checked plan does not identify a pure compile-time-evaluable operation.
+not available during checking finalization, any static dispatch whose
+checked plan does not identify a pure compile-time-evaluable operation, and
+any lookup or dispatch whose requirement is published on the enclosing
+binding's scheme. Such a requirement's evidence is a parameter of the
+binding's scheme that each use of the binding supplies, so a caller-less root
+has none to read: `check = |{}| Q.ready(view)` keeps `Q.ready(view)` in its
+body when the generated parser for `view`'s record type is a requirement of
+`check`'s scheme (a use of `check` can still lift that record into a nominal).
 Low-level operations may participate only through explicit checked purity and
 totality metadata; they must never be allowed by whitelist, name, or backend
 knowledge.
@@ -10433,6 +10518,31 @@ statement loop becomes an expression statement of the iterable's runtime
 error, and a `for` expression becomes a runtime error that evaluates its
 iterable, so the loop binds nothing and never iterates, exactly as when the
 rejection was known while the loop was checked.
+
+Every other consumer of an operand's value is retired the same way when its
+operand comes to be an erroneous value only after the consumer was checked
+(`Check.retireConsumersOfLateErroneousOperands`), by the rule that retires it
+when the operand is erroneous as it is checked: the expressions
+`relation_operands` records as evaluating their operands (calls, accesses,
+operators, and the rest), `dbg` expressions and statements, and expression
+statements. A definition rejected after a use of it was checked, such as
+`f` in `a = f.?x` with `f = |_| a`, where checking `f` later relates it to the
+record the access demanded, or a definition whose type the settled walk finds
+infinite, has that use retired as erroneous, and the sweep retires the
+access or the `dbg` that reads it, which then evaluates its operands up to
+that one and crashes there. Only the consumer is retired: its own type is
+left as checking solved it, because consumers of it already related to it.
+Likewise a runtime error's evaluated operands end before the first one
+whose type has come to reach an error since the runtime error replaced its
+expression (`Check.endEvaluatedOperandsAtLateErroneousOperands`), exactly as
+they end before one whose type reaches an error at the replacement: such an
+operand is itself erroneous, so the crash happens where it would be
+evaluated. In `g = [1].map(|_n| g, h)` the wrong-arity call is replaced
+while it is checked, and its error reaches the lambda's result only later,
+through the lambda's reference to `g`, which shares the call's type, so the
+runtime error then evaluates `[1]` and crashes where it would evaluate the
+lambda, rather than lowering a lambda of an erroneous type. A module whose
+type store never held an error skips the sweep.
 
 A retired expression still evaluates strictly. When an expression is retired
 because an operand is erroneous (here or by the error-typed-value rule), the
@@ -12394,7 +12504,13 @@ destination, and `local.dyn == null and local.product == .none`):
    that only borrows the field (`List.len`) never shares a binding with a
    read that takes it out of its dying container (`List.set`), which would
    make the shared binding owned and retained at the read;
-3. struct-field and tag discriminant/payload beta-reduction;
+3. struct-field and tag discriminant/payload beta-reduction. A refcounted
+   field is forwarded out of a struct only when every field of the struct is
+   SSA, so every field read leaves the struct (a read into a local written
+   more than once becomes a copy of the field's local). Forwarding one
+   refcounted field while another field read keeps the struct alive would
+   give the value two owners, and ARC would retain it before a consuming
+   update; kept on the struct, the reads let ARC take each field out of it;
 4. constant and branch-dominance `switch_stmt` folding (`continuation == null`);
 5. single-jump non-loop `join` inlining (converting each param's sole
    `set_local(.initialize_join_param)` to `assign_ref(.local)`), uniform
@@ -16013,7 +16129,10 @@ own types still does. A module without an infinite type pays only the walk it
 already makes for rows. When the walk closed a cycle, each binding root
 (the REPL expression, then local bindings, then definitions) is checked with
 the occurs check, which follows the same edges, and the tightest root whose
-type reaches a cycle reports it by name and becomes `.err`. A cycle no
+type reaches a cycle reports it by name and becomes `.err`, and so does the
+variable where the occurs check closed the cycle, so no checked type holds
+it: a use's instantiated copy of a rejected definition's type, which a
+retired expression may still carry, reaches the error instead of the cycle. A cycle no
 rejected root's type reaches, such as one in a lambda passed straight to a
 call, is reported at the output root whose walk found it, and one of the
 cycle's variables becomes `.err` after every report has its snapshot. That
@@ -16525,9 +16644,15 @@ still match it against `Unset`. A row that is decided is bounded rather than
 closed (Polarity's bounded row): nothing extends it or makes its value a
 nominal type, its requirements leave it as they are decided, and it stays a
 variable that later stages close as they close every unreached row, so its
-values' types are no more concrete to checking than an unconstrained row's. A
-requirement keeps the expression it was first held with as the place its
-failure is reported: for one a use copied from a scheme, that use.
+values' types are no more concrete to checking than an unconstrained row's.
+For the same reason a bounded row holds no requirement: a row holding
+requirements that joins one (an annotation's implicitly open result row, as
+in `g : U64 -> [T]` with `g = |n| if n == 0 1 + 2 else T`) hands each to the
+value it is about at that join (`unify.releaseHeldIntoBoundedRow`), which
+decides it against the plain type exactly as when the value meets the
+bounded row first. A requirement keeps the expression it was first held
+with as the place its failure is reported: for one a use copied from a
+scheme, that use.
 
 An operator and an explicit method call differ in one way that comes from
 the operator, not from the method: `==` relates both operands to one type, so
@@ -17590,6 +17715,17 @@ The kind rules:
   side (a weak value's name used at two types, for a tuple pattern, a
   record pattern and an optional field, and a misuse reported at the use
   alone).
+  In particular a shared, undetermined field kind is not a shared
+  payload type. A destructuring alias of a scheme must instantiate its
+  generalized payload independently at each use, including when another
+  consumer of the record settles the kind later. The declaration and its
+  uses agree on whether to wrap the payload in `Try`. They share only
+  those variables the source scheme left weak. A bare alias of a pending
+  field preserves that relationship as well. Moving an independent
+  annotated consumer across the destructure must not change this.
+  A nested record, tuple or list pattern cannot match an optional field's
+  `Try`. In a scheme alias that pattern therefore demands a plain field,
+  exposing the inner scheme before any of its names are used.
   Binding a destructure can also ground a deferred static-dispatch receiver
   without adding an ordinary equality constraint. Every literal-defaulting
   boundary therefore begins with a ROUND-ZERO constraint quiescence: ordinary
@@ -18806,14 +18942,18 @@ Other solved-graph mutations:
   succeeded and was discarded, to read the conflict's description or the
   method type's finiteness from the types as they were, is related again
   directly, where it succeeds as it did in the probe.
-- `bindSchemeAliasDestructs` / `optionalDestructBinderType`—policy: Field
+- `bindSchemeAliasDestructs` / `optionalDestructBinderType` /
+  `instantiatePendingDestruct`—policy: Field
   Kinds, scheme alias destructure binding (above). A probe of whether a
   declaration's value is a binding scheme, and of whether each field kind of
   its pattern is decided, gates the ordinary binder unification
   `judgeRecordDestructBinds` runs at its commitment points, run at the
   declaration instead. Over a generalized field value an optional kind's
   `Try(payload, [MissingField])` is created generalized
-  (`Store.freshFromContentWithRank`) before that unification. It writes
+  (`Store.freshFromContentWithRank`) before that unification. While the
+  kind is pending, a use instantiates the generalized payload and awaits
+  the same kind judgment as its declaration. A nested structural pattern
+  that excludes `Try` demands `required` by ordinary unification. It writes
   nothing else outside unification and introduces no redirect rule.
 - `groundUnquantifiedLiteralParameters`—policy: Unquantified Literal Type
   Parameters Default To `[]` (above). An ordinary `unify` of each
@@ -18899,7 +19039,9 @@ Other solved-graph mutations:
   classes.
 - `unifyWithFresh` (`dangerousSetVarDesc`)—mechanism: fast path writing
   exactly the descriptor that unifying a root flex placeholder with fresh
-  content would produce.
+  content would produce. It applies only to a flex that unification checks
+  nothing against: no constraints, no literal marker, no row-kind requirement
+  and no uncommitted record tail.
 - `demandPureStep` / `undoPureDemands` (`setVarContent`)—mechanism: unifying
   an effect-polymorphic function with a pure one makes each of its effect
   dependencies pure in place, written before the dependency's own
@@ -20590,7 +20732,13 @@ is filed per strategy only because of its stored images, Stored Images).
   (`test/fx-open/rejected_quote_in_main_result.roc`); when the binding is
   a value such as `main! = run!`, the edge instantiates the binding's entry wrapper, and
   `PlatformRequirementEdge.invokes` says which), a
-  generalized local function's use or construction), recording the type after the edge's
+  generalized local function's use or construction; a use of a local
+  function whose scope quantifies only the enclosing scheme's variables
+  instantiates nothing, and checking publishes its substitution with each
+  variable its own instance, so `inner = |x| [other, (holder.run)(x)]`,
+  whose read of the polymorphic constant `holder` names only the enclosing
+  function's variable, forwards that read's requirement to the enclosing
+  scheme at each call of `inner`), recording the type after the edge's
   substitution, the edge, and the callee's literal requirement index. Literal requirements are
   computed to a fixpoint over the module's schemes and deduplicated by
   literal, type key, and the type's variables, so a recursive call at the same
@@ -20734,7 +20882,10 @@ its literal arguments only across the call that converts it, and the
 ownership facts of a body with many literals do not carry every one of them
 across every join. For a polymorphic constant's stored instance the
 callable is the reading program's own restore thunk (`WorkerKey.root_restore`,
-Polymorphic Constants). For any other root it is the root's entry wrapper
+Polymorphic Constants). Within a module unit, roots storing the same value
+at the same type share a restore thunk: that value and type name one
+procedure in the link, even if distinct patterns demanded it.
+For any other root it is the root's entry wrapper
 composed as a dictionary entry (`Body.rootThunk`): its body restores the stored value
 (`CompileTimeRootPayload.const_node`), or, where none is stored (the root is
 being evaluated, or holds a function), converts the literal in the frames of
@@ -24724,8 +24875,8 @@ mention seals as a variable no use relates, the lookup resolves its
 requirements from those types (`from_callable`), and the declaration itself
 computes nothing. A closure that reads such a name lowers the declaration in
 its own body and does not capture the name. The `.lss` strategy follows the
-same rule: Monotype lowers a use of one of those names as a block whose one
-statement is the declaration and whose value is the name's
+same rule: Monotype reads the name inside the successful match of the
+declaration, so even a nested list's item is in scope
 (`BodyContext.stepDestructuredAlias`), in a fresh instantiation context that
 relates the name's type to the use's type. A variable the name's type does
 not mention stays a variable of that context, the lookup resolves its
@@ -24752,6 +24903,12 @@ its evidence under both strategies. Every name the destructuring binds has
 such a root, and each root's body matches the same base expression, so that
 body's evidence is resolved against no one name's parameters: the lookup's
 requirements resolve from the root's instantiation (`from_callable`).
+The bare lookup that a pattern root matches is an instantiation edge of
+that root (`LiteralEdge.pattern_base`), not an edge shared with sibling
+roots. Each name can forward only its own scheme's variables. A validation
+root has no such variables and still needs the lookup even when a local
+scheme alias computes nothing at its declaration. A weak binding never
+acquires polymorphism from being hoisted.
 `test/cli/ImportedGenericTopLevelAlias.roc` runs both forms.
 
 A call through a forwarding alias is a direct call. Monotype enters the
@@ -24811,28 +24968,48 @@ binding checking rejected makes the method a rejected declaration (see
 procedure, so the binding is an associated value, not a method target.
 
 A top-level method binding whose callable no procedure stands behind
-(`to_inspect = make()`, or a reference to such a binding, which checking
-never forwards) is a method whose value is computed: the registry's target is
-the binding's own callable-eval template (`MethodTargetKind.callable_binding`),
-whose compile-time root evaluates the function value. The binding is a value,
-so it is monomorphic: the target carries no scheme, no evidence, and no
+(`to_inspect = make()`, or a reference to such a binding, which checking never
+forwards) is a method whose value is computed: the registry's target is the
+binding's own callable-eval template (`MethodTargetKind.callable_binding`),
+whose compile-time root evaluates the function value. The target carries no
 alias, and its callable type is the template's root in the declaring module's
-store. A dispatch calls the value exactly as a call of the binding by name
-does: Monotype restores the stored value at the call (a value call, which a
+store. The binding is a top-level constant, so its type may keep variables
+(Polymorphic Constants): one no requirement is on, which makes it a polymorphic
+constant, or one a requirement is on, which its entry wrapper takes as a
+dictionary (Procedure Aliases). Its scheme is its entry wrapper's, and a
+dispatch instantiates it as a read of the binding by name does: the evidence
+node carries the substitution and the nested evidence for the wrapper's
+requirements, and its literal edge names the instance. This holds for a
+dispatch in a module that imports the binding, where nothing pins the variable.
+A dispatch calls the value exactly as a call of the binding by name does:
+Monotype restores the stored value at the call (a value call, which a
 capture-free value makes a call of a known function), or lowers the root's
-wrapper body in place where this program evaluated no root; Boxy restores it
-through `restore_callable_eval` and makes an erased call. A Boxy dictionary
-or descriptor that names such a method holds its erased entry worker
-(`WorkerKey.callable_eval_entry`), which restores the value when called,
-never the value itself: the value may hold the owner's descriptor (a computed
+wrapper body in place where this program evaluated no root, with the evidence
+vector the dispatch derives for the wrapper's scheme. A generated body emitted
+after relation freeze (a derived codec, equality, hash or inspection) can
+restore no value, and may call one method any number of times, so preparing
+such a call, while relations are still open, gives the draft one entry
+definition per binding and request (`callableBindingEntry`): a procedure that
+restores the value and calls it with its own arguments, which every generated
+call names. Boxy restores it through `restore_callable_eval`, whose read is the
+dispatch's evidence node, and makes an erased call. A Boxy dictionary or
+descriptor that names such a method holds its erased entry worker
+(`WorkerKey.callable_eval_entry`), which restores the value when called, never
+the value itself: the value may hold the owner's descriptor (a computed
 callable over a type variable takes its descriptor), and the descriptor holds
 the method, so restoring while composing would evaluate the binding's root to
-build what the root's evaluation needs. The entry has no captures, so a
-descriptor holding it may still be static data. The root is ordered before
-its readers as any read is: Monotype's producer graph records the restore,
-and Boxy's checked root graph reads the root at the dispatch. Such a method
-is an inspect override when its instance qualifies, since a stored top-level
-value needs no declaration context.
+build what the root's evaluation needs. The entry's type table is its entry
+wrapper's (the descriptors of the wrapper's scheme variables, its dictionaries,
+and its literal arguments), which the dictionary or descriptor composing it
+supplies at the instance it names, exactly as a procedure's method entry takes
+its target's: the entry reads a polymorphic constant's instance from its own
+literal argument and calls the wrapper with its table where the wrapper takes
+requirements. A closed binding's entry has no inputs, so a descriptor holding
+it may still be static data. The root is ordered before its readers as any read
+is: Monotype's producer graph records the restore, and Boxy's checked root
+graph reads the root at the dispatch. Such a method is an inspect override when
+its instance qualifies, since a stored top-level value needs no declaration
+context.
 
 ### Static Dispatch In Monotype
 
