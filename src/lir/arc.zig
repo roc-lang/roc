@@ -21065,10 +21065,16 @@ test "RC an owned read through a repeated complete projection earns its paramete
     defer f.deinit();
 
     // The callee reads the outer record twice: once for its scalar, and again
-    // to reach the pair of lists inside it. The second read is an alias of the
-    // first, so the pair still comes from the parameter. One arm takes a list
-    // from the pair and the other moves the pair whole, so the pair is owned.
+    // to reach the tag union whose payload is a pair of lists. The second read
+    // is an alias of the first, so the pair still comes from the parameter. One
+    // arm takes a list from the pair and the other moves the pair whole, so the
+    // pair is owned.
+    const union_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{f.pair_list});
     const outer_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = union_layout },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const result_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
         .{ .index = 0, .layout = f.pair_list },
         .{ .index = 1, .layout = .i64 },
     });
@@ -21081,13 +21087,14 @@ test "RC an owned read through a repeated complete projection earns its paramete
     const first_outer = try f.local(outer_layout);
     const scalar = try f.local(.i64);
     const second_outer = try f.local(outer_layout);
+    const tagged = try f.local(union_layout);
     const pair = try f.local(f.pair_list);
     const taken = try f.local(f.list_i64);
     const kept = try f.local(f.list_i64);
     const appended = try f.local(f.list_i64);
     const rebuilt = try f.local(f.pair_list);
-    const taken_result = try f.local(outer_layout);
-    const whole_result = try f.local(outer_layout);
+    const taken_result = try f.local(result_layout);
+    const whole_result = try f.local(result_layout);
 
     const taken_ret = try f.ret(taken_result);
     const make_taken_result = try f.assignStruct(taken_result, &.{ rebuilt, scalar }, taken_ret);
@@ -21098,20 +21105,26 @@ test "RC an owned read through a repeated complete projection earns its paramete
     const whole_ret = try f.ret(whole_result);
     const make_whole_result = try f.assignStruct(whole_result, &.{ pair, scalar }, whole_ret);
     const branch = try f.switchStmt(cond, read_taken, make_whole_result, null);
-    const read_pair = try f.assignRefField(pair, second_outer, 0, branch);
-    const read_outer_again = try f.assignRefField(second_outer, param, 0, read_pair);
+    const read_pair = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = pair,
+        .op = .tagPayloadStruct(tagged, 0, 0),
+        .next = branch,
+    } }, .test_fixture);
+    const read_tagged = try f.assignRefField(tagged, second_outer, 0, read_pair);
+    const read_outer_again = try f.assignRefField(second_outer, param, 0, read_tagged);
     const read_scalar = try f.assignRefField(scalar, first_outer, 1, read_outer_again);
     const read_outer = try f.assignRefField(first_outer, param, 0, read_scalar);
-    const callee = try f.addProc(&.{ param, cond }, read_outer, outer_layout);
+    const callee = try f.addProc(&.{ param, cond }, read_outer, result_layout);
 
     // The caller's record dies at the call.
     const a = try f.local(f.list_i64);
     const b = try f.local(f.list_i64);
     const number = try f.local(.i64);
     const lists = try f.local(f.pair_list);
+    const tagged_lists = try f.local(union_layout);
     const outer = try f.local(outer_layout);
     const wrapper = try f.local(wrapper_layout);
-    const caller_result = try f.local(outer_layout);
+    const caller_result = try f.local(result_layout);
     const caller_ret = try f.ret(caller_result);
     const call = try f.store.addCFStmt(.{ .assign_call = .{
         .target = caller_result,
@@ -21120,12 +21133,13 @@ test "RC an owned read through a repeated complete projection earns its paramete
         .next = caller_ret,
     } }, .test_fixture);
     const make_wrapper = try f.assignStruct(wrapper, &.{ outer, number }, call);
-    const make_outer = try f.assignStruct(outer, &.{ lists, number }, make_wrapper);
-    const make_lists = try f.assignStruct(lists, &.{ a, b }, make_outer);
+    const make_outer = try f.assignStruct(outer, &.{ tagged_lists, number }, make_wrapper);
+    const make_tag = try f.assignTag(tagged_lists, 0, lists, make_outer);
+    const make_lists = try f.assignStruct(lists, &.{ a, b }, make_tag);
     const assign_number = try f.assignI64(number, 0, make_lists);
     const assign_b = try f.assignList(b, &.{}, assign_number);
     const caller_body = try f.assignList(a, &.{}, assign_b);
-    _ = try f.addProc(&.{}, caller_body, outer_layout);
+    _ = try f.addProc(&.{}, caller_body, result_layout);
 
     const base_proc_count = f.store.procSpecCount();
     try f.run();
