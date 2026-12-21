@@ -12417,10 +12417,11 @@ operation, a constant, or a single guard whose arms are each of those or a
 literal crash, reading nothing but its arguments. A direct call and a
 low-level operation are one operation each, and so is one indirect call of a
 callable read from an argument or from a field or tuple item of one, such as
-`Iter.next`'s `(iterator.step)()`, and so is a tag, record or tuple built
-from operands, such as the record an iterator constructor wraps its length
-and step function in: left behind a call, that record is opaque to the loop
-that carries the iterator. A callable computed by another call, or a
+`Iter.next`'s `(iterator.step)()`, and so is a record or tuple the body
+itself builds from operands, such as the record an iterator constructor wraps
+its length and step function in: left behind a call, that record is opaque to
+the loop that carries the iterator. A record or tuple nested in an operand is
+not. A callable computed by another call, or a
 call after a statement, is not one operation. Anywhere in the body, guard and
 operands included, a wrapper calls at most one procedure whose body the
 compiler does not provide (`FnTemplate.provided_low_level`). Substituting a

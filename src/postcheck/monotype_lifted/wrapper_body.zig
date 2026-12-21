@@ -3,7 +3,9 @@
 //! arms are each of those or a literal crash, and it reads nothing but its
 //! arguments. A direct call, a low-level operation, one indirect call of
 //! a callable read from an argument (or from a field or tuple item of one),
-//! and a tag, record or tuple built from operands are each one operation. Anywhere in it, including its guard and its
+//! and a tag built from operands are each one operation, and so is a record
+//! or tuple the body itself builds from operands (not one nested in an
+//! operand). Anywhere in it, including its guard and its
 //! operands, it makes at most one call to a procedure whose body the
 //! compiler does not provide (`FnTemplate.provided_low_level`): substituting
 //! a provided body adds one low-level operation, while a second call to an
@@ -168,8 +170,6 @@ pub fn isInlineableWrapperBody(allocator: Allocator, program: *const Ast.Program
                 .low_level,
                 .tag,
                 .nominal,
-                .record,
-                .tuple,
                 .if_,
                 .block,
                 => .body,
@@ -179,6 +179,8 @@ pub fn isInlineableWrapperBody(allocator: Allocator, program: *const Ast.Program
                 .def_ref,
                 .fn_ref,
                 .list,
+                .tuple,
+                .record,
                 .record_update,
                 .static_data_candidate,
                 .comptime_value,
