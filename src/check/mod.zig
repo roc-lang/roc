@@ -149,6 +149,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_10824_test.zig"));
     std.testing.refAllDecls(@import("test/derived_codec_local_record_row_test.zig"));
     std.testing.refAllDecls(@import("test/derived_codec_undetermined_argument_test.zig"));
+    std.testing.refAllDecls(@import("test/lambda_param_pinning_frontier_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10853_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10875_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11057_test.zig"));
@@ -236,6 +237,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/frame_owned_judgment_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12887_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12953_test.zig"));
+    std.testing.refAllDecls(@import("test/hosted_type_variable_source_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12951_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13467_test.zig"));
     std.testing.refAllDecls(@import("test/copied_dispatch_requirement_test.zig"));

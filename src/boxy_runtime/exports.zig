@@ -24,6 +24,14 @@ fn ops() *RocOps {
     return builtins.in_process_host.ops();
 }
 
+/// Send what this runtime reports through its own copy of the builtins to
+/// `diagnostics`. The machine-code shim calls this in an isolated-effects
+/// process, where it records what the Roc code does (design.md "Isolated
+/// Effects").
+pub fn roc_desc_redirect_diagnostics(diagnostics: *const builtins.in_process_host.SymbolDiagnostics) callconv(.c) void {
+    builtins.in_process_host.redirectSymbolDiagnostics(diagnostics.*);
+}
+
 fn items(comptime T: type, count: u32, ptr: ?[*]const T) []const T {
     if (count == 0) return &.{};
     return ptr.?[0..count];

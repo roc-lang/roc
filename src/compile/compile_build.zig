@@ -1404,6 +1404,7 @@ pub const BuildEnv = struct {
         self.executable_artifacts_finalized = coord.hasCheckedProgram();
 
         try self.resolvePlatformTargetConfigConstants();
+        try self.reportEffectfulExpectsWithoutIsolatedHost(coord);
 
         try self.emitCoordinatorReports();
 
@@ -2251,6 +2252,27 @@ pub const BuildEnv = struct {
         if (validation.hasMissingInputsDirectory()) {
             return error.MissingFilesDirectory;
         }
+        return error.MissingTargetFile;
+    }
+
+    /// Report every file the selected platform's isolated-effects link
+    /// `spec` declares that does not exist.
+    pub fn validateIsolatedTargetFiles(self: *BuildEnv, spec: targets_config_mod.TargetLinkSpec) BuildError!void {
+        const name = self.selected_platform_package_name orelse return;
+        const platform = self.packages.get(name) orelse return;
+        const targets_config = platform.targets_config orelse return;
+        const validation = try targets_config.validateLinkSpecFilesExist(self.gpa, self.filesystem, platform.root_dir, spec);
+        defer validation.deinit(self.gpa);
+        if (!validation.hasErrors()) return;
+
+        for (validation.issues) |issue| {
+            switch (issue) {
+                .missing_inputs_directory => |info| try self.emitMissingTargetInputsDirectoryReport(platform.root_file, info),
+                .missing_target_file => |info| try self.emitMissingTargetFileReport(platform.root_file, info),
+            }
+        }
+        try self.makeWorkspaceReportsDrainable();
+        if (validation.hasMissingInputsDirectory()) return error.MissingFilesDirectory;
         return error.MissingTargetFile;
     }
 
@@ -3129,6 +3151,71 @@ pub const BuildEnv = struct {
         const keys = try allocator.alloc(check.CheckedArtifact.CheckedModuleArtifactKey, entries.items.len);
         for (entries.items, keys) |entry, *key| key.* = entry.key;
         return keys;
+    }
+
+    /// Report every `expect!` `roc test` would run when the selected platform
+    /// declares no isolated-effects link for any target, since nothing could
+    /// ever run it (design.md "Isolated Effects").
+    fn reportEffectfulExpectsWithoutIsolatedHost(self: *BuildEnv, coord: *Coordinator) Allocator.Error!void {
+        const platform_name = self.selected_platform_package_name orelse return;
+        // The default platform's host is the compiler's own, and the compiler
+        // links it for isolated effects on every target that runs it.
+        if (self.synthetic_root_platform_identity) return;
+        const platform = self.packages.get(platform_name) orelse return;
+        if (platform.targets_config) |config| {
+            if (config.supportsIsolatedEffects()) return;
+        }
+
+        var test_owned_packages = try self.collectTestOwnedPackages(self.gpa);
+        defer test_owned_packages.deinit(self.gpa);
+        var pkg_it = coord.packages.iterator();
+        while (pkg_it.next()) |entry| {
+            if (!test_owned_packages.contains(entry.key_ptr.*)) continue;
+            for (entry.value_ptr.*.modules.items) |*mod| {
+                const artifact = mod.checkedArtifact() orelse continue;
+                const env = artifact.moduleEnv();
+                for (artifact.root_requests.effectful_expect_requests.items()) |root| {
+                    const statement = switch (root.source) {
+                        .statement => |statement| statement,
+                        .def, .expr, .required_binding, .hoisted, .literal, .literal_argument => base.invariant(
+                            "build env invariant violated: an expect! root was not published from an expect statement",
+                            .{},
+                        ),
+                    };
+                    var report = try Report.init(
+                        self.gpa,
+                        "Platform Cannot Run Effectful Expects",
+                        "This expect! can never run, because this app's platform has no isolated-effects host.",
+                        .runtime_error,
+                        .source,
+                    );
+                    errdefer report.deinit();
+                    const owned_path = try report.addOwnedString(mod.path);
+                    try report.document.addSourceRegion(
+                        env.calcRegionInfo(env.store.getStatementRegion(statement)),
+                        .error_highlight,
+                        owned_path,
+                        env.getSourceAll(),
+                        env.getLineStartsAll(),
+                    );
+                    try report.document.addLineBreak();
+                    try report.document.addReflowingText("roc test runs each expect! in a process linked with a host the platform builds for that purpose. This platform declares none: its ");
+                    try report.document.addInlineCode("targets");
+                    try report.document.addReflowingText(" section has neither an ");
+                    try report.document.addInlineCode("isolated");
+                    try report.document.addReflowingText(" entry nor a target with ");
+                    try report.document.addInlineCode("isolated_inputs");
+                    try report.document.addReflowingText(".");
+                    try report.document.addLineBreaks(2);
+                    try report.document.addText("Platform: ");
+                    const owned_platform = try report.addOwnedString(platform.root_file);
+                    try report.document.addAnnotated(owned_platform, .path);
+                    try report.document.addLineBreaks(2);
+                    try report.document.addReflowingText("Use a plain expect for anything that performs no effects, or use a platform that supports isolated effects.");
+                    try mod.reports.append(self.gpa, report);
+                }
+            }
+        }
     }
 
     fn collectTestOwnedPackages(

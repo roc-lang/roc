@@ -97,8 +97,12 @@ pub const Statement = union(enum) {
     /// ```roc
     /// expect [1,2,3].len() == 3
     /// ```
+    ///
+    /// `expect!` is the effectful kind: written only at the top level, and
+    /// run only by `roc test` through the platform's isolated-effects host.
     s_expect: struct {
         body: Expr.Idx,
+        kind: CIR.ExpectKind,
     },
     /// A block of code that will be ran multiple times for each item in a list.
     ///
@@ -189,6 +193,11 @@ pub const Statement = union(enum) {
         anno: CIR.TypeAnno.Idx,
         /// True if declared with :: (opaque), false if declared with := (nominal)
         is_opaque: bool,
+        /// True if the backing is a tag union whose tag list ends with `..`
+        /// (e.g. `Foo := [A, B, ..]`). The backing annotation itself is the
+        /// closed union of the listed tags; this flag alone records that the
+        /// declaration may add tags later.
+        is_non_exhaustive: bool,
     },
     /// A where alias declaration, naming a reusable set of method constraints.
     ///
@@ -315,7 +324,10 @@ pub const Statement = union(enum) {
                 try tree.endNode(begin, attrs);
             },
             .s_expect => |s| {
-                const begin = try env.beginSExprNodeAt(tree, "s-expect", stmt_idx);
+                const begin = try env.beginSExprNodeAt(tree, switch (s.kind) {
+                    .pure => "s-expect",
+                    .effectful => "s-expect-effectful",
+                }, stmt_idx);
                 const attrs = tree.beginNode();
 
                 try env.store.getExpr(s.body).pushToSExprTree(env, tree, s.body);
@@ -412,6 +424,7 @@ pub const Statement = union(enum) {
             },
             .s_nominal_decl => |s| {
                 const begin = try env.beginSExprNodeAt(tree, "s-nominal-decl", stmt_idx);
+                if (s.is_non_exhaustive) try tree.pushBoolPair("non-exhaustive", true);
                 const attrs = tree.beginNode();
 
                 try env.store.getTypeHeader(s.header).pushToSExprTree(env, tree, s.header);

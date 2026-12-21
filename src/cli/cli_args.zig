@@ -249,9 +249,35 @@ pub const BuildArgs = struct {
     synthetic_root_header_lines: u32 = 0, // internal: newline count of that header, for diagnostic line remapping
 };
 
+/// Which of a file's top-level expects `roc test` runs: the pure ones
+/// (`expect`), the effectful ones (`expect!`), or both.
+pub const PureSelection = enum {
+    only,
+    included,
+    excluded,
+
+    /// Whether pure `expect`s run.
+    pub fn runsPure(self: PureSelection) bool {
+        return self != .excluded;
+    }
+
+    /// Whether effectful `expect!`s run.
+    pub fn runsEffectful(self: PureSelection) bool {
+        return self != .only;
+    }
+};
+
+/// The values `--pure` accepts.
+const pure_choices = [_]Choice{
+    .{ .name = "included", .description = "run both `expect` and `expect!` (the default)" },
+    .{ .name = "only", .description = "run only `expect`" },
+    .{ .name = "excluded", .description = "run only `expect!`" },
+};
+
 /// Arguments for `roc test`
 pub const TestArgs = struct {
     path: []const u8 = default_roc_file, // the path to the file to be tested
+    pure: PureSelection = .included, // whether pure expects, effectful expects, or both run
     opt: OptLevel = default_dev_opt, // the optimization level (dev, interpreter, size, speed)
     specialization_strategy: ?SpecializationStrategy = null, // explicit --specialize override, if provided
     main: ?[]const u8 = null, // the path to a roc file with an app header to be used to resolve dependencies
@@ -265,6 +291,7 @@ pub const TestArgs = struct {
     resolve_limits: ResolveLimitArgs = .{}, // package download size limits
     root_source_url: ?[]const u8 = null, // internal: bundle URL provenance when the source was a URL or installed shorthand
     main_source_url: ?[]const u8 = null, // internal: bundle URL provenance when --main was a URL or installed shorthand
+    repl_effect_source_dir: ?[]const u8 = null, // internal: the file is one effectful `roc repl` input; resolve its sibling imports from this directory
 };
 
 /// Arguments for `roc fmt`
@@ -984,6 +1011,7 @@ const commands = [_]Command{
         .flags = &(watch_child_flags ++ [_]Flag{
             .{ .name = "--opt", .form = .attached, .field = "opt", .value_name = "<opt>", .help = "Execution mode:" },
             specialize_flag,
+            .{ .name = "--pure", .form = .attached, .field = "pure", .value_name = "<only|included|excluded>", .help = "Which expects run: both `expect` and `expect!` (included, the default), only `expect` (only), or only `expect!` (excluded)" },
             .{ .name = "--main", .form = .attached, .field = "main", .value_name = "<main>", .help = "The .roc file of the main app/package module to resolve dependencies from" },
             .{ .name = "--verbose", .field = "verbose", .help = "Enable verbose output showing individual test results" },
             .{ .name = "--timings", .field = "timings", .help = "Show how long each compilation and test phase took" },
@@ -994,7 +1022,7 @@ const commands = [_]Command{
         .resolve = .limits_and_replace_deps,
         .min_column = 38,
         .positionals = &.{.{ .field = "path" }},
-        .derived = &.{ "root_source_url", "main_source_url" },
+        .derived = &.{ "root_source_url", "main_source_url", "repl_effect_source_dir" },
     },
     .{
         .name = "repl",
@@ -1480,6 +1508,9 @@ fn setFlagValue(comptime flag: Flag, field: anytype, written: []const u8, value:
     } else if (Field == ?SpecializationStrategy) {
         field.* = SpecializationStrategy.fromCliValue(value) orelse
             return invalidFlagValue(written, value, .{ .choices = &specialization_choices });
+    } else if (Field == PureSelection) {
+        field.* = std.meta.stringToEnum(PureSelection, value) orelse
+            return invalidFlagValue(written, value, .{ .choices = &pure_choices });
     } else {
         const rule = comptime flag.int orelse @compileError(flag.name ++ " takes an integer, so it must declare what the integer must be");
         const Int = if (@typeInfo(Field) == .optional) @typeInfo(Field).optional.child else Field;
@@ -2949,6 +2980,8 @@ test "every flag sets the field its table entry names" {
                             try testing.expectEqual(flag.levels[flag.levels.len - 1], value);
                         } else if (Field == ?SpecializationStrategy) {
                             try testing.expectEqual(SpecializationStrategy.boxy, value.?);
+                        } else if (Field == PureSelection) {
+                            try testing.expectEqual(PureSelection.excluded, value);
                         } else if (Field == []const u8) {
                             try testing.expectEqualStrings("sample", value);
                         } else if (Field == ?[]const u8) {
@@ -2982,6 +3015,8 @@ fn flagSample(comptime cmd: Command, comptime flag: Flag, comptime written: []co
         @tagName(flag.levels[flag.levels.len - 1])
     else if (Field == ?SpecializationStrategy)
         "no"
+    else if (Field == PureSelection)
+        "excluded"
     else if (Field == []const u8 or Field == ?[]const u8)
         "sample"
     else if (flag.int != null)
@@ -3042,6 +3077,37 @@ test "roc test takes --main with an attached value, as its help says" {
     {
         const result = try parse(gpa, testing.io, &.{ "test", "--main", "app.roc" });
         try testing.expectEqualStrings("--main", result.problem.missing_flag_value.flag);
+    }
+}
+
+test "roc test --pure selects which expects run" {
+    const gpa = testing.allocator;
+    {
+        const result = try parse(gpa, testing.io, &.{ "test", "foo.roc" });
+        defer result.deinit(gpa);
+        try testing.expectEqual(PureSelection.included, result.test_cmd.pure);
+        try testing.expect(result.test_cmd.pure.runsPure());
+        try testing.expect(result.test_cmd.pure.runsEffectful());
+    }
+    {
+        const result = try parse(gpa, testing.io, &.{ "test", "--pure=only", "foo.roc" });
+        defer result.deinit(gpa);
+        try testing.expectEqual(PureSelection.only, result.test_cmd.pure);
+        try testing.expect(result.test_cmd.pure.runsPure());
+        try testing.expect(!result.test_cmd.pure.runsEffectful());
+    }
+    {
+        const result = try parse(gpa, testing.io, &.{ "test", "--pure=excluded", "foo.roc" });
+        defer result.deinit(gpa);
+        try testing.expectEqual(PureSelection.excluded, result.test_cmd.pure);
+        try testing.expect(!result.test_cmd.pure.runsPure());
+        try testing.expect(result.test_cmd.pure.runsEffectful());
+    }
+    {
+        const result = try parse(gpa, testing.io, &.{ "test", "--pure=sometimes", "foo.roc" });
+        defer result.deinit(gpa);
+        try testing.expectEqualStrings("--pure", result.problem.invalid_flag_value.flag);
+        try testing.expectEqualStrings("sometimes", result.problem.invalid_flag_value.value);
     }
 }
 
@@ -3373,14 +3439,15 @@ test "golden help: roc test --help" {
         \\  [ROC_FILE] The .roc file to test [default: main.roc]
         \\
         \\Options:
-        \\      --opt=<opt>                     Execution mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
-        \\      --specialize=<yes|no>           Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
-        \\      --main=<main>                   The .roc file of the main app/package module to resolve dependencies from
-        \\      --verbose                       Enable verbose output showing individual test results
-        \\      --timings                       Show how long each compilation and test phase took
-        \\      --no-cache                      Disable compilation caching, force re-run all tests
-        \\      --watch                         Re-run when source inputs change
-        \\  -j, --jobs=<N>                      Max worker threads for parallel compilation (default: auto-detect CPU count)
+        \\      --opt=<opt>                      Execution mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
+        \\      --specialize=<yes|no>            Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
+        \\      --pure=<only|included|excluded>  Which expects run: both `expect` and `expect!` (included, the default), only `expect` (only), or only `expect!` (excluded)
+        \\      --main=<main>                    The .roc file of the main app/package module to resolve dependencies from
+        \\      --verbose                        Enable verbose output showing individual test results
+        \\      --timings                        Show how long each compilation and test phase took
+        \\      --no-cache                       Disable compilation caching, force re-run all tests
+        \\      --watch                          Re-run when source inputs change
+        \\  -j, --jobs=<N>                       Max worker threads for parallel compilation (default: auto-detect CPU count)
         \\      --replace-dep OLD NEW    Load NEW wherever a dependency declares exactly OLD, for this invocation only.
         \\                               Each is a complete package URL or a path to a root .roc file; repeatable.
         \\                               Run `roc deps` to see the declared sources
@@ -3388,7 +3455,7 @@ test "golden help: roc test --help" {
         \\      --max-transitive-mb=<N>  Combined size limit in MB for each direct dependency's transitive packages
         \\                               (defaults: packages 100, platforms 512; 0 for unlimited)
         \\                               Also caps each platform bundle during extraction
-        \\  -h, --help                          Print help
+        \\  -h, --help                           Print help
         \\
     );
 }
