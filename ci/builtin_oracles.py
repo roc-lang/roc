@@ -20,10 +20,10 @@ CACHE = Path(".zig-cache/builtin-oracles")
 UNMEASURED_TARGETS = frozenset({"convNumeral"})
 LOCAL_IMPORT = re.compile(r"^\s*import\s+([A-Za-z0-9_.]+)", re.MULTILINE)
 PACKAGES = (
-    ("roc-star", "0.10.0", "HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp",
-     "bf21eefded900c498ec7f57747d5677945eb7962887f0917b776ed1a697fbb28"),
-    ("rocsat", "0.0.2", "3vAUWAXKSUvBxELd63BG4FjmGjgrJoHscu2GVFQTHhu",
-     "14d4b5b9b1bffba544a21f841addeaf7854a919953c033ee927248d931a4d757"),
+    ("roc-star", "0.11.0", "CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc",
+     "062b30e89ef8d36ed7ac94ba7409ec05f77ee12ae6c8c7170f9fabbf2bd0eab1"),
+    ("rocsat", "0.1.0", "GYFo1gp8RhQ5ZU8Txu1TPKahaKGhVeDwLcWst7SFHfFc",
+     "d251763e809f7d46c6b6b3254fc0bf53fa3d30b220535969f6d55c4545bc24c8"),
 )
 
 
@@ -334,8 +334,12 @@ def repro_command(roc, name, args, directory):
         if args.time is not None:
             cmd.extend(["--time", str(args.time)])
     elif args.replay:
+        if args.crash_probes is not None:
+            cmd.extend(["--crash-probes", args.crash_probes])
         cmd.extend(["--replay", str(args.replay)])
     else:
+        if args.crash_probes is not None:
+            cmd.extend(["--crash-probes", args.crash_probes])
         cmd.append("--smoke")
     cmd.append(name)
     lines = [f"Reproduce: {shlex.join(cmd)}"]
@@ -348,6 +352,8 @@ def repro_command(roc, name, args, directory):
                     replay_cmd.extend(["--opt", args.opt])
                 if args.specialize is not None:
                     replay_cmd.extend(["--specialize", args.specialize])
+                if args.crash_probes is not None:
+                    replay_cmd.extend(["--crash-probes", args.crash_probes])
                 replay_cmd.extend(["--replay", str(failure), name])
                 lines.append(f"Replay artifact: {shlex.join(replay_cmd)}")
     return "\n".join(lines)
@@ -405,9 +411,12 @@ def run_target(roc, flags, name, source, seed, directory, args, staged_root=None
     commands = [["check"], ["replay", "seed.bin"]]
     if args.replay:
         commands = [["replay", str(args.replay.resolve(strict=True))]]
+    probe_flags = ["--require-crash-probes", "--max-crash-probes=256"]
+    if args.crash_probes is not None:
+        probe_flags.append(f"--crash-probes={args.crash_probes}")
     for command in commands:
         mode = command[0]
-        subprocess.run([f"./{name}", f"--target={name}", *command, f"--report-dir={mode}"],
+        subprocess.run([f"./{name}", f"--target={name}", *probe_flags, *command, f"--report-dir={mode}"],
                        cwd=directory, check=True, timeout=180)
         validate(json.loads((directory / mode / "report.json").read_text()), name, mode)
     return "passed"
@@ -427,6 +436,8 @@ def main():
                         help="compiler optimization mode (default: speed)")
     parser.add_argument("--specialize", choices=("yes", "no"), default=None,
                         help="compiler specialization mode (yes or no)")
+    parser.add_argument("--crash-probes", choices=("auto", "fork", "reexec"), default=None,
+                        help="crash-probe isolation mode forwarded to check and replay")
     parser.add_argument("--time", type=int, default=None,
                         help="campaign seconds for --fuzz (default: 60) or per-case seconds for --bench")
     parser.add_argument("--fail-on", default=None, help="bench growth failure policy (max-growth, super-linear, none)")

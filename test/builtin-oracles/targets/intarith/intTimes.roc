@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -12,10 +12,10 @@ import IntModel
 ## magnitudes for U128 and I128) and raises to a power by repeated exact
 ## multiplication. Every operation must allocate nothing.
 ##
-## `times` and `pow` crash when the exact result does not fit, which
-## roc-star cannot observe in process, so they are called only where the
-## reference says the result fits; `times_try`, `times_saturated` and
-## `pow_try` pin the inputs where they would crash.
+## `times` and `pow` are called directly where the reference says the result
+## fits, and verified to crash in an isolated child process via
+## `Star.expect_crash!` where it overflows or underflows; `times_try`,
+## `times_saturated` and `pow_try` also pin those inputs.
 Input : { a : IntModel.Pick, b : IntModel.Pick, exponent : IntModel.Pick }
 
 ## What every multiplicative operation returned at one width.
@@ -116,6 +116,7 @@ check_with! = |w, input, pow_try!| {
 	}
 
 	if !product.fits {
+		Star.expect_crash!("${name} times overflow", || a.times(b))
 		Star.mark!("${name} times overflows ${if (product.above) "above" else "below"}")
 		if !got.times_wrap.is_eq(got.times_saturated) {
 			witness!(judge(w, am, bm, em, { ..got, times_saturated: got.times_wrap }), "times_saturated", "mutant:product saturates by wrapping")
@@ -163,10 +164,12 @@ check_with! = |w, input, pow_try!| {
 			}
 		}
 		Overflow => {
+			Star.expect_crash!("${name} pow overflow", || a.pow(e))
 			Star.mark!("${name} pow overflows")
 			witness!(judge(w, am, bm, em, { ..got, pow_try: Value(got.times_wrap) }), "pow_try", "mutant:pow overflow reported as a value")
 		}
 		Underflow => {
+			Star.expect_crash!("${name} pow underflow", || a.pow(e))
 			Star.mark!("${name} pow underflows")
 			witness!(judge(w, am, bm, em, { ..got, pow_try: Overflow }), "pow_try", "mutant:pow underflow reported as overflow")
 		}
@@ -297,9 +300,12 @@ property = Fuzz.target_with!({
 	show: Str.inspect,
 }).with_goals(goals)
 
-target = Star.suite([
-	property,
-	# Square-and-multiply: a unit base to the power e takes O(log e) steps,
-	# never a loop over every multiplication.
-	Bench.workload({ name: "minus one to a growing power", cases: [256.U64, 65536, 16777216, 4294967296, 1099511627776, 281474976710656], setup: |e| e.to_i64_wrap() + 1, run: |e| I64.pow_try(-1, e), max_growth: Logarithmic }),
-])
+target = Star.spec_suite({
+	name: "intTimes-suite",
+	properties: [property],
+	benches: [
+		# Square-and-multiply: a unit base to the power e takes O(log e) steps,
+		# never a loop over every multiplication.
+		Bench.workload({ name: "minus one to a growing power", cases: [256.U64, 65536, 16777216, 4294967296, 1099511627776, 281474976710656], setup: |e| e.to_i64_wrap() + 1, run: |e| I64.pow_try(-1, e), max_growth: Logarithmic }),
+	],
+})

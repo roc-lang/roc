@@ -1,6 +1,7 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Fuzz
+import pf.Solve
 import pf.Star
 import IntModel
 
@@ -199,7 +200,29 @@ goals =
 			"mutant:trailing zeros counted from the top",
 		])
 
-target = Fuzz.target_with!({
+bit_vars = { a: Solve.u32, b: Solve.u32 }.Solve
+
+## Schema-validated `Solve.rule` constraining the proved domain to distinct pairs.
+distinct_pair = Solve.rule(bit_vars, "a != b")
+
+## Schema-validated `Solve.rule` stating De Morgan's law over `a` and `b`.
+demorgan_rule = Solve.rule(bit_vars, "~(a & b) == (~a) | (~b)")
+
+## Paired `Solve.prove_and_check_derived` target proving De Morgan's law for all
+## distinct `U32` pairs and cross-checking the compiled `U32` operations.
+demorgan_pair = Solve.prove_and_check_derived({
+	name: "intBits-demorgan",
+	vars: bit_vars,
+	given: distinct_pair,
+	symbolic: |v| v.a.bitwise_and(v.b).bitwise_not(),
+	claim: |v, res| {
+		expected = v.a.bitwise_not().bitwise_or(v.b.bitwise_not())
+		Solve.logic("${res.eq(expected)} and ${demorgan_rule(v)}")
+	},
+	concrete: |v| v.a.value().to_u32_wrap().bitwise_and(v.b.value().to_u32_wrap()).bitwise_not().to_u64(),
+})
+
+property = Fuzz.target_with!({
 	examples: [
 		example("all ones by the width", IntModel.minus_one_pick, IntModel.zero_pick, 2, 0),
 		example("zero by one", IntModel.zero_pick, IntModel.minus_one_pick, 4, 1),
@@ -215,3 +238,9 @@ target = Fuzz.target_with!({
 	test!,
 	show: Str.inspect,
 }).with_goals(goals)
+
+target = Star.spec_suite({
+	name: "intBits-suite",
+	proofs: [demorgan_pair],
+	properties: [property],
+})

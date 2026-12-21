@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Fuzz
 import pf.Star
@@ -11,10 +11,10 @@ import IntModel
 ## widths up to 64 bits, two U64 limbs for U128 and I128). Every operation
 ## must allocate nothing.
 ##
-## A crashing variant is called only where the reference says the exact
-## result fits: a crash ends the process, and roc-star cannot observe one in
-## process. At the inputs where it would crash, the checked, wrapping and
-## saturating variants pin the boundary instead.
+## A crashing variant is called directly where the reference says the exact
+## result fits, and verified to crash in an isolated child process via
+## `Star.expect_crash!` where it does not. At the inputs where it would crash,
+## the checked, wrapping and saturating variants also pin the boundary.
 Input : { a : IntModel.Pick, b : IntModel.Pick }
 
 ## What every additive operation returned at one width. A crashing variant
@@ -140,6 +140,7 @@ check! = |w, input| {
 	}
 
 	if !sum.fits {
+		Star.expect_crash!("${name} plus overflow", || a.plus(b))
 		Star.mark!("${name} plus overflows ${if (sum.above) "above" else "below"}")
 		witness!(judge(w, am, bm, { ..got, plus_saturated: got.plus_wrap }), "plus_saturated", "mutant:saturate by wrapping")
 		witness!(judge(w, am, bm, { ..got, plus_try: Ok(got.plus_wrap) }), "plus_try", "mutant:try ignores overflow")
@@ -150,6 +151,7 @@ check! = |w, input| {
 		witness!(judge(w, am, bm, { ..got, plus_overflows: Bool.True, plus_try: Err(Overflow) }), "plus_try", "mutant:overflow one early at highest")
 	}
 	if !diff.fits {
+		Star.expect_crash!("${name} minus overflow", || a.minus(b))
 		Star.mark!("${name} minus overflows ${if (diff.above) "above" else "below"}")
 		witness!(judge(w, am, bm, { ..got, minus_saturated: got.minus_wrap }), "minus_saturated", "mutant:minus saturates by wrapping")
 		witness!(judge(w, am, bm, { ..got, minus_try: Ok(got.minus_wrap) }), "minus_try", "mutant:minus try ignores overflow")
@@ -199,6 +201,8 @@ check_signed! = |w, input| {
 		crash "${name} ${(model.show)(am)}: wrong ${Str.inspect(problems)} in ${Str.inspect(got)}"
 	}
 	if !opposite.fits {
+		Star.expect_crash!("${name} negate overflow", || a.negate())
+		Star.expect_crash!("${name} abs overflow", || a.abs())
 		Star.mark!("${name} negate lowest")
 	}
 	if opposite.fits and (model.same)(opposite.value, model.highest) {

@@ -91,6 +91,12 @@ therefore needs a coverage line in the same change.
   result, and the target requires its own properties to reject it on an input
   where the real result passes. A crash, rejection or timeout does not count
   as detection.
+* **Crash contracts.** Integer overflow and division-by-zero traps are verified
+  under isolated child processes via `Star.expect_crash!` (e.g. `intAddSub`,
+  `intDivide`, `intTimes`).
+* **Paired symbolic proofs.** Bit-vector identities (e.g. `intBits`) pair a
+  certified `Solve.Prop` / `Solve.prove_and_check_derived` proof with a derived
+  compiled-code cross-check inside a `Star.spec_suite`.
 
 ## Maintenance
 

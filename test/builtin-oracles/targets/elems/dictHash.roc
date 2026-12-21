@@ -1,4 +1,4 @@
-app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.11.0/CYVGuRE8tBu5sCEK7mb8oXMksFtoehJiGtaqVx4FagCc.tar.zst" }
 
 import pf.Bench
 import pf.Fuzz
@@ -84,7 +84,7 @@ decode = |encoded| {
 	Shape : a
 	parser = Shape.parser_for(Default)
 	match encoded {
-		[82, 70, 90, 1, 1, .. as bytes] => match parser({ bytes, nodes: 4096, containers: 128 }) {
+		[82, 70, 90, 1, 1, .. as bytes] => match parser({ bytes, nodes: 4096, containers: 128, max_list_len: 1024, max_str_bytes: 65536 }) {
 			Ok({ value, rest }) if rest.bytes.is_empty() => value
 			_ => crash "Dict.parser_for did not consume the encoded dictionary"
 		}

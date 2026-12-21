@@ -113,14 +113,19 @@ class GateTests(unittest.TestCase):
         crash.write_bytes(b"123")
         args = argparse.Namespace(
             opt="dev", specialize="no", fuzz=True, bench=False, replay=None,
-            time=12, fail_on=None, scale=None, sizes=None,
+            time=12, fail_on=None, scale=None, sizes=None, crash_probes="reexec",
         )
         repro = runner.repro_command(Path("roc"), "control", args, self.root)
         self.assertIn("--opt dev", repro)
         self.assertIn("--specialize no", repro)
         self.assertIn("--fuzz --time 12 control", repro)
-        self.assertIn("--replay", repro)
+        self.assertIn("--crash-probes reexec --replay", repro)
         self.assertIn("crash-1", repro)
+        smoke_args = argparse.Namespace(
+            opt="speed", specialize=None, fuzz=False, bench=False, replay=None,
+            time=None, fail_on=None, scale=None, sizes=None, crash_probes="fork",
+        )
+        self.assertIn("--crash-probes fork --smoke control", runner.repro_command(Path("roc"), "control", smoke_args, self.root))
 
 
 class PolicyStagingTests(unittest.TestCase):
@@ -170,14 +175,16 @@ class PolicyStagingTests(unittest.TestCase):
     def test_speed_uses_in_repo_source_without_staging(self):
         args = argparse.Namespace(
             opt="speed", specialize=None, fuzz=False, bench=False, replay=None,
-            time=None, fail_on=None, scale=None, sizes=None,
+            time=None, fail_on=None, scale=None, sizes=None, crash_probes=None,
         )
         seen_builds = []
+        seen_runs = []
 
         def fake_run(cmd, **kwargs):
             if cmd[0].endswith("roc"):
                 seen_builds.append(cmd)
             else:
+                seen_runs.append(cmd)
                 mode = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--report-dir="))
                 report_dir = kwargs["cwd"] / mode
                 report_dir.mkdir(parents=True, exist_ok=True)
@@ -202,6 +209,82 @@ class PolicyStagingTests(unittest.TestCase):
         self.assertEqual(status, "passed")
         self.assertIn(str(self.source), seen_builds[0])
         self.assertFalse((self.run_dir / "src").exists())
+        self.assertEqual(len(seen_runs), 2)
+        for cmd in seen_runs:
+            self.assertIn("--require-crash-probes", cmd)
+            self.assertIn("--max-crash-probes=256", cmd)
+            self.assertFalse(any(arg.startswith("--crash-probes") for arg in cmd))
+
+    def test_crash_probes_forwarded_to_check_replay_not_explore(self):
+        seen_runs = []
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0].endswith("roc"):
+                return
+            seen_runs.append(cmd)
+            mode = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--report-dir="))
+            report_dir = kwargs["cwd"] / mode
+            report_dir.mkdir(parents=True, exist_ok=True)
+            if mode == "explore":
+                report = {
+                    "format": "roc-star-quality/2", "target": "foo", "command": "explore",
+                    "outcome": "passed", "examples": [], "exploration": {"status": "passed"},
+                    "goals": {
+                        "status": "reached", "required": True, "declared": 2,
+                        "inventory": [{"name": "boundary", "reached": True},
+                                      {"name": "mutant:x", "reached": True}],
+                    },
+                }
+            else:
+                report = {
+                    "format": "roc-star-quality/2", "target": "foo", "command": mode,
+                    "outcome": "passed",
+                    "examples": [{
+                        "name": "boundary", "outcome": "passed", "metric_valid": True,
+                        "trace_rules_passed": True,
+                        "observations": [{"name": "op", "complete": True}],
+                    }],
+                    "goals": {
+                        "status": "reached", "required": True, "declared": 2,
+                        "inventory": [{"name": "boundary", "reached": True},
+                                      {"name": "mutant:x", "reached": True}],
+                    },
+                }
+            (report_dir / "report.json").write_text(json.dumps(report))
+
+        self.run_dir.mkdir()
+        with patch.object(runner, "ROOT", self.root), patch.object(runner.subprocess, "run", side_effect=fake_run):
+            smoke_args = argparse.Namespace(
+                opt="speed", specialize=None, fuzz=False, bench=False, replay=None,
+                time=None, fail_on=None, scale=None, sizes=None, crash_probes="reexec",
+            )
+            runner.run_target(Path("/bin/roc"), [], "foo", self.source, b"\x00", self.run_dir / "smoke", smoke_args)
+            replay_file = self.run_dir / "saved.bin"
+            replay_file.write_bytes(b"\x01")
+            replay_args = argparse.Namespace(
+                opt="speed", specialize=None, fuzz=False, bench=False, replay=replay_file,
+                time=None, fail_on=None, scale=None, sizes=None, crash_probes="fork",
+            )
+            runner.run_target(Path("/bin/roc"), [], "foo", self.source, b"\x00", self.run_dir / "replay", replay_args)
+            fuzz_args = argparse.Namespace(
+                opt="speed", specialize=None, fuzz=True, bench=False, replay=None,
+                time=1, fail_on=None, scale=None, sizes=None, crash_probes="reexec",
+            )
+            runner.run_target(Path("/bin/roc"), [], "foo", self.source, b"\x00", self.run_dir / "fuzz", fuzz_args)
+
+        self.assertEqual(len(seen_runs), 4)
+        self.assertIn("--crash-probes=reexec", seen_runs[0])
+        self.assertIn("--require-crash-probes", seen_runs[0])
+        self.assertIn("--max-crash-probes=256", seen_runs[0])
+        self.assertIn("--crash-probes=reexec", seen_runs[1])
+        self.assertIn("--require-crash-probes", seen_runs[1])
+        self.assertIn("--crash-probes=fork", seen_runs[2])
+        self.assertIn("--require-crash-probes", seen_runs[2])
+        explore_cmd = seen_runs[3]
+        self.assertIn("explore", explore_cmd)
+        self.assertNotIn("--require-crash-probes", explore_cmd)
+        self.assertFalse(any(arg.startswith("--crash-probes") for arg in explore_cmd))
+        self.assertFalse(any(arg.startswith("--max-crash-probes") for arg in explore_cmd))
 
     def test_dev_and_size_and_boxy_stage_oracle_policy(self):
         for opt, spec, expected_lines in [
@@ -234,7 +317,7 @@ class PolicyStagingTests(unittest.TestCase):
                 target_dir = self.run_dir / f"{opt}_{spec}"
                 args = argparse.Namespace(
                     opt=opt, specialize=spec, fuzz=False, bench=False, replay=None,
-                    time=None, fail_on=None, scale=None, sizes=None,
+                    time=None, fail_on=None, scale=None, sizes=None, crash_probes=None,
                 )
                 staged_source = runner.resolve_build_source(self.source, target_dir, args, root=self.root)
                 self.assertNotEqual(staged_source, self.source)

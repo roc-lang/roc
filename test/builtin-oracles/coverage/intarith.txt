@@ -1,16 +1,12 @@
 # Crash contracts: plus, minus, times, negate, abs, pow, div_by, div_trunc_by,
 # div_floor_by, div_ceil_by, rem_by and mod_by crash on overflow, on a zero
-# divisor, or (division) on lowest / -1. A crash cannot be observed in-process:
-# roc-star 0.10.0 has no expect-crash facility, and a crash ends the target
-# process and fails its run. Each target therefore calls a crashing variant
-# only where its reference says the result fits, drives its boundary from the
-# fitting side (highest, lowest, highest - 1, lowest + 1, divisor -1 and 1),
-# and at the inputs where it would crash checks the checked, wrapping and
-# saturating variants (plus_try, plus_wrap, plus_saturated, pow_try,
-# div_try, ...) report the overflow or the zero divisor. negate and abs have
-# no checked form; at lowest the target checks zero.minus_try(lowest) instead.
-# rem_by and mod_by have none either; at a zero divisor the target checks
-# div_try and is_multiple_of.
+# divisor, or (division) on lowest / -1. Each target calls a crashing variant
+# in-process where its reference says the result fits, and verifies the crash
+# in an isolated child process with `Star.expect_crash!` where it overflows or
+# divides by zero (skipped during `explore`, enforced during `check` and
+# `replay` with `--require-crash-probes`). The checked, wrapping and saturating
+# variants (`plus_try`, `plus_wrap`, `plus_saturated`, `pow_try`, `div_try`,
+# ...) also pin those boundary inputs in-process.
 # The integer namespaces define no rotations, byte swaps or clamp; min and max
 # are listed below.
 I128.abs intAddSub
