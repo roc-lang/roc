@@ -663,6 +663,18 @@ declares_tag_union_struct_c = |type_table, type_id, tu|
 		SingleNoPayload => Bool.False
 	}
 
+## Whether the generated header declares the tag union at `type_id` as an
+## integer typedef with tag constants: a named union of several variants, none
+## of which has a payload.
+declares_tag_union_enum_c : TypeTable, U64, TagUnionRepr -> Bool
+declares_tag_union_enum_c = |type_table, type_id, tu|
+	match type_table.single_variant_payload(type_id, tu) {
+		NotSingleVariant => tu.name != "" and !type_table.layout(type_id).tag_union_has_payload()
+		SinglePayloadStruct(_) => Bool.False
+		SinglePayload(_) => Bool.False
+		SingleNoPayload => Bool.False
+	}
+
 ## What the generated header declares for each named host type when the Roc
 ## names in `duplicate_names` are emitted under shape-derived names.
 declared_types_c : TypeTable, List(Str) -> List(TypeNamePlan.Declared)
@@ -1086,8 +1098,13 @@ generate_type_decls = |type_table, duplicate_records, duplicate_tags, preferred_
 
 generate_opaque_type_decls : TypeTable, List(Str), List(Str), TypeNamePlan.PreferredNames -> Str
 generate_opaque_type_decls = |type_table, duplicate_records, duplicate_tags, preferred_names| {
+	# Struct types are forward-declared and payload-free unions are declared
+	# in full before any struct definition, so a struct may name either one
+	# through a pointer (as `Box` fields do) wherever it appears.
 	var $forwards = ""
+	var $enums = ""
 	var $seen_names = []
+	var $enum_names = []
 	var $type_id = 0
 
 	for type_info in type_table.entries() {
@@ -1107,13 +1124,19 @@ generate_opaque_type_decls = |type_table, duplicate_records, duplicate_tags, pre
 						$seen_names = $seen_names.append(type_name)
 						$forwards = Str.concat($forwards, "typedef struct ${type_name} ${type_name};\n")
 					}
+				} else if declares_tag_union_enum_c(type_table, $type_id, tu) {
+					type_name = tag_union_struct_name(type_table, preferred_names, duplicate_tags, $type_id, tu)
+					if !(List.contains($enum_names, type_name)) {
+						$enum_names = $enum_names.append(type_name)
+						$enums = Str.concat($enums, generate_tag_union_type_decl(type_table, duplicate_records, duplicate_tags, preferred_names, $type_id, tu, type_info.layout))
+					}
 				}
 			_ => {}
 		}
 		$type_id = $type_id + 1
 	}
 
-	var $state = { content: "", seen_names: [] }
+	var $state = { content: $enums, seen_names: $enum_names }
 	$type_id = 0
 	for _type_info in type_table.entries() {
 		$state = generate_type_decl_c($state, type_table, duplicate_records, duplicate_tags, preferred_names, $type_id)
