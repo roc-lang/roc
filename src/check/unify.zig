@@ -696,7 +696,12 @@ const Unifier = struct {
                         return Content{ .structure = FlatType{ .fn_pure = .{ .args = func.args, .ret = func.ret } } };
                     },
                     .fn_effectful => |func| {
-                        return Content{ .structure = FlatType{ .fn_effectful = try self.funcForMerge(vars, func) } };
+                        // An effectful function's effect is decided: no
+                        // dependency can change it, so the merged type
+                        // carries none. Kept, they would make the functions
+                        // they name reachable from this type, holding them
+                        // back from generalizing wherever it is shared.
+                        return Content{ .structure = FlatType{ .fn_effectful = .{ .args = func.args, .ret = func.ret } } };
                     },
                     .fn_unbound => |func| {
                         return Content{ .structure = FlatType{ .fn_unbound = try self.funcForMerge(vars, func) } };
@@ -732,7 +737,8 @@ const Unifier = struct {
     /// rank. Ranks never increase going deeper (design.md "Def Checking
     /// Order"); a younger child left under this older node would be reached by
     /// no variable its own generalization visits, and would be quantified
-    /// while the older node still refers to it.
+    /// while the older node still refers to it. A node at generalized rank
+    /// lowers nothing (`lowerRankTo`).
     fn freshParent(self: *Self, vars: *const ResolvedVarDescs, content: Content) std.mem.Allocator.Error!Var {
         return self.freshParentAtRank(Rank.min(vars.a.desc.rank, vars.b.desc.rank), content);
     }
@@ -770,7 +776,14 @@ const Unifier = struct {
         return var_;
     }
 
+    /// Lower `var_` to the rank of a node that now holds it. A node at
+    /// generalized rank is part of a scheme, which already quantifies every
+    /// variable it means to: a child at an ordinary rank is one the scheme
+    /// shares with every use of it (a weak binding's numeral, for example),
+    /// and making that child generalized would quantify a variable no
+    /// generalization chose. So a generalized node lowers nothing.
     fn lowerRankTo(self: *Self, var_: Var, rank: Rank) std.mem.Allocator.Error!void {
+        if (rank == .generalized) return;
         const resolved = self.types_store.resolveVar(var_);
         if (@backingInt(resolved.desc.rank) > @backingInt(rank)) {
             try self.types_store.unifierSetDescRank(resolved.desc_idx, rank);
