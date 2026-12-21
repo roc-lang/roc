@@ -46,6 +46,14 @@ pub const Store = struct {
         reported: bool = false,
         region: base.Region,
         problem: Problem,
+
+        /// Whether this is a match that misses tags a non-exhaustive nominal
+        /// type does not list. No value has such a tag, so evaluation never
+        /// decides it: the match is reported however its site is decided.
+        pub fn missesUnlistedTags(self: PendingStaticExhaustiveness) bool {
+            if (self.problem != .non_exhaustive_match) return false;
+            return self.problem.non_exhaustive_match.unlisted_tags_type.count != 0;
+        }
     };
 
     /// Owns every list in the store, so whoever appends a problem, on
@@ -251,10 +259,12 @@ pub const Store = struct {
         base.invariant("checked artifact invariant violated: a postponed exhaustiveness site had no pending diagnostic", .{});
     }
 
+    /// Drop the diagnostics evaluation decides at `site`, keeping a match that
+    /// misses unlisted tags, which no evaluation decides.
     pub fn discardPendingStaticExhaustiveness(self: *Self, site: CheckedExhaustivenessSiteId) void {
         var write: usize = 0;
         for (self.pending_static_exhaustiveness.items) |pending| {
-            if (pending.site != null and pending.site.? == site) continue;
+            if (pending.site != null and pending.site.? == site and !pending.missesUnlistedTags()) continue;
             self.pending_static_exhaustiveness.items[write] = pending;
             write += 1;
         }
@@ -321,6 +331,7 @@ pub const Store = struct {
                     .hosted_unboxed_function,
                     .hosted_function_not_effectful,
                     .hosted_type_variable_not_boxed,
+                    .hosted_type_variable_without_source,
                     .host_boundary_open_row,
                     .host_boundary_optional_field,
                     .polymorphic_provided_function,
@@ -370,7 +381,8 @@ pub const Store = struct {
     pub fn flushPendingStaticExhaustiveness(self: *Self) std.mem.Allocator.Error!usize {
         var count: usize = 0;
         for (self.pending_static_exhaustiveness.items) |pending| {
-            if (pending.mode != .static or pending.reported) continue;
+            if (pending.reported) continue;
+            if (pending.mode != .static and !pending.missesUnlistedTags()) continue;
             _ = try self.appendProblem(pending.problem);
             count += 1;
         }
