@@ -9130,13 +9130,13 @@ const Cloner = struct {
                         task.shapes[index] = .{ .any = valueType(self.pass.program, task.values[index]) };
                     },
                 }
-                // An initial value built behind a join or a case takes the
-                // loop as its continuation, so the loop starts from each
-                // leaf's known pieces (design.md "SpecConstr And Loop
-                // Scalarization").
+                // An initial value built behind a join whose leaves are
+                // recorded takes the loop as its continuation, so the loop
+                // starts from each leaf's known pieces (design.md "SpecConstr
+                // And Loop Scalarization").
                 if (self.purpose != .loop_exit_selection and
                     task.exit_selection == null and
-                    self.continuationTarget(task.values[index], self.open_results.items.len, .with_cases) != null)
+                    self.continuationTarget(task.values[index], self.open_results.items.len, .joins_only) != null)
                 {
                     task.continued = index;
                     frame.index = 0;
@@ -11353,6 +11353,8 @@ const Cloner = struct {
         prepared_captures: []Value = &.{},
         arg_values: []Value = &.{},
         prepared_args: []Value = &.{},
+        /// The argument that takes the callee's body as its continuation.
+        continued_arg: ?usize = null,
         saved_inline_scope: Ast.InlineScopeId = undefined,
         callee_expr: Ast.ExprId = undefined,
         returning: ReturningBody = .{},
@@ -11559,7 +11561,13 @@ const Cloner = struct {
             frame.index = 0;
             frame.cursor = @backingInt(InlineCallableCursor.prepared_arg);
         }
-        if (frame.index < task.arg_values.len) {
+        while (frame.index < task.arg_values.len) {
+            if (task.continued_arg == null and try self.argumentTakesBody(task.arg_values, frame.index)) {
+                task.continued_arg = frame.index;
+                task.prepared_args[frame.index] = task.arg_values[frame.index];
+                frame.index += 1;
+                continue;
+            }
             return .{ .call = .{ .local_value = .{ .value = task.arg_values[frame.index], .bindings = task.bindings } } };
         }
 
@@ -11575,7 +11583,8 @@ const Cloner = struct {
         for (task.source_captures, task.prepared_captures) |capture, capture_value| {
             try self.subst.put(self.pass.program, capture.local, capture_value);
         }
-        for (task.source_args, task.prepared_args) |source_arg, arg_value| {
+        for (task.source_args, task.prepared_args, 0..) |source_arg, arg_value, index| {
+            if (task.continued_arg == index) continue;
             try self.subst.put(self.pass.program, source_arg.local, arg_value);
         }
         task.saved_inline_scope = self.current_inline_scope;
@@ -11583,7 +11592,7 @@ const Cloner = struct {
         frame.cursor = @backingInt(InlineCallableCursor.body);
         const body_bindings = try self.enterReturningBody(task);
         self.pending_open_ok = frame.open_ok;
-        return .{ .call = try self.withoutReuseTask(.{ .expr_value = .{ .expr = task.source_expr, .bindings = body_bindings } }) };
+        return .{ .call = try self.withoutReuseTask(try self.inlinedBodyTask(task, body_bindings)) };
     }
 
     const InlineDirectTask = struct {
@@ -11609,6 +11618,8 @@ const Cloner = struct {
         arg_values: []Value = &.{},
         prepared_captures: []Value = &.{},
         prepared_args: []Value = &.{},
+        /// The argument that takes the callee's body as its continuation.
+        continued_arg: ?usize = null,
         saved_inline_scope: Ast.InlineScopeId = undefined,
         returning: ReturningBody = .{},
     };
@@ -11754,7 +11765,13 @@ const Cloner = struct {
             frame.index = 0;
             frame.cursor = @backingInt(InlineDirectCursor.prepared_arg);
         }
-        if (frame.index < task.arg_values.len) {
+        while (frame.index < task.arg_values.len) {
+            if (task.continued_arg == null and try self.argumentTakesBody(task.arg_values, frame.index)) {
+                task.continued_arg = frame.index;
+                task.prepared_args[frame.index] = task.arg_values[frame.index];
+                frame.index += 1;
+                continue;
+            }
             return .{ .call = .{ .local_value = .{ .value = task.arg_values[frame.index], .bindings = task.bindings } } };
         }
 
@@ -11766,7 +11783,8 @@ const Cloner = struct {
         for (task.captures, task.prepared_captures) |capture, capture_value| {
             try self.subst.put(self.pass.program, capture.local, capture_value);
         }
-        for (task.source_args, task.prepared_args) |source_arg, arg_value| {
+        for (task.source_args, task.prepared_args, 0..) |source_arg, arg_value, index| {
+            if (task.continued_arg == index) continue;
             try self.subst.put(self.pass.program, source_arg.local, arg_value);
         }
         task.saved_inline_scope = self.current_inline_scope;
@@ -11774,7 +11792,40 @@ const Cloner = struct {
         frame.cursor = @backingInt(InlineDirectCursor.body);
         const body_bindings = try self.enterReturningBody(task);
         self.pending_open_ok = frame.open_ok;
-        return .{ .call = try self.withoutReuseTask(.{ .expr_value = .{ .expr = task.source_expr, .bindings = body_bindings } }) };
+        return .{ .call = try self.withoutReuseTask(try self.inlinedBodyTask(task, body_bindings)) };
+    }
+
+    /// Whether the argument at `index` of a call being inlined takes the
+    /// callee's body as its continuation (design.md "SpecConstr And Loop
+    /// Scalarization"): it is built behind a join whose leaves are
+    /// recorded, and no later argument has work to run, which would
+    /// otherwise run before the join instead of after it.
+    fn argumentTakesBody(self: *Cloner, values: []const Value, index: usize) Allocator.Error!bool {
+        if (self.purpose == .loop_exit_selection) return false;
+        if (self.continuationTarget(values[index], self.open_results.items.len, .joins_only) == null) return false;
+        for (values[index + 1 ..]) |later| {
+            if (!try valueIsSubstitutable(self.pass.program, self.pass.allocator, later)) return false;
+        }
+        return true;
+    }
+
+    /// The clone of an inlined callee's body. An argument that takes the
+    /// body as its continuation binds its parameter as a let over the body,
+    /// so the body is cloned where that argument's leaves are known.
+    fn inlinedBodyTask(self: *Cloner, task: anytype, bindings: *BindingChain) Common.LowerError!CloneTask {
+        const index = task.continued_arg orelse return .{ .expr_value = .{ .expr = task.source_expr, .bindings = bindings } };
+        const param = task.source_args[index];
+        return .{ .let_with_value = .{
+            .let_ = .{
+                .bind = try self.pass.program.addPat(.{ .ty = param.ty, .data = .{ .bind = param.local } }),
+                .value = task.args[index],
+                .rest = task.source_expr,
+                .comptime_site = null,
+            },
+            .value = task.arg_values[index],
+            .bindings = bindings,
+            .open_mark = self.open_results.items.len,
+        } };
     }
 
     const WrapTypedBoundaryTask = struct { target_ty: Type.TypeId, structure: Value };
