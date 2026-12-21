@@ -35054,9 +35054,10 @@ personality routine (see "Unwind Tables").
 ### arm32 Default Backend
 
 The LLVM backend compiles no Roc procedures for arm32
-(`MonoLlvmCodeGen.compilesProceduresFor`), because
-`layout.abi.markRegisterOverflow` has no arm32 register budget. The dev
-backend is therefore arm32's default.
+(`MonoLlvmCodeGen.compilesProceduresFor`): its procedure code does not
+support arm32, and arm32 has no LLVM private runtime
+(`RocTarget.llvmPrivateRuntimeTarget`). The dev backend is therefore arm32's
+default.
 
 `roc build` with no `--opt` settles its level once the platform's target is
 selected (`defaultBuildOpt` in `src/cli/main.zig`): `speed` for a target LLVM

@@ -384,7 +384,25 @@ pub fn markRegisterOverflow(target: Target, lowered: LoweredCall, trailing_point
                 if (used + count <= wasm_max_function_params) used += count else overflows.* = true;
             }
         },
-        .arm32 => unreachable, // only LLVM-compiled procedures reach this, and everything that compiles them with LLVM first asks MonoLlvmCodeGen.compilesProceduresFor, which refuses arm32
+        .arm32 => {
+            // The trailing pointers must fit beside an indirect result's
+            // pointer: a procedure with a dynamic result has no such pointer.
+            std.debug.assert(@as(u32, @intFromBool(lowered.ret == .indirect)) + @intFromBool(lowered.leading_ops) + trailing_pointers <= arm32_core_registers);
+            var registers_left: Arm32ArgumentRegisters = .init(lowered, trailing_pointers);
+            for (lowered.args, overflow) |placement, *overflows| {
+                const registers = switch (placement) {
+                    .none => continue,
+                    .indirect => unreachable, // arm32.classifyType gives memory only to results; AAPCS32 passes every argument by value
+                    .registers => |registers| registers,
+                };
+                // A composite whose last words AAPCS32 would put on the stack
+                // (C.5) needs stack too, so an argument fits whole or not at all.
+                overflows.* = switch (registers.pieces[0].class) {
+                    .float, .vector => registers_left.takeVfp(registers.pieces),
+                    .integer => registers_left.takeCore(@intCast(registers.pieces.len), arm32DoublewordAligned(registers)),
+                } == null;
+            }
+        },
     }
 }
 
@@ -637,6 +655,70 @@ pub fn assignPhysicalArgs(
     };
 }
 
+/// The AAPCS32 VFP argument registers still free while a call's arguments are
+/// assigned in order (IHI0042, section 6.5). An argument these cannot hold
+/// leaves them as they were: what it closes depends on whether it then goes on
+/// the stack, which only the caller knows.
+const Arm32ArgumentRegisters = struct {
+    /// The next core register, r0 to r3.
+    next_core: u32,
+    /// The first core register arguments may not take.
+    core_limit: u32,
+    /// Bit i set: s(i) is taken.
+    vfp_used: u32 = 0,
+
+    /// The registers left once an indirect result's pointer has taken r0,
+    /// `*RocOps` the next core register, and `reserved_core` more are set
+    /// aside.
+    fn init(lowered: LoweredCall, reserved_core: u32) Arm32ArgumentRegisters {
+        return .{
+            .next_core = @as(u32, @intFromBool(lowered.ret == .indirect)) + @intFromBool(lowered.leading_ops),
+            .core_limit = arm32_core_registers -| reserved_core,
+        };
+    }
+
+    /// Where a core-register argument starts: at an even register when it is
+    /// doubleword aligned (C.3).
+    fn coreStart(self: Arm32ArgumentRegisters, doubleword: bool) u32 {
+        return if (doubleword) std.mem.alignForward(u32, self.next_core, 2) else self.next_core;
+    }
+
+    /// Take `words` consecutive core registers (C.4) and return the first.
+    fn takeCore(self: *Arm32ArgumentRegisters, words: u32, doubleword: bool) ?u32 {
+        const first = self.coreStart(doubleword);
+        if (first + words > self.core_limit) return null;
+        self.next_core = first + words;
+        return first;
+    }
+
+    /// Take the lowest free run of VFP registers that holds `pieces`, floats
+    /// or vectors of one size, and return its first S register (C.1). The run
+    /// may fill a gap an earlier argument's alignment left.
+    fn takeVfp(self: *Arm32ArgumentRegisters, pieces: []const RegPiece) ?u32 {
+        const slots: u32 = pieces[0].size / 4;
+        const total = slots * @as(u32, @intCast(pieces.len));
+        const run = (@as(u32, 1) << @intCast(total)) - 1;
+        var first: u32 = 0;
+        while (first + total <= arm32_vfp_s_registers) : (first += slots) {
+            if (self.vfp_used & (run << @intCast(first)) != 0) continue;
+            self.vfp_used |= run << @intCast(first);
+            return first;
+        }
+        return null;
+    }
+};
+
+/// Whether AAPCS32 aligns a core-register argument to eight bytes, by the
+/// carrier `arm32RegistersPlacement` gave it.
+fn arm32DoublewordAligned(registers: RegisterPlacement) bool {
+    return switch (registers.carrier) {
+        .integer => true, // a 64-bit integer
+        .words => |width| width == 8,
+        .piecewise => false, // one word
+        .array, .structure => unreachable, // arm32 gives core-register arguments no such carrier
+    };
+}
+
 /// AAPCS32 VFP argument assignment (IHI0042, section 6.5):
 /// - core registers r0-r3, where a doubleword-aligned value starts at an even
 ///   register (C.3) and a composite may be split between the last core
@@ -651,13 +733,8 @@ fn assignPhysicalArgsArm32(
     arg_idxs: []const Idx,
 ) std.mem.Allocator.Error!PhysicalCall {
     const args = try arena.alloc(PhysicalArg, lowered.args.len);
-    var next_core: u32 = 0;
-    // Bit i set: s(i) is taken.
-    var vfp_used: u32 = 0;
+    var registers_left: Arm32ArgumentRegisters = .init(lowered, 0);
     var stack_size: u32 = 0;
-    // An indirect result's pointer takes r0, then `*RocOps` the next core register.
-    if (lowered.ret == .indirect) next_core += 1;
-    if (lowered.leading_ops) next_core += 1;
 
     for (lowered.args, arg_idxs, args) |placement, arg_idx, *assigned| {
         const size_align = store.layoutSizeAlign(store.getLayout(arg_idx));
@@ -676,14 +753,7 @@ fn assignPhysicalArgsArm32(
             .float, .vector => {
                 // A VFP candidate: every piece is one float or vector of one size.
                 const slots: u32 = pieces[0].size / 4;
-                const total: u32 = slots * @as(u32, @intCast(pieces.len));
-                const run: u32 = (@as(u32, 1) << @intCast(total)) - 1;
-                var first: u32 = 0;
-                const found = while (first + total <= arm32_vfp_s_registers) : (first += slots) {
-                    if (vfp_used & (run << @intCast(first)) == 0) break true;
-                } else false;
-                if (found) {
-                    vfp_used |= run << @intCast(first);
+                if (registers_left.takeVfp(pieces)) |first| {
                     const regs = try arena.alloc(AssignedRegPiece, pieces.len);
                     for (pieces, regs, 0..) |piece, *reg, i| {
                         reg.* = .{ .piece = piece, .register_index = @intCast(first + slots * @as(u32, @intCast(i))) };
@@ -692,17 +762,15 @@ fn assignPhysicalArgsArm32(
                 } else {
                     // C.2: a candidate that cannot be allocated closes the
                     // VFP registers and goes on the stack.
-                    vfp_used = (@as(u32, 1) << arm32_vfp_s_registers) - 1;
+                    registers_left.vfp_used = (@as(u32, 1) << arm32_vfp_s_registers) - 1;
                     assigned.* = .{ .stack_value = assignStackValue(&stack_size, size_align.size, value_alignment, 4) };
                 }
             },
             .integer => {
                 const words: u32 = @intCast(pieces.len);
-                const first: u32 = if (doubleword) std.mem.alignForward(u32, next_core, 2) else next_core;
-                if (first + words <= arm32_core_registers) {
+                if (registers_left.takeCore(words, doubleword)) |first| {
                     const regs = try arena.alloc(AssignedRegPiece, pieces.len);
                     for (pieces, regs, 0..) |piece, *reg, i| reg.* = .{ .piece = piece, .register_index = @intCast(first + i) };
-                    next_core = first + words;
                     assigned.* = .{ .registers = regs };
                     continue;
                 }
@@ -711,6 +779,7 @@ fn assignPhysicalArgsArm32(
                 // argument area. A 64-bit integer never gets here with a
                 // register left: C.3 starts it at r0, r2 or r4, and at r0
                 // or r2 it fits.
+                const first = registers_left.coreStart(doubleword);
                 if (first < arm32_core_registers and stack_size == 0) {
                     const in_registers = arm32_core_registers - first;
                     const regs = try arena.alloc(AssignedRegPiece, in_registers);
@@ -718,7 +787,7 @@ fn assignPhysicalArgsArm32(
                     const value_offset: u32 = in_registers * 4;
                     const rest: u32 = size_align.size - value_offset;
                     stack_size = std.mem.alignForward(u32, rest, 4);
-                    next_core = arm32_core_registers;
+                    registers_left.next_core = arm32_core_registers;
                     assigned.* = .{ .split = .{
                         .registers = regs,
                         .stack = .{ .offset = 0, .size = rest, .alignment = 4 },
@@ -727,7 +796,7 @@ fn assignPhysicalArgsArm32(
                     continue;
                 }
                 // C.6-C.8: the value goes on the stack and the core registers close.
-                next_core = arm32_core_registers;
+                registers_left.next_core = arm32_core_registers;
                 var overflow = assignStackValue(&stack_size, size_align.size, value_alignment, 4);
                 if (pieces.len == 1) overflow.extend = pieces[0].extend;
                 assigned.* = .{ .stack_value = overflow };
@@ -1833,4 +1902,104 @@ test "markRegisterOverflow leaves trailing pointers their registers" {
     try std.testing.expectEqualSlices(bool, &.{ false, false, false, false, true, true, true }, overflow[0..7]);
     markRegisterOverflow(.aarch64_macho, .{ .leading_ops = false, .ret = .indirect, .args = &aarch64_args }, 2, overflow[0..7]);
     try std.testing.expectEqualSlices(bool, &.{ false, false, false, false, false, true, true }, overflow[0..7]);
+}
+
+test "markRegisterOverflow spends arm32's core and VFP registers by the AAPCS32 rules" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+    const f32x2 = try testStruct(&store, &.{ .f32, .f32 });
+
+    const Case = struct {
+        args: []const Idx,
+        ret: Idx = .i32,
+        trailing: u32 = 0,
+        overflow: []const bool,
+    };
+    const cases = [_]Case{
+        // Four words, then none; an argument passed in memory frees nothing.
+        .{ .args = &.{ .i32, .u8, .i32, .i32, .i32 }, .overflow = &.{ false, false, false, false, true } },
+        // C.3: a 64-bit integer starts at an even register, and the skipped
+        // register is not filled later.
+        .{ .args = &.{ .i32, .i64, .i32 }, .overflow = &.{ false, false, true } },
+        // An argument that does not fit takes nothing, so a later one may fit.
+        .{ .args = &.{ .i32, .i32, .i32, .i64, .i32 }, .overflow = &.{ false, false, false, true, false } },
+        // A Str is three words and a U128 four, starting at an even register.
+        // C.5 would split the second Str between r3 and the stack.
+        .{ .args = &.{ .str, .str, .i32 }, .overflow = &.{ false, true, false } },
+        .{ .args = &.{ .u128, .i32 }, .overflow = &.{ false, true } },
+        .{ .args = &.{ .i32, .u128, .i32 }, .overflow = &.{ false, true, false } },
+        // An indirect result's pointer takes r0.
+        .{ .args = &.{ .i32, .i32, .i32, .i32 }, .ret = .str, .overflow = &.{ false, false, false, true } },
+        .{ .args = &.{ .i64, .i32 }, .ret = .str, .overflow = &.{ false, true } },
+        // Trailing pointers keep the last core registers, and only those.
+        .{ .args = &.{ .i32, .i32, .i32, .f64 }, .trailing = 2, .overflow = &.{ false, false, true, false } },
+        .{ .args = &.{ .i64, .i64 }, .trailing = 1, .overflow = &.{ false, true } },
+        .{ .args = &.{ .i32, .f32 }, .trailing = 4, .overflow = &.{ true, false } },
+        .{ .args = &.{ .i32, .f32 }, .ret = .str, .trailing = 3, .overflow = &.{ true, false } },
+        // Eight doubles fill d0 to d7. Core registers are separate.
+        .{
+            .args = &.{ .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f32, .i32 },
+            .overflow = &.{ false, false, false, false, false, false, false, false, true, false },
+        },
+        // C.1: a float back-fills the S register a double's alignment skipped.
+        .{
+            .args = &.{ .f32, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f32, .f32 },
+            .overflow = &.{ false, false, false, false, false, false, false, false, false, true },
+        },
+        // A pair of floats needs two adjacent S registers, so one free at
+        // each end of the file does not hold it, but holds a float each.
+        .{
+            .args = &.{ .f32, .f64, .f64, .f64, .f64, .f64, .f64, .f32, f32x2, .f32, .f32, .f32 },
+            .overflow = &.{ false, false, false, false, false, false, false, false, false, true, true, true },
+        },
+        // A vector is a Q register: four adjacent S registers.
+        .{
+            .args = &.{ .f32, .u8x16, .u8x16, .u8x16, .u8x16, .f32 },
+            .overflow = &.{ false, false, false, false, true, false },
+        },
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (cases) |case| {
+        const lowered = try lower(arena, &store, .arm32, case.args, case.ret, false);
+        const overflow = try arena.alloc(bool, case.args.len);
+        markRegisterOverflow(.arm32, lowered, case.trailing, overflow);
+        try testing.expectEqualSlices(bool, case.overflow, overflow);
+    }
+}
+
+test "arm32 arguments that markRegisterOverflow leaves in registers are assigned no stack" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const kinds = [_]Idx{ .u8, .i64, .str, .u128, .f32, .f64, .u8x16 };
+    // Every list of up to four kinds, after enough floats that the VFP
+    // registers can run out too.
+    const prefix = [_]Idx{ .f32, .f64, .f64, .f64, .f64, .f64 };
+    var list: [prefix.len + 4]Idx = undefined;
+    @memcpy(list[0..prefix.len], &prefix);
+    for (0..std.math.pow(usize, kinds.len, 4)) |number| {
+        var digits = number;
+        for (list[prefix.len..]) |*arg| {
+            arg.* = kinds[digits % kinds.len];
+            digits /= kinds.len;
+        }
+        for ([_]Idx{ .i32, .str }) |ret| {
+            defer _ = arena_state.reset(.retain_capacity);
+            const lowered = try lower(arena, &store, .arm32, &list, ret, false);
+            var overflow: [list.len]bool = undefined;
+            markRegisterOverflow(.arm32, lowered, 0, &overflow);
+
+            var kept: std.ArrayList(Idx) = .empty;
+            for (list, overflow) |arg, overflows| if (!overflows) try kept.append(arena, arg);
+            const kept_lowered = try lower(arena, &store, .arm32, kept.items, ret, false);
+            const physical = try assignPhysicalArgs(arena, &store, .arm32, kept_lowered, kept.items);
+            try testing.expectEqual(@as(u32, 0), physical.stack_size);
+        }
+    }
 }

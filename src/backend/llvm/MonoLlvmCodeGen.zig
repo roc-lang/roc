@@ -15508,12 +15508,11 @@ pub const MonoLlvmCodeGen = struct {
     }
 
     /// Whether this backend compiles Roc procedures for a target with this
-    /// architecture and pointer width: wasm32 and 64-bit targets only. A
-    /// procedure's arguments past its registers need the target's register
-    /// budget (`layout.abi.markRegisterOverflow`), which arm32 does not have
-    /// yet, so everything that would compile procedures checks this before it
-    /// does. The run shim compiles no procedures, so it is generated for
-    /// arm32 too.
+    /// architecture and pointer width: wasm32 and 64-bit targets only. This
+    /// backend's procedure code does not support arm32, and arm32 has no LLVM
+    /// private runtime (`RocTarget.llvmPrivateRuntimeTarget`), so everything
+    /// that would compile procedures checks this before it does. The run shim
+    /// compiles no procedures, so it is generated for arm32 too.
     pub fn compilesProceduresFor(arch: std.Target.Cpu.Arch, ptr_bit_width: u16) bool {
         return arch == .wasm32 or ptr_bit_width == 64;
     }
