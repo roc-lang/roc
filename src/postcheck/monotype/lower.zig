@@ -20655,6 +20655,9 @@ const BodyDraftStore = struct {
     impossibility_proofs: std.ArrayList(RuntimeImpossibilityProof),
     impossibility_proof_ids: std.ArrayList(RuntimeImpossibilityProofId),
     expr_impossibility_proofs: ImpossibilityProofColumn,
+    /// What `exprEvaluationIsUnobservable` settled for a constructor it
+    /// looked inside.
+    unobservable_exprs: collections.DenseMap(DraftExprId, bool),
     pat_impossibility_proofs: ImpossibilityProofColumn,
     stmt_impossibility_proofs: ImpossibilityProofColumn,
     nested_specs: std.ArrayList(DraftNestedSpec),
@@ -20854,6 +20857,7 @@ const BodyDraftStore = struct {
             .impossibility_proofs = .empty,
             .impossibility_proof_ids = .empty,
             .expr_impossibility_proofs = .{},
+            .unobservable_exprs = collections.DenseMap(DraftExprId, bool).init(allocator),
             .pat_impossibility_proofs = .{},
             .stmt_impossibility_proofs = .{},
             .nested_specs = .empty,
@@ -21050,6 +21054,7 @@ const BodyDraftStore = struct {
         self.stmt_impossibility_proofs.deinit(self.allocator);
         self.pat_impossibility_proofs.deinit(self.allocator);
         self.expr_impossibility_proofs.deinit(self.allocator);
+        self.unobservable_exprs.deinit();
         self.impossibility_proof_ids.deinit(self.allocator);
         self.impossibility_proofs.deinit(self.allocator);
         if (self.program_type_relocation) |*relocation| relocation.deinit();
@@ -21973,6 +21978,7 @@ const BodyDraftStore = struct {
         self.impossibility_proofs.clearRetainingCapacity();
         self.impossibility_proof_ids.clearRetainingCapacity();
         self.expr_impossibility_proofs.clearRetainingCapacity();
+        self.unobservable_exprs.clearRetainingCapacity();
         self.pat_impossibility_proofs.clearRetainingCapacity();
         self.stmt_impossibility_proofs.clearRetainingCapacity();
 
@@ -55846,23 +55852,21 @@ const BodyContext = struct {
     ) Allocator.Error![]RecordFieldBind {
         const source_index_of_slot = try self.allocator.alloc(?usize, lowered.len);
         defer self.allocator.free(source_index_of_slot);
-        var in_source_order = true;
-        var previous: ?usize = null;
         var supplied: usize = 0;
         for (lowered, source_index_of_slot) |field, *source_index| {
-            const index = for (source_names, 0..) |name, position| {
+            source_index.* = for (source_names, 0..) |name, position| {
                 if (name == field.name) break position;
             } else null;
-            if (index != null) supplied += 1;
-            source_index.* = if (index != null and !(try self.exprEvaluationIsUnobservable(field.value))) index else null;
-            const ordered_index = source_index.* orelse continue;
-            if (previous) |prev| {
-                if (ordered_index < prev) in_source_order = false;
-            }
-            previous = ordered_index;
+            if (source_index.* != null) supplied += 1;
         }
         if (supplied != source_names.len) Common.invariant("record constructor did not lay out every supplied field");
-        if (in_source_order) return &.{};
+        // When the whole layout order follows the source, so does every part
+        // of it, whichever values are observable.
+        if (slotsFollowSource(source_index_of_slot)) return &.{};
+        for (lowered, source_index_of_slot) |field, *source_index| {
+            if (source_index.* != null and try self.exprEvaluationIsUnobservable(field.value)) source_index.* = null;
+        }
+        if (slotsFollowSource(source_index_of_slot)) return &.{};
 
         const by_source = try self.allocator.alloc(?RecordFieldBind, source_names.len);
         defer self.allocator.free(by_source);
@@ -55886,15 +55890,40 @@ const BodyContext = struct {
         return binds;
     }
 
+    /// Whether the slots that hold a source index hold them in ascending
+    /// order.
+    fn slotsFollowSource(source_index_of_slot: []const ?usize) bool {
+        var previous: usize = 0;
+        for (source_index_of_slot) |maybe_index| {
+            const index = maybe_index orelse continue;
+            if (index < previous) return false;
+            previous = index;
+        }
+        return true;
+    }
+
     /// Whether evaluating `root` can have no observable effect: it reads
     /// locals and builds values from literals and closures, and so cannot
     /// crash, call, print, or diverge. Moving such
     /// an evaluation before or after any other cannot be observed.
+    ///
+    /// Every record around a constructor asks about it again, so the answer
+    /// for each `root` is kept and nested constructors are looked inside
+    /// once. An answer that rests on a reservation another phase has yet to
+    /// fill is not kept. A kept `true` stays true: nothing it looked at is a
+    /// reservation or carries statements, so an in-place rewrite of one can
+    /// only make it a read of a local. A kept `false` may outlast such a
+    /// rewrite, which keeps an order nothing can observe.
     fn exprEvaluationIsUnobservable(self: *BodyContext, root: DraftExprId) Allocator.Error!bool {
         var work: std.ArrayList(DraftExprId) = .empty;
         defer work.deinit(self.allocator);
         try work.append(self.allocator, root);
         while (work.pop()) |expr_id| {
+            if (self.draft.unobservable_exprs.get(expr_id)) |unobservable| {
+                if (unobservable) continue;
+                try self.draft.unobservable_exprs.put(root, false);
+                return false;
+            }
             switch (self.draft.exprs.items[@backingInt(expr_id)].data) {
                 .local,
                 .unit,
@@ -55917,6 +55946,7 @@ const BodyContext = struct {
                 },
                 .pending_deferred,
                 .@"unreachable",
+                => return false,
                 .def_ref,
                 .static_data_candidate,
                 .comptime_value,
@@ -55951,9 +55981,13 @@ const BodyContext = struct {
                 .expect_err,
                 .expect,
                 .literal_rejected,
-                => return false,
+                => {
+                    try self.draft.unobservable_exprs.put(root, false);
+                    return false;
+                },
             }
         }
+        try self.draft.unobservable_exprs.put(root, true);
         return true;
     }
 
