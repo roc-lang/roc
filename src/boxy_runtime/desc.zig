@@ -268,6 +268,18 @@ pub const TypeDesc = extern struct {
         return self.flags.contains_refcounted;
     }
 
+    /// Whether a list of `self` items and a list of `other` items can share
+    /// one allocation, the rule `layout.Store.listItemsInterchangeableAt`
+    /// applies to committed layouts: the same item stride, the same allocation
+    /// alignment, and the same refcounted-items header shape. A list of
+    /// zero-sized items has no allocation to share.
+    pub fn listItemsInterchangeable(self: *const TypeDesc, other: *const TypeDesc) bool {
+        return self.size != 0 and
+            self.size == other.size and
+            @max(pointer_size, self.alignment) == @max(pointer_size, other.alignment) and
+            self.flags.contains_refcounted == other.flags.contains_refcounted;
+    }
+
     /// Read a tag union value's discriminant.
     pub fn readDiscriminant(self: *const TypeDesc, value: [*]const u8) u32 {
         std.debug.assert(self.kind == .tag_union or self.kind == .bool);

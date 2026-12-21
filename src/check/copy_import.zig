@@ -182,7 +182,7 @@ const IdentityFrame = struct {
     parts_base: u32 = 0,
     part_idx: u32 = 0,
     pending: StaticDispatchConstraint = undefined,
-    stage: enum { head, await_fn, parts, await_part, await_item, finish_constraint, finish } = .head,
+    stage: enum { head, await_fn, await_value, parts, await_part, await_item, finish_constraint, finish } = .head,
 };
 
 const AliasFrame = struct {
@@ -603,13 +603,18 @@ fn stepIdentity(ctx: *CopyContext, frame: *IdentityFrame) std.mem.Allocator.Erro
                 frame.pending.fn_name = try ctx.copyIdent(source_constraint.fn_name);
                 // Pool indexes name the source store's entries; the copy
                 // re-pools its own.
-                frame.pending.interpolation = .none;
+                frame.pending.extra = .ofNumeral(.none);
                 frame.stage = .await_fn;
                 if (!try request(ctx, source_constraint.fn_var)) return false;
             },
             .await_fn => {
                 frame.pending.fn_var = machine.values.pop().?;
-                if (frame.source_constraints[frame.idx].interpolation == .none) {
+                if (frame.source_constraints[frame.idx].openRowValue()) |value| {
+                    frame.stage = .await_value;
+                    if (!try request(ctx, value)) return false;
+                    continue;
+                }
+                if (frame.source_constraints[frame.idx].interpolationIdx() == .none) {
                     frame.stage = .finish_constraint;
                     continue;
                 }
@@ -617,8 +622,12 @@ fn stepIdentity(ctx: *CopyContext, frame: *IdentityFrame) std.mem.Allocator.Erro
                 frame.part_idx = 0;
                 frame.stage = .parts;
             },
+            .await_value => {
+                frame.pending.extra = .ofOpenRowValue(machine.values.pop().?);
+                frame.stage = .finish_constraint;
+            },
             .parts => {
-                const metadata = ctx.source_store.getInterpolationMetadata(frame.source_constraints[frame.idx].interpolation);
+                const metadata = ctx.source_store.getInterpolationMetadata(frame.source_constraints[frame.idx].interpolationIdx());
                 const source_parts = ctx.source_store.sliceInterpolationParts(metadata.interpolated_parts);
                 if (frame.part_idx < source_parts.len) {
                     frame.stage = .await_part;
@@ -630,7 +639,7 @@ fn stepIdentity(ctx: *CopyContext, frame: *IdentityFrame) std.mem.Allocator.Erro
             },
             .await_part => {
                 const source_parts = ctx.source_store.sliceInterpolationParts(
-                    ctx.source_store.getInterpolationMetadata(frame.source_constraints[frame.idx].interpolation).interpolated_parts,
+                    ctx.source_store.getInterpolationMetadata(frame.source_constraints[frame.idx].interpolationIdx()).interpolated_parts,
                 );
                 try machine.pending_parts.append(ctx.allocator, .{
                     .var_ = machine.values.pop().?,
@@ -645,17 +654,17 @@ fn stepIdentity(ctx: *CopyContext, frame: *IdentityFrame) std.mem.Allocator.Erro
                     machine.pending_parts.items[frame.parts_base..],
                 );
                 machine.pending_parts.items.len = frame.parts_base;
-                frame.pending.interpolation = try ctx.dest_store.appendInterpolationMetadata(.{
-                    .expr_region = ctx.source_store.getInterpolationMetadata(frame.source_constraints[frame.idx].interpolation).expr_region,
+                frame.pending.extra = .ofInterpolation(try ctx.dest_store.appendInterpolationMetadata(.{
+                    .expr_region = ctx.source_store.getInterpolationMetadata(frame.source_constraints[frame.idx].interpolationIdx()).expr_region,
                     .item_var = dest_item_var,
                     .interpolated_parts = dest_parts_range,
                     .regions = .imported,
-                });
+                }));
                 frame.stage = .finish_constraint;
             },
             .finish_constraint => {
                 if (ctx.source_store.constraintNumeralInfo(frame.source_constraints[frame.idx])) |info| {
-                    frame.pending.numeral = try ctx.dest_store.appendNumeralInfo(info);
+                    frame.pending.extra = .ofNumeral(try ctx.dest_store.appendNumeralInfo(info));
                 }
                 // A copy of a derived `map`/`map!` relation's callable joins
                 // the relation.

@@ -732,7 +732,8 @@ const Unifier = struct {
     /// rank. Ranks never increase going deeper (design.md "Def Checking
     /// Order"); a younger child left under this older node would be reached by
     /// no variable its own generalization visits, and would be quantified
-    /// while the older node still refers to it.
+    /// while the older node still refers to it. A node at generalized rank
+    /// lowers nothing (`lowerRankTo`).
     fn freshParent(self: *Self, vars: *const ResolvedVarDescs, content: Content) std.mem.Allocator.Error!Var {
         return self.freshParentAtRank(Rank.min(vars.a.desc.rank, vars.b.desc.rank), content);
     }
@@ -770,7 +771,14 @@ const Unifier = struct {
         return var_;
     }
 
+    /// Lower `var_` to the rank of a node that now holds it. A node at
+    /// generalized rank is part of a scheme, which already quantifies every
+    /// variable it means to: a child at an ordinary rank is one the scheme
+    /// shares with every use of it (a weak binding's numeral, for example),
+    /// and making that child generalized would quantify a variable no
+    /// generalization chose. So a generalized node lowers nothing.
     fn lowerRankTo(self: *Self, var_: Var, rank: Rank) std.mem.Allocator.Error!void {
+        if (rank == .generalized) return;
         const resolved = self.types_store.resolveVar(var_);
         if (@backingInt(resolved.desc.rank) > @backingInt(rank)) {
             try self.types_store.unifierSetDescRank(resolved.desc_idx, rank);
@@ -5538,10 +5546,10 @@ fn mergeStaticDispatchConstraintMetadata(
         const retained_info = store.constraintNumeralInfo(retained).?;
         const merged_info = types_mod.NumeralInfo.merged(other_info, retained_info);
         if (!std.meta.eql(merged_info, retained_info)) {
-            merged.numeral = if (std.meta.eql(merged_info, other_info))
-                other.numeral
+            merged.extra = .ofNumeral(if (std.meta.eql(merged_info, other_info))
+                other.numeralIdx()
             else
-                try store.appendNumeralInfo(merged_info);
+                try store.appendNumeralInfo(merged_info));
         }
     }
 
@@ -5551,8 +5559,8 @@ fn mergeStaticDispatchConstraintMetadata(
     if (merged.provenance.intro_expr == .none) {
         merged.provenance.intro_expr = other.provenance.intro_expr;
     }
-    if (merged.interpolation == .none) {
-        merged.interpolation = other.interpolation;
+    if (merged.origin.literalKind() == .interpolation and merged.interpolationIdx() == .none) {
+        merged.extra = .ofInterpolation(other.interpolationIdx());
     }
     return merged;
 }
@@ -5927,7 +5935,7 @@ fn literalConversionAbsorbs(store: *const types_mod.Store, retained: StaticDispa
         if (!std.meta.eql(merged, retained_info)) return false;
     }
     if (retained.provenance.intro_expr == .none and joining.provenance.intro_expr != .none) return false;
-    return retained.interpolation != .none or joining.interpolation == .none;
+    return retained.interpolationIdx() != .none or joining.interpolationIdx() == .none;
 }
 
 /// An entry that reappears further along its row's extension chain.

@@ -419,7 +419,9 @@ pub const RcReason = enum(u8) {
     /// `ArcPlanTerminal.join.releases`: owned state minus the join entry keep.
     join_entry_balance,
     /// `ArcPlan.entry_releases`: owned state a control-split successor never
-    /// reads.
+    /// reads, and the fields of a held container that nothing observes from
+    /// the start of a plan (a split successor, a procedure body receiving
+    /// its parameters, a join body receiving its join parameters).
     branch_entry,
     /// `ArcPlanTerminal.terminal.releases`: owned state not kept past a
     /// terminal statement.
@@ -590,7 +592,11 @@ pub const ProductShape = struct {
 
 /// What a `dynamic` local's value is (design.md "Dynamic Values In LIR"):
 /// bytes described by the runtime descriptor in `desc`, a local defined
-/// before the dynamic local's storage is allocated or addressed.
+/// before the dynamic local's storage is allocated and before any statement
+/// reads the local through it, `incref` and `decref` included. A `param`
+/// local may be addressed earlier through an explicit descriptor operand: a
+/// per-call argument record reads its type table, which its descriptor
+/// composes from, that way.
 pub const DynLocal = struct {
     desc: LocalId,
     storage: DynStorage,
@@ -1136,10 +1142,9 @@ pub const PendingDrive = enum(u8) {
 /// frame-replacing calls. It names the group only; it is not a procedure id.
 pub const TailGroupId = enum(u32) { _ };
 
-/// Producer-proven sites and their reserved loop identity, consumed before ARC.
+/// Producer-proven self-tail sites, consumed by TRMC before ARC.
 pub const TailCalls = struct {
     head: CFStmtId,
-    loop: JoinPointId,
     /// The statement the loop begins at, when it is not the body's first:
     /// the statements before it run once per call.
     entry: collections.OptionalId(CFStmtId) = .none,
@@ -1289,6 +1294,10 @@ pub const RefExtra = struct {
     /// source's descriptor: a slot that is a recursion box gives up its
     /// allocation, and any other slot holds nothing further.
     releases_recursion_box: bool = false,
+    /// Set by ARC on a `.field` read of a concrete struct yielding a closed
+    /// list (`isRepresentationListField`) whose every use reads only the saved
+    /// list descriptor representation after its buffer may already be released.
+    representation_list_field: bool = false,
 };
 
 /// The fields of `CFStmt.assign_low_level` that only particular operations
@@ -1303,14 +1312,18 @@ pub const LowLevelExtra = struct {
     /// is live here. Consumers may take the in-place path, or answer a
     /// count check with true, without inspecting the count; the runtime
     /// check is always sound, so a zero mask reproduces fully checked
-    /// behavior.
+    /// behavior. The proof covers a unique seamless slice and a list with no
+    /// allocation, so `list_owned_unique` carries the bit only where
+    /// `owned_query_gate.zig` shows that nothing the answer selects can tell
+    /// such a list from one the runtime check answers true for.
     unique_args: u64 = 0,
     /// For `list_map_can_reuse`: whether the input and output element
     /// layouts are interchangeable in one allocation, computed per pointer
     /// width. Resolved at codegen for the target being built—a `false`
     /// width forces the op to a constant `0` (reuse statically impossible),
     /// so the in-place branch is never taken there. Target-independent
-    /// because both widths are stored; ignored by every other op.
+    /// because both widths are stored; ignored by every other op, and by
+    /// the `dyn_elem_desc` form, which compares descriptors where it runs.
     interchangeable: layout.WidthValues(bool) = layout.WidthValues(bool).both(true, true),
     /// Committed output element layout for `list_map_can_reuse`. Consumers
     /// with different storage representations use this explicit fact rather
@@ -1321,7 +1334,8 @@ pub const LowLevelExtra = struct {
     /// supplies the element width, alignment, and reference counting the
     /// monomorphic form reads from a static element layout. List arguments
     /// and results of such an operation may be dynamic locals (addresses of
-    /// the list values).
+    /// the list values). `list_map_can_reuse` takes the output list's element
+    /// descriptor as well, between the list and its own element descriptor.
     dyn_elem_desc: bool = false,
     /// Exact in-range byte alignment count proved by range analysis.
     /// Only `simd_concat_shift_bytes` uses this; null retains the dynamic
