@@ -2705,7 +2705,7 @@ pub fn growthWorkCount(work: GrowthWork) usize {
 const GrowthTestError = Allocator.Error || error{ TestUnexpectedResult, TestExpectedEqual, SkipZigTest, WorkGrewSuperlinearly };
 
 /// Fail when eight times the input takes more than sixteen times the
-/// `work`: a sort or a binary search per item stays under twelve, and work
+/// `work`: a sort or a binary search per item stays under thirteen, and work
 /// that grows with the input's square takes about sixty-four times as much.
 fn expectLinearGrowth(work: GrowthWork, comptime run: fn (u32) GrowthTestError!void, small: u32) GrowthTestError!void {
     if (!builtin.is_test) unreachable; // test scaffolding: only test blocks call this
