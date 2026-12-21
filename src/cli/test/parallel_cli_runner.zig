@@ -26085,7 +26085,7 @@ test "static CLI cases honor LLVM availability before name filters" {
             }
         }
         try std.testing.expectEqual(@as(usize, @intFromBool(backends != .base)), speed_count);
-        try std.testing.expectEqual(@as(usize, if (backends == .llvm) 0 else 3), other_count);
+        try std.testing.expectEqual(@as(usize, if (backends == .llvm) 0 else 4), other_count);
     }
 }
 
