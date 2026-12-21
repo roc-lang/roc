@@ -73,7 +73,7 @@ pub fn State(comptime Condition: type) type {
     return struct {
         const Self = @This();
 
-        /// Every branch site emitted so far, in emission order.
+        /// Every branch site emitted so far, in code order.
         sites: std.ArrayList(Site(Condition)) = .empty,
         /// Index into `sites` by the patch location's instruction word (see
         /// `instructionWord`).
@@ -283,6 +283,7 @@ pub fn Methods(comptime Self: type, comptime Condition: type) type {
                 if (site.needsVeneer()) bytes += veneerBytes(site);
             }
             if (bytes == 0) return;
+            assertSitesInCodeOrder(self);
             try self.emit.b(@intCast(4 + bytes));
             var index: u32 = 0;
             while (index < self.branches.sites.items.len) : (index += 1) {
@@ -295,6 +296,26 @@ pub fn Methods(comptime Self: type, comptime Condition: type) type {
         /// sites are.
         pub fn registerAssembledExternCall(self: *Self, loc: usize, reloc_index: u32) Allocator.Error!void {
             try registerBranchSite(self, .{ .loc = loc, .kind = .extern_call, .reloc_index = reloc_index });
+        }
+
+        /// Put the sites from index `first` on in code order: an assembled
+        /// region registers its calls grouped by kind, and an island is placed
+        /// in time only if the oldest open site comes first. These sites must
+        /// all have been registered at one buffer length, with no island
+        /// placed since, so the log still lists the same set at that length.
+        pub fn orderSitesFrom(self: *Self, first: usize) void {
+            const branches = &self.branches;
+            std.debug.assert(branches.open_scan <= first);
+            const sites = branches.sites.items;
+            std.mem.sort(BranchSite, sites[first..], {}, struct {
+                fn lessThan(_: void, a: BranchSite, b: BranchSite) bool {
+                    return a.loc < b.loc;
+                }
+            }.lessThan);
+            for (sites[first..], first..) |site, index| {
+                branches.site_index.getPtr(instructionWord(site.loc).?).?.* = @intCast(index);
+            }
+            if (first > 0 and first < sites.len) std.debug.assert(sites[first - 1].loc < sites[first].loc);
         }
 
         /// Emit a BL whose target is not known yet (returns the patch location
@@ -437,7 +458,16 @@ pub fn Methods(comptime Self: type, comptime Condition: type) type {
             try emitBranchIsland(self);
         }
 
+        /// An island is planned from the first open site on the list, which is
+        /// the oldest only while the list is in code order.
+        fn assertSitesInCodeOrder(self: *const Self) void {
+            if (builtin.mode != .debug) return;
+            const sites = self.branches.sites.items;
+            for (sites[0 .. sites.len - 1], sites[1..]) |earlier, later| std.debug.assert(earlier.loc < later.loc);
+        }
+
         fn emitBranchIsland(self: *Self) Allocator.Error!void {
+            assertSitesInCodeOrder(self);
             // Sites are veneered oldest first until the rest sit within half
             // the reach, so consecutive islands do not chase each other
             // statement by statement.

@@ -493,6 +493,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         pub const registerAssembledBranchSite = Islands.registerAssembledBranchSite;
         pub const registerAssembledBranchVeneer = Islands.registerAssembledBranchVeneer;
         pub const registerAssembledExternCall = Islands.registerAssembledExternCall;
+        pub const orderSitesFrom = Islands.orderSitesFrom;
         pub const branchVeneer = Islands.branchVeneer;
         pub const branchVeneerTaken = Islands.branchVeneerTaken;
         pub const branchLanding = Islands.branchLanding;
@@ -980,6 +981,25 @@ test "far call placeholder is patched through a veneer" {
     try cg.patchCall(call, target);
 
     const veneer = target + 4;
+    try expectDirectBranch(0b100101, testInst(&cg, call), call, veneer);
+    try expectVeneer(&cg, veneer, target);
+}
+
+test "a statement longer than a lowered reach still gets an island for an earlier call" {
+    var cg = LinuxCodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    cg.branches.reach_limit = 4096;
+
+    const call = try cg.emitCallPlaceholder();
+    // One statement's code, with no island check inside it.
+    try testPad(&cg, 8192);
+    const island = cg.currentOffset();
+    try cg.maybeEmitBranchIsland();
+    try testPad(&cg, 8192);
+    const target = cg.currentOffset();
+    try cg.patchCall(call, target);
+
+    const veneer = island + 4;
     try expectDirectBranch(0b100101, testInst(&cg, call), call, veneer);
     try expectVeneer(&cg, veneer, target);
 }

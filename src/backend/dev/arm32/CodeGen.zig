@@ -470,6 +470,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         pub const registerAssembledBranchSite = Islands.registerAssembledBranchSite;
         pub const registerAssembledBranchVeneer = Islands.registerAssembledBranchVeneer;
         pub const registerAssembledExternCall = Islands.registerAssembledExternCall;
+        pub const orderSitesFrom = Islands.orderSitesFrom;
         pub const branchVeneer = Islands.branchVeneer;
         pub const prepareForAppend = Islands.prepareForAppend;
         pub const emitCallPlaceholder = Islands.emitCallPlaceholder;
