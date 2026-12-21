@@ -17,46 +17,31 @@ const StmtColumn = collections.OptionalIndexColumn(LIR.CFStmtId);
 /// Exact topology construction count for reuse tests.
 pub threadlocal var topology_builds: usize = 0;
 
-/// Memoized `usesAfter` answers: each statement's answered locals are a
-/// chain from that statement's head through `entries`.
+/// Memoized `usesAfter` answers keyed by `(stmt, local)`.
 pub const UseAnswers = struct {
-    pub const Entry = struct {
+    pub const Key = struct {
         stmt: LIR.CFStmtId,
         local: LIR.LocalId,
-        answer: bool,
-        next: collections.OptionalU32,
     };
 
     allocator: Allocator,
-    heads: collections.DenseMap(LIR.CFStmtId, u32),
-    entries: std.ArrayList(Entry) = .empty,
+    answers: std.AutoArrayHashMapUnmanaged(Key, bool) = .empty,
 
     pub fn init(allocator: Allocator) UseAnswers {
-        return .{ .allocator = allocator, .heads = collections.DenseMap(LIR.CFStmtId, u32).init(allocator) };
+        return .{ .allocator = allocator };
     }
 
     pub fn deinit(self: *UseAnswers) void {
-        self.heads.deinit();
-        self.entries.deinit(self.allocator);
+        self.answers.deinit(self.allocator);
     }
 
     pub fn get(self: *const UseAnswers, stmt: LIR.CFStmtId, local: LIR.LocalId) ?bool {
-        var next = self.heads.get(stmt);
-        while (next) |cursor| {
-            const entry = self.entries.items[cursor];
-            if (entry.local == local) return entry.answer;
-            next = entry.next.get();
-        }
-        return null;
+        return self.answers.get(.{ .stmt = stmt, .local = local });
     }
 
     /// Records the answer for a query `get` has not answered.
     pub fn put(self: *UseAnswers, stmt: LIR.CFStmtId, local: LIR.LocalId, answer: bool) Allocator.Error!void {
-        const position = try collections.nextBiasedId(self.entries.items.len);
-        const head = try self.heads.getOrPut(stmt);
-        const next: collections.OptionalU32 = if (head.found_existing) .some(head.value_ptr.*) else .none;
-        try self.entries.append(self.allocator, .{ .stmt = stmt, .local = local, .answer = answer, .next = next });
-        head.value_ptr.* = position;
+        try self.answers.putNoClobber(self.allocator, .{ .stmt = stmt, .local = local }, answer);
     }
 };
 
@@ -89,6 +74,7 @@ pub const UseOrder = struct {
     marked_local: collections.OptionalId(LIR.LocalId),
     marked_uses: bool,
     work: std.ArrayList(u32),
+    mark_blocks: std.ArrayList(u32) = .empty,
     /// The current marking's initial statements and the marked local's
     /// definitions, as sorted `blockKey`s, so a query inside a block is a
     /// binary search rather than a walk.
@@ -838,6 +824,7 @@ pub const UseOrder = struct {
         if (self.component == null) self.topology.deinit(self.allocator);
         self.marks.deinit(self.allocator);
         self.work.deinit(self.allocator);
+        self.mark_blocks.deinit(self.allocator);
         self.mark_initial.deinit(self.allocator);
         self.mark_defs.deinit(self.allocator);
     }
@@ -883,6 +870,150 @@ pub const UseOrder = struct {
         const answer = self.after(from, local);
         if (self.use_answers) |answers| try answers.put(from_stmt, local, answer);
         return answer;
+    }
+
+    /// Marks `out_used[i]` true iff some local in `locals` has `usesAfter(query_stmts[i], local)`.
+    /// Resolves all queries per local over block intervals without polluting `UseAnswers`.
+    pub fn anyUsedAfterBatch(
+        self: *UseOrder,
+        allocator: Allocator,
+        locals: []const LIR.LocalId,
+        query_stmts: []const u32,
+        out_used: []bool,
+    ) Allocator.Error!void {
+        const QueryEntry = struct {
+            block_key: u64,
+            out_idx: u32,
+        };
+        const Helper = struct {
+            fn findActive(next_active: []u32, idx: usize) usize {
+                var root = idx;
+                while (next_active[root] != root) root = next_active[root];
+                var cur = idx;
+                while (cur != root) {
+                    const next = next_active[cur];
+                    next_active[cur] = @intCast(root);
+                    cur = next;
+                }
+                return root;
+            }
+
+            fn lowerBound(items: []const QueryEntry, key: u64) usize {
+                var lo: usize = 0;
+                var hi: usize = items.len;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (items[mid].block_key < key) lo = mid + 1 else hi = mid;
+                }
+                return lo;
+            }
+
+            fn prevInBlock(keys: []const u64, max_key: u64) ?u64 {
+                var lo: usize = 0;
+                var hi: usize = keys.len;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (keys[mid] <= max_key) lo = mid + 1 else hi = mid;
+                }
+                if (lo == 0 or (keys[lo - 1] >> 32) != (max_key >> 32)) return null;
+                return keys[lo - 1];
+            }
+
+            fn markRange(
+                items: []const QueryEntry,
+                next_active: []u32,
+                used: []bool,
+                remaining: *usize,
+                lo_key: u64,
+                hi_key: u64,
+                inclusive: bool,
+            ) void {
+                var i = findActive(next_active, lowerBound(items, lo_key));
+                while (i < items.len) {
+                    const k = items[i].block_key;
+                    if (if (inclusive) k > hi_key else k >= hi_key) break;
+                    used[items[i].out_idx] = true;
+                    remaining.* -= 1;
+                    const next = findActive(next_active, i + 1);
+                    next_active[i] = @intCast(next);
+                    i = next;
+                }
+            }
+        };
+
+        std.debug.assert(query_stmts.len == out_used.len);
+        @memset(out_used, false);
+        if (locals.len == 0 or query_stmts.len == 0) return;
+
+        var entries = std.ArrayList(QueryEntry).empty;
+        defer entries.deinit(allocator);
+        try entries.ensureTotalCapacity(allocator, query_stmts.len);
+        for (query_stmts, 0..) |stmt, out_idx| {
+            if (self.topology.unresolved.isSet(self.topology.tables.stmtIndex(stmt))) {
+                out_used[out_idx] = true;
+                continue;
+            }
+            entries.appendAssumeCapacity(.{
+                .block_key = self.stmtBlockKey(stmt),
+                .out_idx = @intCast(out_idx),
+            });
+        }
+        var remaining = entries.items.len;
+        if (remaining == 0) return;
+
+        std.mem.sortUnstable(QueryEntry, entries.items, {}, struct {
+            fn lessThan(_: void, a: QueryEntry, b: QueryEntry) bool {
+                return a.block_key < b.block_key;
+            }
+        }.lessThan);
+
+        const next_active = try allocator.alloc(u32, entries.items.len + 1);
+        defer allocator.free(next_active);
+        for (0..next_active.len) |idx| next_active[idx] = @intCast(idx);
+
+        for (locals) |local| {
+            if (remaining == 0) break;
+            try self.markFrom(local, self.topology.reads_of.row(local));
+            self.marked_local = .some(local);
+            self.marked_uses = true;
+
+            var def_idx: usize = 0;
+            var last_end_key: u64 = 0;
+            for (self.mark_initial.items) |init_key| {
+                if (remaining == 0) break;
+                const r_pos: u32 = @truncate(init_key);
+                if (r_pos == 0) continue;
+                const b_prefix = init_key >> 32;
+                while (def_idx < self.mark_defs.items.len and self.mark_defs.items[def_idx] < init_key) : (def_idx += 1) {}
+                const prev_def_key = if (def_idx > 0 and (self.mark_defs.items[def_idx - 1] >> 32) == b_prefix)
+                    self.mark_defs.items[def_idx - 1]
+                else
+                    b_prefix << 32;
+                const lo_key = @max(prev_def_key, last_end_key);
+                if (lo_key < init_key) {
+                    Helper.markRange(entries.items, next_active, out_used, &remaining, lo_key, init_key, false);
+                    last_end_key = init_key;
+                }
+            }
+
+            if (remaining > 0 and self.mark_blocks.items.len > 0) {
+                for (self.mark_blocks.items) |marked_first| {
+                    if (remaining == 0) break;
+                    for (self.topology.preds.rowAt(marked_first)) |pred| {
+                        if (self.cutEdge(pred, marked_first, local)) continue;
+                        const pred_idx = self.topology.tables.stmtIndex(pred);
+                        const pred_first: u32 = @backingInt(self.topology.block_first.get(pred_idx).?);
+                        if (@backingInt(self.topology.block_last.get(self.topology.tables.stmtIndex(pred_first)).?) != pred) continue;
+                        const b_prefix = @as(u64, self.markIndex(pred_first)) << 32;
+                        const pred_pos = self.topology.block_pos[pred_idx];
+                        const hi_key = b_prefix | pred_pos;
+                        const lo_key = Helper.prevInBlock(self.mark_defs.items, hi_key) orelse b_prefix;
+                        Helper.markRange(entries.items, next_active, out_used, &remaining, lo_key, hi_key, true);
+                        if (remaining == 0) break;
+                    }
+                }
+            }
+        }
     }
 
     /// Marks the statements from which one of `among` can execute before
@@ -967,8 +1098,10 @@ pub const UseOrder = struct {
     /// before `local` is redefined. Marks are kept per block, on the block's
     /// first statement; positions inside a block are resolved by `after`.
     fn markFrom(self: *UseOrder, local: LIR.LocalId, initial: []const u32) Allocator.Error!void {
+        self.marked_local = .none;
         self.marks.reset();
         self.work.clearRetainingCapacity();
+        self.mark_blocks.clearRetainingCapacity();
         self.mark_initial.clearRetainingCapacity();
         self.mark_defs.clearRetainingCapacity();
         const unresolved = if (self.component) |component| component.unresolved else self.topology.unresolved_list;
@@ -1011,8 +1144,11 @@ pub const UseOrder = struct {
     }
 
     fn markBlock(self: *UseOrder, first: u32) Allocator.Error!void {
+        try self.work.ensureUnusedCapacity(self.allocator, 1);
+        try self.mark_blocks.ensureUnusedCapacity(self.allocator, 1);
         self.marks.insert(self.markIndex(first));
-        try self.work.append(self.allocator, first);
+        self.work.appendAssumeCapacity(first);
+        self.mark_blocks.appendAssumeCapacity(first);
     }
 
     /// A jump into a join that declares `local` as a parameter redefines
@@ -1225,6 +1361,35 @@ test "use order block queries agree with a statement-level search on random bodi
             for (members.items) |stmt| {
                 const expected = try referenceAfter(&order, &visited, &stack, @backingInt(stmt), local, &among);
                 try testing.expectEqual(expected, order.after(@backingInt(stmt), local));
+            }
+        }
+        // Batch group queries agree with per-local `usesAfter` across arbitrary local subsets.
+        const query_stmts = try allocator.alloc(u32, members.items.len);
+        defer allocator.free(query_stmts);
+        for (members.items, 0..) |stmt, idx| query_stmts[idx] = @backingInt(stmt);
+        const batch_used = try allocator.alloc(bool, members.items.len);
+        defer allocator.free(batch_used);
+        const subsets = [_][]const LIR.LocalId{
+            gen.locals[0..2],
+            gen.locals[1..4],
+            gen.locals[0..4],
+        };
+        for (subsets) |subset| {
+            var use_answers = UseAnswers.init(allocator);
+            defer use_answers.deinit();
+            order.use_answers = &use_answers;
+            defer order.use_answers = null;
+            try order.anyUsedAfterBatch(allocator, subset, query_stmts, batch_used);
+            try testing.expectEqual(@as(usize, 0), use_answers.answers.count());
+            for (query_stmts, batch_used) |stmt, actual| {
+                var expected = false;
+                for (subset) |local| {
+                    if (try order.usesAfter(stmt, local)) {
+                        expected = true;
+                        break;
+                    }
+                }
+                try testing.expectEqual(expected, actual);
             }
         }
     }
