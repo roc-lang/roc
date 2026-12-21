@@ -5,6 +5,7 @@ import pf.Fuzz
 import pf.Star
 import HoEffect
 import ListHoProbe
+import OraclePolicy
 
 ## List.map_try, map_try!, keep_if_try, keep_if_try!, fold_try and fold_try!.
 ##
@@ -543,7 +544,7 @@ zst! = |keys, rule, fail, shape| {
 	if mt != expected_m or kt != expected_k or ft != expected_f or mt_eff != expected_m or kt_eff != expected_k or ft_eff != expected_f or alias != ListHoProbe.snapshot(keys, ListHoProbe.zst, {}, shape) {
 		crash "ZST list try wrong result"
 	}
-	if res.stats.allocs + res.stats.reallocs + res.stats.requested_bytes != 0 {
+	if OraclePolicy.lss_violated(res.stats.allocs + res.stats.reallocs + res.stats.requested_bytes != 0) {
 		crash "ZST list try allocated: ${Str.inspect(res.stats)}"
 	}
 	ListHoProbe.live!(base, now, 0, || "ZST list try")
@@ -616,22 +617,26 @@ property = Fuzz.target_with!({
 		example("no failure keep none", ListHoProbe.ramp(9, 2), 0, 0),
 		example("inline and heap", [0, 1, 4, 5, 8, 255, 12, 13, 18], 4, 3),
 	],
-}).with_goals([
-	"empty",
-	"first item fails",
-	"last item fails",
-	"no item fails",
-	"failed after progress",
-	"keep all",
-	"in place",
-	"shared all kept",
-	"stopped at Err",
-	"mutant:skipped Err",
-	"mutant:last Err",
-	"mutant:state before failure",
-	"mutant:retained input",
-	"mutant:copied owned input",
-])
+}).with_goals(
+	[
+		"empty",
+		"first item fails",
+		"last item fails",
+		"no item fails",
+		"failed after progress",
+		"keep all",
+	]
+		.concat(OraclePolicy.when_lss(["in place"], []))
+		.concat([
+			"shared all kept",
+			"stopped at Err",
+			"mutant:skipped Err",
+			"mutant:last Err",
+			"mutant:state before failure",
+			"mutant:retained input",
+			"mutant:copied owned input",
+		]),
+)
 
 sample : U64 -> List(U64)
 sample = |n| List.repeat(3.U64, n).map_with_index(|x, i| x + i)

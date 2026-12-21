@@ -5782,7 +5782,9 @@ pub const ReportBuilder = struct {
     }
 
     fn buildEffectfulExpectReport(self: *Self, data: EffectfulExpect) Allocator.Error!Report {
-        return self.buildEffectCauseReport("Effectful Expect", "This expect", " while evaluating its condition.", data.region, data.cause, "Keep expect conditions pure, and test effectful behavior from a function body instead.");
+        var report = try self.buildEffectCauseReport("Effectful Expect", "This expect", " while evaluating its condition.", data.region, data.cause, "Keep expect conditions pure, and test effectful behavior from a function body instead.");
+        report.expect_performs_effects = true;
+        return report;
     }
 
     /// A report on `region` whose headline is `subject`, what makes it
