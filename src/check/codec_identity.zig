@@ -309,6 +309,7 @@ const ContentDigester = struct {
         for (calls) |call| {
             self.writeText(self.names.methodNameText(call.method));
             self.writeU32(call.method_role);
+            self.writeU32(@backingInt(call.dict_key_route));
             try self.writeType(call.dispatcher_ty);
             try self.writeType(call.callable_ty);
             try self.writeOptionalType(call.subject_ty.get());
@@ -492,7 +493,9 @@ pub fn callsEquivalent(
 ) Allocator.Error!bool {
     var comparer = Comparer{ .allocator = allocator, .types = types, .table = table, .types_eql = .alias_transparent, .type_scratch = .init(allocator) };
     defer comparer.deinit();
-    if (left.method != right.method or std.meta.activeTag(left.resolution) != std.meta.activeTag(right.resolution)) return false;
+    if (left.method != right.method or
+        left.dict_key_route != right.dict_key_route or
+        std.meta.activeTag(left.resolution) != std.meta.activeTag(right.resolution)) return false;
     try comparer.typesPair(left.dispatcher_ty, right.dispatcher_ty);
     try comparer.typesPair(left.callable_ty, right.callable_ty);
     if (!try comparer.optionalTypes(left.subject_ty.get(), right.subject_ty.get())) return false;
@@ -629,7 +632,10 @@ const Comparer = struct {
                         try self.typesPair(@field(a, field), @field(b, field));
                     }
                     for (a.callsSlice(self.table), b.callsSlice(self.table)) |ac, bc| {
-                        if (ac.method != bc.method or ac.method_role != bc.method_role or std.meta.activeTag(ac.resolution) != std.meta.activeTag(bc.resolution)) return false;
+                        if (ac.method != bc.method or
+                            ac.method_role != bc.method_role or
+                            ac.dict_key_route != bc.dict_key_route or
+                            std.meta.activeTag(ac.resolution) != std.meta.activeTag(bc.resolution)) return false;
                         try self.typesPair(ac.dispatcher_ty, bc.dispatcher_ty);
                         try self.typesPair(ac.callable_ty, bc.callable_ty);
                         if (!try self.optionalTypes(ac.subject_ty.get(), bc.subject_ty.get())) return false;

@@ -1,7 +1,7 @@
 //! A compiler driver using only the fetched package’s named modules.
 
 const std = @import("std");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const lir = @import("lir");
 const eval = @import("eval");
 const check = @import("check");
@@ -59,7 +59,7 @@ pub fn main(init: std.process.Init) SmokeError!void {
         1,
         roc_target.RocTarget.detectNative(),
         &builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, init.io),
         .lss,

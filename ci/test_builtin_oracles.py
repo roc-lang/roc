@@ -1,0 +1,215 @@
+"""Negative controls for the PR smoke gate and the coverage listing check."""
+
+import argparse
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import builtin_oracles as runner
+
+
+class GateTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        (self.root / "targets").mkdir()
+        (self.root / "targets/control.roc").write_text("app [target] {}")
+        self.row = "control targets/control.roc ff\n"
+        self.inventory = self.root / "inventory.txt"
+        self.inventory.write_text(self.row)
+        self.report = {
+            "format": "roc-star-quality/2", "target": "control", "command": "check",
+            "outcome": "passed",
+            "examples": [{
+                "name": "boundary", "outcome": "passed", "metric_valid": True,
+                "trace_rules_passed": True,
+                "observations": [{"name": "op", "complete": True}],
+            }],
+            "goals": {
+                "status": "reached", "required": True, "declared": 2,
+                "inventory": [{"name": "boundary", "reached": True},
+                              {"name": "mutant:truncated", "reached": True}],
+            },
+        }
+
+    def test_control(self):
+        self.assertEqual(list(runner.inventory(self.root)), ["control"])
+        runner.validate(self.report, "control", "check")
+
+    def test_missing_or_duplicate_target(self):
+        for rows in ["", self.row * 2]:
+            self.inventory.write_text(rows)
+            with self.assertRaises(ValueError):
+                runner.inventory(self.root)
+
+    def test_unavailable_or_invalid_archive(self):
+        with patch.object(runner, "ROOT", self.root), patch.object(runner, "CACHE", self.root):
+            with self.assertRaises(FileNotFoundError):
+                runner.dependencies()
+            vendor = self.root / "vendor"
+            vendor.mkdir()
+            (vendor / (runner.PACKAGES[0][2] + ".tar.zst")).write_bytes(b"wrong bytes")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                runner.dependencies()
+
+    def test_empty_examples(self):
+        self.report["examples"] = []
+        with self.assertRaises(ValueError):
+            runner.validate(self.report, "control", "check")
+
+    def test_invalid_observations(self):
+        for key, value in [("metric_valid", False), ("trace_rules_passed", False),
+                           ("outcome", "rejected"), ("observations", []),
+                           ("observations", [{"complete": False}])]:
+            with self.subTest(key=key), patch.dict(self.report["examples"][0], {key: value}):
+                with self.assertRaises(ValueError):
+                    runner.validate(self.report, "control", "check")
+
+    def test_unreached_goal_or_absent_mutation_check(self):
+        goals = self.report["goals"]
+        for change in [{"status": "unreached"}, {"required": False},
+                       {"inventory": goals["inventory"][:1], "declared": 1}]:
+            with patch.dict(goals, change), self.assertRaises(ValueError):
+                runner.validate(self.report, "control", "check")
+
+    def test_requires_user_measure_except_allowlist(self):
+        with patch.dict(self.report["examples"][0], {"observations": [{"name": "$property", "complete": True}]}):
+            with self.assertRaisesRegex(ValueError, "Star.measure!"):
+                runner.validate(self.report, "control", "check")
+            with patch.dict(self.report, {"target": "convNumeral"}):
+                runner.validate(self.report, "convNumeral", "check")
+
+    def test_explore_validation(self):
+        explore_report = {
+            "format": "roc-star-quality/2", "target": "control", "command": "explore",
+            "outcome": "passed",
+            "examples": [],
+            "exploration": {"status": "passed"},
+            "goals": self.report["goals"],
+        }
+        runner.validate(explore_report, "control", "explore")
+        with patch.dict(explore_report, {"exploration": {"status": "finding"}}):
+            with self.assertRaises(ValueError):
+                runner.validate(explore_report, "control", "explore")
+
+    def test_bench_detection_via_imports(self):
+        (self.root / "targets/Helper.roc").write_text("Helper :: {}.\nbench = Bench.workload({})\n")
+        (self.root / "targets/with_bench.roc").write_text("app [target] {}\nimport Helper\n")
+        (self.root / "targets/no_bench.roc").write_text("app [target] {}\n")
+        targets = {
+            "with_bench": (self.root / "targets/with_bench.roc", b"\x00"),
+            "no_bench": (self.root / "targets/no_bench.roc", b"\x00"),
+        }
+        self.assertEqual(runner.bench_targets(self.root, targets), ["with_bench"])
+
+    def test_repro_command_is_mode_aware(self):
+        crash = self.root / "explore" / "failures" / "crash-1"
+        crash.parent.mkdir(parents=True)
+        crash.write_bytes(b"123")
+        args = argparse.Namespace(
+            opt="dev", specialize="no", fuzz=True, bench=False, replay=None,
+            time=12, fail_on=None, scale=None, sizes=None,
+        )
+        repro = runner.repro_command(Path("roc"), "control", args, self.root)
+        self.assertIn("--opt dev", repro)
+        self.assertIn("--specialize no", repro)
+        self.assertIn("--fuzz --time 12 control", repro)
+        self.assertIn("--replay", repro)
+        self.assertIn("crash-1", repro)
+
+
+class CoverageTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        (self.root / "targets").mkdir()
+        for name in ["alpha", "beta"]:
+            (self.root / f"targets/{name}.roc").write_text("app [target] {}")
+        (self.root / "inventory.txt").write_text("alpha targets/alpha.roc ff\nbeta targets/beta.roc ff\n")
+        (self.root / "coverage").mkdir()
+        self.public = {"Str.concat", "U8.plus", "Crypto.SHA256.Digest.to_hex", "Try.map_ok!"}
+        self.write("a.txt", "# A comment names Nothing.real and no-target.\n"
+                            "Str.concat alpha,beta\n"
+                            "U8.plus - a concrete reason\n"
+                            "context:loop alpha\n")
+        self.write("b.txt", "Crypto.SHA256.Digest.to_hex beta\n"
+                            "Try.map_ok! alpha\n"
+                            "Str.concat beta\n")
+
+    def write(self, name, text):
+        (self.root / "coverage" / name).write_text(text)
+
+    def problems(self):
+        return runner.coverage_problems(self.root, self.public)
+
+    def assert_problem(self, line, message):
+        self.write("c.txt", line + "\n")
+        problems = self.problems()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(message, problems[0])
+
+    def test_control(self):
+        self.assertEqual(self.problems(), [])
+
+    def test_unlisted_public_function(self):
+        self.public.add("List.append")
+        self.assertEqual(self.problems(), ["List.append is listed in no coverage file"])
+
+    def test_unknown_target(self):
+        self.assert_problem("Str.concat alpha,gamma", "gamma is not a target in inventory.txt")
+        self.assert_problem("context:loop gamma", "gamma is not a target in inventory.txt")
+
+    def test_name_that_is_not_a_public_function(self):
+        for name in ["Str.concatt", "Num.U8.plus", "Encoding.JsonEncoding.parse_str", "Str"]:
+            with self.subTest(name=name):
+                self.assert_problem(f"{name} alpha", f"{name} is not a public builtin function")
+        self.assert_problem("Iter.step - a record field", "Iter.step is not a public builtin function")
+
+    def test_malformed_line(self):
+        for line in ["Str.concat", "Str.concat ", "", " Str.concat alpha", "Str.concat  alpha",
+                     "Str.concat alpha beta", "Str.concat alpha, beta", "Str.concat alpha,",
+                     "Str.concat ,alpha", "Str.concat alpha,,beta", "Str.concat\talpha"]:
+            with self.subTest(line=line):
+                self.assert_problem(line, runner.MALFORMED)
+
+    def test_exclusion_without_reason(self):
+        for line in ["U8.plus -", "U8.plus - ", "U8.plus -   "]:
+            with self.subTest(line=line):
+                self.assert_problem(line, "U8.plus is excluded without a reason")
+
+    def test_duplicate_in_one_file(self):
+        self.assert_problem("Str.concat alpha\nStr.concat - covered above", "listed twice in this file")
+
+    def test_public_builtins_from_docs(self):
+        roc = self.root / "roc"
+        roc.write_text(f"""#!{sys.executable}
+import pathlib, sys
+out = pathlib.Path(sys.argv[3].removeprefix("--output="))
+assert sys.argv[1:3] == ["docs", "--builtins"], sys.argv
+pages = {{
+    "Str": '<article class="entry entry-value" id="concat">'
+           '<article class="entry entry-type" id="Utf8Problem">'
+           '<article class="entry entry-value" id="Utf8Problem.is_eq">',
+    "Num": '<article class="entry entry-type" id="U8"><article class="entry entry-value" id="U8.plus">',
+    "Try": '<article class="entry entry-value" id="map_ok!">',
+}}
+for page, text in pages.items():
+    (out / page).mkdir(parents=True)
+    (out / page / "index.html").write_text(text)
+(out / "index.html").write_text('<article class="entry entry-value" id="stray">')
+""")
+        roc.chmod(roc.stat().st_mode | stat.S_IXUSR)
+        self.assertEqual(runner.public_builtins(roc, self.root / "docs"),
+                         {"Str.concat", "Str.Utf8Problem.is_eq", "U8.plus", "Try.map_ok!"})
+        roc.write_text(f"#!{sys.executable}\n")
+        with self.assertRaisesRegex(ValueError, "documented no values"):
+            runner.public_builtins(roc, self.root / "empty")
+
+
+if __name__ == "__main__":
+    unittest.main()

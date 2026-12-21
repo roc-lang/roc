@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const base = @import("base");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const eval = @import("eval");
 const lir = @import("lir");
 const roc_target = @import("roc_target");
@@ -226,7 +226,7 @@ test "a build evaluates every compile-time value and materializes the ones its p
         1,
         roc_target.RocTarget.detectNative(),
         &builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         ctx,
         .lss,
@@ -322,7 +322,7 @@ test "one evaluated root has one completed-value slot however many places read i
         1,
         roc_target.RocTarget.detectNative(),
         &builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         CoreCtx.os(allocator, allocator, io),
         .lss,
@@ -444,7 +444,7 @@ test "a separate compile-time consumer lowers no runtime-only procedure" {
         1,
         roc_target.RocTarget.detectNative(),
         &builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         CoreCtx.os(allocator, allocator, io),
         .lss,
@@ -534,7 +534,7 @@ test "a separate runtime consumer keeps the producer's root order and test-plan 
         1,
         roc_target.RocTarget.detectNative(),
         &builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         CoreCtx.os(allocator, allocator, io),
         .lss,

@@ -1609,6 +1609,16 @@ pub const GeneratedCodecCallResolution = union(enum(u8)) {
     forwarded: u32,
 };
 
+/// Explicit key-encoding/decoding route recorded by the checker for a
+/// generated `Dict` codec call so lowering never re-infers key routes from
+/// post-check shapes.
+pub const DictKeyRoute = enum(u32) {
+    none = 0,
+    scalar_key = 1,
+    unit_tag_key = 2,
+    codec_with_key_start = 3,
+};
+
 /// One exact method edge inside a compiler-generated parser or encoder.
 pub const GeneratedCodecCall = struct {
     method: canonical.MethodNameId,
@@ -1619,11 +1629,12 @@ pub const GeneratedCodecCall = struct {
     dispatcher_ty: CheckedTypeId,
     callable_ty: CheckedTypeId,
     subject_ty: collections.OptionalId(CheckedTypeId) = .none,
+    dict_key_route: DictKeyRoute = .none,
     resolution: GeneratedCodecCallResolution = .pending,
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(GeneratedCodecCall) == 28);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(GeneratedCodecCall) == 32);
 }
 
 /// Exact checked contract for one compiler-generated codec instantiation.
@@ -2203,6 +2214,12 @@ pub const StaticDispatchPlanTable = struct {
                     .dispatcher_ty = dispatcher_ty,
                     .callable_ty = callable_ty,
                     .subject_ty = .of(subject_ty),
+                    .dict_key_route = switch (@as(ModuleEnv.GeneratedCodecCall.DictKeyRoute, @fromBackingInt(@intCast(call.dict_key_route)))) {
+                        .none => .none,
+                        .scalar_key => .scalar_key,
+                        .unit_tag_key => .unit_tag_key,
+                        .codec_with_key_start => .codec_with_key_start,
+                    },
                 });
             }
             try generated_codec_derivations.append(allocator, .{
