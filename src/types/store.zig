@@ -3156,7 +3156,10 @@ pub const Store = struct {
     }
 
     /// Record the kind of a variable used as an extension. Aliases are
-    /// transparent; a known non-row is rejected by the annotation checker.
+    /// transparent; a known non-row is rejected by the annotation checker. A
+    /// flex that must stay a record row keeps that requirement: relating it
+    /// to the tag row's other uses reports the conflict. A rigid can hold
+    /// both, and checking rejects the tag row (`validateSettledValueRows`).
     pub fn requireTagRow(self: *Self, target_var: Var) Allocator.Error!void {
         return self.requireTagRowWith(.plain, target_var);
     }
@@ -3173,6 +3176,7 @@ pub const Store = struct {
             const resolved = self.resolveVarWord(current);
             const flags = resolved.word.flags();
             if (flags.requires_tag_row) return;
+            if (flags.requires_record_row and resolved.word.kind == .flex) return;
             switch (resolved.word.kind) {
                 .alias => current = self.aliasBackingVarAt(resolved.desc_idx),
                 .rigid, .flex, .tag_union => {
@@ -3183,6 +3187,45 @@ pub const Store = struct {
                     return;
                 },
                 .field_presence, .err, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => return,
+            }
+        }
+    }
+
+    /// Record that a variable ending a record row is also named as a value
+    /// (`DescriptorFlags.requires_record_row`): a record pattern's `..rest`
+    /// binder, or a type variable an annotation writes after a record's `..`.
+    /// Aliases are transparent. An uncommitted record tail is a record row
+    /// already, and a flex that must stay a tag row keeps that requirement:
+    /// relating it to the record's other uses reports the conflict. A rigid
+    /// can hold both, and checking rejects the tag row
+    /// (`validateSettledValueRows`).
+    pub fn requireRecordRow(self: *Self, target_var: Var) Allocator.Error!void {
+        return self.requireRecordRowWith(.plain, target_var);
+    }
+
+    /// `requireRecordRow` written by the unifier (see `WriteFamily`).
+    pub fn unifierRequireRecordRow(self: *Self, target_var: Var) Allocator.Error!void {
+        return self.requireRecordRowWith(.unifier, target_var);
+    }
+
+    fn requireRecordRowWith(self: *Self, comptime family: WriteFamily, target_var: Var) Allocator.Error!void {
+        var current = target_var;
+        var remaining = self.len();
+        while (remaining > 0) : (remaining -= 1) {
+            const resolved = self.resolveVarWord(current);
+            const flags = resolved.word.flags();
+            if (flags.requires_record_row) return;
+            if (flags.requires_tag_row and resolved.word.kind == .flex) return;
+            switch (resolved.word.kind) {
+                .alias => current = self.aliasBackingVarAt(resolved.desc_idx),
+                .rigid, .flex => {
+                    if (flags.uncommitted_record_tail or flags.frozen) return;
+                    var word = resolved.word;
+                    word.setFlag(.requires_record_row, true);
+                    try self.setDescWord(family, resolved.desc_idx, word);
+                    return;
+                },
+                .field_presence, .err, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union, .empty_tag_union => return,
             }
         }
     }
@@ -4505,6 +4548,11 @@ pub const Store = struct {
             (a_flags.annotation_tag_ext or b_flags.annotation_tag_ext);
         flags.bounded_row_ext = a_flags.bounded_row_ext or b_flags.bounded_row_ext;
         flags.requires_tag_row = a_flags.requires_tag_row or b_flags.requires_tag_row;
+        // An uncommitted record tail is a record row already, and a class
+        // that became structure is whatever row it is.
+        flags.requires_record_row = (merged_kind == .flex or merged_kind == .rigid) and
+            (a_flags.requires_record_row or b_flags.requires_record_row) and
+            !(merged_kind == .flex and (a_flags.uncommitted_record_tail or b_flags.uncommitted_record_tail));
         flags.host_fixed_row = a_flags.host_fixed_row or b_flags.host_fixed_row;
         // A rejected dispatch edge is a fact about the constraint callable's
         // equivalence class, so merging two classes rejects the result if
@@ -4858,6 +4906,16 @@ pub const Store = struct {
         /// `DescStore.err_written` of `descs`, as 0 or 1.
         descs_err_written: u8,
         _padding: [6]u8 = @splat(0),
+
+        /// Each slot has one union rank and each descriptor one root meta,
+        /// so those lists grow in lockstep. Checked by
+        /// `validateSerializedRelocations`, which only Debug builds run over
+        /// cache entries (`base.checks_cache_contents`), where a failure is a
+        /// compiler invariant. Constant time.
+        pub fn validateShape(self: *const Serialized) error{CorruptArtifact}!void {
+            if (self.union_ranks.len != self.slots.words.len) return error.CorruptArtifact;
+            if (self.root_metas.len() != self.descs.backing.len()) return error.CorruptArtifact;
+        }
 
         /// Serialize a Store into this Serialized struct, appending data to the writer
         pub fn serialize(
@@ -7176,6 +7234,44 @@ test "Store.Serialized roundtrip" {
     try std.testing.expectEqual(@as(usize, 2), writable_fields.len);
     try std.testing.expectEqual(null, writable_fields.items(.presence)[0].presenceVar());
     try std.testing.expectEqual(field_presence, writable_fields.items(.presence)[1].presenceVar());
+}
+
+test "debug cache checks report a Store.Serialized whose lockstep lists differ in length" {
+    const gpa = std.testing.allocator;
+    const CompactWriter = collections.CompactWriter;
+
+    var store = try Store.init(gpa);
+    defer store.deinit();
+    const flex = try store.fresh();
+    _ = try store.freshFromContent(Content{ .structure = .empty_record });
+    _ = try store.freshRedirect(flex);
+
+    var writer = CompactWriter.init();
+    defer writer.deinit(gpa);
+    const header = try writer.appendAlloc(gpa, Store.Serialized);
+    try header.serialize(&store, gpa, &writer);
+    const bytes = try gpa.alignedAlloc(u8, CompactWriter.SERIALIZATION_ALIGNMENT, writer.total_bytes);
+    defer gpa.free(bytes);
+    _ = try writer.writeToBuffer(bytes);
+    const loaded: *Store.Serialized = @ptrCast(@alignCast(bytes.ptr));
+    try collections.validateSerializedRelocations(Store.Serialized, loaded, bytes.len);
+
+    // A header a writer bug left with a slot without a union rank. The
+    // shortened list still lies inside the buffer, so only the shape check
+    // reports it.
+    loaded.union_ranks.len -= 1;
+    loaded.union_ranks.capacity -= 1;
+    try std.testing.expectError(error.CorruptArtifact, collections.validateSerializedRelocations(Store.Serialized, loaded, bytes.len));
+    loaded.union_ranks.len += 1;
+    loaded.union_ranks.capacity += 1;
+
+    // A header a writer bug left with a descriptor without a root meta,
+    // every root meta column shortened alike.
+    inline for (comptime std.meta.fieldNames(@TypeOf(loaded.root_metas.columns))) |name| {
+        @field(loaded.root_metas.columns, name).len -= 1;
+        @field(loaded.root_metas.columns, name).capacity -= 1;
+    }
+    try std.testing.expectError(error.CorruptArtifact, collections.validateSerializedRelocations(Store.Serialized, loaded, bytes.len));
 }
 
 test "Store.Serialized bytes are a function of the stored types" {

@@ -2,6 +2,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import pf.Target
+import OraclePolicy
 import numFromStrPrefix/JsonGrammar as JsonGrammar
 import numFromStrPrefix/NumText as NumText
 import WholeNumber
@@ -187,7 +188,7 @@ JsonScalar :: {}.{
 					Ok(v) => Decoded(render(v))
 					Err(InvalidJson(_)) => Invalid
 				}
-				failure = judge(expected, actual, n, stats.allocs + stats.reallocs, stats.requested_bytes)
+				failure = judge(expected, actual, n, OraclePolicy.measured_allocations(stats.allocs + stats.reallocs), OraclePolicy.measured_allocations(stats.requested_bytes))
 				if failure != Correct {
 					crash "${name}(${Str.inspect(input)}): ${Str.inspect(failure)}, expected ${Str.inspect(expected)}, got ${Str.inspect(actual)}"
 				}
@@ -201,7 +202,7 @@ JsonScalar :: {}.{
 					Ok(v) => Decoded(render(v))
 					Err(InvalidJson(_)) => Invalid
 				}
-				if judge(expected, slice_actual, n, slice_res.stats.allocs + slice_res.stats.reallocs, slice_res.stats.requested_bytes) != Correct or slice_owner.to_utf8() != slice_snap {
+				if judge(expected, slice_actual, n, OraclePolicy.measured_allocations(slice_res.stats.allocs + slice_res.stats.reallocs), OraclePolicy.measured_allocations(slice_res.stats.requested_bytes)) != Correct or slice_owner.to_utf8() != slice_snap {
 					crash "${name} slice(${Str.inspect(input)}) failed or mutated owner"
 				}
 				spare = Str.with_capacity(n + 32).concat(input)
@@ -210,7 +211,7 @@ JsonScalar :: {}.{
 					Ok(v) => Decoded(render(v))
 					Err(InvalidJson(_)) => Invalid
 				}
-				if judge(expected, spare_actual, n, spare_res.stats.allocs + spare_res.stats.reallocs, spare_res.stats.requested_bytes) != Correct {
+				if judge(expected, spare_actual, n, OraclePolicy.measured_allocations(spare_res.stats.allocs + spare_res.stats.reallocs), OraclePolicy.measured_allocations(spare_res.stats.requested_bytes)) != Correct {
 					crash "${name} spare(${Str.inspect(input)}) failed"
 				}
 
@@ -228,10 +229,10 @@ JsonScalar :: {}.{
 						# The builder starts with room for inline numbers. A Dec
 						# can also require a heap string. Escaping a string expands
 						# each control byte to at most six ASCII bytes.
-						if cost.allocs > 4 or cost.requested_bytes > 16 * encoded.count_utf8_bytes() + 256 {
+						if OraclePolicy.lss_violated(cost.allocs > 4 or cost.requested_bytes > 16 * encoded.count_utf8_bytes() + 256) {
 							crash "JSON encoding exceeded its output budget"
 						}
-						if name == "jsonToU64" and cost.allocs + cost.reallocs > 1 {
+						if OraclePolicy.lss_violated(name == "jsonToU64" and cost.allocs + cost.reallocs > 1) {
 							crash "U64 JSON encoding used more than one allocation"
 						}
 						if reference(encoded) != expected or parse(encoded).map_ok(render) != Ok(render(decoded)) {

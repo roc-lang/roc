@@ -824,6 +824,7 @@ const CustomCase = enum {
     glue_dev_without_temp_env,
     glue_c_header,
     glue_c_header_compiles,
+    glue_c_boxed_enum_record_field,
     glue_zig,
     glue_zig_compiles,
     glue_zig_opaque_box,
@@ -860,6 +861,7 @@ const CustomCase = enum {
     glue_symbols_zig,
     glue_symbols_c,
     glue_single_tag_multi_payload,
+    glue_tag_discriminant_padding,
     glue_zero_sized_values,
     glue_opaque_ownership,
     glue_application_only_requires,
@@ -1146,6 +1148,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .glue_dev_without_temp_env,
         .glue_c_header,
         .glue_c_header_compiles,
+        .glue_c_boxed_enum_record_field,
         .glue_zig,
         .glue_zig_compiles,
         .glue_zig_opaque_box,
@@ -1182,6 +1185,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .glue_symbols_zig,
         .glue_symbols_c,
         .glue_single_tag_multi_payload,
+        .glue_tag_discriminant_padding,
         .glue_zero_sized_values,
         .glue_opaque_ownership,
         .glue_application_only_requires,
@@ -1910,6 +1914,10 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "issue 13670: a JSON record field of the wrong kind reports the expected and found kinds (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_13670_json_wrong_field_type.roc", .stdout_exact = "wrong field: Err(InvalidJson(\"Expected a number, but found a string\"))\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13670: a JSON record field of the wrong kind reports the expected and found kinds (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/issue_13670_json_wrong_field_type.roc", .stdout_exact = "wrong field: Err(InvalidJson(\"Expected a number, but found a string\"))\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13670: a JSON record field of the wrong kind reports the expected and found kinds (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/issue_13670_json_wrong_field_type.roc", .stdout_exact = "wrong field: Err(InvalidJson(\"Expected a number, but found a string\"))\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13687: a recursive union child of a function-holding constant reads back as its own tag (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/issue_13687_recursive_union_child_of_function_constant.roc", .stdout_exact = "Show(1, Text(x))\nShow(1, Text(x))\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13687: a recursive union child of a function-holding constant reads back as its own tag (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_13687_recursive_union_child_of_function_constant.roc", .stdout_exact = "Show(1, Text(x))\nShow(1, Text(x))\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13687: a recursive union child of a function-holding constant reads back as its own tag (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/issue_13687_recursive_union_child_of_function_constant.roc", .stdout_exact = "Show(1, Text(x))\nShow(1, Text(x))\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13687: a recursive union child of a function-holding constant reads back as its own tag (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/issue_13687_recursive_union_child_of_function_constant.roc", .stdout_exact = "Show(1, Text(x))\nShow(1, Text(x))\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12718: JSON parse of a record with a Dict field (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/issue_12718_json_record_dict_field.roc", .stdout_exact = "ok 0\nok 0\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12718: JSON parse of a record with a Dict field (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_12718_json_record_dict_field.roc", .stdout_exact = "ok 0\nok 0\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12718: JSON parse of a record with a Dict field (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/issue_12718_json_record_dict_field.roc", .stdout_exact = "ok 0\nok 0\n" } } },
@@ -2445,6 +2453,10 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "issue 12739: methods bound to imported functions follow alias chains, where clauses, and third modules (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/issue_12739_imported_method_chains.roc", .stdout_exact = "<rows 1> <rows 1> [<rows 1>, <rows 1>] <thing 7> False <thing 7> plain\n", .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12739: methods bound to imported functions follow alias chains, where clauses, and third modules (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_12739_imported_method_chains.roc", .stdout_exact = "<rows 1> <rows 1> [<rows 1>, <rows 1>] <thing 7> False <thing 7> plain\n", .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12739: methods bound to imported functions follow alias chains, where clauses, and third modules (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_12739_imported_method_chains.roc", .stdout_exact = "<rows 1> <rows 1> [<rows 1>, <rows 1>] <thing 7> False <thing 7> plain\n", .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13580: an expression whose requirement is a parameter of its definition's scheme is not hoisted into a compile-time root (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/echo/issue_13580_hoisted_scheme_evidence.roc", .stdout_exact = "rows\n", .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13580: an expression whose requirement is a parameter of its definition's scheme is not hoisted into a compile-time root (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/issue_13580_hoisted_scheme_evidence.roc", .stdout_exact = "rows\n", .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13580: an expression whose requirement is a parameter of its definition's scheme is not hoisted into a compile-time root (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_13580_hoisted_scheme_evidence.roc", .stdout_exact = "rows\n", .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13580: an expression whose requirement is a parameter of its definition's scheme is not hoisted into a compile-time root (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_13580_hoisted_scheme_evidence.roc", .stdout_exact = "rows\n", .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12739: a top-level method bound to a computed callable is called through its compile-time value (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/echo/issue_12739_computed_method.roc", .stdout_exact = "computed 1 computed 1 False computed 1 <computed 1> [computed 1] plain plain [plain]\n", .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12739: a top-level method bound to a computed callable is called through its compile-time value (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/issue_12739_computed_method.roc", .stdout_exact = "computed 1 computed 1 False computed 1 <computed 1> [computed 1] plain plain [plain]\n", .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12739: a top-level method bound to a computed callable is called through its compile-time value (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_12739_computed_method.roc", .stdout_exact = "computed 1 computed 1 False computed 1 <computed 1> [computed 1] plain plain [plain]\n", .not_contains = &no_panic_or_invariant_needles } } },
@@ -3470,6 +3482,7 @@ const glue_cases = [_]CliCase{
     .{ .id = 0, .suite = .glue, .name = "glue command succeeds without temp environment variables", .skip = .{ .windows = "Windows requires TEMP or TMP" }, .body = .{ .custom = .glue_dev_without_temp_env } },
     .{ .id = 0, .suite = .glue, .name = "glue command with CGlue generates expected C header", .body = .{ .custom = .glue_c_header } },
     .{ .id = 0, .suite = .glue, .name = "glue command generated C header compiles with zig cc", .body = .{ .custom = .glue_c_header_compiles } },
+    .{ .id = 0, .suite = .glue, .name = "issue 13726: generated C header compiles when a record holds a Box of a payload-free tag union", .body = .{ .custom = .glue_c_boxed_enum_record_field } },
     .{ .id = 0, .suite = .glue, .name = "glue regression: ZigGlue succeeds on fx platform", .body = .{ .custom = .glue_zig } },
     .{ .id = 0, .suite = .glue, .name = "glue command generated Zig compiles with zig build-obj", .body = .{ .custom = .glue_zig_compiles } },
     .{ .id = 0, .suite = .glue, .name = "glue regression: ZigGlue uses RocBox for opaque boxed app types", .body = .{ .custom = .glue_zig_opaque_box } },
@@ -3506,6 +3519,7 @@ const glue_cases = [_]CliCase{
     .{ .id = 0, .suite = .glue, .name = "ZigGlue rejects a linker symbol it cannot declare", .body = .{ .custom = .glue_symbols_zig } },
     .{ .id = 0, .suite = .glue, .name = "CGlue rejects a linker symbol it cannot declare", .body = .{ .custom = .glue_symbols_c } },
     .{ .id = 0, .suite = .glue, .name = "issue 13348: a one-tag union with several payloads is a struct of them in every generator", .body = .{ .custom = .glue_single_tag_multi_payload } },
+    .{ .id = 0, .suite = .glue, .name = "issue 13716: a tag union whose discriminant sits in its payload padding has Roc's layout in every generator", .body = .{ .custom = .glue_tag_discriminant_padding } },
     .{ .id = 0, .suite = .glue, .name = "glue regression: a zero-sized value is no parameter, result, or struct member in any generator", .body = .{ .custom = .glue_zero_sized_values } },
     .{ .id = 0, .suite = .glue, .name = "glue regression: a value holding an opaque Roc value has no host release in any generator", .body = .{ .custom = .glue_opaque_ownership } },
     .{ .id = 0, .suite = .glue, .name = "issue 11504: application requirements are not glue roots", .body = .{ .custom = .glue_application_only_requires } },
@@ -3606,6 +3620,10 @@ const invalid_llvm_debug_info_needles = [_]OutputNeedle{
 };
 
 const subcommand_cases = [_]CliCase{
+    .{ .id = 0, .suite = .subcommands, .name = "destructured scheme miss is validated even without binders", .body = .{ .command = .{ .args = &.{ "check", "--no-cache" }, .roc_file = "test/cli/DestructureSchemeMiss.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "non exhaustive destructure" }, .{ .stream = .stderr, .text = "discovered empirically" } }, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "destructured scheme uses and validation (LSS)", .backend = .dev, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/DestructureSchemeUses.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (9) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "destructured scheme uses and validation (Boxy)", .backend = .dev, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/DestructureSchemeUses.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (9) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "destructured scheme equal instances share a Boxy module-unit restore", .backend = .dev, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no" }, .roc_file = "test/cli/DestructureSchemeUses.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (9) tests passed" }} } } },
     // The pinned published platform emits warnings (exit 2), but must finish building.
     .{ .id = 0, .suite = .subcommands, .name = "issue 13056: published empty worker preparation builds without initializing its view", .backend = .dev, .timeout_ms = 600_000, .body = .{ .command = .{ .args = &.{ "build", "--opt=dev", "--specialize=yes", "--no-cache", "--target=arm64mac", "--output=issue-13056" }, .roc_file = "test/repros/issue-13056/main.roc", .exit = .{ .code = 2 }, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "SIGSEGV" }, .{ .stream = .stderr, .text = "declaration fixture unexpectedly initialized" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl multiline string definition retains every line", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "str =\n  \\\\first line\n  \\\\second line\nstr\n", .stdout_exact = "assigned `str`\n\"first line\nsecond line\"\n", .stderr_exact = "" } } },
@@ -4144,6 +4162,11 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "every read of a polymorphic constant names its instance (dev)", .backend = .dev, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--no-cache" }, .roc_file = "test/cli/PolymorphicConstantInstanceReads.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (4) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "every read of a polymorphic constant names its instance (boxy interpreter)", .backend = .interpreter, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/PolymorphicConstantInstanceReads.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (4) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "every read of a polymorphic constant names its instance (boxy dev)", .backend = .dev, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/PolymorphicConstantInstanceReads.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (4) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "top-level polymorphic destructuring, weak destructures, and effectful closure reads (interpreter)", .backend = .interpreter, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter", "--no-cache" }, .roc_file = "test/cli/PolymorphicConstantDestructure.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (13) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "top-level polymorphic destructuring, weak destructures, and effectful closure reads (dev)", .backend = .dev, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--no-cache" }, .roc_file = "test/cli/PolymorphicConstantDestructure.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (13) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "top-level polymorphic destructuring, weak destructures, and effectful closure reads (boxy interpreter)", .backend = .interpreter, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/PolymorphicConstantDestructure.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (13) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "top-level polymorphic destructuring, weak destructures, and effectful closure reads (boxy dev)", .backend = .dev, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/PolymorphicConstantDestructure.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (13) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "top-level polymorphic destructuring, weak destructures, and effectful closure reads (check)", .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "check", "--no-cache" }, .roc_file = "test/cli/PolymorphicConstantDestructure.roc", .exit = .success, .not_contains = &.{ .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "a local name for an imported constant holding generic functions reads it at each use (interpreter)", .backend = .interpreter, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter", "--no-cache" }, .roc_file = "test/cli/ImportedGenericLocalAlias.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (10) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "a local name for an imported constant holding generic functions reads it at each use (dev)", .backend = .dev, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--no-cache" }, .roc_file = "test/cli/ImportedGenericLocalAlias.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (10) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "a local name for an imported constant holding generic functions reads it at each use (boxy interpreter)", .backend = .interpreter, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/ImportedGenericLocalAlias.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (10) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
@@ -8410,6 +8433,7 @@ fn runCustomCase(
         .glue_dev_without_temp_env => customGlueDevWithoutTempEnv(io, allocator, &env, &timer, timeout_ms),
         .glue_c_header => customGlueCHeader(io, allocator, &env, &timer, timeout_ms),
         .glue_c_header_compiles => customGlueCHeaderCompiles(io, allocator, &env, &timer, timeout_ms),
+        .glue_c_boxed_enum_record_field => customGlueCBoxedEnumRecordField(io, allocator, &env, &timer, timeout_ms),
         .glue_zig => customGlueZig(io, allocator, &env, &timer, timeout_ms),
         .glue_zig_compiles => customGlueZigCompiles(io, allocator, &env, &timer, timeout_ms),
         .glue_zig_opaque_box => customGlueZigOpaqueBox(io, allocator, &env, &timer, timeout_ms),
@@ -8446,6 +8470,7 @@ fn runCustomCase(
         .glue_symbols_zig => customGlueSymbolsZig(io, allocator, &env, &timer, timeout_ms),
         .glue_symbols_c => customGlueSymbolsC(io, allocator, &env, &timer, timeout_ms),
         .glue_single_tag_multi_payload => customGlueSingleTagMultiPayload(io, allocator, &env, &timer, timeout_ms),
+        .glue_tag_discriminant_padding => customGlueTagDiscriminantPadding(io, allocator, &env, &timer, timeout_ms),
         .glue_zero_sized_values => customGlueZeroSizedValues(io, allocator, &env, &timer, timeout_ms),
         .glue_opaque_ownership => customGlueOpaqueOwnership(io, allocator, &env, &timer, timeout_ms),
         .glue_application_only_requires => customGlueApplicationOnlyRequires(io, allocator, &env, &timer, timeout_ms),
@@ -23597,6 +23622,30 @@ fn customGlueMutuallyRecursiveGenerics(io: std.Io, allocator: Allocator, env: *c
     return null;
 }
 
+fn customGlueTagDiscriminantPadding(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    // Issue 13716: on 64-bit targets `Try(Dec, Str)` has a 24-byte `Str`
+    // payload and a 16-byte, 16-aligned `Dec` payload. Roc places the
+    // discriminant at offset 24, inside the payload's alignment padding, so the
+    // whole union is 32 bytes. Every generator must describe that layout; each
+    // generated file asserts it, and the Zig checks below state it again.
+    if (checkGlueOutput(io, allocator, env, timer, timeout_ms, "test/glue/tag-discriminant-padding/main.roc", .{
+        .zig = &.{},
+        .c = &.{},
+        .rust = &.{},
+        .zig_checks =
+        \\const Entry = @typeInfo(@TypeOf(abi.entry_0)).@"fn".return_type.?;
+        \\comptime {
+        \\    if (@sizeOf(usize) == 8) {
+        \\        if (@sizeOf(Entry) != 32) @compileError("Try(Dec, Str) must be 32 bytes on 64-bit targets");
+        \\        if (@alignOf(Entry) != 16) @compileError("Try(Dec, Str) must be 16-aligned on 64-bit targets");
+        \\        if (@offsetOf(Entry, "tag") != 24) @compileError("Try(Dec, Str) must store its tag at offset 24 on 64-bit targets");
+        \\    }
+        \\}
+        ,
+    })) |failure| return failure;
+    return null;
+}
+
 fn customGlueSingleTagMultiPayload(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
     // Issue 13348: a union with one tag stores no discriminant, so the host
     // holds exactly its payloads. With several payloads that is a struct of
@@ -24222,6 +24271,53 @@ fn customGlueCHeader(io: std.Io, allocator: Allocator, env: *const CaseEnv, time
         return customInfraFailure(allocator, timer, "failed to read expected C header: {}", .{err});
     if (!std.mem.eql(u8, generated, expected)) {
         return customFailure(allocator, timer, "generated C header mismatch: expected {d} bytes, got {d}", .{ expected.len, generated.len });
+    }
+    return null;
+}
+
+fn customGlueCBoxedEnumRecordField(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    // Repro for https://github.com/roc-lang/roc/issues/13726
+    // A record holding `Box([A, B])` names the payload-free union's typedef in
+    // its struct body, so the generated header must declare that typedef before
+    // the struct and compile cleanly with a C compiler.
+    const output_dir = createWorkSubdir(io, allocator, env, "c-boxed-enum-record-field-out") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create glue output dir: {}", .{err});
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "glue", "src/glue/src/CGlue.roc", output_dir, "test/glue/boxed-enum-record-field/main.roc" },
+        .not_contains = &.{ .{ .stream = .stderr, .text = "PANIC" }, .{ .stream = .stderr, .text = "unreachable" } },
+    })) |failure| return failure;
+
+    const test_c_content =
+        \\#include "roc_platform_abi.h"
+        \\int main(void) { return 0; }
+        \\
+    ;
+    const test_c_path = std.fs.path.join(allocator, &.{ output_dir, "check.c" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate test C path: {}", .{err});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = test_c_path, .data = test_c_content }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write test C file: {}", .{err});
+    const include_flag = std.fmt.allocPrint(allocator, "-I{s}", .{output_dir}) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate include flag: {}", .{err});
+
+    for ([_][]const u8{ "x86_64-linux-musl", "wasm32-freestanding" }) |target| {
+        const object_name = std.fmt.allocPrint(allocator, "check-{s}.o", .{target}) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate object name: {}", .{err});
+        const object_path = std.fs.path.join(allocator, &.{ output_dir, object_name }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate object path: {}", .{err});
+        if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{
+            "zig",
+            "cc",
+            "-c",
+            "-std=c11",
+            "-Wall",
+            "-Werror",
+            "-target",
+            target,
+            include_flag,
+            test_c_path,
+            "-o",
+            object_path,
+        }, project_root_path, .{ .args = &.{} })) |failure| return failure;
     }
     return null;
 }
