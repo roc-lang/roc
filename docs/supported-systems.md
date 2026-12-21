@@ -65,7 +65,8 @@ A platform chooses which of these targets it supports, and its host can need
 more than this table says, such as a newer operating system or a shared library.
 Check your platform's documentation too.
 
-Programs for the `arm32*` targets can only be built with `--opt=dev`.
+Programs for the `arm32*` targets can only be built with `--opt=dev`, which is
+their default.
 
 ### CPU Levels
 
