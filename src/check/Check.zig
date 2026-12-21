@@ -29550,11 +29550,35 @@ fn stepOwnersGen(self: *Self, frame: *OwnersGenFrame) std.mem.Allocator.Error!Ty
                 .w_method => |method| {
                     _ = try self.problems.appendProblem(.{ .where_clause_receiver_not_introduced = .{
                         .type_var_name = type_var_name,
-                        .method_name = method.method_name,
+                        .requirement = .{ .method = method.method_name },
                         .region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(where_idx)),
                     } });
                 },
-                .w_alias, .w_malformed => {},
+                .w_alias => |alias| {
+                    const alias_name = switch (self.cir.store.getTypeAnno(alias.alias)) {
+                        .lookup => |lookup| lookup.name,
+                        .apply => |apply| apply.name,
+                        // Canonicalization already reported why this name has
+                        // no referent.
+                        .malformed => continue,
+                        .rigid_var,
+                        .rigid_var_lookup,
+                        .underscore,
+                        .tag_union,
+                        .tag,
+                        .tuple,
+                        .record,
+                        .@"fn",
+                        .parens,
+                        => unreachable, // canonicalization only builds a name reference here
+                    };
+                    _ = try self.problems.appendProblem(.{ .where_clause_receiver_not_introduced = .{
+                        .type_var_name = type_var_name,
+                        .requirement = .{ .where_alias = alias_name },
+                        .region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(where_idx)),
+                    } });
+                },
+                .w_malformed => {},
             }
         }
     }

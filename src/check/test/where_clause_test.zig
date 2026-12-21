@@ -692,6 +692,56 @@ test "where alias - constraints apply to the referencing signature" {
     try test_env.assertLastDefType("a -> Str where [a.to_str : a -> Str]");
 }
 
+test "where alias - an unbound receiver is reported" {
+    const source =
+        \\Wrap(x) := [W(x)]
+        \\
+        \\x.Wrapped(w) : where [x.wrap : w -> x]
+        \\
+        \\f : {} -> Str where [a.Wrapped(Wrap(Str))]
+        \\f = |_| "hi"
+    ;
+    var test_env = try TestEnv.init("UnboundWhereAliasReceiver", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeProblemMsgContains(
+        "Unbound Where Receiver",
+        "The type variable `a` is not introduced by this annotation's type or a connected method constraint, so this where clause cannot add the `Wrapped` requirements to it.",
+    );
+}
+
+test "where alias - body-local nominal naming an unbound receiver reports it" {
+    const source =
+        \\Wrap(x) := [W(x)]
+        \\
+        \\x.Wrapped(w) : where [x.wrap : w -> x]
+        \\
+        \\f : {} -> {} where [a.Wrapped(Wrap(e))]
+        \\f = |_| {
+        \\    U := [A(a), B(e)]
+        \\    {}
+        \\}
+    ;
+    var test_env = try TestEnv.init("NominalNamesUnboundWhereAliasReceiver", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Unbound Where Receiver");
+}
+
+test "where clause - an unbound method receiver names the method" {
+    const source =
+        \\f : {} -> {} where [a.n : a]
+        \\f = |_| {}
+    ;
+    var test_env = try TestEnv.init("UnboundWhereMethodReceiver", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeProblemMsgContains(
+        "Unbound Where Receiver",
+        "The type variable `a` is not introduced by this annotation's type or a connected method constraint, so this where clause cannot add the `n` method to it.",
+    );
+}
+
 test "where alias - naming another where alias applies both constraint sets" {
     const source =
         \\a.Showable : where [a.to_str : a -> Str]
