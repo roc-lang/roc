@@ -22,14 +22,14 @@ digits! = |items| {
 take_items! : () => U64
 take_items! = || {
 	taken : Box({ items : Iter(U8) })
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	digits!(Box.unbox(taken).items)
 }
 
 take_tagged! : () => (U64, Str)
 take_tagged! = || {
 	taken : Box({ items : Iter(U8), tag : Str })
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	state = Box.unbox(taken)
 	(digits!(state.items), state.tag)
 }
@@ -37,7 +37,7 @@ take_tagged! = || {
 take_nested! : () => (U64, U8)
 take_nested! = || {
 	taken : Box({ outer : { items : Iter(U8) }, count : U8 })
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	state = Box.unbox(taken)
 	(digits!(state.outer.items), state.count)
 }
@@ -45,7 +45,7 @@ take_nested! = || {
 take_wrapped! : () => U64
 take_wrapped! = || {
 	taken : Box([Wrap({ items : Iter(U8) })])
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	match Box.unbox(taken) {
 		Wrap(state) => digits!(state.items)
 	}
@@ -54,7 +54,7 @@ take_wrapped! = || {
 take_list! : () => U64
 take_list! = || {
 	taken : Box(List({ items : Iter(U8) }))
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	var $digits = 0
 	for state in Box.unbox(taken) {
 		$digits = $digits * 100 + digits!(state.items)
@@ -65,7 +65,7 @@ take_list! = || {
 take_stream! : () => U64
 take_stream! = || {
 	taken : Box({ items : Stream(U8) })
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	var $digits = 0
 	for! item in Box.unbox(taken).items {
 		$digits = $digits * 10 + item.to_u64()
@@ -76,7 +76,7 @@ take_stream! = || {
 take_nested_iterators! : () => U64
 take_nested_iterators! = || {
 	taken : Box({ items : Iter(Iter(U8)) })
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	var $digits = 0
 	for inner in Box.unbox(taken).items {
 		$digits = $digits * 100 + digits!(inner)
