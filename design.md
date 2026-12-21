@@ -35123,6 +35123,24 @@ patched, as described below. An image compiled whole to run in the compiler
 or the run shim (`LirCodeGen.compileAllProcSpecs`) has no such check, so there
 each call's own check is the one that refuses it.
 
+This limit is a gap still to be filled, not a design choice. Branch
+islands, as aarch64 has, lift it:
+
+- A call that does not reach its target branches instead to a veneer in an
+  island. An island goes at a procedure or statement boundary, with a branch
+  over it, before the call moves out of its reach. The veneer loads the
+  target's distance into r12 with `movw` and `movt` and adds it to PC: 12
+  bytes, position-independent, reaching 2 GiB either way.
+- A call to a linked symbol from code longer than the reach goes through a
+  stub that forms the address with PC-relative `movw` and `movt`
+  relocations instead.
+- A32's conditional branches reach as far as `b`, so jumps inside a
+  procedure get no veneers. A jump that does not reach stays refused, which
+  takes a single procedure of about 32 MiB.
+- Code well under the reach gets no veneers, so its bytes do not change.
+
+Until then the checks described here refuse the program.
+
 Both ways of building a program's object keep only the excerpts its
 roots reach (`CodeExcerpt.retainReachable`): composition of unit pieces
 (`composeObject`) and the whole-program compile (`compileToObjectFile`).
