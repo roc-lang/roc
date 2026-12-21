@@ -29,7 +29,7 @@
 //! support image's imports. Its key is a function of contents only, never
 //! of a path (`key`).
 const std = @import("std");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const eh_frame = @import("backend").dev.object.eh_frame;
 const eh_frame_link = @import("eh_frame_link.zig");
 const Allocator = std.mem.Allocator;
@@ -363,7 +363,8 @@ pub const KeyInput = struct {
 pub fn key(input: KeyInput) [32]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update("roc-prelinked-host-v1");
-    hasher.update(&build_options.compiler_compatibility_hash);
+    const compat_hash = compiler_identity.compatibilityHash();
+    hasher.update(&compat_hash);
     hashU64(&hasher, input.record_version);
     hashU64(&hasher, app_base);
     hashU64(&hasher, provide_window);
