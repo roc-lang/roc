@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import ListHoProbe
+import OraclePolicy
 
 ## List.join, join_map and intersperse.
 ##
@@ -202,7 +203,7 @@ join! = |groups, shape, make, pad, heap, width| {
 	inner_buffers = through_alias + retained_pads + (if (retained) through_outer + outer_slice_pads else 0)
 	# The list of inner aliases is the test's own and stays alive too.
 	ListHoProbe.live!(base, now, items_heap + ListHoProbe.own(joined.value) + outer_buffers + inner_buffers + ListHoProbe.own(inner_keeps), || what)
-	if !sized(total, width, joined.stats) {
+	if OraclePolicy.lss_violated(!sized(total, width, joined.stats)) {
 		crash "${what}: more than one buffer of ${total.to_str()} items: ${Str.inspect(joined.stats)}"
 	}
 	if joined.value != expected {

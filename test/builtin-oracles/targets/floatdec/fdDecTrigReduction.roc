@@ -5,6 +5,7 @@ import pf.Star
 import DecFixed
 import DecModel
 import Limb
+import OraclePolicy
 
 ## `Dec.sin` and `Dec.cos` at every angle, not only where fdDecTrig asserts
 ## the envelope. The argument is exact, so the sine is well defined at any
@@ -65,7 +66,7 @@ test! = |input| {
 	if Star.live_alloc_count!() != live {
 		crash "Dec.sin left a live allocation"
 	}
-	failure = judge(r, o, stats.allocs + stats.reallocs + stats.requested_bytes)
+	failure = judge(r, o, OraclePolicy.measured_allocations(stats.allocs + stats.reallocs + stats.requested_bytes))
 	if failure != Correct {
 		crash "Dec ${Str.inspect(failure)} for ${Str.inspect(a)}: observed ${Str.inspect(o)}, reference ${Str.inspect(r)}"
 	}

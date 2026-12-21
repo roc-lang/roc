@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import HashKey
+import OraclePolicy
 
 ## Every `Hasher.write_*` builtin and the scalar `to_hash` methods (Bool,
 ## the ten integer widths, F32, F64, Dec, Str, and List(U8)).
@@ -292,7 +293,7 @@ test! = |input| {
 		stored = Set.empty().insert(HashKey.key(route, p))
 		probe = HashKey.key(route, q)
 		looked = Star.measure!("lookup", || stored.contains(probe))
-		if looked.stats.allocs + looked.stats.reallocs != 0 or looked.stats.exit_live_allocs > looked.stats.entry_live_allocs {
+		if OraclePolicy.lss_violated(looked.stats.allocs + looked.stats.reallocs != 0) or looked.stats.exit_live_allocs > looked.stats.entry_live_allocs {
 			crash "hashing allocated: ${Str.inspect(looked.stats)}"
 		}
 		observed = HashKey.same(route, p, q)

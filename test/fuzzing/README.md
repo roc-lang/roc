@@ -75,7 +75,7 @@ Raw-byte targets (`tokenize`, `parse`, `canonicalize`, `cache-decode`) read
 their input directly (`cache-decode` uses its first byte to select a persistence
 decoder and passes the rest to it), so a reproducer keeps its meaning. Generator
 targets (`format`, `check-syntax`, `typecheck`, `build`, `build-errors`,
-`build-incremental`, `eval`) turn input bytes into a program through
+`build-incremental`, `eval`, `eval-llvm`) turn input bytes into a program through
 the generator's sequence of decisions: when that order changes, the same bytes
 generate a different program and an old reproducer no longer tests its bug.
 Their corpora therefore hold only fixed byte patterns that smoke-test the
@@ -89,15 +89,42 @@ input, or `run-test-fuzz-corpus` fails.
 
 `src/parse/roc.dict` is an AFL++ dictionary of every Roc keyword and
 operator/punctuation token, plus string, interpolation and comment delimiters,
-for the raw-byte targets:
+for the raw-byte Roc targets (`tokenize`, `parse`, `canonicalize`):
 
 ```sh
 afl-fuzz -x src/parse/roc.dict -i test/fuzzing/corpus/parse -o /tmp/parse-out -- zig-out/bin/fuzz-parse
+afl-fuzz -x src/parse/roc.dict -i test/fuzzing/corpus/canonicalize -o /tmp/canonicalize-out -- zig-out/bin/fuzz-canonicalize
 ```
 
 It lives beside the tokenizer so `src/parse/test/fuzz_dict_test.zig` can embed
 it; `zig build run-test-zig-module-parse` fails when a keyword or fixed-spelling
 token in `src/parse/tokenize.zig` has no entry.
+
+For generator-backed syntax/checking targets (`fuzz-format`, `fuzz-check-syntax`,
+`fuzz-typecheck`), do **not** rely on raw Roc token text from `-x src/parse/roc.dict`
+to mutate generator decision bytes—those targets interpret input bytes as
+`FuzzReader` entropy rather than Roc source text (passing `-x src/parse/roc.dict`
+is harmlessly ignored as random byte sequences, whereas raw-byte targets
+`tokenize`, `parse`, and `canonicalize` benefit directly from it).
+
+## Campaign seeding tips
+
+- **Cross-stage corpus seeding**: Harvesting minimized non-crashing queue
+  inputs across stages significantly increases deep-stage discovery (for
+  example, seeding `fuzz-canonicalize` from `fuzz-parse` / `fuzz-format` queues
+  with `-x src/parse/roc.dict`, and seeding `fuzz-check-syntax` from
+  `fuzz-typecheck` / `fuzz-build` queues).
+- **Compact seeds for slow differential targets**: AFL++ calibrates each seed
+  roughly 8 times during dry run. Keep seed directories for slow multi-step
+  targets (`fuzz-eval-debug`, `fuzz-eval-llvm`, `fuzz-build-incremental-debug`)
+  compact (around 10–15 high-diversity inputs, and even smaller checked-in
+  corpora for `eval-llvm` since `run-test-fuzz-corpus` replays it in Debug) so
+  dry-run calibration and corpus replay do not consume excessive time.
+- **Spacious AFL++ output directory**: Extended fuzzing campaigns and
+  `ASAN`/`Debug` queues/crashes can exhaust small tmpfs mounts (`/tmp`). Point
+  `-o` at a spacious disk directory (for example,
+  `/home/lbw/Documents/Github/.roc-fuzz-work/<target>-out`) and monitor RSS /
+  disk space across concurrent instances.
 
 ## Compiler configuration
 
@@ -139,6 +166,12 @@ reachable:
   fired in every execution, and asserts identical outcomes, inspect outputs or
   crash messages, `dbg` transcripts, and `expect_failed` transcripts with zero
   memory leaks.
+- `fuzz-eval-llvm` shares `EvalFuzzShared` with `fuzz-eval` to run the same
+  generated multi-module Roc programs and `(strategy, opt)` matrix across the
+  native backends (`interpreter`, `dev`, and in-process `llvm` `O3` object code
+  loaded via `object_image`), keeping `fuzz-eval` and all other fuzz targets
+  free of LLVM static linkage while differentially fuzzing `MonoLlvmCodeGen`,
+  LLVM optimization/lowering, and native runtime execution.
 - `fuzz-typecheck` and `fuzz-check-syntax` read the strategy from their first
   input byte, and
   `fuzz-canonicalize` from its last byte, which is not part of the source. A
