@@ -8,8 +8,9 @@
 //! once, not sweep every closure again for each level the values climb.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const roc_target = @import("roc_target");
-const check = @import("check");
+const CheckedArtifact = @import("check").CheckedArtifact;
 const BuildEnv = @import("../compile_build.zig").BuildEnv;
 
 const value_count = 8;
@@ -41,9 +42,9 @@ fn nest(allocator: std.mem.Allocator, depth: usize) std.mem.Allocator.Error![]u8
     return source.toOwnedSlice(allocator);
 }
 
-/// Check the nest as a type module and report how long publishing its
-/// nested procedure sites took.
-fn nestedProcSitesNs(depth: usize) error{ TestUnexpectedResult, OutOfMemory }!u64 {
+/// Check the nest as a type module and count the runtime capture needs
+/// publishing it passes from one closure to another.
+fn captureNeedsPassed(depth: usize) error{ TestUnexpectedResult, OutOfMemory }!usize {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const source = try nest(gpa, depth);
@@ -57,7 +58,7 @@ fn nestedProcSitesNs(depth: usize) error{ TestUnexpectedResult, OutOfMemory }!u6
     defer gpa.free(path);
     var build = BuildEnv.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, io, .lss) catch |err| return setupFailed(err);
     defer build.deinit();
-    build.detailed_monotype_diagnostics = true;
+    const before = CheckedArtifact.growthWorkCount(.runtime_capture_needs_passed);
     build.build(path) catch |err| return setupFailed(err);
     const reports = build.drainReports() catch |err| return setupFailed(err);
     defer build.freeDrainedReports(reports);
@@ -65,21 +66,18 @@ fn nestedProcSitesNs(depth: usize) error{ TestUnexpectedResult, OutOfMemory }!u6
         std.debug.print("unexpected report: {s}\n", .{report.title});
         return error.TestUnexpectedResult;
     };
-    const steps = build.getTimingInfo().checking_work.publication_steps;
-    return steps.steps_ns[@backingInt(check.CheckedArtifact.PublicationTiming.Step.nested_proc_sites)];
+    return CheckedArtifact.growthWorkCount(.runtime_capture_needs_passed) - before;
 }
 
 test "issue 13523: runtime captures climb a deep closure nest once" {
+    if (builtin.mode != .debug) return error.SkipZigTest;
     // Eight times the depth means eight times the captures to publish; work
     // that sweeps the whole nest once per level grows about sixty-four times.
-    var small: u64 = std.math.maxInt(u64);
-    var large: u64 = std.math.maxInt(u64);
-    for (0..3) |_| {
-        small = @min(small, try nestedProcSitesNs(100));
-        large = @min(large, try nestedProcSitesNs(800));
-    }
-    if (large > small * 20) {
-        std.debug.print("publishing nested procedure sites took {d}us at depth 100 and {d}us at depth 800\n", .{ small / 1000, large / 1000 });
+    const small = try captureNeedsPassed(50);
+    const large = try captureNeedsPassed(400);
+    try std.testing.expect(small > 0);
+    if (large > small * 10) {
+        std.debug.print("publishing runtime captures passed {d} needs at depth 50 and {d} at depth 400\n", .{ small, large });
         return error.RuntimeCapturePublicationGrewSuperlinearly;
     }
 }

@@ -2439,6 +2439,7 @@ const CompileTimeRequestScheduler = struct {
     };
 
     fn readyGroupOrder(context: GroupMembers, a: u32, b: u32) std.math.Order {
+        countGrowthWork(.ready_group_comparisons);
         const a_size = context.member_starts[a + 1] - context.member_starts[a];
         const b_size = context.member_starts[b + 1] - context.member_starts[b];
         if (a_size != b_size) return std.math.order(a_size, b_size);
@@ -2676,31 +2677,48 @@ test "issue 13523: compile-time request scheduling walks a shared call chain onc
     }
 }
 
-/// The ways a growth test's work or its timing comparison fails.
-const GrowthTestError = Allocator.Error || error{ TestUnexpectedResult, TestExpectedEqual, WorkGrewSuperlinearly };
+/// The kinds of publication work growth tests count.
+pub const GrowthWork = enum {
+    /// Comparisons of two ready request groups.
+    ready_group_comparisons,
+    /// Exported constant rows compared to order or find one.
+    exported_const_row_comparisons,
+    /// Import view keys compared to order or find one.
+    import_view_key_comparisons,
+    /// Runtime capture needs passed on to another nested procedure site.
+    runtime_capture_needs_passed,
+};
 
-/// The fastest of three timings of `work(size)`, in nanoseconds.
-fn fastestGrowthRunNs(comptime work: fn (u32) GrowthTestError!void, size: u32) GrowthTestError!u64 {
-    if (!builtin.is_test) unreachable; // test scaffolding: only test blocks call this
-    var fastest: u64 = std.math.maxInt(u64);
-    for (0..3) |_| {
-        const started = std.Io.Timestamp.now(std.testing.io, .awake);
-        try work(size);
-        const elapsed = started.untilNow(std.testing.io, .awake).nanoseconds;
-        fastest = @min(fastest, @as(u64, @intCast(@max(1, elapsed))));
-    }
-    return fastest;
+/// Debug-only counts of each kind of publication work.
+var growth_work_counts: [@typeInfo(GrowthWork).@"enum".field_names.len]usize = @splat(0);
+
+fn countGrowthWork(comptime work: GrowthWork) void {
+    if (builtin.mode == .debug) _ = @atomicRmw(usize, &growth_work_counts[@backingInt(work)], .Add, 1, .monotonic);
 }
 
-/// Fail when eight times the input took more than twenty times as long:
-/// work that grows with the input's square takes about sixty-four times as
-/// long.
-fn expectLinearGrowth(comptime label: []const u8, comptime work: fn (u32) GrowthTestError!void, small: u32) GrowthTestError!void {
+/// How much `work` this process has done, in debug builds.
+pub fn growthWorkCount(work: GrowthWork) usize {
+    return @atomicLoad(usize, &growth_work_counts[@backingInt(work)], .monotonic);
+}
+
+/// The ways a growth test's run or its comparison fails.
+const GrowthTestError = Allocator.Error || error{ TestUnexpectedResult, TestExpectedEqual, SkipZigTest, WorkGrewSuperlinearly };
+
+/// Fail when eight times the input takes more than sixteen times the
+/// `work`: a sort or a binary search per item stays under twelve, and work
+/// that grows with the input's square takes about sixty-four times as much.
+fn expectLinearGrowth(work: GrowthWork, comptime run: fn (u32) GrowthTestError!void, small: u32) GrowthTestError!void {
     if (!builtin.is_test) unreachable; // test scaffolding: only test blocks call this
-    const small_ns = try fastestGrowthRunNs(work, small);
-    const large_ns = try fastestGrowthRunNs(work, small * 8);
-    if (large_ns > small_ns * 20) {
-        std.debug.print(label ++ " took {d}us at {d} and {d}us at {d}\n", .{ small_ns / 1000, small, large_ns / 1000, small * 8 });
+    if (builtin.mode != .debug) return error.SkipZigTest;
+    const start = growthWorkCount(work);
+    try run(small);
+    const middle = growthWorkCount(work);
+    try run(small * 8);
+    const small_count = middle - start;
+    const large_count = growthWorkCount(work) - middle;
+    try std.testing.expect(small_count > 0);
+    if (large_count > small_count * 16) {
+        std.debug.print("{s}: {d} at {d} and {d} at {d}\n", .{ @tagName(work), small_count, small, large_count, small * 8 });
         return error.WorkGrewSuperlinearly;
     }
 }
@@ -2741,7 +2759,7 @@ fn orderIndependentCycles(group_count: u32) GrowthTestError!void {
 }
 
 test "issue 13523: picking among ready cyclic groups does not rescan every group" {
-    try expectLinearGrowth("ordering independent request cycles", orderIndependentCycles, 1000);
+    try expectLinearGrowth(.ready_group_comparisons, orderIndependentCycles, 128);
 }
 
 /// Build an exported constant table of `count` rows, whose definition order
@@ -2783,7 +2801,7 @@ fn lookUpExportedConstRows(count: u32) GrowthTestError!void {
 }
 
 test "issue 13523: exported constant rows are found without a scan" {
-    try expectLinearGrowth("looking up exported constant rows", lookUpExportedConstRows, 1000);
+    try expectLinearGrowth(.exported_const_row_comparisons, lookUpExportedConstRows, 128);
 }
 
 /// Index `count` import views, some named by more than one list, and find
@@ -2816,7 +2834,7 @@ fn lookUpDependencyViews(count: u32) GrowthTestError!void {
 }
 
 test "issue 13523: import views are found by key without a scan" {
-    try expectLinearGrowth("looking up import views by key", lookUpDependencyViews, 500);
+    try expectLinearGrowth(.import_view_key_comparisons, lookUpDependencyViews, 128);
 }
 
 test "issue 13523: method lookup searches only the views that can declare the owner" {
@@ -21603,6 +21621,7 @@ const NestedProcSiteBuilder = struct {
         site: u32,
         binder: CIR.Pattern.Idx,
     ) Allocator.Error!void {
+        countGrowthWork(.runtime_capture_needs_passed);
         if (self.binder_sites.get(.{ .scan = self.site_scans.items[site], .binder = binder })) |binding_site| {
             if (binding_site) |bound| {
                 if (preorder[site] <= preorder[bound] and preorder[bound] < subtree_end[site]) return;
@@ -34194,10 +34213,12 @@ pub const DependencyViewIndex = struct {
     }
 
     fn entryLessThan(_: void, a: Entry, b: Entry) bool {
+        countGrowthWork(.import_view_key_comparisons);
         return std.mem.order(u8, &a.key.bytes, &b.key.bytes) == .lt;
     }
 
     fn entryOrder(entry: Entry, key: ModuleId) std.math.Order {
+        countGrowthWork(.import_view_key_comparisons);
         return std.mem.order(u8, &entry.key.bytes, &key.bytes);
     }
 };
@@ -35343,6 +35364,7 @@ pub const ExportedConstTemplateView = struct {
 fn exportedConstRowByDef(rows: []const ImportedConstTemplateView, def: CIR.Def.Idx) ?usize {
     return artifact_serialize.binarySearchIndexByKey(ImportedConstTemplateView, CIR.Def.Idx, rows, def, struct {
         fn order(row: ImportedConstTemplateView, key: CIR.Def.Idx) std.math.Order {
+            countGrowthWork(.exported_const_row_comparisons);
             return std.math.order(@backingInt(row.def), @backingInt(key));
         }
     }.order);
@@ -35354,6 +35376,7 @@ fn exportedConstRowByConstRef(rows: []const ImportedConstTemplateView, template_
     var high: usize = template_order.len;
     while (low < high) {
         const mid = low + (high - low) / 2;
+        countGrowthWork(.exported_const_row_comparisons);
         if (@backingInt(rows[template_order[mid]].const_ref.template) < target) low = mid + 1 else high = mid;
     }
     if (low == template_order.len) return null;
@@ -35504,10 +35527,12 @@ pub const ExportedConstTemplateTable = struct {
     }
 
     fn exportedConstDefLessThan(_: void, a: ImportedConstTemplateView, b: ImportedConstTemplateView) bool {
+        countGrowthWork(.exported_const_row_comparisons);
         return @backingInt(a.def) < @backingInt(b.def);
     }
 
     fn exportedConstTemplateOrderLessThan(rows: []const ImportedConstTemplateView, a: u32, b: u32) bool {
+        countGrowthWork(.exported_const_row_comparisons);
         return @backingInt(rows[a].const_ref.template) < @backingInt(rows[b].const_ref.template);
     }
 };
