@@ -1827,7 +1827,7 @@ pub const Interpreter = struct {
                         const field_layout = self.layout_store.getLayout(field.layout);
                         const expands = field_layout.tag == .struct_ and self.layout_store.layoutContainsRefcounted(field_layout);
                         if (!expands) {
-                            const slot = slot_base + self.layout_store.ownershipSlotBase(layout_idx, field.index);
+                            const slot = slot_base + self.layout_store.ownershipSlotBaseAt(layout_idx, @intCast(i));
                             var is_absent = false;
                             for (0..absent_fields.len) |absent_index| {
                                 if (GuardedList.at(absent_fields, absent_index) == slot) {
@@ -2534,16 +2534,18 @@ pub const Interpreter = struct {
                     }
                     const target_layout = self.store.getLocal(assign.target).layout_idx;
                     const value = try self.evalAssignRef(frame, assign.op, target_layout);
+                    const extra = self.store.stmtRowOrDefault(assign.extra);
                     try self.setLocalCheckedWithResidualShell(
                         frame,
                         current,
                         assign.target,
                         value,
                         false,
-                        self.store.stmtRowOrDefault(assign.extra).residual_shell_absent_fields,
+                        extra.residual_shell_absent_fields,
                         switch (assign.op.kind) {
                             .local, .list_reinterpret, .nominal => .descriptor,
-                            .field, .tag_payload, .tag_payload_struct, .discriminant => .items,
+                            .field => if (extra.representation_list_field) .descriptor else .items,
+                            .tag_payload, .tag_payload_struct, .discriminant => .items,
                         },
                     );
                     current = assign.next;
@@ -5165,6 +5167,9 @@ pub const Interpreter = struct {
         /// emits (`LowLevelExtra.dyn_elem_desc`). Its list arguments and
         /// results, and element results, are then the values' bytes.
         elem_desc: ?*const TypeDesc = null,
+        /// For `list_map_can_reuse` with an element descriptor: the output
+        /// list's element descriptor.
+        map_output_desc: ?*const TypeDesc = null,
         /// The descriptor of a dynamic result, for an operation whose result
         /// layout is a record the static layout store does not have.
         ret_desc: ?*const TypeDesc = null,
@@ -5263,29 +5268,6 @@ pub const Interpreter = struct {
             // ── String ops ──
             .str_is_eq => blk: {
                 const result = builtins.str.strEqual(valueToRocStr(args[0]), valueToRocStr(args[1]));
-                const val = try self.alloc(ll.ret_layout);
-                val.write(u8, if (result) 1 else 0);
-                break :blk val;
-            },
-            .str_is_eq_static_small => blk: {
-                const result = builtins.str.strEqualStaticSmall(
-                    valueToRocStr(args[0]),
-                    args[1].read(u64),
-                    args[2].read(u64),
-                    args[3].read(u64),
-                    args[4].read(u64),
-                );
-                const val = try self.alloc(ll.ret_layout);
-                val.write(u8, if (result) 1 else 0);
-                break :blk val;
-            },
-            .str_static_small_word_eq => blk: {
-                const result = builtins.str.strStaticSmallWordEq(
-                    valueToRocStr(args[0]),
-                    args[1].read(u64),
-                    args[2].read(u64),
-                    args[3].read(u64),
-                );
                 const val = try self.alloc(ll.ret_layout);
                 val.write(u8, if (result) 1 else 0);
                 break :blk val;
@@ -5617,9 +5599,13 @@ pub const Interpreter = struct {
                 break :blk val;
             },
             .list_owned_unique => blk: {
-                const rl = self.listValue(list_elems, args[0]);
                 const val = try self.alloc(ll.ret_layout);
-                val.write(u64, builtins.list.listOwnedUnique(rl, &self.roc_ops));
+                if ((ll.unique_args & 1) != 0) {
+                    val.write(u64, 1);
+                } else {
+                    const rl = self.listValue(list_elems, args[0]);
+                    val.write(u64, builtins.list.listOwnedUnique(rl, &self.roc_ops));
+                }
                 break :blk val;
             },
             .list_get_unsafe => blk: {
@@ -5685,9 +5671,6 @@ pub const Interpreter = struct {
                 const count = args[2].read(u64);
                 if (info.width == 0) {
                     break :blk self.listResult(ll, list_val.zeroSizedKeeping(try self.checkedZstLen(@as(u64, list_val.len()) +| count)));
-                }
-                if (count == 0) {
-                    break :blk self.listResult(ll, list_val);
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -5867,8 +5850,11 @@ pub const Interpreter = struct {
             .list_map_prepare_reuse => args[0],
             .list_map_can_reuse => blk: {
                 const val = try self.alloc(ll.ret_layout);
-                if (!ll.interchangeable.get(self.layout_store.targetUsize())) {
-                    // The in-place branch is statically dead on this width.
+                const interchangeable = if (ll.elem_desc) |elem_desc|
+                    elem_desc.listItemsInterchangeable(ll.map_output_desc.?)
+                else
+                    ll.interchangeable.get(self.layout_store.targetUsize());
+                if (!interchangeable) {
                     val.write(u8, 0);
                     break :blk val;
                 }
@@ -6026,6 +6012,7 @@ pub const Interpreter = struct {
                         info.width,
                         value_dest_ptr,
                         &builtins.list.copy_fallback,
+                        &self.roc_ops,
                     )
                 else
                     builtins.list.listReplace(
@@ -6071,6 +6058,7 @@ pub const Interpreter = struct {
                         info.width,
                         @ptrCast(old_elem.ptr),
                         &builtins.list.copy_fallback,
+                        &self.roc_ops,
                     )
                 else
                     builtins.list.listReplace(
@@ -7007,6 +6995,8 @@ pub const Interpreter = struct {
         }
         const index: usize = @intCast(ll.args[2].read(u64));
         @memcpy(list.bytes.?[index..][0..16], ll.args[0].ptr[0..16]);
+        // The op's row claims a unique result.
+        std.debug.assert(list.isUnique(&self.roc_ops));
         return self.rocListToValue(list, ll.ret_layout);
     }
 
@@ -7031,6 +7021,8 @@ pub const Interpreter = struct {
         for (ll.args[0].readBytes(16)) |*byte| {
             list = builtins.list.listAppendUnsafe(list, @ptrCast(@constCast(byte)), 1, &builtins.list.copy_fallback);
         }
+        // The op's row claims a unique result.
+        std.debug.assert(list.isUnique(&self.roc_ops));
         return self.rocListToValue(list, ll.ret_layout);
     }
 
@@ -7107,10 +7099,18 @@ pub const Interpreter = struct {
                 .w128,
                 => |w| val.write(SInt(w), try self.intBinOp(SInt(w), a.read(SInt(w)), b.read(SInt(w)), op, checked_op)),
             },
-            .float => |width| switch (width) {
-                inline .w32,
-                .w64,
-                => |w| val.write(Float(w), floatBinOp(Float(w), a.read(Float(w)), b.read(Float(w)), op)),
+            .float => |width| {
+                // CheckedArithmetic.checkedOp never yields a checked op for F32/F64: float
+                // arithmetic follows IEEE 754 and cannot overflow or trap.
+                if (checked_op) |checked| return self.invariantFailedError(
+                    "LIR/interpreter invariant violated: checked op {s} used float layout {d}",
+                    .{ @tagName(checked), @backingInt(arg_layout) },
+                );
+                switch (width) {
+                    inline .w32,
+                    .w64,
+                    => |w| val.write(Float(w), floatBinOp(Float(w), a.read(Float(w)), b.read(Float(w)), op)),
+                }
             },
             .dec => val.write(i128, try self.decBinOp(a.read(i128), b.read(i128), op, checked_op)),
         }
@@ -7861,6 +7861,15 @@ pub const Interpreter = struct {
         return self.triggerCrash(message);
     }
 
+    /// Crash for a checked Dec operation whose result left Dec's range. Dec is a
+    /// fixed-point decimal (an i128 count of 10^-18 units), so it gets the
+    /// Decimal message for its operation rather than an integer's.
+    fn checkedDecOverflow(self: *LirInterpreter, op: LIR.LowLevel) Error {
+        const message = CheckedArithmetic.overflowMessageForLayout(op, .dec) orelse
+            return self.invariantFailedError("LIR/interpreter invariant violated: checked op has no Dec overflow message {s}", .{@tagName(op)});
+        return self.triggerCrash(message);
+    }
+
     fn checkedZeroDenominator(self: *LirInterpreter, op: LIR.LowLevel, layout_idx: layout_mod.Idx) Error {
         const message = CheckedArithmetic.zeroDenominatorMessage(op, layout_idx) orelse
             return self.invariantFailedError("LIR/interpreter invariant violated: checked op has no zero denominator message {s}", .{@tagName(op)});
@@ -7893,14 +7902,20 @@ pub const Interpreter = struct {
     fn decBinOp(self: *LirInterpreter, av: i128, bv: i128, op: NumOp, checked_op: ?LIR.LowLevel) Error!i128 {
         return switch (op) {
             .add => if (checked_op) |op_tag|
-                checkedIntAdd(i128, av, bv) orelse return self.checkedOverflow(op_tag)
+                checkedIntAdd(i128, av, bv) orelse return self.checkedDecOverflow(op_tag)
             else
                 av +% bv,
             .sub => if (checked_op) |op_tag|
-                checkedIntSub(i128, av, bv) orelse return self.checkedOverflow(op_tag)
+                checkedIntSub(i128, av, bv) orelse return self.checkedDecOverflow(op_tag)
             else
                 av -% bv,
-            .negate => -%av,
+            .negate => blk: {
+                if (checked_op != null and av == std.math.minInt(i128)) {
+                    const message = CheckedArithmetic.overflowMessageForLayout(checked_op.?, .dec) orelse unreachable; // the only checked negate op is num_negate_checked, which has a Dec overflow message
+                    return self.triggerCrash(message);
+                }
+                break :blk -%av;
+            },
             .abs => blk: {
                 if (checked_op != null and av == std.math.minInt(i128)) {
                     const message = CheckedArithmetic.overflowMessageForLayout(checked_op.?, .dec) orelse unreachable; // the only checked abs op is num_abs_checked, which has a Dec overflow message
@@ -8053,6 +8068,7 @@ pub const Interpreter = struct {
     /// Callers and workers share an exact ABI: a call's result already has
     /// the representation of the statement's target.
     fn checkCallResultLayout(self: *LirInterpreter, actual_layout: layout_mod.Idx, expected_layout: layout_mod.Idx) Error!void {
+        if (!std.debug.runtime_safety) return;
         const actual = self.layout_store.runtimeRepresentationLayoutIdx(actual_layout);
         const expected = self.layout_store.runtimeRepresentationLayoutIdx(expected_layout);
         if (actual != expected and !try self.layout_store.acceptsAtHoles(self.allocator, actual, expected))
@@ -8098,6 +8114,10 @@ pub const Interpreter = struct {
                 };
 
                 if (box_info.elem_size == 0 or (unique_args & 1) != 0 or builtins.utils.isUnique(data_ptr, &self.roc_ops)) {
+                    // An in-place claim is the compiler's proof that nothing
+                    // else holds the box, and the op's row claims a unique
+                    // result.
+                    std.debug.assert(box_info.elem_size == 0 or builtins.utils.isUnique(data_ptr, &self.roc_ops));
                     const result = try self.alloc(ret_layout);
                     self.writeBoxedDataPointer(result, data_ptr);
                     return result;
@@ -8549,6 +8569,7 @@ pub const Interpreter = struct {
             .unique_args = extra.unique_args,
             .interchangeable = extra.interchangeable,
             .elem_desc = elem_desc,
+            .map_output_desc = if (assign.op == .list_map_can_reuse) try self.descAt(frame, GuardedList.at(all_args, 1)) else null,
             .ret_desc = if (target_dynamic) try self.localDesc(frame, assign.target) else null,
         });
         if (target_dynamic) return self.writeDynLocal(frame, assign.target, value.ptr);

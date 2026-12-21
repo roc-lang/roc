@@ -91,7 +91,7 @@ pub fn roc_builtins_simd_store_16(out: *RocList, vector_low: u64, vector_high: u
     }
     const vector = @as(u128, vector_low) | (@as(u128, vector_high) << 64);
     @memcpy((result.bytes.? + @as(usize, @intCast(index)))[0..16], std.mem.asBytes(&vector));
-    out.* = result;
+    out.* = result.uniqueResult(roc_ops);
 }
 
 /// Append the 16 bytes of a bit-exact SIMD value to a byte list.
@@ -106,7 +106,7 @@ pub fn roc_builtins_simd_append_16(out: *RocList, vector_low: u64, vector_high: 
     const vector = @as(u128, vector_low) | (@as(u128, vector_high) << 64);
     @memcpy(result.bytes.?[length..][0..16], std.mem.asBytes(&vector));
     result.length = length + 16;
-    out.* = result;
+    out.* = result.uniqueResult(roc_ops);
 }
 
 test "SIMD append preserves shared input and reuses owned capacity" {
@@ -353,18 +353,6 @@ pub fn roc_builtins_str_equal(a_bytes: ?[*]u8, a_len: usize, a_cap: usize, b_byt
     const a = RocStr{ .bytes = a_bytes, .length = a_len, .capacity_or_alloc_ptr = a_cap };
     const b = RocStr{ .bytes = b_bytes, .length = b_len, .capacity_or_alloc_ptr = b_cap };
     return strEqual(a, b);
-}
-
-/// Wrapper: strEqualStaticSmall(RocStr, u64, u64, u64, u64) -> bool
-pub fn roc_builtins_str_equal_static_small(a_bytes: ?[*]u8, a_len: usize, a_cap: usize, static_len: u64, word0: u64, word1: u64, word2: u64) callconv(.c) bool {
-    const a = RocStr{ .bytes = a_bytes, .length = a_len, .capacity_or_alloc_ptr = a_cap };
-    return str.strEqualStaticSmall(a, static_len, word0, word1, word2);
-}
-
-/// Wrapper: strStaticSmallWordEq(RocStr, u64, u64, u64) -> bool
-pub fn roc_builtins_str_static_small_word_eq(a_bytes: ?[*]u8, a_len: usize, a_cap: usize, offset: u64, active_len: u64, word: u64) callconv(.c) bool {
-    const a = RocStr{ .bytes = a_bytes, .length = a_len, .capacity_or_alloc_ptr = a_cap };
-    return str.strStaticSmallWordEq(a, offset, active_len, word);
 }
 
 /// Wrapper: strStaticSmallWordCaselessEq(RocStr, u64, u64, u64) -> bool
@@ -978,7 +966,7 @@ pub fn roc_builtins_list_replace(out: *RocList, list_bytes: ?[*]u8, list_len: us
     const roc_ops = in_process_host.ops();
     const l = RocList{ .bytes = list_bytes, .length = list_len, .capacity_or_alloc_ptr = list_cap };
     if (update_mode == .InPlace) {
-        out.* = list.listReplaceInPlace(l, index, element, element_width, out_element, &copy_fallback);
+        out.* = list.listReplaceInPlace(l, index, element, element_width, out_element, &copy_fallback, roc_ops);
         return;
     }
     if (elements_refcounted) {
@@ -1083,6 +1071,63 @@ test "roc_builtins_list_replace InPlace mutates the unique allocation without a 
     try std.testing.expectEqual(@as(u8, 20), elements[1]);
     try std.testing.expectEqual(@as(u8, 99), elements[2]);
     try std.testing.expectEqual(@as(u8, 40), elements[3]);
+}
+
+/// Ops claimed in place on a value another reference still holds. The claim
+/// is a compiler bug, and debug builds catch it as a builtin invariant.
+const SharedClaimedInPlace = struct {
+    // One child process runs one probe and traps, so static storage holds the
+    // test environment without heap allocation or panic-on-OOM.
+    var env: utils.TestEnv = undefined;
+
+    fn enter() *RocOps {
+        env = utils.TestEnv.init(std.heap.page_allocator);
+        const roc_ops = env.getOps();
+        // The trap is the expected outcome, so the child reports nothing.
+        roc_ops.roc_crashed = &trapSilently;
+        _ = in_process_host.enter(roc_ops, null);
+        return roc_ops;
+    }
+
+    fn trapSilently(_: *RocOps, _: [*]const u8, _: usize) callconv(.c) void {
+        @trap();
+    }
+
+    fn sharedBytes(roc_ops: *RocOps) RocList {
+        const data: [32]u8 = @splat(0);
+        const shared = RocList.fromSlice(u8, data[0..], false, roc_ops);
+        shared.incref(1, false, roc_ops);
+        return shared;
+    }
+
+    fn simdStore() void {
+        const shared = sharedBytes(enter());
+        var out: RocList = undefined;
+        roc_builtins_simd_store_16(&out, 1, 2, shared.bytes, shared.length, shared.capacity_or_alloc_ptr, 0, .InPlace);
+    }
+
+    fn listReplace() void {
+        const shared = sharedBytes(enter());
+        const new_element: u8 = 99;
+        var out_element: u8 = 0;
+        var out: RocList = undefined;
+        roc_builtins_list_replace(&out, shared.bytes, shared.length, shared.capacity_or_alloc_ptr, @alignOf(u8), 2, @ptrCast(@constCast(&new_element)), @sizeOf(u8), @ptrCast(&out_element), false, null, null, .InPlace);
+    }
+
+    fn boxUpdate() void {
+        const roc_ops = enter();
+        const payload = allocateWithRefcountC(8, 8, false, roc_ops);
+        increfDataPtrC(payload, 1, roc_ops);
+        _ = roc_builtins_box_prepare_update(payload, 8, 8, false, null, null, .InPlace);
+    }
+};
+
+test "a SIMD store, list replace or box update claimed in place on a shared value traps in debug builds" {
+    if (comptime builtin.mode != .debug) return error.SkipZigTest;
+    const expectChildTraps = @import("host_abi.zig").expectChildTraps;
+    try expectChildTraps(SharedClaimedInPlace.simdStore);
+    try expectChildTraps(SharedClaimedInPlace.listReplace);
+    try expectChildTraps(SharedClaimedInPlace.boxUpdate);
 }
 
 test "roc_builtins_list_swap InPlace mutates the unique allocation without a uniqueness check" {
@@ -1296,6 +1341,12 @@ pub fn roc_builtins_box_prepare_update(payload_ptr: ?[*]u8, payload_size: usize,
     }
 
     if (update_mode == .InPlace or utils.isUnique(payload_ptr, roc_ops)) {
+        // `.InPlace` is the compiler's claim that nothing else holds the
+        // box, and the op's row claims a unique result, so debug builds hold
+        // the claim against the refcount as `RocList.uniqueResult` does.
+        if (comptime builtin.mode == .debug) {
+            if (!utils.isUnique(payload_ptr, roc_ops)) utils.builtinInvariant(roc_ops, "a box update claimed in place returned a box another reference still holds");
+        }
         return payload_ptr;
     }
 

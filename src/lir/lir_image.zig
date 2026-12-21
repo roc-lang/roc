@@ -116,9 +116,15 @@ pub const MAGIC: u32 = 0x52494c52; // "RLIR" in little-endian bytes.
 /// v89: direct calls state their frame replacement storage plan.
 /// v90: an effect names the arguments it stores others into
 ///      (`args_stored_into`).
-/// v91: a procedure records the owned parameters whose unit may reach a
+/// v91: a tail-call loop's join identity comes from TRMC, not the producer
+///      (`TailCalls` holds no loop).
+/// v92: the layout store keeps each struct field's first ownership slot
+///      (`struct_field_ownership_slots`).
+/// v93: `RefExtra` marks representation-only list field reads
+///      (`representation_list_field`).
+/// v94: a procedure records the owned parameters whose unit may reach a
 ///      runtime uniqueness check (`rc_checked_params`).
-pub const FORMAT_VERSION: u32 = 91;
+pub const FORMAT_VERSION: u32 = 94;
 const StaticDataImage = @import("lir_image_static_data.zig").Schema(@This());
 
 /// Public `ImageError` declaration.
@@ -386,6 +392,7 @@ pub const LayoutStoreImage = extern struct {
     struct_fields: StructFieldsImage,
     struct_field_offsets: ArrayRef,
     struct_field_original_order: ArrayRef,
+    struct_field_ownership_slots: ArrayRef,
     struct_data: ArrayRef,
     tag_union_variants: TagUnionVariantsImage,
     tag_union_data: ArrayRef,
@@ -399,6 +406,7 @@ pub const LayoutStoreImage = extern struct {
             .struct_fields = try StructFieldsImage.fromStore(encoder, &store.struct_fields),
             .struct_field_offsets = try encoder.ref(store.struct_field_offsets.items()),
             .struct_field_original_order = try encoder.ref(store.struct_field_original_order.items()),
+            .struct_field_ownership_slots = try encoder.ref(store.struct_field_ownership_slots.items()),
             .struct_data = try encoder.ref(store.struct_data.items()),
             .tag_union_variants = try TagUnionVariantsImage.fromStore(encoder, &store.tag_union_variants),
             .tag_union_data = try encoder.ref(store.tag_union_data.items()),
@@ -418,6 +426,7 @@ pub const LayoutStoreImage = extern struct {
         const tuple_elems = try safeListFromRef(layout_mod.Idx, base_ptr, image_size, self.tuple_elems);
         const struct_field_offsets = try safeListFromRef(layout_mod.WidthValues(u32), base_ptr, image_size, self.struct_field_offsets);
         const struct_field_original_order = try safeListFromRef(u32, base_ptr, image_size, self.struct_field_original_order);
+        const struct_field_ownership_slots = try safeListFromRef(u32, base_ptr, image_size, self.struct_field_ownership_slots);
         const struct_data = try safeListFromRef(layout_mod.StructData, base_ptr, image_size, self.struct_data);
         const tag_union_data = try safeListFromRef(layout_mod.TagUnionData, base_ptr, image_size, self.tag_union_data);
         var struct_fields = try self.struct_fields.view(base_ptr, image_size, allocator);
@@ -434,6 +443,7 @@ pub const LayoutStoreImage = extern struct {
             .struct_fields = struct_fields,
             .struct_field_offsets = struct_field_offsets,
             .struct_field_original_order = struct_field_original_order,
+            .struct_field_ownership_slots = struct_field_ownership_slots,
             .struct_data = struct_data,
             .tag_union_variants = tag_union_variants,
             .tag_union_data = tag_union_data,
@@ -545,7 +555,7 @@ comptime {
     // which a view never makes; and its `commit_scratch` and
     // `scratch_field_offsets` are scratch that views start empty.
     std.debug.assert(@typeInfo(LirStore).@"struct".field_names.len == 41);
-    std.debug.assert(@typeInfo(layout_mod.Store).@"struct".field_names.len == 22);
+    std.debug.assert(@typeInfo(layout_mod.Store).@"struct".field_names.len == 23);
     std.debug.assert(@typeInfo(base.StringLiteral.Store).@"struct".field_names.len == 1);
 
     // The header is authored field by field in image storage and is part of a
@@ -1140,7 +1150,7 @@ test "LIR image copies and round-trips every populated store field" {
     store.strings = .{ .buffer = .fromOwnedSlice(try h.distinct(u8, source_allocator, 24, 0x90)) };
 
     // A layout Store with every serialized list populated distinctively. Only
-    // the ten array-backed fields are serialized; the interning caches are not
+    // the eleven array-backed fields are serialized; the interning caches are not
     // read by `fromStore`, so they are left undefined here.
     var layouts = layout_mod.Store{
         .allocator = gpa,
@@ -1151,6 +1161,7 @@ test "LIR image copies and round-trips every populated store field" {
         .struct_fields = try h.multiList(layout_mod.StructField, source_allocator, 6, 0x70),
         .struct_field_offsets = try h.safeList(layout_mod.WidthValues(u32), source_allocator, 6, 0x74),
         .struct_field_original_order = try h.safeList(u32, source_allocator, 6, 0x78),
+        .struct_field_ownership_slots = try h.safeList(u32, source_allocator, 6, 0x7c),
         .struct_data = try h.safeList(layout_mod.StructData, source_allocator, 7, 0x80),
         .tag_union_variants = try h.multiList(layout_mod.TagUnionVariant, source_allocator, 8, 0x88),
         .tag_union_data = try h.safeList(layout_mod.TagUnionData, source_allocator, 9, 0xa0),
@@ -1232,6 +1243,10 @@ test "LIR image copies and round-trips every populated store field" {
     try h.expectBytesEq(
         std.mem.sliceAsBytes(layouts.struct_field_original_order.items()),
         std.mem.sliceAsBytes(view.layouts.struct_field_original_order.items()),
+    );
+    try h.expectBytesEq(
+        std.mem.sliceAsBytes(layouts.struct_field_ownership_slots.items()),
+        std.mem.sliceAsBytes(view.layouts.struct_field_ownership_slots.items()),
     );
     try h.expectBytesEq(
         std.mem.sliceAsBytes(layouts.tag_union_data.items()),
