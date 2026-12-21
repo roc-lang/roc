@@ -280,6 +280,7 @@ pub const Writer = struct {
             .platform_required_binding,
             .hosted_export,
             .test_expect,
+            .test_expect_effectful,
             .dev_expr,
             => writerInvariant("non compile-time root reached ConstStore writer"),
         };
@@ -811,7 +812,7 @@ pub const Writer = struct {
         const nodes = self.store_nodes.items[frame.nodes_start..][0..frame.requests_len];
         const capture_types = self.store_capture_types.items[frame.capture_types_start..][0..frame.slots.len];
         switch (frame.finish) {
-            .list => |list| self.store.fill(list.node, .{ .list = .{ .items = .{ .nodes = nodes }, .capacity = list.capacity } }),
+            .list => |list| self.store.fill(list.node, .{ .list = .{ .items = nodes, .capacity = list.capacity } }),
             .box => |node| self.store.fill(node, .{ .box = nodes[0] }),
             .tuple => |node| self.store.fill(node, .{ .tuple = nodes }),
             .record => |node| self.store.fill(node, .{ .record = nodes }),
