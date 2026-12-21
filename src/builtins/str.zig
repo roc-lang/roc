@@ -1699,11 +1699,18 @@ test "strFromParts: small, big and empty parts, none and one" {
     try std.testing.expect(!big_result.isSmallStr());
     try std.testing.expectEqualStrings(big_text ++ "-" ++ big_text, big_result.asSlice());
 
-    const crossing = [_]RocStr{ RocStr.fromSliceSmall("12345678901"), RocStr.fromSliceSmall("123456789012"), RocStr.fromSliceSmall("x") };
+    // Three small parts, together one byte longer than a small string holds.
+    const crossing_text = "12345678901123456789012x"[0..SMALL_STRING_SIZE];
+    const half = SMALL_STR_MAX_LENGTH / 2;
+    const crossing = [_]RocStr{
+        RocStr.fromSliceSmall(crossing_text[0..half]),
+        RocStr.fromSliceSmall(crossing_text[half..SMALL_STR_MAX_LENGTH]),
+        RocStr.fromSliceSmall(crossing_text[SMALL_STR_MAX_LENGTH..]),
+    };
     const crossing_result = strFromParts(&crossing, ops);
     defer crossing_result.decref(ops);
     try std.testing.expect(!crossing_result.isSmallStr());
-    try std.testing.expectEqualStrings("12345678901123456789012x", crossing_result.asSlice());
+    try std.testing.expectEqualStrings(crossing_text, crossing_result.asSlice());
 
     const none = [_]RocStr{};
     const none_result = strFromParts(&none, ops);
@@ -3814,14 +3821,16 @@ test "RocStr.concat: multi-byte appends grow geometrically" {
     var test_env = TestEnv.init(std.testing.allocator);
     defer test_env.deinit();
 
-    const first = RocStr.fromSliceSmall("abcdefghijklmnopqrstuv");
+    // Both small, together one byte longer than a small string holds.
+    const first_text = "abcdefghijklmnopqrstuv"[0 .. SMALL_STR_MAX_LENGTH - 1];
+    const first = RocStr.fromSliceSmall(first_text);
     const second = RocStr.fromSliceSmall("12");
     const result = strConcat(first, second, .Immutable, test_env.getOps());
     defer result.decref(test_env.getOps());
 
-    try std.testing.expectEqual(@as(usize, 24), result.len());
+    try std.testing.expectEqual(SMALL_STRING_SIZE, result.len());
     try std.testing.expectEqual(utils.geometricGrowth(SMALL_STR_MAX_LENGTH, 1), result.getCapacity());
-    try std.testing.expect(std.mem.eql(u8, result.asSlice(), "abcdefghijklmnopqrstuv12"));
+    try std.testing.expect(std.mem.eql(u8, result.asSlice(), first_text ++ "12"));
 }
 
 test "RocStr.concat: unique big string takes a geometric growth step" {
@@ -3855,18 +3864,24 @@ test "RocStr.concat: big concat overlapping seamless suffix" {
     var test_env = TestEnv.init(std.testing.allocator);
     defer test_env.deinit();
 
-    const original = RocStr.init("hello wonderful", 15, test_env.getOps());
-    const prefix = RocStr.fromSliceSmall("hello ");
-    const suffix = strDropPrefix(original, prefix, test_env.getOps());
-    defer suffix.decref(test_env.getOps());
+    // The first original is a small string and the last a heap string at
+    // either pointer width.
+    inline for (.{ "hello wond", "hello wonderful", "hello wonderful overlapping" }) |text| {
+        const original = RocStr.fromSlice(text, test_env.getOps());
+        const prefix = RocStr.fromSliceSmall("hello ");
+        // `suffix` owns a reference of its own, as the concat consumes `original`'s.
+        original.incref(1, test_env.getOps());
+        const suffix = strDropPrefix(original, prefix, test_env.getOps());
+        defer suffix.decref(test_env.getOps());
 
-    const result = strConcat(original, suffix, .Immutable, test_env.getOps());
-    defer result.decref(test_env.getOps());
+        const result = strConcat(original, suffix, .Immutable, test_env.getOps());
+        defer result.decref(test_env.getOps());
 
-    const expected = RocStr.init("hello wonderfulwonderful", 24, test_env.getOps());
-    defer expected.decref(test_env.getOps());
+        const expected = RocStr.fromSlice(text ++ text["hello ".len..], test_env.getOps());
+        defer expected.decref(test_env.getOps());
 
-    try std.testing.expect(expected.eql(result));
+        try std.testing.expect(expected.eql(result));
+    }
 }
 
 test "RocStr.concat: big concat with self alias" {
@@ -5085,13 +5100,18 @@ test "dropPrefixCaselessAscii: small string success does not allocate" {
     var test_env = TestEnv.init(std.testing.allocator);
     defer test_env.deinit();
 
-    const source = RocStr.fromSlice("Cache-Control: 0", test_env.getOps());
-    const prefix = RocStr.fromSlice("cache-control", test_env.getOps());
+    // A 32-bit small string holds 11 bytes.
+    const source_text, const prefix_text, const after_text = if (@sizeOf(usize) == 8)
+        .{ "Cache-Control: 0", "cache-control", ": 0" }
+    else
+        .{ "Keep-Alive:", "keep-alive", ":" };
+    const source = RocStr.fromSliceSmall(source_text);
+    const prefix = RocStr.fromSliceSmall(prefix_text);
 
     const result = strDropPrefixCaselessAscii(source, prefix, test_env.getOps());
 
     try std.testing.expect(result.found);
-    try std.testing.expect(result.after.eql(RocStr.fromSlice(": 0", test_env.getOps())));
+    try std.testing.expect(result.after.eql(RocStr.fromSliceSmall(after_text)));
     try std.testing.expectEqual(@as(usize, 0), test_env.getAllocationCount());
 }
 
@@ -5099,8 +5119,13 @@ test "dropPrefixCaselessAscii: miss does not retain or allocate" {
     var test_env = TestEnv.init(std.testing.allocator);
     defer test_env.deinit();
 
-    const source = RocStr.fromSlice("Cache-Control: 0", test_env.getOps());
-    const prefix = RocStr.fromSlice("content-length", test_env.getOps());
+    // A 32-bit small string holds 11 bytes.
+    const source_text, const prefix_text = if (@sizeOf(usize) == 8)
+        .{ "Cache-Control: 0", "content-length" }
+    else
+        .{ "Keep-Alive:", "kept-alive" };
+    const source = RocStr.fromSliceSmall(source_text);
+    const prefix = RocStr.fromSliceSmall(prefix_text);
 
     const result = strDropPrefixCaselessAscii(source, prefix, test_env.getOps());
 
@@ -5622,17 +5647,17 @@ test "validated UTF-8 construction: seamless slices retain their allocation" {
     try testing.expectEqual(@as(usize, 0), env.allocation_map.count());
 }
 
-/// Static storage for one test string: the static refcount word, then
-/// `bytes`. `str` is the frozen form of a string holding those bytes with
-/// room for `capacity`.
+/// Static storage for one test string: the static refcount word, then room
+/// for 64 bytes, which start with `bytes`. `str` is the frozen form of a
+/// string holding those bytes with room for `capacity`.
 const StaticTestStr = struct {
-    words: [9]usize,
+    words: [1 + 64 / @sizeOf(usize)]usize,
     len: usize,
 
     fn init(bytes: []const u8) StaticTestStr {
         var result: StaticTestStr = .{ .words = @splat(0), .len = bytes.len };
         result.words[0] = @bitCast(utils.REFCOUNT_STATIC_DATA);
-        const dest: [*]u8 = @ptrCast(&result.words[1]);
+        const dest = std.mem.sliceAsBytes(result.words[1..]);
         @memcpy(dest[0..bytes.len], bytes);
         return result;
     }
