@@ -2071,7 +2071,11 @@ checker recovery. The recovery rules:
   valueless-binding root's wrapper holds them at that root's closed
   instance, so a polymorphic constant the right-hand side reads is a root
   there, never forwarded to the constant wrapper's scheme, which no caller
-  instantiates. An annotated value keeps its annotated type, is
+  instantiates. A value whose annotation is erroneous is unannotated
+  here, because the annotation declares no type: its right-hand side is the
+  runtime error and every use is erroneous at the use, so it binds nothing
+  the same way, and no instance of it is ever evaluated at the annotation's
+  erroneous type. Any other annotated value keeps its annotated type, is
   evaluated as its own constant root, and its uses read the stored crash. An
   effectful value is rejected as effectful and is never evaluated at
   compile time. A crashing destructure has no name of its own; its pattern
@@ -3097,7 +3101,7 @@ never look inside expect bodies, so both expect modes read the same plans.
 Compile-time evaluation is a function of the checked program alone. Every
 command that finalizes checking specializes the same roots, every checked
 module's compile-time requests plus the platform entrypoints of the
-program's root module, taken from its checked `runtime_requests`, and the
+program's root module, taken from its checked runtime requests (`runtimeRequests`), and the
 `test_expect` requests of every module `roc test` would run (the root
 package and the packages it reaches through filesystem paths), with every
 literal conversion those roots reach hoisted, at the host's width, with
@@ -4665,7 +4669,9 @@ two: a platform package's hosted rewrite, which produces `e_hosted_lambda`
 during canonicalization, and Builtin.roc's compiler-owned intrinsic annotations,
 whose bodies post-check lowering emits at each checked call site. Every other
 `e_anno_only` declaration keeps its declared type, so surrounding code still
-checks, but reading it is an error: checking reports the missing value at the
+checks, and keeps its body-free state even when its annotation is erroneous,
+since it has no value to retire (a hosted declaration likewise stays the
+`e_hosted_lambda` its platform's hosted section maps), but reading it is an error: checking reports the missing value at the
 reference and marks that expression erroneous. This holds for a plain lookup,
 an imported lookup, a qualified associated read, and a method dispatch alike, so
 no reference to a valueless declaration survives checking. Post-check stages
@@ -10513,6 +10519,31 @@ error, and a `for` expression becomes a runtime error that evaluates its
 iterable, so the loop binds nothing and never iterates, exactly as when the
 rejection was known while the loop was checked.
 
+Every other consumer of an operand's value is retired the same way when its
+operand comes to be an erroneous value only after the consumer was checked
+(`Check.retireConsumersOfLateErroneousOperands`), by the rule that retires it
+when the operand is erroneous as it is checked: the expressions
+`relation_operands` records as evaluating their operands (calls, accesses,
+operators, and the rest), `dbg` expressions and statements, and expression
+statements. A definition rejected after a use of it was checked, such as
+`f` in `a = f.?x` with `f = |_| a`, where checking `f` later relates it to the
+record the access demanded, or a definition whose type the settled walk finds
+infinite, has that use retired as erroneous, and the sweep retires the
+access or the `dbg` that reads it, which then evaluates its operands up to
+that one and crashes there. Only the consumer is retired: its own type is
+left as checking solved it, because consumers of it already related to it.
+Likewise a runtime error's evaluated operands end before the first one
+whose type has come to reach an error since the runtime error replaced its
+expression (`Check.endEvaluatedOperandsAtLateErroneousOperands`), exactly as
+they end before one whose type reaches an error at the replacement: such an
+operand is itself erroneous, so the crash happens where it would be
+evaluated. In `g = [1].map(|_n| g, h)` the wrong-arity call is replaced
+while it is checked, and its error reaches the lambda's result only later,
+through the lambda's reference to `g`, which shares the call's type, so the
+runtime error then evaluates `[1]` and crashes where it would evaluate the
+lambda, rather than lowering a lambda of an erroneous type. A module whose
+type store never held an error skips the sweep.
+
 A retired expression still evaluates strictly. When an expression is retired
 because an operand is erroneous (here or by the error-typed-value rule), the
 checker records, in `retired_operand_sequences`, its operands in evaluation
@@ -13027,8 +13058,17 @@ more places or that is a root) splits it at that serial point: each run moves
 into a prefix function, reserved then and written like a worker in the
 source function's root context, and the source body becomes the same
 statements with a binding of the run's live-out to a call on its live-ins in
-place of each run. The run therefore runs at the same point, once, with the
-same effects in the same order, and ARC sees an ordinary call. Every later
+place of each run. A live-in the run reads only through record field and
+tuple item accesses is not passed whole: the call passes the parts it
+reads, each the shortest access path of a read that no other read's shorter
+path begins, so no two arguments share a part. Passed whole, a record would
+keep every field alive across the call, and a field a later run updates
+would reach that run shared, so its in-place update would copy. The run's
+expressions are moved, never copied: crossing queries look a call up by its
+expression id in the index built from the original bodies, so the clone that
+writes the prefix function reads the parameters at the run's own accesses. The
+run therefore runs at the same point, once, with the same effects in the same
+order, and ARC sees an ordinary call. Every later
 clone reads the split source, a prefix function is never inlined, and a
 worker or the function's own body already written from the old source is
 written again, so the program holds one copy of each run. The first copy of
@@ -15529,10 +15569,13 @@ only when the variable is free at the use:
   - the binder and value types of every member of every definition group
     being checked, which an in-group reference relates to monomorphically,
     so the variable belongs to a signature still being inferred;
-  - the signature of a static-dispatch constraint on any variable the tested
-    unions reach, of every constraint deferred to the current generalization
-    boundary, and of every generated-codec relation parked for finalization:
-    a pending method choice decides each variable its signature mentions.
+  - the signature of every pending method choice
+    (`Check.appendPendingMethodChoiceSignatures`): a static-dispatch
+    constraint on any variable the tested unions reach, the constraints of
+    every receiver whose method choice is still open, every constraint
+    deferred to the current generalization boundary, and every
+    generated-codec relation parked for finalization. A pending method
+    choice decides each variable its signature mentions.
   A rigid variable is never a candidate: it is an enclosing annotation's
   variable, which the caller chooses.
 - Each free candidate is unified with a fresh `[]`
@@ -15577,6 +15620,72 @@ tests in `src/check/test/exhaustiveness_test.zig` and
 `src/check/test/issue_11248_test.zig`, and run by
 `test/cli/Issue13237AllOkErrorRow.roc` and
 `test/cli/Issue13236UnmatchablePayloadParameter.roc`.
+
+### Exhaustiveness Waits For Pending Method Choices
+
+An exhaustive `match` or destructure closes the inferred tag rows its
+patterns cover (Uncommitted Tag Tails). Closing a row decides the type of
+everything that shares it, so a row that a pending method choice decides is
+not the patterns' to close: the method's signature decides it. A method
+choice is pending while its receiver's type is still unknown (the receiver
+is a flex variable carrying the constraint, such as the result of
+`"12".to_utf8()` before the literal `"12"` is defaulted) and while a
+deferred constraint has not yet related the method's signature. With `str`
+a top-level string literal, `Ok(ids) = str.split_on(",").map_try(U64.from_str)`
+learns that `map_try` returns a `Try` only when the module's final literal
+defaulting decides `str` is a `Str`; closing the pattern's row to `[Ok(_)]`
+before then would reject that `Try`, whose backing also has `Err`.
+
+So each exhaustiveness analysis first asks whether a pending method choice
+(the same set the free-payload rule above consults,
+`Check.appendPendingMethodChoiceSignatures`) can still change it
+(`Check.exhaustivenessAwaitsMethodChoice`): the choice reaches a row the
+analysis would close, or, when the analysis leaves values uncovered, a
+payload variable the free-payload rule left open only because that choice
+reaches it, so that once the choice is made the variable may be free and the
+alternative empty. When one can, the site leaves the rows the choice decides
+open and reports nothing yet. Every other row the analysis names closes at
+once: the patterns decide it, and a function's boundary may quantify it
+before the choice is made, after which each use has its own copy of the row
+that closing the original could not reach. The site records itself
+(`Check.postponed_exhaustiveness`, by the rank it was checked at, with the
+lambdas around it) and records a provisional pending diagnostic, so compile-time evaluation and hoisting
+treat it as a site that may need deciding, exactly as they treat a
+non-exhaustive one. The receivers whose choice is open come from the
+ambiguity worklist, which records every receiver the moment it gains a
+constraint; `Check.pendingMethodReceivers` keeps the ones still pending, and
+drops one for good once it is resolved or quantified.
+
+A postponed site is judged again, against its settled scrutinee, by the
+first point that owns it (`Check.judgePostponedExhaustiveness`):
+
+- A value generalization boundary, after its method choices are made and
+  before it generalizes (`judgePendingAccessesAtBoundary`), judges each site
+  at its rank or deeper. A row or payload variable a still-pending choice
+  decides keeps the site waiting when it is at an enclosing rank, which this
+  boundary does not quantify. When this boundary quantifies it, the site is
+  judged now: the choice stays pending into the scheme as a `where`
+  requirement, so a row closes to the patterns' row, as it does for
+  `f = |s| { Ok(n) = s.get() ... }`, and a payload variable the requirement
+  reaches is not free.
+- The module's final pass, once literal defaulting and every method choice
+  the module makes are done and before plain-type method decisions, judges
+  every site that remains.
+
+The callers of the lambdas around a postponed site still choose what those
+lambdas' signatures reach after they have been checked, so the free-payload
+rule treats those signatures as undecided in every judgment of the site.
+
+The second judgment closes the rows the settled analysis names, reports
+redundant and unmatchable branches, and replaces the provisional diagnostic
+with the settled missing patterns, or withdraws it when the settled type is
+covered (`ProblemStore.settlePendingStaticExhaustiveness`). A compile-time
+value is still judged by evaluation, as Patterns On Compile-Time Values in
+the language reference describes, so the example above checks and binds
+`ids`; a runtime value whose settled type has an `Err` gets the
+non-exhaustive report naming `Err(_)`.
+
+Pinned by `src/check/test/issue_13677_test.zig`.
 
 ### Hosted Try Question Widening Removed
 
@@ -16098,7 +16207,10 @@ own types still does. A module without an infinite type pays only the walk it
 already makes for rows. When the walk closed a cycle, each binding root
 (the REPL expression, then local bindings, then definitions) is checked with
 the occurs check, which follows the same edges, and the tightest root whose
-type reaches a cycle reports it by name and becomes `.err`. A cycle no
+type reaches a cycle reports it by name and becomes `.err`, and so does the
+variable where the occurs check closed the cycle, so no checked type holds
+it: a use's instantiated copy of a rejected definition's type, which a
+retired expression may still carry, reaches the error instead of the cycle. A cycle no
 rejected root's type reaches, such as one in a lambda passed straight to a
 call, is reported at the output root whose walk found it, and one of the
 cycle's variables becomes `.err` after every report has its snapshot. That
@@ -35497,10 +35609,10 @@ body the same `Bool` requirement and the same `?` treatment as a top-level
 `expect`, but in an effectful context, and records it as a root of kind
 `test_expect_effectful`.
 
-Publication writes the `expect!` requests of a module to
-`RootRequestTable.effectful_expect_requests` as it collects the module's other
+Publication records the positions of a module's `expect!` requests in
+`RootRequestTable.effectful_expect_orders` as it collects the module's other
 root request subsets, so a consumer that needs a module's `expect!`s reads
-that list instead of scanning every root.
+them through `effectfulExpectRequests` instead of scanning every root.
 
 That root kind is never a compile-time root. Checking does not evaluate it,
 `roc check`, `roc build` and `roc run` never lower it, and no lowered program
