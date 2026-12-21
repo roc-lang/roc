@@ -150,7 +150,7 @@ pub fn rocGlue(gpa: Allocator, stderr: *std.Io.Writer, stdout: *std.Io.Writer, a
             error.TempDirCreation => stderr.print("Error: Could not create temp directory\n", .{}),
             error.BuildEnvInit => stderr.print("Error: Failed to initialize build environment\n", .{}),
             error.CompilationFailed => stderr.print("Error: Compilation failed\n", .{}),
-            error.CodeTooLarge => stderr.print("Error: The glue program has more code than arm32's branches reach: at most {d} bytes, or less when the compiler runs the code itself.\n", .{backend.dev.arm32_code_limit}),
+            error.CodeTooLarge => stderr.writeAll("Error: A function in the glue program compiles to more code than arm32's jumps reach, about 32 MiB. Split it into smaller functions.\n"),
             error.DevBackendUnavailable => stderr.print("Error: The dev backend is not available for this host.\n", .{}),
             error.LlvmBackendUnavailable => stderr.print(
                 "Error: roc glue --opt={s} needs the LLVM backend, which does not support this {d}-bit {s} host. Leave out --opt to use the dev backend.\n",
@@ -651,7 +651,7 @@ pub fn buildGlueSpecPluginFile(
             error.GlueSpecNotFound => printPath(gpa, stderr, "Error: Glue spec file not found: '{s}'\n", glue_spec, report_config),
             error.BuildEnvInit => stderr.print("Error: Failed to initialize build environment\n", .{}),
             error.CompilationFailed => stderr.print("Error: Compilation failed\n", .{}),
-            error.CodeTooLarge => stderr.print("Error: The glue program has more code than arm32's branches reach: at most {d} bytes, or less when the compiler runs the code itself.\n", .{backend.dev.arm32_code_limit}),
+            error.CodeTooLarge => stderr.writeAll("Error: A function in the glue program compiles to more code than arm32's jumps reach, about 32 MiB. Split it into smaller functions.\n"),
             error.LlvmBackendUnavailable => stderr.print(
                 "Error: Building a glue plugin with --opt={s} needs the LLVM backend, which does not support this {d}-bit {s} host.\n",
                 .{ @tagName(opt), host_ptr_bit_width, @tagName(host_arch) },

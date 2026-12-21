@@ -35123,6 +35123,9 @@ out, but qemu's Cortex-A9 has it.
   was started with, and one calls the float routines the compiler-rt carrier
   supplies. The CLI tests build a hello-world file and the float file for
   `arm32musl` and `arm32linux` on every host, and run them on an arm32 host.
+- The CLI tests build a program with about 37 MB of code for `arm32musl`, more
+  than a call reaches, and run it on an arm32 host or, where it is installed,
+  under `qemu-arm-static`.
 - `zig build run-test-cli -- --suite glue --glue-target arm32` runs the five
   glue platforms' Zig, Rust and C hosts, built for `arm32musl`, under qemu.
 - `zig build run-test-cli -- --cross-target=arm32musl --cross-opt=dev` builds
@@ -35134,81 +35137,65 @@ MiniCI runs the encoding-oracle check and link smoke on every pull request.
 
 ### arm32 Limits
 
-arm32's branches reach only 32 MiB. A program with more code than its
-branches reach is refused at compile time with `error.CodeTooLarge`. A jump
-inside one procedure that does not reach its target is refused when it is
-patched (`CodeGen.patchJump`, passed up through `LirCodeGen.GenerateError`),
-and a call that does not reach is refused before it is encoded or patched
-(`LirCodeGen.checkCallReaches`). Building an object also checks its whole code
-against `arm32.code_limit` before the calls between its procedures are
-patched, as described below. An image compiled whole to run in the compiler
-or the run shim (`LirCodeGen.compileAllProcSpecs`) has no such check, so there
-each call's own check is the one that refuses it.
+A32's `b` and `bl` reach -32 MiB to +32 MiB - 4 from their own address + 8.
+A program's code can be longer than that, so calls that do not reach go
+through veneers in branch islands. The bookkeeping is the one aarch64 uses
+(`BranchIslands.zig`), with arm32's own reach and instructions
+(`arm32/CodeGen.zig`, "Control flow"):
 
-This limit is a gap still to be filled, not a design choice. Branch
-islands, as aarch64 has, lift it:
+- Every `bl` whose target is not yet known is registered as an open site. A
+  call to a procedure not placed yet, a reference-count helper call, the
+  shared exit of a frame-replacing call and a call to a linked symbol are all
+  such sites.
+- An island goes at a procedure, statement or list-element boundary, with a
+  branch over it, before the oldest open site could move out of reach. It
+  holds one veneer for each site that needs one. A quarter of a MiB is kept
+  for prologues placed in front of a body afterwards, and 4 MiB for the code
+  between two checks. Regions of finished code, such as another unit's
+  procedures and the message pool, are appended only after any island their
+  size makes necessary.
+- A veneer is `movw r12` / `movt r12` / `add pc, pc, r12`: 12 bytes,
+  position-independent, reaching 2 GiB either way. When the target is placed,
+  the call branches to it directly if it reaches, otherwise to the veneer.
+- A call to a procedure already placed too far back is the same address in r12
+  followed by `blx r12`, in place, and needs no island.
+- A linker or image loader puts its own thunks and stubs after the code and
+  cannot reach them from the start of a longer image. So once a call to a
+  linked symbol ages, or once the finished image is at least as long as the
+  reach, the call goes to a stub in an island: a veneer whose `movw` and
+  `movt` carry `R_ARM_MOVW_PREL_NC` and `R_ARM_MOVT_PREL` relocations against
+  the symbol. The `add` into PC switches to Thumb for a Thumb symbol. A call
+  that stays direct in a shorter image reaches past the code's end by at
+  least a quarter of a MiB, where the linker's thunks, `HostSplice`'s jump
+  stubs and the run shim's go.
 
-- A call that does not reach its target branches instead to a veneer in an
-  island. An island goes at a procedure or statement boundary, with a branch
-  over it, before the call moves out of its reach. The veneer loads the
-  target's distance into r12 with `movw` and `movt` and adds it to PC: 12
-  bytes, position-independent, reaching 2 GiB either way.
-- A call to a linked symbol from code longer than the reach goes through a
-  stub that forms the address with PC-relative `movw` and `movt`
-  relocations instead.
-- A32's conditional branches reach as far as `b`, so jumps inside a
-  procedure get no veneers. A jump that does not reach stays refused, which
-  takes a single procedure of about 32 MiB.
-- Code well under the reach gets no veneers, so its bytes do not change.
+A veneer overwrites r12, so no value may be live there at a `bl`. None is:
 
-Until then the checks described here refuse the program.
+- r12 is never allocated, and arguments go to r0-r3 and the stack.
+- Every Roc procedure, helper and wrapper overwrites r12 in its first
+  instruction, before reading it. The shared exit does not read it.
+- A callee outside Roc may already be reached through a linker's veneer,
+  which AAPCS32 lets overwrite r12.
+- Only a frame-replacing call passes a value in r12, and it goes by `bx`.
 
-Both ways of building a program's object keep only the excerpts its
-roots reach (`CodeExcerpt.retainReachable`): composition of unit pieces
-(`composeObject`) and the whole-program compile (`compileToObjectFile`).
-The driver patches every branch and call inside an arm32 program itself;
-`b` and `bl` reach -32 MiB to +32 MiB - 4 from their own address + 8.
-Both lay the kept excerpts end to end (`CodeExcerpt.assembleArranged`)
-with no padding on arm32, so the kept excerpts' sizes add up to their
-code size. When that is more than `arm32.code_limit` (32 MiB - 4, the
-size whose farthest backward branch still reaches), either returns
-`error.CodeTooLarge` before any call between them is patched, whatever
-it keeps. In composition the entrypoint wrappers are excerpts like any
-other, so that sum counts them. The whole-program compile adds its
-wrappers after the kept excerpts instead, and each wrapper's call to its
-procedure is encoded at once, so a wrapper whose call would not reach
-returns `error.CodeTooLarge` before the call is written
-(`LirCodeGen.EntrypointError`), and so does code that, wrappers
-included, is more than the limit. In a linked program, calls to the host
-and to linked builtins go through the linker, which can add range thunks,
-so they set no limit.
+An excerpt keeps its own islands' veneers, and drops the islands between
+excerpts, which belong to one placement of the code. An excerpt's calls and
+veneers point at themselves until it is placed (see `normalizeExcerptRefSite`),
+so its bytes do not depend on where its targets were. A program well under
+28 MiB has no islands.
 
-On an arm32 compiler the same limit applies to the code it runs itself,
-and the stubs that code calls the compiler through can lower it (below):
-compile-time evaluation composes each cached module's pieces, and the
-REPL, `roc test`, glue and dev runs compile programs. Too much code is a
-property of the user's program, not a compiler bug, so each of them
-carries `error.CodeTooLarge` to the user as a report
-(`CompileTimeFinalizer.Error`, the inspected evaluator's errors, glue's
-errors and the CLI's process errors), never as an invariant.
+Jumps inside a procedure get no veneers: A32's conditional branches reach as
+far as `b`, so a jump falls short only in a single procedure of about 32 MiB.
+Such a jump makes `CodeGen.patchJump` return `error.CodeTooLarge`
+(`LirCodeGen.GenerateError`). It is a property of the user's program, not a
+compiler bug, so every command that compiles arm32 code, and every command an
+arm32 compiler evaluates code in, reports that a function is too large and
+never treats it as an invariant.
 
-Code spliced into the compiler's own process is linked by
-`HostSplice.link`, which adds no range thunks: its calls to the compiler's
-functions go through jump stubs placed right after the code. Any `bl` in
-the code may call any stub, so before patching any call `link` checks that
-a `bl` at the first code byte reaches the farthest stub, and returns
-`error.CodeTooLarge` when it does not, which can happen to code a little
-under `arm32.code_limit`.
-
-A unit's own compile patches calls too, before any program keeps it: its
-procedures are placed in one buffer, then the calls between them are
-patched (`NativeProcCompiler.run`). So the unit's compile checks that
-buffer first and returns `error.CodeTooLarge` when it is over the limit,
-even if a program would keep less of the unit. It then adds the unit's
-entrypoint wrappers and checks them as the whole-program compile does. The
-whole-program compile makes the same first check: it places every procedure
-it compiles in one buffer (`NativeProcCompiler.run`) and checks that buffer
-before patching the calls between them, even if the program would keep less.
+The developer-diagnostic variable `ROC_ARM32_BRANCH_REACH_BYTES` lowers the
+reach these decisions assume, so ordinary programs exercise islands, veneers
+and stubs. The code stays correct at any value, since the encodings reach at
+least as far as the decisions assume.
 
 ## Dev Backend Register Lifetimes
 

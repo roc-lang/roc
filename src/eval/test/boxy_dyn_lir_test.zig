@@ -42,7 +42,7 @@ const TestError = std.mem.Allocator.Error || Interpreter.Error || @import("llvm_
     MissingSymbol,
     CompilationFailed,
     UnsupportedLowLevel,
-    /// The program's code is larger than arm32's calls reach.
+    /// A function's code is larger than arm32's jumps reach.
     CodeTooLarge,
     EmptyCode,
     MmapFailed,

@@ -33,19 +33,6 @@ pub const reachable = @import("Emit.zig").reachable;
 /// The AAPCS32 registers and the roles the dev backend gives them.
 pub const Call = @import("Call.zig");
 
-/// The most code bytes whose branches and calls all reach (design.md
-/// "arm32 Limits"). `b` and `bl` reach -32 MiB to +32 MiB - 4 from their
-/// own address + 8. The farthest backward branch, from the last word of
-/// the code to its first, spans the code's size + 4 bytes, so the code may
-/// be at most 32 MiB - 4. In a linked program, branches to the host and to
-/// linked builtins go through the linker, which can add range thunks, so
-/// they set no limit. Code spliced into the compiler's own process is
-/// linked by `HostSplice.link`, which adds no range thunks: the code calls
-/// the compiler's functions through stubs placed after it, which `link`
-/// checks are in reach, so such code can be refused a little under this
-/// limit.
-pub const code_limit: usize = (32 << 20) - 4;
-
 /// Emit type for arm32 Linux (AAPCS32, VFP variant), musl or glibc
 pub const LinuxEmit = Emit(.arm32_aapcs_vfp);
 

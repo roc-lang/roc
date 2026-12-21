@@ -433,8 +433,7 @@ fn account(metrics: *Metrics, fragment: *const Excerpt.Fragment, reused: bool, h
 }
 
 /// What `run` can fail with. On arm32 also `error.CodeTooLarge`: a jump
-/// inside a procedure does not reach its target, or the placed code is
-/// larger than its calls reach (`arm32.code_limit`).
+/// inside a procedure does not reach its target.
 pub fn RunError(comptime CG: type) type {
     return switch (CG.code_abi.isa()) {
         .arm32 => Allocator.Error || error{CodeTooLarge},
@@ -568,12 +567,6 @@ pub fn run(comptime CG: type, allocator: Allocator, destination: *CG, demand: []
         }
         try runBatch(CG, allocator, &shared, jobs.items, &committer, options.executor, &sequential_lane);
     }
-    // The next step patches every call between the procedures just placed,
-    // and arm32's calls reach only `code_limit` bytes.
-    switch (comptime CG.code_abi.isa()) {
-        .arm32 => if (destination.codegen.currentOffset() > arm32.code_limit) return error.CodeTooLarge,
-        .aarch64, .x86_64 => {},
-    }
     if (timing) |active| step_started = active.now();
     destination.resolveAssembledSymbolicRefs() catch |err| return invariant(err);
     if (timing) |active| active.resolve_ns +|= active.since(step_started);
@@ -655,24 +648,59 @@ fn testProc(store: *lir.LirStore, value: i64) Allocator.Error!ProcId {
     }, .none);
 }
 
-test "native driver refuses arm32 code larger than its calls reach before patching them" {
+test "native driver builds arm32 code larger than its calls reach" {
     const a = std.testing.allocator;
     var store = lir.LirStore.init(a);
     defer store.deinit();
     var layouts = try layout.Store.init(a, .u32);
     defer layouts.deinit();
     const CG = Emitter.LirCodeGen(.arm32_aapcs_vfp);
-    inline for (.{ arm32.code_limit, arm32.code_limit + 4 }) |placed| {
+    var demand: [64]ProcId = undefined;
+    for (&demand, 0..) |*id, index| {
+        // Each procedure after the first two calls both of them, so calls go
+        // back and, once the list is reversed, ahead.
+        if (index < 2) {
+            id.* = try testProc(&store, @intCast(index));
+            continue;
+        }
+        const local = try store.addLocal(.{ .layout_idx = .i64 });
+        var next = try store.addCFStmt(.{ .ret = .{ .value = local } }, .test_fixture);
+        for (demand[0..2]) |callee| next = try store.addCFStmt(.{ .assign_call = .{
+            .target = local,
+            .proc = callee,
+            .args = .empty(),
+            .next = next,
+        } }, .test_fixture);
+        id.* = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = lir.ProcIdentity.forTest(@intCast(store.getProcSpecs().len + 1)),
+            .args = lir.LIR.LocalSpan.empty(),
+            .body = .some(next),
+            .ret_layout = .i64,
+        }, .none);
+    }
+    const callees = demand[0..2].*;
+    for (0..2) |_| {
         var destination = try CG.init(a, &store, &layouts, .{}, .default);
         defer destination.deinit();
-        try destination.codegen.emit.buf.appendNTimes(a, 0, placed);
-        const result = run(CG, a, &destination, &.{}, .{ .target = .arm32musl });
-        if (placed > arm32.code_limit) {
-            try std.testing.expectError(error.CodeTooLarge, result);
-        } else {
-            var retained = try result;
-            retained.deinit();
+        destination.codegen.branches.reach_limit = 1024;
+        var retained = try run(CG, a, &destination, &demand, .{ .target = .arm32musl });
+        defer retained.deinit();
+        try destination.finishImage();
+        const code = destination.getGeneratedCode();
+        try std.testing.expect(code.len > 4 * destination.codegen.branches.reach_limit);
+        const starts = [_]usize{
+            destination.proc_registry.get(@backingInt(callees[0])).?.code_start.get().?,
+            destination.proc_registry.get(@backingInt(callees[1])).?.code_start.get().?,
+        };
+        var calls: usize = 0;
+        for (destination.codeRefs()) |ref| {
+            const target = arm32.callTarget(code, ref.site);
+            try std.testing.expect(target == starts[0] or target == starts[1]);
+            calls += 1;
         }
+        try std.testing.expectEqual(2 * (demand.len - 2), calls);
+        std.mem.reverse(ProcId, &demand);
     }
 }
 

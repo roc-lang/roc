@@ -137,7 +137,7 @@ const InterpreterError = Allocator.Error || error{
 };
 
 const DevError = Allocator.Error || error{
-    /// The program's code is larger than arm32's calls reach.
+    /// A function's code is larger than arm32's jumps reach.
     CodeTooLarge,
     DevBackendUnavailable,
     EmptyCode,

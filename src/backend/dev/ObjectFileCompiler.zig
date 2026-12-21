@@ -41,7 +41,6 @@ const StaticStringData = @import("StaticStringData.zig");
 const UnitPieces = @import("UnitPieces.zig");
 const UnitImage = @import("UnitImage.zig");
 const Composition = @import("Composition.zig");
-const arm32 = @import("arm32/mod.zig");
 const eh_frame_mod = @import("object/eh_frame.zig");
 const arm_exidx = @import("object/arm_exidx.zig");
 const TargetUsize = @import("base").target.TargetUsize;
@@ -139,30 +138,10 @@ pub const CompilationError = error{
     CodeGenerationFailed,
     ObjectGenerationFailed,
     UnsupportedTarget,
-    /// The program's code, or one unit's, is larger than the target's
-    /// branches reach (`arm32.code_limit`).
+    /// A jump inside one procedure does not reach its target. Only arm32
+    /// reports it (design.md "arm32 Limits").
     CodeTooLarge,
 };
-
-/// Refuse arm32 code, before any of its branches is patched, that is
-/// larger than its branches reach. `excerpts` are the code kept, which
-/// assembly lays end to end with no padding between them on arm32.
-fn checkArm32Size(excerpts: []const CodeExcerpt.Excerpt) CompilationError!void {
-    var code_size: usize = 0;
-    for (excerpts) |excerpt| code_size += excerpt.code.len;
-    if (code_size > arm32.code_limit) return CompilationError.CodeTooLarge;
-}
-
-/// Refuse arm32 code that, with its entrypoint wrappers added after the
-/// code already checked, is larger than its branches reach. `code_size` is
-/// the code generator's offset after the last wrapper. Each wrapper's own
-/// call is checked as it is encoded (`LirCodeGen.EntrypointError`).
-fn checkArm32Wrapped(comptime CodeGen: type, code_size: usize) CompilationError!void {
-    switch (comptime CodeGen.code_abi.isa()) {
-        .arm32 => if (code_size > arm32.code_limit) return CompilationError.CodeTooLarge,
-        .aarch64, .x86_64 => {},
-    }
-}
 
 /// Object file compiler that generates object files from LIR.
 /// Supports compilation to any RocTarget via runtime-to-comptime dispatch.
@@ -721,12 +700,6 @@ fn compileWithCodeGen(
     }
     var canonical = CodeExcerpt.arrange(allocator, if (reachable) |*retained_set| retained_set else &staged, host_visible.items) catch return CompilationError.OutOfMemory;
     defer canonical.deinit();
-    switch (comptime CodeGen.code_abi.isa()) {
-        // The size limit holds whatever is kept, since `final` patches the
-        // calls between all of it.
-        .arm32 => try checkArm32Size(canonical.set.excerpts),
-        .aarch64, .x86_64 => {},
-    }
 
     var final = CodeGen.initWithCapturePrefix(
         allocator,
@@ -940,7 +913,6 @@ fn compileWithCodeGen(
             return CompilationError.OutOfMemory;
         };
     }
-    try checkArm32Wrapped(CodeGen, final.codegen.currentOffset());
     if (timing) |timings| timings.finish(entrypoint_instructions_started_ns, .entrypoint_instructions);
 
     // Get generated code and relocations
@@ -1535,7 +1507,6 @@ fn compilePiecesWithCodeGen(
         _ = try codegen.generateEntrypointWrapper(entrypoint.symbol_name, entrypoint.proc, entrypoint.arg_layouts, entrypoint.ret_layout);
     }
     codegen.generation_mode = .object_file;
-    try checkArm32Wrapped(CodeGen, codegen.codegen.currentOffset());
     if (timing) |timings| timings.finish(entrypoint_instructions_started_ns, .entrypoint_instructions);
     const extraction_started_ns = if (timing) |timings| timings.start() else 0;
     var detail_started = ObjectFileCompiler.Timing.startDetail(timing);
@@ -1689,11 +1660,6 @@ fn composeWithCodeGen(
         .entrypoints = true,
     }, .{ .seeds = options.seeds, .executor = executor }) catch return CompilationError.OutOfMemory;
     defer canonical.deinit();
-    switch (comptime CodeGen.code_abi.isa()) {
-        // Entrypoint wrappers are excerpts here, so the size counts them.
-        .arm32 => try checkArm32Size(canonical.set.excerpts),
-        .aarch64, .x86_64 => {},
-    }
     // The source-file table of the kept code, named from the units that
     // index it.
     const files = allocator.alloc(@import("base").SourceFileEntry, canonical.set.source_files.len) catch return CompilationError.OutOfMemory;
@@ -2434,29 +2400,6 @@ test "every function in an arm32 object has call frame information" {
         },
     };
     try std.testing.expectEqual(functions, fdes);
-}
-
-test "an arm32 program with too much code is refused" {
-    const code = try std.testing.allocator.alloc(u8, arm32.code_limit + 4);
-    defer std.testing.allocator.free(code);
-    const plain: CodeExcerpt.Excerpt = .{ .kind = .message_pool_run, .code = &.{}, .entry = 0, .frame = null, .refs = &.{}, .relocations = &.{}, .data = &.{} };
-    var first = plain;
-    var second = plain;
-
-    // At the limit, split over two excerpts: every branch reaches.
-    first.code = code[0 .. arm32.code_limit - 8];
-    second.code = code[0..8];
-    try checkArm32Size(&.{ first, second });
-    // One word more.
-    second.code = code[0..12];
-    try std.testing.expectError(CompilationError.CodeTooLarge, checkArm32Size(&.{ first, second }));
-
-    // Code after the checked excerpts, such as entrypoint wrappers, counts
-    // toward the same limit.
-    const Arm32 = LirCodeGenMod.LirCodeGen(.arm32_aapcs_vfp);
-    try checkArm32Wrapped(Arm32, arm32.code_limit);
-    try std.testing.expectError(CompilationError.CodeTooLarge, checkArm32Wrapped(Arm32, arm32.code_limit + 4));
-    try checkArm32Wrapped(LirCodeGenMod.LirCodeGen(.x86_64_sysv), arm32.code_limit + 4);
 }
 
 /// Check that an unwinder finds the way out of every function an arm32

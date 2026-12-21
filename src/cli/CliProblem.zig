@@ -142,11 +142,10 @@ pub const CliProblem = union(enum) {
         limit: u32,
     },
 
-    /// The program, or `module` alone, has more code than arm32's branches
-    /// reach
-    arm32_code_too_large: struct {
+    /// A function of the program, or of `module`, has more code than arm32's
+    /// jumps reach
+    arm32_function_too_large: struct {
         module: ?[]const u8,
-        limit: u64,
     },
 
     // File I/O Problems
@@ -509,7 +508,7 @@ pub const CliProblem = union(enum) {
             // Fatal errors - cannot continue
             .invalid_arguments,
             .wasm_host_parameter_limit,
-            .arm32_code_too_large,
+            .arm32_function_too_large,
             .file_not_found,
             .no_platform_found,
             .isolated_effects_unsupported,
@@ -577,7 +576,7 @@ pub const CliProblem = union(enum) {
         return switch (self) {
             .invalid_arguments => |problem| try createInvalidArgumentsReport(allocator, problem),
             .wasm_host_parameter_limit => |info| try createWasmHostParameterLimitReport(allocator, info),
-            .arm32_code_too_large => |info| try createArm32CodeTooLargeReport(allocator, info),
+            .arm32_function_too_large => |info| try createArm32FunctionTooLargeReport(allocator, info),
             .file_not_found => |info| try createFileNotFoundReport(allocator, info),
             .file_read_failed => |info| try createFileReadFailedReport(allocator, info),
             .file_write_failed => |info| try createFileWriteFailedReport(allocator, info),
@@ -1037,17 +1036,14 @@ fn createWasmHostParameterLimitReport(allocator: Allocator, info: anytype) Alloc
     return report;
 }
 
-fn createArm32CodeTooLargeReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
+fn createArm32FunctionTooLargeReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = if (info.module) |module|
-        try std.fmt.allocPrint(allocator, "Module {s} has more code than arm32's branches reach.", .{module})
+        try std.fmt.allocPrint(allocator, "A function in module {s} compiles to more code than arm32's jumps reach.", .{module})
     else
-        try allocator.dupe(u8, "This program, or one module of it, has more code than arm32's branches reach.");
+        try allocator.dupe(u8, "A function in this program compiles to more code than arm32's jumps reach.");
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Program Too Large", headline, .fatal, .build);
-
-    const limit = try std.fmt.allocPrint(allocator, "The limit is {d} bytes, or less when the compiler runs the code itself.", .{info.limit});
-    defer allocator.free(limit);
-    try report.document.addText(limit);
+    var report = try Report.init(allocator, "Function Too Large", headline, .fatal, .build);
+    try report.document.addText("A jump inside a function reaches about 32 MiB. Split the function into smaller ones.");
 
     return report;
 }
@@ -1950,22 +1946,23 @@ const test_opt_choices = [_]cli_args.Choice{
     .{ .name = "size", .description = "LLVM, optimized for binary size" },
 };
 
-test "arm32_code_too_large names the module that alone is over the limit" {
-    const module = try renderPlainForTest(.{ .arm32_code_too_large = .{ .module = "Big", .limit = 100 } });
+test "arm32_function_too_large names the module that holds the function" {
+    const module = try renderPlainForTest(.{ .arm32_function_too_large = .{ .module = "Big" } });
     defer std.testing.allocator.free(module);
     try std.testing.expectEqualStrings(
-        \\── ✗ program too large ─────────────────────────────────────────────────────────
+        \\── ✗ function too large ────────────────────────────────────────────────────────
         \\
-        \\Module Big has more code than arm32's branches reach.
+        \\A function in module Big compiles to more code than arm32's jumps reach.
         \\
-        \\The limit is 100 bytes, or less when the compiler runs the code itself.
+        \\A jump inside a function reaches about 32 MiB. Split the function into smaller
+        \\ones.
         \\
         \\
     , module);
 
-    const program = try renderPlainForTest(.{ .arm32_code_too_large = .{ .module = null, .limit = 100 } });
+    const program = try renderPlainForTest(.{ .arm32_function_too_large = .{ .module = null } });
     defer std.testing.allocator.free(program);
-    try std.testing.expect(std.mem.find(u8, program, "This program, or one module of it, has more code than arm32's branches reach.") != null);
+    try std.testing.expect(std.mem.find(u8, program, "A function in this program compiles to more code than arm32's jumps reach.") != null);
 }
 
 test "invalid_flag_value lists every valid value when none is close" {

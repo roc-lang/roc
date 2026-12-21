@@ -6541,7 +6541,7 @@ fn writeDevRunImageFromSource(
 /// on.
 fn reportDevRunImageError(stderr: *std.Io.Writer, err: CliMainError) std.Io.Writer.Error!void {
     switch (err) {
-        error.CodeTooLarge => try stderr.print("Error: " ++ code_too_large_format ++ "\n", .{backend.dev.arm32_code_limit}),
+        error.CodeTooLarge => try stderr.writeAll("Error: " ++ code_too_large_message ++ "\n"),
         else => {},
     }
 }
@@ -13234,19 +13234,19 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs, start: BuildStart) Cli
     return finishBuildCommand(ctx, args, build_env, reporter, final_output_path, diag, timer_start_ns);
 }
 
-/// What the CLI says for `error.CodeTooLarge`, formatted with
-/// `backend.dev.arm32_code_limit`. Only arm32 reports the error (design.md
-/// "arm32 Limits").
-const code_too_large_format = "This program, or one module of it, has more code than arm32's branches reach: at most {d} bytes, or less when the compiler runs the code itself.";
+/// What the CLI says for `error.CodeTooLarge`, which only arm32 reports
+/// (design.md "arm32 Limits").
+const code_too_large_message = "A function in this program compiles to more code than arm32's jumps reach, about 32 MiB. Split it into smaller functions.";
 
-/// The problem to report when the program, or `module` alone, has more code
-/// than arm32 allows. A recorded problem's `module` must live in `ctx.arena`.
+/// The problem to report when a function of the program, or of `module`, has
+/// more code than arm32's jumps reach. A recorded problem's `module` must live
+/// in `ctx.arena`.
 fn codeTooLargeProblem(module: ?[]const u8) cli_problem.CliProblem {
-    return .{ .arm32_code_too_large = .{ .module = module, .limit = backend.dev.arm32_code_limit } };
+    return .{ .arm32_function_too_large = .{ .module = module } };
 }
 
 /// Fail because the dev backend could not build a program's object or its
-/// root module's pieces: `step` failed, or the program is one arm32 refuses
+/// root module's pieces: `step` failed, or one function is too large for arm32
 /// (design.md "arm32 Limits").
 fn failProgramObject(ctx: *CliCtx, comptime step: []const u8, err: backend.dev.CompilationError) (CliError || error{NativeCompilationFailed}) {
     switch (err) {
@@ -15787,7 +15787,7 @@ fn appendCompilerErrorForRoot(
 /// The failure `roc test` shows for a root when its test backend fails.
 fn testBackendFailureMessage(gpa: Allocator, mode: CliTestExecutionMode, err: CliMainError) Allocator.Error![]u8 {
     return switch (err) {
-        error.CodeTooLarge => std.fmt.allocPrint(gpa, "{s} test backend failed: " ++ code_too_large_format, .{ mode.displayName(), backend.dev.arm32_code_limit }),
+        error.CodeTooLarge => std.fmt.allocPrint(gpa, "{s} test backend failed: " ++ code_too_large_message, .{mode.displayName()}),
         else => std.fmt.allocPrint(gpa, "{s} test backend failed: {s}", .{ mode.displayName(), @errorName(err) }),
     };
 }
@@ -20618,7 +20618,7 @@ fn processReplInput(
 fn reportReplStepError(stderr: *std.Io.Writer, err: ReplSession.ReplStepError) std.Io.Writer.Error!bool {
     switch (err) {
         error.CodeTooLarge => {
-            try stderr.print(code_too_large_format ++ "\n", .{backend.dev.arm32_code_limit});
+            try stderr.writeAll(code_too_large_message ++ "\n");
             return true;
         },
         else => return false,
@@ -22582,7 +22582,7 @@ fn handleProcessFileError(err: ProcessFileError, stderr: anytype, path: []const 
         error.Internal => stderr.print("Internal compiler error\n", .{}) catch {},
         error.InvalidDependency => stderr.print("Invalid dependency relationship\n", .{}) catch {},
         error.InvalidPackageName => stderr.print("Invalid package name\n", .{}) catch {},
-        error.CodeTooLarge => stderr.print(code_too_large_format ++ "\n", .{backend.dev.arm32_code_limit}) catch {},
+        error.CodeTooLarge => stderr.writeAll(code_too_large_message ++ "\n") catch {},
 
         // Catch-all for any other errors
         error.AccessDenied,
@@ -24871,34 +24871,31 @@ test "bundle archive paths are relative to the entry point directory" {
     try testing.expectError(error.InvalidPath, bundleArchivePath(allocator, root, outside));
 }
 
-test "roc test names the arm32 code limit for CodeTooLarge" {
+test "roc test explains CodeTooLarge" {
     const allocator = std.testing.allocator;
 
     const too_large = try testBackendFailureMessage(allocator, .dev, error.CodeTooLarge);
     defer allocator.free(too_large);
-    const expected = try std.fmt.allocPrint(allocator, "dev test backend failed: " ++ code_too_large_format, .{backend.dev.arm32_code_limit});
-    defer allocator.free(expected);
-    try std.testing.expectEqualStrings(expected, too_large);
+    try std.testing.expectEqualStrings("dev test backend failed: " ++ code_too_large_message, too_large);
 
     const crash = try testBackendFailureMessage(allocator, .interpreter, error.Crash);
     defer allocator.free(crash);
     try std.testing.expectEqualStrings("interpreter test backend failed: Crash", crash);
 }
 
-test "the REPL reports CodeTooLarge with the arm32 code limit" {
+test "the REPL explains CodeTooLarge" {
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
 
     try std.testing.expect(try reportReplStepError(&output.writer, error.CodeTooLarge));
-    const expected = try std.fmt.allocPrint(std.testing.allocator, code_too_large_format ++ "\n", .{backend.dev.arm32_code_limit});
-    defer std.testing.allocator.free(expected);
+    const expected = code_too_large_message ++ "\n";
     try std.testing.expectEqualStrings(expected, output.written());
 
     try std.testing.expect(!try reportReplStepError(&output.writer, error.Crash));
     try std.testing.expectEqualStrings(expected, output.written());
 }
 
-test "a build over the arm32 code limit records one problem, and any other failure keeps its error" {
+test "a build with a function too large for arm32 records one problem, and any other failure keeps its error" {
     const testing = std.testing;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -24916,29 +24913,24 @@ test "a build over the arm32 code limit records one problem, and any other failu
     try testing.expectEqual(error.CliError, failChecking(&ctx, error.CodeTooLarge));
     try testing.expectEqual(@as(usize, 2), ctx.problems.items.len);
     for (ctx.problems.items) |problem| {
-        try testing.expectEqual(@as(?[]const u8, null), problem.arm32_code_too_large.module);
-        try testing.expectEqual(@as(u64, backend.dev.arm32_code_limit), problem.arm32_code_too_large.limit);
+        try testing.expectEqual(@as(?[]const u8, null), problem.arm32_function_too_large.module);
     }
 }
 
-test "a dev run reports CodeTooLarge with the arm32 code limit" {
+test "a dev run explains CodeTooLarge" {
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
 
     try reportDevRunImageError(&output.writer, error.CodeTooLarge);
-    const expected = try std.fmt.allocPrint(std.testing.allocator, "Error: " ++ code_too_large_format ++ "\n", .{backend.dev.arm32_code_limit});
-    defer std.testing.allocator.free(expected);
-    try std.testing.expectEqualStrings(expected, output.written());
+    try std.testing.expectEqualStrings("Error: " ++ code_too_large_message ++ "\n", output.written());
 }
 
-test "a failed check reports CodeTooLarge with the arm32 code limit" {
+test "a failed check explains CodeTooLarge" {
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
 
     try std.testing.expectError(error.CodeTooLarge, handleProcessFileError(error.CodeTooLarge, &output.writer, "app.roc"));
-    const expected = try std.fmt.allocPrint(std.testing.allocator, "Failed to check app.roc: " ++ code_too_large_format ++ "\n", .{backend.dev.arm32_code_limit});
-    defer std.testing.allocator.free(expected);
-    try std.testing.expectEqualStrings(expected, output.written());
+    try std.testing.expectEqualStrings("Failed to check app.roc: " ++ code_too_large_message ++ "\n", output.written());
 }
 
 test "an LLVM opt level is refused on an arm32 host and accepted on a 64-bit one" {
