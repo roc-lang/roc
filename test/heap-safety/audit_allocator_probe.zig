@@ -1,8 +1,15 @@
 //! Checks the macOS default platform runtime built with the auditing allocator
 //! (`src/default_platform/audit_allocator.zig`). build.zig links this program
-//! against the runtime object compiled from `c_runtime.zig` with the settings of
-//! the object Roc ships and the allocator switched on, so what is checked is the
-//! `roc_alloc`, `roc_realloc` and `roc_dealloc` a compiled Roc program calls.
+//! against a runtime object compiled from `c_runtime.zig` for this host by the
+//! function that builds the objects `roc` embeds, with the allocator switched
+//! on, so what is checked is the code behind the `roc_alloc`, `roc_realloc` and
+//! `roc_dealloc` a compiled Roc program calls.
+//!
+//! It does not check that a `roc` built with `-Daudit-allocator` embeds objects
+//! with the allocator on, and it links the object without the process
+//! entrypoint a standalone program has. `ci/run_heap_safety_differential.sh
+//! --require-audited` checks the first for a `roc` it is given; no job builds
+//! such a `roc`.
 //!
 //! Each check that must fault runs in a forked child whose own handler compares
 //! the fault address with the one the check expects, so a fault anywhere else

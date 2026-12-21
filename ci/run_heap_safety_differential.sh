@@ -13,16 +13,24 @@
 # To run the corpus on the auditing allocator
 # (src/default_platform/audit_allocator.zig), pass a roc built on macOS with
 # -Daudit-allocator=true. It audits the dev, size and speed runs; the
-# interpreter runs inside the compiler and is unchanged.
+# interpreter runs inside the compiler and is unchanged. The corpus passes on
+# an ordinary roc too, so pass --require-audited with such a roc: the script
+# then fails unless a program roc builds contains the auditing allocator.
 #
 # Usage:
-#   ci/run_heap_safety_differential.sh <roc-binary> [mode mode...]
+#   ci/run_heap_safety_differential.sh [--require-audited] <roc-binary> [mode mode...]
 #
 # With no modes, interpreter, dev, size and speed are compared.
 set -euo pipefail
 
+require_audited=0
+if [[ "${1:-}" == "--require-audited" ]]; then
+    require_audited=1
+    shift
+fi
+
 if [[ $# -lt 1 || $# -eq 2 ]]; then
-    echo "usage: $0 <roc-binary> [mode mode...]" >&2
+    echo "usage: $0 [--require-audited] <roc-binary> [mode mode...]" >&2
     exit 2
 fi
 
@@ -66,8 +74,26 @@ if [[ ${#programs[@]} -eq 0 ]]; then
     exit 1
 fi
 
-# Runs roc on one program in one mode. Returns roc's status, or 124 after
-# stopping a run that outlived the limit.
+# The auditing allocator's messages are in a program exactly when the
+# allocator is.
+if [[ $require_audited -eq 1 ]]; then
+    audited_exe="$tmp_dir/audited_check"
+    if ! "$roc_bin" build --opt=dev --no-cache "--output=$audited_exe" "${programs[0]}" </dev/null >"$tmp_dir/audited_check.log" 2>&1; then
+        echo "FAIL: could not build ${programs[0]} to check for the auditing allocator" >&2
+        sed 's/^/    /' "$tmp_dir/audited_check.log" >&2 || true
+        exit 1
+    fi
+    if ! LC_ALL=C grep -q 'audit allocator: ' "$audited_exe"; then
+        echo "FAIL: $roc_bin does not put the auditing allocator in the programs it builds; build it with -Daudit-allocator=true" >&2
+        exit 1
+    fi
+fi
+
+# Runs roc on one program in one mode. Sets run_status to roc's status, and
+# run_timed_out to 1 if the run was stopped for outliving the limit. A stopped
+# roc does not remove its scratch directory from roc's cache directory.
+run_status=0
+run_timed_out=0
 run_one() {
     local mode="$1" prog="$2" out_file="$3" err_file="$4"
     # Job control gives the run a process group of its own, so that stopping it
@@ -92,10 +118,13 @@ run_one() {
     kill "$watchdog_pid" 2>/dev/null || true
     wait "$watchdog_pid" 2>/dev/null || true
     watchdog_pid=""
-    if [[ -e "$err_file.timed_out" ]]; then
-        return 124
+    # The watchdog's mark counts only for a run that was killed. One that
+    # finished just as the watchdog woke keeps its own status.
+    run_timed_out=0
+    if [[ -e "$err_file.timed_out" && $status -eq 137 ]]; then
+        run_timed_out=1
     fi
-    return "$status"
+    run_status=$status
 }
 
 overall_fail=0
@@ -109,9 +138,9 @@ for prog in "${programs[@]}"; do
     for mode in "${modes[@]}"; do
         out_file="$tmp_dir/$name.$mode.out"
         err_file="$tmp_dir/$name.$mode.err"
-        status=0
-        run_one "$mode" "$prog" "$out_file" "$err_file" || status=$?
-        if [[ $status -eq 124 ]]; then
+        run_one "$mode" "$prog" "$out_file" "$err_file"
+        status=$run_status
+        if [[ $run_timed_out -eq 1 ]]; then
             echo "FAIL: $name under --opt=$mode did not finish in $run_limit_seconds seconds" >&2
             prog_fail=1
             continue

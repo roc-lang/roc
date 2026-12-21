@@ -20,9 +20,16 @@
 //!   * A read or write after the allocation is freed faults, as does a second
 //!     free.
 //!
-//! What it does not report: a read of the bytes before the page boundary, an
-//! access before the start of the allocation, and an access so far past the
-//! end that it lands in another live allocation.
+//! What it does not report: a read of the bytes before the page boundary, a
+//! read before the start of the allocation, and an access so far past the end
+//! that it lands in another live allocation.
+//!
+//! A write before the start is not caught when it happens. The allocation's
+//! header sits immediately before the user bytes; if the write changes it, the
+//! process exits with status 134 when the allocation is freed or reallocated.
+//! The message for that, "allocation header overwritten", is also what freeing
+//! or reallocating a pointer this allocator did not return gives, such as one
+//! into the middle of an allocation.
 //!
 //! Fresh allocations are filled with a byte chosen from the process id, so a
 //! read of memory the program never wrote gives a value that is neither zero
@@ -98,8 +105,9 @@ fn headerOf(user: [*]u8) *AuditHeader {
 
 /// The header of a live allocation. Reading it faults if the allocation was
 /// already freed, and the process is stopped if the header does not describe
-/// the pages around `user`, which is what a write before the start of the
-/// allocation leaves behind.
+/// the pages around `user`. That is what a write before the start of the
+/// allocation leaves behind, and what a pointer this allocator did not return
+/// has before it.
 fn checkedHeader(user: [*]u8) AuditHeader {
     const header = headerOf(user).*;
     const user_addr = @intFromPtr(user);
@@ -141,7 +149,7 @@ pub fn rocAlloc(length: usize, alignment: usize) callconv(.c) *anyopaque {
 
     // An upper bound on the addresses this allocation takes: the header, the
     // alignment, rounding up to a page, and the inaccessible page.
-    const overhead = @sizeOf(AuditHeader) + byte_alignment + 2 * page_size;
+    const overhead = std.math.add(usize, byte_alignment, @sizeOf(AuditHeader) + 2 * page_size) catch fail("audit allocator: allocation too large\n");
     const needed = std.math.add(usize, length, overhead) catch fail("audit allocator: allocation too large\n");
     const block_start = reservation_next;
     if (needed > reservation_start + reservation_size - block_start) {
