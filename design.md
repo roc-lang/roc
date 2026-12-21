@@ -13353,24 +13353,29 @@ always a bare jump:
   continuation's value belongs to the consumer, not to the expression the
   `return` stood in. Only a tail leaf may take a join's body in place.
 - A consumer without a continuation (a call argument, a value that is
-  returned or stored) closes the result with the identity continuation: one
-  join whose parameters are the decomposed leaves of the values its sites
-  supply and whose body rebuilds that value. The closed join is an ordinary
-  join expression with a recorded body value, so a later consumer can still
-  carry its continuation into it.
-- If a consumer's rewrite declines after all, the result is closed with the
-  identity continuation and bound as an ordinary value. No site is patched
-  before the walk has succeeded, so a declined rewrite leaves nothing to
-  undo.
+  returned or stored) closes the result: one join around the cloned body
+  whose single parameter is the call's result and whose body is that
+  parameter. Each return site jumps to it with its materialized value, and a
+  body that completes without returning supplies the result directly. A
+  closed result is one opaque value, exactly as the call's result was before
+  the callee was inlined.
+- If a consumer's rewrite declines after all, the result is closed the same
+  way and bound as an ordinary value. No site is patched before the walk has
+  succeeded, so a declined rewrite leaves nothing to undo.
 
 Whether an inline returns its result open is decided by the frame that asked
 for the value, never discovered afterwards: a `let` cloning its bound value
 and a `match` cloning its scrutinee ask for an open result, the frames that
 only pass a value through in tail position (a block's final expression, a
-`let`'s rest, an inlined body, a join's body) forward the request they were
-given, and every other frame gets a closed value. An open result therefore
-always reaches a frame that consumes or closes it at once, and each site is
-dispatched exactly once however deep the inlines nest.
+`let`'s rest, an inlined body) forward the request they were given, and every
+other frame gets a closed value. A forwarding frame only ever places the
+result at the tail of a block of its own statements, so the open results in a
+value lie along its block tails, innermost first, and the frame that asked
+owns every one registered since it asked. An open result therefore always
+reaches a frame that consumes or closes it at once, and each site is
+dispatched exactly once however deep the inlines nest. The arms of a `match`
+or `if` and the body of a join do not forward the request, so an inlined call
+in such a position is closed there.
 
 Return sites belong to the innermost inline frame, which is the frame of the
 function the `return` was written in, because lifting leaves no function body
