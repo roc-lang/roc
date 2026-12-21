@@ -19397,7 +19397,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     }
                     try builder.addMemArg(frame_ptr, fn_slot);
                     try self.addBytesArg(&builder, c.capture);
-                    try builder.addMemArg(frame_ptr, self.localSlot(c.frame.?));
+                    try builder.addMemArg(frame_ptr, try self.localSlot(c.frame.?));
                     if (code_ref_slot) |slot| {
                         try builder.addMemArg(frame_ptr, slot);
                         inline for (.{ .hot_reload_erased_callable_drop, .hot_reload_erased_callable_copy, .hot_reload_leave }) |hot_reload_fn| {
