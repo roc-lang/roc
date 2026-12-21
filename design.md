@@ -2071,7 +2071,11 @@ checker recovery. The recovery rules:
   valueless-binding root's wrapper holds them at that root's closed
   instance, so a polymorphic constant the right-hand side reads is a root
   there, never forwarded to the constant wrapper's scheme, which no caller
-  instantiates. An annotated value keeps its annotated type, is
+  instantiates. A value whose annotation is erroneous is unannotated
+  here, because the annotation declares no type: its right-hand side is the
+  runtime error and every use is erroneous at the use, so it binds nothing
+  the same way, and no instance of it is ever evaluated at the annotation's
+  erroneous type. Any other annotated value keeps its annotated type, is
   evaluated as its own constant root, and its uses read the stored crash. An
   effectful value is rejected as effectful and is never evaluated at
   compile time. A crashing destructure has no name of its own; its pattern
@@ -4665,7 +4669,9 @@ two: a platform package's hosted rewrite, which produces `e_hosted_lambda`
 during canonicalization, and Builtin.roc's compiler-owned intrinsic annotations,
 whose bodies post-check lowering emits at each checked call site. Every other
 `e_anno_only` declaration keeps its declared type, so surrounding code still
-checks, but reading it is an error: checking reports the missing value at the
+checks, and keeps its body-free state even when its annotation is erroneous,
+since it has no value to retire (a hosted declaration likewise stays the
+`e_hosted_lambda` its platform's hosted section maps), but reading it is an error: checking reports the missing value at the
 reference and marks that expression erroneous. This holds for a plain lookup,
 an imported lookup, a qualified associated read, and a method dispatch alike, so
 no reference to a valueless declaration survives checking. Post-check stages
@@ -10513,6 +10519,31 @@ error, and a `for` expression becomes a runtime error that evaluates its
 iterable, so the loop binds nothing and never iterates, exactly as when the
 rejection was known while the loop was checked.
 
+Every other consumer of an operand's value is retired the same way when its
+operand comes to be an erroneous value only after the consumer was checked
+(`Check.retireConsumersOfLateErroneousOperands`), by the rule that retires it
+when the operand is erroneous as it is checked: the expressions
+`relation_operands` records as evaluating their operands (calls, accesses,
+operators, and the rest), `dbg` expressions and statements, and expression
+statements. A definition rejected after a use of it was checked, such as
+`f` in `a = f.?x` with `f = |_| a`, where checking `f` later relates it to the
+record the access demanded, or a definition whose type the settled walk finds
+infinite, has that use retired as erroneous, and the sweep retires the
+access or the `dbg` that reads it, which then evaluates its operands up to
+that one and crashes there. Only the consumer is retired: its own type is
+left as checking solved it, because consumers of it already related to it.
+Likewise a runtime error's evaluated operands end before the first one
+whose type has come to reach an error since the runtime error replaced its
+expression (`Check.endEvaluatedOperandsAtLateErroneousOperands`), exactly as
+they end before one whose type reaches an error at the replacement: such an
+operand is itself erroneous, so the crash happens where it would be
+evaluated. In `g = [1].map(|_n| g, h)` the wrong-arity call is replaced
+while it is checked, and its error reaches the lambda's result only later,
+through the lambda's reference to `g`, which shares the call's type, so the
+runtime error then evaluates `[1]` and crashes where it would evaluate the
+lambda, rather than lowering a lambda of an erroneous type. A module whose
+type store never held an error skips the sweep.
+
 A retired expression still evaluates strictly. When an expression is retired
 because an operand is erroneous (here or by the error-typed-value rule), the
 checker records, in `retired_operand_sequences`, its operands in evaluation
@@ -13027,8 +13058,17 @@ more places or that is a root) splits it at that serial point: each run moves
 into a prefix function, reserved then and written like a worker in the
 source function's root context, and the source body becomes the same
 statements with a binding of the run's live-out to a call on its live-ins in
-place of each run. The run therefore runs at the same point, once, with the
-same effects in the same order, and ARC sees an ordinary call. Every later
+place of each run. A live-in the run reads only through record field and
+tuple item accesses is not passed whole: the call passes the parts it
+reads, each the shortest access path of a read that no other read's shorter
+path begins, so no two arguments share a part. Passed whole, a record would
+keep every field alive across the call, and a field a later run updates
+would reach that run shared, so its in-place update would copy. The run's
+expressions are moved, never copied: crossing queries look a call up by its
+expression id in the index built from the original bodies, so the clone that
+writes the prefix function reads the parameters at the run's own accesses. The
+run therefore runs at the same point, once, with the same effects in the same
+order, and ARC sees an ordinary call. Every later
 clone reads the split source, a prefix function is never inlined, and a
 worker or the function's own body already written from the old source is
 written again, so the program holds one copy of each run. The first copy of
@@ -16098,7 +16138,10 @@ own types still does. A module without an infinite type pays only the walk it
 already makes for rows. When the walk closed a cycle, each binding root
 (the REPL expression, then local bindings, then definitions) is checked with
 the occurs check, which follows the same edges, and the tightest root whose
-type reaches a cycle reports it by name and becomes `.err`. A cycle no
+type reaches a cycle reports it by name and becomes `.err`, and so does the
+variable where the occurs check closed the cycle, so no checked type holds
+it: a use's instantiated copy of a rejected definition's type, which a
+retired expression may still carry, reaches the error instead of the cycle. A cycle no
 rejected root's type reaches, such as one in a lambda passed straight to a
 call, is reported at the output root whose walk found it, and one of the
 cycle's variables becomes `.err` after every report has its snapshot. That
@@ -20701,7 +20744,13 @@ is filed per strategy only because of its stored images, Stored Images).
   (`test/fx-open/rejected_quote_in_main_result.roc`); when the binding is
   a value such as `main! = run!`, the edge instantiates the binding's entry wrapper, and
   `PlatformRequirementEdge.invokes` says which), a
-  generalized local function's use or construction), recording the type after the edge's
+  generalized local function's use or construction; a use of a local
+  function whose scope quantifies only the enclosing scheme's variables
+  instantiates nothing, and checking publishes its substitution with each
+  variable its own instance, so `inner = |x| [other, (holder.run)(x)]`,
+  whose read of the polymorphic constant `holder` names only the enclosing
+  function's variable, forwards that read's requirement to the enclosing
+  scheme at each call of `inner`), recording the type after the edge's
   substitution, the edge, and the callee's literal requirement index. Literal requirements are
   computed to a fixpoint over the module's schemes and deduplicated by
   literal, type key, and the type's variables, so a recursive call at the same
@@ -24916,28 +24965,48 @@ binding checking rejected makes the method a rejected declaration (see
 procedure, so the binding is an associated value, not a method target.
 
 A top-level method binding whose callable no procedure stands behind
-(`to_inspect = make()`, or a reference to such a binding, which checking
-never forwards) is a method whose value is computed: the registry's target is
-the binding's own callable-eval template (`MethodTargetKind.callable_binding`),
-whose compile-time root evaluates the function value. The binding is a value,
-so it is monomorphic: the target carries no scheme, no evidence, and no
+(`to_inspect = make()`, or a reference to such a binding, which checking never
+forwards) is a method whose value is computed: the registry's target is the
+binding's own callable-eval template (`MethodTargetKind.callable_binding`),
+whose compile-time root evaluates the function value. The target carries no
 alias, and its callable type is the template's root in the declaring module's
-store. A dispatch calls the value exactly as a call of the binding by name
-does: Monotype restores the stored value at the call (a value call, which a
+store. The binding is a top-level constant, so its type may keep variables
+(Polymorphic Constants): one no requirement is on, which makes it a polymorphic
+constant, or one a requirement is on, which its entry wrapper takes as a
+dictionary (Procedure Aliases). Its scheme is its entry wrapper's, and a
+dispatch instantiates it as a read of the binding by name does: the evidence
+node carries the substitution and the nested evidence for the wrapper's
+requirements, and its literal edge names the instance. This holds for a
+dispatch in a module that imports the binding, where nothing pins the variable.
+A dispatch calls the value exactly as a call of the binding by name does:
+Monotype restores the stored value at the call (a value call, which a
 capture-free value makes a call of a known function), or lowers the root's
-wrapper body in place where this program evaluated no root; Boxy restores it
-through `restore_callable_eval` and makes an erased call. A Boxy dictionary
-or descriptor that names such a method holds its erased entry worker
-(`WorkerKey.callable_eval_entry`), which restores the value when called,
-never the value itself: the value may hold the owner's descriptor (a computed
+wrapper body in place where this program evaluated no root, with the evidence
+vector the dispatch derives for the wrapper's scheme. A generated body emitted
+after relation freeze (a derived codec, equality, hash or inspection) can
+restore no value, and may call one method any number of times, so preparing
+such a call, while relations are still open, gives the draft one entry
+definition per binding and request (`callableBindingEntry`): a procedure that
+restores the value and calls it with its own arguments, which every generated
+call names. Boxy restores it through `restore_callable_eval`, whose read is the
+dispatch's evidence node, and makes an erased call. A Boxy dictionary or
+descriptor that names such a method holds its erased entry worker
+(`WorkerKey.callable_eval_entry`), which restores the value when called, never
+the value itself: the value may hold the owner's descriptor (a computed
 callable over a type variable takes its descriptor), and the descriptor holds
 the method, so restoring while composing would evaluate the binding's root to
-build what the root's evaluation needs. The entry has no captures, so a
-descriptor holding it may still be static data. The root is ordered before
-its readers as any read is: Monotype's producer graph records the restore,
-and Boxy's checked root graph reads the root at the dispatch. Such a method
-is an inspect override when its instance qualifies, since a stored top-level
-value needs no declaration context.
+build what the root's evaluation needs. The entry's type table is its entry
+wrapper's (the descriptors of the wrapper's scheme variables, its dictionaries,
+and its literal arguments), which the dictionary or descriptor composing it
+supplies at the instance it names, exactly as a procedure's method entry takes
+its target's: the entry reads a polymorphic constant's instance from its own
+literal argument and calls the wrapper with its table where the wrapper takes
+requirements. A closed binding's entry has no inputs, so a descriptor holding
+it may still be static data. The root is ordered before its readers as any read
+is: Monotype's producer graph records the restore, and Boxy's checked root
+graph reads the root at the dispatch. Such a method is an inspect override when
+its instance qualifies, since a stored top-level value needs no declaration
+context.
 
 ### Static Dispatch In Monotype
 
