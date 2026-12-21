@@ -370,43 +370,6 @@ pub const RocStr = extern struct {
         return bytesEqualFast(self.asU8ptr(), slice.ptr, self_len);
     }
 
-    /// Compare this RocStr against up to 24 static bytes packed little-endian
-    /// into three u64 words. This is an internal compiler/runtime helper for
-    /// generated record-field dispatch; it is not a user-facing primitive.
-    ///
-    /// The static side is already known by the compiler. The runtime side may be
-    /// small, heap-backed, or a seamless slice, so all fixed-width loads stay
-    /// inside the logical `self.len()` range. Short slices below one full word
-    /// use a bounded byte build instead of over-reading past their allocation.
-    pub fn eqlStaticSmall(self: RocStr, static_len: usize, word0: u64, word1: u64, word2: u64) bool {
-        if (static_len > 24) return false;
-
-        const self_len = self.len();
-        if (self_len != static_len) return false;
-
-        return bytesEqualStaticSmall(self.asU8ptr(), static_len, word0, word1, word2);
-    }
-
-    /// Compare one packed static word lane against this RocStr. This is an
-    /// internal discriminator for generated field-name dispatch. It is separate
-    /// from `eqlStaticSmall` so generated code can cheaply reject most fields
-    /// with one selected lane before doing full verification on a rare hit.
-    ///
-    /// `active_len` says how many low byte lanes in `word` are meaningful. The
-    /// runtime string may be small, heap-backed, or a seamless slice; every load
-    /// is either proven in-bounds or assembled byte-by-byte.
-    pub fn staticSmallWordEq(self: RocStr, offset: usize, active_len: usize, word: u64) bool {
-        if (active_len > @sizeOf(u64)) return false;
-
-        const self_len = self.len();
-        if (offset > self_len) return false;
-        if (active_len > self_len - offset) return false;
-
-        const mask = lowBytesMask64(active_len);
-        const runtime_word = staticSmallRuntimeWord(self, offset, active_len);
-        return (runtime_word & mask) == (word & mask);
-    }
-
     /// Compare one packed static word lane against this RocStr using the same
     /// ASCII-caseless semantics as `strCaselessAsciiEquals`.
     ///
@@ -700,6 +663,18 @@ pub const RocStr = extern struct {
         return update_mode == .InPlace or self.isUnique();
     }
 
+    /// This string as the result of an op whose `RcEffect` claims
+    /// `result_unique` (`base/LowLevel.zig`), checked against the runtime
+    /// count in debug builds; see `RocList.uniqueResult`.
+    pub inline fn uniqueResult(self: RocStr, roc_ops: *RocOps) RocStr {
+        if (comptime builtin.mode == .debug) {
+            if (!self.isUnique()) {
+                utils.builtinInvariant(roc_ops, "an op whose row claims result_unique returned a string another reference still holds");
+            }
+        }
+        return self;
+    }
+
     /// Returns true when this string is a big string holding the only
     /// reference to its allocation, so allocation-resize/reuse paths are safe.
     /// The allocation can extend past the visible value: a string shortened
@@ -786,24 +761,6 @@ inline fn bytesEqualFast(left: [*]const u8, right: [*]const u8, len: usize) bool
     return true;
 }
 
-inline fn bytesEqualStaticSmall(bytes: [*]const u8, len: usize, word0: u64, word1: u64, word2: u64) bool {
-    const static_words = [3]u64{ word0, word1, word2 };
-    const word_size = @sizeOf(u64);
-
-    var index: usize = 0;
-    while (index + word_size <= len) : (index += word_size) {
-        const runtime_word = std.mem.readInt(u64, bytes[index..][0..word_size], .little);
-        if (runtime_word != static_words[index / word_size]) return false;
-    }
-
-    const tail_len = len - index;
-    if (tail_len == 0) return true;
-
-    const mask = lowBytesMask64(tail_len);
-    const runtime_tail = readTailU64(bytes, len, index, tail_len);
-    return (runtime_tail & mask) == (static_words[index / word_size] & mask);
-}
-
 inline fn staticSmallRuntimeWord(str: RocStr, offset: usize, active_len: usize) u64 {
     if (str.isSmallStr()) {
         const bytes: [@sizeOf(RocStr)]u8 = std.mem.asBytes(&str).*;
@@ -876,16 +833,6 @@ pub fn init(
 /// TODO: Document strEqual.
 pub fn strEqual(self: RocStr, other: RocStr) callconv(.c) bool {
     return self.eql(other);
-}
-
-/// Internal helper for compiler-generated static small string comparison.
-pub fn strEqualStaticSmall(self: RocStr, static_len: u64, word0: u64, word1: u64, word2: u64) callconv(.c) bool {
-    return self.eqlStaticSmall(@intCast(static_len), word0, word1, word2);
-}
-
-/// Internal helper for generated static small word-lane comparison.
-pub fn strStaticSmallWordEq(self: RocStr, offset: u64, active_len: u64, word: u64) callconv(.c) bool {
-    return self.staticSmallWordEq(@intCast(offset), @intCast(active_len), word);
 }
 
 /// Internal helper for generated static small ASCII-caseless word-lane comparison.
@@ -1476,7 +1423,7 @@ pub fn strConcat(
         // here would break the op's `result_unique` claim (`base/LowLevel.zig`)
         // and let ARC treat a shared allocation as freshly owned; a shared
         // first argument falls through to the copying path below.
-        return arg1;
+        return arg1.uniqueResult(roc_ops);
     } else {
         const combined_length = arg1.len() +| arg2.len();
 
@@ -1500,7 +1447,7 @@ pub fn strConcat(
         // `arg2` may be a seamless slice into the buffer `result` reuses.
         @memmove(dest, src);
 
-        return result;
+        return result.uniqueResult(roc_ops);
     }
 }
 
@@ -2334,7 +2281,7 @@ inline fn strWithAsciiCase(
     for (new_str_bytes) |*c| {
         c.* = convert(c.*);
     }
-    return new_str;
+    return new_str.uniqueResult(roc_ops);
 }
 
 /// Str.with_ascii_lowercased
@@ -2717,11 +2664,11 @@ pub fn reserve(
     // op's `result_unique` claim (`base/LowLevel.zig`) lets ARC treat it as
     // freshly owned, and static data records capacity it has no room for.
     if (string.getCapacity() >= desired_length and string.isExclusive(update_mode)) {
-        return string;
+        return string.uniqueResult(roc_ops);
     } else {
         var output = string.reallocate(desired_length, update_mode, roc_ops);
         output.setLen(old_length);
-        return output;
+        return output.uniqueResult(roc_ops);
     }
 }
 
@@ -2827,7 +2774,7 @@ pub fn strReleaseExcessCapacity(
         // SmallStr has no excess capacity.
         return string;
     } else if (string.canReuseAllocation(update_mode) and string.getCapacity() == old_length) {
-        return string;
+        return string.uniqueResult(roc_ops);
     } else if (old_length == 0) {
         string.decref(roc_ops);
         return RocStr.empty();
@@ -2839,7 +2786,7 @@ pub fn strReleaseExcessCapacity(
         @memcpy(dest_ptr[0..old_length], source_ptr[0..old_length]);
         string.decref(roc_ops);
 
-        return output;
+        return output.uniqueResult(roc_ops);
     }
 }
 
@@ -2919,104 +2866,6 @@ fn packStaticSmallForTest(text: []const u8) [3]u64 {
         words[index / @sizeOf(u64)] |= @as(u64, byte) << @intCast((index % @sizeOf(u64)) * 8);
     }
     return words;
-}
-
-test "RocStr.eqStaticSmall: all static lengths compare by bytes" {
-    var test_env = TestEnv.init(std.testing.allocator);
-    defer test_env.deinit();
-
-    var buf: [24]u8 = undefined;
-    for (&buf, 0..) |*byte, index| {
-        byte.* = @as(u8, @intCast('A' + (index % 26)));
-    }
-
-    for (0..25) |len| {
-        const text = buf[0..len];
-        const words = packStaticSmallForTest(text);
-        const roc_str = RocStr.init(text.ptr, text.len, test_env.getOps());
-        defer roc_str.decref(test_env.getOps());
-
-        try std.testing.expect(roc_str.eqlStaticSmall(len, words[0], words[1], words[2]));
-
-        if (len > 0) {
-            var changed = buf;
-            changed[len - 1] ^= 1;
-            const changed_words = packStaticSmallForTest(changed[0..len]);
-            try std.testing.expect(!roc_str.eqlStaticSmall(len, changed_words[0], changed_words[1], changed_words[2]));
-        }
-    }
-}
-
-test "RocStr.eqStaticSmall: short seamless slice at allocation end" {
-    var test_env = TestEnv.init(std.testing.allocator);
-    defer test_env.deinit();
-
-    const backing_text = "abcdefghijklmnopqrstuvxy";
-    var backing = RocStr.init(backing_text, backing_text.len, test_env.getOps());
-    defer backing.decref(test_env.getOps());
-
-    const slice = substringUnsafe(backing, backing_text.len - 2, 2, test_env.getOps());
-
-    const words = packStaticSmallForTest("xy");
-    const mismatch = packStaticSmallForTest("xz");
-
-    try std.testing.expect(slice.eqlStaticSmall(2, words[0], words[1], words[2]));
-    try std.testing.expect(!slice.eqlStaticSmall(2, mismatch[0], mismatch[1], mismatch[2]));
-}
-
-test "RocStr.eqStaticSmall: rejects long static metadata" {
-    var test_env = TestEnv.init(std.testing.allocator);
-    defer test_env.deinit();
-
-    const text = "abcdefghijklmnopqrstuvwx";
-    const roc_str = RocStr.init(text, text.len, test_env.getOps());
-    defer roc_str.decref(test_env.getOps());
-
-    try std.testing.expect(!roc_str.eqlStaticSmall(25, 0, 0, 0));
-}
-
-test "RocStr.staticSmallWordEq: compares selected full lanes" {
-    var test_env = TestEnv.init(std.testing.allocator);
-    defer test_env.deinit();
-
-    const text = "cacheControlUserIdValue";
-    const roc_str = RocStr.init(text, text.len, test_env.getOps());
-    defer roc_str.decref(test_env.getOps());
-
-    const words = packStaticSmallForTest(text);
-    try std.testing.expect(roc_str.staticSmallWordEq(0, 8, words[0]));
-    try std.testing.expect(roc_str.staticSmallWordEq(8, 8, words[1]));
-    try std.testing.expect(roc_str.staticSmallWordEq(16, text.len - 16, words[2]));
-    try std.testing.expect(!roc_str.staticSmallWordEq(8, 8, words[1] ^ 0x01));
-}
-
-test "RocStr.staticSmallWordEq: short seamless slice at allocation end" {
-    var test_env = TestEnv.init(std.testing.allocator);
-    defer test_env.deinit();
-
-    const backing_text = "abcdefghijklmnopqrstuvxyz";
-    var backing = RocStr.init(backing_text, backing_text.len, test_env.getOps());
-    defer backing.decref(test_env.getOps());
-
-    const slice = substringUnsafe(backing, backing_text.len - 3, 3, test_env.getOps());
-    const words = packStaticSmallForTest("xyz");
-    const mismatch = packStaticSmallForTest("xyZ");
-
-    try std.testing.expect(slice.staticSmallWordEq(0, 3, words[0]));
-    try std.testing.expect(!slice.staticSmallWordEq(0, 3, mismatch[0]));
-}
-
-test "RocStr.staticSmallWordEq: rejects out-of-range lanes" {
-    var test_env = TestEnv.init(std.testing.allocator);
-    defer test_env.deinit();
-
-    const roc_str = RocStr.init("abc", 3, test_env.getOps());
-    defer roc_str.decref(test_env.getOps());
-
-    const words = packStaticSmallForTest("abc");
-    try std.testing.expect(!roc_str.staticSmallWordEq(0, 9, words[0]));
-    try std.testing.expect(!roc_str.staticSmallWordEq(4, 1, words[0]));
-    try std.testing.expect(!roc_str.staticSmallWordEq(2, 2, words[0]));
 }
 
 test "RocStr.staticSmallWordCaselessEq: compares selected lanes" {

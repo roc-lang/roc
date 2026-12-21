@@ -2856,7 +2856,7 @@ EndOfFile,
 (can-ir
 	(d-let
 		(p-assign (ident "line"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-tuple
 				(ty-malformed)
@@ -2913,7 +2913,7 @@ EndOfFile,
 			(e-runtime-error (tag "erroneous_value_expr"))))
 	(d-let
 		(p-assign (ident "main!"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-fn (effectful false)
 				(ty-parens
@@ -2965,7 +2965,7 @@ EndOfFile,
 							(p-assign (ident "#interp_0"))
 							(e-lookup-local
 								(p-assign (ident "world"))))
-						(e-interpolation (constraint-fn-var 1076) (dispatcher-var 282)
+						(e-interpolation (constraint-fn-var 1122) (dispatcher-var 305)
 							(first
 								(e-literal (string "H, ")))
 							(parts
@@ -3033,18 +3033,18 @@ EndOfFile,
 										(e-if
 											(if-branches
 												(if-branch
-													(e-dispatch-call (method "is_lt") (constraint-fn-var 1147)
+													(e-dispatch-call (method "is_lt") (constraint-fn-var 1193)
 														(receiver
-															(e-dispatch-call (method "plus") (constraint-fn-var 1145)
+															(e-dispatch-call (method "plus") (constraint-fn-var 1191)
 																(receiver
 																	(e-num (value "13")))
 																(args
 																	(e-num (value "2")))))
 														(args
 															(e-num (value "5"))))
-													(e-dispatch-call (method "is_gte") (constraint-fn-var 1150)
+													(e-dispatch-call (method "is_gte") (constraint-fn-var 1196)
 														(receiver
-															(e-dispatch-call (method "minus") (constraint-fn-var 1148)
+															(e-dispatch-call (method "minus") (constraint-fn-var 1194)
 																(receiver
 																	(e-num (value "10")))
 																(args
@@ -3059,11 +3059,11 @@ EndOfFile,
 											(builtin)
 											(e-tag (name "True")))))
 								(if-else
-									(e-dispatch-call (method "is_lte") (constraint-fn-var 1160)
+									(e-dispatch-call (method "is_lte") (constraint-fn-var 1206)
 										(receiver
 											(e-num (value "12")))
 										(args
-											(e-dispatch-call (method "div_by") (constraint-fn-var 1158)
+											(e-dispatch-call (method "div_by") (constraint-fn-var 1204)
 												(receiver
 													(e-num (value "3")))
 												(args
@@ -3082,7 +3082,7 @@ EndOfFile,
 		(e-empty_record))
 	(d-let
 		(p-assign (ident "t"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-malformed)))
 	(s-import (mod "pf.Stdout")
@@ -3123,13 +3123,61 @@ EndOfFile,
 			(ty-rigid-var-lookup (ty-rigid-var (name "a")))
 			(ty-malformed)))
 	(s-expect
-		(e-runtime-error (tag "erroneous_value_expr")))
+		(e-block
+			(s-var
+				(p-var-assign (ident "#expect_slot_0"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(e-if
+				(if-branches
+					(if-branch
+						(e-runtime-error (tag "erroneous_value_expr"))
+						(e-nominal-external
+							(builtin)
+							(e-tag (name "True")))))
+				(if-else
+					(e-expect-err (snippet "expect # Cord
+	blah == 1")
+						(e-list
+							(elems
+								(e-call (constraint-fn-var 1487)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
+									(e-lookup-local
+										(p-var-assign (ident "#expect_slot_0")))))))))))
 	(s-expect
 		(e-block
-			(s-let
-				(p-assign (ident "f"))
-				(e-num (value "1")))
-			(e-runtime-error (tag "erroneous_value_expr")))))
+			(s-var
+				(p-var-assign (ident "#expect_slot_1"))
+				(e-nominal-external
+					(builtin)
+					(e-tag (name "Err")
+						(args
+							(e-empty_record)))))
+			(e-if
+				(if-branches
+					(if-branch
+						(e-block
+							(s-let
+								(p-assign (ident "f"))
+								(e-num (value "1")))
+							(e-runtime-error (tag "erroneous_value_expr")))
+						(e-nominal-external
+							(builtin)
+							(e-tag (name "True")))))
+				(if-else
+					(e-expect-err (snippet "expect {
+	f= 1
+h == foo
+}")
+						(e-list
+							(elems
+								(e-call (constraint-fn-var 1503)
+									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
+									(e-lookup-local
+										(p-var-assign (ident "#expect_slot_1"))))))))))))
 ~~~
 # TYPES
 ~~~clojure

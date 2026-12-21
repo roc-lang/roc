@@ -85,6 +85,73 @@ owns_builtin_modules: bool,
 /// Directory that imported sibling modules are resolved against. Defaults to the
 /// process working directory (`.`); tests point it at a fixture directory.
 module_root: []const u8 = ".",
+/// Runs the session's programs that the session cannot evaluate itself, for a
+/// frontend that has the package pipeline and a host. Without one, an
+/// effectful input is the compile-time error it is everywhere else that
+/// evaluates at compile time.
+program_runner: ?ProgramRunner = null,
+
+/// The text every program of the session begins with, when the session has a
+/// root module that brings packages or a platform (design.md "`roc repl`
+/// Sessions"). Such a program is an app the package pipeline resolves, checks
+/// and runs, so every input of the session goes to `program_runner`, which is
+/// then required. Owned by the session.
+root_program: ?[]u8 = null,
+
+/// A frontend's way of checking and running one program of the session.
+pub const ProgramRunner = struct {
+    context: *anyopaque,
+    run: *const fn (context: *anyopaque, program: Program) ReplStepError!Outcome,
+
+    /// One program: an app or default app made of the session's definitions,
+    /// ending, unless it is `definitions` alone, in one top-level expect that
+    /// holds the input.
+    pub const Program = struct {
+        source: []const u8,
+        /// Where in `source` the input's expect begins. Expects before it
+        /// belong to the root module and are not run.
+        input_offset: usize,
+        kind: Kind,
+        /// The name problems in the text from `shown_offset` on are reported
+        /// under, with lines counted from there.
+        shown_name: []const u8,
+        shown_offset: usize,
+    };
+
+    pub const Kind = enum {
+        /// No input: check the definitions and run nothing.
+        definitions,
+        /// The input is in an `expect`, which runs without a host.
+        pure,
+        /// The input is in an `expect!`, which runs in an isolated-effects
+        /// process.
+        effectful,
+    };
+
+    /// What became of a program. The frontend has already reported
+    /// everything the program printed, its value and its problems.
+    pub const Outcome = enum {
+        /// It checked, and ran to its end if it had an input.
+        done,
+        /// It had errors, crashed, or could not be run.
+        failed,
+        /// A `pure` program was rejected only because its input performs
+        /// effects. Nothing was reported.
+        performs_effects,
+    };
+};
+
+/// The `main!` an effects-capable session's program has when the user has
+/// defined none. A headerless program with a `main!` is a default app, which
+/// is what gives the session `echo!` and the default host.
+const implicit_main_source = "main! = |_args| Ok({})\n";
+
+/// The name the session's own text is reported under.
+const session_source_name = "repl";
+
+/// A session with a root program checks its programs in the package pipeline,
+/// which hands the session no types to print.
+const root_program_types_unavailable = "Types can't be shown in a REPL whose root module brings packages or a platform.";
 
 /// Outcome of evaluating a single REPL input line.
 pub const StepResult = union(enum) {
@@ -213,6 +280,7 @@ pub fn deinit(self: *ReplSession) void {
     self.clearLastEvents();
     self.definitions.deinit(self.allocator);
     self.virtual_modules.deinit(self.allocator);
+    if (self.root_program) |root_program| self.allocator.free(root_program);
     if (self.owns_builtin_modules) {
         self.builtin_modules.deinit();
         self.allocator.destroy(self.builtin_modules);
@@ -292,8 +360,14 @@ pub fn executeCommandWithConfig(self: *ReplSession, command: Command, report_con
     self.clearLastEvents();
     return switch (command) {
         .help => .{ .output = try self.helpText() },
-        .definitions => .{ .output = try self.printDefs(report_config.shouldUseColors()) },
-        .type_of => |name| .{ .output = try self.printTypeOfVar(name, report_config.shouldUseColors()) },
+        .definitions => .{ .output = if (self.root_program != null)
+            try self.storedDefinitionsSource()
+        else
+            try self.printDefs(report_config.shouldUseColors()) },
+        .type_of => |name| if (self.root_program != null)
+            .{ .diagnostic = try self.allocator.dupe(u8, root_program_types_unavailable) }
+        else
+            .{ .output = try self.printTypeOfVar(name, report_config.shouldUseColors()) },
         .exit => .exit,
     };
 }
@@ -350,7 +424,9 @@ pub fn stepLanguageWithConfig(self: *ReplSession, input: []const u8, report_conf
                     .message = message,
                 } },
                 .runtime_crash => |message| .{ .runtime_crash = message },
-                .none, .exit => error.Internal,
+                // The effect runner ran the input and reported what it did.
+                .none => .statement,
+                .exit => error.Internal,
             };
         },
         .statement => {
@@ -366,7 +442,9 @@ pub fn stepLanguageWithConfig(self: *ReplSession, input: []const u8, report_conf
                     .message = message,
                 } },
                 .runtime_crash => |message| .{ .runtime_crash = message },
-                .none, .exit => error.Internal,
+                // The effect runner ran the input and reported what it did.
+                .none => .statement,
+                .exit => error.Internal,
             };
         },
         .definition => {
@@ -486,14 +564,33 @@ pub fn freeStatementSlicesWithAllocator(allocator: Allocator, slices: []const []
     allocator.free(slices);
 }
 
-/// Build module-level source for the current stored definitions.
+/// The session's own definitions as the user entered them.
+fn storedDefinitionsSource(self: *const ReplSession) Allocator.Error![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(self.allocator);
+    for (self.definitions.items.items) |definition| {
+        try out.appendSlice(self.allocator, definition.source);
+        try out.append(self.allocator, '\n');
+    }
+    return out.toOwnedSlice(self.allocator);
+}
+
+/// Build module-level source for the current stored definitions, after the
+/// root program when the session has one.
 pub fn definitionsSource(self: *const ReplSession) Allocator.Error![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(self.allocator);
 
+    if (self.root_program) |root_program| {
+        try out.appendSlice(self.allocator, root_program);
+        try out.append(self.allocator, '\n');
+    }
     for (self.definitions.items.items) |definition| {
         try out.appendSlice(self.allocator, definition.source);
         try out.append(self.allocator, '\n');
+    }
+    if (self.root_program == null and self.program_runner != null and !self.definitions.hasKind("main!", .value)) {
+        try out.appendSlice(self.allocator, implicit_main_source);
     }
 
     return out.toOwnedSlice(self.allocator);
@@ -884,6 +981,7 @@ pub fn inspectExpressionType(
     expr: []const u8,
     report_config: reporting.ReportingConfig,
 ) ReplStepError!StepResult {
+    if (self.root_program != null) return .{ .diagnostic = try self.allocator.dupe(u8, root_program_types_unavailable) };
     const definitions = try self.definitionsSource();
     defer self.allocator.free(definitions);
 
@@ -978,7 +1076,7 @@ pub fn hasPendingAnnotation(self: *const ReplSession) bool {
 
 /// Whether completion details contain checked types for value definitions.
 pub fn completionDetailsAvailable(self: *const ReplSession) bool {
-    return !self.hasPendingAnnotation();
+    return self.root_program == null and !self.hasPendingAnnotation();
 }
 
 fn appendCompletionItem(
@@ -1368,9 +1466,30 @@ pub fn programFailureKind(err: eval.Inspected.Error) ProgramFailureKind {
     };
 }
 
-fn validateDefinitions(self: *ReplSession, report_config: reporting.ReportingConfig) Allocator.Error!DefinitionValidation {
+fn validateDefinitions(self: *ReplSession, report_config: reporting.ReportingConfig) ReplStepError!DefinitionValidation {
+    return self.validateDefinitionsShownAs(report_config, null);
+}
+
+/// `root_name` names the root program when it is what is being validated,
+/// before the session has any definitions of its own.
+fn validateDefinitionsShownAs(self: *ReplSession, report_config: reporting.ReportingConfig, root_name: ?[]const u8) ReplStepError!DefinitionValidation {
     const definitions = try self.definitionsSource();
     defer self.allocator.free(definitions);
+
+    if (self.root_program != null) {
+        const outcome = try self.runProgram(.{
+            .source = definitions,
+            .input_offset = definitions.len,
+            .kind = .definitions,
+            .shown_name = root_name orelse session_source_name,
+            .shown_offset = if (root_name == null) self.sessionSourceOffset() else 0,
+        });
+        return switch (outcome) {
+            .done => .{ .valid = true, .error_message = null },
+            // The runner reported why.
+            .failed, .performs_effects => .{ .valid = false, .error_message = try self.allocator.alloc(u8, 0) },
+        };
+    }
 
     const source = try std.fmt.allocPrint(self.allocator, "{s}\nmain = \"\"\n", .{definitions});
     defer self.allocator.free(source);
@@ -1414,16 +1533,87 @@ fn validateDefinitions(self: *ReplSession, report_config: reporting.ReportingCon
     }
 }
 
+/// Check a session's root program before it takes any input. Returns
+/// whether it has no errors; the runner has reported the ones it has.
+pub fn rootProgramChecks(self: *ReplSession, report_config: reporting.ReportingConfig, root_name: []const u8) ReplStepError!bool {
+    return (try self.validateDefinitionsShownAs(report_config, root_name)).valid;
+}
+
+/// Where the session's own text begins in the source `definitionsSource`
+/// builds: after the root program, when there is one.
+fn sessionSourceOffset(self: *const ReplSession) usize {
+    const root_program = self.root_program orelse return 0;
+    return root_program.len + 1;
+}
+
+/// The top-level expect that holds an expression input: it reports the
+/// input's value as its last `dbg`, the one way a value leaves a program on
+/// any host.
+fn expressionExpect(self: *ReplSession, keyword: []const u8, expr: []const u8) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(self.allocator, "{s} {{\ndbg (\n{s}\n)\nBool.True\n}}\n", .{ keyword, expr });
+}
+
+/// The top-level expect that holds a statement input, which has no value.
+fn statementExpect(self: *ReplSession, keyword: []const u8, statement: []const u8) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(self.allocator, "{s} {{\n{s}\nBool.True\n}}\n", .{ keyword, statement });
+}
+
+fn runProgram(self: *ReplSession, program: ProgramRunner.Program) ReplStepError!ProgramRunner.Outcome {
+    // A session with a root program is created with its runner.
+    const runner = self.program_runner.?;
+    return runner.run(runner.context, program);
+}
+
+/// Run an input as the last top-level expect of the session's program.
+fn runInputProgram(self: *ReplSession, definitions: []const u8, input_expect: []const u8, kind: ProgramRunner.Kind) ReplStepError!ProgramRunner.Outcome {
+    const source = try std.mem.concat(self.allocator, u8, &.{ definitions, "\n", input_expect });
+    defer self.allocator.free(source);
+    return self.runProgram(.{
+        .source = source,
+        .input_offset = definitions.len + 1,
+        .kind = kind,
+        .shown_name = session_source_name,
+        .shown_offset = self.sessionSourceOffset(),
+    });
+}
+
+fn stepResultOfOutcome(self: *ReplSession, outcome: ProgramRunner.Outcome) Allocator.Error!StepResult {
+    return switch (outcome) {
+        .done => .none,
+        // The runner reported why.
+        .failed, .performs_effects => .{ .diagnostic = try self.allocator.alloc(u8, 0) },
+    };
+}
+
+/// Evaluate an input of a session with a root program: as a pure expect,
+/// which needs no host, and when checking finds that it performs effects, as
+/// an `expect!` on the program's host.
+fn evaluateInRootProgram(self: *ReplSession, definitions: []const u8, pure_expect: []const u8, effectful_expect: []const u8) ReplStepError!StepResult {
+    const pure = try self.runInputProgram(definitions, pure_expect, .pure);
+    if (pure != .performs_effects) return self.stepResultOfOutcome(pure);
+    return self.stepResultOfOutcome(try self.runInputProgram(definitions, effectful_expect, .effectful));
+}
+
 fn evaluateExpression(self: *ReplSession, expr: []const u8, report_config: reporting.ReportingConfig) ReplStepError!StepResult {
     const definitions = try self.definitionsSource();
     defer self.allocator.free(definitions);
+
+    // Should the expression perform effects, it runs once inside an `expect!`.
+    const effectful_expect = try self.expressionExpect("expect!", expr);
+    defer self.allocator.free(effectful_expect);
+
+    if (self.root_program != null) {
+        const pure_expect = try self.expressionExpect("expect", expr);
+        defer self.allocator.free(pure_expect);
+        return self.evaluateInRootProgram(definitions, pure_expect, effectful_expect);
+    }
 
     // Checking preserves the REPL semantics of this zero-argument expression
     // root, while checked publication selects its body for compile-time
     // evaluation and archives the resulting Str directly in ConstStore.
     const source = try std.fmt.allocPrint(self.allocator, "{s}\nmain = || Str.inspect((\n{s}\n))\n", .{ definitions, expr });
     defer self.allocator.free(source);
-    return self.evaluateMainSource(source, report_config);
+    return self.evaluateMainSource(source, definitions, effectful_expect, report_config);
 }
 
 /// Evaluate a value-less statement (`expect`, `for`, `while`) by running it
@@ -1432,12 +1622,25 @@ fn evaluateStatement(self: *ReplSession, statement: []const u8, report_config: r
     const definitions = try self.definitionsSource();
     defer self.allocator.free(definitions);
 
+    const effectful_expect = try self.statementExpect("expect!", statement);
+    defer self.allocator.free(effectful_expect);
+
+    if (self.root_program != null) {
+        const pure_expect = try self.statementExpect("expect", statement);
+        defer self.allocator.free(pure_expect);
+        return self.evaluateInRootProgram(definitions, pure_expect, effectful_expect);
+    }
+
     const source = try std.fmt.allocPrint(self.allocator, "{s}\nmain = || {{\n{s}\nStr.inspect({{}})\n}}\n", .{ definitions, statement });
     defer self.allocator.free(source);
-    return self.evaluateMainSource(source, report_config);
+    return self.evaluateMainSource(source, definitions, effectful_expect, report_config);
 }
 
-fn evaluateMainSource(self: *ReplSession, source: []const u8, report_config: reporting.ReportingConfig) ReplStepError!StepResult {
+/// Evaluate `source`, whose `main` is the input as a compile-time root. An
+/// input that checking accepts except for performing effects runs instead as
+/// `effectful_expect` after `definitions`, through the session's program
+/// runner when it has one.
+fn evaluateMainSource(self: *ReplSession, source: []const u8, definitions: []const u8, effectful_expect: []const u8, report_config: reporting.ReportingConfig) ReplStepError!StepResult {
     const import_sources = switch (try self.resolveImports()) {
         .resolved => |s| s,
         .failed => |msg| return .{ .diagnostic = msg },
@@ -1474,12 +1677,21 @@ fn evaluateMainSource(self: *ReplSession, source: []const u8, report_config: rep
     // leave the session definitions intact instead of executing the explicit
     // runtime-error node and aborting the remaining batch input. Warnings
     // (e.g. an unused loop binder) never block evaluation.
-    if (try eval.Inspected.parsedResourcesHaveErrorDiagnostics(self.allocator, &resources)) {
-        return .{ .diagnostic = try eval.Inspected.renderParsedResourcesProblemsWithConfig(
-            self.allocator,
-            &resources,
-            report_config,
-        ) };
+    switch (try eval.Inspected.classifyParsedResourcesErrors(self.allocator, &resources)) {
+        .none => {},
+        .effectful_repl_expression => if (self.program_runner != null) {
+            return self.stepResultOfOutcome(try self.runInputProgram(definitions, effectful_expect, .effectful));
+        } else {
+            return .{ .diagnostic = try eval.Inspected.renderParsedResourcesProblemsWithConfig(
+                self.allocator,
+                &resources,
+                report_config,
+            ) };
+        },
+        .other => return .{ .diagnostic = if (self.program_runner != null)
+            try eval.Inspected.renderEffectsReplProblemsWithConfig(self.allocator, &resources, report_config)
+        else
+            try eval.Inspected.renderParsedResourcesProblemsWithConfig(self.allocator, &resources, report_config) },
     }
 
     const output = try eval.Inspected.finalizedComptimeReplStr(&resources);
@@ -1686,12 +1898,14 @@ pub fn inputStatusWithAllocator(allocator: Allocator, line: []const u8) Allocato
         .import => |import| .{
             .kind = .definition,
             .definition_kind = .import,
-            .name = if (import.alias_tok) |tok|
+            // A qualified import's last segment is a token that begins with
+            // the dot joining it to the segment before.
+            .name = std.mem.trimStart(u8, if (import.alias_tok) |tok|
                 ast.resolve(tok)
             else if (import.target.nested_start_tok) |nested_start|
                 ast.resolve(nested_start + import.target.nested_len - 1)
             else
-                ast.resolve(import.target.module_name_tok),
+                ast.resolve(import.target.module_name_tok), "."),
         },
         .file_import => |file_import| .{
             .kind = .definition,
@@ -2342,6 +2556,110 @@ test "Repl - compile-time evaluation rejects one-way effects" {
         testing.allocator.free(events);
     }
     try testing.expectEqual(@as(usize, 0), events.len);
+}
+
+const RecordingProgramRunner = struct {
+    runs: usize = 0,
+    last_source: ?[]u8 = null,
+    last_input_offset: usize = 0,
+    last_kind: ProgramRunner.Kind = .definitions,
+    /// What a `pure` program's run reports.
+    pure_outcome: ProgramRunner.Outcome = .done,
+
+    fn run(context: *anyopaque, program: ProgramRunner.Program) ReplStepError!ProgramRunner.Outcome {
+        const self: *RecordingProgramRunner = @ptrCast(@alignCast(context));
+        if (self.last_source) |previous| testing.allocator.free(previous);
+        self.last_source = try testing.allocator.dupe(u8, program.source);
+        self.last_input_offset = program.input_offset;
+        self.last_kind = program.kind;
+        self.runs += 1;
+        return if (program.kind == .pure) self.pure_outcome else .done;
+    }
+
+    fn deinit(self: *RecordingProgramRunner) void {
+        if (self.last_source) |source| testing.allocator.free(source);
+    }
+};
+
+test "Repl - program runner receives exactly the effectful inputs" {
+    var repl = try testRepl(.interpreter);
+    defer repl.deinit();
+    var recorder: RecordingProgramRunner = .{};
+    defer recorder.deinit();
+    repl.program_runner = .{ .context = &recorder, .run = RecordingProgramRunner.run };
+    const config = reporting.ReportingConfig.initForTesting();
+
+    // A pure input is evaluated at compile time, with `echo!` in scope.
+    const pure = try repl.stepLanguageWithConfig("1 + 1", config);
+    defer pure.deinit(testing.allocator);
+    switch (pure) {
+        .expression => |output| try testing.expectEqualStrings("2.0", output),
+        .definition, .statement, .diagnostic, .runtime_crash, .none => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(usize, 0), recorder.runs);
+
+    // An effectful expression is handed to the runner as one `expect!`.
+    const effectful = try repl.stepLanguageWithConfig("echo!(\"hi\")", config);
+    defer effectful.deinit(testing.allocator);
+    switch (effectful) {
+        .statement => {},
+        .expression, .definition, .diagnostic, .runtime_crash, .none => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(usize, 1), recorder.runs);
+    try testing.expectEqual(ProgramRunner.Kind.effectful, recorder.last_kind);
+    const source = recorder.last_source.?;
+    try testing.expect(std.mem.startsWith(u8, source[recorder.last_input_offset..], "expect! {"));
+    try testing.expect(std.mem.find(u8, source, "echo!(\"hi\")") != null);
+    try testing.expect(std.mem.find(u8, source, implicit_main_source) != null);
+
+    // An effectful input with another error is a diagnostic and never runs.
+    const mistyped = try repl.stepLanguageWithConfig("echo!(1 + \"a\")", config);
+    defer mistyped.deinit(testing.allocator);
+    switch (mistyped) {
+        .diagnostic => {},
+        .expression, .definition, .statement, .runtime_crash, .none => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(usize, 1), recorder.runs);
+}
+
+test "Repl - a session with a root program runs every input through the runner" {
+    var repl = try testRepl(.interpreter);
+    defer repl.deinit();
+    var recorder: RecordingProgramRunner = .{};
+    defer recorder.deinit();
+    repl.program_runner = .{ .context = &recorder, .run = RecordingProgramRunner.run };
+    const root_program = "app [main!] { pf: platform \"./platform/main.roc\" }\nmain! = |_args| Ok({})\n";
+    repl.root_program = try testing.allocator.dupe(u8, root_program);
+    const config = reporting.ReportingConfig.initForTesting();
+
+    // A definition is checked as part of the root program and kept.
+    const imported = try repl.stepLanguageWithConfig("import pf.Stdout", config);
+    defer imported.deinit(testing.allocator);
+    switch (imported) {
+        .definition => |definition| try testing.expectEqual(DefinitionKind.import, definition.kind),
+        .expression, .statement, .diagnostic, .runtime_crash, .none => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(usize, 1), recorder.runs);
+    try testing.expectEqual(ProgramRunner.Kind.definitions, recorder.last_kind);
+    try testing.expect(std.mem.startsWith(u8, recorder.last_source.?, root_program));
+    try testing.expect(std.mem.find(u8, recorder.last_source.?, "import pf.Stdout") != null);
+    // The root program has its own `main!`.
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, recorder.last_source.?, "main! ="));
+
+    // A pure input runs once, in an `expect` that reports its value.
+    const pure = try repl.stepLanguageWithConfig("1 + 1", config);
+    defer pure.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), recorder.runs);
+    try testing.expectEqual(ProgramRunner.Kind.pure, recorder.last_kind);
+    try testing.expect(std.mem.startsWith(u8, recorder.last_source.?[recorder.last_input_offset..], "expect {\ndbg ("));
+
+    // An input that checking finds effectful runs again in an `expect!`.
+    recorder.pure_outcome = .performs_effects;
+    const effectful = try repl.stepLanguageWithConfig("Stdout.line!(\"hi\")", config);
+    defer effectful.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 4), recorder.runs);
+    try testing.expectEqual(ProgramRunner.Kind.effectful, recorder.last_kind);
+    try testing.expect(std.mem.startsWith(u8, recorder.last_source.?[recorder.last_input_offset..], "expect! {\ndbg ("));
 }
 
 test "Repl - compile-time evaluation records dbg events" {
@@ -2998,6 +3316,32 @@ test "Repl - issue 10491 integer overflow reports compile-time crash and continu
     switch (recovered) {
         .output => |output| try testing.expectEqualStrings("2.0", output),
         .diagnostic, .runtime_crash, .none, .exit => return error.TestUnexpectedResult,
+    }
+}
+
+// Dec is a fixed-point decimal, so a Dec sum or difference that leaves Dec's
+// range crashes compile-time evaluation with the Decimal message for its
+// operation, not an integer's.
+test "Repl - Dec addition and subtraction overflow report Decimal compile-time crashes" {
+    var repl = try testRepl(.interpreter);
+    defer repl.deinit();
+    const config = reporting.ReportingConfig.initForTesting();
+
+    const cases = [_]struct { source: []const u8, message: []const u8 }{
+        .{ .source = "Dec.highest + 1.0", .message = "Decimal addition overflowed!" },
+        .{ .source = "Dec.lowest - 1.0", .message = "Decimal subtraction overflowed!" },
+    };
+    for (cases) |case| {
+        const overflow = try repl.stepWithConfig(case.source, config);
+        defer overflow.deinit(testing.allocator);
+        switch (overflow) {
+            .diagnostic => |message| {
+                try testing.expect(std.mem.find(u8, message, "crashed during compile-time evaluation") != null);
+                try testing.expect(std.mem.find(u8, message, case.message) != null);
+                try testing.expect(std.mem.find(u8, message, "Integer") == null);
+            },
+            .output, .runtime_crash, .none, .exit => return error.TestUnexpectedResult,
+        }
     }
 }
 

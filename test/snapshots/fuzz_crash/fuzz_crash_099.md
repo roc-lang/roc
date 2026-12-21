@@ -106,6 +106,12 @@ NON EXHAUSTIVE DESTRUCTURE - fuzz_crash_099.md:3:20:3:37
 			(indent 1)
 			(text "({ a: _ }, _)")
 			(annotation-end)
+			(line-break)
+			(text "    ")
+			(annotation-start code-block)
+			(indent 1)
+			(text "({ a: 1 }, _)")
+			(annotation-end)
 			(line-break))))
 ~~~
 # TOKENS
@@ -179,7 +185,7 @@ main! = |_args| {
 (can-ir
 	(d-let
 		(p-assign (ident "echo!"))
-		(e-hosted-lambda (symbol "echo!")
+		(e-hosted-lambda (symbol "roc_default_echo_line")
 			(args
 				(p-assign (ident "_echo_arg"))))
 		(annotation

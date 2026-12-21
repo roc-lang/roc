@@ -187,20 +187,19 @@ pub const RocOps = extern struct {
     hosted_fns: HostedFunctions,
 
     // In a platform build every `RocOps` a builtin sees is the symbol-backed
-    // adapter, whose callbacks forward to the runtime symbols, so the helpers
-    // call those symbols directly: one call to a known symbol instead of a
-    // load from a mutable table and an indirect call on every allocation.
-    // An in-process host enters a per-thread `RocOps` and needs the dispatch.
+    // adapter, whose callbacks forward to the runtime symbols, so the
+    // allocation helpers call those symbols directly: one call to a known
+    // symbol instead of a load from a mutable table and an indirect call on
+    // every allocation. An in-process host enters a per-thread `RocOps` and
+    // needs the dispatch. Crashes, `dbg` and failed `expect`s always dispatch
+    // through the table, which lets an isolated-effects process record them
+    // (design.md "Isolated Effects").
 
     /// Crash the Roc program. The host never returns control to Roc; if it
     /// returns anyway, the trap after the call terminates the process instead
     /// of letting the caller run on past a failed operation.
     pub fn crash(self: *RocOps, msg: []const u8) noreturn {
-        if (comptime host_role == .platform) {
-            extern_host.roc_crashed(msg.ptr, msg.len);
-        } else {
-            self.roc_crashed(self, msg.ptr, msg.len);
-        }
+        self.roc_crashed(self, msg.ptr, msg.len);
         @trap();
     }
 
@@ -209,7 +208,6 @@ pub const RocOps = extern struct {
         const trace = tracy.trace(@src());
         defer trace.end();
 
-        if (comptime host_role == .platform) return extern_host.roc_dbg(msg.ptr, msg.len);
         self.roc_dbg(self, msg.ptr, msg.len);
     }
 
@@ -218,7 +216,6 @@ pub const RocOps = extern struct {
         const trace = tracy.trace(@src());
         defer trace.end();
 
-        if (comptime host_role == .platform) return extern_host.roc_expect_failed(msg.ptr, msg.len);
         self.roc_expect_failed(self, msg.ptr, msg.len);
     }
 
@@ -301,7 +298,7 @@ const ReturningCrashHost = struct {
 
 /// Run `work` in a child process and require that it dies on a trap instead
 /// of exiting normally after its crash.
-fn expectChildTraps(comptime work: fn () void) error{ ForkFailed, WaitFailed, SkipZigTest, TestUnexpectedResult }!void {
+pub fn expectChildTraps(comptime work: fn () void) error{ ForkFailed, WaitFailed, SkipZigTest, TestUnexpectedResult }!void {
     const std = @import("std");
     const builtin = @import("builtin");
     if (comptime builtin.os.tag != .linux and !builtin.os.tag.isDarwin()) return error.SkipZigTest;
