@@ -138,3 +138,46 @@ test "issue 13677: a choice left to the scheme closes its row at the boundary" {
     defer test_env.deinit();
     try test_env.assertDefType("get_ok", "a -> b where [a.get : a -> [Ok(b)]]");
 }
+
+// Only the row a pending method choice decides waits. The parameter's row is
+// the patterns' to close before the function generalizes, so a use that
+// passes a tag no branch covers is rejected.
+test "issue 13677: a waiting match closes the parameter row no method choice decides" {
+    var test_env = try TestEnv.init("Test",
+        \\maybe = "12".to_utf8().first()
+        \\
+        \\f = |e| match (maybe, e) {
+        \\    (Ok(a), Ok(b)) => a + b
+        \\    (Err(_), Ok(b)) => b
+        \\}
+        \\
+        \\result = f(Err(Bad))
+    );
+    defer test_env.deinit();
+    try test_env.assertOneTypeProblemMsgContains("Type Mismatch", "[Err([Bad])]");
+}
+
+// A caller of the inner function chooses its parameter's `Err` payload, so
+// that payload stays open when the match is judged after the function has
+// been checked, and the match's missing `Err` is reported.
+test "issue 13677: a waiting match leaves an inner function's parameter payload to its callers" {
+    var test_env = try TestEnv.init("Test",
+        \\maybe = "12".to_utf8().first()
+        \\
+        \\outer = |_| {
+        \\    g = |e| {
+        \\        seen = match e {
+        \\            Ok(_) => 1.U8
+        \\            Err(_) => 0
+        \\        }
+        \\        match (maybe, e) {
+        \\            (Ok(a), Ok(b)) => a + b + seen
+        \\            (Err(_), _) => seen
+        \\        }
+        \\    }
+        \\    g(Err("bad"))
+        \\}
+    );
+    defer test_env.deinit();
+    try test_env.assertOneTypeProblemMsgContains("Non Exhaustive Match", "(Ok(_), Err(_))");
+}

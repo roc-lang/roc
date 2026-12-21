@@ -15539,10 +15539,13 @@ So each exhaustiveness analysis first asks whether a pending method choice
 analysis would close, or, when the analysis leaves values uncovered, a
 payload variable the free-payload rule left open only because that choice
 reaches it, so that once the choice is made the variable may be free and the
-alternative empty. When one can, the site closes nothing and reports nothing
-yet. It records itself
-(`Check.postponed_exhaustiveness`, by the rank it was checked at) and records
-a provisional pending diagnostic, so compile-time evaluation and hoisting
+alternative empty. When one can, the site leaves the rows the choice decides
+open and reports nothing yet. Every other row the analysis names closes at
+once: the patterns decide it, and a function's boundary may quantify it
+before the choice is made, after which each use has its own copy of the row
+that closing the original could not reach. The site records itself
+(`Check.postponed_exhaustiveness`, by the rank it was checked at, with the
+lambdas around it) and records a provisional pending diagnostic, so compile-time evaluation and hoisting
 treat it as a site that may need deciding, exactly as they treat a
 non-exhaustive one. The receivers whose choice is open come from the
 ambiguity worklist, which records every receiver the moment it gains a
@@ -15564,6 +15567,10 @@ first point that owns it (`Check.judgePostponedExhaustiveness`):
 - The module's final pass, once literal defaulting and every method choice
   the module makes are done and before plain-type method decisions, judges
   every site that remains.
+
+The callers of the lambdas around a postponed site still choose what those
+lambdas' signatures reach after they have been checked, so the free-payload
+rule treats those signatures as undecided in every judgment of the site.
 
 The second judgment closes the rows the settled analysis names, reports
 redundant and unmatchable branches, and replaces the provisional diagnostic
