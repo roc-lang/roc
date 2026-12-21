@@ -1355,29 +1355,83 @@ comptime {
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(RootRequest) == 244);
 }
 
+/// An ordered subset of a `RootRequestTable`'s requests, by their `order`s.
+pub const RootRequestSubset = struct {
+    requests: []const RootRequest = &.{},
+    orders: []const u32 = &.{},
+
+    pub fn len(self: RootRequestSubset) usize {
+        return self.orders.len;
+    }
+
+    /// The subset's `index`th request.
+    pub fn at(self: RootRequestSubset, index: usize) RootRequest {
+        return self.requests[self.orders[index]];
+    }
+
+    pub fn iterator(self: RootRequestSubset) Iterator {
+        return .{ .subset = self };
+    }
+
+    /// The subset's requests, in its order, in a slice `allocator` owns.
+    pub fn toOwnedSlice(self: RootRequestSubset, allocator: Allocator) Allocator.Error![]RootRequest {
+        const out = try allocator.alloc(RootRequest, self.orders.len);
+        for (out, self.orders) |*request, order| request.* = self.requests[order];
+        return out;
+    }
+
+    pub const Iterator = struct {
+        subset: RootRequestSubset,
+        next_index: usize = 0,
+
+        pub fn next(self: *Iterator) ?RootRequest {
+            if (self.next_index == self.subset.orders.len) return null;
+            defer self.next_index += 1;
+            return self.subset.at(self.next_index);
+        }
+    };
+};
+
 /// Public `RootRequestTable` declaration.
 pub const RootRequestTable = struct {
+    /// Every root request; a request's `order` is its index here.
     requests: collections.SafeList(RootRequest) = .{},
-    runtime_requests: collections.SafeList(RootRequest) = .{},
-    /// Compile-time requests sorted by same-module stored-constant
-    /// dependencies. This slice is the durable same-module compile-time
-    /// evaluation schedule consumed by checking finalization; temporary
-    /// dependency edges used to compute it are not stored.
-    compile_time_requests: collections.SafeList(RootRequest) = .{},
-    /// Every top-level `expect!` request, in request order. Publication
-    /// records them as it visits each request, so a consumer that needs only
-    /// these never scans `requests` for them.
-    effectful_expect_requests: collections.SafeList(RootRequest) = .{},
+    /// The `order`s of the requests lowered as runtime roots, ascending.
+    runtime_orders: collections.SafeList(u32) = .{},
+    /// The `order`s of the compile-time requests, sorted by same-module
+    /// stored-constant dependencies. This is the durable same-module
+    /// compile-time evaluation schedule consumed by checking finalization;
+    /// temporary dependency edges used to compute it are not stored.
+    compile_time_schedule: collections.SafeList(u32) = .{},
+    /// The `order`s of the top-level `expect!` requests, ascending.
+    /// Publication records them as it visits each request, so a consumer that
+    /// needs only these never scans `requests` for them.
+    effectful_expect_orders: collections.SafeList(u32) = .{},
 
     pub const Serialized = extern struct {
         requests: SerializedSlice(RootRequest) = .{},
-        runtime_requests: SerializedSlice(RootRequest) = .{},
-        compile_time_requests: SerializedSlice(RootRequest) = .{},
-        effectful_expect_requests: SerializedSlice(RootRequest) = .{},
+        runtime_orders: SerializedSlice(u32) = .{},
+        compile_time_schedule: SerializedSlice(u32) = .{},
+        effectful_expect_orders: SerializedSlice(u32) = .{},
         const Serde = artifact_serialize.SliceStoreSerde(RootRequestTable, @This());
         pub const serialize = Serde.serialize;
         pub const deserialize = Serde.deserialize;
     };
+
+    /// The requests lowered as runtime roots, in `order`.
+    pub fn runtimeRequests(self: *const RootRequestTable) RootRequestSubset {
+        return .{ .requests = self.requests.items(), .orders = self.runtime_orders.items() };
+    }
+
+    /// The compile-time requests, in evaluation schedule order.
+    pub fn compileTimeRequests(self: *const RootRequestTable) RootRequestSubset {
+        return .{ .requests = self.requests.items(), .orders = self.compile_time_schedule.items() };
+    }
+
+    /// Every top-level `expect!` request, in request order.
+    pub fn effectfulExpectRequests(self: *const RootRequestTable) RootRequestSubset {
+        return .{ .requests = self.requests.items(), .orders = self.effectful_expect_orders.items() };
+    }
 
     pub fn fromModule(
         allocator: Allocator,
@@ -1564,7 +1618,7 @@ pub const RootRequestTable = struct {
         );
         defer allocator.free(full_schedule);
         verifyCompileTimeRequestsScheduled(full_schedule, compile_time_roots);
-        var active_schedule = std.ArrayList(RootRequest).empty;
+        var active_schedule = std.ArrayList(u32).empty;
         errdefer active_schedule.deinit(allocator);
         var evaluation_order: u32 = 0;
         for (full_schedule) |request| {
@@ -1572,18 +1626,18 @@ pub const RootRequestTable = struct {
             if (request.abi != .compile_time) continue;
             all_requests[request.order].evaluation_order = .some(evaluation_order);
             evaluation_order += 1;
-            if (!request.requires_pairing) try active_schedule.append(allocator, all_requests[request.order]);
+            if (!request.requires_pairing) try active_schedule.append(allocator, request.order);
         }
-        const compile_time_requests = try active_schedule.toOwnedSlice(allocator);
-        errdefer allocator.free(compile_time_requests);
+        const compile_time_schedule = try active_schedule.toOwnedSlice(allocator);
+        errdefer allocator.free(compile_time_schedule);
 
         const subsets = try collectRootRequestSubsets(allocator, all_requests);
 
         return .{
             .requests = .fromOwnedSlice(all_requests),
-            .runtime_requests = .fromOwnedSlice(subsets.runtime),
-            .compile_time_requests = .fromOwnedSlice(compile_time_requests),
-            .effectful_expect_requests = .fromOwnedSlice(subsets.effectful_expects),
+            .runtime_orders = .fromOwnedSlice(subsets.runtime),
+            .compile_time_schedule = .fromOwnedSlice(compile_time_schedule),
+            .effectful_expect_orders = .fromOwnedSlice(subsets.effectful_expects),
         };
     }
 
@@ -1624,29 +1678,29 @@ fn compileTimeRootIdForSourceAndRequestKind(
     return null;
 }
 
-const RootRequestSubsets = struct {
-    runtime: []RootRequest,
-    effectful_expects: []RootRequest,
+const RootRequestSubsetOrders = struct {
+    runtime: []u32,
+    effectful_expects: []u32,
 };
 
-/// The subsets of `requests` a `RootRequestTable` stores beside them, both
-/// in request order.
+/// The `order`s of the subsets of `requests` a `RootRequestTable` stores
+/// beside them, both in request order.
 fn collectRootRequestSubsets(
     allocator: Allocator,
     requests: []const RootRequest,
-) Allocator.Error!RootRequestSubsets {
-    var runtime_requests = std.ArrayList(RootRequest).empty;
-    errdefer runtime_requests.deinit(allocator);
-    var effectful_expects = std.ArrayList(RootRequest).empty;
+) Allocator.Error!RootRequestSubsetOrders {
+    var runtime_orders = std.ArrayList(u32).empty;
+    errdefer runtime_orders.deinit(allocator);
+    var effectful_expects = std.ArrayList(u32).empty;
     errdefer effectful_expects.deinit(allocator);
 
     for (requests) |request| {
-        if (request.kind == .test_expect_effectful) try effectful_expects.append(allocator, request);
+        if (request.kind == .test_expect_effectful) try effectful_expects.append(allocator, request.order);
         if (request.abi == .compile_time or request.requires_pairing) continue;
-        try runtime_requests.append(allocator, request);
+        try runtime_orders.append(allocator, request.order);
     }
 
-    const runtime = try runtime_requests.toOwnedSlice(allocator);
+    const runtime = try runtime_orders.toOwnedSlice(allocator);
     errdefer allocator.free(runtime);
     return .{ .runtime = runtime, .effectful_expects = try effectful_expects.toOwnedSlice(allocator) };
 }
@@ -3145,48 +3199,47 @@ fn verifyRootRequestSubsets(root_requests: RootRequestTable) void {
 
     var runtime_index: usize = 0;
     var compile_time_count: usize = 0;
-    var effectful_expect_count: usize = 0;
+    var effectful_expect_index: usize = 0;
 
     for (root_requests.requests.items()) |request| {
-        if (request.kind == .test_expect_effectful) effectful_expect_count += 1;
+        if (request.kind == .test_expect_effectful) {
+            const orders = root_requests.effectful_expect_orders.items();
+            if (effectful_expect_index >= orders.len or orders[effectful_expect_index] != request.order) {
+                base.invariant("checked artifact invariant violated: effectful expect root request subset does not match the requests", .{});
+            }
+            effectful_expect_index += 1;
+        }
         if (request.requires_pairing) continue;
         if (request.abi == .compile_time) {
             if (!request.evaluation_complete) compile_time_count += 1;
         } else {
-            if (runtime_index >= root_requests.runtime_requests.items().len) {
+            if (runtime_index >= root_requests.runtime_orders.items().len) {
                 base.invariant("checked artifact invariant violated: runtime root request subset is missing an entry", .{});
             }
-            if (!std.meta.eql(root_requests.runtime_requests.items()[runtime_index], request)) {
+            if (root_requests.runtime_orders.items()[runtime_index] != request.order) {
                 base.invariant("checked artifact invariant violated: runtime root request subset is out of order", .{});
             }
             runtime_index += 1;
         }
     }
 
-    if (runtime_index != root_requests.runtime_requests.items().len) {
+    if (runtime_index != root_requests.runtime_orders.items().len) {
         base.invariant("checked artifact invariant violated: runtime root request subset has extra entries", .{});
     }
-    if (effectful_expect_count != root_requests.effectful_expect_requests.items().len) {
-        base.invariant("checked artifact invariant violated: effectful expect root request subset does not match the requests", .{});
+    if (effectful_expect_index != root_requests.effectful_expect_orders.items().len) {
+        base.invariant("checked artifact invariant violated: effectful expect root request subset has extra entries", .{});
     }
-    if (compile_time_count != root_requests.compile_time_requests.items().len) {
+    if (compile_time_count != root_requests.compile_time_schedule.items().len) {
         base.invariant("checked artifact invariant violated: compile-time root request subset has extra entries", .{});
     }
-    for (root_requests.compile_time_requests.items()) |request| {
-        if (request.abi != .compile_time) {
-            base.invariant("checked artifact invariant violated: compile-time root request subset contains a runtime request", .{});
-        }
-        if (!rootRequestSliceContains(root_requests.requests.items(), request)) {
+    for (root_requests.compile_time_schedule.items()) |order| {
+        if (order >= root_requests.requests.items().len) {
             base.invariant("checked artifact invariant violated: compile-time root request subset contains an unknown request", .{});
         }
+        if (root_requests.requests.items()[order].abi != .compile_time) {
+            base.invariant("checked artifact invariant violated: compile-time root request subset contains a runtime request", .{});
+        }
     }
-}
-
-fn rootRequestSliceContains(requests: []const RootRequest, needle: RootRequest) bool {
-    for (requests) |request| {
-        if (std.meta.eql(request, needle)) return true;
-    }
-    return false;
 }
 
 fn rootSourceMatches(a: RootSource, b: RootSource) bool {
@@ -11767,7 +11820,6 @@ const TestImportViewTables = struct {
     static_dispatch_plans: static_dispatch.StaticDispatchPlanTable = .{},
     hosted_procs: HostedProcTable = .{},
     hosted_bindings: HostedBindingTable = .{},
-    exported_procedure_templates: ExportedProcedureTemplateTable = .{},
     exported_procedure_bindings: ExportedProcedureBindingTable = .{},
     exported_const_templates: ExportedConstTemplateTable = .{},
     provided_exports: ProvidedExportTable = .{},
@@ -11832,7 +11884,6 @@ const TestImportViewTables = struct {
             .static_dispatch_plans = &self.static_dispatch_plans,
             .hosted_procs = &self.hosted_procs,
             .hosted_bindings = &self.hosted_bindings,
-            .exported_procedure_templates = self.exported_procedure_templates.view(),
             .exported_procedure_bindings = self.exported_procedure_bindings.view(),
             .exported_const_templates = self.exported_const_templates.view(),
             .provided_exports = &self.provided_exports,
@@ -15129,12 +15180,12 @@ fn publishLocalMethodDispatchScopes(
     method_registry: *static_dispatch.MethodRegistry,
     scope_by_checked_expr: *const collections.DenseMap(CIR.Expr.Idx, DispatchScopeId),
 ) void {
+    for (method_registry.method_aliases.items()) |*alias| switch (alias.binding) {
+        .local => |*local| local.dispatch_scope = scope_by_checked_expr.get(local.lookup),
+        .top_level => {},
+    };
     for (method_registry.entries.items()) |*entry| {
         const target = if (entry.target) |*target| target else continue;
-        if (target.alias) |*alias| switch (alias.binding) {
-            .local => |*local| local.dispatch_scope = scope_by_checked_expr.get(local.lookup),
-            .top_level => {},
-        };
         if (target.kind != .local_proc) continue;
         const local = &target.kind.local_proc;
 
@@ -15781,7 +15832,18 @@ const EvidencePass = struct {
             self.destructured_uses.shrinkRetainingCapacity(kept);
         }
 
-        self.plan_table.evidence_nodes = .fromOwnedSlice(try self.evidence_nodes.toOwnedSlice(self.allocator));
+        {
+            const stored_nodes = try self.allocator.alloc(static_dispatch.StoredEvidenceNode, self.evidence_nodes.items.len);
+            errdefer self.allocator.free(stored_nodes);
+            var method_aliases = std.ArrayList(static_dispatch.MethodAlias).empty;
+            errdefer method_aliases.deinit(self.allocator);
+            for (stored_nodes, self.evidence_nodes.items) |*stored, node| {
+                stored.* = try static_dispatch.StoredEvidenceNode.store(self.allocator, &method_aliases, node);
+            }
+            self.plan_table.method_aliases = .fromOwnedSlice(try method_aliases.toOwnedSlice(self.allocator));
+            self.plan_table.evidence_nodes = .fromOwnedSlice(stored_nodes);
+            self.evidence_nodes.clearAndFree(self.allocator);
+        }
         self.plan_table.evidence_refs = .fromOwnedSlice(try self.evidence_refs.toOwnedSlice(self.allocator));
         self.plan_table.site_evidence = .fromOwnedSlice(try self.site_evidence.toOwnedSlice(self.allocator));
         self.plan_table.site_substitutions = .fromOwnedSlice(try self.site_substitutions.toOwnedSlice(self.allocator));
@@ -17787,7 +17849,7 @@ const EvidencePass = struct {
         self.current_chain = &.{};
         for (self.local_method_registry.entries.items()) |*entry| {
             const callable_ty = entry.inspect_override.get() orelse continue;
-            const target = entry.target orelse
+            const target = self.local_method_registry.entryTarget(entry.*) orelse
                 checkedArtifactInvariant("inspect override entry had no method target", .{});
             const use_var = module_env.inspectOverrideInstance(target.def_idx) orelse
                 checkedArtifactInvariant("inspect override entry had no checked use", .{});
@@ -26167,7 +26229,7 @@ fn buildPlatformAppRelationFromDeclarations(
                     app_artifact.exported_procedure_bindings.view(),
                     top_level,
                 );
-                const template_closure = exportedProcedureBindingClosureForAppValue(app_artifact, exported_binding);
+                const template_closure = app_artifact.exported_procedure_bindings.rowClosure(exported_binding);
 
                 break :blk .{ .procedure_value = .{
                     .procedure = platformRequiredProcedureUse(
@@ -26335,7 +26397,6 @@ pub const PlatformPairing = struct {
                 "has_expects",
                 "evaluation_diagnostics",
                 "checked_const_bodies",
-                "exported_procedure_templates",
                 "exported_procedure_bindings",
                 "method_registry",
                 "static_dispatch_plans",
@@ -26375,7 +26436,7 @@ pub const PlatformPairing = struct {
             std.debug.assert(artifact.pairing_arena != null and artifact.evaluation_state == .finalized);
             self.relation = artifact.checking_context_identity.platform_app_relation.?.bytes;
             self.borrowed_types = artifact.checked_types.borrowed_columns.bits.mask;
-            self.has_dependent_evaluation = artifact.root_requests.compile_time_requests.items().len != 0;
+            self.has_dependent_evaluation = artifact.root_requests.compile_time_schedule.items().len != 0;
             var delta = artifact.checked_types;
             const empty_types = CheckedTypeStore{};
             inline for (@typeInfo(CheckedTypeStore.BorrowedColumn).@"enum".field_names) |field_name| {
@@ -26711,22 +26772,22 @@ pub fn pairCheckedPlatform(
     };
     result.root_requests.requests = .fromOwnedSlice(try roots.toOwnedSlice(session));
     const subsets = try collectRootRequestSubsets(session, result.root_requests.requests.items());
-    result.root_requests.runtime_requests = .fromOwnedSlice(subsets.runtime);
-    result.root_requests.effectful_expect_requests = .fromOwnedSlice(subsets.effectful_expects);
-    var schedule = std.ArrayList(RootRequest).empty;
+    result.root_requests.runtime_orders = .fromOwnedSlice(subsets.runtime);
+    result.root_requests.effectful_expect_orders = .fromOwnedSlice(subsets.effectful_expects);
+    var schedule = std.ArrayList(u32).empty;
     for (result.root_requests.requests.items()) |request| {
         // A paired platform may inherit a semantically completed value but
         // still need the other strategy's function representation. Keep its
         // declared request so that strategy can run the producer later.
-        if (request.evaluation_order != .none and !request.evaluation_complete) try schedule.append(session, request);
+        if (request.evaluation_order != .none and !request.evaluation_complete) try schedule.append(session, request.order);
     }
-    std.mem.sort(RootRequest, schedule.items, {}, struct {
-        fn lessThan(_: void, a: RootRequest, b: RootRequest) bool {
-            return a.evaluation_order.get().? < b.evaluation_order.get().?;
+    std.mem.sort(u32, schedule.items, result.root_requests.requests.items(), struct {
+        fn lessThan(requests: []const RootRequest, a: u32, b: u32) bool {
+            return requests[a].evaluation_order.get().? < requests[b].evaluation_order.get().?;
         }
     }.lessThan);
-    result.root_requests.compile_time_requests = .fromOwnedSlice(try schedule.toOwnedSlice(session));
-    if (result.root_requests.compile_time_requests.items().len != 0) {
+    result.root_requests.compile_time_schedule = .fromOwnedSlice(try schedule.toOwnedSlice(session));
+    if (result.root_requests.compile_time_schedule.items().len != 0) {
         result.compile_time_roots = try copyPairingColumns(CompileTimeRootTable, platform.compile_time_roots, session);
         result.const_templates = try copyPairingColumns(ConstTemplateTable, platform.const_templates, session);
         result.exported_const_templates = try copyPairingColumns(ExportedConstTemplateTable, platform.exported_const_templates, session);
@@ -26744,7 +26805,6 @@ pub fn pairCheckedPlatform(
         };
     }
     result.lowering_visibility = try collectLoweringVisibility(session, result.key.digest(), builtin_artifact, result.direct_import_module_keys.items(), result.public_api_dependencies, &result.checked_types, &result.checked_procedure_templates, &result.callable_eval_templates, &result.entry_wrappers, &result.const_templates, &result.resolved_value_refs, &result.top_level_procedure_bindings, &result.platform_required_bindings, &result.static_dispatch_plans, &result.root_requests, &.{}, available_artifacts, &relations, .{
-        .procedure_templates = &result.exported_procedure_templates,
         .procedure_bindings = &result.exported_procedure_bindings,
         .const_templates = &result.exported_const_templates,
     });
@@ -26944,21 +27004,6 @@ fn findTag(
     return null;
 }
 
-fn exportedProcedureBindingClosureForAppValue(
-    app_artifact: *const CheckedModuleArtifact,
-    binding: ImportedProcedureBindingView,
-) ImportedTemplateClosureView {
-    switch (binding.body) {
-        .direct_template => |direct| {
-            if (checkedTemplateFromCallableTemplateForClosure(direct.template)) |template_ref| {
-                return exportedProcedureTemplateClosureForRef(app_artifact, template_ref);
-            }
-        },
-        .callable_eval_template, .checked_error => {},
-    }
-    return app_artifact.exported_procedure_bindings.rowClosure(binding);
-}
-
 fn exportedProcedureBindingForAppValue(
     bindings: ExportedProcedureBindingView,
     app_value: TopLevelValueEntry,
@@ -26990,16 +27035,6 @@ fn platformRequiredProcedureUse(
         .intrinsic = null,
         .runtime_result_provenance = exported_binding.runtime_result_provenance,
     };
-}
-
-fn exportedProcedureTemplateClosureForRef(
-    app_artifact: *const CheckedModuleArtifact,
-    template_ref: canonical.ProcedureTemplateRef,
-) ImportedTemplateClosureView {
-    for (app_artifact.exported_procedure_templates.templates.items()) |template| {
-        if (canonical.procedureTemplateRefEql(template.template, template_ref)) return app_artifact.exported_procedure_templates.rowClosure(template);
-    }
-    checkedArtifactInvariant("platform-required app procedure template was not exported by the app artifact", .{});
 }
 
 fn exportedConstTemplateClosureForAppValue(
@@ -33081,11 +33116,6 @@ fn appendRelationArtifactExportedValueClosureKeysFromView(
                 if (exported.binding.pattern != binding.app_value.pattern) continue;
                 found = true;
                 try appendImportedTemplateClosureArtifactKeys(allocator, keys, relation_artifact.exported_procedure_bindings.rowClosure(exported));
-                for (relation_artifact.exported_procedure_templates.templates) |template| {
-                    if (template.def == exported.binding.def) {
-                        try appendImportedTemplateClosureArtifactKeys(allocator, keys, relation_artifact.exported_procedure_templates.rowClosure(template));
-                    }
-                }
             }
             if (!found) {
                 checkedArtifactInvariant("platform relation dependency collection could not find exported app procedure binding", .{});
@@ -33132,7 +33162,6 @@ fn collectPublicApiDependencies(
     platform_required_bindings: *const PlatformRequiredBindingTable,
     static_dispatch_plans: *const static_dispatch.StaticDispatchPlanTable,
     builtin_artifact: ModuleId,
-    exported_procedure_templates: *const ExportedProcedureTemplateTable,
     exported_procedure_bindings: *const ExportedProcedureBindingTable,
     exported_const_templates: *const ExportedConstTemplateTable,
 ) Allocator.Error!PublicApiDependencies {
@@ -33246,7 +33275,6 @@ fn collectPublicApiDependencies(
     );
     defer closure_dependencies.deinit();
 
-    try closure_dependencies.appendExportedProcedureTemplates(exported_procedure_templates);
     for (exported_procedure_bindings.bindings.items()) |binding| {
         try closure_dependencies.appendClosure(exported_procedure_bindings.rowClosure(binding));
     }
@@ -33539,15 +33567,6 @@ const PublicApiClosureDependencyCollector = struct {
         self.visited_callable_eval_templates.deinit();
         self.visited_consts.deinit();
         self.visited_templates.deinit();
-    }
-
-    fn appendExportedProcedureTemplates(
-        self: *PublicApiClosureDependencyCollector,
-        exported_procedure_templates: *const ExportedProcedureTemplateTable,
-    ) Allocator.Error!void {
-        for (exported_procedure_templates.templates.items()) |template| {
-            try self.appendClosure(exported_procedure_templates.rowClosure(template));
-        }
     }
 
     /// Collect every dependency key `closure` reaches. The walk is a
@@ -34044,7 +34063,6 @@ const LoweringVisibilityBuilder = struct {
 
 /// The export tables whose closures a lowering-visibility walk follows.
 const ExportedClosureTables = struct {
-    procedure_templates: *const ExportedProcedureTemplateTable,
     procedure_bindings: *const ExportedProcedureBindingTable,
     const_templates: *const ExportedConstTemplateTable,
 };
@@ -34124,7 +34142,6 @@ fn collectLoweringVisibility(
     }
 
     if (exported_closures) |tables| {
-        try closure_dependencies.appendExportedProcedureTemplates(tables.procedure_templates);
         for (tables.procedure_bindings.bindings.items()) |binding| {
             try closure_dependencies.appendClosure(tables.procedure_bindings.rowClosure(binding));
         }
@@ -34223,20 +34240,6 @@ pub const DependencyViewIndex = struct {
     }
 };
 
-/// Public `ExportedProcedureTemplate` declaration.
-pub const ExportedProcedureTemplate = struct {
-    export_name: OptionalId(canonical.ExportNameId),
-    def: CIR.Def.Idx,
-    source_scheme: CheckedTypeSchemeId,
-    template: canonical.ProcedureTemplateRef,
-    template_data: CheckedProcedureTemplate,
-    template_closure: StoredImportedTemplateClosure = .{},
-};
-
-comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(ExportedProcedureTemplate) == 304);
-}
-
 /// Read-only view of a closure-bearing export table: its rows plus the pool
 /// their stored closures index into.
 fn ClosureRowView(comptime View: type, comptime Row: type) type {
@@ -34271,87 +34274,7 @@ fn ClosureRowTable(comptime Table: type, comptime View: type, comptime Row: type
     };
 }
 
-/// Public `ExportedProcedureTemplateView` declaration.
-pub const ExportedProcedureTemplateView = struct {
-    templates: []const ExportedProcedureTemplate = &.{},
-    closure_pool: *const ClosurePool = &empty_closure_pool,
-
-    const Common = ClosureRowView(@This(), ExportedProcedureTemplate);
-    pub const rowClosure = Common.rowClosure;
-};
-
 const empty_closure_pool: ClosurePool = ClosurePool.empty;
-
-/// Public `ExportedProcedureTemplateTable` declaration.
-pub const ExportedProcedureTemplateTable = struct {
-    templates: collections.SafeList(ExportedProcedureTemplate) = .{},
-    closure_pool: ClosurePool = ClosurePool.empty,
-
-    pub fn fromModule(
-        closure_context: ImportedTemplateClosureContext,
-        module: TypedCIR.Module,
-        published_exports: []const CIR.Def.Idx,
-        names: *canonical.CanonicalNameStore,
-        checked_type_publication: *const CheckedTypePublication,
-    ) Allocator.Error!ExportedProcedureTemplateTable {
-        const allocator = closure_context.allocator;
-        const checked_templates = closure_context.checked_templates;
-        var templates = std.ArrayList(ExportedProcedureTemplate).empty;
-        var closure_pool = ClosurePool.empty;
-        errdefer {
-            templates.deinit(allocator);
-            closure_pool.deinit(allocator);
-        }
-
-        for (published_exports) |def_idx| {
-            const template = checked_templates.lookupByDef(def_idx) orelse continue;
-            const def = module.def(def_idx);
-            const export_name = if (def.patternName()) |name|
-                try names.internExportIdent(module.identStoreConst(), name)
-            else
-                null;
-            const source_scheme = checked_type_publication.schemeForSourceVar(module, module.defType(def_idx));
-            const template_data = checked_templates.get(template.template);
-            const stored_closure = try closure_pool.commit(
-                allocator,
-                try buildImportedTemplateClosure(closure_context, template, template_data),
-            );
-
-            try templates.append(allocator, .{
-                .export_name = .of(export_name),
-                .def = def_idx,
-                .source_scheme = source_scheme,
-                .template = template,
-                .template_data = template_data,
-                .template_closure = stored_closure,
-            });
-        }
-
-        return .{
-            .templates = .fromOwnedSlice(try templates.toOwnedSlice(allocator)),
-            .closure_pool = closure_pool,
-        };
-    }
-
-    const Common = ClosureRowTable(@This(), ExportedProcedureTemplateView, ExportedProcedureTemplate, "templates");
-    pub const view = Common.view;
-    pub const rowClosure = Common.rowClosure;
-    pub const deinit = Common.deinit;
-
-    /// Relocatable serialized form: the POD row slice plus the closure pool.
-    pub const Serialized = extern struct {
-        templates: SerializedSlice(ExportedProcedureTemplate) = .{},
-        closure_pool: ClosurePool.Serialized = .{},
-
-        comptime {
-            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 14);
-        }
-
-        const Serde = artifact_serialize.SliceStoreSerde(ExportedProcedureTemplateTable, @This());
-        pub const serialize = Serde.serialize;
-        pub const deserialize = Serde.deserialize;
-    };
-};
 
 fn buildImportedTemplateClosure(
     context: ImportedTemplateClosureContext,
@@ -35801,7 +35724,6 @@ pub const CheckedModuleArtifact = struct {
     exhaustiveness_sites: CheckedExhaustivenessSiteTable = .{},
     evaluation_diagnostics: EvaluationDiagnostics = .{},
     checked_const_bodies: CheckedConstBodyTable = .{},
-    exported_procedure_templates: ExportedProcedureTemplateTable = .{},
     exported_procedure_bindings: ExportedProcedureBindingTable = .{},
     exported_const_templates: ExportedConstTemplateTable = .{},
     provides_requires: ProvidesRequiresMetadata,
@@ -35955,7 +35877,8 @@ pub const CheckedModuleArtifact = struct {
     /// `.boxy` compilation stored for `.boxy` programs alone (design.md
     /// "Stored Function Values").
     pub fn hasUnevaluatedRequests(self: *const CheckedModuleArtifact, strategy: base.SpecializationStrategy) bool {
-        for (self.root_requests.compile_time_requests.items()) |request| {
+        var requests = self.root_requests.compileTimeRequests().iterator();
+        while (requests.next()) |request| {
             const root = request.compile_time_root.get() orelse continue;
             if (self.compile_time_roots.root(root).needsEvaluation(strategy)) return true;
         }
@@ -36106,7 +36029,6 @@ pub const CheckedModuleArtifact = struct {
         checked_const_bodies: CheckedConstBodyTable.Serialized,
         exhaustiveness_sites: CheckedExhaustivenessSiteTable.Serialized,
         evaluation_diagnostics: EvaluationDiagnostics.Serialized,
-        exported_procedure_templates: ExportedProcedureTemplateTable.Serialized,
         exported_procedure_bindings: ExportedProcedureBindingTable.Serialized,
         exported_const_templates: ExportedConstTemplateTable.Serialized,
         provides_requires: ProvidesRequiresMetadata.Serialized,
@@ -36159,7 +36081,7 @@ pub const CheckedModuleArtifact = struct {
             // POD inline `key`/`source_hash`/`module_identity` contribute 0. Fixed at
             // compile time, independent of stored data size. Bodies are the module's
             // CIR, so no body column contributes a pointer.
-            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 244);
+            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 234);
         }
 
         /// Every field but the inline POD `key`, `source_hash`, and
@@ -37512,7 +37434,8 @@ pub const CheckedModuleArtifact = struct {
         self.verifyMethodIntrinsicRuntimeTargets();
 
         if (self.hasUnboundPlatformRequirements()) {
-            for (self.root_requests.runtime_requests.items()) |request| {
+            var requests = self.root_requests.runtimeRequests().iterator();
+            while (requests.next()) |request| {
                 if (request.kind == .provided_export) {
                     base.invariant(
                         "checked artifact invariant violated: relationless required platform published a provided runtime root",
@@ -37737,31 +37660,6 @@ pub const CheckedModuleArtifact = struct {
             }
             if (site.checked_expr.get()) |expr| std.debug.assert(@backingInt(expr) < self.moduleEnvConst().store.nodes.len());
             if (site.checked_pattern.get()) |pattern| std.debug.assert(@backingInt(pattern) < self.moduleEnvConst().store.nodes.len());
-        }
-
-        for (self.exported_procedure_templates.templates.items()) |exported| {
-            const closure = self.exported_procedure_templates.rowClosure(exported);
-            std.debug.assert(std.meta.eql(exported.template.artifact.bytes, self.key.bytes));
-            std.debug.assert(@backingInt(exported.template.template) < self.checked_procedure_templates.templates.items().len);
-            std.debug.assert(closure.checked_procedure_templates.len > 0);
-            std.debug.assert(closure.checked_type_roots.len > 0);
-            std.debug.assert(closure.checked_type_schemes.len > 0);
-            std.debug.assert(closure.interface_capabilities.len > 0);
-            for (closure.checked_bodies) |body_ref| {
-                if (closureArtifactRefIsLocal(self, body_ref.artifact)) {
-                    std.debug.assert(@backingInt(body_ref.body) < self.moduleEnvConst().store.nodes.len());
-                }
-            }
-            for (closure.checked_type_roots) |type_ref| {
-                if (closureArtifactRefIsLocal(self, type_ref.artifact)) {
-                    std.debug.assert(self.typesView().containsId(type_ref.ty));
-                }
-            }
-            for (closure.checked_type_schemes) |scheme_ref| {
-                if (closureArtifactRefIsLocal(self, scheme_ref.artifact)) {
-                    std.debug.assert(@backingInt(scheme_ref.scheme) < self.checked_types.schemes.items().len);
-                }
-            }
         }
 
         for (self.exported_procedure_bindings.bindings.items()) |exported| {
@@ -38119,7 +38017,6 @@ pub const ImportedModuleView = struct {
     static_dispatch_plans: *const static_dispatch.StaticDispatchPlanTable,
     hosted_procs: *const HostedProcTable,
     hosted_bindings: *const HostedBindingTable,
-    exported_procedure_templates: ExportedProcedureTemplateView,
     exported_procedure_bindings: ExportedProcedureBindingView,
     exported_const_templates: ExportedConstTemplateView,
     provided_exports: *const ProvidedExportTable,
@@ -38257,7 +38154,6 @@ pub fn importedView(artifact: *const CheckedModuleArtifact) ImportedModuleView {
         .static_dispatch_plans = &artifact.static_dispatch_plans,
         .hosted_procs = &artifact.hosted_procs,
         .hosted_bindings = &artifact.hosted_bindings,
-        .exported_procedure_templates = artifact.exported_procedure_templates.view(),
         .exported_procedure_bindings = artifact.exported_procedure_bindings.view(),
         .exported_const_templates = artifact.exported_const_templates.view(),
         .provided_exports = &artifact.provided_exports,
@@ -40513,15 +40409,6 @@ pub fn publishFromTypedModule(
         .imports = inputs.imports,
         .available_artifacts = inputs.available_artifacts,
     };
-    var exported_procedure_templates = try ExportedProcedureTemplateTable.fromModule(
-        closure_context,
-        module,
-        exports,
-        &canonical_names,
-        &checked_type_publication,
-    );
-    errdefer exported_procedure_templates.deinit(allocator);
-
     var exported_procedure_bindings = try ExportedProcedureBindingTable.fromModule(
         closure_context,
         module,
@@ -40586,7 +40473,6 @@ pub fn publishFromTypedModule(
         &platform_required_bindings,
         &static_dispatch_plans,
         builtin_artifact,
-        &exported_procedure_templates,
         &exported_procedure_bindings,
         &exported_const_templates,
     );
@@ -40653,7 +40539,6 @@ pub fn publishFromTypedModule(
         .exhaustiveness_sites = exhaustiveness_sites,
         .evaluation_diagnostics = evaluation_diagnostics,
         .checked_const_bodies = checked_const_bodies,
-        .exported_procedure_templates = exported_procedure_templates,
         .exported_procedure_bindings = exported_procedure_bindings,
         .exported_const_templates = exported_const_templates,
         .provides_requires = .{
@@ -40781,7 +40666,8 @@ fn expectProvidedExportKind(
     defer artifact.deinitRetainingModuleEnv(allocator);
 
     var provided_runtime_roots: usize = 0;
-    for (artifact.root_requests.runtime_requests.items()) |root| {
+    for (artifact.root_requests.runtime_orders.items()) |root_order| {
+        const root = artifact.root_requests.requests.items()[root_order];
         if (root.kind == .provided_export) provided_runtime_roots += 1;
     }
     var deferred_procedure_roots: usize = 0;
@@ -40819,8 +40705,8 @@ test "compile-time finalization route is explicit and non-optional" {
     try std.testing.expect(std.meta.stringToEnum(RootRequestKind, "compile_time_callable") != null);
     try std.testing.expect(std.meta.stringToEnum(RootAbi, "compile_time") != null);
 
-    try std.testing.expect(@hasField(RootRequestTable, "runtime_requests"));
-    try std.testing.expect(@hasField(RootRequestTable, "compile_time_requests"));
+    try std.testing.expect(@hasField(RootRequestTable, "runtime_orders"));
+    try std.testing.expect(@hasField(RootRequestTable, "compile_time_schedule"));
 }
 
 test "compile-time roots and top-level values store final checked output only" {
@@ -40864,7 +40750,6 @@ test "checked module owns post-check inputs at the checked boundary" {
     try std.testing.expect(@hasField(CheckedModuleArtifact, "checked_types"));
     try std.testing.expect(!@hasField(CheckedModuleArtifact, "checked_bodies"));
     try std.testing.expect(@hasField(CheckedModuleArtifact, "checked_const_bodies"));
-    try std.testing.expect(@hasField(CheckedModuleArtifact, "exported_procedure_templates"));
     try std.testing.expect(@hasField(CheckedModuleArtifact, "exported_procedure_bindings"));
     try std.testing.expect(@hasField(CheckedModuleArtifact, "exported_const_templates"));
     try std.testing.expect(@hasField(CheckedModuleArtifact, "method_registry"));
@@ -40897,8 +40782,8 @@ test "checked module keeps current compile-time ownership tables" {
     try std.testing.expect(@hasField(ProcedureBindingBody, "callable_eval_template"));
 
     try std.testing.expect(@hasField(RootRequestTable, "requests"));
-    try std.testing.expect(@hasField(RootRequestTable, "runtime_requests"));
-    try std.testing.expect(@hasField(RootRequestTable, "compile_time_requests"));
+    try std.testing.expect(@hasField(RootRequestTable, "runtime_orders"));
+    try std.testing.expect(@hasField(RootRequestTable, "compile_time_schedule"));
 
     try std.testing.expect(@hasField(CompileTimeRootTable, "roots"));
     try std.testing.expect(@hasField(TopLevelValueTable, "entries"));
@@ -41743,7 +41628,7 @@ fn isSliceField(comptime FT: type) bool {
 /// every field is byte-identical (incl. padding) after relocation. Validates the
 /// per-field serialize/deserialize wiring for any POD element shape.
 fn expectAllSliceStoreRoundTrips(comptime Store: type) artifact_serialize.TestError!void {
-    @setEvalBranchQuota(2000);
+    @setEvalBranchQuota(4000);
     const gpa = std.testing.allocator;
     var store: Store = .{};
     inline for (@typeInfo(Store).@"struct".field_names) |field_name| {
@@ -41832,7 +41717,6 @@ fn testVisibilityImportedView(
         .static_dispatch_plans = undefined,
         .hosted_procs = undefined,
         .hosted_bindings = undefined,
-        .exported_procedure_templates = undefined,
         .exported_procedure_bindings = undefined,
         .exported_const_templates = undefined,
         .provided_exports = undefined,
@@ -42608,13 +42492,13 @@ test "closed direct evidence excludes specialization-dependent nested recipes" {
         .{ .dispatcher_ty = callable_ty, .resolution = .{ .direct = evidence_0 } },
         .{ .dispatcher_ty = callable_ty, .resolution = .{ .direct = evidence_1 } },
     };
-    const procedure_target = static_dispatch.MethodTarget{
+    const procedure_target = static_dispatch.StoredMethodTarget{
         .module_idx = 0,
         .def_idx = def_0,
         .kind = .{ .procedure = .{ .proc = undefined, .template = undefined } },
         .callable_ty = callable_ty,
     };
-    const local_target = static_dispatch.MethodTarget{
+    const local_target = static_dispatch.StoredMethodTarget{
         .module_idx = 0,
         .def_idx = def_1,
         .kind = .{ .local_proc = .{
@@ -42624,7 +42508,7 @@ test "closed direct evidence excludes specialization-dependent nested recipes" {
         } },
         .callable_ty = callable_ty,
     };
-    var nodes = [_]static_dispatch.EvidenceNode{
+    var nodes = [_]static_dispatch.StoredEvidenceNode{
         .{ .target = procedure_target, .instantiation = .monomorphic, .nested = .{ .resolved = .{} } },
         .{ .target = procedure_target, .instantiation = .monomorphic, .nested = .from_callable },
         .{ .target = procedure_target, .instantiation = .monomorphic, .nested = .{ .resolved = .{ .start = 0, .len = 1 } } },
@@ -42664,7 +42548,7 @@ test "template dispatch classification separates direct calls from graph relatio
     const plan_2 = testIndexId(static_dispatch.StaticDispatchPlanId, 2);
     const plan_3 = testIndexId(static_dispatch.StaticDispatchPlanId, 3);
 
-    var evidence_nodes = [_]static_dispatch.EvidenceNode{
+    var evidence_nodes = [_]static_dispatch.StoredEvidenceNode{
         .{
             .target = .{
                 .module_idx = 0,
