@@ -17592,29 +17592,17 @@ The kind rules:
   side (a weak value's name used at two types, for a tuple pattern, a
   record pattern and an optional field, and a misuse reported at the use
   alone).
-
-  When a declaration whose right-hand side generalizes (`isValueAlias` or
-  `topLevelConstantGeneralizes`) destructures a record field whose field kind
-  in that right-hand side value is still undetermined (`flex`) and owned by an
-  enclosing scope (`rank < env.rank()`, such as a same-module polymorphic
-  record literal whose literal field kinds stay weak until module
-  finalization), `bindSchemeAliasDestructs` leaves that binder in
-  `pending_record_destructs` until its owning boundary decides its kind. Every
-  use of that binder therefore shares one weak variable, so before
-  `generalizeRank` runs at the right-hand side's boundary,
-  `Check.pinPendingRecordDestructFields` walks the declaration pattern
-  alongside its right-hand side value (descending through aliases, tuples,
-  tags, lists, records, and nominal pattern wrappers via
-  `Check.pinPendingRecordDestructVarPair`) and pins every such undetermined
-  field's value and reachable classes at that `presence_var`'s rank
-  (`Check.pinReachableVarsAtRank`). That upholds the same rank-pinning
-  invariant as `judgeRecordDestructBinds`, keeping the field's variables from
-  generalizing out from under the shared weak binder without prematurely
-  committing the field's kind. `destructured_scheme_alias_test.zig` pins both
-  sides: the rejected same-module undetermined-kind record and nominal-wrapped
-  record destructures used at two types, and the accepted annotated
-  required-field record and nominal-wrapped record destructures generalized
-  across two types.
+  In particular a shared, undetermined field kind is not a shared
+  payload type. A destructuring alias of a scheme must instantiate its
+  generalized payload independently at each use, including when another
+  consumer of the record settles the kind later. The declaration and its
+  uses agree on whether to wrap the payload in `Try`. They share only
+  those variables the source scheme left weak. A bare alias of a pending
+  field preserves that relationship as well. Moving an independent
+  annotated consumer across the destructure must not change this.
+  A nested record, tuple or list pattern cannot match an optional field's
+  `Try`. In a scheme alias that pattern therefore demands a plain field,
+  exposing the inner scheme before any of its names are used.
   Binding a destructure can also ground a deferred static-dispatch receiver
   without adding an ordinary equality constraint. Every literal-defaulting
   boundary therefore begins with a ROUND-ZERO constraint quiescence: ordinary
@@ -18831,33 +18819,19 @@ Other solved-graph mutations:
   succeeded and was discarded, to read the conflict's description or the
   method type's finiteness from the types as they were, is related again
   directly, where it succeeds as it did in the probe.
-- `bindSchemeAliasDestructs` / `optionalDestructBinderType`—policy: Field
+- `bindSchemeAliasDestructs` / `optionalDestructBinderType` /
+  `instantiatePendingDestruct`—policy: Field
   Kinds, scheme alias destructure binding (above). A probe of whether a
   declaration's value is a binding scheme, and of whether each field kind of
   its pattern is decided, gates the ordinary binder unification
   `judgeRecordDestructBinds` runs at its commitment points, run at the
   declaration instead. Over a generalized field value an optional kind's
   `Try(payload, [MissingField])` is created generalized
-  (`Store.freshFromContentWithRank`) before that unification. It writes
+  (`Store.freshFromContentWithRank`) before that unification. While the
+  kind is pending, a use instantiates the generalized payload and awaits
+  the same kind judgment as its declaration. A nested structural pattern
+  that excludes `Try` demands `required` by ordinary unification. It writes
   nothing else outside unification and introduces no redirect rule.
-- `pinPendingRecordDestructFields` / `pinPendingRecordDestructVarPair`—policy:
-  Field Kinds, scheme alias destructure binding (above). Before
-  `generalizeRank` runs on a binding right-hand side whose pattern holds
-  pending record destructures, a structural walk of the declaration pattern
-  alongside its right-hand side value (`as`, `tuple`, `applied_tag`, `list`,
-  `record_destructure`, and `nominal` / `nominal_external` pattern arguments)
-  reads each matched record field's `presence_var`: where that field kind is
-  still `flex` at a lower rank (`rank < env.rank()`), it pins the field's
-  value and reachable classes at the owning `presence_var`'s rank via
-  `pinReachableVarsAtRank` (`setDescRank` via `pinVarAtRank`, the same
-  pre-generalization rank-pinning primitive `keepRequirementVarsWeak` and
-  `judgeRecordDestructBinds` use). It never alters a generalized class,
-  content, equivalence link, or dispatch plan, and introduces no redirect
-  rule. Pinned on both sides in `src/check/test/destructured_scheme_alias_test.zig`:
-  rejected same-module undetermined-kind record and nominal-wrapped record
-  destructures used at two types, and accepted annotated same-module
-  required-field record and nominal-wrapped record destructures used at two
-  types.
 - `groundUnquantifiedLiteralParameters`—policy: Unquantified Literal Type
   Parameters Default To `[]` (above). An ordinary `unify` of each
   unconstrained, unreached variable of a custom literal's type with a fresh
@@ -24752,8 +24726,8 @@ mention seals as a variable no use relates, the lookup resolves its
 requirements from those types (`from_callable`), and the declaration itself
 computes nothing. A closure that reads such a name lowers the declaration in
 its own body and does not capture the name. The `.lss` strategy follows the
-same rule: Monotype lowers a use of one of those names as a block whose one
-statement is the declaration and whose value is the name's
+same rule: Monotype reads the name inside the successful match of the
+declaration, so even a nested list's item is in scope
 (`BodyContext.stepDestructuredAlias`), in a fresh instantiation context that
 relates the name's type to the use's type. A variable the name's type does
 not mention stays a variable of that context, the lookup resolves its
@@ -24780,6 +24754,12 @@ its evidence under both strategies. Every name the destructuring binds has
 such a root, and each root's body matches the same base expression, so that
 body's evidence is resolved against no one name's parameters: the lookup's
 requirements resolve from the root's instantiation (`from_callable`).
+The bare lookup that a pattern root matches is an instantiation edge of
+that root (`LiteralEdge.pattern_base`), not an edge shared with sibling
+roots. Each name can forward only its own scheme's variables. A validation
+root has no such variables and still needs the lookup even when a local
+scheme alias computes nothing at its declaration. A weak binding never
+acquires polymorphism from being hoisted.
 `test/cli/ImportedGenericTopLevelAlias.roc` runs both forms.
 
 A call through a forwarding alias is a direct call. Monotype enters the

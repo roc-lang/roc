@@ -376,7 +376,7 @@ pub const Walker = struct {
         const callee = self.edgeCallee(module, argument.edge);
         const own_frame = if (callee) |key| key.module == wrapper.module and key.template == wrapper.template else false;
         if (own_frame) switch (argument.edge) {
-            .use, .node => {
+            .use, .pattern_base, .node => {
                 for (self.modules[module].checked_procedure_templates.literalEdgeArgs(argument.edge)) |arg| switch (arg) {
                     .root => |id| try self.readRoot(module, id),
                     .forwarded, .unbound => {},
@@ -459,7 +459,7 @@ pub const Walker = struct {
             .literal => null,
             .canonical => |template| .{ .module = module, .template = template },
             .requirement => |requirement| .{ .module = module, .template = requirement.template },
-            .node => |n| switch (artifact.static_dispatch_plans.evidenceNode(n.id).target.kind) {
+            .node => |id| switch (artifact.static_dispatch_plans.evidenceNode(id).target.kind) {
                 .procedure => |procedure| self.templateKey(procedure.template),
                 .callable_binding => |binding| blk: {
                     const binding_module = self.moduleOf(binding.module) orelse break :blk null;
@@ -467,8 +467,9 @@ pub const Walker = struct {
                 },
                 .local_proc, .structural => null,
             },
-            .use => |use| blk: {
-                const ref_id = artifact.resolved_value_refs.lookupIdByExpr(use.expr) orelse break :blk null;
+            .use, .pattern_base => blk: {
+                const expr = edge.useExpr(artifact.compile_time_roots);
+                const ref_id = artifact.resolved_value_refs.lookupIdByExpr(expr) orelse break :blk null;
                 break :blk switch (artifact.resolved_value_refs.ref(ref_id)) {
                     .top_level_const, .imported_const => |const_use| self.constWrapper(const_use),
                     .selected_hoisted_const => |selected| self.constWrapper(selected.const_use),
@@ -643,13 +644,14 @@ pub const Walker = struct {
         const artifact = self.modules[module];
         switch (edge) {
             .literal => {},
-            .node => |n| switch (artifact.static_dispatch_plans.evidenceNode(n.id).target.kind) {
+            .node => |id| switch (artifact.static_dispatch_plans.evidenceNode(id).target.kind) {
                 .procedure => |procedure| try self.pushTemplate(procedure.template),
                 .callable_binding => |binding| try self.readCallableBinding(binding),
                 .local_proc, .structural => {},
             },
-            .use => |use| {
-                const ref_id = artifact.resolved_value_refs.lookupIdByExpr(use.expr) orelse return;
+            .use, .pattern_base => {
+                const expr = edge.useExpr(artifact.compile_time_roots);
+                const ref_id = artifact.resolved_value_refs.lookupIdByExpr(expr) orelse return;
                 try self.walkRef(artifact.resolved_value_refs.ref(ref_id));
             },
             .requirement => |requirement| try self.pushTemplate(artifact.checked_procedure_templates.templateRef(artifact.key.digest(), requirement.template)),

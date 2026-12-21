@@ -177,6 +177,7 @@ pub const Task = union(enum) {
     restore_env: types.Env,
     /// Leave a destructured alias use (`Builder.destructured_use`).
     restore_destructured_use: ?DestructuredUse,
+    restore_pattern_base: ?PatternBase,
     /// Lower the forwarded lookup `expr` of a generalized scheme alias, in
     /// the alias's scope, at the function type `ty` of the alias's use
     /// (`Builder.lowerAliasUse`).
@@ -505,7 +506,6 @@ const DeferredDictionaries = struct {
     view: *const types.ModuleView,
     env: types.Env,
     foreign_scopes: ?usize,
-    owner_template: checked.OptionalCheckedProcedureTemplateId,
     /// Each parameter's dictionary, once read.
     composed: []?Word,
     /// The template worker whose call instance the frame is, whose body can
@@ -533,7 +533,6 @@ const DeferredLiterals = union(enum) {
         module: ModuleIndex,
         view: *const types.ModuleView,
         env: types.Env,
-        owner_template: checked.OptionalCheckedProcedureTemplateId,
     },
     /// The thunks of `owner`'s literal requirements at the types `bound`.
     thunks: struct { owner: WorkerId, bound: []const TypeId },
@@ -642,6 +641,7 @@ const RootThunkKey = struct { module: ModuleIndex, root: checked.ComptimeRootId 
 /// A destructuring scheme alias's lookup being lowered at a use of a name it
 /// binds (`Builder.destructured_use`).
 const DestructuredUse = struct { module: ModuleIndex, lookup: ExprId, use: ExprId };
+const PatternBase = struct { module: ModuleIndex, lookup: ExprId, root: checked.ComptimeRootId };
 
 /// The lowering state a literal chain restores once its tasks have run.
 const SavedScope = struct {
@@ -651,7 +651,6 @@ const SavedScope = struct {
     foreign_scopes: ?usize,
     thunk_frames: ?usize,
     alias_scopes: AliasScopes.Mark,
-    owner_template: checked.OptionalCheckedProcedureTemplateId,
 };
 
 /// One exact procedure alias of an alias chain: its forwarded lookup in
@@ -666,7 +665,6 @@ const AliasStep = struct {
     /// The alias's function type over `vars`, which relates them to a use
     /// checking recorded no instantiation for.
     fn_ty: ?checked.CheckedTypeId = null,
-    owner_template: checked.OptionalCheckedProcedureTemplateId = .none,
 };
 
 /// Where the literal arguments of the procedure an alias chain reaches come
@@ -720,7 +718,6 @@ pub const Builder = struct {
     module: ModuleIndex,
     view: *const types.ModuleView,
     env: types.Env,
-    owner_template: checked.OptionalCheckedProcedureTemplateId,
     store: *LirStore,
     /// Where the worker's body starts in the store: everything the builder
     /// appends from here on is the body's one chunk (`finishProc`).
@@ -740,6 +737,9 @@ pub const Builder = struct {
     /// of a name it binds: its lookup is instantiated at that use, whose
     /// edge checking recorded (design.md "Polymorphic Constants").
     destructured_use: ?DestructuredUse = null,
+    /// Each extraction or validation of the same base lookup instantiates
+    /// it independently, even when it shares the expression with siblings.
+    pattern_base: ?PatternBase = null,
     /// While lowering a literal thunk's or literal argument root's chain:
     /// how many of the scopes in reach lie outside its frames. An edge argument or
     /// dictionary naming a scope outside them is one the chain never reads.
@@ -973,36 +973,6 @@ pub const Builder = struct {
         proc.abi = .erased_record;
     }
 
-    fn workerOwnerTemplate(program: *Program, id: WorkerId) checked.OptionalCheckedProcedureTemplateId {
-        var current = id;
-        while (true) {
-            switch (program.worker(current).key) {
-                .template => |key| return .some(key.template),
-                .lambda => |key| current = key.outer,
-                .callable_eval_entry => |binding| {
-                    const root = program.module(binding.module).view.callable_eval_templates.templates[@backingInt(binding.template)].root;
-                    const wrapper = program.wrapper_by_root.get(.{ .module = binding.module, .root = root }) orelse return .none;
-                    return .some(wrapper.template);
-                },
-                .adapter,
-                .default,
-                .method_entry,
-                .literal_thunk,
-                .root_slot,
-                .root_restore,
-                .structural,
-                .structural_map,
-                .root,
-                .codec,
-                .static_data,
-                .inline_literal,
-                .crash_dictionary,
-                .convert,
-                => return .none,
-            }
-        }
-    }
-
     pub fn init(program: *Program, id: WorkerId) Allocator.Error!Builder {
         const worker = program.worker(id);
         try program.module(worker.module).bodies().demandIndex();
@@ -1018,7 +988,6 @@ pub const Builder = struct {
             .module = worker.module,
             .view = program.module(worker.module),
             .env = env,
-            .owner_template = workerOwnerTemplate(program, id),
             .store = &program.result.store,
             .body_mark = program.result.store.bodyMark(),
             .tail_calls = lir_core.TailCallBuilder.init(program.allocator, worker.proc),
@@ -3863,6 +3832,7 @@ pub const Builder = struct {
             .read_binder => |binder| try self.pushValue(self.binders.get(binder) orelse invariant("a destructured alias's declaration did not bind the binder its use reads")),
             .restore_env => |saved| self.env = saved,
             .restore_destructured_use => |saved| self.destructured_use = saved,
+            .restore_pattern_base => |saved| self.pattern_base = saved,
             .forwarded_lookup => |lookup| if (self.hole == null) {
                 try self.pushValue(try self.localOf(lookup.ty, .frame));
             } else {
@@ -3880,7 +3850,6 @@ pub const Builder = struct {
                 self.env = saved.env;
                 self.foreign_scopes = saved.foreign_scopes;
                 self.thunk_frames = saved.thunk_frames;
-                self.owner_template = saved.owner_template;
                 self.alias_scopes.leaveTo(saved.alias_scopes);
             },
             .end_loop => {
@@ -5043,20 +5012,17 @@ pub const Builder = struct {
                 const saved_module = self.module;
                 const saved_view = self.view;
                 const saved_env = self.env;
-                const saved_owner_template = self.owner_template;
                 // The edge's forwarded arguments name the frames below it.
                 const saved_scopes = self.alias_scopes.viewBelow(position);
                 defer {
                     self.module = saved_module;
                     self.view = saved_view;
                     self.env = saved_env;
-                    self.owner_template = saved_owner_template;
                     self.alias_scopes.restoreView(saved_scopes);
                 }
                 self.module = edge.module;
                 self.view = edge.view;
                 self.env = edge.env;
-                self.owner_template = edge.owner_template;
                 return switch (edge.args[index]) {
                     .root => |root| try self.composeRootThunk(root),
                     .forwarded => |forwarded| try self.scopeLiteral(.{ .depth = 0, .index = forwarded }),
@@ -5252,6 +5218,8 @@ pub const Builder = struct {
         try self.push(.{ .restore_region = self.region });
         self.region = self.nodeRegion(@backingInt(scrutinee_pattern));
         try self.push(.{ .root_pattern_match = root_id });
+        try self.push(.{ .restore_pattern_base = self.pattern_base });
+        self.pattern_base = .{ .module = self.module, .lookup = base_expr, .root = root_id };
         try self.push(.{ .own_expr = base_expr });
     }
 
@@ -5385,7 +5353,6 @@ pub const Builder = struct {
             .foreign_scopes = self.foreign_scopes,
             .thunk_frames = self.thunk_frames,
             .alias_scopes = self.alias_scopes.mark(),
-            .owner_template = self.owner_template,
         } });
         self.thunk_frames = self.alias_scopes.count();
         self.foreign_scopes = self.alias_scopes.count();
@@ -5429,7 +5396,7 @@ pub const Builder = struct {
                         .str_segment, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a literal literal_requirement's literal is not a literal expression"),
                     };
                 },
-                .node, .use, .requirement, .canonical => {
+                .node, .use, .pattern_base, .requirement, .canonical => {
                     literal_requirements = try self.enterEdge(literal_requirement.edge);
                     index = literal_requirement.callee_requirement;
                 },
@@ -5485,8 +5452,7 @@ pub const Builder = struct {
     fn enterEdge(self: *Builder, edge: checked.LiteralEdge) Allocator.Error![]const checked.LiteralRequirement {
         switch (edge) {
             .literal => invariant("a literal literal_requirement's own literal is no edge"),
-            .node => |edge_node| {
-                const node_id = edge_node.id;
+            .node => |node_id| {
                 const table = self.view.view.static_dispatch_plans;
                 const node = table.evidenceNode(node_id);
                 const procedure = switch (node.target.kind) {
@@ -5509,7 +5475,7 @@ pub const Builder = struct {
                 const callee = try self.program.templateRefScope(procedure.template);
                 const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
                 return switch (node.instantiation) {
-                    .alias => try self.enterLiteralAliasTarget(node, callee, self.edgeOwnerTemplate(edge)),
+                    .alias => try self.enterLiteralAliasTarget(node, callee),
                     .monomorphic, .callable, .derived_from_callable => switch (node.nested) {
                         .resolved => try self.enterSubstitutedWorkerFrame(callee, subst, table.nestedEvidence(node), edge, switch (node.instantiation) {
                             .callable, .derived_from_callable => |callable| .{ .function = callable },
@@ -5557,22 +5523,22 @@ pub const Builder = struct {
                 const worker = self.program.worker(callee).*;
                 return if (worker.literal_scopes.len == 0) &.{} else worker.literal_scopes[0];
             },
-            .use => |use_edge| {
-                const expr = use_edge.expr;
+            .use, .pattern_base => {
+                const expr = edge.useExpr(self.view.view.compile_time_roots);
                 // A use of a name a destructuring scheme alias binds
                 // instantiates the declaration's lookup at that use.
                 if (self.destructuredLookup(expr)) |lookup| {
                     const saved = self.destructured_use;
                     defer self.destructured_use = saved;
                     self.destructured_use = .{ .module = self.module, .lookup = lookup, .use = if (saved) |outer| outer.use else expr };
-                    return try self.enterEdge(.{ .use = .{ .owner_template = use_edge.owner_template, .expr = lookup } });
+                    return try self.enterEdge(.{ .use = lookup });
                 }
                 if (self.view.view.resolved_value_refs.lookupIdByExpr(expr)) |ref_id| {
                     const record = self.view.view.resolved_value_refs.get(ref_id);
                     switch (record.ref) {
                         .local_proc => |local| {
                             const scope_id = local.dispatch_scope orelse invariant("a literal argument's edge uses a local procedure without a scheme");
-                            return try self.enterLocalScopeFrame(scope_id, expr, edge);
+                            return try self.enterLocalScopeFrame(scope_id, expr);
                         },
                         inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc, .platform_required_proc => |ref, tag| {
                             const use = if (tag == .platform_required_proc) ref.procedure else ref;
@@ -5580,7 +5546,7 @@ pub const Builder = struct {
                                 .worker => |worker_id| worker_id,
                                 .alias => |alias| {
                                     if (tag == .platform_required_proc) invariant("a platform requirement's use is no literal argument edge");
-                                    return try self.enterAliasFrame(alias, expr, edge);
+                                    return try self.enterAliasFrame(alias, expr);
                                 },
                                 // A use of a callable binding instantiates
                                 // its entry wrapper's scheme, as a read of a
@@ -5608,32 +5574,11 @@ pub const Builder = struct {
                 // A generalized local function's construction: the scope
                 // the function owns.
                 for (self.view.view.checked_procedure_templates.dispatch_scopes.items(), 0..) |scope, scope_index| {
-                    if (scope.checked_expr == expr) return try self.enterLocalScopeFrame(@fromBackingInt(@intCast(scope_index)), expr, edge);
+                    if (scope.checked_expr == expr) return try self.enterLocalScopeFrame(@fromBackingInt(@intCast(scope_index)), expr);
                 }
                 invariant("a literal argument's edge is neither a use nor a construction");
             },
         }
-    }
-
-    fn edgeForLiteralArgs(self: *const Builder, edge: checked.LiteralEdge) checked.LiteralEdge {
-        return switch (edge) {
-            .use => |use_edge| if (self.destructured_use) |destructured|
-                if (destructured.module == self.module and destructured.lookup == use_edge.expr)
-                    .{ .use = .{ .owner_template = use_edge.owner_template, .expr = destructured.use } }
-                else
-                    edge
-            else
-                edge,
-            .node, .literal, .requirement, .canonical => edge,
-        };
-    }
-
-    fn edgeOwnerTemplate(self: *const Builder, edge: checked.LiteralEdge) checked.OptionalCheckedProcedureTemplateId {
-        return switch (edge) {
-            .node => |node_edge| node_edge.owner_template,
-            .use => |use_edge| use_edge.owner_template,
-            .literal, .requirement, .canonical => self.owner_template,
-        };
     }
 
     /// A literal frame borrows the checked substitution. It has no runtime
@@ -5646,18 +5591,16 @@ pub const Builder = struct {
         var requirements = self.ownScopeRequirements(callee, &.{});
         requirements.env = env;
         var dictionaries = try self.deferredDictionaries(evidence, requirements, target.dictionary_params.len);
-        dictionaries.owner_template = self.edgeOwnerTemplate(edge);
         dictionaries.declaring = callee;
         dictionaries.callable = callable;
         dictionaries.substitution = subst;
         const literal_requirements: []const checked.LiteralRequirement = if (target.literal_scopes.len == 0) &.{} else target.literal_scopes[0];
-        const args = self.edgeArgs(self.edgeForLiteralArgs(edge));
+        const args = self.edgeArgs(edge);
         if (args.len != target.literal_params) invariant("an edge's literal arguments do not cover its callee's literal requirements");
-        const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env, .owner_template = self.edgeOwnerTemplate(edge) } };
+        const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env } };
         self.module = target.module;
         self.view = self.program.module(target.module);
         self.env = env;
-        self.owner_template = workerOwnerTemplate(self.program, callee);
         try self.alias_scopes.enter(self.allocator, .{
             .params = target.dictionary_params,
             .requirements = requirements,
@@ -5672,22 +5615,19 @@ pub const Builder = struct {
 
     /// A dispatch through an exact alias retains every lexical evidence frame,
     /// but substitutes none of the aliases' unrelated type arguments.
-    fn enterLiteralAliasTarget(self: *Builder, node: static_dispatch.EvidenceNode, callee: WorkerId, caller_owner_template: checked.OptionalCheckedProcedureTemplateId) Allocator.Error![]const checked.LiteralRequirement {
+    fn enterLiteralAliasTarget(self: *Builder, node: static_dispatch.EvidenceNode, callee: WorkerId) Allocator.Error![]const checked.LiteralRequirement {
         const table = self.view.view.static_dispatch_plans;
         var alias_step = self.aliasTargetFirstStep(node);
         var subst: []const checked.CheckedTypeId = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
         var evidence = table.aliasScopeEvidence(node);
-        var evidence_owner_template = caller_owner_template;
         while (true) {
             const env = try types.LazySubstitution.init(self.program.arena.allocator(), alias_step.module, alias_step.vars, subst, self.module, self.env, .{ .module = alias_step.module, .vars = &.{}, .bound = &.{} });
             const context: ParamContext = .{ .module = alias_step.module, .params = alias_step.params, .env = env };
             var dictionaries = try self.deferredDictionaries(evidence, context, alias_step.params.len);
-            dictionaries.owner_template = evidence_owner_template;
             dictionaries.covered = true;
             self.module = alias_step.module;
             self.view = self.program.module(alias_step.module);
             self.env = env;
-            self.owner_template = alias_step.owner_template;
             try self.alias_scopes.enter(self.allocator, .{
                 .params = try self.runtimeParams(alias_step.params),
                 .requirements = context,
@@ -5698,19 +5638,18 @@ pub const Builder = struct {
             const lookup = alias_step.lookup;
             subst = self.siteSubstitution(lookup);
             evidence = self.view.view.static_dispatch_plans.siteEvidence(lookup) orelse &.{};
-            evidence_owner_template = alias_step.owner_template;
             const ref_id = self.view.view.resolved_value_refs.lookupIdByExpr(lookup) orelse invariant("an alias's forwarded lookup has no resolved reference");
             const ref = self.view.view.resolved_value_refs.ref(ref_id);
             switch (ref) {
                 .local_proc => |local| {
                     if (!local.is_alias) invariant("an alias chain reaches a non-alias local procedure");
-                    alias_step = self.localAliasStep(self.module, local.expr, local.dispatch_scope, alias_step.owner_template);
+                    alias_step = self.localAliasStep(self.module, local.expr, local.dispatch_scope);
                 },
                 .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |use| switch (try self.bindingCallee(use.binding, .scope)) {
                     .alias => |alias| alias_step = self.callableEvalAliasStep(alias.module, alias.template),
                     .worker => |target| {
                         if (target != callee) invariant("an alias's forwarded lookup reaches another target");
-                        return try self.enterSubstitutedWorkerFrame(callee, subst, evidence, .{ .use = .{ .owner_template = alias_step.owner_template, .expr = lookup } }, .{ .function = self.bodies().exprType(lookup) });
+                        return try self.enterSubstitutedWorkerFrame(callee, subst, evidence, .{ .use = lookup }, .{ .function = self.bodies().exprType(lookup) });
                     },
                     .callable_eval => invariant("an exact procedure alias reaches a computed callable"),
                 },
@@ -5722,20 +5661,18 @@ pub const Builder = struct {
     /// Enter the scope of exact procedure alias `alias` as the site `site`
     /// of this body's module instantiates it. Its literal requirements are
     /// those its forwarded lookup's scheme gives it.
-    fn enterAliasFrame(self: *Builder, alias: AliasCallee, site: ExprId, edge: checked.LiteralEdge) Allocator.Error![]const checked.LiteralRequirement {
+    fn enterAliasFrame(self: *Builder, alias: AliasCallee, site: ExprId) Allocator.Error![]const checked.LiteralRequirement {
         const alias_step = self.callableEvalAliasStep(alias.module, alias.template);
         const evidence = self.view.view.static_dispatch_plans.siteEvidence(site) orelse &.{};
         const env = try types.LazySubstitution.init(self.program.arena.allocator(), alias_step.module, alias_step.vars, self.siteSubstitution(site), self.module, self.env, .{ .module = alias_step.module, .vars = &.{}, .bound = &.{} });
         const requirements: ParamContext = .{ .module = alias_step.module, .params = alias_step.params, .env = env };
-        var deferred_dicts = try self.deferredDictionaries(evidence, requirements, alias_step.params.len);
-        deferred_dicts.owner_template = self.edgeOwnerTemplate(edge);
-        const args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.edgeForLiteralArgs(edge));
+        const deferred_dicts = try self.deferredDictionaries(evidence, requirements, alias_step.params.len);
+        const args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.useEdge(site));
         if (args.len != alias_step.literal_requirements.len) invariant("an alias's use has no literal arguments for its literal_requirements");
-        const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env, .owner_template = self.edgeOwnerTemplate(edge) } };
+        const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env } };
         self.module = alias_step.module;
         self.view = self.program.module(alias_step.module);
         self.env = env;
-        self.owner_template = alias_step.owner_template;
         try self.alias_scopes.enter(self.allocator, .{
             .params = try self.runtimeParams(alias_step.params),
             .requirements = requirements,
@@ -5750,7 +5687,7 @@ pub const Builder = struct {
 
     /// Enter the frame of the generalized local scope `scope_id` of this
     /// body's module as the site `site` instantiates it.
-    fn enterLocalScopeFrame(self: *Builder, scope_id: checked.DispatchScopeId, site: ExprId, edge: checked.LiteralEdge) Allocator.Error![]const checked.LiteralRequirement {
+    fn enterLocalScopeFrame(self: *Builder, scope_id: checked.DispatchScopeId, site: ExprId) Allocator.Error![]const checked.LiteralRequirement {
         const arena = self.program.arena.allocator();
         const scheme = try self.localScheme(scope_id);
         const subst = self.siteSubstitution(site);
@@ -5760,11 +5697,10 @@ pub const Builder = struct {
             .env = try types.LazySubstitution.init(arena, self.module, scheme.scheme_vars, subst, self.module, self.env, self.env),
         };
         const evidence = self.view.view.static_dispatch_plans.siteEvidence(site) orelse &.{};
-        var deferred_dicts = try self.deferredDictionaries(evidence, context, scheme.dictionaries.len);
-        deferred_dicts.owner_template = self.edgeOwnerTemplate(edge);
-        const args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.edgeForLiteralArgs(edge));
+        const deferred_dicts = try self.deferredDictionaries(evidence, context, scheme.dictionaries.len);
+        const args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.useEdge(site));
         if (args.len != scheme.literal_requirements.len) invariant("a local scope's site has no literal arguments for its literal_requirements");
-        const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env, .owner_template = self.edgeOwnerTemplate(edge) } };
+        const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env } };
         self.env = context.env;
         try self.alias_scopes.enter(self.allocator, .{
             .params = scheme.dictionaries,
@@ -5787,7 +5723,6 @@ pub const Builder = struct {
         self.module = worker.module;
         self.view = self.program.module(worker.module);
         self.env = requirements.env;
-        self.owner_template = workerOwnerTemplate(self.program, owner);
         const literal_requirements: []const checked.LiteralRequirement = if (worker.literal_scopes.len == 0) &.{} else worker.literal_scopes[0];
         const params: []const u32 = if (worker.dict_scopes.len == 0) &.{} else worker.dict_scopes[0];
         try self.alias_scopes.enter(self.allocator, .{
@@ -6133,7 +6068,7 @@ pub const Builder = struct {
         // A use checking recorded no evidence for (one inside a rejected
         // expression, evaluated only for its effects) resolves the
         // procedure's dictionaries from its types.
-        return try self.localProcInstanceValue(local, use_ty, self.view.view.static_dispatch_plans.siteEvidence(expr_id), self.useEdge(expr_id), self.siteSubstitution(expr_id), null);
+        return try self.localProcInstanceValue(local, use_ty, self.view.view.static_dispatch_plans.siteEvidence(expr_id), .{ .use = expr_id }, self.siteSubstitution(expr_id), null);
     }
 
     /// What the function value of a local procedure at one use packs: the
@@ -6256,18 +6191,15 @@ pub const Builder = struct {
         // immortal composition.
         const saved_env = self.env;
         const saved_foreign = self.foreign_scopes;
-        const saved_owner_template = self.owner_template;
         const saved_scopes = self.alias_scopes.mark();
         const in_reach = self.alias_scopes.count();
         defer {
             self.env = saved_env;
             self.foreign_scopes = saved_foreign;
-            self.owner_template = saved_owner_template;
             self.alias_scopes.leaveTo(saved_scopes);
         }
         if (scope.declaration != null) {
             self.env = .{ .module = self.module, .vars = declaring.scheme_vars, .bound = scope.bound };
-            self.owner_template = workerOwnerTemplate(self.program, scope_worker);
             try self.alias_scopes.enter(self.allocator, .{
                 .params = declaring.dictionary_params,
                 .requirements = .{ .module = self.module, .params = if (declaring.dict_scope_params.len == 0) &.{} else declaring.dict_scope_params[0], .env = self.env },
@@ -6545,7 +6477,6 @@ pub const Builder = struct {
         const saved_view = self.view;
         const saved_env = self.env;
         const saved_foreign = self.foreign_scopes;
-        const saved_owner_template = self.owner_template;
         const saved_scopes = self.alias_scopes.mark();
         const in_reach = self.alias_scopes.count();
         defer {
@@ -6553,7 +6484,6 @@ pub const Builder = struct {
             self.view = saved_view;
             self.env = saved_env;
             self.foreign_scopes = saved_foreign;
-            self.owner_template = saved_owner_template;
             self.alias_scopes.leaveTo(saved_scopes);
         }
         // The instance is composed in full, whatever frame reads it.
@@ -6561,7 +6491,6 @@ pub const Builder = struct {
         self.view = self.program.module(context.module);
         try self.view.bodies().demandIndex();
         self.env = context.env;
-        self.owner_template = workerOwnerTemplate(self.program, declaration.worker);
         try self.alias_scopes.enter(self.allocator, .{
             .params = worker.dictionary_params,
             .requirements = context,
@@ -6595,13 +6524,13 @@ pub const Builder = struct {
                     const use_ty = if (self.bodies().rowCoercion(use)) |wide| try self.convert(wide) else try self.exprType(use);
                     switch (self.resolvedRef(resolved).ref) {
                         inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |ref| switch (try self.procedureUseCallee(ref)) {
-                            .worker => |id| break .{ .callee = id, .instance = try self.callInstanceAt(id, self.siteSubstitution(use), evidence, use_ty, self.useEdge(use)), .param = requirement.forwarded.callee_param },
+                            .worker => |id| break .{ .callee = id, .instance = try self.callInstanceAt(id, self.siteSubstitution(use), evidence, use_ty, .{ .use = use }), .param = requirement.forwarded.callee_param },
                             // The requirement reaches the procedure the
                             // alias chain forwards to through each alias's
                             // forwarded lookup.
                             .alias => |alias| break .{
                                 .callee = alias.target,
-                                .instance = try self.aliasUseInstance(alias, self.siteSubstitution(use), evidence, use_ty, self.useEdge(use)),
+                                .instance = try self.aliasUseInstance(alias, self.siteSubstitution(use), evidence, use_ty, .{ .use = use }),
                                 .param = try self.aliasChainParam(self.callableEvalAliasStep(alias.module, alias.template), requirement.forwarded.callee_param),
                             },
                             .callable_eval => invariant("a forwarding edge's use names a computed callable, which has no scheme to hand a requirement on to"),
@@ -6610,11 +6539,11 @@ pub const Builder = struct {
                             // A local alias's chain reaches a procedure, as a
                             // top-level alias's does.
                             if (local.is_alias) {
-                                const first = self.localAliasStep(self.module, local.expr, local.dispatch_scope, self.owner_template);
+                                const first = self.localAliasStep(self.module, local.expr, local.dispatch_scope);
                                 const target = try self.aliasChainTarget(first);
                                 break .{
                                     .callee = target,
-                                    .instance = try self.aliasStepUseInstance(first, target, self.siteSubstitution(use), evidence, use_ty, self.useEdge(use)),
+                                    .instance = try self.aliasStepUseInstance(first, target, self.siteSubstitution(use), evidence, use_ty, .{ .use = use }),
                                     .param = try self.aliasChainParam(first, requirement.forwarded.callee_param),
                                 };
                             }
@@ -6636,7 +6565,7 @@ pub const Builder = struct {
                         // method is bound to, whose chain reaches the target.
                         .alias => break .{
                             .callee = callee,
-                            .instance = try self.aliasTargetInstance(node, callee, self.nodeEdge(node_id)),
+                            .instance = try self.aliasTargetInstance(node, callee, .{ .node = node_id }),
                             .param = try self.aliasChainParam(self.aliasTargetFirstStep(node), requirement.forwarded.callee_param),
                         },
                         .monomorphic, .callable, .derived_from_callable => {},
@@ -6646,7 +6575,7 @@ pub const Builder = struct {
                         .from_callable, .through_alias => invariant("a forwarding dispatch edge's evidence is not resolved at the edge"),
                     };
                     const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
-                    break .{ .callee = callee, .instance = try self.callInstanceAt(callee, subst, nested, try self.instantiationCallable(node.instantiation), self.nodeEdge(node_id)), .param = requirement.forwarded.callee_param };
+                    break .{ .callee = callee, .instance = try self.callInstanceAt(callee, subst, nested, try self.instantiationCallable(node.instantiation), .{ .node = node_id }), .param = requirement.forwarded.callee_param };
                 },
             }
         };
@@ -6714,7 +6643,7 @@ pub const Builder = struct {
         const context = try self.scopeParamContext(scope_id, scheme.scheme_vars, own_types);
         const dicts = try self.localSchemeDictionaries(scheme, context, evidence, null);
         const literals = try arena.alloc(Word, scheme.literal_requirements.len);
-        try self.fillLiteralArgs(null, self.useEdge(use), literals);
+        try self.fillLiteralArgs(null, .{ .use = use }, literals);
         try self.alias_scopes.enter(self.allocator, .{
             .params = scheme.dictionaries,
             .requirements = context,
@@ -6776,7 +6705,7 @@ pub const Builder = struct {
             invariant("a forwarded procedure alias lookup has no resolved reference");
         return switch (view.view.resolved_value_refs.ref(ref_id)) {
             .local_proc => |local| if (local.is_alias)
-                self.localAliasStep(alias_step.module, local.expr, local.dispatch_scope, alias_step.owner_template)
+                self.localAliasStep(alias_step.module, local.expr, local.dispatch_scope)
             else
                 invariant("an alias chain reaches a local procedure, which a forwarding alias never does"),
             inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |ref| blk: {
@@ -7168,7 +7097,7 @@ pub const Builder = struct {
             if (param_index >= evidence.len) invariant("a local procedure call's evidence does not cover its dictionaries");
             dict.* = try self.paramDictionary(evidence, param_index, context);
         }
-        try self.fillLiteralArgs(null, self.useEdge(call.func), words[own_types.len + scheme.dictionaries.len ..]);
+        try self.fillLiteralArgs(null, .{ .use = call.func }, words[own_types.len + scheme.dictionaries.len ..]);
         // The call passes the procedure's table: its inputs are the
         // declaring worker's table, then its own scheme's descriptors,
         // dictionaries and literal arguments.
@@ -7328,11 +7257,11 @@ pub const Builder = struct {
             .worker => |worker_id| if (required) |requirement|
                 try self.requiredInstanceAt(worker_id, requirement, subst, use_ty, .literal)
             else
-                try self.callInstanceAt(worker_id, subst, evidence, use_ty, self.useEdge(expr_id)),
+                try self.callInstanceAt(worker_id, subst, evidence, use_ty, .{ .use = expr_id }),
             .alias => |alias| if (required) |requirement|
                 try self.requiredAliasInstance(alias, requirement, use_ty)
             else
-                try self.aliasUseInstance(alias, subst, evidence, use_ty, self.useEdge(expr_id)),
+                try self.aliasUseInstance(alias, subst, evidence, use_ty, .{ .use = expr_id }),
             .callable_eval => invariant("a computed callable has no instantiation"),
         };
     }
@@ -7350,20 +7279,17 @@ pub const Builder = struct {
         try self.push(.{ .restore = .{ .source = source, .node = stored.node, .ty = stored_ty, .root = root } });
     }
 
-    fn nodeEdge(self: *const Builder, id: static_dispatch.EvidenceNodeId) checked.LiteralEdge {
-        return .{ .node = .{ .owner_template = self.owner_template, .id = id } };
-    }
-
     /// The edge a use `expr` of this body's module instantiates its scheme
     /// at: its own, or, for a destructuring scheme alias's lookup lowered at
     /// a use of a name it binds, that use's.
     fn useEdge(self: *const Builder, expr: ExprId) checked.LiteralEdge {
         if (self.destructured_use) |destructured| {
-            if (destructured.module == self.module and destructured.lookup == expr) {
-                return .{ .use = .{ .owner_template = self.owner_template, .expr = destructured.use } };
-            }
+            if (destructured.module == self.module and destructured.lookup == expr) return .{ .use = destructured.use };
         }
-        return .{ .use = .{ .owner_template = self.owner_template, .expr = expr } };
+        if (self.pattern_base) |pattern| {
+            if (pattern.module == self.module and pattern.lookup == expr) return .{ .pattern_base = pattern.root };
+        }
+        return .{ .use = expr };
     }
 
     /// The literal requirement of the scheme of `wrapper`, a polymorphic
@@ -7387,9 +7313,22 @@ pub const Builder = struct {
         const args = self.edgeArgs(edge);
         if (own >= args.len) invariant("a read of a polymorphic constant has no instance argument");
         switch (args[own]) {
-            .root => |root| switch (self.view.view.compile_time_roots.root(root).payloadFor(.boxy)) {
-                .const_node => |node| return try self.push(.{ .restore = .{ .source = .{ .module = self.module }, .node = node, .ty = ty, .root = root } }),
-                .pending, .unevaluated, .fn_value, .discarded, .expect, .runtime => {},
+            .root => |root| {
+                const instance = self.view.view.compile_time_roots.root(root);
+                if (instance.boxy_value) |stored| return try self.pushStoredRestore(.{ .module = self.module }, stored, ty, root);
+                switch (instance.payloadFor(.boxy)) {
+                    .const_node => |node| {
+                        // A weak variable can remain open in the reader, but
+                        // storage always has the instance's sealed layout.
+                        const restore_ty = if (self.program.store.isClosed(ty)) ty else blk: {
+                            const sealed = try self.program.converter().convert(self.module, instance.checked_type, .{ .module = self.module, .vars = &.{}, .bound = &.{} });
+                            try self.push(.{ .retag = .{ .from = sealed, .to = ty } });
+                            break :blk sealed;
+                        };
+                        return try self.push(.{ .restore = .{ .source = .{ .module = self.module }, .node = node, .ty = restore_ty, .root = root } });
+                    },
+                    .pending, .unevaluated, .fn_value, .discarded, .expect, .runtime => {},
+                }
             },
             .forwarded => {},
             // An instance whose variables no use fixes is a sealed root.
@@ -7445,7 +7384,7 @@ pub const Builder = struct {
                 if (rootOfConstRef(owner, use.const_ref)) |root| if (try self.program.readsRootSlot(owner.index, root)) return try self.pendingValueRead(owner.index, root, ty);
                 const read_ty = try self.exprType(expr_id);
                 const fn_ty = try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = read_ty, .effectful = false } });
-                const instance = try self.callInstanceAt(wrapper, self.siteSubstitution(expr_id), self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{}, fn_ty, self.useEdge(expr_id));
+                const instance = try self.callInstanceAt(wrapper, self.siteSubstitution(expr_id), self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{}, fn_ty, .{ .use = expr_id });
                 defer self.allocator.free(instance.hidden);
                 try self.finishCall(wrapper, instance.hidden, instance.bound, &.{}, instance.ret, read_ty);
             },
@@ -8123,20 +8062,17 @@ pub const Builder = struct {
                 const saved_view = self.view;
                 const saved_env = self.env;
                 const saved_foreign = self.foreign_scopes;
-                const saved_owner_template = self.owner_template;
                 defer {
                     self.module = saved_module;
                     self.view = saved_view;
                     self.env = saved_env;
                     self.foreign_scopes = saved_foreign;
-                    self.owner_template = saved_owner_template;
                 }
                 if (call.owner) |owner| {
                     self.module = owner.index;
                     self.view = owner;
                     self.env = call.context.env;
                     self.foreign_scopes = self.alias_scopes.count();
-                    self.owner_template = workerOwnerTemplate(self.program, declaration.worker);
                 }
                 break :blk try self.paramDictionary(call.evidence, param_index, call.context);
             },
@@ -8202,7 +8138,6 @@ pub const Builder = struct {
             .view = self.view,
             .env = self.env,
             .foreign_scopes = self.foreign_scopes,
-            .owner_template = self.owner_template,
             .composed = composed,
         };
     }
@@ -8429,7 +8364,7 @@ pub const Builder = struct {
                     // consumer calls it at, as any other target's is.
                     .derived_from_callable, .alias => |callable| {
                         const instance = if (node.instantiation == .alias)
-                            try self.aliasTargetInstance(node, target, self.nodeEdge(node_id))
+                            try self.aliasTargetInstance(node, target, .{ .node = node_id })
                         else
                             try self.callableDerivedInstance(target, &.{}, try self.convert(callable));
                         defer self.allocator.free(instance.hidden);
@@ -8442,7 +8377,7 @@ pub const Builder = struct {
                 }
                 const callable = try self.instantiationCallable(node.instantiation);
                 const hidden = switch (node.nested) {
-                    .resolved => try self.hiddenArgsAt(target, subst, table.nestedEvidence(node), callable, self.nodeEdge(node_id)),
+                    .resolved => try self.hiddenArgsAt(target, subst, table.nestedEvidence(node), callable, .{ .node = node_id }),
                     .from_callable => try self.callableDerivedHidden(target, subst, callable),
                     .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                 };
@@ -8765,7 +8700,7 @@ pub const Builder = struct {
         return switch (alias.binding) {
             .top_level => |pattern| self.callableEvalAliasStep(alias_module, self.program.callable_eval_by_pattern.get(.{ .module = alias_module, .pattern = pattern }) orelse
                 invariant("a method's alias binding has no callable-eval template")),
-            .local => |local| self.localAliasStep(alias_module, local.lookup, local.dispatch_scope, local.owner_template),
+            .local => |local| self.localAliasStep(alias_module, local.lookup, local.dispatch_scope),
         };
     }
 
@@ -8831,19 +8766,16 @@ pub const Builder = struct {
         const saved_view = self.view;
         const saved_env = self.env;
         const saved_foreign = self.foreign_scopes;
-        const saved_owner_template = self.owner_template;
         defer {
             self.module = saved_module;
             self.view = saved_view;
             self.env = saved_env;
             self.foreign_scopes = saved_foreign;
-            self.owner_template = saved_owner_template;
         }
         self.module = owner.index;
         self.view = owner;
         self.env = .{ .module = alias_step.module, .vars = alias_step.vars, .bound = bound };
         self.foreign_scopes = self.alias_scopes.count();
-        self.owner_template = alias_step.owner_template;
         return .{ .bound = bound, .dicts = try self.scopeDictionaries(alias_step, bound, owner.view.static_dispatch_plans.evidence_refs.items()[span.span.start..][0..span.span.len]) };
     }
 
@@ -8901,7 +8833,6 @@ pub const Builder = struct {
         const saved_view = self.view;
         const saved_env = self.env;
         const saved_foreign = self.foreign_scopes;
-        const saved_owner_template = self.owner_template;
         const saved_scopes = self.alias_scopes.mark();
         const in_reach = self.alias_scopes.count();
         defer {
@@ -8909,7 +8840,6 @@ pub const Builder = struct {
             self.view = saved_view;
             self.env = saved_env;
             self.foreign_scopes = saved_foreign;
-            self.owner_template = saved_owner_template;
             self.alias_scopes.leaveTo(saved_scopes);
         }
         while (true) {
@@ -8917,7 +8847,6 @@ pub const Builder = struct {
             self.module = alias_step.module;
             self.view = self.program.module(alias_step.module);
             self.env = requirements.env;
-            self.owner_template = alias_step.owner_template;
             self.alias_scopes.leaveTo(saved_scopes);
             try self.alias_scopes.enter(self.allocator, .{ .params = try self.runtimeParams(alias_step.params), .requirements = requirements, .dicts = dicts, .literals = literals, .literal_requirements = &.{}, .saved_env = self.env });
             self.foreign_scopes = in_reach;
@@ -8928,7 +8857,7 @@ pub const Builder = struct {
             const lookup_ref = self.view.view.resolved_value_refs.ref(ref_id);
             const next: AliasStep = switch (lookup_ref) {
                 .local_proc => |local| if (local.is_alias)
-                    self.localAliasStep(alias_step.module, local.expr, local.dispatch_scope, alias_step.owner_template)
+                    self.localAliasStep(alias_step.module, local.expr, local.dispatch_scope)
                 else
                     invariant("an alias chain reaches a local procedure, which a forwarding alias never does"),
                 inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc, .platform_required_proc => |ref, tag| blk: {
@@ -8958,7 +8887,7 @@ pub const Builder = struct {
                     const target_literals = hidden[target_bound.len + target.dictionary_params.len ..];
                     switch (literal_source) {
                         .edge => |literal_args| @memcpy(target_literals, literal_args),
-                        .scopes => try self.fillLiteralArgs(null, .{ .use = .{ .owner_template = alias_step.owner_template, .expr = alias_step.lookup } }, target_literals),
+                        .scopes => try self.fillLiteralArgs(null, .{ .use = alias_step.lookup }, target_literals),
                         .derived => try self.derivedLiteralArgs(callee, target_bound, target_literals),
                     }
                     const ret = try self.program.signatureAt(callee, target.ret, target_bound);
@@ -8988,7 +8917,7 @@ pub const Builder = struct {
             for (lookup_subst, next_bound) |checked_ty, *ty| ty.* = try self.convert(checked_ty);
             dicts = try self.scopeDictionaries(next, next_bound, evidence);
             literals = switch (literal_source) {
-                .scopes => try self.aliasLiteralArgs(next, .{ .use = .{ .owner_template = alias_step.owner_template, .expr = alias_step.lookup } }),
+                .scopes => try self.aliasLiteralArgs(next, .{ .use = alias_step.lookup }),
                 .edge, .derived => &.{},
             };
             bound = next_bound;
@@ -8999,8 +8928,8 @@ pub const Builder = struct {
     /// The step of an alias chain through a local exact procedure alias of
     /// `module`, which owns generalized scope `dispatch_scope` when its
     /// scheme has one.
-    fn localAliasStep(self: *Builder, module: ModuleIndex, lookup: ExprId, dispatch_scope: ?checked.DispatchScopeId, owner_template: checked.OptionalCheckedProcedureTemplateId) AliasStep {
-        const scope_id = dispatch_scope orelse return .{ .module = module, .lookup = lookup, .vars = &.{}, .params = &.{}, .owner_template = owner_template };
+    fn localAliasStep(self: *Builder, module: ModuleIndex, lookup: ExprId, dispatch_scope: ?checked.DispatchScopeId) AliasStep {
+        const scope_id = dispatch_scope orelse return .{ .module = module, .lookup = lookup, .vars = &.{}, .params = &.{} };
         const templates = self.program.module(module).view.checked_procedure_templates;
         const scope = templates.dispatch_scopes.items()[@backingInt(scope_id)];
         return .{
@@ -9009,7 +8938,6 @@ pub const Builder = struct {
             .vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool.items(), scope.scheme_vars),
             .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), scope.evidence_params),
             .literal_requirements = templates.scopeLiteralRequirements(&scope),
-            .owner_template = owner_template,
         };
     }
 
@@ -9031,7 +8959,6 @@ pub const Builder = struct {
             .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), wrapper_template.evidence_params),
             .literal_requirements = templates.templateLiteralRequirements(&wrapper_template),
             .fn_ty = template.checked_fn_root,
-            .owner_template = .some(wrapper.template),
         };
     }
 
@@ -9503,21 +9430,18 @@ pub const Builder = struct {
         const saved_view = self.view;
         const saved_env = self.env;
         const saved_foreign = self.foreign_scopes;
-        const saved_owner_template = self.owner_template;
         const saved_scopes = self.alias_scopes.viewBelow(position);
         defer {
             self.module = saved_module;
             self.view = saved_view;
             self.env = saved_env;
             self.foreign_scopes = saved_foreign;
-            self.owner_template = saved_owner_template;
             self.alias_scopes.restoreView(saved_scopes);
         }
         self.module = deferred.module;
         self.view = deferred.view;
         self.env = deferred.env;
         self.foreign_scopes = deferred.foreign_scopes;
-        self.owner_template = deferred.owner_template;
         const dictionary = if (param < deferred.evidence.len)
             try self.paramDictionary(deferred.evidence, param, deferred.context)
         else if (deferred.covered)
@@ -9541,17 +9465,14 @@ pub const Builder = struct {
             const saved_module = self.module;
             const saved_view = self.view;
             const saved_env = self.env;
-            const saved_owner_template = self.owner_template;
             defer {
                 self.module = saved_module;
                 self.view = saved_view;
                 self.env = saved_env;
-                self.owner_template = saved_owner_template;
             }
             self.module = deferred.module;
             self.view = self.program.module(self.module);
             self.env = deferred.env;
-            self.owner_template = deferred.owner_template;
             const callable = switch (deferred.callable) {
                 .none => null,
                 .function => |ty| try self.convert(ty),
@@ -9652,15 +9573,8 @@ pub const Builder = struct {
     /// a destructuring scheme alias's lookup's being its use's.
     fn edgeArgs(self: *const Builder, edge: checked.LiteralEdge) []const checked.LiteralArgSource {
         const mapped: checked.LiteralEdge = switch (edge) {
-            .use => |use| blk: {
-                if (self.destructured_use) |destructured| {
-                    if (destructured.module == self.module and destructured.lookup == use.expr) {
-                        break :blk .{ .use = .{ .owner_template = self.owner_template, .expr = destructured.use } };
-                    }
-                }
-                break :blk edge;
-            },
-            .literal, .node, .requirement, .canonical => edge,
+            .use => |expr| self.useEdge(expr),
+            .literal, .node, .pattern_base, .requirement, .canonical => edge,
         };
         return self.view.view.checked_procedure_templates.literalEdgeArgs(mapped);
     }
@@ -9934,11 +9848,11 @@ pub const Builder = struct {
                 const instance = switch (node.instantiation) {
                     // Reached through a procedure alias, the target takes the
                     // instantiation the call's callable type gives it.
-                    .alias => try self.aliasTargetInstance(node, callee, self.nodeEdge(direct.evidence)),
+                    .alias => try self.aliasTargetInstance(node, callee, .{ .node = direct.evidence }),
                     .monomorphic, .callable, .derived_from_callable => blk: {
                         const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
                         break :blk switch (node.nested) {
-                            .resolved => try self.callInstanceAt(callee, subst, table.nestedEvidence(node), call_fn, self.nodeEdge(direct.evidence)),
+                            .resolved => try self.callInstanceAt(callee, subst, table.nestedEvidence(node), call_fn, .{ .node = direct.evidence }),
                             .from_callable => try self.callableDerivedInstance(callee, subst, call_fn),
                             .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                         };
@@ -10398,7 +10312,7 @@ pub const Builder = struct {
             // edge: no use instantiated the lambda, so nothing calls it, and
             // like a `from_scheme` dictionary each argument is a crash
             // nothing reads.
-            const literal_args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.useEdge(expr_id));
+            const literal_args = self.view.view.checked_procedure_templates.literalEdgeArgs(.{ .use = expr_id });
             if (literal_args.len == scheme.literal_requirements.len) {
                 for (literal_args) |source| try own_words.append(self.allocator, try self.literalArg(source));
             } else {
@@ -12139,8 +12053,8 @@ pub const Builder = struct {
                 const call_fn = try self.dispatchCallable(resolution, callable_ty);
                 // Reached through a procedure alias, the target takes the
                 // instantiation the call's callable type gives it.
-                const instance = if (node.instantiation == .alias) try self.aliasTargetInstance(node, callee, self.nodeEdge(direct.evidence)) else switch (node.nested) {
-                    .resolved => try self.callInstanceAt(callee, subst, table.nestedEvidence(node), call_fn, self.nodeEdge(direct.evidence)),
+                const instance = if (node.instantiation == .alias) try self.aliasTargetInstance(node, callee, .{ .node = direct.evidence }) else switch (node.nested) {
+                    .resolved => try self.callInstanceAt(callee, subst, table.nestedEvidence(node), call_fn, .{ .node = direct.evidence }),
                     .from_callable => try self.callableDerivedInstance(callee, subst, call_fn),
                     .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                 };

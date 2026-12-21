@@ -249,7 +249,7 @@ test "destructured scheme alias: a name destructured out of a weak value's optio
     try env.assertHasTypeError("Type Mismatch");
 }
 
-test "destructured scheme alias: same-module record literal with undetermined field kind pins destructured binder weak" {
+test "destructured scheme alias: a shared field kind does not make the tag row weak" {
     var env = try TestEnv.init("Test",
         \\r = { a: B, b: 0 }
         \\{ a, b } = r
@@ -257,9 +257,80 @@ test "destructured scheme alias: same-module record literal with undetermined fi
         \\f1 = a
         \\f2 : [B, C]
         \\f2 = a
+        \\v = (f1, f2, b)
+    );
+    defer env.deinit();
+    try env.assertNoErrors();
+}
+
+test "destructured scheme alias: a numeral with a conversion requirement stays weak" {
+    var env = try TestEnv.init("Test",
+        \\r = { a: B, b: 0 }
+        \\{ a: _, b } = r
+        \\x : U8
+        \\x = b
+        \\y : U64
+        \\y = b
     );
     defer env.deinit();
     try env.assertHasTypeError("Type Mismatch");
+}
+
+test "destructured scheme alias: a later optional annotation wraps each payload instance" {
+    var env = try TestEnv.init("Test",
+        \\r = { a: B }
+        \\{ a } = r
+        \\x : Try([A, B], [MissingField])
+        \\x = a
+        \\y : Try([B, C], [MissingField])
+        \\y = a
+        \\other : { a ?: [B] }
+        \\other = r
+        \\expect x == Ok(B) and y == Ok(B)
+    );
+    defer env.deinit();
+    try env.assertNoErrors();
+}
+
+test "destructured scheme alias: a bare alias of a pending field keeps the scheme" {
+    var env = try TestEnv.init("Test",
+        \\r = { a: B }
+        \\{ a } = r
+        \\again = a
+        \\x : [A, B]
+        \\x = again
+        \\y : [B, C]
+        \\y = again
+        \\expect (x, y) == (B, B)
+    );
+    defer env.deinit();
+    try env.assertNoErrors();
+}
+
+test "destructured scheme alias: nested fields share kind but not payload instances" {
+    var env = try TestEnv.init("Test",
+        \\r = { nest: { a: B } }
+        \\{ nest: { a } } = r
+        \\x : [A, B]
+        \\x = a
+        \\y : [B, C]
+        \\y = a
+        \\expect (x, y) == (B, B)
+    );
+    defer env.deinit();
+    try env.assertNoErrors();
+}
+
+test "destructured scheme alias: a pending field still rejects a use incompatible with its payload" {
+    var env = try TestEnv.init("Test",
+        \\r = { a: B }
+        \\{ a } = r
+        \\x : Str
+        \\x = a
+        \\expect a == B
+    );
+    defer env.deinit();
+    try env.assertOneTypeError("Type Mismatch");
 }
 
 test "destructured scheme alias: annotated same-module record with required field generalizes destructured binder" {
@@ -277,7 +348,7 @@ test "destructured scheme alias: annotated same-module record with required fiel
     try env.assertNoErrors();
 }
 
-test "destructured scheme alias: nominal-wrapped same-module record literal with undetermined field kind pins destructured binder weak" {
+test "destructured scheme alias: nominal-wrapped record keeps the generalized payload" {
     var env = try TestEnv.init("Test",
         \\Boxed(t) := t
         \\boxed = Boxed.({ a: B, b: 0 })
@@ -289,7 +360,7 @@ test "destructured scheme alias: nominal-wrapped same-module record literal with
         \\v = b
     );
     defer env.deinit();
-    try env.assertHasTypeError("Type Mismatch");
+    try env.assertNoErrors();
 }
 
 test "destructured scheme alias: nominal-wrapped same-module record literal checks cleanly at one closed type" {
