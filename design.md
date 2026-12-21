@@ -32962,6 +32962,27 @@ storage, on entry to the procedure. Locals that share the result storage are
 bound before the prologue unpacks arguments, so such a parameter is unpacked
 straight into it.
 
+An element of a list literal is defined directly in the list's allocation,
+where the literal stores it, so the literal writes only the list's header and
+the elements that are not placed. The backend allocates a literal's exact
+capacity right before the first statement that writes a placed element, or at
+the literal when it has none; LIR's `assign_list` stays one pure statement, so
+no other backend and no LIR pass sees the earlier allocation. The plan admits
+an element, with its storage owner's whole group (its views, parts and carried
+values), when the owner still has a slot of its own after every other
+placement, has exactly the list's nonempty element layout and one static
+definition, and is an immutable, non-parameter memory local outside deferred
+captures, and when every access of the group is in the literal's straight-line
+block and no later than the literal. The allocation then dominates every
+access, no path between it and the literal leaves without building the list
+except by crashing, and nothing reads the element's bytes once the list owns
+them. An element computed in an earlier block (a branch in a later element
+ends the block), one read after the literal, and the second use of a local the
+literal holds twice are copied from their own slots. Without this, every
+element of a literal has a slot live from its definition to the literal, so a
+literal's elements are all live at once, and LLVM's register allocation and
+stack slot coloring take time that grows faster than their number.
+
 An ordinary indirect fast-call parameter with no body writes can use the
 caller's storage directly. Tail-group parameters keep their snapshots because
 frame-replacing calls overwrite shared argument storage. This changes neither
@@ -32997,7 +33018,7 @@ on allocation failure, so specializations that reuse a `LocalId` never observe
 each other's plans.
 
 A local is either `memory`, an address in a borrowed parameter, the caller's
-result storage, an immutable view, or its own fixed-size entry-block slot, or
+result storage, a list literal's allocation, an immutable view, or its own fixed-size entry-block slot, or
 SSA, a sequence of LLVM values.
 Only a layout with a scalar carrier can be SSA: Bool as `i1`, an integer as `iN`, Dec as `i128`, F32 and F64,
 and a SIMD vector as its LLVM vector type. Strings, lists, boxes, pointers,
