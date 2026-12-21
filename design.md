@@ -13021,7 +13021,7 @@ A callable worker's recursion stays in the worker. While SpecConstr clones
 the body of a callable worker W made from source function S
 (`Cloner.worker_source_fn`), a direct call whose callee's source body builds
 a value of S with `fn_ref` is admitted like a wrapper, and every inline limit
-still applies: body size, the `return` and loop-control checks, the exact
+still applies: body size, the loop-control check, the exact
 result type, the inline-stack recursion rule, and the growth budget. Left a
 call, it would build S, so W's result (an iterator step's `rest`, say) would
 hold S where the first pass held W, and one lambda set would hold both: each
@@ -13208,9 +13208,9 @@ reachable from the dropped ones, stopping at seeds and at the caller, which
 stay reached. Debug builds check the
 kept inventory against a fresh count once localization finishes. A worker's
 tail-self-call summary is taken from its body when the worker is considered,
-after every earlier localization. A source-relative early
-`return` still prevents procedure-to-join localization until lifted returns
-carry explicit continuation targets.
+after every earlier localization. An early `return` in a worker's body still prevents procedure-to-join
+localization: localizing gives a worker's parameters a join, not its result
+a continuation, so a `return` there would return from the caller.
 
 Each normalization or discovery clone owns a short-lived scratch arena. Only
 accepted call patterns are copied into pass-wide storage, so discarded symbolic
@@ -13293,6 +13293,95 @@ multiply, and keeps the value known at each leaf. A source arm reused unchanged
 has no recorded value until it is cloned, so it counts as reaching every outer
 arm more than once.
 
+A value is branch-built when the expression that produces it decides its
+result at several leaves, each holding a value the clone recorded when it
+emitted that leaf: an emitted `match` or `if` (one leaf per arm), an emitted
+block (its tail), an emitted join (its body and its remainder), and an inlined
+body with early returns (below). A consumer that owns a continuation, which is
+a `let` with the rest of its block or a `match` on the value, hands that
+continuation to the leaves instead of binding one opaque value. The hand-over
+walks the control skeleton from the root to its leaves, rebuilds each `match`,
+`if`, block, and join it passes at the continuation's type while keeping their
+scrutinees and statements as they stand, and clones the dispatch at each leaf
+against that leaf's recorded value. A leaf that transfers control keeps its
+transfer at the new type. The walk nests as deep as the skeleton does: an arm
+whose tail is another branch-built value gives each of that value's leaves the
+dispatch. It declines, leaving an ordinary binding, when a leaf's value is
+opaque.
+
+A join carries the continuation that follows it. The join a let-of-case or a
+case-of-case introduces has the continuation as its body, so the value of the
+whole expression is the value of that body, and the clone records it for the
+join expression. When the expression is itself bound, the next continuation
+is cloned at the tail of the join's body, where the body's value is known in
+terms of the join's parameters; the remainder, whose leaves all jump, is only
+retyped. The commonest such binding crosses an inline boundary: an inlined
+function whose body binds a branch-built value and then builds its result
+from that binding returns a join, and the caller's continuation (the loop
+that consumes an iterator the callee built from a `match`, say) moves into
+the join's body. The loop therefore reads each arm's pieces, a callable's
+captures included, as the join's parameters, and loop scalarization splits
+them like any other known initial state. Continuation code is still stored
+once: it moves into the one body the join already had.
+
+An inlined callee's early `return` is a jump to the continuation of its call.
+The lifted IR has no other continuation target to give it: a `return` names
+only its function's result type, which is why a `return` left in a copied body
+would return from the caller. While an inline frame clones a callee body, each
+`return v` the body reaches becomes a jump site that records `v`'s symbolic
+value and the strict bindings that produced it, exactly as a let-of-case arm's
+jump does. A body no `return` was reached in (a `?` on a value the clone
+knows to be `Ok` folds away) returns its value as before. Otherwise the
+inlined call's result is open: the cloned body, whose own strict bindings stay
+inside it because its return sites lie in them, together with those sites.
+
+An open result is a branch-built value with two kinds of leaf. Its tail leaves
+are the leaves of the body's own result and take part in the walk above. Its
+return sites are not in tail position, so each one is patched in place and is
+always a bare jump:
+
+- A consumer with a continuation builds the same join plan as for any
+  branch-built value. A return site whose value selects a continuation branch
+  (or any site, when the continuation is one join) jumps straight to that
+  join with the value's leaves. A site whose value selects no branch
+  statically jumps to one dispatch join the consumer declares for all such
+  sites, whose body is the dispatching `match` over its parameter. This is
+  how the `Ok` and `Err` results of a step function that uses `?` reach the
+  separate arms of the caller's `match` without a `Try` being built and
+  taken apart, and how the state an `Ok` carries stays known to the loop.
+- A join that a return site jumps to is never inlined at that site: the
+  continuation's value belongs to the consumer, not to the expression the
+  `return` stood in. Only a tail leaf may take a join's body in place.
+- A consumer without a continuation (a call argument, a value that is
+  returned or stored) closes the result with the identity continuation: one
+  join whose parameters are the decomposed leaves of the values its sites
+  supply and whose body rebuilds that value. The closed join is an ordinary
+  join expression with a recorded body value, so a later consumer can still
+  carry its continuation into it.
+- If a consumer's rewrite declines after all, the result is closed with the
+  identity continuation and bound as an ordinary value. No site is patched
+  before the walk has succeeded, so a declined rewrite leaves nothing to
+  undo.
+
+Whether an inline returns its result open is decided by the frame that asked
+for the value, never discovered afterwards: a `let` cloning its bound value
+and a `match` cloning its scrutinee ask for an open result, the frames that
+only pass a value through in tail position (a block's final expression, a
+`let`'s rest, an inlined body, a join's body) forward the request they were
+given, and every other frame gets a closed value. An open result therefore
+always reaches a frame that consumes or closes it at once, and each site is
+dispatched exactly once however deep the inlines nest.
+
+Return sites belong to the innermost inline frame, which is the frame of the
+function the `return` was written in, because lifting leaves no function body
+inside another. A callable worker's body cloned while an inline is active is
+a root body of its own and keeps its `return`s. A loop attempt that is rewound
+drops the return sites it added, like the let-of-case sites it added. A
+`return` inside a loop of the callee jumps out of that loop to the
+continuation join, which is declared outside the copied body. A callee whose
+body holds a `break` or `continue` for a loop outside it is still not
+inlined.
+
 Call-pattern specialization may also expose a tail-recursive worker whose
 entire specialized ABI is scalar even though its only external call remains in
 the function that initiated specialization. When such a generated worker has
@@ -13303,8 +13392,8 @@ capture operands become join parameters, the external call becomes the initial
 jump, and tail self calls become back-edge jumps. This is a code-motion proof,
 not a size heuristic: one external use proves the body is not duplicated, and
 the syntactic tail-position proof preserves the recursive control boundary.
-Workers with procedure-relative early `return`s remain procedures until return
-continuations are explicit in the lifted IR. Localizing after worker creation
+Workers with early `return`s remain procedures: only inlining gives a `return`
+a continuation to jump to (above). Localizing after worker creation
 lets iterator clients retain the scalar ABI specialization already computed by
 the general call-pattern machinery, so an enclosing fold can contain the same
 self-contained scalar loop as a source loop without changing iterator runtime
