@@ -1844,6 +1844,18 @@ const arc_owned_slice_of_live_list_stdout =
     "from_utf8_lossy Ok([65, 98, 99, 100]) \"abcdefghijklmnopqrstuvwx\"\n" ++
     "drop_at Ok(24) [100, 101, 102, 103]\n";
 
+/// A tail-recursive function over a record that copies one field into
+/// another and passes the first along unchanged: the copy, a slice of it, a
+/// field read out of it and a record storing it each still show what they
+/// were made from after the last round changes the field.
+const arc_tail_call_passes_copied_field_stdout =
+    "string WORD0 LOWER CASE, WORD1 LOWER CASE, word0 lower case, word1 lower case, \n" ++
+    "list Ok(2) [100, 101]\n" ++
+    "alternating WORD0 LOWER CASE, WORD1 LOWER CASE, word0 lower case, word1 lower case, \n" ++
+    "slice Ok(3) [100, 101]\n" ++
+    "field WORD0 LOWER CASE, WORD1 LOWER CASE, word0 lower case, word1 lower case, \n" ++
+    "stored WORD0 LOWER CASE, WORD1 LOWER CASE, word0 lower case, word1 lower case, \n";
+
 /// A copy of a record's field, the bytes of one and a copy of the whole
 /// record, made in the caller or in a function the record was passed to,
 /// each still showing the text it was made from after the field is taken
@@ -2074,6 +2086,11 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "a copy of a record field keeps its text when the field is then taken and changed in place (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/arc_copies_of_live_record_fields.roc", .stdout_exact = arc_copies_of_live_record_fields_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "a copy of a record field keeps its text when the field is then taken and changed in place (size, --specialize=yes)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size", "--specialize=yes" }, .roc_file = "test/echo/arc_copies_of_live_record_fields.roc", .stdout_exact = arc_copies_of_live_record_fields_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "a copy of a record field keeps its text when the field is then taken and changed in place (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/arc_copies_of_live_record_fields.roc", .stdout_exact = arc_copies_of_live_record_fields_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a copy of a field a tail call passes along unchanged keeps its contents when the field is then changed in place (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/arc_tail_call_passes_copied_field.roc", .stdout_exact = arc_tail_call_passes_copied_field_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a copy of a field a tail call passes along unchanged keeps its contents when the field is then changed in place (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/arc_tail_call_passes_copied_field.roc", .stdout_exact = arc_tail_call_passes_copied_field_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a copy of a field a tail call passes along unchanged keeps its contents when the field is then changed in place (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/arc_tail_call_passes_copied_field.roc", .stdout_exact = arc_tail_call_passes_copied_field_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a copy of a field a tail call passes along unchanged keeps its contents when the field is then changed in place (size, --specialize=yes)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size", "--specialize=yes" }, .roc_file = "test/echo/arc_tail_call_passes_copied_field.roc", .stdout_exact = arc_tail_call_passes_copied_field_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "a copy of a field a tail call passes along unchanged keeps its contents when the field is then changed in place (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/arc_tail_call_passes_copied_field.roc", .stdout_exact = arc_tail_call_passes_copied_field_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "TCE loop passing through its own record parameter keeps unread fields live until exit (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/arc_tce_pass_through_record_param.roc", .stdout_exact = "1007" } } },
     .{ .id = 0, .suite = .echo, .name = "TCE loop passing through its own record parameter keeps unread fields live until exit (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/arc_tce_pass_through_record_param.roc", .stdout_exact = "1007" } } },
     .{ .id = 0, .suite = .echo, .name = "TCE loop passing through its own record parameter keeps unread fields live until exit (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/arc_tce_pass_through_record_param.roc", .stdout_exact = "1007" } } },

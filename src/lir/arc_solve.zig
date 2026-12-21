@@ -5884,9 +5884,11 @@ const OwnershipPlaces = struct {
         return members.row(self.group_of[index]);
     }
 
-    /// Resolves `out_used[i]` for whether some member of `indices[i]`'s place
-    /// is used after `stmts[i]`, batching multi-member groups to avoid
-    /// O(members * queries) scans.
+    /// Resolves `out_used[i]` for whether the value some member of
+    /// `indices[i]`'s place holds once `stmts[i]` has run is read afterwards,
+    /// batching multi-member groups to avoid O(members * queries) scans. A
+    /// member the statement itself defines (a borrowed result anchored on its
+    /// operand) counts by the reads of what the statement gave it.
     fn batchUsedAfter(
         self: *const OwnershipPlaces,
         allocator: Allocator,
@@ -5899,7 +5901,7 @@ const OwnershipPlaces = struct {
         std.debug.assert(indices.len == stmts.len and stmts.len == out_used.len);
         const members = self.members orelse {
             for (indices, stmts, out_used) |index, stmt, *used| {
-                used.* = try order.usesAfter(stmt, @fromBackingInt(@intCast(index_to_local[index])));
+                used.* = try order.valueUsedAfter(stmt, @fromBackingInt(@intCast(index_to_local[index])));
             }
             return;
         };
@@ -5916,7 +5918,7 @@ const OwnershipPlaces = struct {
             const row = members.row(group);
             if (row.len <= 1) {
                 used.* = if (row.len == 1)
-                    try order.usesAfter(stmt, @fromBackingInt(@intCast(index_to_local[row[0]])))
+                    try order.valueUsedAfter(stmt, @fromBackingInt(@intCast(index_to_local[row[0]])))
                 else
                     false;
                 continue;
@@ -5964,7 +5966,7 @@ const OwnershipPlaces = struct {
             const g_stmts = q_stmts[start..end];
             const g_out_idx = q_out_idx[start..end];
             try group_used.resize(allocator, g_stmts.len);
-            try order.anyUsedAfterBatch(allocator, group_locals.items, g_stmts, group_used.items);
+            try order.anyValueUsedAfterBatch(allocator, group_locals.items, g_stmts, group_used.items);
             for (g_out_idx, group_used.items) |orig_idx, used| {
                 out_used[orig_idx] = used;
             }
@@ -5998,7 +6000,7 @@ fn settleEdgeChecks(order: *UseOrder, checks: []EdgeCheck, ctx: anytype) SolveEr
         }
     }.lessThan);
     for (checks) |check| {
-        if (try order.usesAfter(check.stmt, check.source)) ctx.dead(check.target, check.origin);
+        if (try order.valueUsedAfter(check.stmt, check.source)) ctx.dead(check.target, check.origin);
     }
 }
 
@@ -6037,7 +6039,7 @@ fn destroyOrderedConsumes(
             var twice = false;
             for (among[1..], among[0 .. among.len - 1]) |stmt, previous| twice = twice or stmt == previous;
             const local: LIR.LocalId = @fromBackingInt(@intCast(index_to_local[index]));
-            if (!twice) try order.markAmong(local, among);
+            if (!twice) try order.markHeldAmong(local, among);
             for (among) |stmt| {
                 if (twice or order.after(stmt, local)) {
                     destroyed.set(index);
@@ -8864,7 +8866,7 @@ fn computeUniquenessDetailed(
             // from which a take follows kills the container's takes.
             sources.clearRetainingCapacity();
             for (reads) |read_index| if (field_reads.items[read_index].take) try sources.append(allocator, field_reads.items[read_index].stmt);
-            try order.markAmong(container, sources.items);
+            try order.markHeldAmong(container, sources.items);
             var container_killed = false;
             for (consume_rows.row(@intCast(container_index))) |consume_index| {
                 if (order.after(consumes.items[consume_index].stmt, container)) {
@@ -8886,7 +8888,7 @@ fn computeUniquenessDetailed(
                     const read = field_reads.items[read_index];
                     if (read.take and read.field == take.field) try sources.append(allocator, read.stmt);
                 }
-                try order.markAmong(container, sources.items);
+                try order.markHeldAmong(container, sources.items);
                 var field_killed = false;
                 for (reads) |other_index| {
                     const other = field_reads.items[other_index];
@@ -9624,9 +9626,10 @@ test "uniqueness workspace reuses topology and exact use queries across signatur
         // Re-querying all recorded edges must not walk a single predecessor.
         workspace.order.marked_local = .none;
         const visits = workspace.order.backward_visits;
-        var answer_iter = workspace.use_answers.answers.iterator();
+        try testing.expect(workspace.use_answers.value_answers.count() != 0);
+        var answer_iter = workspace.use_answers.value_answers.iterator();
         while (answer_iter.next()) |entry| {
-            try testing.expectEqual(entry.value_ptr.*, try workspace.order.usesAfter(@backingInt(entry.key_ptr.stmt), entry.key_ptr.local));
+            try testing.expectEqual(entry.value_ptr.*, try workspace.order.valueUsedAfter(@backingInt(entry.key_ptr.stmt), entry.key_ptr.local));
         }
         try testing.expectEqual(visits, workspace.order.backward_visits);
     }
@@ -10066,6 +10069,403 @@ test "uniqueness: a record copied into another loop variable by a round that lea
         defer uniqueness.deinit(allocator);
         try testing.expectEqual(rewritten, uniqueness.unique.isSet(@backingInt(taken)));
     }
+}
+
+/// A join over `state` and `kept` that a jump enters without writing
+/// `state`. As a loop, each is given its value by a definition in place
+/// before the join, the arm `flag` selects runs `keep` and jumps back through
+/// `again`, and the other arm runs `leave`. Entered once, `state` is defined
+/// in place before the join, `keep` runs before the jump that enters it and
+/// defines `kept`, and the body is `leave`: nothing runs twice, so only the
+/// order of `keep` and the body's reads relates them. A value's depth is the
+/// number of single-field records around its list.
+const SelfPassLoop = struct {
+    const Shape = enum { loop, once };
+
+    f: UniquenessTest,
+    join_ids: body_clone.JoinParamIndex,
+    loop: LIR.JoinPointId,
+    shapes: [3]layout_mod.Idx,
+    flag: LIR.LocalId,
+    state: LIR.LocalId,
+    kept: LIR.LocalId,
+    state_depth: usize,
+    kept_depth: usize,
+
+    fn init(state_depth: usize, kept_depth: usize) SolveError!SelfPassLoop {
+        var f = try UniquenessTest.init();
+        errdefer f.deinit();
+        const record = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
+        const nested = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = record }});
+        const shapes = [_]layout_mod.Idx{ f.list, record, nested };
+        const flag = try f.local(.u64);
+        const state = try f.local(shapes[state_depth]);
+        const kept = try f.local(shapes[kept_depth]);
+        var join_ids = body_clone.JoinParamIndex.init(std.testing.allocator);
+        const loop = join_ids.freshJoinPoint();
+        return .{
+            .f = f,
+            .join_ids = join_ids,
+            .loop = loop,
+            .shapes = shapes,
+            .flag = flag,
+            .state = state,
+            .kept = kept,
+            .state_depth = state_depth,
+            .kept_depth = kept_depth,
+        };
+    }
+
+    fn deinit(self: *SelfPassLoop) void {
+        self.join_ids.deinit();
+        self.f.deinit();
+    }
+
+    fn local(self: *SelfPassLoop, depth: usize) SolveError!LIR.LocalId {
+        return self.f.local(self.shapes[depth]);
+    }
+
+    /// Defines `target` as a new value of `depth`, then runs `next`.
+    fn fresh(self: *SelfPassLoop, target: LIR.LocalId, depth: usize, next: LIR.CFStmtId) SolveError!LIR.CFStmtId {
+        if (depth == 0) {
+            return self.f.store.addCFStmt(.{ .assign_list = .{ .target = target, .elems = try self.f.store.addLocalSpan(&.{}), .next = next } }, .test_fixture);
+        }
+        const inner = try self.local(depth - 1);
+        const wrap = try self.f.store.addCFStmt(.{ .assign_struct = .{ .target = target, .fields = try self.f.store.addLocalSpan(&.{inner}), .next = next } }, .test_fixture);
+        return self.fresh(inner, depth - 1, wrap);
+    }
+
+    /// Reads the length of `list`, then runs `next`.
+    fn measure(self: *SelfPassLoop, list: LIR.LocalId, next: LIR.CFStmtId) SolveError!LIR.CFStmtId {
+        return self.f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = try self.f.local(.u64),
+            .op = .list_len,
+            .rc_effect = try self.f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+            .args = try self.f.store.addLocalSpan(&.{list}),
+            .next = next,
+        } }, .test_fixture);
+    }
+
+    /// The jump that ends `keep`: back to the loop's head, or into the join
+    /// entered once. It leaves `state` in place unless `rewritten` defines a
+    /// new value for it first.
+    fn again(self: *SelfPassLoop, rewritten: bool) SolveError!LIR.CFStmtId {
+        const jump = try self.f.store.addCFStmt(.{ .jump = .{ .target = self.loop } }, .test_fixture);
+        return if (rewritten) self.fresh(self.state, self.state_depth, jump) else jump;
+    }
+
+    /// Solves the procedure the join makes. `takes` are the field reads that
+    /// move their field out, and each of `views` is a borrowed alias followed
+    /// by the local that leads its liveness group.
+    fn solve(
+        self: *SelfPassLoop,
+        shape: Shape,
+        keep: LIR.CFStmtId,
+        leave: LIR.CFStmtId,
+        takes: []const LIR.CFStmtId,
+        views: []const [2]LIR.LocalId,
+    ) SolveError!Uniqueness {
+        const allocator = std.testing.allocator;
+        const f = &self.f;
+        const params = try f.store.addLocalSpan(&.{ self.state, self.kept });
+        const body = switch (shape) {
+            .loop => in_loop: {
+                const choose = try f.store.addCFStmt(.{ .switch_stmt = .{
+                    .cond = self.flag,
+                    .branches = try f.store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{.{ .value = 1, .body = keep }}),
+                    .default_branch = leave,
+                    .default_is_cold = false,
+                    .continuation = null,
+                } }, .test_fixture);
+                const enter = try f.store.addCFStmt(.{ .jump = .{ .target = self.loop } }, .test_fixture);
+                const join = try f.store.addCFStmt(.{ .join = .{ .id = self.loop, .params = params, .body = choose, .remainder = enter } }, .test_fixture);
+                break :in_loop try self.fresh(self.state, self.state_depth, try self.fresh(self.kept, self.kept_depth, join));
+            },
+            .once => try self.fresh(self.state, self.state_depth, try f.store.addCFStmt(.{ .join = .{ .id = self.loop, .params = params, .body = leave, .remainder = keep } }, .test_fixture)),
+        };
+        _ = try f.proc(&.{self.flag}, body, f.list);
+
+        const local_count = f.store.localCount();
+        const rc = try allocator.alloc(bool, local_count);
+        defer allocator.free(rc);
+        const leaders = try allocator.alloc(u32, local_count);
+        defer allocator.free(leaders);
+        for (rc, leaders, 0..) |*counted, *leader, index| {
+            counted.* = f.store.getLocal(@fromBackingInt(@intCast(index))).layout_idx != .u64;
+            leader.* = @intCast(index);
+        }
+        var borrowed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
+        defer borrowed.deinit(allocator);
+        for (views) |view| {
+            borrowed.set(@backingInt(view[0]));
+            leaders[@backingInt(view[0])] = @backingInt(view[1]);
+        }
+        var take_set = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer take_set.deinit(allocator);
+        for (takes) |take| take_set.set(@backingInt(take));
+        var retaining = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer retaining.deinit(allocator);
+        return computeUniquenessDetailed(allocator, &f.store, rc, arc_sig.SigTable.all_owned, null, null, null, true, &f.layouts, .{ .set = .{ .takes = &take_set, .retaining_projections = &retaining } }, .{ .borrowed = &borrowed, .leaders = leaders }, null, null);
+    }
+};
+
+test "uniqueness: a list copied into another loop variable by a round that leaves it in place is unique in neither" {
+    // loop(state, kept):
+    //   if flag { tmp = state; kept := tmp; again }
+    //   else { length = len(state); return kept }
+    // The copying round jumps without defining `state`, so the next round
+    // reads through `state` the list `kept` holds too. Entered once, the
+    // copy runs before the jump and nothing else consumes the list, so only
+    // the copy's own check finds the body's read.
+    const Case = struct {
+        fn run(shape: SelfPassLoop.Shape, rewritten: bool) SolveError![2]bool {
+            var loop = try SelfPassLoop.init(0, 0);
+            defer loop.deinit();
+            const tmp = try loop.local(0);
+            const leave = try loop.measure(loop.state, try loop.f.ret(loop.kept));
+            const keep = try loop.f.store.addCFStmt(.{ .set_local = .{ .target = loop.kept, .value = tmp, .mode = .initialize_join_param, .next = try loop.again(rewritten) } }, .test_fixture);
+            const copy = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = tmp, .op = .local(loop.state), .next = keep } }, .test_fixture);
+            var uniqueness = try loop.solve(shape, copy, leave, &.{}, &.{});
+            defer uniqueness.deinit(std.testing.allocator);
+            return .{ uniqueness.unique.isSet(@backingInt(loop.kept)), uniqueness.unique.isSet(@backingInt(loop.state)) };
+        }
+    };
+    for ([_]SelfPassLoop.Shape{ .loop, .once }) |shape| {
+        try std.testing.expectEqual([2]bool{ false, false }, try Case.run(shape, false));
+        try std.testing.expectEqual([2]bool{ true, true }, try Case.run(shape, true));
+    }
+}
+
+test "uniqueness: a list stored in one round of a loop and returned by a later one is consumed twice" {
+    // loop(state, kept):
+    //   if flag { box = { state }; kept := box; again }
+    //   else { return state }
+    // The storing round leaves `state` in place, so the round that returns
+    // it consumes the list the record already holds. Entered once, the
+    // store and the return each run once, and the return follows the store.
+    const Case = struct {
+        fn run(shape: SelfPassLoop.Shape, rewritten: bool) SolveError!bool {
+            var loop = try SelfPassLoop.init(0, 1);
+            defer loop.deinit();
+            const box = try loop.local(1);
+            const leave = try loop.f.ret(loop.state);
+            const keep = try loop.f.store.addCFStmt(.{ .set_local = .{ .target = loop.kept, .value = box, .mode = .initialize_join_param, .next = try loop.again(rewritten) } }, .test_fixture);
+            const store = try loop.f.store.addCFStmt(.{ .assign_struct = .{ .target = box, .fields = try loop.f.store.addLocalSpan(&.{loop.state}), .next = keep } }, .test_fixture);
+            var uniqueness = try loop.solve(shape, store, leave, &.{}, &.{});
+            defer uniqueness.deinit(std.testing.allocator);
+            return uniqueness.unique.isSet(@backingInt(loop.state));
+        }
+    };
+    for ([_]SelfPassLoop.Shape{ .loop, .once }) |shape| {
+        try std.testing.expectEqual(false, try Case.run(shape, false));
+        try std.testing.expectEqual(true, try Case.run(shape, true));
+    }
+}
+
+test "uniqueness: a field stored from a list a later round of the loop still reads is not taken unique" {
+    // loop(state, kept):
+    //   if flag { box = { state }; kept := box; again }
+    //   else { taken = kept.0 (take); length = len(state); return taken }
+    // The storing round leaves `state` in place, so the store is not the
+    // list's last use: the next round reads it, directly or through a
+    // borrowed view in its ownership place. The same holds when another
+    // local's place has the view, and when the store runs once before the
+    // jump that enters the join.
+    const Place = enum { alone, another_grouped, with_view };
+    const Case = struct {
+        fn run(shape: SelfPassLoop.Shape, place: Place, rewritten: bool) SolveError!bool {
+            var loop = try SelfPassLoop.init(0, 1);
+            defer loop.deinit();
+            const box = try loop.local(1);
+            const taken = try loop.local(0);
+            const view = try loop.local(0);
+            const spare = try loop.local(0);
+            const done = try loop.f.ret(taken);
+            const viewed = switch (place) {
+                .alone => loop.state,
+                .another_grouped => spare,
+                .with_view => loop.state,
+            };
+            var read = switch (place) {
+                .alone => try loop.measure(loop.state, done),
+                .another_grouped => try loop.measure(loop.state, try loop.measure(view, done)),
+                .with_view => try loop.measure(view, done),
+            };
+            if (place != .alone) read = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = view, .op = .local(viewed), .next = read } }, .test_fixture);
+            if (place == .another_grouped) read = try loop.fresh(spare, 0, read);
+            const take = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(loop.kept, 0), .next = read } }, .test_fixture);
+            const keep = try loop.f.store.addCFStmt(.{ .set_local = .{ .target = loop.kept, .value = box, .mode = .initialize_join_param, .next = try loop.again(rewritten) } }, .test_fixture);
+            const store = try loop.f.store.addCFStmt(.{ .assign_struct = .{ .target = box, .fields = try loop.f.store.addLocalSpan(&.{loop.state}), .next = keep } }, .test_fixture);
+            const views: []const [2]LIR.LocalId = if (place == .alone) &.{} else &.{.{ view, viewed }};
+            var uniqueness = try loop.solve(shape, store, take, &.{take}, views);
+            defer uniqueness.deinit(std.testing.allocator);
+            return uniqueness.unique.isSet(@backingInt(taken));
+        }
+    };
+    for ([_]Place{ .alone, .another_grouped, .with_view }) |place| {
+        for ([_]SelfPassLoop.Shape{ .loop, .once }) |shape| {
+            try std.testing.expectEqual(false, try Case.run(shape, place, false));
+            try std.testing.expectEqual(true, try Case.run(shape, place, true));
+        }
+    }
+}
+
+test "uniqueness: a list sliced in one round of a loop and read by a later one is held by the slice" {
+    // loop(state, kept):
+    //   if flag { slice = sublist(state); kept := slice; again }
+    //   else { length = len(state); return kept }
+    // The slicing round leaves `state` in place, so the next round reads
+    // the list whose allocation the slice holds. So does the body of a join
+    // entered once after the slice.
+    const Case = struct {
+        fn run(shape: SelfPassLoop.Shape, rewritten: bool) SolveError!bool {
+            var loop = try SelfPassLoop.init(0, 0);
+            defer loop.deinit();
+            const slice = try loop.local(0);
+            const leave = try loop.measure(loop.state, try loop.f.ret(loop.kept));
+            const keep = try loop.f.store.addCFStmt(.{ .set_local = .{ .target = loop.kept, .value = slice, .mode = .initialize_join_param, .next = try loop.again(rewritten) } }, .test_fixture);
+            const cut = try loop.f.store.addCFStmt(.{ .assign_low_level = .{
+                .target = slice,
+                .op = .list_sublist,
+                .rc_effect = try loop.f.store.addRcEffect(LIR.LowLevel.list_sublist.rcEffect()),
+                .args = try loop.f.store.addLocalSpan(&.{ loop.state, loop.flag }),
+                .next = keep,
+            } }, .test_fixture);
+            var uniqueness = try loop.solve(shape, cut, leave, &.{}, &.{});
+            defer uniqueness.deinit(std.testing.allocator);
+            return uniqueness.unique.isSet(@backingInt(loop.state));
+        }
+    };
+    for ([_]SelfPassLoop.Shape{ .loop, .once }) |shape| {
+        try std.testing.expectEqual(false, try Case.run(shape, false));
+        try std.testing.expectEqual(true, try Case.run(shape, true));
+    }
+}
+
+test "uniqueness: a field of a record stored in one round of a loop is not taken unique by a later one" {
+    // loop(state, kept):
+    //   if flag { kept = { state }; again }
+    //   else { taken = state.0 (take); inner = kept.0; first = inner.0; length = len(first); return taken }
+    // The storing round leaves `state` in place, so the next round takes a
+    // field of the record `kept` holds too. No local here shares stored
+    // fields with another through an alias, so only the order of the store
+    // and the take says so.
+    const Case = struct {
+        fn run(shape: SelfPassLoop.Shape, rewritten: bool) SolveError!bool {
+            var loop = try SelfPassLoop.init(1, 2);
+            defer loop.deinit();
+            const taken = try loop.local(0);
+            const inner = try loop.local(1);
+            const first = try loop.local(0);
+            const measure = try loop.measure(first, try loop.f.ret(taken));
+            const read = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = first, .op = .field(inner, 0), .next = measure } }, .test_fixture);
+            const open = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = inner, .op = .field(loop.kept, 0), .next = read } }, .test_fixture);
+            const take = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(loop.state, 0), .next = open } }, .test_fixture);
+            const store = try loop.f.store.addCFStmt(.{ .assign_struct = .{ .target = loop.kept, .fields = try loop.f.store.addLocalSpan(&.{loop.state}), .next = try loop.again(rewritten) } }, .test_fixture);
+            var uniqueness = try loop.solve(shape, store, take, &.{take}, &.{});
+            defer uniqueness.deinit(std.testing.allocator);
+            return uniqueness.unique.isSet(@backingInt(taken));
+        }
+    };
+    for ([_]SelfPassLoop.Shape{ .loop, .once }) |shape| {
+        try std.testing.expectEqual(false, try Case.run(shape, false));
+        try std.testing.expectEqual(true, try Case.run(shape, true));
+    }
+}
+
+test "uniqueness: a field kept in one round of a loop is not taken unique from the same record by a later one" {
+    // loop(state, kept):
+    //   if flag { kept = state.0; again }
+    //   else { taken = state.0 (take); length = len(kept); return taken }
+    // The reading round leaves `state` in place, so the next round takes
+    // the field `kept` holds a unit of.
+    const Case = struct {
+        fn run(shape: SelfPassLoop.Shape, rewritten: bool) SolveError!bool {
+            var loop = try SelfPassLoop.init(1, 0);
+            defer loop.deinit();
+            const taken = try loop.local(0);
+            const measure = try loop.measure(loop.kept, try loop.f.ret(taken));
+            const take = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(loop.state, 0), .next = measure } }, .test_fixture);
+            const read = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = loop.kept, .op = .field(loop.state, 0), .next = try loop.again(rewritten) } }, .test_fixture);
+            var uniqueness = try loop.solve(shape, read, take, &.{take}, &.{});
+            defer uniqueness.deinit(std.testing.allocator);
+            return uniqueness.unique.isSet(@backingInt(taken));
+        }
+    };
+    for ([_]SelfPassLoop.Shape{ .loop, .once }) |shape| {
+        try std.testing.expectEqual(false, try Case.run(shape, false));
+        try std.testing.expectEqual(true, try Case.run(shape, true));
+    }
+}
+
+test "uniqueness: a field taken through a view of a record a union stored before the jump is not taken unique" {
+    // state = { [] }; join(state, kept) { view = state; taken = view.0 (take); return taken }
+    // remainder: tagged = Tag(state); kept = { [] }; jump
+    // The union stores the record's fields, and `state` keeps a unit of
+    // them only if it is read afterwards. Its one later read is the
+    // borrowed view in the join's body, past the jump that leaves `state`
+    // in place, and no alias of `state` is made. So only that read makes
+    // the union a second holder of the field the take yields.
+    const Case = struct {
+        fn run(rewritten: bool) SolveError!bool {
+            var loop = try SelfPassLoop.init(1, 1);
+            defer loop.deinit();
+            const taken = try loop.local(0);
+            const view = try loop.local(1);
+            const tag_layout = try loop.f.layouts.putTagUnion(&.{ try loop.f.layouts.ensureZstLayout(), loop.shapes[1] });
+            const tagged = try loop.f.local(tag_layout);
+            const take = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(view, 0), .next = try loop.f.ret(taken) } }, .test_fixture);
+            const look = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = view, .op = .local(loop.state), .next = take } }, .test_fixture);
+            const store = try loop.f.store.addCFStmt(.{ .assign_tag = .{ .target = tagged, .variant_index = 1, .discriminant = 1, .payload = loop.state, .next = try loop.fresh(loop.kept, 1, try loop.again(rewritten)) } }, .test_fixture);
+            var uniqueness = try loop.solve(.once, store, look, &.{take}, &.{.{ view, loop.state }});
+            defer uniqueness.deinit(std.testing.allocator);
+            return uniqueness.unique.isSet(@backingInt(taken));
+        }
+    };
+    try std.testing.expectEqual(false, try Case.run(false));
+    try std.testing.expectEqual(true, try Case.run(true));
+}
+
+test "uniqueness: a field kept before its record is handed to a join parameter is not taken unique from the parameter" {
+    // state = { [] }; join(state, kept) { taken = kept.0 (take); return taken }
+    // remainder: first = state.0; kept := state; jump
+    // `first` holds a unit of the field, and the write hands the record to
+    // `kept`. The take reads `kept` in the join's body, so only following
+    // the value the write gave `kept` across the jump finds it.
+    const Case = struct {
+        fn run(kept_read: bool) SolveError!bool {
+            var loop = try SelfPassLoop.init(1, 1);
+            defer loop.deinit();
+            const taken = try loop.local(0);
+            const first = try loop.local(0);
+            const take = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(loop.kept, 0), .next = try loop.f.ret(taken) } }, .test_fixture);
+            const keep = try loop.f.store.addCFStmt(.{ .set_local = .{ .target = loop.kept, .value = loop.state, .mode = .initialize_join_param, .next = try loop.again(false) } }, .test_fixture);
+            const read = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = first, .op = .field(loop.state, 0), .next = keep } }, .test_fixture);
+            var uniqueness = try loop.solve(.once, if (kept_read) read else keep, take, &.{take}, &.{});
+            defer uniqueness.deinit(std.testing.allocator);
+            return uniqueness.unique.isSet(@backingInt(taken));
+        }
+    };
+    try std.testing.expectEqual(true, try Case.run(false));
+    try std.testing.expectEqual(false, try Case.run(true));
+}
+
+test "uniqueness: a field stored in a borrowed record that is read afterwards is not taken unique" {
+    // state = []; join(state, kept) { taken = box.0 (take); return taken }
+    // remainder: box = { state }; kept = []; jump
+    // `box` is a borrowed view in the list's ownership place, and the store
+    // is the last statement to read `state` itself. The take reads the
+    // record the store defined, so the place is read after the store and
+    // the store does not hold the list's unit.
+    var loop = try SelfPassLoop.init(0, 0);
+    defer loop.deinit();
+    const box = try loop.local(1);
+    const taken = try loop.local(0);
+    const take = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(box, 0), .next = try loop.f.ret(taken) } }, .test_fixture);
+    const store = try loop.f.store.addCFStmt(.{ .assign_struct = .{ .target = box, .fields = try loop.f.store.addLocalSpan(&.{loop.state}), .next = try loop.fresh(loop.kept, 0, try loop.again(false)) } }, .test_fixture);
+    var uniqueness = try loop.solve(.once, store, take, &.{take}, &.{.{ box, loop.state }});
+    defer uniqueness.deinit(std.testing.allocator);
+    try std.testing.expect(!uniqueness.unique.isSet(@backingInt(taken)));
 }
 
 test "uniqueness: a field of a record a callee took a copy of is not taken unique through a view" {

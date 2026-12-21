@@ -13084,6 +13084,56 @@ test "RC loop join param bound from a parameter and consumed in its body leaves 
     try testing.expectEqual(@as(usize, 1), f.countRc(text, .incref) + f.countRc(chosen, .incref));
 }
 
+test "RC aggregate handed to a join parameter owns its operand's unit when only the parameter is read afterwards" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const tag_pair = try f.layouts.putTagUnion(&[_]layout_mod.Idx{ try f.layouts.ensureZstLayout(), f.pair_str });
+    const first = try f.local(.str);
+    const second = try f.local(.str);
+    const pair = try f.local(f.pair_str);
+    const wrapped = try f.local(tag_pair);
+    const field = try f.local(.str);
+    const used = try f.local(.i64);
+    const whole = try f.local(tag_pair);
+    const count = try f.local(.i64);
+    const seen = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    // first = make(); second = make(); pair = { first, second }
+    // join j(whole, count) { seen = read(whole); ret seen }
+    // remainder: wrapped = Tag(pair); field = pair.1; used = call(field)
+    //            set whole := wrapped; set count := used; jump j
+    // The tag's only read hands it to `whole`, and the body reads the pair
+    // through `whole` from there on. Those are not reads of the pair that
+    // follow the hand-over, so the tag outlives the pair and cannot borrow.
+    const ret = try f.ret(seen);
+    const body = try f.assignLowLevel(seen, &.{whole}, .{}, ret);
+    const jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const pass_count = try f.setLocal(count, used, .initialize_join_param, jump);
+    const pass_whole = try f.setLocal(whole, wrapped, .initialize_join_param, pass_count);
+    const use_field = try f.assignCall(used, &.{field}, pass_whole);
+    const read_field = try f.assignRefField(field, pair, 1, use_field);
+    const wrap = try f.assignTag(wrapped, 1, pair, read_field);
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{ whole, count }),
+        .body = body,
+        .remainder = wrap,
+    } }, .test_fixture);
+    const make_pair = try f.assignStruct(pair, &.{ first, second }, join);
+    const make_second = try f.assignFreshStr(second, make_pair);
+    const start = try f.assignFreshStr(first, make_second);
+
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+    // The tag takes a unit of the pair, because the pair's own unit goes
+    // field by field before the jump; the parameter releases the tag's.
+    try f.expectRc(pair, 1, 0, 0);
+    try f.expectRc(wrapped, 0, 0, 0);
+    try f.expectRc(whole, 0, 1, 0);
+    try testing.expectEqual(@as(usize, 3), f.countAllRc());
+}
+
 test "RC join param borrowing a field of an owned struct releases only the unread field early" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();

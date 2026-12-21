@@ -32160,7 +32160,17 @@ definition, a join edge) takes the value's single ownership unit with it, so
 it destroys the local's uniqueness only when another consuming use of the
 same local can still execute after it before the local is redefined: two
 consumes on exclusive branches never both run, and a consume whose only
-successors read other locals leaves the value unique. A transfer edge (alias
+successors read other locals leaves the value unique. A local is redefined
+by a statement that defines it and by nothing else. A join declares its
+parameters without defining them: a jump that writes a parameter redefines
+it with that write, and a jump that leaves a parameter in place (TCE omits
+identity writes, and a loop's jump writes only the variables its path
+rebinds) hands the join's body the value the parameter already holds. A use in the body, or in a later round of the loop, is then a
+use of that same value, so a copy, a store or a slice of the parameter made
+before such a jump is not the value's last use. Asked at a statement that
+defines a local, the order follows the value the statement gives it: a
+borrowed result is a member of its operand's ownership place, so a read of
+the result is a read of the place after the statement. A transfer edge (alias
 or join) carries the unit through to its target only when no use of the
 source's ownership place at all, read or consume, can execute after it;
 otherwise the target holds a second reference and has no unique birth of its
@@ -32273,7 +32283,12 @@ copies nothing a check would not have copied.
 
 The order is
 answered over the procedure's predecessor edges, following jumps through the
-procedure's joins and stopping at a redefinition of the local: the oracle
+procedure's joins, into a join's body whether or not the join declares the
+local, and stopping at a statement that defines the local (the borrow
+solver's lender query alone stops at the edge into a join that declares the
+local, because a borrow handed to a join parameter is read through the
+parameter from there on; where that misses a read, the borrow takes a unit
+of its own): the oracle
 marks backward once per local from that local's uses and answers every edge
 of that local from the marks, so the cost is one pass per local rather than
 one walk per use. Reference-counting statements are never uses, so the debug
@@ -32434,7 +32449,11 @@ Metadata forwarding also requires linear value use. Pure single-definition
 aliases belong to the same logical value; join writes, merged definitions,
 and operation results establish new values. If a consuming use can execute
 while another use of that value remains live (including through an alias),
-transfers out of that value establish fresh metadata. Checked operations keep
+transfers out of that value establish fresh metadata. A use remains live
+across a jump that leaves the value's local in place, since the next round
+of the loop reads the same value. A consuming use that writes one of the
+value's own locals hands the value on: the value that local held ends at the
+write, and reads of what was written are not further uses of it. Checked operations keep
 their checks and measure their results; aliases and join entries acquire their
 unit before measuring. Mutually exclusive consuming uses and reads completed
 before consumption preserve forwarding. Control-flow use ordering is shared
@@ -32458,9 +32477,9 @@ jump the same entry write as any outside list: the argument's unit is
 acquired through `list_map_prepare_reuse`, measured, and written back into
 the parameter beside its metadata, so the head never reads metadata the
 entry did not compute. The loop qualifies only when every back edge writes
-the parameter, because TCE omits identity writes and an unwritten back edge
-passes the head's list along through a use control-flow use ordering does
-not see; when no statement before the loop writes the parameter or feeds a
+the parameter, because TCE omits identity writes and the entry plan follows
+a list only through the statements that hand it on, of which an unwritten
+back edge has none; when no statement before the loop writes the parameter or feeds a
 chain edge from a carrier; and when no statement is reachable both before
 the loop and inside it.
 
