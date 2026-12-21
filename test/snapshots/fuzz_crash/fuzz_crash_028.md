@@ -2856,7 +2856,7 @@ EndOfFile,
 (can-ir
 	(d-let
 		(p-assign (ident "line"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-tuple
 				(ty-malformed)
@@ -2913,7 +2913,7 @@ EndOfFile,
 			(e-runtime-error (tag "erroneous_value_expr"))))
 	(d-let
 		(p-assign (ident "main!"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-fn (effectful false)
 				(ty-parens
@@ -3082,7 +3082,7 @@ EndOfFile,
 		(e-empty_record))
 	(d-let
 		(p-assign (ident "t"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-malformed)))
 	(s-import (mod "pf.Stdout")

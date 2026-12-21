@@ -495,6 +495,9 @@ const CommandCase = struct {
     roc_file: ?[]const u8 = null,
     app_args: []const []const u8 = &.{},
     file_path_mode: FilePathMode = .absolute,
+    /// The directory the command runs in, relative to the project root, for
+    /// a command whose behavior depends on what its working directory holds.
+    cwd: ?[]const u8 = null,
     stdin: ?[]const u8 = null,
     env: []const EnvVar = &.{},
     exit: ExitExpectation = .success,
@@ -821,6 +824,7 @@ const CustomCase = enum {
     glue_dev_without_temp_env,
     glue_c_header,
     glue_c_header_compiles,
+    glue_c_boxed_enum_record_field,
     glue_zig,
     glue_zig_compiles,
     glue_zig_opaque_box,
@@ -857,6 +861,7 @@ const CustomCase = enum {
     glue_symbols_zig,
     glue_symbols_c,
     glue_single_tag_multi_payload,
+    glue_tag_discriminant_padding,
     glue_zero_sized_values,
     glue_opaque_ownership,
     glue_application_only_requires,
@@ -1143,6 +1148,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .glue_dev_without_temp_env,
         .glue_c_header,
         .glue_c_header_compiles,
+        .glue_c_boxed_enum_record_field,
         .glue_zig,
         .glue_zig_compiles,
         .glue_zig_opaque_box,
@@ -1179,6 +1185,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .glue_symbols_zig,
         .glue_symbols_c,
         .glue_single_tag_multi_payload,
+        .glue_tag_discriminant_padding,
         .glue_zero_sized_values,
         .glue_opaque_ownership,
         .glue_application_only_requires,
@@ -1886,6 +1893,10 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "issue 13670: a JSON record field of the wrong kind reports the expected and found kinds (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_13670_json_wrong_field_type.roc", .stdout_exact = "wrong field: Err(InvalidJson(\"Expected a number, but found a string\"))\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13670: a JSON record field of the wrong kind reports the expected and found kinds (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/issue_13670_json_wrong_field_type.roc", .stdout_exact = "wrong field: Err(InvalidJson(\"Expected a number, but found a string\"))\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13670: a JSON record field of the wrong kind reports the expected and found kinds (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/issue_13670_json_wrong_field_type.roc", .stdout_exact = "wrong field: Err(InvalidJson(\"Expected a number, but found a string\"))\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13687: a recursive union child of a function-holding constant reads back as its own tag (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/issue_13687_recursive_union_child_of_function_constant.roc", .stdout_exact = "Show(1, Text(x))\nShow(1, Text(x))\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13687: a recursive union child of a function-holding constant reads back as its own tag (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_13687_recursive_union_child_of_function_constant.roc", .stdout_exact = "Show(1, Text(x))\nShow(1, Text(x))\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13687: a recursive union child of a function-holding constant reads back as its own tag (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/issue_13687_recursive_union_child_of_function_constant.roc", .stdout_exact = "Show(1, Text(x))\nShow(1, Text(x))\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13687: a recursive union child of a function-holding constant reads back as its own tag (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/issue_13687_recursive_union_child_of_function_constant.roc", .stdout_exact = "Show(1, Text(x))\nShow(1, Text(x))\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12718: JSON parse of a record with a Dict field (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/issue_12718_json_record_dict_field.roc", .stdout_exact = "ok 0\nok 0\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12718: JSON parse of a record with a Dict field (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_12718_json_record_dict_field.roc", .stdout_exact = "ok 0\nok 0\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12718: JSON parse of a record with a Dict field (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/issue_12718_json_record_dict_field.roc", .stdout_exact = "ok 0\nok 0\n" } } },
@@ -2034,6 +2045,32 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: a record field holds a boxed function constant (dev, yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache", "--specialize=yes" }, .roc_file = "test/echo/boxed_function_constant_field.roc", .stdout_exact = "(42, 2, 10)" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a record field holds a boxed function constant (interpreter, no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache", "--specialize=no" }, .roc_file = "test/echo/boxed_function_constant_field.roc", .stdout_exact = "(42, 2, 10)" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a record field holds a boxed function constant (interpreter, yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache", "--specialize=yes" }, .roc_file = "test/echo/boxed_function_constant_field.roc", .stdout_exact = "(42, 2, 10)" } } },
+    // Repro for https://github.com/roc-lang/roc/issues/13723: an imported nominal's
+    // `is_eq` bound to a computed where-constrained callable runs under every lowering.
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: an imported nominal's is_eq bound to a computed where-constrained callable (interpreter, --specialize=no)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/main.roc", .stdout_exact = "False" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: an imported nominal's is_eq bound to a computed where-constrained callable (dev, --specialize=no)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/main.roc", .stdout_exact = "False" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: an imported nominal's is_eq bound to a computed where-constrained callable (speed, --specialize=no)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/main.roc", .stdout_exact = "False" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: an imported nominal's is_eq bound to a computed where-constrained callable (interpreter, --specialize=yes)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/main.roc", .stdout_exact = "False" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: an imported nominal's is_eq bound to a computed where-constrained callable (dev, --specialize=yes)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/main.roc", .stdout_exact = "False" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: an imported nominal's is_eq bound to a computed where-constrained callable (speed, --specialize=yes)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/main.roc", .stdout_exact = "False" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: imported computed methods reached through where clauses and inspection (interpreter, --specialize=no)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/helper.roc", .stdout_exact = "False 3 pip 8 [7] [\"s\"]" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: imported computed methods reached through where clauses and inspection (dev, --specialize=no)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/helper.roc", .stdout_exact = "False 3 pip 8 [7] [\"s\"]" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: imported computed methods reached through where clauses and inspection (speed, --specialize=no)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/helper.roc", .stdout_exact = "False 3 pip 8 [7] [\"s\"]" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: imported computed methods reached through where clauses and inspection (interpreter, --specialize=yes)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/helper.roc", .stdout_exact = "False 3 pip 8 [7] [\"s\"]" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: imported computed methods reached through where clauses and inspection (dev, --specialize=yes)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/helper.roc", .stdout_exact = "False 3 pip 8 [7] [\"s\"]" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: imported computed methods reached through where clauses and inspection (speed, --specialize=yes)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/helper.roc", .stdout_exact = "False 3 pip 8 [7] [\"s\"]" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: imported computed methods called by generated encoders and parsers (interpreter, --specialize=no)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/generated_codecs.roc", .stdout_exact = "{\"token\":\"t:red\",\"tokens\":[\"t:red\",\"t:blue\"]} {\"token\":\"t:red\",\"tokens\":[\"t:red\",\"t:blue\"]} {\"item\":\"g:red\",\"items\":[\"g:red\"]} red 203" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: imported computed methods called by generated encoders and parsers (dev, --specialize=no)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/generated_codecs.roc", .stdout_exact = "{\"token\":\"t:red\",\"tokens\":[\"t:red\",\"t:blue\"]} {\"token\":\"t:red\",\"tokens\":[\"t:red\",\"t:blue\"]} {\"item\":\"g:red\",\"items\":[\"g:red\"]} red 203" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: imported computed methods called by generated encoders and parsers (speed, --specialize=no)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/generated_codecs.roc", .stdout_exact = "{\"token\":\"t:red\",\"tokens\":[\"t:red\",\"t:blue\"]} {\"token\":\"t:red\",\"tokens\":[\"t:red\",\"t:blue\"]} {\"item\":\"g:red\",\"items\":[\"g:red\"]} red 203" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: imported computed methods called by generated encoders and parsers (interpreter, --specialize=yes)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/generated_codecs.roc", .stdout_exact = "{\"token\":\"t:red\",\"tokens\":[\"t:red\",\"t:blue\"]} {\"token\":\"t:red\",\"tokens\":[\"t:red\",\"t:blue\"]} {\"item\":\"g:red\",\"items\":[\"g:red\"]} red 203" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: imported computed methods called by generated encoders and parsers (dev, --specialize=yes)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/generated_codecs.roc", .stdout_exact = "{\"token\":\"t:red\",\"tokens\":[\"t:red\",\"t:blue\"]} {\"token\":\"t:red\",\"tokens\":[\"t:red\",\"t:blue\"]} {\"item\":\"g:red\",\"items\":[\"g:red\"]} red 203" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: imported computed methods called by generated encoders and parsers (speed, --specialize=yes)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/generated_codecs.roc", .stdout_exact = "{\"token\":\"t:red\",\"tokens\":[\"t:red\",\"t:blue\"]} {\"token\":\"t:red\",\"tokens\":[\"t:red\",\"t:blue\"]} {\"item\":\"g:red\",\"items\":[\"g:red\"]} red 203" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: imported computed methods called by derived equality and hashing (interpreter, --specialize=no)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/derived.roc", .stdout_exact = "(True, False, True, True) 2 Ok(\"c\")" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: imported computed methods called by derived equality and hashing (dev, --specialize=no)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/derived.roc", .stdout_exact = "(True, False, True, True) 2 Ok(\"c\")" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: imported computed methods called by derived equality and hashing (speed, --specialize=no)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/derived.roc", .stdout_exact = "(True, False, True, True) 2 Ok(\"c\")" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: imported computed methods called by derived equality and hashing (interpreter, --specialize=yes)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/derived.roc", .stdout_exact = "(True, False, True, True) 2 Ok(\"c\")" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: imported computed methods called by derived equality and hashing (dev, --specialize=yes)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/derived.roc", .stdout_exact = "(True, False, True, True) 2 Ok(\"c\")" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13723: imported computed methods called by derived equality and hashing (speed, --specialize=yes)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/issue_13723_imported_computed_is_eq/derived.roc", .stdout_exact = "(True, False, True, True) 2 Ok(\"c\")" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a padded nominal keeps its declared order (interpreter, --specialize=no)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/boxy_padded_records/main.roc", .stdout_exact = boxy_padded_records_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a padded nominal keeps its declared order (dev, --specialize=no)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/boxy_padded_records/main.roc", .stdout_exact = boxy_padded_records_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a padded nominal keeps its declared order (size, --specialize=no)", .backend = .size, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/boxy_padded_records/main.roc", .stdout_exact = boxy_padded_records_stdout } } },
@@ -2085,6 +2122,8 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc test reports failing expect! with what its process did (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--specialize=no" }, .roc_file = "test/fx-open/effectful_expects_failing.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "6.0" }, .{ .stream = .stderr, .text = "[dbg] 5.0" }, .{ .stream = .stderr, .text = "boom" }, .{ .stream = .stderr, .text = "about to crash" }, .{ .stream = .stderr, .text = "Err(ListWasEmpty)" }, .{ .stream = .stderr, .text = "looking for the first" }, .{ .stream = .stderr, .text = "1 passed" }, .{ .stream = .stderr, .text = "3 failed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test runs expect! in isolated-effects processes (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--specialize=yes" }, .roc_file = "test/fx-open/effectful_expects.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (3) tests passed" }}, .not_contains = &.{ .{ .stream = .stdout, .text = "printed by a passing expect" }, .{ .stream = .stderr, .text = "printed by a passing expect" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test reports failing expect! with what its process did (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--specialize=yes" }, .roc_file = "test/fx-open/effectful_expects_failing.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "6.0" }, .{ .stream = .stderr, .text = "[dbg] 5.0" }, .{ .stream = .stderr, .text = "boom" }, .{ .stream = .stderr, .text = "about to crash" }, .{ .stream = .stderr, .text = "Err(ListWasEmpty)" }, .{ .stream = .stderr, .text = "looking for the first" }, .{ .stream = .stderr, .text = "1 passed" }, .{ .stream = .stderr, .text = "3 failed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test reports expect statements an expect! ran (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--specialize=no" }, .roc_file = "test/fx-open/effectful_expects_inline.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "expect n > 0" }, .{ .stream = .stderr, .text = "This test ran 2 times: 1 passed, 1 failed" }, .{ .stream = .stderr, .text = "2 passed" }, .{ .stream = .stderr, .text = "1 failed" } }, .not_contains = &.{.{ .stream = .stderr, .text = "roc_expect_observed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test reports expect statements an expect! ran (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--specialize=yes" }, .roc_file = "test/fx-open/effectful_expects_inline.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "expect n > 0" }, .{ .stream = .stderr, .text = "This test ran 2 times: 1 passed, 1 failed" }, .{ .stream = .stderr, .text = "2 passed" }, .{ .stream = .stderr, .text = "1 failed" } }, .not_contains = &.{.{ .stream = .stderr, .text = "roc_expect_observed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test runs expect! under --opt=interpreter (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/fx-open/effectful_expects.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (3) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test reports failing expect! under --opt=interpreter (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/fx-open/effectful_expects_failing.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "boom" }, .{ .stream = .stderr, .text = "Err(ListWasEmpty)" }, .{ .stream = .stderr, .text = "1 passed" }, .{ .stream = .stderr, .text = "3 failed" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test runs expect! under --opt=interpreter (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/fx-open/effectful_expects.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (3) tests passed" }} } } },
@@ -2419,6 +2458,10 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "issue 12739: methods bound to imported functions follow alias chains, where clauses, and third modules (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/issue_12739_imported_method_chains.roc", .stdout_exact = "<rows 1> <rows 1> [<rows 1>, <rows 1>] <thing 7> False <thing 7> plain\n", .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12739: methods bound to imported functions follow alias chains, where clauses, and third modules (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_12739_imported_method_chains.roc", .stdout_exact = "<rows 1> <rows 1> [<rows 1>, <rows 1>] <thing 7> False <thing 7> plain\n", .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12739: methods bound to imported functions follow alias chains, where clauses, and third modules (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_12739_imported_method_chains.roc", .stdout_exact = "<rows 1> <rows 1> [<rows 1>, <rows 1>] <thing 7> False <thing 7> plain\n", .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13580: an expression whose requirement is a parameter of its definition's scheme is not hoisted into a compile-time root (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/echo/issue_13580_hoisted_scheme_evidence.roc", .stdout_exact = "rows\n", .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13580: an expression whose requirement is a parameter of its definition's scheme is not hoisted into a compile-time root (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/issue_13580_hoisted_scheme_evidence.roc", .stdout_exact = "rows\n", .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13580: an expression whose requirement is a parameter of its definition's scheme is not hoisted into a compile-time root (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_13580_hoisted_scheme_evidence.roc", .stdout_exact = "rows\n", .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13580: an expression whose requirement is a parameter of its definition's scheme is not hoisted into a compile-time root (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_13580_hoisted_scheme_evidence.roc", .stdout_exact = "rows\n", .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12739: a top-level method bound to a computed callable is called through its compile-time value (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/echo/issue_12739_computed_method.roc", .stdout_exact = "computed 1 computed 1 False computed 1 <computed 1> [computed 1] plain plain [plain]\n", .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12739: a top-level method bound to a computed callable is called through its compile-time value (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/issue_12739_computed_method.roc", .stdout_exact = "computed 1 computed 1 False computed 1 <computed 1> [computed 1] plain plain [plain]\n", .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12739: a top-level method bound to a computed callable is called through its compile-time value (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_12739_computed_method.roc", .stdout_exact = "computed 1 computed 1 False computed 1 <computed 1> [computed 1] plain plain [plain]\n", .not_contains = &no_panic_or_invariant_needles } } },
@@ -3444,6 +3487,7 @@ const glue_cases = [_]CliCase{
     .{ .id = 0, .suite = .glue, .name = "glue command succeeds without temp environment variables", .skip = .{ .windows = "Windows requires TEMP or TMP" }, .body = .{ .custom = .glue_dev_without_temp_env } },
     .{ .id = 0, .suite = .glue, .name = "glue command with CGlue generates expected C header", .body = .{ .custom = .glue_c_header } },
     .{ .id = 0, .suite = .glue, .name = "glue command generated C header compiles with zig cc", .body = .{ .custom = .glue_c_header_compiles } },
+    .{ .id = 0, .suite = .glue, .name = "issue 13726: generated C header compiles when a record holds a Box of a payload-free tag union", .body = .{ .custom = .glue_c_boxed_enum_record_field } },
     .{ .id = 0, .suite = .glue, .name = "glue regression: ZigGlue succeeds on fx platform", .body = .{ .custom = .glue_zig } },
     .{ .id = 0, .suite = .glue, .name = "glue command generated Zig compiles with zig build-obj", .body = .{ .custom = .glue_zig_compiles } },
     .{ .id = 0, .suite = .glue, .name = "glue regression: ZigGlue uses RocBox for opaque boxed app types", .body = .{ .custom = .glue_zig_opaque_box } },
@@ -3480,6 +3524,7 @@ const glue_cases = [_]CliCase{
     .{ .id = 0, .suite = .glue, .name = "ZigGlue rejects a linker symbol it cannot declare", .body = .{ .custom = .glue_symbols_zig } },
     .{ .id = 0, .suite = .glue, .name = "CGlue rejects a linker symbol it cannot declare", .body = .{ .custom = .glue_symbols_c } },
     .{ .id = 0, .suite = .glue, .name = "issue 13348: a one-tag union with several payloads is a struct of them in every generator", .body = .{ .custom = .glue_single_tag_multi_payload } },
+    .{ .id = 0, .suite = .glue, .name = "issue 13716: a tag union whose discriminant sits in its payload padding has Roc's layout in every generator", .body = .{ .custom = .glue_tag_discriminant_padding } },
     .{ .id = 0, .suite = .glue, .name = "glue regression: a zero-sized value is no parameter, result, or struct member in any generator", .body = .{ .custom = .glue_zero_sized_values } },
     .{ .id = 0, .suite = .glue, .name = "glue regression: a value holding an opaque Roc value has no host release in any generator", .body = .{ .custom = .glue_opaque_ownership } },
     .{ .id = 0, .suite = .glue, .name = "issue 11504: application requirements are not glue roots", .body = .{ .custom = .glue_application_only_requires } },
@@ -3580,6 +3625,10 @@ const invalid_llvm_debug_info_needles = [_]OutputNeedle{
 };
 
 const subcommand_cases = [_]CliCase{
+    .{ .id = 0, .suite = .subcommands, .name = "destructured scheme miss is validated even without binders", .body = .{ .command = .{ .args = &.{ "check", "--no-cache" }, .roc_file = "test/cli/DestructureSchemeMiss.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "non exhaustive destructure" }, .{ .stream = .stderr, .text = "discovered empirically" } }, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "destructured scheme uses and validation (LSS)", .backend = .dev, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/DestructureSchemeUses.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (9) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "destructured scheme uses and validation (Boxy)", .backend = .dev, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/DestructureSchemeUses.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (9) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "destructured scheme equal instances share a Boxy module-unit restore", .backend = .dev, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no" }, .roc_file = "test/cli/DestructureSchemeUses.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (9) tests passed" }} } } },
     // The pinned published platform emits warnings (exit 2), but must finish building.
     .{ .id = 0, .suite = .subcommands, .name = "issue 13056: published empty worker preparation builds without initializing its view", .backend = .dev, .timeout_ms = 600_000, .body = .{ .command = .{ .args = &.{ "build", "--opt=dev", "--specialize=yes", "--no-cache", "--target=arm64mac", "--output=issue-13056" }, .roc_file = "test/repros/issue-13056/main.roc", .exit = .{ .code = 2 }, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "SIGSEGV" }, .{ .stream = .stderr, .text = "declaration fixture unexpectedly initialized" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl multiline string definition retains every line", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "str =\n  \\\\first line\n  \\\\second line\nstr\n", .stdout_exact = "assigned `str`\n\"first line\nsecond line\"\n", .stderr_exact = "" } } },
@@ -3872,6 +3921,8 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 12969: roc test runs identical same-named modules of a platform and its package (speed)", .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--opt=speed" }, .roc_file = "test/cli/issue_12969_identical_modules_across_packages/App.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (3) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12967: roc test on a module resolves packages from its owning main.roc and tests only its imports", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/cli/issue_12967_module_test_finds_owning_main/Counter.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (1) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13218: roc test evaluates child module roots without standalone hosted objects", .body = .{ .command = .{ .args = &.{"test"}, .roc_file = "test/cli/issue_13218_unbound_hosted_import/Lib.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (2) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13714: roc test runs a local function reading a generic constant at its enclosing function's type (boxy)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--specialize=no" }, .roc_file = "test/cli/issue_13714_local_fn_reads_generic_constant.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (6) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13714: roc test runs a local function reading a generic constant at its enclosing function's type (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache", "--specialize=yes" }, .roc_file = "test/cli/issue_13714_local_fn_reads_generic_constant.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (6) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13218: the app beside the hosted-import module checks cleanly", .body = .{ .command = .{ .args = &.{ "check", "--no-cache" }, .roc_file = "test/cli/issue_13218_unbound_hosted_import/main.roc", .exit = .success } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13647: roc check with the cache enabled reports an app's errors when an imported generic function's rejected call fixes a binder to a type from a module the importer never imports", .body = .{ .command = .{ .args = &.{ "check", "--no-color" }, .roc_file = "test/cli/issue_13647_cached_check_crash/main.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "3 errors and 1 warning" } }, .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13647: roc check with the cache enabled lowers an imported generic function whose body names a type from a module the importer never imports", .body = .{ .command = .{ .args = &.{ "check", "--no-color" }, .roc_file = "test/cli/issue_13647_generic_body_private_type/main.roc", .exit = .success, .not_contains = &no_panic_or_invariant_needles } } },
@@ -4118,6 +4169,11 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "every read of a polymorphic constant names its instance (dev)", .backend = .dev, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--no-cache" }, .roc_file = "test/cli/PolymorphicConstantInstanceReads.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (4) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "every read of a polymorphic constant names its instance (boxy interpreter)", .backend = .interpreter, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/PolymorphicConstantInstanceReads.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (4) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "every read of a polymorphic constant names its instance (boxy dev)", .backend = .dev, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/PolymorphicConstantInstanceReads.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (4) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "top-level polymorphic destructuring, weak destructures, and effectful closure reads (interpreter)", .backend = .interpreter, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter", "--no-cache" }, .roc_file = "test/cli/PolymorphicConstantDestructure.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (13) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "top-level polymorphic destructuring, weak destructures, and effectful closure reads (dev)", .backend = .dev, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--no-cache" }, .roc_file = "test/cli/PolymorphicConstantDestructure.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (13) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "top-level polymorphic destructuring, weak destructures, and effectful closure reads (boxy interpreter)", .backend = .interpreter, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/PolymorphicConstantDestructure.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (13) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "top-level polymorphic destructuring, weak destructures, and effectful closure reads (boxy dev)", .backend = .dev, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/PolymorphicConstantDestructure.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (13) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "top-level polymorphic destructuring, weak destructures, and effectful closure reads (check)", .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "check", "--no-cache" }, .roc_file = "test/cli/PolymorphicConstantDestructure.roc", .exit = .success, .not_contains = &.{ .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "a local name for an imported constant holding generic functions reads it at each use (interpreter)", .backend = .interpreter, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter", "--no-cache" }, .roc_file = "test/cli/ImportedGenericLocalAlias.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (10) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "a local name for an imported constant holding generic functions reads it at each use (dev)", .backend = .dev, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--no-cache" }, .roc_file = "test/cli/ImportedGenericLocalAlias.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (10) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "a local name for an imported constant holding generic functions reads it at each use (boxy interpreter)", .backend = .interpreter, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/ImportedGenericLocalAlias.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (10) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
@@ -5025,14 +5081,28 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc check defaults ordinary CTFE to Boxy even with opt=speed", .body = .{ .command = .{ .args = &.{ "check", "--no-cache", "--opt=speed" }, .roc_file = "test/cli/CtfeSpecialization.roc", .env = &.{.{ .name = "ROC_TRACE_BOXY_WORK", .value = "1" }}, .exit = .success, .contains = if (build_options.dev_diagnostics) &.{.{ .stream = .stderr, .text = "boxy-work: compile-time program of CtfeSpecialization" }} else &.{} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check evaluates constants holding functions with the Boxy evaluator (specialize=no)", .body = .{ .command = .{ .args = &.{ "check", "--no-cache", "--specialize=no" }, .roc_file = "test/cli/BoxyStoredValues.roc", .env = &.{ .{ .name = "ROC_TRACE_BOXY_WORK", .value = "1" }, .{ .name = "ROC_CTFE_DEMAND_TRACE", .value = "1" } }, .exit = .success, .contains = if (build_options.dev_diagnostics) &.{.{ .stream = .stderr, .text = "boxy-work: function roots" }} else &.{}, .not_contains = &.{.{ .stream = .stderr, .text = "ctfe-demand" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl evaluates final stdin line without trailing newline", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "1 + 1", .contains = &.{.{ .stream = .stdout, .text = "2" }}, .stderr_exact = "" } } },
-    .{ .id = 0, .suite = .subcommands, .name = "roc repl runs an effectful expression and shows its value", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "echo!(\"hi\\n\")\n1 + 1\n", .exit = .success, .stdout_exact = "hi\n{}\n2.0\n", .stderr_exact = "" } } },
-    .{ .id = 0, .suite = .subcommands, .name = "roc repl runs an effectful expression (specialize=yes)", .body = .{ .command = .{ .args = &.{ "repl", "--specialize=yes" }, .stdin = "echo!(\"hi\\n\")\n1 + 1\n", .exit = .success, .stdout_exact = "hi\n{}\n2.0\n", .stderr_exact = "" } } },
-    .{ .id = 0, .suite = .subcommands, .name = "roc repl calls a defined effectful function", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "greet! = |name| echo!(\"hello ${name}\\n\")\ngreet!(\"x\")\nn = 5\n{\n    echo!(\"n is ${n.to_str()}\\n\")\n    n + 1\n}\n", .exit = .success, .stdout_exact = "assigned `greet!`\nhello x\n{}\nassigned `n`\nn is 5.0\n6.0\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl runs an effectful expression and shows its value", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "echo!(\"hi\\n\")\n1 + 1\n", .exit = .success, .stdout_exact = "hi\n2.0\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl runs an effectful expression (specialize=yes)", .body = .{ .command = .{ .args = &.{ "repl", "--specialize=yes" }, .stdin = "echo!(\"hi\\n\")\n1 + 1\n", .exit = .success, .stdout_exact = "hi\n2.0\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl calls a defined effectful function", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "greet! = |name| echo!(\"hello ${name}\\n\")\ngreet!(\"x\")\nn = 5\n{\n    echo!(\"n is ${n.to_str()}\\n\")\n    n + 1\n}\n", .exit = .success, .stdout_exact = "assigned `greet!`\nhello x\nassigned `n`\nn is 5.0\n6.0\n", .stderr_exact = "" } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl reports a crash in an effectful expression and keeps going", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "{\n    echo!(\"before\\n\")\n    crash \"stop here\"\n}\n1 + 1\n", .exit = .{ .code = 1 }, .stdout_exact = "before\n2.0\n", .contains = &.{.{ .stream = .stderr, .text = "stop here" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
-    .{ .id = 0, .suite = .subcommands, .name = "roc repl shows dbg values from an effectful expression", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "{\n    dbg 7\n    echo!(\"z\\n\")\n}\n", .exit = .success, .stdout_exact = "z\n{}\n", .contains = &.{.{ .stream = .stderr, .text = "[dbg] 7.0" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl shows dbg values from an effectful expression", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "{\n    dbg 7\n    echo!(\"z\\n\")\n}\n", .exit = .success, .stdout_exact = "z\n", .contains = &.{.{ .stream = .stderr, .text = "[dbg] 7.0" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl runs an effectful statement and shows no value", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "for x in [1, 2] { echo!(\"a\\n\") }\n", .exit = .success, .stdout_exact = "a\na\n", .stderr_exact = "" } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl reports only the other errors of an effectful expression", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "echo!(undefined_name)\n", .exit = .{ .code = 1 }, .stdout_exact = "", .contains = &.{.{ .stream = .stderr, .text = "undefined_name" }}, .not_contains = &.{.{ .stream = .stderr, .text = "effect" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl rejects a definition that performs an effect", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "x = echo!(\"hi\\n\")\n", .exit = .{ .code = 1 }, .stdout_exact = "", .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl shows the unit value of a pure expression", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "{}\n", .exit = .success, .stdout_exact = "{}\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl with an app root runs its platform's effects", .body = .{ .command = .{ .args = &.{"repl"}, .roc_file = "test/cli/repl_root/app_with_dep.roc", .stdin = "helper(\"repl\")\nStdout.line!(helper(\"fx\"))\nimport pf.Stderr\nStderr.line!(\"to stderr\")\nimport dep.Greet as G\nG.hello(\"z\")\nn = 4\nn + 1\n", .exit = .success, .stdout_exact = "\"hello repl\"\nhello fx\nimported `Stderr`\nimported `G`\n\"hello z\"\nassigned `n`\n5.0\n", .stderr_exact = "to stderr\n" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl with an app root runs its platform's effects (interpreter)", .body = .{ .command = .{ .args = &.{ "repl", "--opt=interpreter" }, .roc_file = "test/cli/repl_root/app_with_dep.roc", .stdin = "helper(\"repl\")\nStdout.line!(helper(\"fx\"))\n", .exit = .success, .stdout_exact = "\"hello repl\"\nhello fx\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl with a platform has no echo!", .body = .{ .command = .{ .args = &.{"repl"}, .roc_file = "test/cli/repl_root/app_with_dep.roc", .stdin = "echo!(\"hi\")\n1 + 1\n", .exit = .{ .code = 1 }, .stdout_exact = "2.0\n", .contains = &.{ .{ .stream = .stderr, .text = "Nothing is named echo! in this scope." }, .{ .stream = .stderr, .text = " repl:" } }, .not_contains = &.{.{ .stream = .stderr, .text = "repl.roc" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl with an app root reports a crash and keeps going", .body = .{ .command = .{ .args = &.{"repl"}, .roc_file = "test/cli/repl_root/app_with_dep.roc", .stdin = "{\n    Stdout.line!(\"before\")\n    crash \"stop here\"\n}\n\"after\"\n", .exit = .{ .code = 1 }, .stdout_exact = "before\n\"after\"\n", .contains = &.{.{ .stream = .stderr, .text = "stop here" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl with an app root reports failed expects of pure and effectful inputs", .body = .{ .command = .{ .args = &.{"repl"}, .roc_file = "test/cli/repl_root/app_with_dep.roc", .stdin = "expect 1 == 2\nexpect 1 == 1\n{\n    expect 2 == 3\n    Stdout.line!(\"fx\")\n}\n\"end\"\n", .exit = .{ .code = 1 }, .stdout_exact = "fx\n\"end\"\n", .stderr_exact = "This expect failed:\n\nexpect 1 == 2\nThis expect failed:\n\nexpect 2 == 3\n" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl with a platform root runs the platform's effects", .body = .{ .command = .{ .args = &.{"repl"}, .roc_file = "test/fx-open/platform/main.roc", .stdin = "import pf.Stdout\nStdout.line!(\"from the platform\")\n2 * 3\n", .exit = .success, .stdout_exact = "imported `Stdout`\nfrom the platform\n6.0\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl with a package root imports its modules and dependencies", .body = .{ .command = .{ .args = &.{"repl"}, .roc_file = "test/cli/repl_root/pkg/main.roc", .stdin = "import dep.Greet\nGreet.hello(\"pkg\")\nimport Thing\nThing.two\necho!(Greet.hello(\"fx\"))\n", .exit = .success, .stdout_exact = "imported `Greet`\n\"hello pkg\"\nimported `Thing`\n2\nhello fx", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl with a type module root has the type in scope", .body = .{ .command = .{ .args = &.{"repl"}, .roc_file = "test/cli/repl_root/Color.roc", .stdin = "Color.name(Color.Red)\n", .exit = .success, .stdout_exact = "\"red\"\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl with a headerless root has its definitions in scope", .body = .{ .command = .{ .args = &.{"repl"}, .roc_file = "test/cli/repl_root/headerless.roc", .stdin = "double(21)\necho!(\"e\\n\")\n", .exit = .success, .stdout_exact = "42.0\ne\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl loads main.roc from the working directory", .body = .{ .command = .{ .args = &.{"repl"}, .cwd = "test/cli/repl_root/default_main", .stdin = "triple(2)\n", .exit = .success, .stdout_exact = "6.0\n", .stderr_exact = "" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl says when its platform cannot run effects", .body = .{ .command = .{ .args = &.{"repl"}, .roc_file = "test/fx/hello_world.roc", .stdin = "1 + 2\nStdout.line!(\"x\")\n\"still here\"\n", .exit = .{ .code = 1 }, .stdout_exact = "3.0\n\"still here\"\n", .contains = &.{ .{ .stream = .stderr, .text = "support running in `roc repl`" }, .{ .stream = .stderr, .text = "isolated_inputs" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "expect!" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl reports its root module's errors and does not start", .body = .{ .command = .{ .args = &.{"repl"}, .roc_file = "test/cli/repl_root/broken.roc", .stdin = "1 + 1\n", .exit = .{ .code = 1 }, .stdout_exact = "", .contains = &.{ .{ .stream = .stderr, .text = "missing_name" }, .{ .stream = .stderr, .text = "broken.roc:4" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc repl reports a root module that does not exist", .body = .{ .command = .{ .args = &.{ "repl", "test/cli/repl_root/no_such_file.roc" }, .stdin = "1 + 1\n", .exit = .{ .code = 1 }, .stdout_exact = "", .contains = &.{.{ .stream = .stderr, .text = "no_such_file.roc" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl accepts unused loop over unconstrained empty list", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "unused = { for _ in [] {} }\n", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "assigned `unused`" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "postcheck invariant" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl materializes list iterator pattern from element provenance", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "unused = { for [x] in [] {} }\n", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "assigned `unused`" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "postcheck invariant" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl materializes nested record-rest iterator pattern", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "unused = { for [{ a, ..rest }] in [] {} }\n", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "assigned `unused`" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "record rest pattern must be lowered" }, .{ .stream = .stderr, .text = "postcheck invariant" }, .{ .stream = .stderr, .text = "panic" } } } } },
@@ -7330,7 +7400,7 @@ fn runSnapshotProgramCase(
     var run_timer = harness.Timer.start() catch return .{ .status = .infra_error, .phase = .run, .duration_ns = timer.read(), .message = "no clock" };
     const child_timeout_ms = childCommandTimeoutMs(&timer, timeout_ms) orelse
         return addPreservedWorkDirMessage(allocator, timeoutFailure(allocator, &timer, .run, "case timeout exhausted before command started"), env.dirs.work_dir);
-    const result = runRocInEnv(io, allocator, &env, command.args, command.roc_file, command.file_path_mode, command.app_args, command.stdin, child_timeout_ms) catch |err| {
+    const result = runCommandInEnv(io, allocator, &env, command, child_timeout_ms) catch |err| {
         const msg = std.fmt.allocPrint(allocator, "run spawn error: {}", .{err}) catch "run spawn error";
         return addPreservedWorkDirMessage(allocator, .{
             .status = .infra_error,
@@ -7834,7 +7904,7 @@ fn runCommandCase(
     var run_timer = harness.Timer.start() catch return .{ .status = .infra_error, .phase = .run, .duration_ns = timer.read(), .message = "no clock" };
     const child_timeout_ms = childCommandTimeoutMs(&timer, timeout_ms) orelse
         return addPreservedWorkDirMessage(allocator, timeoutFailure(allocator, &timer, .run, "case timeout exhausted before command started"), env.dirs.work_dir);
-    const result = runRocInEnv(io, allocator, &env, command.args, command.roc_file, command.file_path_mode, command.app_args, command.stdin, child_timeout_ms) catch |err| {
+    const result = runCommandInEnv(io, allocator, &env, command, child_timeout_ms) catch |err| {
         const msg = std.fmt.allocPrint(allocator, "run spawn error: {}", .{err}) catch "run spawn error";
         return addPreservedWorkDirMessage(allocator, .{
             .status = .infra_error,
@@ -7882,6 +7952,21 @@ fn runRocInEnv(
         .stdin = stdin,
         .timeout_ms = timeout_ms,
     });
+}
+
+/// Run a command case's `roc` invocation, in the directory it names if it
+/// names one.
+fn runCommandInEnv(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    command: CommandCase,
+    timeout_ms: u64,
+) CliRunnerError!std.process.RunResult {
+    const cwd = command.cwd orelse
+        return runRocInEnv(io, allocator, env, command.args, command.roc_file, command.file_path_mode, command.app_args, command.stdin, timeout_ms);
+    const argv = try buildRocArgv(allocator, command.args, command.roc_file, command.file_path_mode, command.app_args);
+    return runRawInEnv(io, allocator, env, argv, try absoluteFromProjectRoot(allocator, cwd), command.stdin, timeout_ms);
 }
 
 /// The fixture tree is read-only, and `roc build` and `roc docs` write their
@@ -8355,6 +8440,7 @@ fn runCustomCase(
         .glue_dev_without_temp_env => customGlueDevWithoutTempEnv(io, allocator, &env, &timer, timeout_ms),
         .glue_c_header => customGlueCHeader(io, allocator, &env, &timer, timeout_ms),
         .glue_c_header_compiles => customGlueCHeaderCompiles(io, allocator, &env, &timer, timeout_ms),
+        .glue_c_boxed_enum_record_field => customGlueCBoxedEnumRecordField(io, allocator, &env, &timer, timeout_ms),
         .glue_zig => customGlueZig(io, allocator, &env, &timer, timeout_ms),
         .glue_zig_compiles => customGlueZigCompiles(io, allocator, &env, &timer, timeout_ms),
         .glue_zig_opaque_box => customGlueZigOpaqueBox(io, allocator, &env, &timer, timeout_ms),
@@ -8391,6 +8477,7 @@ fn runCustomCase(
         .glue_symbols_zig => customGlueSymbolsZig(io, allocator, &env, &timer, timeout_ms),
         .glue_symbols_c => customGlueSymbolsC(io, allocator, &env, &timer, timeout_ms),
         .glue_single_tag_multi_payload => customGlueSingleTagMultiPayload(io, allocator, &env, &timer, timeout_ms),
+        .glue_tag_discriminant_padding => customGlueTagDiscriminantPadding(io, allocator, &env, &timer, timeout_ms),
         .glue_zero_sized_values => customGlueZeroSizedValues(io, allocator, &env, &timer, timeout_ms),
         .glue_opaque_ownership => customGlueOpaqueOwnership(io, allocator, &env, &timer, timeout_ms),
         .glue_application_only_requires => customGlueApplicationOnlyRequires(io, allocator, &env, &timer, timeout_ms),
@@ -8469,7 +8556,7 @@ fn runRocAndCheck(
 ) ?TestResult {
     const child_timeout_ms = childCommandTimeoutMs(timer, timeout_ms) orelse
         return timeoutFailure(allocator, timer, .run, "case timeout exhausted before command started");
-    const result = runRocInEnv(io, allocator, env, command.args, command.roc_file, command.file_path_mode, command.app_args, command.stdin, child_timeout_ms) catch |err|
+    const result = runCommandInEnv(io, allocator, env, command, child_timeout_ms) catch |err|
         return customInfraFailure(allocator, timer, "run spawn error: {}", .{err});
 
     if (checkCommandExpectation(allocator, result, command)) |message| {
@@ -19479,7 +19566,7 @@ fn captureRocRun(
 ) CapturedRocRun {
     const child_timeout_ms = childCommandTimeoutMs(timer, timeout_ms) orelse
         return .{ .failure = timeoutFailure(allocator, timer, .run, "case timeout exhausted before command started") };
-    const result = runRocInEnv(io, allocator, env, command.args, command.roc_file, command.file_path_mode, command.app_args, command.stdin, child_timeout_ms) catch |err|
+    const result = runCommandInEnv(io, allocator, env, command, child_timeout_ms) catch |err|
         return .{ .failure = customInfraFailure(allocator, timer, "run spawn error: {}", .{err}) };
 
     if (checkCommandExpectation(allocator, result, command)) |message| {
@@ -23542,6 +23629,30 @@ fn customGlueMutuallyRecursiveGenerics(io: std.Io, allocator: Allocator, env: *c
     return null;
 }
 
+fn customGlueTagDiscriminantPadding(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    // Issue 13716: on 64-bit targets `Try(Dec, Str)` has a 24-byte `Str`
+    // payload and a 16-byte, 16-aligned `Dec` payload. Roc places the
+    // discriminant at offset 24, inside the payload's alignment padding, so the
+    // whole union is 32 bytes. Every generator must describe that layout; each
+    // generated file asserts it, and the Zig checks below state it again.
+    if (checkGlueOutput(io, allocator, env, timer, timeout_ms, "test/glue/tag-discriminant-padding/main.roc", .{
+        .zig = &.{},
+        .c = &.{},
+        .rust = &.{},
+        .zig_checks =
+        \\const Entry = @typeInfo(@TypeOf(abi.entry_0)).@"fn".return_type.?;
+        \\comptime {
+        \\    if (@sizeOf(usize) == 8) {
+        \\        if (@sizeOf(Entry) != 32) @compileError("Try(Dec, Str) must be 32 bytes on 64-bit targets");
+        \\        if (@alignOf(Entry) != 16) @compileError("Try(Dec, Str) must be 16-aligned on 64-bit targets");
+        \\        if (@offsetOf(Entry, "tag") != 24) @compileError("Try(Dec, Str) must store its tag at offset 24 on 64-bit targets");
+        \\    }
+        \\}
+        ,
+    })) |failure| return failure;
+    return null;
+}
+
 fn customGlueSingleTagMultiPayload(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
     // Issue 13348: a union with one tag stores no discriminant, so the host
     // holds exactly its payloads. With several payloads that is a struct of
@@ -24167,6 +24278,53 @@ fn customGlueCHeader(io: std.Io, allocator: Allocator, env: *const CaseEnv, time
         return customInfraFailure(allocator, timer, "failed to read expected C header: {}", .{err});
     if (!std.mem.eql(u8, generated, expected)) {
         return customFailure(allocator, timer, "generated C header mismatch: expected {d} bytes, got {d}", .{ expected.len, generated.len });
+    }
+    return null;
+}
+
+fn customGlueCBoxedEnumRecordField(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    // Repro for https://github.com/roc-lang/roc/issues/13726
+    // A record holding `Box([A, B])` names the payload-free union's typedef in
+    // its struct body, so the generated header must declare that typedef before
+    // the struct and compile cleanly with a C compiler.
+    const output_dir = createWorkSubdir(io, allocator, env, "c-boxed-enum-record-field-out") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create glue output dir: {}", .{err});
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "glue", "src/glue/src/CGlue.roc", output_dir, "test/glue/boxed-enum-record-field/main.roc" },
+        .not_contains = &.{ .{ .stream = .stderr, .text = "PANIC" }, .{ .stream = .stderr, .text = "unreachable" } },
+    })) |failure| return failure;
+
+    const test_c_content =
+        \\#include "roc_platform_abi.h"
+        \\int main(void) { return 0; }
+        \\
+    ;
+    const test_c_path = std.fs.path.join(allocator, &.{ output_dir, "check.c" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate test C path: {}", .{err});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = test_c_path, .data = test_c_content }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write test C file: {}", .{err});
+    const include_flag = std.fmt.allocPrint(allocator, "-I{s}", .{output_dir}) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate include flag: {}", .{err});
+
+    for ([_][]const u8{ "x86_64-linux-musl", "wasm32-freestanding" }) |target| {
+        const object_name = std.fmt.allocPrint(allocator, "check-{s}.o", .{target}) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate object name: {}", .{err});
+        const object_path = std.fs.path.join(allocator, &.{ output_dir, object_name }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate object path: {}", .{err});
+        if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{
+            "zig",
+            "cc",
+            "-c",
+            "-std=c11",
+            "-Wall",
+            "-Werror",
+            "-target",
+            target,
+            include_flag,
+            test_c_path,
+            "-o",
+            object_path,
+        }, project_root_path, .{ .args = &.{} })) |failure| return failure;
     }
     return null;
 }
