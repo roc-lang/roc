@@ -2732,8 +2732,9 @@ test "SafeMultiList serialization records a byte-zero offset as zero" {
 }
 
 test "SafeList is a pointer, a u32 length and a u32 capacity" {
-    try testing.expectEqual(@as(usize, 16), @sizeOf(SafeList(u64)));
-    try testing.expectEqual(@as(usize, 16), @sizeOf(SafeList(u8)));
+    const expected = @sizeOf(usize) + 2 * @sizeOf(u32);
+    try testing.expectEqual(expected, @sizeOf(SafeList(u64)));
+    try testing.expectEqual(expected, @sizeOf(SafeList(u8)));
 }
 
 test "SafeList borrowed: reads and in-place writes use the borrowed memory" {
@@ -2937,7 +2938,7 @@ const borrow_rows = [_]BorrowRow{
 };
 
 test "SafeMultiList is a pointer, a u32 length and a u32 capacity word" {
-    try testing.expectEqual(@as(usize, 16), @sizeOf(SafeMultiList(BorrowRow)));
+    try testing.expectEqual(@sizeOf(usize) + 2 * @sizeOf(u32), @sizeOf(SafeMultiList(BorrowRow)));
 }
 
 test "SafeMultiList borrowed: deserializeInto marks the list borrowed and reads in place" {
