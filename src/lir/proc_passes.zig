@@ -16,6 +16,7 @@ const Trmc = @import("trmc.zig");
 const PruneJoinParams = @import("prune_join_params.zig");
 const ScalarizeJoins = @import("scalarize_joins.zig");
 const LoopAppendPromote = @import("loop_append_promote.zig");
+const OwnedQueryGate = @import("owned_query_gate.zig");
 const RangeProve = @import("range_prove.zig");
 const BoxReuse = @import("box_reuse.zig");
 const TagCaseFusion = @import("tag_case_fusion.zig");
@@ -190,6 +191,9 @@ const TaskContext = struct {
     /// Static data reads the compile-time value guards will guard; see
     /// `runSegmentTimed`.
     guarded_reads: ?*const std.DynamicBitSetUnmanaged = null,
+    /// Shared bottom-up call-graph summary for `list_owned_unique` gating
+    /// during `.loop_append`.
+    owned_gate_callees: ?*const OwnedQueryGate.CalleeSummary = null,
     shard: ?LirStore = null,
     failed: bool = false,
     completed: bool = false,
@@ -275,7 +279,7 @@ const TaskContext = struct {
             },
             .prune_join_params => try PruneJoinParams.runProc(shard, self.proc, scratch_allocator, self.guarded_reads),
             .scalarize => try ScalarizeJoins.runProcWithScratch(shard, self.layouts, self.proc, try laneScratch(ScalarizeJoins.LaneScratch, lane)),
-            .loop_append => try LoopAppendPromote.runProcInLane(shard, self.layouts, self.proc, try laneScratch(LoopAppendPromote.LaneScratch, lane), analysis.?),
+            .loop_append => try LoopAppendPromote.runProcInLane(shard, self.layouts, self.proc, try laneScratch(LoopAppendPromote.LaneScratch, lane), analysis.?, self.owned_gate_callees),
             .range => {
                 var joins = BodyClone.JoinParamIndex.init(scratch_allocator);
                 defer joins.deinit();
@@ -412,6 +416,18 @@ pub fn runSegmentTimed(
     }
     if (timing) |active| active.prepare_ns[leader] +|= active.since(segment_started);
     if (contexts.items.len == 0) return;
+
+    const has_loop_append = for (phases) |phase| {
+        if (phase == .loop_append) break true;
+    } else false;
+    var owned_gate_callees: ?OwnedQueryGate.CalleeSummary = if (has_loop_append)
+        try OwnedQueryGate.CalleeSummary.init(store, allocator)
+    else
+        null;
+    defer if (owned_gate_callees) |*summary| summary.deinit(allocator);
+    if (owned_gate_callees) |*summary| {
+        for (contexts.items) |*context| context.owned_gate_callees = summary;
+    }
 
     // Only the coordinator scans the segment's identity domain. Workers
     // reserve fresh joins above this boundary; ordered commit rebases only

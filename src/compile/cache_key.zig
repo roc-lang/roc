@@ -50,7 +50,7 @@ pub const CanonicalizedCacheKeyInput = struct {
 pub fn canonicalizedModuleCacheKey(input: CanonicalizedCacheKeyInput) CanonicalizedModuleCacheKey {
     var hasher = Sha256.init(.{});
     hasher.update("roc-canonicalized-module-key-v3");
-    hasher.update(&@import("build_options").compiler_compatibility_hash);
+    hasher.update(&@import("compiler_identity").compiler_compatibility_hash);
     hasher.update(&input.entry_version_hash);
     hashLengthPrefixed(&hasher, input.compiler_version);
     hashLengthPrefixed(&hasher, input.module_basename);
@@ -163,7 +163,7 @@ test "canonicalized module cache key reads the source through its digest alone" 
 
     var expected = Sha256.init(.{});
     expected.update("roc-canonicalized-module-key-v3");
-    expected.update(&@import("build_options").compiler_compatibility_hash);
+    expected.update(&@import("compiler_identity").compiler_compatibility_hash);
     expected.update(&input.entry_version_hash);
     hashLengthPrefixed(&expected, input.compiler_version);
     hashLengthPrefixed(&expected, input.module_basename);

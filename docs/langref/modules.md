@@ -630,6 +630,83 @@ x64win: { inputs: ["host.lib", app, "startup.lib", "ucrtbase.lib", "kernel32.lib
 
 An import library can be generated from a module-definition file with `zig dlltool -m i386:x86-64 -d kernel32.def -l kernel32.lib`. Because no input comes from an installed toolchain, a Windows target builds the same on a machine without Visual Studio and when cross-compiling.
 
+#### Isolated Hosts {#isolated-hosts}
+
+`roc test` runs each [`expect!`](statements#effectful-expect) in a process of its own, and that
+process needs a host. The usual host won't do, because its entry point runs the application's
+`main!`, and a test isn't the application. So a platform that wants its users to be able to write
+`expect!` provides a second build of its host, called an _isolated host_, and says in `targets`
+which files it's made of:
+
+```roc
+targets: {
+    inputs_dir: "targets/",
+    isolated: {
+        "libhost.a": "libhost_isolated.a",
+        "host.lib": "host_isolated.lib",
+    },
+    x64musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"] },
+    arm64mac: { inputs: ["libhost.a", app] },
+    x64win: { inputs: ["host.lib", app, "ucrtbase.lib", "kernel32.lib", "ntdll.lib"] },
+}
+```
+
+Each entry in `isolated` names one of the files in `inputs` and the file that takes its place when
+`roc test` links a test process. Every target that lists the file on the left gets the
+substitution, and all its other inputs stay as they are. Here, the three targets all support
+`expect!`, and none of them had to write out their inputs twice.
+
+A target whose isolated link is different enough that substitutions don't cover it can list the
+whole thing instead, using `isolated_inputs`:
+
+```roc
+arm64mac: { inputs: ["libhost.a", app], isolated_inputs: ["libtest_host.a", app, "libextra.a"] },
+```
+
+A target supports `expect!` if at least one `isolated` entry applies to it, or if it has
+`isolated_inputs`. A platform where no target does is a platform without an isolated host.
+
+- An `isolated` entry whose left side isn't an input of any target gives an "Invalid Isolated
+  Inputs" error, because it would otherwise be a typo that quietly turns off `expect!`.
+- Both sides have to be file names in `inputs_dir`, the same as any other input, and a file can't
+  be replaced by itself or listed twice.
+
+The isolated files are only ever linked by `roc test`. `roc build` and `roc run` never see them, so
+nothing a platform puts in its isolated host costs its users anything in the programs they ship.
+
+The isolated host is a complete host: it provides the same hosted functions and the same memory
+management functions as the regular one. It differs in its entry point. Instead of calling the
+application's `main!`, it does whatever setup its hosted functions rely on, calls
+`roc_isolated_run` once, and then cleans up:
+
+```c
+extern bool roc_isolated_run(void);
+
+int main(void) {
+    host_setup();
+    bool finished = roc_isolated_run();
+    host_teardown(finished);
+    return 0;
+}
+```
+
+`roc_isolated_run` takes no arguments. It's defined by the compiler in every isolated link, it
+runs the one `expect!` this process was started for, and it reports the result back to `roc test`
+on its own. It returns `true` when the test ran to completion (whether it passed or failed), and
+`false` when the test crashed. After a crash, whatever memory the test had allocated was never
+freed, so a host that checks for leaks when it cleans up should skip that check.
+
+> Note that the host's `roc_dbg` and `roc_expect_failed` aren't called in an isolated process, and
+> its `roc_crashed` usually isn't either. `roc test` collects those itself so that it can report
+> them alongside the test they came from. The host still has to define them, since the same hosted
+> functions and builtins link against them. `roc_crashed` is still called, after `roc test` has
+> recorded the crash, when there's no way to return from `roc_isolated_run`: the crash happened on a
+> thread other than the one that called it, or the program couldn't be loaded at all. As always,
+> `roc_crashed` must not return.
+
+The process should exit with status 0 unless the host itself ran into trouble. `roc test` reports
+any other exit status, or the process dying to a signal, as a failure of that test.
+
 ### Hosted type modules
 
 A platform's type modules can declare _hosted_ functions, which are implemented by the platform's
@@ -663,6 +740,7 @@ Hosted functions have a few restrictions:
 - They must be [effectful functions](functions#effectful-functions) (with `=>` in their types), because the compiler can't run host code during [compile-time evaluation](compile-time).
 - Every hosted function declaration must be listed in the platform's `hosted` section; otherwise, there would be no host function for calls to it to reach.
 - Type variables in a hosted function's type can only appear inside a `Box`. A `Box` is always a pointer at runtime no matter what it contains, so this lets a single host function work for every type the variable could be.
+- If a type variable appears in what a hosted function gives back, the host has to be able to get a value of that type from what the function is given. Each call chooses the variable's type and the host never learns which type was chosen, so the host can only give back a value of that type if the call gave it one. For example, `take! : Str => Box(a)` is not allowed, but `take! : Box(a) => Box(a)` is, and so is `get! : Capability(a) => Box(a)`, where `Capability(a)` is a handle whose type says which type the host is holding for it. Callbacks count too: if the hosted function takes a callback, the host can get values from that callback's result, but only if it can give the callback its arguments, so `run! : Box(({} -> Box(a))) => Box(a)` is allowed but `run! : Box((Box(a) -> Box(a))) => Box(a)` isn't.
 
 ## Application Modules
 
