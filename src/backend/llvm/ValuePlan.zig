@@ -711,6 +711,9 @@ element_nodes: std.AutoHashMapUnmanaged(u32, LocalId) = .empty,
 /// By statement, the owner placed in a list's allocation whose bytes the
 /// statement writes first.
 element_starts: std.AutoHashMapUnmanaged(u32, LocalId) = .empty,
+/// The stack-plan nodes that can reach the host, in position order; filled
+/// only while elements are placed.
+host_nodes: std.ArrayList(u32) = .empty,
 /// Locals whose definition the procedure's `ret` of them follows directly,
 /// which may live in the caller's result storage.
 result_candidates: std.ArrayList(LocalId) = .empty,
@@ -795,6 +798,7 @@ pub fn deinit(self: *Self) void {
     self.element_owners.deinit(self.allocator);
     self.element_nodes.deinit(self.allocator);
     self.element_starts.deinit(self.allocator);
+    self.host_nodes.deinit(self.allocator);
     self.copy_stmts.deinit(self.allocator);
     self.copy_nodes.deinit(self.allocator);
     self.result_candidates.deinit(self.allocator);
@@ -953,6 +957,7 @@ pub fn clear(self: *Self) void {
     self.element_owners.clearRetainingCapacity();
     self.element_nodes.clearRetainingCapacity();
     self.element_starts.clearRetainingCapacity();
+    self.host_nodes.clearRetainingCapacity();
     self.result_candidates.clearRetainingCapacity();
     self.result_writes.clearRetainingCapacity();
     self.max_str_parts = 0;
@@ -979,7 +984,9 @@ pub fn clear(self: *Self) void {
 /// `carries(target, value)` (a whole-value write of `value` into `target`
 /// copies exactly `target`'s storage), `slotSize(local)` (the bytes of a
 /// memory local's storage), `storesElement(list, local)` (a list literal
-/// `list` stores exactly `local`'s storage as an element), `returnAccess()`
+/// `list` stores exactly `local`'s storage as an element),
+/// `reachesHost(stmt)` (executing `stmt` can reach the host other than
+/// through its allocator, so no allocation moves across it), `returnAccess()`
 /// (how a `ret` reads its value), and `resultStorage(local)` (the procedure
 /// writes its result through the caller's result pointer, in `local`'s
 /// layout).
@@ -1370,10 +1377,21 @@ fn planMemory(self: *Self, store: *const LirStore, stack: *StackPlan, params: Lo
 /// storage group is in the literal's straight-line block and no later than
 /// the literal, so the allocation dominates each access, no path leaves
 /// between the allocation and the literal except by crashing, and nothing
-/// reads the element's bytes once the list owns them. An element computed in
-/// an earlier block, or read after the literal, keeps its slot and is copied.
+/// reads the element's bytes once the list owns them. The host sees when a
+/// program allocates, so no statement from an element's first write to the
+/// literal can reach the host. An element computed in an earlier block or
+/// before such a statement, or read after the literal, keeps its slot and is
+/// copied.
 fn placeElements(self: *Self, stack: *const StackPlan, ops: anytype) Allocator.Error!void {
     if (self.element_candidates.items.len == 0) return;
+    for (self.planned.items) |stmt| {
+        if (ops.reachesHost(stmt)) try self.host_nodes.append(self.allocator, self.indexes.nodeOf(stmt).?);
+    }
+    std.mem.sortUnstable(u32, self.host_nodes.items, stack, struct {
+        fn before(plan_: *const StackPlan, a: u32, b: u32) bool {
+            return plan_.nodePosition(a) < plan_.nodePosition(b);
+        }
+    }.before);
     const accesses = stack.sortedAccesses();
     for (self.element_candidates.items) |candidate| {
         const owner = self.storageRoot(candidate.value);
@@ -1385,6 +1403,7 @@ fn placeElements(self: *Self, stack: *const StackPlan, ops: anytype) Allocator.E
         if (accesses[span.end - 1].node != literal) continue;
         if ((try self.element_owners.getOrPut(self.allocator, @backingInt(owner))).found_existing) continue;
         const first = self.groupStartBefore(stack, accesses, owner, literal) orelse continue;
+        if (self.reachesHostBetween(stack, first, literal)) continue;
         self.places.items[@backingInt(owner)] = .{ .element = candidate.element };
         try self.element_nodes.putNoClobber(self.allocator, first, owner);
     }
@@ -1393,6 +1412,20 @@ fn placeElements(self: *Self, stack: *const StackPlan, ops: anytype) Allocator.E
         const owner = self.element_nodes.get(self.indexes.nodeOf(stmt).?) orelse continue;
         try self.element_starts.putNoClobber(self.allocator, @backingInt(stmt), owner);
     }
+}
+
+/// Whether a node from `first` up to `last`, a later node of its block, can
+/// reach the host.
+fn reachesHostBetween(self: *const Self, stack: *const StackPlan, first: u32, last: u32) bool {
+    const Bound = struct {
+        stack: *const StackPlan,
+        position: u32,
+        fn order(bound: @This(), node: u32) std.math.Order {
+            return std.math.order(bound.position, bound.stack.nodePosition(node));
+        }
+    };
+    const at = std.sort.lowerBound(u32, self.host_nodes.items, Bound{ .stack = stack, .position = stack.nodePosition(first) }, Bound.order);
+    return at < self.host_nodes.items.len and stack.nodePosition(self.host_nodes.items[at]) < stack.nodePosition(last);
 }
 
 /// The node that first writes the bytes of `owner`'s storage group, when
@@ -2063,6 +2096,10 @@ const TestOps = struct {
         return 8;
     }
 
+    pub fn reachesHost(self: TestOps, stmt: CFStmtId) bool {
+        return self.store.getCFStmt(stmt) == .debug;
+    }
+
     pub fn storesElement(self: TestOps, _: LocalId, local: LocalId) bool {
         return self.parts and !self.isCandidate(local);
     }
@@ -2263,6 +2300,9 @@ test "a local live into a shared continuation from two arms merges there" {
         }
         pub fn slotSize(self: @This(), local: LocalId) u32 {
             return self.inner.slotSize(local);
+        }
+        pub fn reachesHost(self: @This(), stmt: CFStmtId) bool {
+            return self.inner.reachesHost(stmt);
         }
         pub fn storesElement(self: @This(), list: LocalId, local: LocalId) bool {
             return self.inner.storesElement(list, local);
@@ -2484,6 +2524,23 @@ test "a list literal copies an element it holds twice and one read after it" {
     try std.testing.expect(!value_plan.isListElement(twice, .{ .list = build, .index = 2 }));
     try std.testing.expect(value_plan.place(kept) == .slot);
     try std.testing.expectEqual(null, value_plan.elementStart(make_kept));
+}
+
+test "a list literal copies an element computed before a statement that can reach the host" {
+    var fixture = try ListFixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    const early = try fixture.local();
+    const late = try fixture.local();
+    const result = try fixture.local();
+    const build = try fixture.list(result, &.{ early, late }, try fixture.ret(result));
+    const make_late = try fixture.call(late, build);
+    const debug = try fixture.store.addCFStmt(.{ .debug = .{ .message = fixture.input, .next = make_late } }, .test_fixture);
+    var value_plan = try fixture.plan(try fixture.call(early, debug));
+    defer value_plan.deinit();
+
+    try std.testing.expect(value_plan.place(early) == .slot);
+    try std.testing.expectEqual(ListElement{ .list = build, .index = 1 }, value_plan.place(late).element);
+    try std.testing.expectEqual(late, value_plan.elementStart(make_late).?);
 }
 
 test "a list literal copies an element computed in an earlier block" {

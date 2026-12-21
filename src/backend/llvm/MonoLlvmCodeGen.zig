@@ -294,6 +294,9 @@ pub const MonoLlvmCodeGen = struct {
     /// Per proc, whether it is marked always-inline; see
     /// `computeInlineEverywhere`.
     inline_everywhere: std.ArrayList(bool) = .empty,
+    /// The procedures that can reach the host other than through its
+    /// allocator, which a list literal's allocation may not move across.
+    host_reach: lir.HostReach.Summary = .{},
     /// Set when compiling for a wasm platform that reserves low memory, whose
     /// stack sits above static data where nothing traps an overflow, so
     /// generated code checks the stack bounds; see `emitStackCheck`.
@@ -791,6 +794,7 @@ pub const MonoLlvmCodeGen = struct {
         self.frame_runs.deinit(self.allocator);
         self.frame_callable_locals.deinit(self.allocator);
         self.inline_everywhere.deinit(self.allocator);
+        self.host_reach.deinit(self.allocator);
         self.stack_check_procs.deinit(self.allocator);
         self.local_slot_storage.deinit(self.allocator);
         self.value_plan.deinit();
@@ -1922,6 +1926,9 @@ pub const MonoLlvmCodeGen = struct {
     fn compileProcSpecs(self: *MonoLlvmCodeGen, procs: []const LirProcSpec, entrypoints: []const Entrypoint) Error!void {
         try self.ensureLocalScratch();
         try self.computeInlineEverywhere(procs, entrypoints);
+        self.host_reach.deinit(self.allocator);
+        self.host_reach = .{};
+        self.host_reach = try lir.HostReach.compute(self.allocator, self.store);
         if (self.stack_checks) try self.computeStackCheckProcs(procs);
         try self.computeTailScratch(procs);
         const order = try self.procEmitOrder(procs);
@@ -3315,6 +3322,12 @@ pub const MonoLlvmCodeGen = struct {
 
         pub fn slotSize(self: PlanOps, local: LocalId) u32 {
             return self.codegen.sizeAlignOf(self.codegen.localLayout(local)).size;
+        }
+
+        /// Whether executing `stmt` can reach the host other than through
+        /// its allocator.
+        pub fn reachesHost(self: PlanOps, stmt: CFStmtId) bool {
+            return self.codegen.host_reach.stmtReachesHost(self.codegen.store, self.codegen.store.getCFStmt(stmt));
         }
 
         /// A list literal stores an element as exactly its storage when the

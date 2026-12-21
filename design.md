@@ -33152,10 +33152,14 @@ and is an immutable, non-parameter memory local outside deferred captures, and
 when every access of the group is in the literal's straight-line block and no
 later than the literal. The allocation then dominates every access, no path
 between it and the literal leaves without building the list except by crashing,
-and nothing reads the item's bytes once the list owns them. An item computed in
-an earlier block (a branch in a later item ends the block), one read after the
-literal, and the second use of a local the literal holds twice are copied from
-their own slots. Without this, every item of a literal has a slot live from its
+and nothing reads the item's bytes once the list owns them. A host sees when a
+program allocates relative to the calls it makes, so no statement from the
+item's first write to the literal can reach the host: `src/lir/host_reach.zig`
+summarizes, over the whole program, which procedures can call a hosted,
+external or unnamed procedure or report a `dbg` or an `expect`. An item
+computed before such a statement or in an earlier block (a branch in a later
+item ends the block), one read after the literal, and the second use of a local
+the literal holds twice are copied from their own slots. Without this, every item of a literal has a slot live from its
 definition to the literal, so a literal's items are all live at once, and
 LLVM's register allocation and stack slot coloring take time that grows faster
 than their number.
