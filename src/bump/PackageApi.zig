@@ -63,6 +63,13 @@ pub const Item = struct {
         /// needs a default branch. Always false for an opaque type, whose
         /// tags no consumer can match on.
         non_exhaustive: bool = false,
+        /// The declaration asks the compiler to derive at least one method
+        /// (`is_eq : _`). A derived method's requirements on the type's
+        /// parameters follow from the payloads that use them, which its
+        /// published item does not show, so `keepsNonExhaustiveTags` reads
+        /// this. The derived methods themselves are value items, so this is
+        /// not part of the canonical form.
+        derives_methods: bool = false,
         /// The declared backing type. Null iff `is_opaque`: an opaque type's
         /// backing is invisible to consumers, so changing it is patch-level
         /// by construction.
@@ -398,12 +405,13 @@ pub fn writeItemSExpr(self: *const PackageApi, gpa: std.mem.Allocator, item: Ite
 
 /// Whether `new_item` accepts every program `old_item`, a transparent
 /// non-exhaustive nominal type of `old`, accepted: both are transparent
-/// nominal types with the same parameters, every tag `old_item` lists is in
-/// `new_item` with the same payload, and `new_item` lists tags or is
-/// exhaustive. Every match on `old_item` has a default branch and only an
-/// open tag row could hold its values, so neither a tag it gains nor losing
-/// its `..` turns an accepted use into a rejected one (design.md
-/// "Non-Exhaustive Nominal Tag Unions").
+/// nominal types with the same parameters, and every tag `old_item` lists is
+/// in `new_item` with the same payload. Every match on `old_item` has a
+/// default branch and only an open tag row could hold its values, so neither
+/// a tag it gains nor losing its `..` turns an accepted use into a rejected
+/// one (design.md "Non-Exhaustive Nominal Tag Unions"). When `new_item`
+/// derives methods, a tag it gains must not use a parameter, since a derived
+/// method requires of each parameter what the payloads using it need.
 pub fn keepsNonExhaustiveTags(old: *const PackageApi, gpa: std.mem.Allocator, old_item: Item, new: *const PackageApi, new_item: Item) std.mem.Allocator.Error!bool {
     const old_nominal = switch (old_item.kind) {
         .nominal => |nominal| nominal,
@@ -423,12 +431,55 @@ pub fn keepsNonExhaustiveTags(old: *const PackageApi, gpa: std.mem.Allocator, ol
     // Both lists are sorted by name.
     var new_i: usize = 0;
     for (old_tags) |old_tag| {
-        while (new_i < new_tags.len and std.mem.order(u8, new_tags[new_i].name, old_tag.name) == .lt) new_i += 1;
+        while (new_i < new_tags.len and std.mem.order(u8, new_tags[new_i].name, old_tag.name) == .lt) {
+            if (new_nominal.derives_methods and try new.tagUsesVariable(gpa, new_tags[new_i])) return false;
+            new_i += 1;
+        }
         if (new_i == new_tags.len or !std.mem.eql(u8, new_tags[new_i].name, old_tag.name)) return false;
         if (!try sameCanonicalTypes(old, gpa, old_tag.args, new, new_tags[new_i].args)) return false;
         new_i += 1;
     }
+    for (new_tags[new_i..]) |added| {
+        if (new_nominal.derives_methods and try new.tagUsesVariable(gpa, added)) return false;
+    }
     return true;
+}
+
+/// Whether a type variable occurs anywhere in `tag`'s payload.
+fn tagUsesVariable(self: *const PackageApi, gpa: std.mem.Allocator, tag: Tag) std.mem.Allocator.Error!bool {
+    var visited = collections.DenseMapUnmanaged(TypeId, void).empty;
+    defer visited.deinit(gpa);
+    var pending = std.ArrayListUnmanaged(TypeId).empty;
+    defer pending.deinit(gpa);
+    try pending.appendSlice(gpa, tag.args);
+    while (pending.pop()) |id| {
+        if ((try visited.getOrPut(gpa, id)).found_existing) continue;
+        switch (self.getType(id).*) {
+            .variable => return true,
+            .function => |function| {
+                try pending.appendSlice(gpa, function.args);
+                try pending.append(gpa, function.ret);
+            },
+            .record => |record| {
+                for (record.fields) |field| {
+                    try pending.append(gpa, field.ty);
+                    switch (field.kind) {
+                        .undetermined => |kind_var| try pending.append(gpa, kind_var),
+                        .required, .optional, .defaulted => {},
+                    }
+                }
+                if (record.ext) |ext| try pending.append(gpa, ext);
+            },
+            .tuple => |elems| try pending.appendSlice(gpa, elems),
+            .tag_union => |tag_union| {
+                for (tag_union.tags) |inner| try pending.appendSlice(gpa, inner.args);
+                if (tag_union.ext) |ext| try pending.append(gpa, ext);
+            },
+            .named => |named| try pending.appendSlice(gpa, named.args),
+            .empty_record, .empty_tag_union => {},
+        }
+    }
+    return false;
 }
 
 /// Whether `old_types` of `old` and `new_types` of `new` have the same
