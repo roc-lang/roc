@@ -40208,6 +40208,8 @@ test "nominal occurrences with separate box payload capabilities are one type" {
 
     const empty = try appendExplicitCheckedTypePayload(allocator, &store, .empty_record);
     const empty_union = try appendExplicitCheckedTypePayload(allocator, &store, .empty_tag_union);
+    const owner = testCheckedModuleKey(92);
+    const origin = try names.internModuleIdentity(&owner.bytes);
     const holder = try names.internTypeName("Holder");
     // Equal arguments under different ids, then a different argument.
     const elements = [_]CheckedTypeId{ empty, empty, empty_union };
@@ -40218,8 +40220,8 @@ test "nominal occurrences with separate box payload capabilities are one type" {
         occurrence.* = try store.reserveSyntheticTypeRoot(allocator);
         try store.fillSyntheticTypeRoot(allocator, occurrence.*, .{ .nominal = .{
             .name = holder,
-            .origin_module = @fromBackingInt(@intCast(0)),
-            .owner_module = .{},
+            .origin_module = origin,
+            .owner_module = owner.digest(),
             .source_decl = 1,
             .is_opaque = false,
             .representation = .{ .local_box_payload_capability = .{ .capability = @fromBackingInt(@intCast(index)) } },
