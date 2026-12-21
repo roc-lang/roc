@@ -175,7 +175,9 @@ test "Linux default platform reuses freed slots" {
 test "Linux default platform reports out of memory for every length near half the address space" {
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
     const half = @as(usize, 1) << (@bitSizeOf(usize) - 1);
-    var length: usize = half - 64;
+    // A 32-bit process on a 64-bit kernel can map half its address space, so
+    // there only lengths whose 8-byte header takes them past it must fail.
+    var length: usize = if (comptime @bitSizeOf(usize) == 32) half - 7 else half - 64;
     while (length <= half) : (length += 1) {
         const result = try runInChild(allocateHuge, length);
         errdefer std.debug.print("roc_alloc length: {d}\n", .{length});
