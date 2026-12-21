@@ -359,10 +359,10 @@ pub const Descriptor = struct {
         bounded_row_ext: bool = false,
         deferred_callable: bool = false,
         annotation_tag_ext: bool = false,
-        /// Only ever set on an empty tag union.
-        unlisted_tags_tail: bool = false,
         /// `FlexBits` on a flex, `OtherBits` on every other kind.
         by_kind: u5 = 0,
+        /// Only ever set on an empty tag union.
+        unlisted_tags_tail: bool = false,
 
         /// The bits shared by kind, as a flex holds them.
         pub fn flexBits(self: FlagBits) FlexBits {
