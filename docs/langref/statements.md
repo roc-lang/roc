@@ -286,6 +286,69 @@ calls, or inside a method that `==` or a [parser](parsers) calls. An `expect` th
 containing an error, but never reaches the part with the error, runs as usual. The error itself is
 reported once. See [Code With Errors](compile-time#code-with-errors).
 
+### `expect!` {#effectful-expect}
+
+A top-level `expect` can't call [effectful functions](functions#effectful-functions). An
+`expect!` can:
+
+```roc
+greet! = |name| {
+    greeting = "Hello, ${name}!"
+    echo!(greeting)
+    greeting
+}
+
+expect! greet!("Sam") == "Hello, Sam!"
+
+expect! {
+    greeting = greet!("Ada")
+    greeting.starts_with("Hello")
+}
+```
+
+Other than being allowed to run effects, an `expect!` is a test like any other top-level `expect`.
+It has to evaluate to a [`Bool`](../Bool), [`?`](operators#-unwrap-if-ok-early-return-if-err)
+makes it fail when its expression is an `Err`, and a failure shows the values involved.
+
+Only `roc test` runs an `expect!`. `roc check`, `roc build`, and `roc run` check that it compiles,
+and then leave it out of the program. Nothing in it ever runs at compile time.
+
+Each `expect!` runs in a separate [process](https://en.wikipedia.org/wiki/Process_(computing)) of
+its own. That means one test can't see what another one did to memory the host manages, and a
+test that crashes takes down only itself. It doesn't isolate anything outside the process: if two
+tests write to the same file, they're both writing to the same file, and `roc test` runs several
+tests at once (as many as its `--jobs` flag allows).
+
+Whatever a passing `expect!` writes to stdout or stderr is discarded. When one fails, what it
+wrote is shown right above its failure report, along with any [`dbg`](#dbg) output.
+
+Since effects take time and tests of pure functions usually don't, `roc test` has a `--pure` flag
+for choosing which tests to run:
+
+- `--pure=included` runs both `expect` and `expect!`. This is the default.
+- `--pure=only` runs only `expect`.
+- `--pure=excluded` runs only `expect!`.
+
+An `expect!` is only allowed at the top level. This gives an error at compile time:
+
+```roc
+main! = |_args| {
+    expect! 1 == 1 # ERROR! An expect! can only be written at the top level of a module.
+    echo!("Hello, World!")
+    Ok({})
+}
+```
+
+That's because the only thing that runs an `expect!` is `roc test`, and a function body runs
+wherever the function gets called. A plain `expect` is the one that goes inside function bodies.
+
+Running effects in a test needs the platform's cooperation, because the platform's host is what
+implements those effects. A platform opts in by providing an
+[isolated host](modules#isolated-hosts). If your app's platform hasn't done that, writing an
+`expect!` gives a compile-time error from every command (rather than a test that silently never
+runs). A module that's tested without any platform, like a [type module](modules#type-modules) in a
+package, runs its `expect!`s using the same built-in host that provides `echo!`.
+
 ### Inline `expect`
 
 An `expect` inside a function body checks an assumption each time that code runs:

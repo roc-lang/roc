@@ -143,6 +143,13 @@ pub fn validateTargetFilesExist(
         if (try validateTargetSpec(allocator, std_io, spec, files_dir)) |result| {
             return result;
         }
+        // A platform ships its isolated-effects host with the rest of the
+        // target's files.
+        if (spec.isolated()) |isolated_spec| {
+            if (try validateTargetSpec(allocator, std_io, isolated_spec, files_dir)) |result| {
+                return result;
+            }
+        }
     }
 
     return .{ .valid = {} };
