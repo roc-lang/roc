@@ -12866,23 +12866,23 @@ rewrites nothing. The lexical-scope check searches back from the edge through
 structural predecessors and stops at the exit's declaration.
 
 Known-switch folding finishes the phase, after threading, for a tag that
-reaches its match without any edge: `x = Ok(list.append(item))` followed by
-`x ?? list` builds the tag in straight-line code and switches on it. A switch
-whose condition is the discriminant of a tag bound exactly once, read
-through pure local aliases each bound exactly once, becomes the arm that
-discriminant selects, and the other arms become unreachable. A local bound
-once holds its one definition's value wherever it is read, so the rewrite is
-exact. Without it, the arm that keeps the old list reads it, the list is live
-across the append, and a loop copies it every iteration. A selected arm that other statements also reach is taken only when
-it is a bare jump, so no join declaration becomes reachable twice. Folding
-walks nothing of its own: threading's final round, which rewrites nothing,
-leaves an analysis exact for the body as it stands, and that walk also
-records each local's tag, alias, or discriminant definition and every
-switch. Folding creates no tag, so that analysis stays exact for every
-switch it folds. The phase admits a procedure with a switch and either a
-join parameter or a tag build; fusion itself runs only where a join has
-parameters. The dominator tree the lexical-scope check reads is built only in
-a round that has an edge to thread.
+reaches its match without any edge: `x = Ok(list.append(item))` followed by `x
+?? list` builds the tag in straight-line code and switches on it. A switch
+whose condition is the discriminant of a tag bound exactly once, read through
+pure local aliases each bound exactly once, becomes the arm that discriminant
+selects, and the other arms become unreachable. A local bound once holds its
+one definition's value wherever it is read, so the rewrite is exact. Without
+it, the arm that keeps the old list reads it, the list is live across the
+append, and a loop copies it every iteration. A selected arm that other
+statements also reach is taken only when it is a bare jump, so no join
+declaration becomes reachable twice. Folding walks nothing of its own:
+threading's final round, which rewrites nothing, leaves an analysis exact for
+the body as it stands, and that walk also records each local's tag, alias, or
+discriminant definition and every switch. Folding creates no tag, so that
+analysis stays exact for every switch it folds. The phase admits a procedure
+with a switch and either a join parameter or a tag build; fusion itself runs
+only where a join has parameters. The dominator tree the lexical-scope check
+reads is built only in a round that has an edge to thread.
 
 The clone propagates constructor values through ordinary bindings and solves
 loop fixed points over their leaves. As a result, `.none` mode does not rebuild
