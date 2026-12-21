@@ -1,9 +1,9 @@
 //! A `for` loop over a lazy cartesian product built with `Iter.custom`, whose
 //! state holds two iterators (the outer one advanced only at the end of each
-//! row, the inner one restarted from the captured original), fuses the way
-//! the equivalent nested `for` loops over ranges do: no loop in the program
-//! calls a procedure on each item, so `next_item`, `Iter.next`, and the
-//! `Iter.custom` step function are all inlined into the loop.
+//! row, the inner one restarted from the captured original) and whose step
+//! function leaves early with `?`, carries what the equivalent nested `for`
+//! loops over ranges carry: scalars. No loop carries the iterator, the state
+//! tuple, a step result, or a closure from one item to the next.
 //! https://github.com/roc-lang/roc/issues/13841
 
 const std = @import("std");
@@ -63,7 +63,7 @@ const app =
 ;
 
 var loops_found: usize = 0;
-var loop_calls: usize = 0;
+var loop_carried_aggregates: usize = 0;
 
 /// Whether the statements reachable from `start` jump to `target`, which
 /// makes the join `target` a loop with a back edge from its own body.
@@ -83,31 +83,13 @@ fn bodyJumpsTo(store: *const lir.LirStore, start: lir.LIR.CFStmtId, target: lir.
     return false;
 }
 
-/// Counts the procedure calls reachable from a loop's body.
-fn countCallsIn(store: *const lir.LirStore, start: lir.LIR.CFStmtId) std.mem.Allocator.Error!usize {
-    const gpa = std.testing.allocator;
-    var pending: std.ArrayList(lir.LIR.CFStmtId) = .empty;
-    defer pending.deinit(gpa);
-    var visited = collections.DenseMap(lir.LIR.CFStmtId, void).init(gpa);
-    defer visited.deinit();
-    var calls: usize = 0;
-    try pending.append(gpa, start);
-    while (pending.pop()) |id| {
-        if ((try visited.getOrPut(id)).found_existing) continue;
-        switch (store.getCFStmt(id)) {
-            .assign_call, .assign_call_erased => calls += 1,
-            else => {},
-        }
-        try lir.BodyClone.appendSuccessors(store, &pending, id, gpa);
-    }
-    return calls;
-}
-
-/// Counts, across every loop in the program, the calls made from the loop's
-/// body. The nested `for` loops this product stands for make none.
-fn inspectLoops(store: *const lir.LirStore, _: *const layout.Store) harness.LowerToLirHarnessError!void {
+/// Counts the loop-carried parameters, across every loop in the program,
+/// that are records, tag unions, or closures. The iterator, its state tuple,
+/// the `Try` its step function returns, and the step function itself are
+/// each one of those; the counters and bounds they are made of are not.
+fn countLoopCarriedAggregates(store: *const lir.LirStore, layouts: *const layout.Store) harness.LowerToLirHarnessError!void {
     loops_found = 0;
-    loop_calls = 0;
+    loop_carried_aggregates = 0;
     const gpa = std.testing.allocator;
     for (store.getProcSpecs()) |proc| {
         const body = proc.body.get() orelse continue;
@@ -121,15 +103,25 @@ fn inspectLoops(store: *const lir.LirStore, _: *const layout.Store) harness.Lowe
             const stmt = store.getCFStmt(id);
             if (stmt == .join and try bodyJumpsTo(store, stmt.join.body, stmt.join.id)) {
                 loops_found += 1;
-                loop_calls += try countCallsIn(store, stmt.join.body);
+                const params = store.getLocalSpan(stmt.join.params);
+                for (0..collections.GuardedList.borrowLen(params)) |index| {
+                    const param = collections.GuardedList.at(params, index);
+                    const param_layout = layouts.getLayout(store.localLayout(param));
+                    if (param_layout.tag == .struct_ or
+                        param_layout.tag == .tag_union or
+                        param_layout.tag == .closure)
+                    {
+                        loop_carried_aggregates += 1;
+                    }
+                }
             }
             try lir.BodyClone.appendSuccessors(store, &pending, id, gpa);
         }
     }
 }
 
-test "issue 13841: a lazy cartesian product built with Iter.custom fuses like nested loops" {
-    try harness.expectLirInspectionWithOptions(app, .{ .inline_mode = .wrappers }, inspectLoops);
+test "issue 13841: a loop over a lazy cartesian product built with Iter.custom carries only scalars" {
+    try harness.expectLirInspectionWithOptions(app, .{ .inline_mode = .wrappers }, countLoopCarriedAggregates);
     try std.testing.expect(loops_found >= 1);
-    try std.testing.expectEqual(@as(usize, 0), loop_calls);
+    try std.testing.expectEqual(@as(usize, 0), loop_carried_aggregates);
 }
