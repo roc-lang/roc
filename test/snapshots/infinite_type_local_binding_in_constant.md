@@ -143,27 +143,10 @@ n = d.len()
 (can-ir
 	(d-let
 		(p-assign (ident "d"))
-		(e-dispatch-call (method "update") (constraint-fn-var 239)
-			(receiver
-				(e-call (constraint-fn-var 237)
-					(e-lookup-external
-						(builtin))))
-			(args
-				(e-typed-int (value "1") (type "I64"))
-				(e-lambda
-					(args
-						(p-assign (ident "value")))
-					(e-block
-						(s-runtime-error (tag "erroneous_value_expr"))
-						(e-runtime-error (tag "erroneous_value_expr")
-							(e-runtime-error (tag "erroneous_value_use"))
-							(e-runtime-error (tag "erroneous_value_expr"))))))))
+		(e-runtime-error (tag "erroneous_value_expr")))
 	(d-let
 		(p-assign (ident "n"))
-		(e-dispatch-call (method "len") (constraint-fn-var 293)
-			(receiver
-				(e-runtime-error (tag "erroneous_value_use")))
-			(args))))
+		(e-runtime-error (tag "erroneous_value_expr"))))
 ~~~
 # TYPES
 ~~~clojure

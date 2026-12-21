@@ -5,7 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const compile = @import("compile");
 const reporting = @import("reporting");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const CoreCtx = @import("ctx").CoreCtx;
 const Allocator = std.mem.Allocator;
 const base = @import("base");
@@ -43,7 +43,7 @@ pub const DebugFlags = @import("debug.zig").DebugFlags;
 /// Errors that can occur while preparing the syntax check build environment.
 pub const SyntaxBuildEnvError = Allocator.Error || std.Io.Dir.RealPathFileAllocError || eval.BuiltinModules.InitError;
 /// Errors that can occur while preparing a document for syntax checking.
-pub const SyntaxPrepareDocumentError = SyntaxBuildEnvError;
+pub const SyntaxPrepareDocumentError = SyntaxBuildEnvError || uri_util.UriToPathError;
 /// Errors that can occur while checking syntax for a document.
 pub const SyntaxCheckError = SyntaxPrepareDocumentError || error{WriteFailed};
 /// Errors that can occur while answering syntax-backed LSP queries.
@@ -68,6 +68,7 @@ pub fn queryFailureName(err: SyntaxQueryError) Allocator.Error![]const u8 {
         error.FileSystem,
         error.FileTooBig,
         error.InputOutput,
+        error.InvalidUri,
         error.IsDir,
         error.NameTooLong,
         error.NetworkNotFound,
@@ -432,7 +433,7 @@ pub const SyntaxChecker = struct {
         }
     }
 
-    fn documentIdentityFromText(self: *SyntaxChecker, uri: []const u8, text: []const u8) std.mem.Allocator.Error!DocumentIdentity {
+    fn documentIdentityFromText(self: *SyntaxChecker, uri: []const u8, text: []const u8) uri_util.UriToPathError!DocumentIdentity {
         const path = try uri_util.uriToPath(self.allocator, uri);
         defer self.allocator.free(path);
 
@@ -580,7 +581,11 @@ pub const SyntaxChecker = struct {
         self.mutex.lockUncancelable(self.std_io);
         defer self.mutex.unlock(self.std_io);
 
-        const path = try uri_util.uriToPath(self.allocator, uri);
+        // A URI with no path was never checked, so nothing was kept for it.
+        const path = uri_util.uriToPath(self.allocator, uri) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidUri => return,
+        };
         defer self.allocator.free(path);
         const abs_path = try self.realAbsolutePath(path);
         defer if (abs_path) |a| self.allocator.free(a);
@@ -847,7 +852,7 @@ pub const SyntaxChecker = struct {
             .boxy,
         );
         errdefer env.deinit();
-        env.compiler_version = build_options.compiler_compatibility_id;
+        env.compiler_version = compiler_identity.compatibilityId();
         env.source_pin_version = @import("compiler_version").compiler_version;
         env.setFinalizeExecutableArtifacts(false);
 
@@ -894,7 +899,11 @@ pub const SyntaxChecker = struct {
         self.mutex.lockUncancelable(self.std_io);
         defer self.mutex.unlock(self.std_io);
 
-        var build = try self.prepareDocumentBuild(uri, text);
+        // A URI naming no local file is never checked, so it has no checked module.
+        var build = self.prepareDocumentBuild(uri, text) catch |err| switch (err) {
+            error.InvalidUri => return null,
+            else => |e| return e,
+        };
         defer build.deinit();
 
         const module_env = self.getModuleEnvByPathInEnv(build.env, build.absolute_path) orelse return null;
@@ -2070,23 +2079,16 @@ pub const SyntaxChecker = struct {
         };
         self.allocator.free(cache_dir);
 
-        // Write file if it doesn't exist
+        // Write the file if it doesn't exist. Other `roc lsp` processes may
+        // write it at the same time, so each writes a whole unnamed file and
+        // links it into place; the path only ever names a complete copy.
         if (std.Io.Dir.cwd().access(self.std_io, builtin_cache_path, .{})) |_| {
             // Already exists
         } else |_| {
-            // Create parent dirs and write embedded source
-            if (std.fs.path.dirname(builtin_cache_path)) |dir| {
-                std.Io.Dir.cwd().createDirPath(self.std_io, dir) catch {};
+            if (!self.writeBuiltinSource(builtin_cache_path)) {
+                self.allocator.free(builtin_cache_path);
+                return null;
             }
-            const file = std.Io.Dir.cwd().createFile(self.std_io, builtin_cache_path, .{}) catch {
-                self.allocator.free(builtin_cache_path);
-                return null;
-            };
-            defer file.close(self.std_io);
-            file.writeStreamingAll(self.std_io, compiled_builtins.builtin_source) catch {
-                self.allocator.free(builtin_cache_path);
-                return null;
-            };
         }
 
         const module_uri = self.uriForPath(builtin_cache_path) catch |err| {
@@ -2097,6 +2099,19 @@ pub const SyntaxChecker = struct {
         self.allocator.free(builtin_cache_path);
 
         return module_uri;
+    }
+
+    /// Create `path` holding the embedded Builtin source, unless another
+    /// process creates it first. False when neither happened.
+    fn writeBuiltinSource(self: *SyntaxChecker, path: []const u8) bool {
+        var file = std.Io.Dir.cwd().createFileAtomic(self.std_io, path, .{ .make_path = true }) catch return false;
+        defer file.deinit(self.std_io);
+        file.file.writeStreamingAll(self.std_io, compiled_builtins.builtin_source) catch return false;
+        file.link(self.std_io) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return false,
+        };
+        return true;
     }
 
     // findLookupAtOffset moved to cir_queries module

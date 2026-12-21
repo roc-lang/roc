@@ -118,28 +118,23 @@ NO CHANGE
 (can-ir
 	(d-let
 		(p-assign (ident "d"))
-		(e-dispatch-call (method "update") (constraint-fn-var 233)
-			(receiver
-				(e-call (constraint-fn-var 231)
-					(e-lookup-external
-						(builtin))))
-			(args
-				(e-typed-int (value "1") (type "I64"))
-				(e-lambda
+		(e-runtime-error (tag "erroneous_value_expr")
+			(e-call (constraint-fn-var 231)
+				(e-lookup-external
+					(builtin)))
+			(e-typed-int (value "1") (type "I64"))
+			(e-lambda
+				(args
+					(p-assign (ident "value")))
+				(e-dispatch-call (method "ok_or") (constraint-fn-var 260)
+					(receiver
+						(e-lookup-local
+							(p-assign (ident "value"))))
 					(args
-						(p-assign (ident "value")))
-					(e-dispatch-call (method "ok_or") (constraint-fn-var 260)
-						(receiver
-							(e-lookup-local
-								(p-assign (ident "value"))))
-						(args
-							(e-runtime-error (tag "erroneous_value_expr"))))))))
+						(e-runtime-error (tag "erroneous_value_expr")))))))
 	(d-let
 		(p-assign (ident "n"))
-		(e-dispatch-call (method "len") (constraint-fn-var 286)
-			(receiver
-				(e-runtime-error (tag "erroneous_value_use")))
-			(args))))
+		(e-runtime-error (tag "erroneous_value_expr"))))
 ~~~
 # TYPES
 ~~~clojure
