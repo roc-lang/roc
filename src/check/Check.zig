@@ -59081,6 +59081,10 @@ fn deferredRelationsAlreadySettled(self: *Self, deferred: DeferredConstraintChec
     if (constraints.len == 0) return false;
     const concrete_receiver = self.types.resolveVar(deferred.var_).desc.content == .structure;
     for (constraints) |constraint| {
+        // A requirement a row holds was settled only by being held there; a
+        // queued one is the row asking for it to be decided (design.md
+        // "Methods On Open Rows").
+        if (constraint.receiver == .open_row_value) return false;
         const failure_expr = self.settled_static_dispatch_failure_exprs.get(constraint.fn_var) orelse return false;
         if (failure_expr != self.settledRelationFailureExpr(deferred, constraint)) return false;
         const generated_codec = constraint.fn_name.eql(self.cir.idents.parser_for) or
