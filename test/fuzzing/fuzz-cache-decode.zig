@@ -112,12 +112,9 @@ fn fuzzCacheModule(gpa: std.mem.Allocator, payload: []const u8) void {
     const aligned = copyAligned16(gpa, payload) catch return;
     defer gpa.free(aligned);
 
-    const cached = cache_module.CacheModule.fromMappedMemory(aligned) catch return;
-    const env = cached.restore(gpa, "fuzz", "") catch return;
-    defer {
-        env.deinit();
-        gpa.destroy(env);
-    }
+    // Only the module cache header is decoded: the module environment past
+    // it is a cache entry's contents, which `restore` reads as written.
+    _ = cache_module.CacheModule.fromMappedMemory(aligned) catch return;
 }
 
 fn fuzzPackageSidecar(gpa: std.mem.Allocator, payload: []const u8) void {

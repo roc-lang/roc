@@ -422,7 +422,7 @@ pub const MethodRegistry = struct {
         const callable_ty = found.inspect_override.get() orelse return null;
         return .{
             .target = found.target orelse
-                std.debug.panic("checked static dispatch registry invariant violated: rejected declaration was recorded as an inspect override", .{}),
+                base.invariant("checked static dispatch registry invariant violated: rejected declaration was recorded as an inspect override", .{}),
             .callable_ty = callable_ty,
             .evidence = found.inspect_evidence.get() orelse
                 base.invariant("checked static dispatch registry invariant violated: inspect override had no published use evidence", .{}),
