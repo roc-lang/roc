@@ -51,6 +51,8 @@ pub const BranchExpectation = @import("branch_expectation.zig");
 pub const TagReachability = @import("tag_reachability.zig");
 /// Pre-ARC scoped GVN, beta-reduction, switch folding, and dead-code cleanup.
 pub const ScopedGvn = @import("scoped_gvn.zig");
+/// Pre-ARC interprocedural unread procedure-parameter and struct-field pruning.
+pub const PruneProcParams = @import("prune_proc_params.zig");
 /// Exact bottom-up `PureTotal` procedure summary before ARC.
 pub const PureTotal = @import("pure_total.zig");
 /// Exact single-arm `PureTotal` sinking before ARC.
@@ -196,6 +198,7 @@ test "lir tests" {
     std.testing.refAllDecls(RangeProve);
     std.testing.refAllDecls(TagReachability);
     std.testing.refAllDecls(ScopedGvn);
+    std.testing.refAllDecls(PruneProcParams);
     std.testing.refAllDecls(PureTotal);
     std.testing.refAllDecls(SinkPure);
     std.testing.refAllDecls(CheckedArithmetic);

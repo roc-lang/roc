@@ -207,6 +207,7 @@ pub fn checkedRuntimeLoweringConfig(
             .owned_proc_signatures = opt == .dev,
             .tag_reachability = tagReachabilityForOpt(opt),
             .scoped_gvn = optimizeLirForOpt(opt),
+            .prune_proc_params = optimizeLirForOpt(opt),
             .sink_pure = optimizeLirForOpt(opt),
             .reads_branch_expectations = readsBranchExpectationsForOpt(opt),
             .prove_ranges = proveRangesForOpt(opt),

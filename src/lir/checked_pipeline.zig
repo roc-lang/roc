@@ -31,6 +31,7 @@ pub const CompletedErasedMembers = postcheck.CompletedErasedMembers;
 pub const LiteralDemand = postcheck.LiteralDemand;
 const TagReachability = @import("tag_reachability.zig");
 const ScopedGvn = @import("scoped_gvn.zig");
+const PruneProcParams = @import("prune_proc_params.zig");
 const SinkPure = @import("sink_pure.zig");
 const ReachableProcs = @import("reachable_procs.zig");
 const DebugPrint = @import("debug_print.zig");
@@ -322,6 +323,11 @@ pub const TargetConfig = struct {
     /// Enabled for optimized builds (`--opt=speed`, `--opt=size`) and kept off
     /// for dev and compile-time evaluation.
     scoped_gvn: bool = false,
+    /// Prune unread procedure parameters and unused struct-parameter fields
+    /// on closed-world internal `.roc` procedures before ARC. Enabled for
+    /// optimized builds (`--opt=speed`, `--opt=size`) and kept off for dev
+    /// and compile-time evaluation.
+    prune_proc_params: bool = false,
     /// Sink `PureTotal` statements into the single switch arm that consumes
     /// them before ARC. Enabled for optimized builds and kept off for dev and
     /// compile-time evaluation.
@@ -945,6 +951,8 @@ pub const PassStep = enum {
     reachable_procs_before_arc,
     /// Pre-ARC scoped GVN, beta-reduction, switch folding, and dead-code cleanup.
     scoped_gvn,
+    /// Pre-ARC interprocedural unread procedure-parameter and struct-field pruning.
+    prune_proc_params,
     /// Sinking `PureTotal` chains into single switch arms before ARC.
     sink_pure,
     /// Solving which function parameters never outlive their call, and
@@ -1576,6 +1584,7 @@ pub const LirPolicy = struct {
     layout_request_const_plans: bool,
     tag_reachability: bool,
     scoped_gvn: bool,
+    prune_proc_params: bool,
     sink_pure: bool,
     reads_branch_expectations: bool,
     prove_ranges: bool,
@@ -2428,6 +2437,14 @@ fn finishLoweredOutput(
         defer if (guarded_reads) |*set| set.deinit(allocator);
         _ = try ScopedGvn.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, if (guarded_reads) |*set| set else null);
         scoped_gvn_scope.end();
+    }
+    if (target.prune_proc_params) {
+        var prune_proc_params_scope = PassStepScope.begin(target.timing, .prune_proc_params);
+        var guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
+        defer if (guarded_reads) |*set| set.deinit(allocator);
+        _ = try PruneProcParams.run(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null, if (guarded_reads) |*set| set else null);
+        prune_proc_params_scope.end();
+        PassDump.program(&lowered.lir_result, "after_prune_proc_params");
     }
     if (target.sink_pure) {
         var sink_pure_scope = PassStepScope.begin(target.timing, .sink_pure);

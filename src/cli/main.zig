@@ -20010,6 +20010,7 @@ fn passStepLabel(step: lir.CheckedPipeline.PassStep) []const u8 {
         .tag_reachability => "Tag Reachability",
         .reachable_procs_before_arc => "Reachable Procs",
         .scoped_gvn => "Scoped GVN",
+        .prune_proc_params => "Prune Proc Params",
         .sink_pure => "Sink Pure",
         .frame_callables => "Frame Callables",
         .tail_drive => "Tail Drive",
@@ -20083,7 +20084,7 @@ fn recordLirPassDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipeli
                 after_len += 1;
                 after_total +|= ns;
             },
-            .erased_owner, .return_slot, .str_append, .constant_operands, .tag_reachability, .reachable_procs_before_arc, .scoped_gvn, .sink_pure => {
+            .erased_owner, .return_slot, .str_append, .constant_operands, .tag_reachability, .reachable_procs_before_arc, .scoped_gvn, .prune_proc_params, .sink_pure => {
                 before[before_len] = .{ .name = passStepLabel(step), .ns = ns };
                 before_len += 1;
             },

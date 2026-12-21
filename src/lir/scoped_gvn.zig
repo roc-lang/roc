@@ -104,6 +104,38 @@ pub fn run(
     return stats;
 }
 
+/// Run exact pre-ARC scoped GVN, beta-reduction, switch folding, uniform
+/// join-param collapse, and dead pure-def elimination across the selected
+/// procedures in `procs`.
+pub fn runProcs(
+    allocator: Allocator,
+    store: *LirStore,
+    layouts: *const layout_mod.Store,
+    procs: []const LirProcSpecId,
+    guarded_static_slots: ?*const std.DynamicBitSetUnmanaged,
+) Allocator.Error!Stats {
+    if (procs.len == 0) return .{};
+    var scratch = Scratch.init(allocator);
+    defer scratch.deinit();
+
+    var stats: Stats = .{};
+    for (procs) |proc_id| {
+        const before = stats;
+        try runProc(&scratch, store, layouts, proc_id, guarded_static_slots, &stats);
+        if (stats.rewritten_reads != before.rewritten_reads or
+            stats.gvn_hits != before.gvn_hits or
+            stats.beta_reductions != before.beta_reductions or
+            stats.folded_switches != before.folded_switches or
+            stats.collapsed_join_params != before.collapsed_join_params or
+            stats.inlined_single_joins != before.inlined_single_joins or
+            stats.deleted_stmts != before.deleted_stmts)
+        {
+            stats.rewritten_procs += 1;
+        }
+    }
+    return stats;
+}
+
 const SlotRef = union(enum) {
     none,
     proc_body,

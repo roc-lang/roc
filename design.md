@@ -27746,6 +27746,49 @@ non-operand reads that keep a parameter keep a definition. A written value
 that is itself a join parameter becomes a candidate for the next round, so the
 pass repeats to a fixed point. Only procedures with join parameters change.
 
+### Unread Procedure-Parameter And Struct-Field Pruning
+
+When an internal out-of-line procedure never reads one of its parameters—or
+reads only a strict subset of a struct-typed parameter's fields—leaving the
+unread argument or whole struct on the call site extends that value's lifetime
+past earlier consuming operations in the caller (such as `List.set`). Even when
+ARC marks the callee parameter borrowed, the caller must keep the argument live
+until after the call, forcing a retain before the consuming operation and
+turning an in-place update into a copy.
+
+In optimized LIR builds (`TargetConfig.prune_proc_params`), after
+`ReachableProcs` and `ScopedGvn` and before `SinkPure`, `ErasedOwner`, and ARC
+insertion, `src/lir/prune_proc_params.zig` removes unread parameters and narrows
+partially-read struct parameters on closed-world, non-escaping internal `.roc`
+procedures:
+
+- **Eligibility**: a procedure qualifies only when it has a non-shared body,
+  uses `.roc` ABI, has no dynamic parameters or dynamic-result/erased-callable
+  ABI slots, is not `external`, `linked`, `exported`, `module_worker`,
+  `stable_signature`, site-keyed (`code_key != null`), `hosted`, or
+  `is_static_initializer`, is not named by roots, exports, constant/literal
+  roots, requested layouts, static data, erased functions, comptime sites, or
+  frozen relocations, and never escapes via `proc_ref`,
+  `assign_packed_erased_fn`, or `dyn.closure`.
+- **Dead-parameter fixed point**: liveness propagates backward across direct
+  calls to eligible callees and single-definition pure `.local` copies.
+  Parameters defined inside the procedure body (such as TCE loop join
+  parameters) or observed outside operand positions (`JoinExtra`, dynamic
+  descriptors, `ProductShape` metadata) are pinned live. Any parameter not
+  reached by the fixed point—including parameters forwarded only across
+  transitive or recursive calls—is dropped from both the callee signature and
+  every direct call site.
+- **Struct-parameter field narrowing**: a live, unpinned static struct-typed
+  parameter (`2..=64` fields) read exclusively via `assign_ref(.field)` on a
+  strict subset of its fields is replaced by per-field parameters when either a
+  single field survives or at least one dropped field contains refcounted data
+  (with at most `16` surviving fields and total callee parameters kept within
+  ARC's 64-bit signature bitmask limit). Call sites project only the live fields
+  immediately before the call, and `ScopedGvn.runProcs` cleans up touched
+  procedures after each round (deleting dead copies of dropped arguments,
+  beta-reducing projected `assign_struct` arguments, and pruning newly dead join
+  parameters) until a fixed point is reached.
+
 
 ### List.prefetched
 
