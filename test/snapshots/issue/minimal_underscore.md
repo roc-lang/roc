@@ -8,16 +8,16 @@ type=snippet
 BadType := _
 ~~~
 # EXPECTED
-UNDERSCORE IN TYPE ALIAS - minimal_underscore.md:1:12:1:13
+UNDERSCORE IN NOMINAL TYPE - minimal_underscore.md:1:12:1:13
 # PROBLEMS
 ~~~clojure
 (reports
 	(report
 		(severity runtime_error)
-		(title "Underscore In Type Alias")
+		(title "Underscore In Nominal Type")
 		(region (start 1 12) (end 1 13))
 		(headline
-			(reflow "Underscores are not allowed in type alias declarations."))
+			(reflow "Underscores are not allowed in nominal type declarations."))
 		(document
 			(source-region (file "minimal_underscore.md") (start 1 12) (end 1 13) (annotation error) (line-text "BadType := _"))
 			(line-break)

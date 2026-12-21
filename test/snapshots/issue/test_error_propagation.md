@@ -13,16 +13,16 @@ value : GoodAlias
 value = "test"
 ~~~
 # EXPECTED
-UNDERSCORE IN TYPE ALIAS - test_error_propagation.md:1:12:1:13
+UNDERSCORE IN NOMINAL TYPE - test_error_propagation.md:1:12:1:13
 # PROBLEMS
 ~~~clojure
 (reports
 	(report
 		(severity runtime_error)
-		(title "Underscore In Type Alias")
+		(title "Underscore In Nominal Type")
 		(region (start 1 12) (end 1 13))
 		(headline
-			(reflow "Underscores are not allowed in type alias declarations."))
+			(reflow "Underscores are not allowed in nominal type declarations."))
 		(document
 			(source-region (file "test_error_propagation.md") (start 1 12) (end 1 13) (annotation error) (line-text "BadBase := _"))
 			(line-break)
