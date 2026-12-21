@@ -1844,9 +1844,9 @@ checker recovery. The recovery rules:
   whose checking drains the queue. Each requirement resolves with the
   expression that owns it as the instantiation source
   (`Check.enterDeferredEntryConstraint`): the dispatching expression for its
-  own dispatch and what derives from it, a loop's iterable for what derives
-  from the loop's dispatch, and otherwise the failure expression of the queued
-  entry carrying it, if it has one. In `match h { 1 => [1] }` over a
+  own dispatch and what derives from it, a loop's iterable for the loop's
+  dispatch and what derives from it, and otherwise the failure expression of
+  the queued entry carrying it, if it has one. In `match h { 1 => [1] }` over a
   `List(I32 -> I64)`, the item equality that the pattern's `is_eq` leaves
   behind fails at the pattern and retires the `match`, never the branch body
   being checked when the queue drains.

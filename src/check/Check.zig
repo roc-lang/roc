@@ -20646,14 +20646,16 @@ fn enterDeferredEntryConstraint(
     }
     // The scheme uses this constraint's resolution instantiates are uses
     // made by the expression that owns it: the dispatching expression itself
-    // for its own dispatch, as when that expression's checking queued it, and
+    // for its own dispatch, as when that expression's checking queued it, the
+    // iterable for a loop's own dispatch (`loop_dispatch_iterables`), and
     // otherwise the expression its children inherit as their failure
-    // expression. An entry with neither leaves them unowned until
+    // expression. An entry with none leaves them unowned until
     // `passOnDeferredEntryFailureExpr` gives them the entry's.
     self.instantiation_source_expr = if (site) |current| switch (current.kind) {
         .own, .own_derived, .loop_derived => current.expr,
         .use_owned => explicitDeferredConstraintFailureExpr(ownership.entry),
-    } else explicitDeferredConstraintFailureExpr(ownership.entry);
+    } else self.loop_dispatch_iterables.get(constraint.fn_var) orelse
+        explicitDeferredConstraintFailureExpr(ownership.entry);
     if (site) |current| return siteFailureExpr(current, ownership.entry);
     return explicitDeferredConstraintFailureExpr(ownership.entry);
 }

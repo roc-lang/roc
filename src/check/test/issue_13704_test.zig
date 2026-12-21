@@ -36,3 +36,48 @@ test "issue 13704: equality required by a literal pattern fails at the pattern, 
     }
     try std.testing.expectEqual(@as(usize, 1), equality_failures);
 }
+
+// A `for` loop's `iter` dispatch is a use its iterable makes: the requirement
+// the selected `iter` leaves behind names the code in `iter` that needs it.
+test "a requirement of a for loop's iter method reports the code that needs it" {
+    const source =
+        \\Bag(a) := [B(a)].{
+        \\    iter : Bag(a) -> Iter(a) where [a.shout : a -> a]
+        \\    iter = |B(x)| [x.shout()].iter()
+        \\}
+        \\
+        \\joined = |_| {
+        \\    var $s = ""
+        \\    for x in Bag.B("s") {
+        \\        $s = Str.concat($s, x)
+        \\    }
+        \\    $s
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertTypeErrorMsgs(&.{
+        \\**Missing Method**
+        \\A `where` clause requires the `shout` method here, but the type being used doesn't have that method.
+        \\```roc
+        \\    for x in Bag.B("s") {
+        \\```
+        \\             ^^^^^^^^^^
+        \\
+        \\The value's type, which does not have a method named `shout`, is:
+        \\
+        \\    Str
+        \\
+        \\**Hint:** For this to work, the type would need to have a method named `shout` associated with it in the type's declaration.
+        \\
+        \\This use needs that because of this code in the definition it uses:
+        \\```roc
+        \\    iter = |B(x)| [x.shout()].iter()
+        \\```
+        \\                   ^^^^^^^^^
+        \\
+        \\
+        \\
+    });
+}
