@@ -959,9 +959,27 @@ const PrefixWrite = struct {
     source_fn: Ast.FnId,
     /// A block of the run's source statements ending in its live-outs.
     template: Ast.ExprId,
-    /// The run's live-ins, parallel to the prefix function's parameters.
-    live_ins: []const Ast.LocalId,
+    /// The live-ins the run reads whole, each with its parameter.
+    whole_reads: []const PrefixWholeRead,
+    /// The accesses in the run that read a parameter holding a part of a
+    /// live-in.
+    part_reads: PrefixPartReads,
 };
+
+/// A live-in passed whole to a prefix function.
+const PrefixWholeRead = struct {
+    live_in: Ast.LocalId,
+    param: Ast.TypedLocal,
+};
+
+/// What an access in a prefix function's template reads: a parameter, then
+/// any of the access's own segments past the part the parameter holds.
+const PrefixPartRead = struct {
+    param: Ast.TypedLocal,
+    rest: Ast.Span(Ast.FieldAccessSegment),
+};
+
+const PrefixPartReads = collections.DenseMapUnmanaged(Ast.ExprId, PrefixPartRead);
 
 /// A pattern binder paired with the monomorphic type it was bound at. A single
 /// source binder is reused across every monomorphization of its binding, so the
@@ -3063,7 +3081,7 @@ const Pass = struct {
     /// Reserve the prefix function for one run of `source_fn_id`'s body and
     /// return the statement that takes its place: a binding of the run's
     /// live-out to a call of the prefix function on its parameters'
-    /// arguments (`prefixParams`). The prefix function returns the live-out,
+    /// arguments (`prefixInterface`). The prefix function returns the live-out,
     /// so its result type is one the program already has.
     fn reservePrefixFn(self: *Pass, source_fn_id: Ast.FnId, run_stmts: []const Ast.StmtId, prefix_run: PrefixRun) Common.LowerError!Ast.StmtId {
         const program = self.program;
@@ -3073,23 +3091,13 @@ const Pass = struct {
         var scratch = collections.SingleThreadArena.init(self.allocator);
         defer scratch.deinit();
         const arena = scratch.allocator();
-        var replacements: body_copy.Replacements = .empty;
-        const prefix_params = try self.prefixParams(arena, run_stmts, prefix_run.live_ins, &replacements);
-
-        const params = try self.allocator.alloc(Ast.TypedLocal, prefix_params.len);
-        defer self.allocator.free(params);
-        const template_reads = try self.prefixArena().alloc(Ast.LocalId, prefix_params.len);
-        for (params, template_reads, prefix_params) |*param, *read, prefix_param| {
-            const ty = program.getLocal(prefix_param.read).ty;
-            param.* = .{ .local = try program.addLocal(self.symbols.fresh(), ty), .ty = ty };
-            read.* = prefix_param.read;
-        }
+        const interface = try self.prefixInterface(arena, run_stmts, prefix_run.live_ins);
 
         const symbol = self.symbols.fresh();
         const source_identity = program.fnIdentity(source_fn_id);
         const prefix_fn = try program.addFnWithIdentity(.{
             .symbol = symbol,
-            .args = try program.addTypedLocalSpan(params),
+            .args = try program.addTypedLocalSpan(interface.params),
             .captures = .empty(),
             .body = .{ .hosted = .empty() },
             .ret = ret_ty,
@@ -3102,34 +3110,34 @@ const Pass = struct {
         try self.copyProcDebugName(source_fn.symbol, symbol);
         try self.prefix_fns.put(self.allocator, prefix_fn, {});
 
-        const run_block = try program.addExpr(.{ .ty = ret_ty, .data = .{ .block = .{
+        const template = try program.addExpr(.{ .ty = ret_ty, .data = .{ .block = .{
             .statements = try program.addStmtSpan(run_stmts),
             .final_expr = try program.addExpr(.{ .ty = ret_ty, .data = .{ .local = prefix_run.live_out } }),
         } } });
         try self.prefix_writes.append(self.allocator, .{
             .prefix_fn = prefix_fn,
             .source_fn = source_fn_id,
-            .template = try body_copy.copyReplacing(program, run_block, &replacements),
-            .live_ins = template_reads,
+            .template = template,
+            .whole_reads = interface.whole_reads,
+            .part_reads = interface.part_reads,
         });
 
-        const args = try self.allocator.alloc(Ast.ExprId, prefix_params.len);
-        defer self.allocator.free(args);
-        for (args, prefix_params) |*arg, prefix_param| arg.* = prefix_param.arg;
         const call = try program.addExpr(.{ .ty = ret_ty, .data = .{ .call_proc = .{
             .callee = .{ .lifted = prefix_fn },
-            .args = try program.addExprSpan(args),
+            .args = try program.addExprSpan(interface.args),
         } } });
         const pat = try program.addPat(.{ .ty = ret_ty, .data = .{ .bind = prefix_run.live_out } });
         return program.addStmt(.{ .let_ = .{ .pat = pat, .value = call } });
     }
 
-    /// One parameter of a prefix function.
-    const PrefixParam = struct {
-        /// The local the run's template reads in place of the parameter.
-        read: Ast.LocalId,
-        /// The source body's argument for the parameter.
-        arg: Ast.ExprId,
+    /// What a prefix function takes, and how its run reads it.
+    const PrefixInterface = struct {
+        params: []const Ast.TypedLocal,
+        /// The source body's argument for each parameter.
+        args: []const Ast.ExprId,
+        /// Both live as long as the pass.
+        whole_reads: []const PrefixWholeRead,
+        part_reads: PrefixPartReads,
     };
 
     /// One step of a path into a value: a record field or a tuple item.
@@ -3165,7 +3173,7 @@ const Pass = struct {
         }
     };
 
-    /// The parameters of the prefix function for a run reading `live_ins`.
+    /// The interface of the prefix function for a run reading `live_ins`.
     /// A live-in the run reads only through record field and tuple item
     /// accesses is not a parameter: the prefix function takes the parts it
     /// reads instead. Each read takes the shortest access path of any read
@@ -3173,16 +3181,16 @@ const Pass = struct {
     /// another and no two parameters share a part. Passing the whole value
     /// would keep every part alive for the call, and a part another run
     /// reads would then be shared with it, so updating the part in place in
-    /// either run would copy it. Each read of a part is put in
-    /// `replacements` as a read of the local the template reads for its
-    /// parameter, with whatever of the access remains past the part.
-    fn prefixParams(
+    /// either run would copy it. The run's expressions stay as they are,
+    /// since inlining decisions look its calls up by expression id
+    /// (`InlineCrossing.Index`); the clone that writes the prefix function
+    /// reads the parameters at the accesses `part_reads` names.
+    fn prefixInterface(
         self: *Pass,
         arena: Allocator,
         run_stmts: []const Ast.StmtId,
         live_ins: []const Ast.LocalId,
-        replacements: *body_copy.Replacements,
-    ) Common.LowerError![]const PrefixParam {
+    ) Common.LowerError!PrefixInterface {
         const program = self.program;
         var live: collections.DenseMapUnmanaged(Ast.LocalId, void) = .empty;
         for (live_ins) |local| try live.put(arena, local, {});
@@ -3244,7 +3252,7 @@ const Pass = struct {
             }
         }
 
-        // Each projected site's path is the shortest path of a site of the
+        // Each access read's path is the shortest path of a read of the
         // same live-in that begins it.
         for (sites.items) |*site| {
             site.cut = @intCast(site.steps.len);
@@ -3254,16 +3262,19 @@ const Pass = struct {
             }
         }
 
-        var params: std.ArrayList(PrefixParam) = .empty;
-        // The path each parameter takes from its live-in, for a projected one.
+        var params: std.ArrayList(Ast.TypedLocal) = .empty;
+        var args: std.ArrayList(Ast.ExprId) = .empty;
+        var whole_reads: std.ArrayList(PrefixWholeRead) = .empty;
+        // The path each parameter takes from its live-in, empty for a whole one.
         var param_paths: std.ArrayList([]const AccessStep) = .empty;
         for (live_ins) |local| {
             if (whole.contains(local)) {
-                try params.append(arena, .{
-                    .read = local,
-                    .arg = try program.addExpr(.{ .ty = program.getLocal(local).ty, .data = .{ .local = local } }),
-                });
+                const ty = program.getLocal(local).ty;
+                const param: Ast.TypedLocal = .{ .local = try program.addLocal(self.symbols.fresh(), ty), .ty = ty };
+                try params.append(arena, param);
+                try args.append(arena, try program.addExpr(.{ .ty = ty, .data = .{ .local = local } }));
                 try param_paths.append(arena, &.{});
+                try whole_reads.append(self.prefixArena(), .{ .live_in = local, .param = param });
                 continue;
             }
             const first_param = params.items.len;
@@ -3273,37 +3284,36 @@ const Pass = struct {
                 site.param = for (param_paths.items[first_param..], first_param..) |param_path, param_index| {
                     if (param_path.len == path.len and stepsBegin(path, param_path)) break @intCast(param_index);
                 } else new_param: {
-                    try params.append(arena, try self.accessParam(site.*));
+                    const arg = try self.accessArg(site.*);
+                    const ty = program.getExpr(arg).ty;
+                    try params.append(arena, .{ .local = try program.addLocal(self.symbols.fresh(), ty), .ty = ty });
+                    try args.append(arena, arg);
                     try param_paths.append(arena, path);
                     break :new_param @intCast(params.items.len - 1);
                 };
             }
         }
+        var part_reads: PrefixPartReads = .empty;
         for (sites.items) |site| {
             if (whole.contains(site.root)) continue;
-            const read = params.items[site.param].read;
             const cut = site.cutAccess();
             const access = site.chain[cut.index];
-            const access_expr = program.getExpr(access);
-            program.current_loc = program.exprLoc(access);
-            program.current_region = program.exprRegion(access);
-            program.current_inline_scope = program.exprInlineScope(access);
-            const read_expr = try program.addExpr(.{ .ty = program.getLocal(read).ty, .data = .{ .local = read } });
-            const replacement = if (cut.inside == 0) read_expr else blk: {
-                const segments = access_expr.data.field_access.segments;
-                break :blk try program.addExpr(.{ .ty = access_expr.ty, .data = .{ .field_access = .{
-                    .receiver = read_expr,
-                    .segments = .{ .start = segments.start + cut.inside, .len = segments.len - cut.inside },
-                } } });
+            const rest: Ast.Span(Ast.FieldAccessSegment) = if (cut.inside == 0) .empty() else rest: {
+                const segments = program.getExpr(access).data.field_access.segments;
+                break :rest .{ .start = segments.start + cut.inside, .len = segments.len - cut.inside };
             };
-            try replacements.put(arena, access, replacement);
+            try part_reads.put(self.prefixArena(), access, .{ .param = params.items[site.param], .rest = rest });
         }
-        return params.items;
+        return .{
+            .params = params.items,
+            .args = args.items,
+            .whole_reads = whole_reads.items,
+            .part_reads = part_reads,
+        };
     }
 
-    /// The parameter for the part `site`'s cut path reaches: a fresh local
-    /// the template reads, and the source body's access of the part.
-    fn accessParam(self: *Pass, site: AccessRead) Common.LowerError!PrefixParam {
+    /// The source body's access of the part `site`'s cut path reaches.
+    fn accessArg(self: *Pass, site: AccessRead) Common.LowerError!Ast.ExprId {
         const program = self.program;
         const cut = site.cutAccess();
         const access = site.chain[cut.index];
@@ -3311,23 +3321,18 @@ const Pass = struct {
         program.current_loc = program.exprLoc(access);
         program.current_region = program.exprRegion(access);
         program.current_inline_scope = program.exprInlineScope(access);
-        const arg = if (cut.inside == 0) try body_copy.copy(program, access) else blk: {
-            // The path ends inside this access's segments: the argument
-            // reads the segments up to the cut, and the template the rest.
-            const field = access_expr.data.field_access;
-            var ty = program.getExpr(field.receiver).ty;
-            for (0..cut.inside) |segment_index| {
-                ty = recordFieldType(program, ty, program.fieldAccessSegmentAt(field.segments, segment_index).field);
-            }
-            break :blk try program.addExpr(.{ .ty = ty, .data = .{ .field_access = .{
-                .receiver = try body_copy.copy(program, field.receiver),
-                .segments = .{ .start = field.segments.start, .len = cut.inside },
-            } } });
-        };
-        return .{
-            .read = try program.addLocal(self.symbols.fresh(), program.getExpr(arg).ty),
-            .arg = arg,
-        };
+        if (cut.inside == 0) return body_copy.copy(program, access);
+        // The path ends inside this access's segments: the argument reads
+        // the segments up to the cut, and the prefix function the rest.
+        const field = access_expr.data.field_access;
+        var ty = program.getExpr(field.receiver).ty;
+        for (0..cut.inside) |segment_index| {
+            ty = recordFieldType(program, ty, program.fieldAccessSegmentAt(field.segments, segment_index).field);
+        }
+        return program.addExpr(.{ .ty = ty, .data = .{ .field_access = .{
+            .receiver = try body_copy.copy(program, field.receiver),
+            .segments = .{ .start = field.segments.start, .len = cut.inside },
+        } } });
     }
 
     fn accessRead(self: *Pass, arena: Allocator, root: Ast.LocalId, chain: []const Ast.ExprId) Allocator.Error!AccessRead {
@@ -3377,13 +3382,11 @@ const Pass = struct {
         }
 
         const outer_shapes = self.program.beginFnShapes(write.prefix_fn);
-        const params = try GuardedList.dupe(self.allocator, Ast.TypedLocal, self.program.typedLocalSpan(prefix.args));
-        defer self.allocator.free(params);
-        if (params.len != write.live_ins.len) Common.invariant("prefix function parameters differed from its run's live-ins");
-        for (write.live_ins, params) |source, param| {
-            const local_expr = try self.program.addExpr(.{ .ty = param.ty, .data = .{ .local = param.local } });
-            try cloner.subst.put(self.program, source, .{ .expr = local_expr });
+        for (write.whole_reads) |read| {
+            const local_expr = try self.program.addExpr(.{ .ty = read.param.ty, .data = .{ .local = read.param.local } });
+            try cloner.subst.put(self.program, read.live_in, .{ .expr = local_expr });
         }
+        cloner.part_reads = &write.part_reads;
         const body = try cloner.cloneExpr(write.template);
         const shapes = self.program.finishFnShapes(outer_shapes);
 
@@ -5088,6 +5091,9 @@ const Cloner = struct {
     /// The source function of the callable worker whose body this clone is
     /// writing, beneath every inline frame above `result_boundary`.
     worker_source_fn: ?Ast.FnId = null,
+    /// For a clone that writes a prefix function, the accesses in its source
+    /// that read a parameter (`Pass.prefixInterface`).
+    part_reads: ?*const PrefixPartReads = null,
     rewrite_call_patterns: bool,
     /// Pattern discovery and detect-only walks do not own output functions.
     /// Production clones reserve callable workers through the pass-wide table.
@@ -5899,11 +5905,13 @@ const Cloner = struct {
             },
             .field_access => |field| {
                 if (frame.cursor != 0) return self.finishExprValue(task, input.?.get(.value));
+                if (try self.partRead(expr_id)) |read| return self.finishExprValue(task, .{ .expr = read });
                 frame.cursor = 1;
                 return .{ .call = .{ .field_access_value = .{ .original_expr = expr_id, .ty = expr.ty, .field = field, .bindings = bindings } } };
             },
             .tuple_access => |access| switch (frame.cursor) {
                 0 => {
+                    if (try self.partRead(expr_id)) |read| return self.finishExprValue(task, .{ .expr = read });
                     if (self.selectedTupleItem(access)) |item| return self.finishExprValue(task, .{ .expr = item });
                     task.binding_mark = bindings.mark();
                     frame.cursor = 1;
@@ -6591,6 +6599,7 @@ const Cloner = struct {
             },
             .field_access => |field| {
                 if (cursor == 0) {
+                    if (try self.partRead(expr_id)) |read| return self.finishPlainExpr(task, read);
                     const chain = try self.newChain();
                     return .{ .call = try self.wrappedValueTask(.{ .field_access_value = .{
                         .original_expr = expr_id,
@@ -6602,7 +6611,10 @@ const Cloner = struct {
                 return self.finishPlainExpr(task, input.?.get(.expr));
             },
             .tuple_access => |access| {
-                if (cursor == 0) return .{ .call = .{ .tuple_access = .{ .original_expr = expr_id, .ty = expr.ty, .access = access } } };
+                if (cursor == 0) {
+                    if (try self.partRead(expr_id)) |read| return self.finishPlainExpr(task, read);
+                    return .{ .call = .{ .tuple_access = .{ .original_expr = expr_id, .ty = expr.ty, .access = access } } };
+                }
                 return self.finishPlainExpr(task, input.?.get(.expr));
             },
             .structural_eq => |eq| switch (cursor) {
@@ -9467,6 +9479,22 @@ const Cloner = struct {
     fn demoteLoopSlotLeaf(_: *Cloner, task: *SupplyLoopSlotTask) CloneStep {
         task.mode = .demote;
         return .{ .call = .{ .materialize = .{ .value = task.value } } };
+    }
+
+    /// The read of a prefix function's parameter that the source access
+    /// `expr_id` stands for, or null when it reads no parameter.
+    fn partRead(self: *Cloner, expr_id: Ast.ExprId) Common.LowerError!?Ast.ExprId {
+        const part_reads = self.part_reads orelse return null;
+        const part = part_reads.get(expr_id) orelse return null;
+        const read = try self.addExpr(.{ .ty = part.param.ty, .data = .{ .local = part.param.local } });
+        const ty = self.pass.program.getExpr(expr_id).ty;
+        if (part.rest.len == 0) {
+            if (std.debug.runtime_safety and !sameType(self.pass.program, ty, part.param.ty)) {
+                Common.invariant("a prefix function parameter's type differed from the access that reads it");
+            }
+            return read;
+        }
+        return try self.addExpr(.{ .ty = ty, .data = .{ .field_access = .{ .receiver = read, .segments = part.rest } } });
     }
 
     const FieldAccessValueTask = struct {

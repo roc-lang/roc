@@ -125,6 +125,50 @@ const nested_source =
     \\}
 ;
 
+/// A run of `step` holds calls whose operands read parts of `p`, and each
+/// passes `pick` a known tag that `pick` matches on, so writing the prefix
+/// function asks whether inlining each call is productive.
+const known_tag_source =
+    \\Pair : { a : List(U64), b : List(U64) }
+    \\
+    \\pick : List(U64), [First, Last, Nth(U64)] -> U64
+    \\pick = |list, which| {
+    \\    index = match which {
+    \\        First => 0
+    \\        Last => if List.len(list) == 0 { 0 } else { List.len(list) - 1 }
+    \\        Nth(n) => n
+    \\    }
+    \\    match List.get(list, index) { Ok(x) => x, Err(_) => 0 }
+    \\}
+    \\
+    \\step : Pair, U64 -> Try(Pair, [Failed])
+    \\step = |p, i| {
+    \\    a1 = match List.set(p.a, 0, i + pick(p.a, Last) + pick(p.a, Nth(1))) { Ok(x) => x, Err(_) => [] }
+    \\    b1 = match List.set(p.b, 0, i + pick(p.b, First) + pick(p.b, Last)) { Ok(x) => x, Err(_) => [] }
+    \\    Ok({ a: a1, b: b1 })
+    \\}
+    \\
+    \\run : U64 -> Pair
+    \\run = |n| {
+    \\    var $p = { a: [1, 2], b: [3, 4] }
+    \\    var $i = 0
+    \\    while $i < n {
+    \\        $p = match step($p, $i) { Ok(x) => x, Err(_) => { a: [], b: [] } }
+    \\        $p = match step($p, $i) { Ok(x) => x, Err(_) => { a: [], b: [] } }
+    \\        $i = $i + 1
+    \\    }
+    \\    $p
+    \\}
+    \\
+    \\main! = |args| {
+    \\    if run(args.len() + 2) == { a: [5, 2], b: [21, 4] } {
+    \\        Ok({})
+    \\    } else {
+    \\        Err(Exit(1))
+    \\    }
+    \\}
+;
+
 fn expectExitsZero(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLirHarnessError!void {
     const exit_code = runMain(lowered) catch |err| {
         std.log.err("issue 13709 nested program failed: {s}", .{@errorName(err)});
@@ -182,4 +226,10 @@ test "issue 13709 prefix functions reading nested fields and tuple items compute
     try std.testing.expect(try countPrefixFunctions(nested_source, speed_options) >= 3);
     try harness.runLoweredInspection(nested_source, speed_options, expectExitsZero);
     try harness.runLoweredInspection(nested_source, .{}, expectExitsZero);
+}
+
+test "issue 13709 prefix functions decide inlining for calls that read record parts" {
+    try std.testing.expect(try countPrefixFunctions(known_tag_source, speed_options) >= 2);
+    try harness.runLoweredInspection(known_tag_source, speed_options, expectExitsZero);
+    try harness.runLoweredInspection(known_tag_source, .{}, expectExitsZero);
 }

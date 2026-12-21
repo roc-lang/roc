@@ -54,24 +54,6 @@ pub fn copyRenamingReads(program: *Ast.Program, root: Ast.ExprId, renames: *cons
     return try copier.copyOne(root);
 }
 
-/// Expressions replaced by `copyReplacing`, each by the expression put in its
-/// place.
-pub const Replacements = collections.DenseMapUnmanaged(Ast.ExprId, Ast.ExprId);
-
-/// The expression rooted at `root`, with every expression in `replacements`
-/// replaced by the expression it maps to, which the copy holds as it is.
-/// Only the expressions on a path from `root` to a replaced expression are
-/// added again; every other expression stays the one `root` names.
-pub fn copyReplacing(program: *Ast.Program, root: Ast.ExprId, replacements: *const Replacements) Allocator.Error!Ast.ExprId {
-    var copier: Copier = .{ .program = program, .replacements = replacements };
-    defer copier.deinit();
-    try copier.markRenamedPaths(root);
-    if (!copier.renamed_paths.contains(root)) return root;
-    const position = copier.savePosition();
-    defer copier.restorePosition(position);
-    return try copier.copyOne(root);
-}
-
 /// A copy of the expression rooted at `root` that binds locals of its own,
 /// for placing a closed expression in a body other than the one that holds
 /// it. Every expression with expressions inside it is added again, and every
@@ -154,13 +136,9 @@ const Copier = struct {
     field_scratch: std.ArrayList(Ast.FieldExpr) = .empty,
     capture_scratch: std.ArrayList(Ast.CaptureOperand) = .empty,
     branch_scratch: std.ArrayList(Ast.Branch) = .empty,
-    /// For `copyRenamingReads`: the locals it renames.
+    /// For `copyRenamingReads`: the locals it renames, and the expressions
+    /// on a path from its root to a read of one, which alone are copied.
     renames: ?*const Renames = null,
-    /// For `copyReplacing`: the expressions it replaces.
-    replacements: ?*const Replacements = null,
-    /// For `copyRenamingReads` and `copyReplacing`: the expressions on a path
-    /// from the root to a renamed read or a replaced expression, which alone
-    /// are copied.
     renamed_paths: collections.DenseMapUnmanaged(Ast.ExprId, void) = .empty,
     typed_local_scratch: std.ArrayList(Ast.TypedLocal) = .empty,
     /// For `copyBindingOwnLocals`: the locals the copy binds in place of
@@ -238,13 +216,9 @@ const Copier = struct {
         }
     }
 
-    /// Whether this copy replaces `expr` or `data` itself reads a local this
-    /// copy renames.
-    fn changesItself(self: *const Copier, expr: Ast.ExprId, data: Ast.ExprData) bool {
-        if (self.replacements) |replacements| {
-            if (replacements.contains(expr)) return true;
-        }
-        const renames = self.renames orelse return false;
+    /// Whether `data` itself reads a local this copy renames.
+    fn readsRenamed(self: *const Copier, data: Ast.ExprData) bool {
+        const renames = self.renames.?;
         return switch (data) {
             .local => |local| renames.contains(local),
             .if_initialized_payload => |conditional| renames.contains(conditional.payload),
@@ -272,7 +246,7 @@ const Copier = struct {
                 for (self.children.items) |inside| try stack.append(allocator, .{ .expr = inside, .inside_done = false });
                 continue;
             }
-            const on_path = self.changesItself(visit.expr, data) or for (self.children.items) |inside| {
+            const on_path = self.readsRenamed(data) or for (self.children.items) |inside| {
                 if (self.renamed_paths.contains(inside)) break true;
             } else false;
             if (on_path) try self.renamed_paths.put(allocator, visit.expr, {});
@@ -285,19 +259,11 @@ const Copier = struct {
         const allocator = self.program.allocator;
         const source = self.program.getExpr(expr);
         const data = source.data;
-        if (self.renames != null or self.replacements != null) {
+        if (self.renames) |renames| {
             if (!self.renamed_paths.contains(expr)) {
                 try self.delivered.append(allocator, expr);
                 return;
             }
-        }
-        if (self.replacements) |replacements| {
-            if (replacements.get(expr)) |replacement| {
-                try self.delivered.append(allocator, replacement);
-                return;
-            }
-        }
-        if (self.renames) |renames| {
             if (data == .local) {
                 self.program.current_loc = self.program.exprLoc(expr);
                 self.program.current_region = self.program.exprRegion(expr);
