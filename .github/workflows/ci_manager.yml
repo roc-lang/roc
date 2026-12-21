@@ -719,6 +719,50 @@ jobs:
           retention-days: 1
           overwrite: true
 
+  # Checks that test/builtin-oracles/coverage lists every public builtin the
+  # PR's release roc documents, then builds each roc-star application in
+  # test/builtin-oracles with that roc and replays its declared examples,
+  # coverage goals, mutation witnesses and original seed. See
+  # test/builtin-oracles/README.md.
+  builtin-oracles:
+    needs: [check-changes, bsd-build-all-syntax]
+    if: needs.check-changes.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6.0.2
+
+      - name: Download release roc
+        uses: actions/download-artifact@v8.0.1 # ratchet:actions/download-artifact@v8.0.1
+        with:
+          name: roc-head-linux
+          path: oracle-bin
+
+      # Artifacts do not keep the executable bit.
+      - name: Make roc executable
+        run: chmod +x oracle-bin/roc
+
+      - name: Test the smoke gate and coverage check
+        run: python3 ci/test_builtin_oracles.py
+
+      - name: Check the builtin oracles' formatting
+        run: oracle-bin/roc fmt --check test/builtin-oracles
+
+      - name: Check the builtin coverage listing
+        run: python3 ci/builtin_oracles.py --roc oracle-bin/roc --coverage
+
+      - name: Run builtin oracles
+        run: python3 ci/builtin_oracles.py --roc oracle-bin/roc --out builtin-oracle-reports --smoke
+
+      - name: Upload builtin oracle reports
+        if: failure()
+        uses: actions/upload-artifact@v7.0.1 # ratchet:actions/upload-artifact@v7.0.1
+        with:
+          name: builtin-oracle-reports
+          path: builtin-oracle-reports
+          retention-days: 7
+
   # Builds the release roc binaries `perf` compares, except the Linux head one
   # from `bsd-build-all-syntax`. See ci_perf_build.yml.
   perf-build:
@@ -822,6 +866,7 @@ jobs:
       - arm64-linux-hello-world
       - bsd-build-all-syntax
       - bsd-all-syntax
+      - builtin-oracles
       - perf-build
       - perf
     runs-on: ubuntu-24.04
@@ -851,6 +896,7 @@ jobs:
           ARM64_HELLO_WORLD: ${{ needs.arm64-linux-hello-world.result }}
           BSD_BUILD_ALL_SYNTAX: ${{ needs.bsd-build-all-syntax.result }}
           BSD_ALL_SYNTAX: ${{ needs.bsd-all-syntax.result }}
+          BUILTIN_ORACLES: ${{ needs.builtin-oracles.result }}
           PERF_BUILD: ${{ needs.perf-build.result }}
           PERF: ${{ needs.perf.result }}
         run: |
@@ -877,6 +923,7 @@ jobs:
             expect arm64-linux-hello-world "$ARM64_HELLO_WORLD" success
             expect bsd-build-all-syntax "$BSD_BUILD_ALL_SYNTAX" success
             expect bsd-all-syntax "$BSD_ALL_SYNTAX" success
+            expect builtin-oracles "$BUILTIN_ORACLES" success
 
             expected_result() {
               if [ "$1" = true ]; then echo success; else echo skipped; fi
