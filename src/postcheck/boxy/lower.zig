@@ -205,7 +205,17 @@ pub const ExportInterface = struct {
     /// Whether another unit may read this interface: the module's export
     /// digest covers only these (`LirProgram.BoxyExport.visible`).
     visible: bool = false,
+    /// Whether the record is of a worker the module's object emits. A
+    /// template the object names without emitting its worker
+    /// (`LirProgram.BoxyScopeTemplate`) has a record that only locates it,
+    /// and no unit calls it or fills its table.
+    procedure: bool = true,
 };
+
+/// Why a link's encoding names a template (`Program.noteLinkTemplate`):
+/// to find the templates the unit's object records, or in an encoding the
+/// unit exports for other units to read.
+pub const LinkTemplateUse = enum { collected, exported };
 
 /// The export interfaces of every object a unit imports, by worker identity.
 /// Units lowered in parallel read and record interfaces concurrently, so
@@ -306,6 +316,22 @@ pub const ExportInterfaces = struct {
         };
         try self.map.put(self.allocator, spec.identity, interface);
         return interface;
+    }
+
+    /// Record the interface of every record a module unit's lowering `result`
+    /// gives its object: each exported procedure's (`putProc`), with its
+    /// needs list and export record, and each template the unit names
+    /// without emitting its worker (`LirProgram.BoxyScopeTemplate`).
+    pub fn putUnit(self: *ExportInterfaces, result: *const LirProgram.Result) Allocator.Error!void {
+        for (result.exported_procs.items) |proc| {
+            const identity = result.store.getProcSpec(proc).identity;
+            const boxy_export = result.boxy_exports.get(identity) orelse
+                invariant("an exported procedure has no export record of its unit");
+            _ = try self.putProc(&result.store, proc, result.boxy_table_needs.get(identity) orelse &.{}, boxy_export);
+        }
+        for (result.boxy_scope_templates.items) |scope| {
+            try self.put(scope.identity, .{ .template = .some(scope.template), .procedure = false });
+        }
     }
 
     pub fn get(self: *ExportInterfaces, identity: LIR.ProcIdentity) ?ExportInterface {
@@ -1631,6 +1657,44 @@ pub const Program = struct {
         };
     }
 
+    /// Note that a link's encoding of this unit (`StoredFn.LinkTemplates`)
+    /// writes `identity` for template `template` of module `module_index`,
+    /// which every reader resolves through the records of the objects it
+    /// imports (`StoredFn.Decoder.template`). A template of this unit's
+    /// modules whose worker the unit does not export gets a record that only
+    /// locates it (`LirProgram.BoxyScopeTemplate`), so the records of this
+    /// unit's object are exactly the templates its encodings name. Another
+    /// module's template is located by that module's object, whose own
+    /// encodings recorded it; debug builds assert it did when this unit
+    /// exports the encoding (`.exported`).
+    pub fn noteLinkTemplate(self: *Program, module_index: ModuleIndex, template: checked_names.CheckedProcedureTemplateId, identity: LIR.ProcIdentity, use: LinkTemplateUse) Allocator.Error!void {
+        const unit = self.moduleUnit() orelse invariant("a link's encoding of a template was written outside a module unit");
+        if (!self.ownsModule(module_index)) {
+            if (std.debug.runtime_safety and use == .exported) {
+                const interface = unit.imports.get(identity) orelse
+                    invariant("a link's encoding names a template of an imported module whose object records nothing of it");
+                if (interface.template.get() != @backingInt(template)) invariant("a link's encoding names a template of an imported module whose record locates another template");
+            }
+            return;
+        }
+        if (self.result.boxy_exports.get(identity)) |record| {
+            if (std.debug.runtime_safety and record.template.get() != @backingInt(template)) invariant("a link's encoding names a template by the identity of an exported worker of another template");
+            return;
+        }
+        const scopes = &self.result.boxy_scope_templates;
+        const ByIdentity = struct {
+            fn order(target: LIR.ProcIdentity, scope: LirProgram.BoxyScopeTemplate) std.math.Order {
+                return std.mem.order(u8, &target.bytes, &scope.identity.bytes);
+            }
+        };
+        const at = std.sort.lowerBound(LirProgram.BoxyScopeTemplate, scopes.items, identity, ByIdentity.order);
+        if (at < scopes.items.len and std.mem.eql(u8, &scopes.items[at].identity.bytes, &identity.bytes)) {
+            if (std.debug.runtime_safety and scopes.items[at].template != @backingInt(template)) invariant("two templates of a unit share one worker identity");
+            return;
+        }
+        try scopes.insert(self.result.store.allocator, at, .{ .identity = identity, .template = @backingInt(template) });
+    }
+
     /// Give the proc of imported worker `id` the ownership signature its
     /// defining object solved (design.md "Per-Module Output"), once a direct
     /// call to it compiles against that signature.
@@ -1640,6 +1704,7 @@ pub const Program = struct {
         const proc = self.result.store.getProcSpecPtr(imported.proc);
         const interface = unit.imports.get(proc.identity) orelse
             invariant("a call reached a worker of an imported module whose object exports no such worker");
+        if (std.debug.runtime_safety and !interface.procedure) invariant("a call reached a template its module's object names but does not emit (`recordScopeTemplates`)");
         if (std.debug.runtime_safety and !interface.visible) invariant("a call reached a worker its module's export digest leaves out (`recordExports`)");
         proc.rc_borrowed_params = interface.rc_borrowed_params;
         proc.rc_ret_borrowed = interface.rc_ret_borrowed;
@@ -2384,6 +2449,56 @@ pub const Program = struct {
         return kept;
     }
 
+    /// Instantiate `callee`'s scheme variables at `checked_subst` and `call_fn` in `env`.
+    pub fn boundTypesIn(
+        self: *Program,
+        site_module: ModuleIndex,
+        env: types.Env,
+        callee: WorkerId,
+        checked_subst: []const checked.CheckedTypeId,
+        call_fn: ?TypeId,
+    ) Allocator.Error![]TypeId {
+        const target = self.worker(callee).*;
+        const subst = try self.keptSubstitution(callee, checked_subst);
+        const recorded = subst.len != 0;
+        const first_node = target.scheme_vars.len - target.row_nodes.len;
+        if (recorded and subst.len != first_node) invariant("a call's checked substitution differs from its target's scheme");
+        const bound = try self.allocator.alloc(TypeId, target.scheme_vars.len);
+        errdefer self.allocator.free(bound);
+        const row_vars = try self.allocator.alloc(bool, target.scheme_vars.len);
+        defer self.allocator.free(row_vars);
+        @memset(row_vars, false);
+        const captured = try self.allocator.alloc(Related, target.row_nodes.len);
+        defer self.allocator.free(captured);
+        @memset(captured, .none);
+        const related: []Related = if (call_fn) |actual| blk: {
+            const formal = try self.store.intern(.{ .function = .{ .args = target.params, .ret = target.ret, .effectful = false } });
+            break :blk try self.relateVariablesCapturing(self.allocator, &.{.{ formal, actual }}, target.scheme_vars.len, row_vars, target.row_nodes, captured);
+        } else try self.allocator.alloc(Related, 0);
+        defer self.allocator.free(related);
+        if (!recorded and related.len != 0) try self.relateThroughTargetRequirements(callee, related);
+        const site_types = self.module(site_module).types();
+        for (bound, 0..) |*slot, index| {
+            const ty = if (index < related.len) related[index].get() else null;
+            if (row_vars[index] and ty != null) {
+                slot.* = ty.?;
+                continue;
+            }
+            if (index >= first_node) {
+                slot.* = try self.store.emptyRecord();
+                continue;
+            }
+            if (recorded and site_types.payloadTag(subst[index]) != .err) {
+                slot.* = try self.converter().convert(site_module, subst[index], env);
+                continue;
+            }
+            slot.* = ty orelse try self.converter().sealedScheme(target.module, target.scheme_vars[index]);
+        }
+        try self.fillRowNodes(callee, bound, captured);
+        try self.resolveKindSlots(target.kinds, bound);
+        return bound;
+    }
+
     /// Assert that this lowering may read the constant `const_ref` of
     /// `owner`: any constant of a module it emits, and only an exposed
     /// constant of another module, whose value is the only kind another
@@ -2596,6 +2711,45 @@ pub const Program = struct {
         try self.worker_ids.put(self.allocator, key, id);
         try self.worklist.append(self.allocator, id);
         return id;
+    }
+
+    /// The tag row `row` with every tag of the tag row `other` that it does
+    /// not list. A tag of one label and arity in both is one tag (design.md
+    /// "Row Union Normalization"), as `rewriteType` reads a row whose
+    /// remainder repeats a tag the row names.
+    pub fn rowWithTagsOf(self: *Program, row: TypeId, other: TypeId) Allocator.Error!TypeId {
+        const own = switch (self.store.get(row)) {
+            .tag_union => |tag_union| tag_union,
+            // The remainder is the caller's own row variable, which the
+            // variable's instance is too.
+            .variable => return row,
+            .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function => invariant("a tag row's remainder is not a tag row"),
+        };
+        const extra = switch (self.store.get(other)) {
+            .tag_union => |tag_union| tag_union,
+            // A caller's own row variable lists no tag.
+            .variable => return row,
+            .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function => invariant("a row variable's checked instance is not a tag row"),
+        };
+        const own_tags = self.store.tagSpan(own.tags);
+        const extra_tags = self.store.tagSpan(extra.tags);
+        var tags: std.ArrayList(types.TagInput) = .empty;
+        defer tags.deinit(self.allocator);
+        for (extra_tags) |tag| {
+            const listed = for (own_tags) |known| {
+                if (known.name == tag.name and known.payloads.len == tag.payloads.len) break true;
+            } else false;
+            if (!listed) try tags.append(self.allocator, .{ .name = tag.name, .payloads = self.store.span(tag.payloads) });
+        }
+        if (tags.items.len == 0) return row;
+        for (own_tags) |tag| try tags.append(self.allocator, .{ .name = tag.name, .payloads = self.store.span(tag.payloads) });
+        const store = &self.store;
+        std.mem.sort(types.TagInput, tags.items, store, struct {
+            fn lessThan(s: *types.Store, a: types.TagInput, b: types.TagInput) bool {
+                return s.nameLessThan(a.name, b.name);
+            }
+        }.lessThan);
+        return try self.store.intern(.{ .tag_union = .{ .tags = tags.items, .ext = own.ext } });
     }
 
     /// Bool's tags: the tag union `[False, True]` it is.
@@ -4602,9 +4756,9 @@ pub const Program = struct {
             if (original == id) continue;
             const variant_needs = self.worker(id).needs orelse continue;
             const original_needs = self.worker(original).needs orelse invariant("a lowered reuse variant's original has no needs");
-            const variant_bytes = try StoredFn.encodeNeeds(self.allocator, self, variant_needs);
+            const variant_bytes = try StoredFn.encodeNeeds(self.allocator, self, variant_needs, .compared);
             defer self.allocator.free(variant_bytes);
-            const original_bytes = try StoredFn.encodeNeeds(self.allocator, self, original_needs);
+            const original_bytes = try StoredFn.encodeNeeds(self.allocator, self, original_needs, .compared);
             defer self.allocator.free(original_bytes);
             if (!std.mem.eql(u8, variant_bytes, original_bytes)) invariant("a reuse variant's table needs differ from its original's");
         }
@@ -4625,6 +4779,7 @@ pub const Program = struct {
             const unit = self.moduleUnit() orelse invariant("an imported worker outside a module unit");
             const interface = unit.imports.get(self.result.store.getProcSpecImmediate(target.proc).identity) orelse
                 invariant("a type table names a worker of an imported module whose object exports no such worker");
+            if (std.debug.runtime_safety and !interface.procedure) invariant("a type table names a template its module's object names but does not emit (`recordScopeTemplates`)");
             if (interface.table_needs.len == 0) invariant("an imported worker with inputs exports no needs");
             if (std.debug.runtime_safety and !interface.visible) invariant("a type table names a worker its module's export digest leaves out (`recordExports`)");
             const decoded = try StoredFn.decodeNeeds(self, interface.table_needs);
@@ -4713,7 +4868,11 @@ pub const Program = struct {
         return switch (target.key) {
             .template => Tables.InputLayout.flat(.{ .descs = @intCast(target.scheme_vars.len), .dicts = @intCast(target.dictionary_params.len), .literals = target.literal_params }),
             .lambda => target.lambda_layout,
-            .adapter, .codec, .default => Tables.InputLayout.flat(.{ .descs = @intCast(target.scheme_vars.len) }),
+            .codec => |piece| Tables.InputLayout.flat(.{
+                .descs = @intCast(target.scheme_vars.len),
+                .dicts = Codec.pieceDictCount(self, piece),
+            }),
+            .adapter, .default => Tables.InputLayout.flat(.{ .descs = @intCast(target.scheme_vars.len) }),
             .method_entry => |entry_target| self.inputLayout(entry_target),
             .structural, .structural_map => Tables.InputLayout.flat(.{ .descs = target.structural_descs }),
             .literal_thunk, .root_slot, .root_restore, .root, .static_data, .inline_literal, .crash_dictionary, .convert, .callable_eval_entry => .{},
@@ -5150,7 +5309,7 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
             // An importer fills the worker's tables from its needs.
             if (worker.needs) |needs| {
                 const result_allocator = program.result.store.allocator;
-                const bytes = try StoredFn.encodeNeeds(result_allocator, program, needs);
+                const bytes = try StoredFn.encodeNeeds(result_allocator, program, needs, .exported);
                 errdefer result_allocator.free(bytes);
                 try program.result.boxy_table_needs.put(result_allocator, program.result.store.getProcSpecImmediate(worker.proc).identity, bytes);
             }
@@ -5300,10 +5459,7 @@ fn seedStoredValueWorkers(program: *Program, view: *const types.ModuleView, out:
         switch (store.get(node)) {
             .pending, .image, .crash, .checked_error => {},
             .fn_value => invariant("a Boxy stored value holds an LSS function"),
-            .list => |list| switch (list.items) {
-                .nodes => |items| try pending.appendSlice(program.allocator, items),
-                .empty => {},
-            },
+            .list => |list| try pending.appendSlice(program.allocator, list.items),
             .box => |inner| try pending.append(program.allocator, inner),
             .tuple, .record => |items| try pending.appendSlice(program.allocator, items),
             .tag => |tag| try pending.appendSlice(program.allocator, tag.payloads),
@@ -5495,6 +5651,40 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
         };
         program.result.boxy_exports.putAssumeCapacity(program.result.store.getProcSpecImmediate(worker.proc).identity, .{ .template = template, .visible = is_visible });
     }
+    try recordScopeTemplates(program);
+}
+
+/// Record the position of every template of this unit's modules that a
+/// link's encoding of one of its exported workers names but whose worker the
+/// unit does not export (`LirProgram.BoxyScopeTemplate`).
+///
+/// A link's encoding (function metadata, a needs list) names a lambda by its
+/// owner's template and its outer workers, and a template by its worker's
+/// identity, which a reader resolves through the template's record
+/// (`StoredFn.Decoder.template`). A lambda written in the body of a
+/// constant, a callable binding or a polymorphic constant's instance whose
+/// value is stored has that root's entry wrapper as its owner and its
+/// outermost scope, and the unit neither lowers nor emits the wrapper
+/// (design.md "Stored Function Values"), so no record of an emitted worker
+/// locates it. Yet the function value such a lambda builds reaches another
+/// unit's function metadata reader whenever that unit's compile-time
+/// evaluation runs code of this module's object that restores the value, as
+/// a constant reading an exposed constant that holds it does. A scope's
+/// record carries its template's position and no calling contract, so no
+/// unit calls the wrapper or fills a table through it; like every template
+/// position it is no part of the export digest.
+///
+/// The encoder itself records them (`Program.noteLinkTemplate`), so the
+/// records are the templates encodings write. Every encoding this unit
+/// publishes records what it writes as it writes it, including any written
+/// after this point, and here the unit encodes each worker it exports as a
+/// link's encoding does and discards the bytes: an importer's encoding of
+/// its own worker over one of this unit's (an adapter over its lambda) names
+/// what this unit's encoding of that worker names, and this object's records
+/// are final before any importer lowers. An importer reaches only exported
+/// workers.
+fn recordScopeTemplates(program: *Program) Allocator.Error!void {
+    try StoredFn.recordExportedLinkTemplates(program);
 }
 
 /// Whether checking rejected `template`'s signature: it has no type to lower
