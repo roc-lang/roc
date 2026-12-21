@@ -5,6 +5,7 @@ import pf.Star
 
 import pf.Bench
 import DictProbe
+import OraclePolicy
 
 ## Pre-build heap keys and refcounted values so the measured loop isolates
 ## replacement of existing entries. The read-only control must also be free.
@@ -72,19 +73,20 @@ check! = |shape, n, owned| {
 		v = vals.get(i) ?? crash "value missing"
 		$sink = $sink + (shape.key_raw)(k).to_u64() + (shape.value_raw)(v).to_u64() + 1
 	}
-	if !DictProbe.no_traffic(reads.finish!()) or (n != 0 and $sink == 0) {
+	if OraclePolicy.lss_violated(!DictProbe.no_traffic(reads.finish!())) or (n != 0 and $sink == 0) {
 		crash "unexpected read cost"
 	}
 	# The table is the only owner of its original keys and values; insert
 	# stores the passed key, so each overwrite replaces both.
 	result = Star.measure!("overwrite", || overwrite({ dict, keys, vals }))
-	match DictProbe.released(result.stats, n * owned) {
+	stats = DictProbe.unbox_stats(result.stats)
+	match DictProbe.released(stats, n * owned) {
 		Exact => {}
-		reason => crash "refcounted overwrite (${shape.name}) ${Str.inspect(reason)}: ${Str.inspect(result.stats)}"
+		reason => crash "refcounted overwrite (${shape.name}) ${Str.inspect(reason)}: ${Str.inspect(stats)}"
 	}
 	if n > 0 {
 		Star.mark!("released exactly once")
-		if DictProbe.released({ ..result.stats, exit_live_allocs: result.stats.exit_live_allocs - 1 }, n * owned) != OverReleased {
+		if DictProbe.released({ ..stats, exit_live_allocs: stats.exit_live_allocs - 1 }, n * owned) != OverReleased {
 			crash "a double release went undetected"
 		}
 		Star.mark!("mutant:double release")

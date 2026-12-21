@@ -258,8 +258,10 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_13197_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13363_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13477_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13562_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13599_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13602_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13657_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13671_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13707_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13710_test.zig"));

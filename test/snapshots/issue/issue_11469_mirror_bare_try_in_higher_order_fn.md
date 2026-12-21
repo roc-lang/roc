@@ -228,16 +228,61 @@ NO CHANGE
 					(e-empty_record)))))
 	(d-let
 		(p-assign (ident "mirror_save"))
-		(e-runtime-error (tag "erroneous_value_expr")))
+		(e-lambda
+			(args
+				(p-assign (ident "execute")))
+			(e-call (constraint-fn-var 338)
+				(e-lookup-local
+					(p-assign (ident "mirror_transaction")))
+				(e-lookup-local
+					(p-assign (ident "execute")))
+				(e-closure
+					(captures
+						(capture (ident "execute")))
+					(e-lambda
+						(args
+							(p-record-destructure
+								(destructs)))
+						(e-block
+							(s-let
+								(p-underscore)
+								(e-match
+									(match
+										(cond
+											(e-call (constraint-fn-var 318)
+												(e-lookup-local
+													(p-assign (ident "execute")))
+												(e-string
+													(e-literal (string "INSERT")))))
+										(branches
+											(branch
+												(patterns
+													(pattern (degenerate false)
+														(p-nominal-external (builtin)
+															(p-applied-tag))))
+												(value
+													(e-lookup-local
+														(p-assign (ident "#ok")))))
+											(branch
+												(patterns
+													(pattern (degenerate false)
+														(p-nominal-external (builtin)
+															(p-applied-tag))))
+												(value
+													(e-return
+														(e-nominal-external
+															(builtin)
+															(e-tag (name "Err")
+																(args
+																	(e-tag (name "InsertFailed")
+																		(args
+																			(e-runtime-error (tag "erroneous_value_use"))))))))))))))
+							(e-tag (name "Ok")
+								(args
+									(e-empty_record)))))))))
 	(d-let
 		(p-assign (ident "mirror_main"))
-		(e-runtime-error (tag "erroneous_value_expr")
-			(e-lambda
-				(args
-					(p-assign (ident "_sql")))
-				(e-tag (name "Ok")
-					(args
-						(e-empty_record)))))))
+		(e-runtime-error (tag "erroneous_value_expr"))))
 ~~~
 # TYPES
 ~~~clojure

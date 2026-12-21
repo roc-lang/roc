@@ -15809,14 +15809,14 @@ const Builder = struct {
                 .draft => |fn_id| fn_id,
                 .final => return false,
             },
-            .callable_binding => return false,
+            .callable_binding, .callable_entry => return false,
         };
         const right_fn = switch (right) {
             .local => |local| switch (local) {
                 .draft => |fn_id| fn_id,
                 .final => return false,
             },
-            .callable_binding => return false,
+            .callable_binding, .callable_entry => return false,
         };
         const left_index = body_draft.template_spec_by_fn.get(left_fn) orelse return false;
         const right_index = body_draft.template_spec_by_fn.get(right_fn) orelse return false;
@@ -17659,14 +17659,35 @@ const DraftFnSlot = union(enum(u8)) {
     /// materializes it (`draftProcCalleeForSlot`). The slot names the
     /// binding, not a value, so one slot serves every call site.
     callable_binding: DraftCallableBindingCallee,
+    /// A `callable_binding` a generated body calls after relation freeze,
+    /// where no value can be restored: the entry definition that calls the
+    /// value (`callableBindingEntry`).
+    callable_entry: DraftCallableBindingEntry,
+};
+
+/// A computed callable's entry definition: a procedure of type `fn_node`
+/// whose body calls the binding's function value with its own arguments.
+const DraftCallableBindingEntry = struct {
+    def: DraftDefId,
+    fn_node: NodeId,
+};
+
+/// One entry definition a draft holds, and the call it is the entry of.
+const DraftPreparedCallableEntry = struct {
+    module: names.CheckedModuleDigest,
+    template: checked.CallableEvalTemplateId,
+    owner: DraftOwner,
+    entry: DraftCallableBindingEntry,
 };
 
 /// A computed callable's callee: the binding whose value a call restores,
-/// and the request node the value is restored at.
+/// the request node the value is restored at, and the evidence the call's
+/// edge supplies for the requirements the binding's entry wrapper takes.
 const DraftCallableBindingCallee = struct {
     module: names.CheckedModuleDigest,
     template: checked.CallableEvalTemplateId,
     fn_node: NodeId,
+    evidence: []const SpecEvidence,
     read: InstanceRead = .named,
 };
 
@@ -20625,6 +20646,7 @@ const BodyDraftStore = struct {
     /// generated representation then (design.md "Codec Representations").
     pending_codec_views: std.ArrayList(PendingCodecView),
     prepared_inspect_methods: std.ArrayList(DraftPreparedInspectMethod),
+    prepared_callable_entries: std.ArrayList(DraftPreparedCallableEntry),
     structural_eq_method_calls: std.ArrayList(DraftStructuralEqMethodCall),
     runtime_value_demands: std.ArrayList(DraftRuntimeValueDemand),
     runtime_demand_guard_frames: std.ArrayList(RuntimeDemandGuardFrame),
@@ -20823,6 +20845,7 @@ const BodyDraftStore = struct {
             .deferred_inspects = .empty,
             .pending_codec_views = .empty,
             .prepared_inspect_methods = .empty,
+            .prepared_callable_entries = .empty,
             .structural_eq_method_calls = .empty,
             .runtime_value_demands = .empty,
             .runtime_demand_guard_frames = .empty,
@@ -21054,6 +21077,7 @@ const BodyDraftStore = struct {
         self.nested_spec_reuses.deinit(self.allocator);
         self.structural_eq_method_calls.deinit(self.allocator);
         self.prepared_inspect_methods.deinit(self.allocator);
+        self.prepared_callable_entries.deinit(self.allocator);
         self.deferred_inspects.deinit(self.allocator);
         self.pending_codec_views.deinit(self.allocator);
         self.deferred_structural_serializations.deinit(self.allocator);
@@ -21928,6 +21952,7 @@ const BodyDraftStore = struct {
         self.prepared_codec_calls.clearRetainingCapacity();
         self.prepared_codec_transitions.clearRetainingCapacity();
         self.prepared_inspect_methods.clearRetainingCapacity();
+        self.prepared_callable_entries.clearRetainingCapacity();
         self.structural_eq_method_calls.clearRetainingCapacity();
 
         self.active_callable_eval_bindings.clearRetainingCapacity();
@@ -21979,6 +22004,7 @@ const BodyDraftStore = struct {
             self.prepared_codec_calls.items.len != 0 or
             self.prepared_codec_transitions.items.len != 0 or
             self.prepared_inspect_methods.items.len != 0 or
+            self.prepared_callable_entries.items.len != 0 or
             self.structural_eq_method_calls.items.len != 0 or
             self.runtime_value_demands.items.len != 0 or
             self.impossibility_proofs.items.len != 0 or
@@ -23685,7 +23711,7 @@ const FinalIdOffsets = struct {
                     .draft => |draft| self.fn_demand_shaped[@backingInt(draft)],
                     .final => false,
                 },
-                .callable_binding => false,
+                .callable_binding, .callable_entry => false,
             },
             .lifted, .declared_root, .value => false,
         };
@@ -23698,7 +23724,7 @@ const FinalIdOffsets = struct {
                     .draft => |draft| self.fnSlot(draft),
                     .final => |final| .{ .local = final },
                 },
-                .callable_binding => Common.invariant("a computed callable's slot reached procedure callee emission"),
+                .callable_binding, .callable_entry => Common.invariant("a computed callable's slot reached procedure callee emission"),
             } },
             .lifted => |lifted| .{ .lifted = lifted },
             .declared_root => Common.invariant("unresolved declared root reached Monotype emission"),
@@ -25643,6 +25669,9 @@ const BodyContext = struct {
 
     const BindingContinuation = union(enum) {
         expr: DraftExprId,
+        /// The alias must be read inside the successful pattern match,
+        /// including any nested list or optional-field bindings.
+        alias_binder: BinderId,
         materialized_args: struct {
             args: []const MaterializedArg,
             index: usize,
@@ -29014,7 +29043,7 @@ const BodyContext = struct {
         const callee = try self.methodTargetCalleeAtNode(lookup, request_node, null);
         try self.draft.prepared_inspect_methods.append(self.allocator, .{
             .value_node = node,
-            .callee = callee,
+            .callee = try self.preparedCallee(callee),
         });
         return true;
     }
@@ -36942,20 +36971,19 @@ const BodyContext = struct {
 
     /// A use of a name a destructuring scheme alias binds
     /// (`body_analyses.bindsDestructuredSchemeAlias`). The declaration
-    /// computes nothing where it stands: each use lowers it as a block of its
-    /// own, whose one statement is the declaration and whose value is the
-    /// name's. The pattern is the generalized binding, so the block lowers in
+    /// computes nothing where it stands: each use matches the lookup and
+    /// reads the name inside the success branch. The match lowers in
     /// a fresh type-only scope that the use's type determines through the
     /// name's type; the declaration's lookup resolves its own requirements at
     /// those types. Runtime binder and declaration-context tables remain
     /// shared with the enclosing body, which binds the declaration's names
-    /// only while this block lowers.
+    /// only while this match lowers.
     const DestructuredAliasTask = struct {
         binder: BinderId,
         use_expr: CIR.Expr.Idx,
         expected_node: NodeId,
         /// The enclosing scope's instantiation and the declaration's
-        /// binders, restored once the block is lowered. Boxed: an
+        /// binders, restored once the match is lowered. Boxed: an
         /// instantiation context is far larger than every task.
         saved: ?*DestructuredAliasSavedScope = null,
     };
@@ -36963,8 +36991,7 @@ const BodyContext = struct {
     const DestructuredAliasSavedScope = struct {
         instantiation: TypeInstantiationContext,
         destructured_alias_use: ?DestructuredAliasUse,
-        /// The block's one statement.
-        declaration: CIR.Statement.Idx,
+        matching: bool = false,
         /// The declaration's binders as the enclosing body had them. Owned.
         binders: []BinderRestore,
     };
@@ -37069,9 +37096,6 @@ const BodyContext = struct {
         /// Its final expression's value paired with the state of the
         /// binders it reassigns.
         state_result: struct { state: @FieldType(BranchOutput, "state_result"), result_node: NodeId },
-        /// The value its one statement, a destructuring scheme alias's
-        /// declaration, binds to a name (`DestructuredAliasTask`).
-        alias_binder: BinderId,
     };
 
     /// A pattern statement that binds several block statements rather than
@@ -42495,8 +42519,10 @@ const BodyContext = struct {
             // tail nothing widened takes its row default, in an immutable
             // view; the relation below then applies that exact choice to
             // the live const-use graph before any body emits.
+            // A generalized destructured name can have a different row at
+            // every use. Only a stored constant has a fixed representation.
             .eval_template => try self.graph.specializationChoiceTypeViewForNode(
-                try self.instNode(entry.checked_type),
+                try self.instNode(checked_ty),
             ),
             .reserved => Common.invariant("reserved hoisted const template reached Monotype type selection"),
             .unimplemented => Common.invariant("declaration with no implementation reached hoisted const type selection"),
@@ -51194,9 +51220,9 @@ const BodyContext = struct {
     }
 
     fn stepDestructuredAlias(self: *BodyContext, task: *DestructuredAliasTask, input: ?LowerResult) Allocator.Error!LowerStep {
-        if (input) |lowered| {
+        if (input != null and task.saved.?.matching) {
             self.restoreDestructuredAliasScope(task);
-            return .{ .ret = lowered };
+            return .{ .ret = input.? };
         }
         const declaration = self.destructuredAliasDecl(task.binder) orelse
             Common.invariant("a destructured alias use named a binder no destructuring scheme alias binds");
@@ -51204,28 +51230,48 @@ const BodyContext = struct {
             .decl => |decl| decl,
             .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .return_, .import_, .rejected_method_decl, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => Common.invariant("a destructured alias binder's declaration is not a declaration"),
         };
-        {
-            var binders = std.ArrayList(BinderRestore).empty;
-            errdefer binders.deinit(self.allocator);
-            try self.savePatternBinders(decl.pattern, &binders);
-            const saved = try self.allocator.create(DestructuredAliasSavedScope);
-            errdefer self.allocator.destroy(saved);
-            const saved_binders = try binders.toOwnedSlice(self.allocator);
-            errdefer self.allocator.free(saved_binders);
-            const instantiation = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), self.view.key.bytes);
-            saved.* = .{ .instantiation = self.instantiation, .destructured_alias_use = self.destructured_alias_use, .declaration = declaration, .binders = saved_binders };
-            task.saved = saved;
-            self.instantiation = instantiation;
-            self.destructured_alias_use = .{ .lookup = decl.expr, .use = task.use_expr };
+        if (input == null) {
+            try self.enterDestructuredAliasScope(task, decl.pattern, decl.expr);
+            try relateRequestComponent(self.graph, try self.instNode(checkedBinderType(self.view, task.binder)), task.expected_node);
+            const value_cell = try self.beginPatternStatementValue(decl.pattern, ExprSite.read(decl.expr));
+            return requestLowerChild(self, ExprSite.read(decl.expr), value_cell);
         }
-        const saved = task.saved.?;
-        try relateRequestComponent(self.graph, try self.instNode(checkedBinderType(self.view, task.binder)), task.expected_node);
-        return requestLowerTask(self, .{ .block = try self.boxLowerTask(BlockTask, .{
-            .statements = (&saved.declaration)[0..1],
-            .final_expr = ExprSite.read(task.use_expr),
-            .result_cell = DraftTypeCell.fromGraphNode(task.expected_node),
-            .tail = .{ .alias_binder = task.binder },
-        }) });
+        task.saved.?.matching = true;
+        const value = input.?.exprValue();
+        const result_cell = DraftTypeCell.fromGraphNode(task.expected_node);
+        const miss = if (self.shouldRecordComptimeSite(.destructure) and try self.patternCanMiss(decl.pattern))
+            try self.addExprWithTypeCell(result_cell, .{ .comptime_exhaustiveness_failed = try self.addComptimeSite(
+                .destructure,
+                self.view.bodies.statementRegion(declaration),
+                self.view.exhaustiveness_sites.lookupByDestructurePattern(decl.pattern),
+            ) })
+        else
+            try self.runtimeCrashExprAtCell(result_cell, "pattern match failed");
+        return requestLowerTask(self, .{ .materialize = try self.boxLowerTask(MaterializeTask, .{ .root = .{
+            .pattern = decl.pattern,
+            .value = value,
+            .value_cell = self.exprTypeCell(value),
+            .result_cell = result_cell,
+            .continuation = .{ .alias_binder = task.binder },
+            .miss = miss,
+            .success_guard = null,
+            .mode = .value_then,
+        } }) });
+    }
+
+    fn enterDestructuredAliasScope(self: *BodyContext, task: *DestructuredAliasTask, pattern: BinderId, lookup: CIR.Expr.Idx) Allocator.Error!void {
+        var binders = std.ArrayList(BinderRestore).empty;
+        errdefer binders.deinit(self.allocator);
+        try self.savePatternBinders(pattern, &binders);
+        const saved = try self.allocator.create(DestructuredAliasSavedScope);
+        errdefer self.allocator.destroy(saved);
+        const saved_binders = try binders.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(saved_binders);
+        const instantiation = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), self.view.key.bytes);
+        saved.* = .{ .instantiation = self.instantiation, .destructured_alias_use = self.destructured_alias_use, .binders = saved_binders };
+        task.saved = saved;
+        self.instantiation = instantiation;
+        self.destructured_alias_use = .{ .lookup = lookup, .use = task.use_expr };
     }
 
     fn restoreDestructuredAliasScope(self: *BodyContext, task: *DestructuredAliasTask) void {
@@ -51246,6 +51292,16 @@ const BodyContext = struct {
     fn constUseEdgeExpr(self: *const BodyContext, use_expr: CIR.Expr.Idx) CIR.Expr.Idx {
         if (self.destructured_alias_use) |alias_use| if (alias_use.lookup == use_expr) return alias_use.use;
         return use_expr;
+    }
+
+    fn useEdge(self: *const BodyContext, use_expr: CIR.Expr.Idx) checked.LiteralEdge {
+        const expr = self.constUseEdgeExpr(use_expr);
+        if (self.current_entry_root) |entry| {
+            if (moduleBytesEqual(entry.module.bytes, self.view.key.bytes)) {
+                return checked.LiteralEdge.forUse(self.view.compile_time_roots, entry.root, expr);
+            }
+        }
+        return .{ .use = expr };
     }
 
     fn stepSchemeAlias(self: *BodyContext, task: *SchemeAliasTask, input: ?LowerResult) Allocator.Error!LowerStep {
@@ -51548,7 +51604,7 @@ const BodyContext = struct {
                 callable_eval.template,
                 request_fn_node,
                 edge.vector,
-                .{ .use = site_expr },
+                self.useEdge(site_expr),
                 .named,
             );
         }
@@ -51570,7 +51626,7 @@ const BodyContext = struct {
 
     fn requireLocalDraftSlot(self: *BodyContext, slot: DraftFnSlot) Allocator.Error!DraftFnTarget {
         return switch (slot) {
-            .callable_binding => Common.invariant("a computed callable's slot has no draft function"),
+            .callable_binding, .callable_entry => Common.invariant("a computed callable's slot has no draft function"),
             .local => |local| blk: {
                 switch (local) {
                     .draft => |draft_fn| {
@@ -51594,6 +51650,7 @@ const BodyContext = struct {
     ) Allocator.Error!NodeId {
         return switch (slot) {
             .callable_binding => |binding| binding.fn_node,
+            .callable_entry => |entry| entry.fn_node,
             .local => |local| switch (local) {
                 .draft => |draft_fn| try self.completedDraftCalleeWitness(
                     draft_fn,
@@ -51834,7 +51891,7 @@ const BodyContext = struct {
             .reserved => Common.invariant("reserved checked const template reached Monotype"),
             .eval_template => |eval| blk: {
                 try self.constrainTypeToMono(requested_ty, ty);
-                break :blk try self.lowerConstEvalTemplateUse(store_view, eval, const_use.const_ref, ty, null, null, use_evidence, .{ .use = self.constUseEdgeExpr(use_expr) });
+                break :blk try self.lowerConstEvalTemplateUse(store_view, eval, const_use.const_ref, ty, null, null, use_evidence, self.useEdge(use_expr));
             },
             .unimplemented => |declaration| blk: {
                 try self.constrainTypeToMono(requested_ty, ty);
@@ -51899,7 +51956,7 @@ const BodyContext = struct {
                     null,
                     null,
                     use_evidence,
-                    .{ .use = self.constUseEdgeExpr(use_expr) },
+                    self.useEdge(use_expr),
                 );
             },
             .unimplemented => |declaration| blk: {
@@ -58880,7 +58937,7 @@ const BodyContext = struct {
                 break :blk templateSchemaIn(lookup.view, &template);
             },
             .local_proc => |local| self.scopeSchema(lookup.view, local.dispatch_scope),
-            .callable_binding => emptySchema(lookup.view),
+            .callable_binding => self.methodTargetSchema(lookup),
             .structural => unreachable, // methodLookupForEvidencePurpose keeps the target, whose structural kind was rejected above
         };
         const target = try self.builder.evidence_arena.allocator().create(SpecEvidenceTarget);
@@ -60311,17 +60368,21 @@ const BodyContext = struct {
         lookup: MethodLookup,
         binding: static_dispatch.CallableBindingTarget,
         request_fn_node: NodeId,
+        evidence_source: TargetEvidenceSource,
     ) Allocator.Error!DraftFnSlot {
         const source_fn_ty = lookup.target.callable_ty;
         var target_ctx = try self.substitutedMethodTargetContext(lookup);
         defer target_ctx.deinit();
         const target_root_node = try target_ctx.instNode(source_fn_ty);
         try self.relateEvidenceTargetRootToRequest(lookup.view, source_fn_ty, target_root_node, request_fn_node);
+        // The binding's type may keep a variable a requirement is on: the
+        // dispatch supplies it, as a read of the binding does.
+        const edge = try self.deriveTargetEdge(&target_ctx, self.methodTargetSchema(lookup), evidence_source);
         const read: InstanceRead = if (lookup.inspect_override) |override_ty|
             if (try lookup.view.types.rootHasIdentityVariables(override_ty)) .open_inspect_override else .named
         else
             .named;
-        return .{ .callable_binding = .{ .module = binding.module, .template = binding.template, .fn_node = request_fn_node, .read = read } };
+        return .{ .callable_binding = .{ .module = binding.module, .template = binding.template, .fn_node = request_fn_node, .evidence = edge.vector, .read = read } };
     }
 
     /// The procedure callee a call of `slot` names. A computed callable's
@@ -60333,11 +60394,95 @@ const BodyContext = struct {
                 self.builder.moduleForDigest(binding.module),
                 binding.template,
                 binding.fn_node,
-                &.{},
+                binding.evidence,
                 null,
                 binding.read,
             ) },
+            .callable_entry => |entry| .{ .value = try self.addExprWithTypeCell(
+                DraftTypeCell.fromGraphNode(entry.fn_node),
+                .{ .def_ref = .{ .draft = entry.def } },
+            ) },
         };
+    }
+
+    /// `slot` as a body generated after relation freeze calls it. Such a body
+    /// may call the slot any number of times and can restore no value, so a
+    /// computed callable's slot becomes its entry definition.
+    fn preparedCallee(self: *BodyContext, slot: DraftFnSlot) Allocator.Error!DraftFnSlot {
+        return switch (slot) {
+            .local, .callable_entry => slot,
+            .callable_binding => |binding| .{ .callable_entry = try self.callableBindingEntry(binding) },
+        };
+    }
+
+    /// The entry definition of the computed callable `binding` at its request
+    /// type. The definition is recorded before its body is lowered: the value
+    /// may build a generated body that calls the same binding.
+    fn callableBindingEntry(self: *BodyContext, binding: DraftCallableBindingCallee) Allocator.Error!DraftCallableBindingEntry {
+        for (self.draft.prepared_callable_entries.items) |prepared| {
+            if (prepared.template != binding.template) continue;
+            if (!moduleBytesEqual(prepared.module.bytes, binding.module.bytes)) continue;
+            if (!std.meta.eql(prepared.owner, self.draft.current_owner)) continue;
+            if (try self.sameEntryRequest(prepared.entry.fn_node, binding.fn_node)) return prepared.entry;
+        }
+        const entry: DraftCallableBindingEntry = .{
+            .def = try self.draft.reserveDef(self.draft.current_owner),
+            .fn_node = binding.fn_node,
+        };
+        try self.draft.prepared_callable_entries.append(self.allocator, .{
+            .module = binding.module,
+            .template = binding.template,
+            .owner = self.draft.current_owner,
+            .entry = entry,
+        });
+
+        // The definition is a procedure of its own, so a binding whose value
+        // is being computed around this one is not in its scope.
+        const enclosing = self.draft.active_callable_eval_bindings;
+        self.draft.active_callable_eval_bindings = .empty;
+        defer {
+            self.draft.active_callable_eval_bindings.deinit(self.allocator);
+            self.draft.active_callable_eval_bindings = enclosing;
+        }
+
+        const callee = switch (try self.draftProcCalleeForSlot(.{ .callable_binding = binding })) {
+            .value => |value| value,
+            .declared_root, .func, .lifted => Common.invariant("a computed callable's callee is not a function value"),
+        };
+        const function = try self.graph.functionNodes(binding.fn_node);
+        const params = try self.allocator.alloc(DraftTypedLocal, function.args.len);
+        defer self.allocator.free(params);
+        const args = try self.allocator.alloc(DraftExprId, function.args.len);
+        defer self.allocator.free(args);
+        for (function.args, params, args) |node, *param, *arg| {
+            const cell = DraftTypeCell.fromGraphNode(node);
+            param.* = .{ .local = try self.addLocalWithBinderCell(self.builder.symbols.fresh(), cell, null), .ty = cell };
+            arg.* = try self.addExprWithTypeCell(cell, .{ .local = param.local });
+        }
+        const ret_cell = DraftTypeCell.fromGraphNode(function.ret);
+        const body = try self.addExprWithTypeCell(ret_cell, .{ .call_value = .{
+            .callee = callee,
+            .args = try self.addExprSpan(args),
+        } });
+        self.draft.setDef(entry.def, .{
+            .symbol = self.builder.symbols.fresh(),
+            .fn_id = null,
+            .identity_seed = .{ .kind = "callable-binding-entry", .extra = callableBindingEntryIdentity(binding.module, binding.template) },
+            .decl_loc = self.exprLoc(body),
+            .args = try self.draft.addTypedLocalSpan(params),
+            .body = .{ .roc = body },
+            .ret = ret_cell,
+        });
+        return entry;
+    }
+
+    /// Whether two requests for one binding's entry are the same request: one
+    /// graph class, or two requests specialization keys on one type.
+    fn sameEntryRequest(self: *BodyContext, left: NodeId, right: NodeId) Allocator.Error!bool {
+        if (self.graph.sameClass(left, right)) return true;
+        const left_ty = (try self.specializationLookupTypeForNode(left)) orelse return false;
+        const right_ty = (try self.specializationLookupTypeForNode(right)) orelse return false;
+        return left_ty == right_ty or try self.typeStore().typeEql(self.nameStore(), left_ty, right_ty);
     }
 
     fn localMethodOwnerTemplate(
@@ -60845,7 +60990,7 @@ const BodyContext = struct {
             },
             .callable_binding => |binding| blk: {
                 if (alias_edge != null) Common.invariant("a method alias reached a computed callable target");
-                break :blk try self.callableBindingMethodCallee(lookup, binding, request_fn_node);
+                break :blk try self.callableBindingMethodCallee(lookup, binding, request_fn_node, evidence_source);
             },
             .structural => Common.invariant("structural method registry result has no callable procedure body"),
         };
@@ -61022,7 +61167,8 @@ const BodyContext = struct {
                 // A polymorphic binding's substitution is its entry
                 // wrapper's, which the target context seeds.
                 if (alias_edge != null) Common.invariant("a method alias reached a computed callable target");
-                break :blk try self.callableBindingMethodCallee(lookup, binding, request_fn_node);
+                const evidence_source: TargetEvidenceSource = if (self.dispatchTargetContract(plan)) |checked_contract| .{ .checked = checked_contract } else .derive;
+                break :blk try self.callableBindingMethodCallee(lookup, binding, request_fn_node, evidence_source);
             },
             .structural => Common.invariant("direct checked call targeted a structural derivation"),
         };
@@ -65402,7 +65548,7 @@ const BodyContext = struct {
             .shape_node = shape_node,
             .lookup = lookup,
             .callable_node = target_node,
-            .callee = callee,
+            .callee = try self.preparedCallee(callee),
         });
         return true;
     }
@@ -65541,7 +65687,7 @@ const BodyContext = struct {
             .shape_node = shape_node,
             .lookup = lookup,
             .callable_node = target_node,
-            .callee = callee,
+            .callee = try self.preparedCallee(callee),
         });
         return true;
     }
@@ -65570,7 +65716,7 @@ const BodyContext = struct {
             .shape_node = shape_node,
             .lookup = exact.lookup,
             .callable_node = exact.callable_node,
-            .callee = callee,
+            .callee = try self.preparedCallee(callee),
         });
     }
 
@@ -65910,7 +66056,7 @@ const BodyContext = struct {
             .shape_node = shape_node,
             .lookup = lookup,
             .callable_node = request_node,
-            .callee = callee,
+            .callee = try self.preparedCallee(callee),
         });
         return true;
     }
@@ -65993,7 +66139,7 @@ const BodyContext = struct {
             .shape_node = shape_node,
             .lookup = lookup,
             .callable_node = request_node,
-            .callee = callee,
+            .callee = try self.preparedCallee(callee),
         });
         return true;
     }
@@ -67539,7 +67685,7 @@ const BodyContext = struct {
         try self.draft.structural_eq_method_calls.append(self.allocator, .{
             .boundary = @intCast(boundary_index),
             .node = node,
-            .callee = callee,
+            .callee = try self.preparedCallee(callee),
         });
         added_method_call.* = true;
     }
@@ -68620,6 +68766,12 @@ const BodyContext = struct {
                         }
                         switch (success.continuation) {
                             .expr => |expr| materialize_run.frames.items[index].continuation = expr,
+                            .alias_binder => |binder| {
+                                const local = self.binders.get(binder) orelse
+                                    Common.invariant("a destructuring scheme alias did not bind the name its use reads");
+                                const node = try success.result_cell.toGraphNode(self.graph);
+                                materialize_run.frames.items[index].continuation = try self.lowerLocalAtRequestedNode(local, self.localTypeCell(local), node);
+                            },
                             .materialized_args => |args| {
                                 if (args.index >= args.args.len) {
                                     return try self.materializedLambdaBodyStep(task, args.lambda, args.body, success.result_cell);
@@ -70033,9 +70185,8 @@ const BodyContext = struct {
             const statement = task.statements[task.index];
             task.index += 1;
             // A destructuring scheme alias's declaration computes nothing
-            // where it stands: each use of a name it binds lowers it as the
-            // one statement of a block of its own (`stepDestructuredAlias`).
-            if (task.tail != .alias_binder and self.view.bodies.index().isDestructuredAliasDecl(statement)) continue;
+            // where it stands: each use lowers the match (`stepDestructuredAlias`).
+            if (self.view.bodies.index().isDestructuredAliasDecl(statement)) continue;
             var snapshots: std.ArrayList(DraftStmtId) = .empty;
             defer snapshots.deinit(self.allocator);
             try self.registerLocalAssociatedProcedures(statement, &snapshots);
@@ -70090,18 +70241,6 @@ const BodyContext = struct {
         task.stage = .final_expr;
         switch (task.tail) {
             .value => {},
-            .alias_binder => |binder| {
-                task.result_node = try task.result_cell.toGraphNode(self.graph);
-                return self.finishBlockValue(task, switch (task.lowered.termination) {
-                    .checked_control_transfer => try self.addExprWithTypeCell(task.result_cell, .@"unreachable"),
-                    .uninhabited => |scrutinee| try self.zeroBranchMatchAtTypeCell(scrutinee, task.result_cell),
-                    .none => read: {
-                        const local = self.binders.get(binder) orelse
-                            Common.invariant("a destructuring scheme alias's declaration did not bind the name its use reads");
-                        break :read try self.lowerLocalAtRequestedNode(local, self.localTypeCell(local), task.result_node);
-                    },
-                });
-            },
             .loop_continue, .state_only => {
                 if (!statementTerminationIsNone(task.lowered.termination)) return self.finishDiscardingBlock(task);
                 task.stage = .discarded_final;
@@ -70170,7 +70309,6 @@ const BodyContext = struct {
             .value => self.finishBlockValue(task, final_expr),
             .state_result => self.finishStatementsBlock(task, final_expr),
             .loop_continue, .state_only => unreachable, // beginBlockTail moves loop_continue and state_only tails to the discarded_final stage
-            .alias_binder => unreachable, // beginBlockTail finishes an alias_binder tail itself, without a final expression
         };
     }
 
@@ -70188,7 +70326,7 @@ const BodyContext = struct {
                 else
                     try self.continueWithCurrentState(cell, loop.carries),
                 .state_only => |state| try self.stateOnlyTupleExprAtTypeCell(cell, state.merge_binders),
-                .value, .state_result, .alias_binder => unreachable, // finishDiscardingBlock runs only for loop_continue and state_only tails
+                .value, .state_result => unreachable, // finishDiscardingBlock runs only for loop_continue and state_only tails
             },
         };
         return loweredExprStep(try self.addExprWithTypeCell(cell, .{ .block = .{
@@ -75966,6 +76104,16 @@ fn literalRootIdentity(module: checked.ModuleId, expr_id: ExprSite) [32]u8 {
     hasher.update("roc.monotype.literal-root.v1");
     hasher.update(&module.bytes);
     hashU32(&hasher, expr_id.rawNode() orelse Common.invariant("a literal root's literal had no CIR node"));
+    return hasher.finalResult();
+}
+
+/// The computed callable an entry definition calls; its argument and return
+/// types join the definition's identity when the definition seals.
+fn callableBindingEntryIdentity(module: names.CheckedModuleDigest, template: checked.CallableEvalTemplateId) [32]u8 {
+    var hasher = TypeDigestHasher.init();
+    hasher.update("roc.monotype.callable-binding-entry.v1");
+    hasher.update(&module.bytes);
+    hashU32(&hasher, @backingInt(template));
     return hasher.finalResult();
 }
 

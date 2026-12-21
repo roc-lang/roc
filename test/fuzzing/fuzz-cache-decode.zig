@@ -44,6 +44,7 @@ pub const Decoder = enum(u8) {
     lir_image = 5,
     dev_run_image = 6,
     artifact_framing = 7,
+    tar_stream = 8,
 
     pub fn fromByte(byte: u8) Decoder {
         const count = @typeInfo(Decoder).@"enum".field_names.len;
@@ -99,6 +100,7 @@ pub fn zig_fuzz_test_inner(buf: [*]u8, len: isize, debug: bool) void {
         .lir_image => fuzzLirImage(gpa, payload),
         .dev_run_image => fuzzDevRunImage(gpa, payload),
         .artifact_framing => fuzzArtifactFraming(payload),
+        .tar_stream => fuzzTarStream(gpa, payload),
     }
 }
 
@@ -119,7 +121,7 @@ fn fuzzCacheModule(gpa: std.mem.Allocator, payload: []const u8) void {
 
 fn fuzzPackageSidecar(gpa: std.mem.Allocator, payload: []const u8) void {
     const sidecar = (package_resolution.Sidecar.decode(gpa, payload) catch return) orelse return;
-    defer gpa.free(sidecar.deps);
+    defer sidecar.freeArrays(gpa);
 }
 
 fn fuzzInstallManifest(payload: []const u8) void {
@@ -178,5 +180,44 @@ fn fuzzArtifactFraming(payload: []const u8) void {
     if (compile.artifacts.fileLengthsMatch(payload)) {
         const body = compile.artifacts.payload(payload);
         std.mem.doNotOptimizeAway(body.len);
+    }
+}
+
+fn fuzzTarStream(gpa: std.mem.Allocator, payload: []const u8) void {
+    const max_expanded_bytes: u64 = 256 * 1024;
+    var reader = std.Io.Reader.fixed(payload);
+    var file_name_buffer: [4096]u8 = undefined;
+    var link_name_buffer: [4096]u8 = undefined;
+    var tar_reader = unbundle.tar.Reader.init(&reader, &file_name_buffer, &link_name_buffer);
+
+    var buf_writer = unbundle.BufferExtractWriter.init(gpa);
+    defer buf_writer.deinit();
+    const extract_writer = buf_writer.extractWriter();
+
+    var total_bytes: u64 = 0;
+    while (true) {
+        const maybe_entry = tar_reader.next() catch return;
+        const entry = maybe_entry orelse break;
+        if (unbundle.pathHasUnbundleErr(entry.name) != null) return;
+        switch (entry.kind) {
+            .directory => extract_writer.makeDir(entry.name) catch return,
+            .file => {
+                if (entry.size > max_expanded_bytes or total_bytes > max_expanded_bytes - entry.size) return;
+                total_bytes += entry.size;
+                const file_writer = extract_writer.createFile(entry.name) catch return;
+                tar_reader.streamContent(entry, file_writer) catch {
+                    extract_writer.finishFile() catch {};
+                    return;
+                };
+                file_writer.flush() catch {
+                    extract_writer.finishFile() catch {};
+                    return;
+                };
+                extract_writer.finishFile() catch return;
+            },
+            .sym_link => {
+                _ = unbundle.linkTargetUnbundleErr(entry.link_name);
+            },
+        }
     }
 }
