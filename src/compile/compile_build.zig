@@ -307,13 +307,17 @@ pub const BuildEnv = struct {
 
     /// Optional source directory used to resolve imports from the root module.
     root_source_dir_override: ?[]const u8 = null,
+    /// The directory the root header's relative package and platform paths
+    /// are resolved against, when it is not the root file's own directory.
+    root_dependency_dir_override: ?[]const u8 = null,
     diagnostic_observer: ?struct {
         context: *anyopaque,
         record: *const fn (*anyopaque, *const reporting.Report) Allocator.Error!void,
     } = null,
 
-    /// Source mapping for a temporary synthetic root created by the CLI for a
-    /// headerless default app. These slices are borrowed from CLI-owned storage
+    /// Source mapping for a root the CLI wrote around the user's text: a
+    /// headerless default app's synthetic root, or a REPL session's program.
+    /// These slices are borrowed from CLI-owned storage
     /// that outlives this BuildEnv.
     synthetic_root_original_path: ?[]const u8 = null,
     synthetic_root_original_source: ?[]const u8 = null,
@@ -608,6 +612,20 @@ pub const BuildEnv = struct {
         self.root_source_dir_override = source_dir;
     }
 
+    /// Resolve the root header's relative package and platform paths against
+    /// `dependency_dir` instead of the directory holding the root file. The
+    /// build borrows `dependency_dir`.
+    pub fn setRootDependencyDirOverride(self: *BuildEnv, dependency_dir: []const u8) void {
+        self.root_dependency_dir_override = dependency_dir;
+    }
+
+    fn applyRootDependencyDirOverride(self: *BuildEnv, header_info: *HeaderInfo) BuildError!void {
+        const dependency_dir = self.root_dependency_dir_override orelse return;
+        const absolute = try self.makeAbsolute(dependency_dir);
+        self.gpa.free(header_info.resolver_root.root_dir);
+        header_info.resolver_root.root_dir = absolute;
+    }
+
     pub fn setSyntheticRootSourceMapping(
         self: *BuildEnv,
         original_path: []const u8,
@@ -632,6 +650,23 @@ pub const BuildEnv = struct {
     ) void {
         self.setSyntheticRootSourceMapping(original_path, original_source, header_len);
         self.synthetic_root_header_lines = header_lines;
+    }
+
+    /// Report problems in the root's text from byte `shown_offset` on, which
+    /// is `shown_source` and follows `lines_before` lines, under `shown_name`
+    /// with lines counted from there. The root keeps its own package
+    /// identity. The build borrows both slices.
+    pub fn setRootReportSourceMapping(
+        self: *BuildEnv,
+        shown_name: []const u8,
+        shown_source: []const u8,
+        shown_offset: usize,
+        lines_before: u32,
+    ) void {
+        self.synthetic_root_original_path = shown_name;
+        self.synthetic_root_original_source = shown_source;
+        self.synthetic_root_header_len = shown_offset;
+        self.synthetic_root_header_lines = lines_before;
     }
 
     /// How the synthetic root's lines map to the user's file. The staging
@@ -1061,6 +1096,7 @@ pub const BuildEnv = struct {
         else
             try self.parseHeaderDeps(root_abs);
         defer header_info.deinit(self.gpa);
+        try self.applyRootDependencyDirOverride(&header_info);
         replaceDiscoveredParse(&self.discovered_root_parse, takeDiscoveredParse(&header_info.parsed));
 
         // Absolute platform specs are rejected for every command, matching the
@@ -1148,6 +1184,7 @@ pub const BuildEnv = struct {
 
         var header_info = try self.parseHeaderDeps(root_abs);
         defer header_info.deinit(self.gpa);
+        try self.applyRootDependencyDirOverride(&header_info);
 
         try self.ensurePackageCacheDir();
         var ctx_fetcher = self.resolutionFetcher();
@@ -3210,6 +3247,10 @@ pub const BuildEnv = struct {
                     try report.document.addText("Platform: ");
                     const owned_platform = try report.addOwnedString(platform.root_file);
                     try report.document.addAnnotated(owned_platform, .path);
+                    report.lacks_isolated_effects_host = .{
+                        .platform_path = owned_platform,
+                        .expect_offset = env.store.getStatementRegion(statement).start.offset,
+                    };
                     try report.document.addLineBreaks(2);
                     try report.document.addReflowingText("Use a plain expect for anything that performs no effects, or use a platform that supports isolated effects.");
                     try mod.reports.append(self.gpa, report);

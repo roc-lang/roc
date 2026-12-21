@@ -118,11 +118,38 @@ agree! = |label, a, b, fillers| {
 	}
 }
 
-## A mutant key must be missing at some table size.
-caught! : Str, a, a, List(a) => {} where [a.is_eq : a, a -> Bool, a.to_hash : a, Hasher -> Hasher]
-caught! = |goal, a, b, fillers| {
-	if found!(goal, a, b, fillers) {
-		crash "${goal} went undetected"
+Salted(a) := { salt : U64, inner : a }.{
+	is_eq : Salted(a), Salted(a) -> Bool
+		where [a.is_eq : a, a -> Bool]
+	is_eq = |x, y| x.inner == y.inner
+
+	to_hash : Salted(a), Hasher -> Hasher
+		where [a.to_hash : a, Hasher -> Hasher]
+	to_hash = |x, hasher| x.inner.to_hash(Hasher.write_u64(hasher, x.salt))
+}
+
+salts : List(U64)
+salts = List.from_iter((0.U64).until(64).iter())
+
+salted_agreements : a, a -> U64 where [a.is_eq : a, a -> Bool, a.to_hash : a, Hasher -> Hasher]
+salted_agreements = |a, b|
+	salts.fold(
+		0,
+		|count, salt| {
+			table = Set.single(Salted.{ salt, inner: a })
+			if (table.contains(Salted.{ salt, inner: b })) count + 1 else count
+		},
+	)
+
+judge_salted : U64 -> [Distinct, Colliding]
+judge_salted = |count| if (count < 16) Distinct else Colliding
+
+## A mutant key must differ across 64 salted trials.
+caught! : Str, a, a => {} where [a.is_eq : a, a -> Bool, a.to_hash : a, Hasher -> Hasher]
+caught! = |goal, a, b| {
+	count = salted_agreements(a, b)
+	if judge_salted(count) != Distinct {
+		crash "${goal} went undetected (${count.to_str()}/64 salted agreements)"
 	}
 	Star.mark!(goal)
 }
@@ -165,7 +192,7 @@ ints! = |input| {
 	narrow = r.to_i8_wrap()
 	Star.mark!(if (narrow < 0) "negative integers" else "nonnegative integers")
 	if narrow < 0 {
-		caught!("mutant:width-dependent hash", Widened.{ value: narrow, signed: Bool.True }, Widened.{ value: Wide.to_i8(Wide.from_pattern(p, Wide.i8)), signed: Bool.False }, pool.map(|x| Widened.{ value: x.to_i8_wrap(), signed: Bool.True }))
+		caught!("mutant:width-dependent hash", Widened.{ value: narrow, signed: Bool.True }, Widened.{ value: Wide.to_i8(Wide.from_pattern(p, Wide.i8)), signed: Bool.False })
 	}
 }
 
@@ -227,17 +254,17 @@ floats! = |input| {
 		agree!("F64 NaN", Nan64.{ value: a64 }, Nan64.{ value: c64 }, fillers64.map(|f| Nan64.{ value: f }))
 		if b64.shr_zf_wrap(63) != d64.shr_zf_wrap(63) {
 			Star.mark!("NaNs of both signs")
-			caught!("mutant:NaN sign hashed", NanSign.{ value: a64, bits: b64 }, NanSign.{ value: c64, bits: d64 }, pool.map(|x| NanSign.{ value: F64.from_bits(x), bits: x }))
+			caught!("mutant:NaN sign hashed", NanSign.{ value: a64, bits: b64 }, NanSign.{ value: c64, bits: d64 })
 		}
 		if b64.bitwise_and(0x7FFF_FFFF_FFFF_FFFF) != d64.bitwise_and(0x7FFF_FFFF_FFFF_FFFF) {
 			Star.mark!("NaNs of two payloads")
-			caught!("mutant:NaN payload hashed", NanPayload.{ value: a64, bits: b64 }, NanPayload.{ value: c64, bits: d64 }, pool.map(|x| NanPayload.{ value: F64.from_bits(x), bits: x }))
+			caught!("mutant:NaN payload hashed", NanPayload.{ value: a64, bits: b64 }, NanPayload.{ value: c64, bits: d64 })
 		}
 	} else {
 		agree!("F64", a64, c64, fillers64)
 		if a64 == 0 {
 			Star.mark!("both zeros")
-			caught!("mutant:sign of zero hashed", RawBits.{ value: a64 }, RawBits.{ value: c64 }, fillers64.map(|f| RawBits.{ value: f }))
+			caught!("mutant:sign of zero hashed", RawBits.{ value: a64 }, RawBits.{ value: c64 })
 		} else {
 			Star.mark!("nonzero float")
 		}

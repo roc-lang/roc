@@ -31,6 +31,7 @@ const hoist_roots = @import("can").HoistRoots;
 const output_type_roots = @import("output_type_roots.zig");
 const dispatch_evidence = @import("dispatch_evidence.zig");
 const static_dispatch = @import("static_dispatch_registry.zig");
+const body_analyses = @import("body_analyses.zig");
 
 const CIR = can.CIR;
 const ModuleEnv = can.ModuleEnv;
@@ -363,6 +364,9 @@ pending_record_updates: std.ArrayList(PendingRecordUpdate) = .empty,
 /// whose kind is still flex at a boundary that does not own its rank is
 /// retained for the scope that does (see `judgeRecordDestructBinds`).
 pending_record_destructs: std.ArrayList(PendingRecordDestruct) = .empty,
+/// The pending fields whose payload can be instantiated before the
+/// kind is known, indexed by the source binder, not its solved class.
+pending_destruct_schemes: collections.DenseMapUnmanaged(Var, PendingDestructScheme) = .empty,
 pending_default_seen: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .{},
 /// True while `predeclareAnnotationScheme` materializes an annotation ahead
 /// of all body checking: a defaulted field's kind (identity) is minted as
@@ -1195,14 +1199,16 @@ local_procedure_outer_refs: std.ArrayListUnmanaged(LocalProcedureOuterRef) = .em
 promoted_local_procedures: std.ArrayListUnmanaged(hoist_roots.PromotedLocalProcedure) = .empty,
 /// Binding patterns of `promoted_local_procedures`.
 promoted_local_procedure_patterns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
-/// Constraint callables of dispatch edges whose selected target, or the
-/// target of a dispatch derived from them, is a local procedure that was not
-/// promoted. Settled with `promoted_local_procedure_patterns`.
-contextual_local_dispatch_fn_vars: collections.DenseMapUnmanaged(Var, void) = .empty,
+/// Constraint callables of dispatch edges that need the context of the
+/// definition they appear in (`finalizeContextualDispatches`): edges whose
+/// selected target, or the target of a dispatch derived from them, is a local
+/// procedure that was not promoted, and requirements published on a binding's
+/// scheme. Settled with `promoted_local_procedure_patterns`.
+contextual_dispatch_fn_vars: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// Expressions whose evaluation dispatches an edge in
-/// `contextual_local_dispatch_fn_vars`: each edge's introducing expression,
+/// `contextual_dispatch_fn_vars`: each edge's introducing expression,
 /// and each lookup that instantiated a scheme requirement it resolves.
-contextual_local_dispatch_exprs: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty,
+contextual_dispatch_exprs: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty,
 /// Top-level defs whose zero-arg function result will be observed as an
 /// executable/eval root. Ordinary thunks may stay polymorphic; these roots may
 /// not leave static-dispatch obligations in their immediate result.
@@ -1985,6 +1991,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .literal_field_kind_watermark = .keyed,
     .pending_record_updates = .boundary,
     .pending_record_destructs = .boundary,
+    .pending_destruct_schemes = .keyed,
     .pending_default_seen = .keyed,
     .predeclaring_annotation = .lexical,
     .type_decl_generation_states = .keyed,
@@ -2182,8 +2189,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .local_procedure_outer_refs = .settled,
     .promoted_local_procedures = .keyed,
     .promoted_local_procedure_patterns = .keyed,
-    .contextual_local_dispatch_fn_vars = .keyed,
-    .contextual_local_dispatch_exprs = .keyed,
+    .contextual_dispatch_fn_vars = .keyed,
+    .contextual_dispatch_exprs = .keyed,
     .executable_root_defs = .input,
     .compile_time_executable_roots = .input,
     .executable_root_def_set = .input,
@@ -5509,7 +5516,7 @@ fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
         try self.promoted_local_procedures.append(self.gpa, .{ .pattern = entry.key_ptr.*, .expr = entry.value_ptr.expr });
     }
 
-    try self.finalizeContextualLocalDispatches();
+    try self.finalizeContextualDispatches();
 }
 
 /// A dispatch is a reference to the local procedure it selects. Its
@@ -6611,42 +6618,54 @@ fn reportGeneralizationNestingLimit(self: *Self, region: Region) Allocator.Error
     _ = try self.problems.appendProblem(.{ .generalization_nesting_too_deep = .{ .region = region } });
 }
 
-/// Mark every dispatch edge that selected an unpromoted local procedure,
-/// together with each edge it was derived from: evaluating the ancestor
-/// evaluates the derived dispatch, which needs that procedure's declaration
-/// context.
-fn finalizeContextualLocalDispatches(self: *Self) Allocator.Error!void {
-    self.contextual_local_dispatch_fn_vars.clearRetainingCapacity();
-    self.contextual_local_dispatch_exprs.clearRetainingCapacity();
+/// Mark every dispatch edge that needs the context of the definition it
+/// appears in, together with each edge it was derived from: evaluating the
+/// ancestor evaluates the derived dispatch. An edge needs its definition's
+/// context when it selected an unpromoted local procedure, which only that
+/// procedure's declaration context can call, or when its relation is a
+/// requirement published on a binding's scheme, whose evidence is a parameter
+/// that each use of the binding supplies.
+fn finalizeContextualDispatches(self: *Self) Allocator.Error!void {
+    self.contextual_dispatch_fn_vars.clearRetainingCapacity();
+    self.contextual_dispatch_exprs.clearRetainingCapacity();
     for (self.dispatch_target_instantiations.items) |instantiation| {
         const pattern = (try self.localProcedureTargetPattern(instantiation.target_env, instantiation.target_binding)) orelse continue;
         if (self.promoted_local_procedure_patterns.contains(pattern)) continue;
-        var current: ?Var = instantiation.constraint_fn_var;
-        while (current) |fn_var| {
-            const entry = try self.contextual_local_dispatch_fn_vars.getOrPut(self.gpa, fn_var);
-            if (entry.found_existing) break;
-            if (self.dispatch_target_instantiation_by_fn_var.get(fn_var)) |raw_index| {
-                if (self.dispatch_target_instantiations.items[raw_index].intro_expr.get()) |expr| {
-                    try self.contextual_local_dispatch_exprs.put(self.gpa, expr, {});
-                }
-            }
-            current = self.dispatchDerivationParent(fn_var);
-        }
+        try self.markContextualDispatch(instantiation.constraint_fn_var);
+    }
+    for (self.cir.binding_scheme_codec_requirements.items()) |requirement| {
+        try self.markContextualDispatch(self.types.getStaticDispatchConstraintAt(requirement.constraint_index).fn_var);
     }
     // A lookup that instantiated a scheme requirement supplies its evidence,
     // so evaluating the lookup evaluates the dispatch.
     for (self.instantiation_dispatchers.items) |dispatcher| {
         const expr = dispatcher.instantiation_expr.get() orelse continue;
         for (self.types.sliceStaticDispatchConstraints(dispatcher.constraints)) |constraint| {
-            if (!self.contextual_local_dispatch_fn_vars.contains(constraint.fn_var)) continue;
-            try self.contextual_local_dispatch_exprs.put(self.gpa, expr, {});
+            if (!self.contextual_dispatch_fn_vars.contains(constraint.fn_var)) continue;
+            try self.contextual_dispatch_exprs.put(self.gpa, expr, {});
             break;
         }
     }
     // Likewise for a literal conversion the lookup copied out of a scheme.
     for (self.instantiated_literal_conversion_uses.items) |copied| {
-        if (!self.contextual_local_dispatch_fn_vars.contains(copied.fn_var)) continue;
-        try self.contextual_local_dispatch_exprs.put(self.gpa, copied.use_expr, {});
+        if (!self.contextual_dispatch_fn_vars.contains(copied.fn_var)) continue;
+        try self.contextual_dispatch_exprs.put(self.gpa, copied.use_expr, {});
+    }
+}
+
+/// Mark the dispatch edge of `constraint_fn_var` and each edge it was derived
+/// from as needing their definition's context (`finalizeContextualDispatches`).
+fn markContextualDispatch(self: *Self, constraint_fn_var: Var) Allocator.Error!void {
+    var current: ?Var = constraint_fn_var;
+    while (current) |fn_var| {
+        const entry = try self.contextual_dispatch_fn_vars.getOrPut(self.gpa, fn_var);
+        if (entry.found_existing) break;
+        if (self.dispatch_target_instantiation_by_fn_var.get(fn_var)) |raw_index| {
+            if (self.dispatch_target_instantiations.items[raw_index].intro_expr.get()) |expr| {
+                try self.contextual_dispatch_exprs.put(self.gpa, expr, {});
+            }
+        }
+        current = self.dispatchDerivationParent(fn_var);
     }
 }
 
@@ -7560,7 +7579,7 @@ fn finalizeComptimeConditions(self: *Self) Allocator.Error!void {
     for (self.hoist_promotion_dependencies.items, 0..) |*dependency, index| {
         dependency.available = switch (dependency.proof) {
             .procedure => |pattern| self.promoted_local_procedure_patterns.contains(pattern),
-            .dispatch => |fn_var| !self.contextual_local_dispatch_fn_vars.contains(fn_var),
+            .dispatch => |fn_var| !self.contextual_dispatch_fn_vars.contains(fn_var),
             .both => |both| blk: {
                 std.debug.assert(@backingInt(both.left) < index and @backingInt(both.right) < index);
                 break :blk self.hoist_promotion_dependencies.items[@backingInt(both.left)].available and
@@ -16346,11 +16365,15 @@ const FreshRank = enum { current, target };
 /// Unify `target_var` against freshly-built `content`. When `target_var` is a
 /// root flex placeholder we mutate its descriptor in place (the common case),
 /// saving a typeslot and a full unification run.
-fn isUnconstrainedFlex(content: types_mod.Content) bool {
-    return switch (content) {
+fn isUnconstrainedFlex(desc: types_mod.Descriptor) bool {
+    return switch (desc.content) {
         // A deferred literal's marker stands for its conversion (design.md
-        // "Deferred Literal Conversion"), which unification checks.
-        .flex => |flex| flex.constraints.isEmpty() and flex.literal == .none,
+        // "Deferred Literal Conversion"), and a row's kind requirement or an
+        // uncommitted record tail stands for what the row may become; the
+        // unifier checks both.
+        .flex => |flex| flex.constraints.isEmpty() and flex.literal == .none and
+            !desc.flags.requires_tag_row and !desc.flags.requires_record_row and
+            !desc.flags.uncommitted_record_tail,
         .rigid, .alias, .structure, .field_presence, .err => false,
     };
 }
@@ -16368,7 +16391,7 @@ fn unifyWithFresh(
     const resolved_target = self.types.resolveVar(target_var);
     switch (rank_policy) {
         .current => {
-            if (resolved_target.is_root and resolved_target.desc.rank == env.rank() and isUnconstrainedFlex(resolved_target.desc.content)) {
+            if (resolved_target.is_root and resolved_target.desc.rank == env.rank() and isUnconstrainedFlex(resolved_target.desc)) {
                 // The vast majority of the time, we call unify with on a placeholder
                 // CIR var. In this case, we can safely replace the type descriptor
                 // directly, saving a typeslot and unifcation run. A flex that
@@ -16391,7 +16414,7 @@ fn unifyWithFresh(
             _ = try self.unify(target_var, fresh_var, env);
         },
         .target => {
-            if (resolved_target.is_root and isUnconstrainedFlex(resolved_target.desc.content)) {
+            if (resolved_target.is_root and isUnconstrainedFlex(resolved_target.desc)) {
                 var desc = resolved_target.desc;
                 desc.content = content;
                 desc.flags = desc.flags.forKind(types_mod.types.ContentKind.of(content));
@@ -16602,6 +16625,10 @@ const PendingDefaultCheck = struct {
     field_name: Ident.Idx,
 };
 
+/// A pending field's instantiation interface. Its kind is shared, but
+/// each lookup gets a fresh instantiation of the payload.
+const PendingDestructScheme = struct { presence_var: Var, payload_var: Var };
+
 /// One record-destructure field awaiting the kind-directed binder judgment
 /// (see `pending_record_destructs` and `judgeRecordDestructBinds`).
 const PendingRecordDestruct = struct {
@@ -16612,7 +16639,9 @@ const PendingRecordDestruct = struct {
     payload_var: Var,
     /// The destructure binder (the sub-pattern's var).
     binder_var: Var,
-    field_name: Ident.Idx,
+    /// A bare, unannotated alias of a pending field carries the same
+    /// projection until the field kind is settled.
+    forwarded_to: ?CIR.Pattern.Idx = null,
     region: Region,
     /// The construct that owns the destructure pattern. A rejected binder
     /// relation retires it exactly like any other rejected pattern.
@@ -18724,8 +18753,9 @@ fn hoistedRootExprStep(
     if (self.exprHasDedicatedLiteralConversionRoot(expr)) return false;
     // A structural comparison or hash dispatches each component that declares
     // its own method, and a lookup supplies the evidence of the scheme it
-    // instantiates; either may need an unpromoted local procedure's context.
-    if (self.contextual_local_dispatch_exprs.contains(expr)) return false;
+    // instantiates; either may need its definition's context: an unpromoted
+    // local procedure's, or evidence the definition's scheme receives.
+    if (self.contextual_dispatch_exprs.contains(expr)) return false;
 
     const gpa = self.gpa;
     return switch (self.cir.store.exprKind(expr)) {
@@ -22465,6 +22495,9 @@ fn recordCurrentFunctionEffectDependency(self: *Self, function_var: Var, call_re
 /// A dispatch whose selected target is a method declared inside a function
 /// body calls a local procedure of that body; unless checking promoted that
 /// procedure, a caller-less root has no declaration context in which to call it.
+/// A dispatch whose relation is a requirement published on the enclosing
+/// binding's scheme reads its evidence from that binding's caller, which a
+/// caller-less root does not have.
 fn staticDispatchAllowsHoistedRoot(
     self: *Self,
     concreteness: *HoistedTypeConcreteness,
@@ -22472,7 +22505,7 @@ fn staticDispatchAllowsHoistedRoot(
     callable_var: Var,
 ) Allocator.Error!bool {
     if (!self.varIsFunctionType(callable_var) or try self.varIsEffectfulFunction(callable_var)) return false;
-    if (self.contextual_local_dispatch_fn_vars.contains(callable_var)) return false;
+    if (self.contextual_dispatch_fn_vars.contains(callable_var)) return false;
     return try self.hoistedRootTypeIsConcrete(concreteness, .data_constant, dispatcher_var);
 }
 
@@ -25975,7 +26008,9 @@ fn finalizeFunctionEffectsAtBoundary(self: *Self, roots: []const BoundaryRoot) A
         const func = content.structure.fn_unbound;
         if (func.effect_deps.len() == 0) continue;
         if (self.function_effect_resolution.solvedState(resolved.var_) == .effectful) {
-            try self.types.setVarContent(resolved.var_, .{ .structure = .{ .fn_effectful = func } });
+            // An effectful function's effect is decided, so it keeps no
+            // dependency formula.
+            try self.types.setVarContent(resolved.var_, .{ .structure = .{ .fn_effectful = .{ .args = func.args, .ret = func.ret } } });
         }
     }
     self.function_effect_resolution.reset();
@@ -31201,6 +31236,11 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
             return annoGenChild(anno_args[arg_index], arg_ctx, arg_polarity);
         }
 
+        if (!try self.requireRecordRowArguments(state.positions, anno_arg_vars, env, anno_region)) {
+            try self.markErroneous(anno_var);
+            return anno_gen_done;
+        }
+
         // Both external forms need the same resolved reference; only how
         // the owning module is named differs, so resolve it once.
         const external_resolution: ?ExternalType = switch (a.base) {
@@ -31732,6 +31772,7 @@ fn stepRecordAnnoGen(self: *Self, frame: *AnnoGenFrame, rec: std.meta.fieldInfo(
         ModuleEnv.varFrom(ext_anno_idx)
     else
         try self.freshFromContent(.{ .structure = .empty_record }, env, anno_region);
+    try self.types.requireRecordRow(ext_var);
 
     // Create the type for the anno in the store
     try self.unifyWith(
@@ -31791,6 +31832,55 @@ fn whereAliasLocalDecl(self: *Self, alias_anno_idx: CIR.TypeAnno.Idx) ?CIR.State
         .s_runtime_error,
         => null,
     };
+}
+
+/// Require every argument an application passes for a formal its declaration
+/// writes after a record's `..` to be a record row (design.md "Record Row
+/// Variables"), returning whether they all are. The formal's positions answer
+/// for the whole declaration however its generation is ordered, so a recursive
+/// reference and an alias naming a nominal type not yet generated are held to
+/// the same rule.
+fn requireRecordRowArguments(
+    self: *Self,
+    positions: ApplicationPositions,
+    anno_arg_vars: []const Var,
+    env: *Env,
+    region: Region,
+) Allocator.Error!bool {
+    var all_rows = true;
+    for (anno_arg_vars, 0..) |arg_var, index| {
+        const formal = positions.at(index) orelse continue;
+        if (!formal.record_row) continue;
+        var current = arg_var;
+        var guard = types_mod.debug.IterationGuard.init("requireRecordRowArguments");
+        while (true) {
+            guard.tick();
+            switch (self.types.resolveVar(current).desc.content) {
+                .alias => |alias| {
+                    current = self.types.getAliasBackingVar(alias);
+                    continue;
+                },
+                .flex, .rigid => try self.types.requireRecordRow(current),
+                .structure => |flat_type| switch (flat_type) {
+                    .record, .empty_record => {},
+                    .tuple,
+                    .nominal_type,
+                    .fn_pure,
+                    .fn_effectful,
+                    .fn_unbound,
+                    .tag_union,
+                    .empty_tag_union,
+                    => {
+                        try self.reportInvalidAliasRow(.record, arg_var, env, region);
+                        all_rows = false;
+                    },
+                },
+                .field_presence, .err => {},
+            }
+            break;
+        }
+    }
+    return all_rows;
 }
 
 fn validateAliasRows(self: *Self, var_: Var, env: *Env, region: Region) Allocator.Error!bool {
@@ -32128,6 +32218,7 @@ fn stepRecordRow(self: *Self, frame: *RecordRowFrame, env: *Env, region: Region)
                             },
                         },
                         .flex, .rigid => {
+                            try self.types.requireRecordRow(current);
                             frame.open_tail = resolved.var_;
                             return .finished;
                         },
@@ -32952,8 +33043,7 @@ fn stepPatternCheck(
                         try self.pending_record_destructs.append(self.gpa, .{
                             .presence_var = presence_var,
                             .payload_var = payload_var,
-                            .binder_var = destruct_var,
-                            .field_name = destruct.label,
+                            .binder_var = field_pattern_var,
                             .region = destruct_region,
                             .failure_owner = ctx.failure_owner,
                         });
@@ -32966,11 +33056,15 @@ fn stepPatternCheck(
                     },
                     .Rest => {
                         // If this pattern is rest pattern:
-                        // eg { name, ...rest }
+                        // eg { name, ..rest }
                         //               ^^^^
                         //
-                        // Then capture this as the ext var
+                        // Then capture this as the ext var. The binder's
+                        // type is the record's extension, so it must stay a
+                        // record row whatever its uses relate it to
+                        // (design.md "Record Row Variables").
                         _ = try self.unify(destruct_var, field_pattern_var, env);
+                        try self.types.requireRecordRow(field_pattern_var);
                         state.mb_ext_var = field_pattern_var;
                     },
                 }
@@ -35676,6 +35770,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 try self.recordSharedSchemeUse(@backingInt(expr_idx), .recursive_value_reference, 0, pat_var);
             }
 
+            if (try self.instantiatePendingDestruct(pat_var, frame, env)) break :blk;
             const resolved_pat = self.types.resolveVar(pat_var);
             if (resolved_pat.desc.rank == Rank.generalized or self.isBindingSchemeVar(pat_var)) {
                 const instantiated = try self.instantiateBindingVar(pat_var, env, .use_last_var, .{ .value_use = expr_idx });
@@ -37476,7 +37571,12 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             if (self.rejected_value_annotations.contains(decl_stmt.pattern)) {
                 try self.markErroneousValueExpr(decl_stmt.expr);
             }
-            try self.recordHoistBindingCandidate(decl_stmt.pattern, decl_stmt.expr, decl.expectation.hoist_position);
+            // A scheme alias computes the extraction at each use, not at
+            // its declaration. Validation is independently required even
+            // when the declaration introduces no live names.
+            const destructured_alias = self.isBindingSchemeVar(decl_expr_var) and
+                body_analyses.destructuresLookup(self.cir, decl_stmt.pattern, decl_stmt.expr);
+            if (!destructured_alias) try self.recordHoistBindingCandidate(decl_stmt.pattern, decl_stmt.expr, decl.expectation.hoist_position);
             if (self.erroneous_value_exprs.contains(decl_stmt.expr)) {
                 if (applied_annotation == null) try self.markErroneousValuePattern(decl_stmt.pattern);
                 // Destructuring an erroneous value binds nothing, so every
@@ -37512,7 +37612,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 if (needs_comptime_validation) {
                     try self.recordHoistPatternValidationCandidate(decl_stmt.pattern, decl_stmt.expr, decl.expectation.hoist_position);
                 }
-                try self.recordHoistPatternProvenance(decl_stmt.pattern, decl_stmt.expr, decl.expectation.hoist_position);
+                if (!destructured_alias) try self.recordHoistPatternProvenance(decl_stmt.pattern, decl_stmt.expr, decl.expectation.hoist_position);
             }
             try self.bindTypeSchemeVar(decl_expr_var, decl_pattern_var);
             if (self.predeclared_local_annotations.get(decl_stmt.pattern)) |predeclared_annotation| {
@@ -47065,6 +47165,9 @@ fn judgeRecordDestructBinds(self: *Self, env: *Env) std.mem.Allocator.Error!void
     // at that rank and no boundary nested inside the owner quantifies it
     // first.
     for (self.pending_record_destructs.items) |pending| {
+        // An alias forwards the projection rather than consuming it at
+        // one type. Its own boundary generalizes the copied payload.
+        if (pending.forwarded_to != null) continue;
         try self.pinReachableVarsAtRank(pending.binder_var, self.types.resolveVar(pending.presence_var).desc.rank, env);
     }
 }
@@ -47081,6 +47184,31 @@ fn judgeRecordDestructBinds(self: *Self, env: *Env) std.mem.Allocator.Error!void
 fn bindSchemeAliasDestructs(self: *Self, value_var: Var, owner: CIR.Node.Idx, env: *Env) std.mem.Allocator.Error!void {
     if (!self.isBindingSchemeVar(value_var)) return;
     try self.bindDecidedRecordDestructs(.{ .owned_by = owner }, env);
+}
+
+/// A record literal's kind can belong to an outer scope even though
+/// its payload has already generalized. Instantiate that payload at the
+/// use, before the use can constrain the declaration's scheme. The same
+/// kind judgment then relates each occurrence to its own payload or Try.
+fn instantiatePendingDestruct(self: *Self, binder: Var, frame: *const ExprCheckFrame, env: *Env) Allocator.Error!bool {
+    const pending = self.pending_destruct_schemes.get(binder) orelse return false;
+    const payload = try self.instantiateBindingVar(pending.payload_var, env, .{ .explicit = frame.expr_region }, .{ .value_use = frame.expr_idx });
+    const alias = if (frame.binding_pattern) |pattern|
+        (if (frame.should_generalize and frame.annotation == null and self.cir.store.patternKind(pattern) == .assign) pattern else null)
+    else
+        null;
+    if (alias) |pattern| {
+        try self.pending_destruct_schemes.put(self.gpa, ModuleEnv.varFrom(pattern), .{ .presence_var = pending.presence_var, .payload_var = payload });
+    }
+    try self.pending_record_destructs.append(self.gpa, .{
+        .presence_var = pending.presence_var,
+        .payload_var = payload,
+        .binder_var = frame.expr_var,
+        .forwarded_to = alias,
+        .region = frame.expr_region,
+        .failure_owner = ModuleEnv.nodeIdxFrom(frame.expr_idx),
+    });
+    return true;
 }
 
 /// Which pending record destructures a binding pass covers.
@@ -47109,11 +47237,28 @@ fn bindDecidedRecordDestructs(self: *Self, scope: RecordDestructScope, env: *Env
                 .all => true,
                 .owned_by => |owner| pending.failure_owner == owner,
             };
+            if (in_scope and scope == .owned_by and self.types.resolveVar(pending.presence_var).desc.content == .flex) {
+                const pattern: CIR.Pattern.Idx = @fromBackingInt(@backingInt(pending.binder_var));
+                const kind = self.cir.store.patternKind(pattern);
+                if (kind == .record_destructure or kind == .tuple or kind == .list) {
+                    // These subpatterns cannot match Try. Relate them now
+                    // so their children see the generalized field types.
+                    const required = try self.freshFromContent(.{ .field_presence = .required }, env, pending.region);
+                    _ = try self.unify(pending.presence_var, required, env);
+                } else if ((kind == .assign or kind == .as) and self.types.resolveVar(pending.payload_var).desc.rank == .generalized) {
+                    try self.pending_destruct_schemes.put(self.gpa, pending.binder_var, .{
+                        .presence_var = pending.presence_var,
+                        .payload_var = pending.payload_var,
+                    });
+                }
+            }
             if (!in_scope or self.types.resolveVar(pending.presence_var).desc.content == .flex) {
                 self.pending_record_destructs.items[retained] = pending;
                 retained += 1;
                 continue;
             }
+            const binder = if (pending.forwarded_to) |pattern| ModuleEnv.varFrom(pattern) else pending.binder_var;
+            _ = self.pending_destruct_schemes.remove(binder);
             try self.bindRecordDestruct(pending, env);
             bound_any = true;
         }
@@ -47133,11 +47278,9 @@ fn bindRecordDestruct(self: *Self, pending: PendingRecordDestruct, env: *Env) st
         // already reported; the binder still describes the payload.
         .rigid, .alias, .structure, .err => pending.payload_var,
     };
-    // The binder relation belongs to the destructure pattern. The payload
-    // is the destructured record's own field type, and the binder's class
-    // is shared with every use of the name, so a rejection reports here,
-    // poisons neither operand, and rejects the construct that owns the
-    // pattern.
+    // A weak binder's relation belongs to the whole pattern. A scheme's
+    // deferred use has its own instance and owns its own failure instead.
+    // Neither rejection poisons the field in the source record.
     const result = try self.runUnify(pending.binder_var, bound_var, env, &.{
         .context = .record_destructure,
         .on_mismatch = .write_no_report,
@@ -51718,6 +51861,13 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
         try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs);
         return;
     }
+
+    // A literal this boundary's pool holds at its own rank may still belong
+    // to an enclosing scope: unification lowers only the rank of the class
+    // it merges, so a literal passed to a captured function keeps this rank
+    // until the enclosing structure's rank reaches it. Propagate those ranks
+    // first, so only literals the boundary will quantify are defaulted here.
+    if (env.var_pool.generalizesInnermostScope()) try self.generalizer.adjustEscapes(&env.var_pool);
 
     // Capture can add scheme requirement relations, so the protection set is
     // collected again for defaulting.
@@ -58995,6 +59145,10 @@ fn deferredRelationsAlreadySettled(self: *Self, deferred: DeferredConstraintChec
     if (constraints.len == 0) return false;
     const concrete_receiver = self.types.resolveVar(deferred.var_).desc.content == .structure;
     for (constraints) |constraint| {
+        // A requirement a row holds was settled only by being held there; a
+        // queued one is the row asking for it to be decided (design.md
+        // "Methods On Open Rows").
+        if (constraint.receiver == .open_row_value) return false;
         const failure_expr = self.settled_static_dispatch_failure_exprs.get(constraint.fn_var) orelse return false;
         if (failure_expr != self.settledRelationFailureExpr(deferred, constraint)) return false;
         const generated_codec = constraint.fn_name.eql(self.cir.idents.parser_for) or

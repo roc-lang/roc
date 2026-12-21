@@ -1559,6 +1559,12 @@ instantiation, and imported-type copying preserve this formula, so a generic
 method helper can have independent pure and effectful uses. A pure annotation
 requires each dependency to be pure through ordinary unification; a dispatch
 that later selects an effectful implementation rejects that requirement.
+Only a function whose effect is unbound carries dependencies. A pure or
+effectful function's effect is decided, so unification and boundary effect
+finalization drop the formula when they settle a function's kind. A settled
+type that kept it would make its dependencies reachable from wherever the
+type is shared, such as a monomorphic callee's parameter, holding the
+enclosing function's variables back from generalizing.
 Effect dependencies do not broaden signature reachability for literal defaulting:
 they encode invoked effects, not additional parameters of the enclosing function.
 Existing instantiation substitutions take precedence over ordinary rank-based
@@ -6640,6 +6646,15 @@ node's original inner-scope rank. The child-rank reduction cannot move a capture
 type back into an inner scope. Independent inner-scope variables remain eligible
 for generalization; captured variables wait for their owning boundary.
 
+Unification lowers the rank of the class it merges, not of that class's
+children, so until rank adjustment runs a variable can sit at a boundary's
+rank while an enclosing scope's type reaches it: in `|f| { k = || f(1) ... }`
+the literal's type is the parameter of the captured `f`, yet it was created
+in `k`'s scope. Every decision a boundary makes about the variables it owns
+therefore propagates the enclosing scopes' ranks first
+(`Generalizer.adjustEscapes`): literal defaulting defaults only literals the
+boundary will quantify, and open-row decisions decide only rows it owns.
+
 A rank is 14 bits, so `Rank.deepest` is 16,383 and source can nest at most
 16,382 generalization scopes below the outermost rank. A scope the checker
 would enter inside one at `Rank.deepest` gets no rank of its own
@@ -6706,15 +6721,16 @@ from its low bit:
 |-------|-------|
 | 0-3   | content kind (`ContentKind`) |
 | 4-10  | the flags every kind can hold: `frozen`, `static_dispatch_rejected`, `default_decided`, `nominal_backing_structure`, `bounded_row_ext`, `deferred_callable`, `annotation_tag_ext` |
-| 11-15 | on a flex: its row-tail state (ordinary, tag row, or record tail with its copy/pattern marks) and the 2-bit literal marker (`Flex.Literal`); on every other kind: `host_fixed_row`, `compared_plain`, `annotation_tag_union`, `uncommitted_tag_tail`, `requires_tag_row` |
+| 11-15 | on a flex: its row-tail state (ordinary, tag row, record row, or record tail with its copy/pattern marks) and the 2-bit literal marker (`Flex.Literal`); on a rigid: `requires_tag_row` and `requires_record_row`; on every other kind: `host_fixed_row`, `compared_plain`, `annotation_tag_union`, `uncommitted_tag_tail`, `requires_tag_row` |
 | 16-17 | generalization's two scratch marks (`generalizing`, `rank_adjusted`) |
 | 18-31 | the 14-bit rank |
 
 Bits 11-15 are shared by kind (`Descriptor.FlagBits`). Exclusivity is a
 compiler invariant: an uncommitted record tail's marks and a literal marker
-describe a row variable, so only a flex holds them; the empty-tag-union,
+describe a row variable, so only a flex holds them; a record-row requirement
+describes a variable, so only a flex or rigid holds it; the empty-tag-union,
 host-row, compared-plain and annotated-union marks describe structure, so a
-flex never holds them. Packing a word asserts it in debug builds. A write that
+flex or rigid never holds them. Packing a word asserts it in debug builds. A write that
 replaces a class's content keeps only the flags its new kind holds
 (`DescriptorFlags.forKind`): a flex-only flag means nothing once the class is
 structure, and a structure-only flag nothing once it is a flex. A merge keeps
@@ -7299,6 +7315,63 @@ of the worker's signature (Methods On Open Rows): one hidden descriptor of the
 whole value as each use has it, so printing it renders the nominal type a use
 lifted it into in both lowering modes. Neither a commitment nor a lift
 changes a layout, so neither costs anything at run time.
+
+### Record Row Variables
+
+A record pattern's `..rest` binder has the type of the record's other fields,
+which is a record (docs/langref/pattern-matching.md). The checker types the
+binder as the record's extension variable itself, so the one class is both a
+record row's extension and the type of a value, and the value's uses relate it
+like any other type. A type variable an annotation writes after a record's
+`..` is the same: `f : { a : I64, ..r }, r -> I64` names `r` both as the rest
+of a record and as an argument's type.
+
+Such a class must stay a record row: a flex that is not a tag row, a rigid
+that is itself a record row, a record, the empty record, or an alias of one. A
+rigid the annotation does not write after a record's `..` stands for any type
+its caller chooses, so `f : a -> a` whose body uses its argument as a record's
+rest is a Type Mismatch in `f`, not at its callers. The checker marks it
+(`DescriptorFlags.requires_record_row`, `Store.requireRecordRow`) at the rest
+binder, at each annotated record's extension, at an alias's record row tail,
+and at each argument an annotation passes for a declaration's record row
+formal (`Wrap(b)` where `Wrap(r) := { a : I64, ..r }`), and the unifier checks
+the kind before relating the class to anything
+(`Unifier.checkRecordRowKind`), exactly as it checks a tag row's suffix
+(`requires_tag_row`). A literal's type (a flex carrying a literal marker or a
+literal conversion requirement) is a number or a string, never a record row,
+so it is refused too, and so is a literal meeting an uncommitted record tail.
+A use that would make it anything else (`r + 1`, `r == "x"`, `r(0)`, a number
+pattern matched against `r`, `[r, "x"]`) is a Type Mismatch at that use, as
+the same use of a whole record is. A method call on it (`r.foo()`) is a
+requirement decided by the record the caller supplies, as for any open record
+(Methods On Open Rows).
+
+An application must pass a record row for each formal its declaration writes
+after a record's `..`: `Wrap({ b : Str })`, `Wrap({})` and `Wrap(b)` are
+types, and `Wrap(U8)` is a Type Mismatch at the application
+(`Check.requireRecordRowArguments`). A nominal type is not a record row, even
+when its backing is a record. Which formals these are is part of the formal's
+declaration positions (`base.annotation_positions`, `Positions.record_row`):
+a formal is one when the declaration's body names it after a record's `..`,
+or passes it for such a formal of another declaration, there directly or
+through an alias that stands for its argument (`Same(b)` where `Same(a) : a`). The positions are solved over the declarations'
+source, so the answer does not depend on which declaration is generated first,
+and holds for a recursive reference, an alias naming a nominal declared after
+it, and an imported declaration.
+
+The mark rides the class: copies carry it, a merge keeps it while the class is
+a flex or rigid, and an uncommitted record tail drops it, being a record row
+already. A rigid relates to no structure, so within its definition it needs no
+check; only its copies, which are flexes, are checked against what they meet.
+A flex is never both a record row and a tag row. A rigid an annotation writes
+as both a record's and a tag union's `..` holds both marks, the checker
+rejects the tag row once at the annotation (`validateSettledValueRows`), and
+its copies are record rows.
+
+Every consumer after checking reads a record's extension chain as ending in a
+record row (Boxy's record conversion, dispatch evidence's row walk), so a
+checked type in which a record's extension is any other type is a compiler
+bug.
 
 ### Uncommitted Tag Tails
 
@@ -8897,8 +8970,14 @@ whose checked modules have stored values, and pure checked callables whose
 captures are themselves compile-time-known. Rejected dependencies include
 function arguments, runtime pattern binders, mutable locals, runtime control
 decisions, effectful calls, host calls, platform requirements whose values are
-not available during checking finalization, and any static dispatch whose
-checked plan does not identify a pure compile-time-evaluable operation.
+not available during checking finalization, any static dispatch whose
+checked plan does not identify a pure compile-time-evaluable operation, and
+any lookup or dispatch whose requirement is published on the enclosing
+binding's scheme. Such a requirement's evidence is a parameter of the
+binding's scheme that each use of the binding supplies, so a caller-less root
+has none to read: `check = |{}| Q.ready(view)` keeps `Q.ready(view)` in its
+body when the generated parser for `view`'s record type is a requirement of
+`check`'s scheme (a use of `check` can still lift that record into a nominal).
 Low-level operations may participate only through explicit checked purity and
 totality metadata; they must never be allowed by whitelist, name, or backend
 knowledge.
@@ -12394,7 +12473,13 @@ destination, and `local.dyn == null and local.product == .none`):
    that only borrows the field (`List.len`) never shares a binding with a
    read that takes it out of its dying container (`List.set`), which would
    make the shared binding owned and retained at the read;
-3. struct-field and tag discriminant/payload beta-reduction;
+3. struct-field and tag discriminant/payload beta-reduction. A refcounted
+   field is forwarded out of a struct only when every field of the struct is
+   SSA, so every field read leaves the struct (a read into a local written
+   more than once becomes a copy of the field's local). Forwarding one
+   refcounted field while another field read keeps the struct alive would
+   give the value two owners, and ARC would retain it before a consuming
+   update; kept on the struct, the reads let ARC take each field out of it;
 4. constant and branch-dominance `switch_stmt` folding (`continuation == null`);
 5. single-jump non-loop `join` inlining (converting each param's sole
    `set_local(.initialize_join_param)` to `assign_ref(.local)`), uniform
@@ -16525,9 +16610,15 @@ still match it against `Unset`. A row that is decided is bounded rather than
 closed (Polarity's bounded row): nothing extends it or makes its value a
 nominal type, its requirements leave it as they are decided, and it stays a
 variable that later stages close as they close every unreached row, so its
-values' types are no more concrete to checking than an unconstrained row's. A
-requirement keeps the expression it was first held with as the place its
-failure is reported: for one a use copied from a scheme, that use.
+values' types are no more concrete to checking than an unconstrained row's.
+For the same reason a bounded row holds no requirement: a row holding
+requirements that joins one (an annotation's implicitly open result row, as
+in `g : U64 -> [T]` with `g = |n| if n == 0 1 + 2 else T`) hands each to the
+value it is about at that join (`unify.releaseHeldIntoBoundedRow`), which
+decides it against the plain type exactly as when the value meets the
+bounded row first. A requirement keeps the expression it was first held
+with as the place its failure is reported: for one a use copied from a
+scheme, that use.
 
 An operator and an explicit method call differ in one way that comes from
 the operator, not from the method: `==` relates both operands to one type, so
@@ -17590,6 +17681,17 @@ The kind rules:
   side (a weak value's name used at two types, for a tuple pattern, a
   record pattern and an optional field, and a misuse reported at the use
   alone).
+  In particular a shared, undetermined field kind is not a shared
+  payload type. A destructuring alias of a scheme must instantiate its
+  generalized payload independently at each use, including when another
+  consumer of the record settles the kind later. The declaration and its
+  uses agree on whether to wrap the payload in `Try`. They share only
+  those variables the source scheme left weak. A bare alias of a pending
+  field preserves that relationship as well. Moving an independent
+  annotated consumer across the destructure must not change this.
+  A nested record, tuple or list pattern cannot match an optional field's
+  `Try`. In a scheme alias that pattern therefore demands a plain field,
+  exposing the inner scheme before any of its names are used.
   Binding a destructure can also ground a deferred static-dispatch receiver
   without adding an ordinary equality constraint. Every literal-defaulting
   boundary therefore begins with a ROUND-ZERO constraint quiescence: ordinary
@@ -18806,14 +18908,18 @@ Other solved-graph mutations:
   succeeded and was discarded, to read the conflict's description or the
   method type's finiteness from the types as they were, is related again
   directly, where it succeeds as it did in the probe.
-- `bindSchemeAliasDestructs` / `optionalDestructBinderType`—policy: Field
+- `bindSchemeAliasDestructs` / `optionalDestructBinderType` /
+  `instantiatePendingDestruct`—policy: Field
   Kinds, scheme alias destructure binding (above). A probe of whether a
   declaration's value is a binding scheme, and of whether each field kind of
   its pattern is decided, gates the ordinary binder unification
   `judgeRecordDestructBinds` runs at its commitment points, run at the
   declaration instead. Over a generalized field value an optional kind's
   `Try(payload, [MissingField])` is created generalized
-  (`Store.freshFromContentWithRank`) before that unification. It writes
+  (`Store.freshFromContentWithRank`) before that unification. While the
+  kind is pending, a use instantiates the generalized payload and awaits
+  the same kind judgment as its declaration. A nested structural pattern
+  that excludes `Try` demands `required` by ordinary unification. It writes
   nothing else outside unification and introduces no redirect rule.
 - `groundUnquantifiedLiteralParameters`—policy: Unquantified Literal Type
   Parameters Default To `[]` (above). An ordinary `unify` of each
@@ -18899,7 +19005,9 @@ Other solved-graph mutations:
   classes.
 - `unifyWithFresh` (`dangerousSetVarDesc`)—mechanism: fast path writing
   exactly the descriptor that unifying a root flex placeholder with fresh
-  content would produce.
+  content would produce. It applies only to a flex that unification checks
+  nothing against: no constraints, no literal marker, no row-kind requirement
+  and no uncommitted record tail.
 - `demandPureStep` / `undoPureDemands` (`setVarContent`)—mechanism: unifying
   an effect-polymorphic function with a pure one makes each of its effect
   dependencies pure in place, written before the dependency's own
@@ -20734,7 +20842,10 @@ its literal arguments only across the call that converts it, and the
 ownership facts of a body with many literals do not carry every one of them
 across every join. For a polymorphic constant's stored instance the
 callable is the reading program's own restore thunk (`WorkerKey.root_restore`,
-Polymorphic Constants). For any other root it is the root's entry wrapper
+Polymorphic Constants). Within a module unit, roots storing the same value
+at the same type share a restore thunk: that value and type name one
+procedure in the link, even if distinct patterns demanded it.
+For any other root it is the root's entry wrapper
 composed as a dictionary entry (`Body.rootThunk`): its body restores the stored value
 (`CompileTimeRootPayload.const_node`), or, where none is stored (the root is
 being evaluated, or holds a function), converts the literal in the frames of
@@ -24709,8 +24820,8 @@ mention seals as a variable no use relates, the lookup resolves its
 requirements from those types (`from_callable`), and the declaration itself
 computes nothing. A closure that reads such a name lowers the declaration in
 its own body and does not capture the name. The `.lss` strategy follows the
-same rule: Monotype lowers a use of one of those names as a block whose one
-statement is the declaration and whose value is the name's
+same rule: Monotype reads the name inside the successful match of the
+declaration, so even a nested list's item is in scope
 (`BodyContext.stepDestructuredAlias`), in a fresh instantiation context that
 relates the name's type to the use's type. A variable the name's type does
 not mention stays a variable of that context, the lookup resolves its
@@ -24737,6 +24848,12 @@ its evidence under both strategies. Every name the destructuring binds has
 such a root, and each root's body matches the same base expression, so that
 body's evidence is resolved against no one name's parameters: the lookup's
 requirements resolve from the root's instantiation (`from_callable`).
+The bare lookup that a pattern root matches is an instantiation edge of
+that root (`LiteralEdge.pattern_base`), not an edge shared with sibling
+roots. Each name can forward only its own scheme's variables. A validation
+root has no such variables and still needs the lookup even when a local
+scheme alias computes nothing at its declaration. A weak binding never
+acquires polymorphism from being hoisted.
 `test/cli/ImportedGenericTopLevelAlias.roc` runs both forms.
 
 A call through a forwarding alias is a direct call. Monotype enters the
@@ -35342,7 +35459,7 @@ Checking remains responsible for validating implementations and entrypoint types
 A top-level `expect!` is a test whose body may perform effects. It is the only
 construct that runs effects outside an application's entrypoints. `roc test`
 runs it with the machinery in this section, and `roc repl` runs an effectful
-input by writing it as one ("Effectful `roc repl` Inputs").
+input by writing it as one ("`roc repl` Sessions").
 
 ### The `expect!` Root
 
@@ -35528,52 +35645,134 @@ process's termination, with no inference from output text:
 | `assigned` | any | failed: the host never called `roc_isolated_run` |
 | `runner_failed` | any | failed: the shim could not load the program |
 
+An `expect!` root is lowered as a test root, so every `expect` statement its
+image can run is an expect site with a dense id, exactly as for a pure test,
+and the generated code reports each execution through `roc_expect_observed`.
+In an isolated-effects process the shim resolves that symbol to a counter of
+its slot: the control block records the image's expect site count, and each
+slot holds one pair of pass and fail counts per site after its event bytes.
+The compiler command reads the counts when the process has exited and reports
+them through the same inline-expect results an in-process test produces, owned
+by the root whose process ran them.
+
 `dbg` and inline `expect` events are replayed in order from the slot. What the
 process wrote to stdout and stderr is part of a failing root's report and is
 printed immediately before it; a passing root's output is discarded. Results
 are reported per module in plan order after the pure results, independent of
 the order processes finished in.
 
-### Effectful `roc repl` Inputs
+### `roc repl` Sessions
 
-`roc repl` evaluates each input as a compile-time root of a program made of
-the session's definitions. The command-line REPL gives its session an
-`EffectRunner`, and a session with one differs in two ways.
+`roc repl [ROC_FILE]` loads a root module: the named file, or `main.roc` when
+the working directory has one, or none. The command-line REPL gives its
+session a `ProgramRunner`, which runs a whole program through the package
+pipeline; a session with no runner (the playground) evaluates pure inputs
+only, and an effectful input stays a checking error there.
 
-Its program always has a `main!`: the user's, or `main! = |_args| Ok({})`
-appended to the definitions. A headerless program with a `main!` is a default
-app, so `echo!` is in scope in every input and the compiler's default platform
-is the program's host.
+#### The Root Module
 
-When checking the input's program reports errors, the session classifies them
-from the problems checking recorded
-(`eval.Inspected.classifyParsedResourcesErrors`). If every error is the
-checker's `effectful_comptime_expression` problem, which checking reports for
-exactly the REPL expression root performing effects, the input is sound
-everywhere but in where it runs, and the session hands the runner a second
-program: the same definitions followed by one `expect!` whose body prints
-`Str.inspect` of the input's value with `echo!` (or, for a statement input,
-is just the statement) and ends in `Bool.True`. An input with any other
-error is rendered without the effect problem, since the other errors are
-what keep it from running. In a session with no runner (the playground) an
-effectful input stays the checking error.
+`repl_root.load` reads the root's header and decides how the session takes
+it.
 
-The runner writes that program to a file in a scratch directory and runs the
-`roc test` pipeline on it in the REPL's own process with `--pure=excluded`,
-resolving sibling imports from the REPL's directory. The `expect!` therefore
-runs exactly as in "The Test Process", in one isolated-effects process on the
-default host, with two presentation differences selected by
-`TestArgs.repl_effect_source_dir`: the process inherits the REPL's stdin,
-stdout and stderr (`Stdio.inherited`), so effects and the printed value appear
-as they happen, and instead of progress and a test summary the command prints
-the root's `dbg` values and, when it did not run to its end, why. A failure
-to run the input at all is reported and the session continues. Each run uses
-its own arena for the command's allocations, released with the input.
+- A file with no header is entered as inputs: each of its statements is given
+  to the session as if typed, without being answered.
+- A type module, or a `module` or `hosted` file, is one input, `import` of the
+  module by its file name.
+- An app, a package or a platform makes a *root program*, an app whose text
+  begins every program the session runs.
+  - An app's root program is the file itself. Its definitions, its imports and
+    its packages are in scope, and its platform is the session's.
+  - A package's root program is `app [main!]` with the package's own
+    `packages` record and `main! = |_args| Ok({})`. It names no platform, so
+    it is a default app, and its sibling modules resolve from the package's
+    directory. A package that names a platform instead gets an app on that
+    platform, written as for a platform root from the requirements in the
+    platform's header, which `repl_root.load` reads; the platform must
+    therefore be a file on this machine.
+  - A platform's root program is an app that names the platform `pf`, keeps
+    the platform's own packages, and defines each function the platform
+    requires as one that crashes if called. A platform that requires
+    something other than a function, or that requires types of its app, has
+    no such app and is rejected.
+- A file whose header cannot be read is rejected with its syntax problem.
+
+A root program's `packages` record is the root's own text, so its relative
+package and platform paths must resolve from the root's directory although
+the program is written to a scratch file. `BuildEnv.root_dependency_dir_override`
+anchors the root header's relative paths, as `root_source_dir_override`
+anchors its sibling imports.
+
+`echo!` is the default platform's, so it is in scope exactly when the
+session's program names no platform: with no root, or a headerless, type
+module, package or platformless app root.
+
+#### Running An Input
+
+A session's program is its root program, if any, followed by the session's
+definitions. With no root program the definitions get `main! = |_args|
+Ok({})` unless the user defined a `main!`, so that the program is a default
+app.
+
+An expression input runs as the last statement of that program, a top-level
+expect that holds it:
+
+    expect {
+    dbg (
+    <input>
+    )
+    Bool.True
+    }
+
+A statement input is the body without the `dbg`. The expect's final `dbg` is
+how the value leaves the program: a `dbg` event carries the `Str.inspect`
+text of its operand and reaches the runner from an in-process run and from an
+isolated-effects process alike. The runner prints earlier `dbg` events to
+stderr and the final one of an expression input to stdout, except that the
+unit value of an input that performed effects is not printed.
+
+Whether an input performs effects is decided by checking, never by looking at
+the input's text. The input is first held in a plain `expect`. Checking
+reports an effect inside a plain `expect` with a report marked
+`Report.expect_performs_effects`; when every error of the program carries
+that mark, the input is sound everywhere but in where it runs, nothing is
+reported, and the same program runs again with the input held in an
+`expect!`. Any other error is reported and the input does not run.
+
+The runner writes the program to a scratch file and runs the `roc test`
+pipeline on it in the REPL's own process (`TestArgs.repl`):
+
+- A new definition is checked with `--pure=only` and runs nothing.
+- A pure input's `expect` runs as `roc test` runs any pure expect, with the
+  session's `--opt`.
+- An effectful input's `expect!` runs as in "The Test Process", in one
+  isolated-effects process on the host "Which Host Runs An `expect!`" selects
+  for the program: the default host when it names no platform, otherwise the
+  platform's isolated link. The process inherits the REPL's stdin, stdout and
+  stderr (`Stdio.inherited`), so effects appear as they happen. A platform
+  with no isolated link is reported as unable to run effects in the REPL
+  (`Report.lacks_isolated_effects_host` marks the report the REPL rewords).
+
+Only the input's expect runs: test roots are filtered to the program's own
+module from the input's offset on, so the expects of the root module and of
+its packages are not run. Problems in the session's own text are reported
+under the name `repl` with lines counted from where that text begins
+(`BuildEnv.setRootReportSourceMapping`); the root module's problems are
+reported once, when the session starts, under the root's path, and a root
+with errors does not start a session. A failure to run an input is reported
+and the session continues. Each run uses its own arena, released with the
+input.
+
+A session with no root program keeps evaluating pure inputs as compile-time
+roots in the session itself, which is what gives it `:type` and completion
+types, and gives the runner only the inputs its own checking finds effectful
+(`eval.Inspected.classifyParsedResourcesErrors`). A session with a root
+program checks everything in the package pipeline, which hands it no types to
+print, so `:type` says so.
 
 Each effectful input is one fresh process, and definitions stay pure: a
 top-level definition that performs an effect is the same checking error in
 the REPL as in a module, so no effect's result is stored in the session and
-re-evaluating the definitions for a later input never repeats an effect.
+re-running the definitions for a later input never repeats an effect.
 
 ### Invariants
 
