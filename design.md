@@ -2820,13 +2820,13 @@ any other image data.
 
 A listed expression in a function called from many places is one static
 datum per program and concrete representation, read at every call. Lowering
-shares a candidate's datum between two demands only when their lowered types
-are equivalent as representations, callable members included
-(`StaticInitializerKey`). A shared layout is not enough: two lambda sets of
-the same size lay out alike yet number different members, so an expression
-holding closures that is read under two lambda set instances has a datum for
-each. Equal listed expressions in one program each have their own initializer
-and datum.
+shares a candidate's datum between two demands exactly when their lowered types
+are equivalent as representations, callable members and nominal backings
+included (`Lowerer.lirStaticDataFor`). A shared layout is not enough: two
+lambda sets of the same size lay out alike yet number different members, so an
+expression holding closures that is read under two lambda set instances has a
+datum for each. Equal listed expressions in one program each have their own
+initializer and datum.
 
 A shared post-check program represents a selected root read as an explicit
 `comptime_value` expression. Its identity is the checked module id, compile-time
