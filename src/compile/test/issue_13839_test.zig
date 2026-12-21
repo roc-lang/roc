@@ -1,6 +1,6 @@
 //! Regression test for https://github.com/roc-lang/roc/issues/13839.
 //!
-//! `Iter.flat_map` joins a number of iterators only known at runtime while
+//! `Iter.join_map` joins a number of iterators only known at runtime while
 //! holding one inner iterator at a time, so summing `k` eight-item pieces must
 //! not allocate per item or per piece. The test runs the program under
 //! specialized lowering (the `--opt=speed` default) in the LIR interpreter,
@@ -11,7 +11,7 @@ const eval = @import("eval");
 const lir = @import("lir");
 const harness = @import("lower_to_lir_harness.zig");
 
-const fixture = "test/postcheck/issue_13839_flat_map_pieces/app.roc";
+const fixture = "test/postcheck/issue_13839_join_map_pieces/app.roc";
 
 const small_k: u64 = 16;
 const large_k: u64 = 64;

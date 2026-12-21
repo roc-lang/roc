@@ -3546,13 +3546,15 @@ Builtin :: [].{
 		## the cost of an item does not grow with the number of inner iterators.
 		## In a chain of [Iter.concat], each item goes through many of the
 		## chain's `concat`s instead.
-		## ```roc
-		## expect [1.U64, 2, 3].iter().flat_map(|n| (0..<n).iter()).collect() == [0, 0, 1, 0, 1, 2]
 		##
-		## expect ["ab", "", "c"].iter().flat_map(|s| s.to_utf8().iter()).collect() == [97, 98, 99]
+		## You may know a similar function named `flat_map` or `concat_map` in other languages.
+		## ```roc
+		## expect [1.U64, 2, 3].iter().join_map(|n| (0..<n).iter()).collect() == [0, 0, 1, 0, 1, 2]
+		##
+		## expect ["ab", "", "c"].iter().join_map(|s| s.to_utf8().iter()).collect() == [97, 98, 99]
 		## ```
-		flat_map : Iter(a), (a -> Iter(b)) -> Iter(b)
-		flat_map = |iterator, transform| {
+		join_map : Iter(a), (a -> Iter(b)) -> Iter(b)
+		join_map = |iterator, transform| {
 			# `current` is the inner iterator being drained, or `NoInner` before
 			# the first item and after an inner iterator finishes. Advancing to
 			# the next inner iterator yields `Skip`, so every step does constant
