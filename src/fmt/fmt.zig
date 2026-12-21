@@ -10994,7 +10994,7 @@ test "a comment between a var update call's arrow and its method is kept" {
         \\}
     , false);
     defer std.testing.allocator.free(result);
-    try std.testing.expect(std.mem.indexOf(u8, result, "# keep me") != null);
+    try std.testing.expect(std.mem.find(u8, result, "# keep me") != null);
 }
 
 test "a var update call's value keeps the parentheses and return that make it a value" {

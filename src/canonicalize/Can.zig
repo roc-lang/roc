@@ -11640,6 +11640,9 @@ const VarUpdateCallSyntax = struct {
 /// parenthesized expression's value.
 fn varUpdateCallSyntax(self: *const Self, expr_idx: AST.Expr.Idx) ?VarUpdateCallSyntax {
     const store = &self.parse_ir.store;
+    // Every block statement comes through here, so the node tags rule out
+    // everything else before any node is decoded.
+    if (!store.isVarUpdateCallWithTry(&self.parse_ir.tokens, expr_idx)) return null;
     return switch (store.getExpr(expr_idx)) {
         .var_update_call => |call| .{
             .call = call,
