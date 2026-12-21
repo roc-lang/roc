@@ -10137,12 +10137,23 @@ pub const MonoLlvmCodeGen = struct {
         tail_cursor_phi.finish(&.{ initial_cursor, next_word_cursor, next_tail_cursor }, &.{ initial_tail_pred, word_tail_pred, tail_after_probe_block }, wip);
     }
 
+    /// Where a stored capture goes, relative to the bytes it reads.
+    const CaptureTarget = enum {
+        /// A slot the source string's bytes are not in.
+        separate,
+        /// The source string's own slot, which holds the bytes of a small
+        /// string: a capture handed on as the next value of the string it
+        /// was matched from.
+        source_slot,
+    };
+
     fn emitStoreStrMatchCapture(
         self: *MonoLlvmCodeGen,
         target_ptr: LlvmBuilder.Value,
         source: StrMatchSource,
         start: LlvmBuilder.Value,
         end: LlvmBuilder.Value,
+        target: CaptureTarget,
     ) Error!void {
         const builder, const wip = try self.builderAndWip();
         const capture_len = wip.bin(.sub, end, start, "") catch return error.OutOfMemory;
@@ -10153,33 +10164,47 @@ pub const MonoLlvmCodeGen = struct {
         _ = wip.brCond(source.is_small, small_block, heap_block, .then_likely) catch return error.OutOfMemory;
 
         wip.cursor = .{ .block = small_block };
-        // A small string's bytes are in its local's slot, and the target can
-        // be that slot: a capture handed on as the next value of the string
-        // it was matched from. The captured bytes therefore move to the
-        // front before the rest of the target is written.
         const small_src = try self.offsetPtrValue(source.bytes, start);
-        _ = wip.callIntrinsic(
-            .normal,
-            .none,
-            .memmove,
-            &.{ target_ptr.typeOfWip(wip), small_src.typeOfWip(wip), capture_len.typeOfWip(wip) },
-            &.{ target_ptr, small_src, capture_len, LlvmBuilder.Value.false },
-            "",
-        ) catch return error.OutOfMemory;
-        const unused_len = wip.bin(
-            .sub,
-            builder.intValue(self.ptrSizedIntType(), self.rocStrFlagByteOffset()) catch return error.OutOfMemory,
-            capture_len,
-            "",
-        ) catch return error.OutOfMemory;
-        _ = wip.callMemSet(
-            try self.offsetPtrValue(target_ptr, capture_len),
-            LlvmBuilder.Alignment.fromByteUnits(1),
-            builder.intValue(.i8, 0) catch return error.OutOfMemory,
-            unused_len,
-            .normal,
-            false,
-        ) catch return error.OutOfMemory;
+        switch (target) {
+            .separate => {
+                try self.zeroBytes(target_ptr, self.rocStrSize());
+                _ = wip.callMemCpy(
+                    target_ptr,
+                    LlvmBuilder.Alignment.fromByteUnits(1),
+                    small_src,
+                    LlvmBuilder.Alignment.fromByteUnits(1),
+                    capture_len,
+                    .normal,
+                    false,
+                ) catch return error.OutOfMemory;
+            },
+            // The captured bytes are in the slot being written, so they
+            // move to the front before the rest of the slot is cleared.
+            .source_slot => {
+                _ = wip.callIntrinsic(
+                    .normal,
+                    .none,
+                    .memmove,
+                    &.{ target_ptr.typeOfWip(wip), small_src.typeOfWip(wip), capture_len.typeOfWip(wip) },
+                    &.{ target_ptr, small_src, capture_len, LlvmBuilder.Value.false },
+                    "",
+                ) catch return error.OutOfMemory;
+                const unused_len = wip.bin(
+                    .sub,
+                    builder.intValue(self.ptrSizedIntType(), self.rocStrFlagByteOffset()) catch return error.OutOfMemory,
+                    capture_len,
+                    "",
+                ) catch return error.OutOfMemory;
+                _ = wip.callMemSet(
+                    try self.offsetPtrValue(target_ptr, capture_len),
+                    LlvmBuilder.Alignment.fromByteUnits(1),
+                    builder.intValue(.i8, 0) catch return error.OutOfMemory,
+                    unused_len,
+                    .normal,
+                    false,
+                ) catch return error.OutOfMemory;
+            },
+        }
         const len_byte = try self.coerceScalar(capture_len, .i8, false);
         const tagged_len = wip.bin(.@"or", len_byte, builder.intValue(.i8, RocStr.small_str_flag) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
         const small_len_ptr = try self.offsetPtr(target_ptr, self.rocStrFlagByteOffset());
@@ -10224,6 +10249,7 @@ pub const MonoLlvmCodeGen = struct {
             capture.source,
             try self.loadUsize(capture.start_ptr),
             try self.loadUsize(capture.end_ptr),
+            if (capture.source_local == local) .source_slot else .separate,
         );
         self.clearDeferredStrCapture(local);
     }
@@ -10291,9 +10317,9 @@ pub const MonoLlvmCodeGen = struct {
     /// the join body.
     fn emitJoin(self: *MonoLlvmCodeGen, join_stmt: anytype, wa: Allocator, work: *std.ArrayList(StmtWork)) Error!void {
         const wip = self.wip orelse return error.CompilationFailed;
-        // The join's body is emitted once for every jump that enters it,
-        // apart from the code that binds captures, so no capture stays
-        // unstored across the join.
+        // The join's remainder can arrive at the body's statement without a
+        // jump, and the body is emitted once for every arrival, so no
+        // capture stays unstored across the join.
         try self.materializeAllDeferredStrCaptures();
         const key = @backingInt(join_stmt.id);
         const join_block = try self.joinBodyBlock(key, join_stmt.body);
@@ -10331,9 +10357,10 @@ pub const MonoLlvmCodeGen = struct {
     fn emitJump(self: *MonoLlvmCodeGen, jump_stmt: anytype) Error!void {
         const wip = self.wip orelse return error.CompilationFailed;
         const info = self.join_points.get(@backingInt(jump_stmt.target)) orelse return error.CompilationFailed;
-        // The join's body is emitted once for every jump that enters it,
-        // and reads from their locals the parameters and whatever else was
-        // bound on the way here, so nothing stays unstored across the jump.
+        // The join's one body serves every jump that enters it, and reads
+        // from their locals the parameters and whatever else was bound on
+        // the way here since the join, so nothing stays unstored across the
+        // jump.
         try self.materializeAllDeferredStrCaptures();
         try self.noteMergeEdge(info.body);
         _ = wip.br(info.block) catch return error.OutOfMemory;
@@ -11378,7 +11405,7 @@ pub const MonoLlvmCodeGen = struct {
 
         wip.cursor = .{ .block = no_match_block };
         const zero = builder.intValue(usize_ty, 0) catch return error.OutOfMemory;
-        try self.emitStoreStrMatchCapture(result_ptr, source, zero, source.len);
+        try self.emitStoreStrMatchCapture(result_ptr, source, zero, source.len, .separate);
         _ = wip.br(done_block) catch return error.OutOfMemory;
 
         wip.cursor = .{ .block = match_block };
@@ -11390,7 +11417,7 @@ pub const MonoLlvmCodeGen = struct {
             .prefix => source.len,
             .suffix => wip.bin(.sub, source.len, affix.len, "") catch return error.OutOfMemory,
         };
-        try self.emitStoreStrMatchCapture(result_ptr, source, result_start, result_end);
+        try self.emitStoreStrMatchCapture(result_ptr, source, result_start, result_end, .separate);
         _ = wip.br(done_block) catch return error.OutOfMemory;
 
         wip.cursor = .{ .block = done_block };
@@ -17627,26 +17654,8 @@ test "a release of a string-pattern capture not yet stored is emitted" {
     try std.testing.expect(retain_call < release_call);
 }
 
-test "a string-pattern capture read in a join's body is stored before the join" {
-    // match source { "ab${rest}" => { join done() { rest }; jump done }, _ => source }
-    // The body reads the capture from its local, and the jump that enters
-    // it passes no parameter, so the capture is stored where the join
-    // stands.
-    const gpa = std.testing.allocator;
-    var store = lir.LirStore.init(gpa);
-    defer store.deinit();
-    var layouts = try layout.Store.init(gpa, .u64);
-    defer layouts.deinit();
-    const source = try store.addLocal(.{ .layout_idx = .str });
-    const rest = try store.addLocal(.{ .layout_idx = .str });
-    var join_points = ValuePlan.JoinPointIds{};
-    const done = join_points.fresh();
-    const join = try store.addCFStmt(.{ .join = .{
-        .id = done,
-        .params = try store.addLocalSpan(&.{}),
-        .body = try store.addCFStmt(.{ .ret = .{ .value = rest } }, .test_fixture),
-        .remainder = try store.addCFStmt(.{ .jump = .{ .target = done } }, .test_fixture),
-    } }, .test_fixture);
+/// The statement `match source { "ab${rest}" => on_match, _ => source }`.
+fn captureMatchStmt(store: *lir.LirStore, source: LocalId, rest: LocalId, on_match: CFStmtId) Allocator.Error!CFStmtId {
     const text = try store.insertString("ab");
     const steps = try store.addStrMatchSteps(&.{.{
         .capture = .{ .view = rest },
@@ -17656,93 +17665,241 @@ test "a string-pattern capture read in a join's body is stored before the join" 
         .prefix = .{ .backing = text, .offset = 0, .len = 2 },
         .steps = steps,
         .end = .tail,
-        .on_match = join,
+        .on_match = on_match,
     }});
-    const body = try store.addCFStmt(.{ .str_match_set = .{
+    return store.addCFStmt(.{ .str_match_set = .{
         .source = source,
         .arms = arms,
         .on_miss = try store.addCFStmt(.{ .ret = .{ .value = source } }, .test_fixture),
     } }, .test_fixture);
-    _ = try store.addProcSpec(.{
-        .name = .fromRaw(1),
-        .identity = lir.LIR.ProcIdentity.forTest(1),
-        .args = try store.addLocalSpan(&.{source}),
-        .frame_locals = try store.addLocalSpan(&.{rest}),
-        .body = .some(body),
-        .ret_layout = .str,
-    }, .none);
-    var codegen = MonoLlvmCodeGen.init(gpa, &store);
-    defer codegen.deinit();
-    codegen.layout_store = &layouts;
-    var builder = try codegen.createBuilder("capture_join_body");
-    defer builder.deinit();
-    codegen.builder = &builder;
-    defer codegen.builder = null;
-    try codegen.compileAllProcSpecs(store.getProcSpecs());
-    var ir: std.Io.Writer.Allocating = .init(gpa);
-    defer ir.deinit();
-    try builder.print(&ir.writer);
-    const function = printedFunction(ir.written(), "roc_proc_0.fast") orelse return error.TestUnexpectedResult;
-    // The one capture store of this procedure, made before the block the
-    // jump enters.
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "@llvm.memmove."));
 }
 
-test "a small string's capture is stored without first overwriting the bytes it reads" {
-    // match source { "ab${rest}" => rest, _ => source }
-    // A capture's store can target the slot its own bytes are read from, as
-    // when the capture is handed on as the next value of the string it was
-    // matched from. Every store therefore moves the captured bytes before
-    // it clears the unused ones.
-    const gpa = std.testing.allocator;
-    var store = lir.LirStore.init(gpa);
-    defer store.deinit();
-    var layouts = try layout.Store.init(gpa, .u64);
-    defer layouts.deinit();
-    const source = try store.addLocal(.{ .layout_idx = .str });
-    const rest = try store.addLocal(.{ .layout_idx = .str });
-    const text = try store.insertString("ab");
-    const steps = try store.addStrMatchSteps(&.{.{
-        .capture = .{ .view = rest },
-        .delimiter = .{ .backing = text, .offset = 0, .len = 0 },
-    }});
-    const arms = try store.addStrMatchArms(&.{.{
-        .prefix = .{ .backing = text, .offset = 0, .len = 2 },
-        .steps = steps,
-        .end = .tail,
-        .on_match = try store.addCFStmt(.{ .ret = .{ .value = rest } }, .test_fixture),
-    }});
-    const body = try store.addCFStmt(.{ .str_match_set = .{
-        .source = source,
-        .arms = arms,
-        .on_miss = try store.addCFStmt(.{ .ret = .{ .value = source } }, .test_fixture),
-    } }, .test_fixture);
+/// Compiles the one procedure `body` with parameters `args`, and prints it
+/// to `ir`.
+fn printCaptureProc(
+    gpa: Allocator,
+    store: *lir.LirStore,
+    layouts: *layout.Store,
+    args: []const LocalId,
+    rest: LocalId,
+    body: CFStmtId,
+    ir: *std.Io.Writer.Allocating,
+) (MonoLlvmCodeGen.Error || std.Io.Writer.Error || error{TestUnexpectedResult})![]const u8 {
     _ = try store.addProcSpec(.{
         .name = .fromRaw(1),
         .identity = lir.LIR.ProcIdentity.forTest(1),
-        .args = try store.addLocalSpan(&.{source}),
+        .args = try store.addLocalSpan(args),
         .frame_locals = try store.addLocalSpan(&.{rest}),
         .body = .some(body),
         .ret_layout = .str,
     }, .none);
-    var codegen = MonoLlvmCodeGen.init(gpa, &store);
+    var codegen = MonoLlvmCodeGen.init(gpa, store);
     defer codegen.deinit();
-    codegen.layout_store = &layouts;
-    var builder = try codegen.createBuilder("capture_small_store");
+    codegen.layout_store = layouts;
+    var builder = try codegen.createBuilder("capture_store");
     defer builder.deinit();
     codegen.builder = &builder;
     defer codegen.builder = null;
     try codegen.compileAllProcSpecs(store.getProcSpecs());
-    var ir: std.Io.Writer.Allocating = .init(gpa);
-    defer ir.deinit();
     try builder.print(&ir.writer);
-    const function = printedFunction(ir.written(), "roc_proc_0.fast") orelse return error.TestUnexpectedResult;
-    // The capture's bytes are the only ones this procedure moves or clears.
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "@llvm.memmove."));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "@llvm.memset."));
-    const move = std.mem.find(u8, function, "@llvm.memmove.").?;
-    const clear = std.mem.find(u8, function, "@llvm.memset.").?;
-    try std.testing.expect(move < clear);
+    return printedFunction(ir.written(), "roc_proc_0.fast") orelse error.TestUnexpectedResult;
+}
+
+/// The copy a capture store makes of a small string's bytes into a local
+/// other than the matched string's. No other copy in these procedures is of
+/// single bytes.
+const separate_capture_copy = "call void @llvm.memcpy.p0.p0.i64(ptr align 1 ";
+/// The move a capture store makes of a small string's bytes within the
+/// matched string's own local.
+const own_capture_move = "call void @llvm.memmove.";
+
+/// How many capture stores `function` holds.
+fn captureStoreCount(function: []const u8) usize {
+    return std.mem.count(u8, function, separate_capture_copy) + std.mem.count(u8, function, own_capture_move);
+}
+
+test "a string-pattern capture read in a join's body is stored once on the way into it" {
+    // bound_before: match source { "ab${rest}" => { join done() { rest }; jump done }, _ => source }
+    // bound_after:  join done() { rest }; match source { "ab${rest}" => jump done, _ => source }
+    // falls_in:     match source { "ab${rest}" => { join done() { again }; again }, _ => source }
+    //               again: if flag == 0 { jump done } else { rest }
+    // The body reads the capture from its local, and a jump that enters it
+    // passes no parameter, so the capture is stored before the body is
+    // entered and stored once: where the join stands when it was bound
+    // before the join, which also covers a remainder that arrives at the
+    // body's statement without a jump, and where the jump stands when it
+    // was bound after the join.
+    const gpa = std.testing.allocator;
+    const Shape = enum { bound_before, bound_after, falls_in };
+    for ([_]Shape{ .bound_before, .bound_after, .falls_in }) |shape| {
+        var store = lir.LirStore.init(gpa);
+        defer store.deinit();
+        var layouts = try layout.Store.init(gpa, .u64);
+        defer layouts.deinit();
+        const source = try store.addLocal(.{ .layout_idx = .str });
+        const flag = try store.addLocal(.{ .layout_idx = .u64 });
+        const rest = try store.addLocal(.{ .layout_idx = .str });
+        var join_points = ValuePlan.JoinPointIds{};
+        const done = join_points.fresh();
+        const jump = try store.addCFStmt(.{ .jump = .{ .target = done } }, .test_fixture);
+        const read = try store.addCFStmt(.{ .ret = .{ .value = rest } }, .test_fixture);
+        const body = switch (shape) {
+            .bound_before => try captureMatchStmt(&store, source, rest, try store.addCFStmt(.{ .join = .{
+                .id = done,
+                .params = try store.addLocalSpan(&.{}),
+                .body = read,
+                .remainder = jump,
+            } }, .test_fixture)),
+            .bound_after => try store.addCFStmt(.{ .join = .{
+                .id = done,
+                .params = try store.addLocalSpan(&.{}),
+                .body = read,
+                .remainder = try captureMatchStmt(&store, source, rest, jump),
+            } }, .test_fixture),
+            .falls_in => blk: {
+                const again = try store.addCFStmt(.{ .switch_stmt = .{
+                    .cond = flag,
+                    .branches = try store.addCFSwitchBranches(&[_]lir.LIR.CFSwitchBranch{.{ .value = 0, .body = jump }}),
+                    .default_branch = read,
+                    .default_is_cold = false,
+                    .continuation = null,
+                } }, .test_fixture);
+                break :blk try captureMatchStmt(&store, source, rest, try store.addCFStmt(.{ .join = .{
+                    .id = done,
+                    .params = try store.addLocalSpan(&.{}),
+                    .body = again,
+                    .remainder = again,
+                } }, .test_fixture));
+            },
+        };
+        var ir: std.Io.Writer.Allocating = .init(gpa);
+        defer ir.deinit();
+        const function = try printCaptureProc(gpa, &store, &layouts, &.{ source, flag }, rest, body, &ir);
+        try std.testing.expectEqual(@as(usize, 1), captureStoreCount(function));
+        if (shape != .falls_in) continue;
+        // The jump goes back to the body's block, which starts after the
+        // store: the store is not on the way round.
+        const stored = std.mem.find(u8, function, separate_capture_copy).?;
+        const case_marker = "i64 0, label %";
+        const case_start = (std.mem.find(u8, function, case_marker) orelse return error.TestUnexpectedResult) + case_marker.len;
+        const case_label = function[case_start..std.mem.findScalarPos(u8, function, case_start, '\n').?];
+        const case_head = try std.fmt.allocPrint(gpa, "\n{s}:\n", .{case_label});
+        defer gpa.free(case_head);
+        const case_block = std.mem.find(u8, function, case_head) orelse return error.TestUnexpectedResult;
+        const jump_marker = "  br label %";
+        const jump_start = (std.mem.findPos(u8, function, case_block, jump_marker) orelse return error.TestUnexpectedResult) + jump_marker.len;
+        const body_label = function[jump_start..std.mem.findScalarPos(u8, function, jump_start, '\n').?];
+        const body_head = try std.fmt.allocPrint(gpa, "\n{s}:\n", .{body_label});
+        defer gpa.free(body_head);
+        const body_block = std.mem.find(u8, function, body_head) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(stored < body_block);
+    }
+}
+
+test "a string-pattern capture kept in the string it was matched from is stored after the match's other captures" {
+    // by_write:   match source { "ab${rest}" => { source = rest; source }, _ => source }
+    // by_pattern: match source { "ab${source},${rest}" => { decref source; rest }, _ => source }
+    // The capture `source` holds is stored over the bytes every capture of
+    // the match reads. `rest` is therefore stored first, in its own local
+    // (cleared, then copied into): by the write to `source`, or by the
+    // statement that stores the capture the pattern itself bound to
+    // `source`. The bytes of `source` then move to the front of its slot
+    // before the rest of the slot is cleared.
+    const gpa = std.testing.allocator;
+    const Kept = enum { by_write, by_pattern };
+    for ([_]Kept{ .by_write, .by_pattern }) |kept| {
+        var store = lir.LirStore.init(gpa);
+        defer store.deinit();
+        var layouts = try layout.Store.init(gpa, .u64);
+        defer layouts.deinit();
+        const source = try store.addLocal(.{ .layout_idx = .str });
+        const rest = try store.addLocal(.{ .layout_idx = .str });
+        const body = switch (kept) {
+            .by_write => try captureMatchStmt(&store, source, rest, try store.addCFStmt(.{ .set_local = .{
+                .target = source,
+                .value = rest,
+                .mode = .replace_existing,
+                .next = try store.addCFStmt(.{ .ret = .{ .value = source } }, .test_fixture),
+            } }, .test_fixture)),
+            .by_pattern => blk: {
+                const text = try store.insertString("ab,");
+                const steps = try store.addStrMatchSteps(&.{
+                    .{ .capture = .{ .view = source }, .delimiter = .{ .backing = text, .offset = 2, .len = 1 } },
+                    .{ .capture = .{ .view = rest }, .delimiter = .{ .backing = text, .offset = 0, .len = 0 } },
+                });
+                const arms = try store.addStrMatchArms(&.{.{
+                    .prefix = .{ .backing = text, .offset = 0, .len = 2 },
+                    .steps = steps,
+                    .end = .tail,
+                    .on_match = try store.addCFStmt(.{ .decref = .{
+                        .value = source,
+                        .rc = try store.addRcHelperRef(.{ .concrete = .{ .op = .decref, .layout_idx = .str } }),
+                        .next = try store.addCFStmt(.{ .ret = .{ .value = rest } }, .test_fixture),
+                    } }, .test_fixture),
+                }});
+                break :blk try store.addCFStmt(.{ .str_match_set = .{
+                    .source = source,
+                    .arms = arms,
+                    .on_miss = try store.addCFStmt(.{ .ret = .{ .value = source } }, .test_fixture),
+                } }, .test_fixture);
+            },
+        };
+        var ir: std.Io.Writer.Allocating = .init(gpa);
+        defer ir.deinit();
+        const function = try printCaptureProc(gpa, &store, &layouts, &.{source}, rest, body, &ir);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, separate_capture_copy));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, own_capture_move));
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, function, "@llvm.memset."));
+        const other_clear = std.mem.find(u8, function, "@llvm.memset.").?;
+        const other_copy = std.mem.find(u8, function, separate_capture_copy).?;
+        const own_move = std.mem.find(u8, function, own_capture_move).?;
+        const own_clear = std.mem.findLast(u8, function, "@llvm.memset.").?;
+        try std.testing.expect(other_clear < other_copy);
+        try std.testing.expect(other_copy < own_move);
+        try std.testing.expect(own_move < own_clear);
+    }
+}
+
+test "a string-pattern capture is stored before a branch that both edges leave it stored on" {
+    // conditional_release: match source { "ab${rest}" => { if cond { decref rest }; rest }, _ => source }
+    // payload_switch: match source { "ab${rest}" => { if cond is initialized { rest } else { source } }, _ => source }
+    // Code after the branch is emitted once for both edges, so the capture
+    // is stored before the branch is made.
+    const gpa = std.testing.allocator;
+    const Branch = enum { conditional_release, payload_switch };
+    for ([_]Branch{ .conditional_release, .payload_switch }) |branch| {
+        var store = lir.LirStore.init(gpa);
+        defer store.deinit();
+        var layouts = try layout.Store.init(gpa, .u64);
+        defer layouts.deinit();
+        const source = try store.addLocal(.{ .layout_idx = .str });
+        const cond = try store.addLocal(.{ .layout_idx = .u64 });
+        const rest = try store.addLocal(.{ .layout_idx = .str });
+        const read = try store.addCFStmt(.{ .ret = .{ .value = rest } }, .test_fixture);
+        const on_match = switch (branch) {
+            .conditional_release => try store.addCFStmt(.{ .decref_if_initialized = .{
+                .cond = cond,
+                .value = rest,
+                .data = try store.addStmtRow(lir.LIR.DecrefIfInitializedData, .{ .rc = .{ .concrete = .{ .op = .decref, .layout_idx = .str } } }),
+                .next = read,
+            } }, .test_fixture),
+            .payload_switch => try store.addCFStmt(.{ .switch_initialized_payload = .{
+                .cond = cond,
+                .payload = rest,
+                .initialized_branch = read,
+                .uninitialized_branch = try store.addCFStmt(.{ .ret = .{ .value = source } }, .test_fixture),
+            } }, .test_fixture),
+        };
+        var ir: std.Io.Writer.Allocating = .init(gpa);
+        defer ir.deinit();
+        const function = try printCaptureProc(gpa, &store, &layouts, &.{ source, cond }, rest, try captureMatchStmt(&store, source, rest, on_match), &ir);
+        try std.testing.expectEqual(@as(usize, 1), captureStoreCount(function));
+        // The branch tests the condition's bit, the last one this procedure
+        // masks out.
+        const stored = std.mem.find(u8, function, separate_capture_copy).?;
+        const tested = std.mem.findLast(u8, function, " = and i64 ") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(stored < tested);
+    }
 }
 
 test "aggregate constructors write each byte of their slot once" {
