@@ -363,6 +363,12 @@ fn testPlatformExtraHostSources(platform_dir: []const u8) []const []const u8 {
     return &.{};
 }
 
+/// Whether the platform declares isolated-effects inputs, which are a second
+/// host archive rooted at its `host_isolated.zig`.
+fn testPlatformHasIsolatedHost(platform_dir: []const u8) bool {
+    return std.mem.eql(u8, platform_dir, "fx-open");
+}
+
 fn testPlatformUsesStackHandler(platform_dir: []const u8) bool {
     return std.mem.eql(u8, platform_dir, "fx") or std.mem.eql(u8, platform_dir, "fx-open");
 }
@@ -1628,6 +1634,36 @@ fn buildAndCopyTestPlatformHostLib(
             if (baseline_target_name) |name| {
                 test_fixtures.copy(copy_step, unwinder, b.pathJoin(&.{ "test", platform_dir, "platform/targets", name, "libunwind.a" }));
             }
+        }
+    }
+    if (testPlatformHasIsolatedHost(platform_dir)) {
+        const isolated_filename = if (target.result.os.tag == .windows) "isolated_host.lib" else "isolated_libhost.a";
+        const isolated_host_path = b.pathJoin(&.{ "test", platform_dir, "platform/host_isolated.zig" });
+        const isolated_targets = [_]?struct { name: []const u8, target: ResolvedTarget }{
+            .{ .name = target_name, .target = target },
+            if (baseline_target_name) |name| .{
+                .name = name,
+                .target = b.resolveTargetQuery(roc_target.RocTarget.fromString(name).?.llvmTargetQuery()),
+            } else null,
+        };
+        for (isolated_targets) |maybe_isolated| {
+            const isolated = maybe_isolated orelse continue;
+            const isolated_lib = createTestPlatformHostLib(
+                b,
+                b.fmt("test_platform_{s}_isolated_host_{s}", .{ platform_dir, isolated.name }),
+                isolated_host_path,
+                isolated.target,
+                host_optimize,
+                roc_modules,
+                strip,
+                omit_frame_pointer,
+                options,
+            );
+            const isolated_archive = if (target.result.os.tag == .windows)
+                isolated_lib.getEmittedBin()
+            else
+                FixArchivePaddingStep.create(b, isolated_lib.getEmittedBin());
+            test_fixtures.copy(copy_step, isolated_archive, b.pathJoin(&.{ "test", platform_dir, "platform/targets", isolated.name, isolated_filename }));
         }
     }
     if (baseline_archive_path) |path| {
@@ -5754,6 +5790,7 @@ pub fn build(b: *std.Build) void {
         "cache-decode",
         "check-syntax",
         "eval",
+        "eval-llvm",
     };
     // Replays the checked-in corpus `test/fuzzing/corpus/<name>/` through every
     // target's repro executable (see test/fuzzing/README.md). A target without a
@@ -5794,6 +5831,7 @@ pub fn build(b: *std.Build) void {
             compiled_builtins_module,
             write_compiled_builtins,
             flag_enable_tracy,
+            llvm_support,
             builtin_surface_table_module,
             build_repro_step,
             name,
@@ -5969,6 +6007,7 @@ fn add_fuzz_target(
     compiled_builtins_module: *std.Build.Module,
     write_compiled_builtins: *Step.WriteFile,
     tracy: ?[]const u8,
+    llvm_support: LlvmSupport,
     builtin_surface_table_module: *std.Build.Module,
     build_all_repro_step: *Step,
     name: []const u8,
@@ -5991,9 +6030,9 @@ fn add_fuzz_target(
         .{ .suffix = "-debug", .fuzz_optimize = .debug, .repro_optimize = .debug, .default_build = false },
     };
     // The main lane's repro executable replays the checked-in corpus.
-    const main_repro = addFuzzLane(b, fuzz, build_afl, use_system_afl, vendored_afl, no_bin, run_args, target, roc_modules, compiled_builtins_module, write_compiled_builtins, tracy, builtin_surface_table_module, build_all_repro_step, name, lanes[0]);
+    const main_repro = addFuzzLane(b, fuzz, build_afl, use_system_afl, vendored_afl, no_bin, run_args, target, roc_modules, compiled_builtins_module, write_compiled_builtins, tracy, llvm_support, builtin_surface_table_module, build_all_repro_step, name, lanes[0]);
     for (lanes[1..]) |lane| {
-        _ = addFuzzLane(b, fuzz, build_afl, use_system_afl, vendored_afl, no_bin, run_args, target, roc_modules, compiled_builtins_module, write_compiled_builtins, tracy, builtin_surface_table_module, build_all_repro_step, name, lane);
+        _ = addFuzzLane(b, fuzz, build_afl, use_system_afl, vendored_afl, no_bin, run_args, target, roc_modules, compiled_builtins_module, write_compiled_builtins, tracy, llvm_support, builtin_surface_table_module, build_all_repro_step, name, lane);
     }
     return main_repro;
 }
@@ -6027,11 +6066,13 @@ fn addFuzzLane(
     compiled_builtins_module: *std.Build.Module,
     write_compiled_builtins: *Step.WriteFile,
     tracy: ?[]const u8,
+    llvm_support: LlvmSupport,
     builtin_surface_table_module: *std.Build.Module,
     build_all_repro_step: *Step,
     name: []const u8,
     lane: FuzzLane,
 ) *Step.Compile {
+    const needs_llvm = std.mem.eql(u8, name, "eval-llvm");
     // We always include the repro scripts (no dependencies).
     // We only include the fuzzing scripts if `-Dfuzz` is set.
     const root_source_file = b.path(b.fmt("test/fuzzing/fuzz-{s}.zig", .{name}));
@@ -6061,7 +6102,7 @@ fn addFuzzLane(
     fuzz_obj.root_module.addImport("cli_install", createInstallModule(b, roc_modules));
     fuzz_obj.root_module.addImport("builtin_surface_table", builtin_surface_table_module);
     fuzz_obj.step.dependOn(&write_compiled_builtins.step);
-    add_tracy(b, roc_modules.build_options, fuzz_obj, target, false, tracy);
+    add_tracy(b, roc_modules.build_options, fuzz_obj, target, needs_llvm, tracy);
 
     const name_exe = b.fmt("fuzz-{s}{s}", .{ name, lane.suffix });
     const name_repro = b.fmt("repro-{s}{s}", .{ name, lane.suffix });
@@ -6079,6 +6120,7 @@ fn addFuzzLane(
     configureBackend(repro_exe, target);
     repro_exe.root_module.addImport("fuzz_test", fuzz_obj.root_module);
     repro_exe.root_module.addImport("build_options", roc_modules.build_options);
+    if (needs_llvm) llvm_support.add(repro_exe);
 
     if (lane.default_build) {
         _ = install_and_run(b, no_bin, repro_exe, null, build_repro_step, run_repro_step, run_args);
@@ -6111,11 +6153,11 @@ fn addFuzzLane(
         // Linux, the build requires the gnu ABI (`-Dtarget=native-native-gnu`)
         // so the distro's glibc afl-compiler-rt.o links.
         const fuzz_exe = if (use_system_afl)
-            addSystemAflFuzzExe(b, target, lane.fuzz_optimize, fuzz_obj) orelse return repro_exe
+            addSystemAflFuzzExe(b, target, lane.fuzz_optimize, fuzz_obj, llvm_support, needs_llvm) orelse return repro_exe
         else blk: {
             const afl = vendored_afl orelse return repro_exe;
             fuzz_step.dependOn(afl.tools);
-            break :blk linkAflFuzzExe(b, target, lane.fuzz_optimize, afl.afl_kit, afl.compiler_rt, fuzz_obj);
+            break :blk linkAflFuzzExe(b, target, lane.fuzz_optimize, afl.afl_kit, afl.compiler_rt, fuzz_obj, llvm_support, needs_llvm);
         };
         const install_fuzz = b.addInstallBinFile(fuzz_exe, name_exe);
         fuzz_step.dependOn(&install_fuzz.step);
@@ -6224,13 +6266,15 @@ fn addSystemAflFuzzExe(
     target: ResolvedTarget,
     optimize: OptimizeMode,
     fuzz_obj: *Step.Compile,
+    llvm_support: LlvmSupport,
+    needs_llvm: bool,
 ) ?std.Build.LazyPath {
     const afl_kit = b.lazyDependency("afl_kit", .{}) orelse return null;
     const afl_cc = b.findProgram(.{ .names = &.{"afl-cc"} }) orelse @panic("Could not find 'afl-cc', which is required to build");
     const afl_bin_dir = std.fs.path.dirname(afl_cc) orelse @panic("Could not determine afl-cc directory");
     const afl_compiler_rt = std.Build.LazyPath{ .cwd_relative = b.pathJoin(&.{ afl_bin_dir, "..", "lib", "afl", "afl-compiler-rt.o" }) };
 
-    return linkAflFuzzExe(b, target, optimize, afl_kit, afl_compiler_rt, fuzz_obj);
+    return linkAflFuzzExe(b, target, optimize, afl_kit, afl_compiler_rt, fuzz_obj, llvm_support, needs_llvm);
 }
 
 /// Links a fuzz executable from the fuzz object, instrumented by Zig with
@@ -6243,6 +6287,8 @@ fn linkAflFuzzExe(
     afl_kit: *std.Build.Dependency,
     afl_compiler_rt: std.Build.LazyPath,
     fuzz_obj: *Step.Compile,
+    llvm_support: LlvmSupport,
+    needs_llvm: bool,
 ) std.Build.LazyPath {
     fuzz_obj.root_module.fuzz = true;
     fuzz_obj.root_module.link_libc = true;
@@ -6263,6 +6309,10 @@ fn linkAflFuzzExe(
     });
     exe.root_module.addObject(fuzz_obj);
     exe.root_module.addObjectFile(afl_compiler_rt);
+    if (needs_llvm) {
+        llvm_support.addLink(exe);
+        exe.bundle_ubsan_rt = true;
+    }
 
     return exe.getEmittedBin();
 }
@@ -6399,6 +6449,7 @@ fn addMachineCodeShimLib(
     while (eval_imports.next()) |entry| shim_eval.addImport(entry.key_ptr.*, entry.value_ptr.*);
     machine_code_shim_lib.root_module.addImport("eval", shim_eval);
     machine_code_shim_lib.root_module.addImport("ipc", roc_modules.ipc);
+    machine_code_shim_lib.root_module.addImport("sljmp", roc_modules.sljmp);
     machine_code_shim_lib.root_module.addImport("lir", roc_modules.lir);
     machine_code_shim_lib.root_module.addImport("vendor_parse_float", roc_modules.vendor_parse_float);
     machine_code_shim_lib.root_module.addImport("vendor_ryu", roc_modules.vendor_ryu);
@@ -7869,7 +7920,7 @@ const LlvmSupport = struct {
     llvm_compile_module: *std.Build.Module,
     zstd: *Dependency,
 
-    fn add(self: LlvmSupport, step: *Step.Compile) void {
+    fn addLink(self: LlvmSupport, step: *Step.Compile) void {
         const llvm_paths = llvmPaths(self.b, self.target, self.dependency_source);
         if (self.b.graph.host.result.os.tag == .windows) {
             if (windows_llvm_link_chain) |previous| step.step.dependOn(previous);
@@ -7878,8 +7929,12 @@ const LlvmSupport = struct {
         step.root_module.addLibraryPath(llvm_paths.lib);
         step.root_module.addIncludePath(llvm_paths.include);
         addStaticLlvmOptionsToModule(self.b, step.root_module, llvm_paths.include);
-        step.root_module.addImport("llvm_codegen", self.llvm_codegen_module);
         step.root_module.linkLibrary(self.zstd.artifact("zstd"));
+    }
+
+    fn add(self: LlvmSupport, step: *Step.Compile) void {
+        self.addLink(step);
+        step.root_module.addImport("llvm_codegen", self.llvm_codegen_module);
         step.root_module.addImport("llvm_compile", self.llvm_compile_module);
     }
 };
