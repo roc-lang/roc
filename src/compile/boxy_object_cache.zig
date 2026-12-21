@@ -24,7 +24,7 @@ const compiler_identity = @import("compiler_identity");
 const Allocator = std.mem.Allocator;
 
 /// The entry format: bumped whenever `encode`'s layout changes.
-pub const format_version: u32 = 31;
+pub const format_version: u32 = 32;
 
 const magic = "RBXO";
 
